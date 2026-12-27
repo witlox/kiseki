@@ -112,6 +112,86 @@ async fn a_list_counts_as_soon_as_it_is_set() {
     assert_eq!((rights.list, source), (Vec::new(), Source::Stored));
 }
 
+/// A namespace that a requester calls `name`. If it is not `whole`, its list is one that
+/// was sealed for another.
+async fn make(admin: &RightsAdmin, name: &str, list: Option<&[Entry]>, whole: bool) -> NamespaceId {
+    let ns = NamespaceId(Uuid::new_v4());
+    let sealed_for = if whole { ns } else { bootstrap_namespace() };
+    let key = admin.kept.keys.name_key(TENANT).await.unwrap();
+    let (key, change) = (key.as_ref(), Uuid::new_v4());
+    let sealed = |list: &[Entry]| {
+        let (list, policy) = (list.to_vec(), None);
+        let rights = NamespaceRights { list, policy };
+        SealedRecord::of_namespace(sealed_for, &rights, &JudgedBy::default(), change, key).unwrap()
+    };
+    let cmd = ControlCommand::MakeNamespace {
+        namespace_id: ns.0.to_string(),
+        tenant_id: TENANT,
+        shards: Vec::new(),
+        fidelity: NamespaceFidelity::default(),
+        rights: list.map(sealed),
+        name: Some(SealedRecord::of_name(ns, name, change, key).unwrap()),
+    };
+    admin.registry.create_namespace(cmd).await.expect("made");
+    ns
+}
+
+/// @lemma I-Acc3. "Nobody" is a list: the namespace is shut, and not as one that nobody
+/// set a list for, which is open to the whole tenant.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_namespace_that_is_made_shut_is_shut() {
+    let admin = admin(&Arc::default(), None).await;
+    let shut = make(&admin, "shut", Some(&[]), true).await;
+    let (rights, source) = now(&admin.kept, TENANT, shut).await;
+    assert_eq!((rights.list, source), (Vec::new(), Source::Stored));
+}
+
+/// @lemma I-Acc3. What an operator makes for a tenant is no way round its settings.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operators_namespace_has_what_the_tenant_gives_a_new_one() {
+    let roots = Arc::default();
+    let admin = admin(&roots, None).await;
+    let ns = NamespaceId(Uuid::new_v4());
+    let list_of = || admin.kept.list_of_an_operators(TENANT, ns);
+    assert_eq!(list_of().await, Ok(None), "nobody set anything");
+    for new_namespace in [Vec::new(), list(&[Right::Read])] {
+        let settings = TenantRights {
+            who_makes_namespaces: Vec::new(),
+            new_namespace: new_namespace.clone(),
+        };
+        let replaces = admin.tenant(TENANT).await.unwrap().map(|set| set.change);
+        admin.set_tenant(TENANT, settings, replaces).await.unwrap();
+        let sealed = list_of().await.unwrap().expect("a list");
+        let set = admin.kept.set_for(TENANT, ns, Some(&sealed)).await;
+        assert_eq!(set.unwrap().unwrap().what.0.list, new_namespace);
+    }
+    assert_eq!(admin.kept.list_of_an_operators(OTHER, ns).await, Ok(None));
+}
+
+/// Each with what counts for it. One record that cannot be read must not take the
+/// others away from everybody in the tenant.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_leaves_out_what_cannot_be_read() {
+    let admin = admin(&Arc::default(), None).await;
+    let reads = list(&[Right::Read]);
+    make(&admin, "listed", Some(&reads), true).await;
+    make(&admin, "spoilt", Some(&reads), false).await;
+    make(&admin, "open", None, true).await;
+    create(&admin, TENANT).await;
+    let mut names = admin.kept.names(TENANT).await.unwrap();
+    names.sort_by(|a, b| a.name.cmp(&b.name));
+    let [listed, open] = &names[..] else {
+        panic!("{names:?}");
+    };
+    assert_eq!(
+        (listed.name.as_str(), &listed.rights.list),
+        ("listed", &reads)
+    );
+    assert_eq!(open.name, "open");
+    assert_eq!(open.rights.list[0].who, Who::Anyone);
+    assert_eq!(admin.kept.names(OTHER).await, Ok(Vec::new()));
+}
+
 /// ADR-059 D7: whoever cleans a file and then opens the namespace had seen the
 /// clean one, and a node that has the old one yet must not show it.
 #[tokio::test(flavor = "multi_thread")]
@@ -338,13 +418,15 @@ async fn a_list_that_leaves_no_room_for_a_maker_is_refused() {
         ..AppliesTo::ITSELF
     };
     let of = |n: usize, applies_to, longer| (0..n).map(|n| entry(n, applies_to, longer)).collect();
-    // Entries for the bucket alone go to nobody.
-    for (list, fits) in [
-        (of(63, below, 0), true),
-        (of(64, below, 0), false),
-        (of(64, AppliesTo::ITSELF, 0), true),
-        (of(40, below, 170), false),
-        (of(40, AppliesTo::ITSELF, 170), true),
+    // Entries for the bucket alone go to nobody. A new bucket has its maker's too.
+    for (list, fits, fits_new) in [
+        (of(62, below, 0), true, true),
+        (of(63, below, 0), true, false),
+        (of(64, below, 0), false, false),
+        (of(63, AppliesTo::ITSELF, 0), true, true),
+        (of(64, AppliesTo::ITSELF, 0), true, false),
+        (of(40, below, 170), false, false),
+        (of(40, AppliesTo::ITSELF, 170), true, false),
     ] {
         let list: Vec<Entry> = list;
         assert!(sized(&list).is_ok(), "it is not too long itself");
@@ -354,7 +436,12 @@ async fn a_list_that_leaves_no_room_for_a_maker_is_refused() {
         };
         let replaces = admin.tenant(TENANT).await.unwrap().map(|set| set.change);
         let new = admin.set_tenant(TENANT, settings, replaces).await;
-        assert_eq!(new.map_err(|e| e.code()).is_ok(), fits, "{}", list.len());
+        assert_eq!(
+            new.map_err(|e| e.code()).is_ok(),
+            fits_new,
+            "{}",
+            list.len()
+        );
         assert_eq!(leaves_room(&list).is_ok(), fits);
     }
     let set = admin.set_namespace(TENANT, bootstrap_namespace(), of(64, below, 0), None);
@@ -390,7 +477,8 @@ async fn a_server_of_one_node_has_the_rights_of_a_tenant_without_a_provider() {
     assert_eq!(anyone(now, Rights::ALL), Source::Development);
 
     let [who, other] = [TENANT, OTHER].map(Requester::unidentified);
-    assert_eq!(rights.new_namespace(&who).await, Ok(MayMake::No));
-    assert_eq!(own.new_namespace(&who).await, Ok(MayMake::Unset));
-    assert_eq!(own.new_namespace(&other).await, Ok(MayMake::No));
+    // Nobody could ever let them: no settings can be kept there.
+    for (of, who) in [(&rights, &who), (&own, &who), (&own, &other)] {
+        assert_eq!(of.new_namespace(who).await, Ok(MayMake::Unset));
+    }
 }

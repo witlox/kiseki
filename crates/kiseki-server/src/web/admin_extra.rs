@@ -404,6 +404,21 @@ async fn api_merge_shards(
     }
 }
 
+/// ADR-059 D8: the list that `tenant`'s settings give a new namespace, if it has any.
+async fn list_of_new_namespace(
+    state: &UiState,
+    tenant: kiseki_common::ids::OrgId,
+    namespace: kiseki_common::ids::NamespaceId,
+) -> Result<
+    Option<kiseki_composition::rights::SealedRecord>,
+    kiseki_gateway::mem_gateway::rights::RightsUnavailable,
+> {
+    match &state.rights {
+        Some(kept) => kept.list_of_an_operators(tenant, namespace).await,
+        None => Ok(None),
+    }
+}
+
 /// `POST /admin/topology/namespaces` — create a namespace whose
 /// `NamespaceShardMap` already covers N shards at inception (#68,
 /// blocks #66 fix 2). The internal API `compute_shard_ranges` +
@@ -640,11 +655,33 @@ async fn api_create_sharded_namespace(
         size_band_pools,
     };
 
-    let cmd = crate::cluster_control::ControlCommand::CreateNamespace {
-        namespace_id: namespace_id.clone(),
-        tenant_id,
-        shards: shards.clone(),
-        fidelity: fidelity.clone(),
+    let id = kiseki_common::ids::NamespaceId(namespace_uuid(&namespace_id));
+    let Ok(rights) = list_of_new_namespace(&state, tenant_id, id).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "error": "what the tenant's admin set for a new namespace cannot be read now; \
+                          nothing was made",
+            })),
+        );
+    };
+    let (shards_of_it, fidelity_of_it) = (shards.clone(), fidelity.clone());
+    let cmd = if rights.is_some() {
+        crate::cluster_control::ControlCommand::MakeNamespace {
+            namespace_id: namespace_id.clone(),
+            tenant_id,
+            shards: shards_of_it,
+            fidelity: fidelity_of_it,
+            rights,
+            name: None,
+        }
+    } else {
+        crate::cluster_control::ControlCommand::CreateNamespace {
+            namespace_id: namespace_id.clone(),
+            tenant_id,
+            shards: shards_of_it,
+            fidelity: fidelity_of_it,
+        }
     };
 
     // I-A7, route (a) (R1 rev 4): recorded before it is proposed.
@@ -792,7 +829,7 @@ async fn api_create_sharded_namespace(
 /// `NamespaceCreate` delta so followers' hydrators register it too.
 ///
 /// Mirrors the steps the S3 first-touch path takes in
-/// `mem_gateway::ensure_namespace_exists`:
+/// `mem_gateway::register_new_namespace`:
 ///   1. Add the namespace to the local composition store.
 ///      Unconditional overwrite: the apply-hook registrar
 ///      (`GatewayNamespaceRegistrar`) may have raced us here, but it
@@ -4566,6 +4603,7 @@ mod tests {
             local_chunk_store: None,
             cluster_control: Some(Arc::new(store.state())),
             cluster_control_store: Some(Arc::new(store)),
+            rights: None,
             audit: Some(audit),
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: None,
@@ -4618,6 +4656,75 @@ mod tests {
                 .compliance_tags
                 .len(),
             1
+        );
+    }
+
+    /// @lemma I-Acc3. An operator's namespace has the list that the tenant's admin gave
+    /// new ones, from the start, and is not made if nobody can read it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operator_makes_a_namespace_as_the_tenant_wants_it() {
+        use crate::cluster_control::{access_keys, current::Current, rights};
+        use crate::cluster_control::{ControlCommand, ControlResponse};
+        use axum::http::StatusCode;
+        let made = access_keys::tests::access_keys_from(Arc::default()).await;
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let mut state = drain_state(audit as AuditHandle).await;
+        state.cluster_control = Some(Arc::new(made.store.state()));
+        state.cluster_control_store = Some(Arc::clone(&made.store));
+        let copy = Current::watch(Arc::clone(&made.store));
+        let keys =
+            Arc::clone(&made.tenant_keys) as Arc<dyn kiseki_composition::naming::NameKeySource>;
+        let kept = rights::KeptRights::new(copy, Arc::clone(&keys), None);
+        state.rights = Some(Arc::new(kept));
+        let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
+        let create = |n: u128| {
+            let id = uuid::Uuid::from_u128(n);
+            let body = format!(r#"{{"namespace_id":"{id}","tenant_id":"{}"}}"#, tenant.0);
+            let state = state.clone();
+            async move {
+                let answer = api_create_sharded_namespace(State(state.clone()), body).await;
+                let control = state.cluster_control.expect("a control plane");
+                let ns = kiseki_common::ids::NamespaceId(id);
+                (answer.0, control.namespace_rights(ns).await)
+            }
+        };
+        let set = |rights, replaces| {
+            let cmd = ControlCommand::SetTenantRights {
+                tenant_id: tenant,
+                replaces,
+                rights,
+            };
+            let store = Arc::clone(&made.store);
+            async move {
+                let answer = store.submit(cmd).await.expect("submitted");
+                assert!(matches!(answer, ControlResponse::Applied), "{answer:?}");
+            }
+        };
+        assert_eq!(
+            create(0xa1).await,
+            (StatusCode::CREATED, (Some(tenant), None))
+        );
+
+        let key = keys.name_key(tenant).await.expect("a key");
+        let change = uuid::Uuid::from_u128(5);
+        let shut = kiseki_common::rights::TenantRights::default();
+        let shut = kiseki_composition::rights::SealedRecord::of_tenant(
+            tenant,
+            &shut,
+            change,
+            key.as_ref(),
+        );
+        set(shut.expect("sealed"), None).await;
+        let (status, (owner, list)) = create(0xa2).await;
+        assert_eq!((status, owner), (StatusCode::CREATED, Some(tenant)));
+        assert!(list.is_some(), "it is open to the whole tenant");
+
+        let elsewhere = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(2));
+        // Another tenant's settings in the place of these.
+        set(rights::tests::sealed_settings(elsewhere), Some(change)).await;
+        assert_eq!(
+            create(0xa3).await,
+            (StatusCode::SERVICE_UNAVAILABLE, (None, None))
         );
     }
 

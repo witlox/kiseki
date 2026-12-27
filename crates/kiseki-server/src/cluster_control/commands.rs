@@ -270,6 +270,23 @@ pub enum ControlCommand {
         /// The settings.
         rights: SealedRecord,
     },
+    /// ADR-059 D8: a new namespace with the list that it has from the start, and its
+    /// name if a requester made it. The first four are as in `CreateNamespace`.
+    MakeNamespace {
+        /// Which.
+        namespace_id: String,
+        /// Whose it is.
+        tenant_id: OrgId,
+        /// A requester's has one.
+        shards: Vec<ShardRecord>,
+        /// A requester's has no policy.
+        fidelity: NamespaceFidelity,
+        /// Its list, if it has one of its own.
+        rights: Option<SealedRecord>,
+        /// What the requester calls it (`I-L7`). Its change tells who made it. An
+        /// operator's has none.
+        name: Option<SealedRecord>,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -363,6 +380,10 @@ impl std::fmt::Display for ControlCommand {
                 "CreateNamespace(ns={namespace_id}, shards={})",
                 shards.len()
             ),
+            // Not its name, and not whom its list lets in.
+            Self::MakeNamespace {
+                namespace_id: ns, ..
+            } => write!(f, "MakeNamespace(ns={ns})"),
             Self::RecordSplit {
                 namespace_id: ns,
                 source_shard_id: src,
@@ -481,7 +502,7 @@ impl std::fmt::Display for ControlCommand {
 /// policy — the gateway's volatile namespace map is fully
 /// reconstructible from the control-plane Raft alone.
 ///
-/// `Default` = the defaults `ensure_namespace_exists` uses for
+/// `Default` = the defaults `register_new_namespace` uses for
 /// first-touch namespaces (no policy, writable, unversioned).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceFidelity {

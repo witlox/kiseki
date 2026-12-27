@@ -1,7 +1,7 @@
 --- a/crates/kiseki-server/src/first_touch.rs
 +++ b/crates/kiseki-server/src/first_touch.rs
-@@ -215,21 +215,8 @@
-             return Ok(());
+@@ -305,21 +305,8 @@
+             return Err(name_is_taken());
          }
          let store = Arc::clone(&self.compositions);
 -        audited(

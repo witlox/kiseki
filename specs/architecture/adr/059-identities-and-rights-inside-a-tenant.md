@@ -339,9 +339,9 @@ or not.
 | lock | | LOCK, LOCKU, LOCKT | `read` for a shared lock, `write` for an exclusive one | the same right, on the name |
 | renew or give back a lease, a lock or a layout | | RenewLease, ReleaseLease, LAYOUTRETURN, CLOSE, LAYOUTCOMMIT | that the requester holds it; to renew it, also what getting it needs | as getting it |
 | the namespace's list and policy | Get/Put/DeleteBucketPolicy | native verb, `kiseki-admin` | `rights` on the namespace | `rights` on the root |
-| make a namespace | CreateBucket, first use of a name | native verb | the tenant's list of who may, D8 | none is there yet |
-| remove a namespace | DeleteBucket | | `delete` on the namespace; it is empty (as today) | `delete` on the root |
-| see that a namespace exists, how full it is, where its data servers are | HeadBucket, ListBuckets, GetBucketLocation | mount, PUTROOTFH, FSSTAT, FSINFO, PATHCONF, GETDEVICEINFO, GetTopology | an identity, or any entry for `anyone` in its list | nothing |
+| make a namespace | CreateBucket | | the tenant's list of who may, D8 | none is there yet |
+| remove a namespace | DeleteBucket | | `delete` on the namespace; then 501, see below | `delete` on the root |
+| see that a namespace exists, how full it is, where its data servers are | HeadBucket, ListBuckets, GetBucketLocation | mount, PUTROOTFH, FSSTAT, FSINFO, PATHCONF, GETDEVICEINFO, GetTopology | an identity, or any entry for `anyone` in its list; else refused, and not listed: that it exists is no secret inside its tenant (`I-Acc5`) | nothing |
 | whether the tenant's key is there | | GetTenantKeyState | a credential of the tenant | nothing |
 | workflows and hints | | the advisory calls | a credential of the tenant, as today: they are told of no object's name, and `I-WA3` answers for them | nothing |
 
@@ -362,12 +362,27 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | abort an upload | `abort_multipart` | `delete_or_abort` | `AbortMultipart` | | |
 | lock | | | | `LOCK` | |
 | renew or give back a lease, a lock or a layout | | | `RenewLease` `ReleaseLease` | `CLOSE` `LAYOUTRETURN` | |
-| make a namespace | `ensure_namespace` | `create_bucket` | | | |
-| remove a namespace | | `delete_bucket` | | | |
-| see that a namespace exists, how full it is, where its data servers are | `posix_namespace` | `head_bucket` `list_buckets` | `GetTopology` | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
+| make a namespace | `make_namespace` | `create_bucket` | | | |
+| remove a namespace | `remove_namespace` | `delete_bucket` | | | |
+| see that a namespace exists, how full it is, where its data servers are | `see_namespace` `namespace_names` `posix_namespace` | `head_bucket` `list_buckets` | `GetTopology` | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
 | whether the tenant's key is there | `tenant_key_state` | | `GetTenantKeyState` | | |
 | says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` | | | `EXCHANGE_ID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
 
+- **A namespace is made with its first list and its name in one command**, so there is
+  no moment at which it is anybody else's. Of two that ask for one name, one makes it,
+  and the other is told that it is taken, also if both are of one tenant: it would
+  otherwise take the first one's list for its own. The list is
+  written also if it is empty, because the maker has no identity and the settings give a
+  new namespace nothing. It is then shut until the tenant's admin sets a list. Without
+  a list it would be open to the whole tenant (D8), and `nobody` the weakest setting.
+  What an operator makes for a tenant gets the same list, without a maker's entry. It is
+  not made while the settings cannot be read.
+- **ListBuckets has what a requester made.** The control plane keeps the name, sealed
+  under the tenant's key (`I-L7`, `I-Acc8`). A namespace's id is a hash of its name, so
+  one from before, or one that an operator made, is not in ListBuckets; HeadBucket finds
+  it. One whose record cannot be read is left out of the listing, and logged. A server of one node keeps no names past a restart.
+- **DeleteBucket is not built.** Every shard would have to agree that the namespace is
+  empty and to take no write from then on. Whoever has the right is told 501.
 - **The table is checked.** `verification/requester-table.py` takes the operations from `GatewayOps`, the native
   service's definition and the list of NFS procedures, and fails on one that has no row
   here. LINK is not supported and stays so. Copying is answered 501 today; when it is

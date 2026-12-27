@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -57,7 +57,7 @@
+             return Ok(None);
+         };
+         let beside = match source.new_namespace(who).await.map_err(cannot_tell)? {
+-            MayMake::No => return Err(GatewayError::AccessDenied),
++            MayMake::No => return Ok(None),
+             MayMake::Unset => return Ok(None),
+             MayMake::With(beside) => beside,
+         };

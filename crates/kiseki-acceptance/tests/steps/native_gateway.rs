@@ -149,7 +149,8 @@ async fn register_namespace_via_s3(
     let http = tenant_https(harness, tenant_id)?;
     let url = format!("https://localhost:{port}/{bucket}");
     // A 503 asks the client to try again, which a cluster that has just
-    // started may answer. Each reason is printed: a refusal that never ends
+    // started may answer. A node may not have the tenant's new settings yet, and
+    // answers 403 until it has. Each reason is printed: a refusal that never ends
     // has to be found, not waited out.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
@@ -164,7 +165,7 @@ async fn register_namespace_via_s3(
         }
         let why = resp.text().await.unwrap_or_default();
         let refused = format!("bucket create returned {status}: {why}");
-        if status.as_u16() != 503 || std::time::Instant::now() >= deadline {
+        if !matches!(status.as_u16(), 403 | 503) || std::time::Instant::now() >= deadline {
             return Err(refused);
         }
         eprintln!("{refused}; trying again");
@@ -3062,7 +3063,11 @@ async fn ia3_native(
 
 #[when("a tenant writes, reads, lists, leases and deletes objects whose names and bytes carry a marker")]
 async fn when_tenant_uses_marked_objects(w: &mut KisekiWorld) {
-    let bucket = format!("ia3-{}", uuid::Uuid::new_v4().simple());
+    // At most 63 characters.
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let bucket = format!("{IA3_MARKER}-{}", &run[..16]);
+    let tenant = IA3_TENANT.0.to_string();
+    super::s3_keys::anyone_makes_buckets(w, &tenant, super::s3_keys::OPEN);
     let mut grpc = ia3_native(w, IA3_TENANT).await;
     let harness = ia3_cluster(w);
     let ns = register_namespace_via_s3(harness, &bucket, IA3_TENANT)

@@ -1012,15 +1012,6 @@ impl GatewayOps for Nfs4Client {
         buffers.remove(&upload.id);
         Ok(())
     }
-
-    /// No-op: NFS namespaces are server-managed.
-    async fn ensure_namespace(
-        &self,
-        _who: &kiseki_common::rights::Requester,
-        _namespace_id: NamespaceId,
-    ) -> Result<(), GatewayError> {
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1029,7 +1020,7 @@ mod tests {
     //!
     //! Mirrors `remote_nfs::v3::tests` — covers the in-memory
     //! multipart buffer state machine plus the no-op `GatewayOps`
-    //! stubs (`list`, `ensure_namespace`).
+    //! stub (`list`).
     //! Wire-level paths (`read`, `write`, `delete`, the
     //! `complete_multipart` write tail) require a live server and
     //! are exercised by the e2e suite + acceptance crate.
@@ -1069,17 +1060,6 @@ mod tests {
             .await
             .expect("list must succeed as a no-op");
         assert!(got.is_empty(), "NFSv4 list is intentionally empty");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ensure_namespace_is_a_noop_returning_ok() {
-        let c = client_v41();
-        c.ensure_namespace(
-            &Requester::unidentified(OrgId(uuid::Uuid::nil())),
-            NamespaceId(uuid::Uuid::nil()),
-        )
-        .await
-        .expect("ensure_namespace must succeed");
     }
 
     #[tokio::test(flavor = "multi_thread")]

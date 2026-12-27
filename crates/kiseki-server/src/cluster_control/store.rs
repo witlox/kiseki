@@ -1163,6 +1163,13 @@ impl OpenRaftControlStore {
                 tenant_id,
                 shards,
                 fidelity,
+            }
+            | ControlCommand::MakeNamespace {
+                namespace_id,
+                tenant_id,
+                shards,
+                fidelity,
+                ..
             } => {
                 for s in shards {
                     hook.on_shard_members(s.shard_id, &s.members);

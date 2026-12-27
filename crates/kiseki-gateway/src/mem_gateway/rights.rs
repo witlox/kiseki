@@ -41,6 +41,15 @@ pub struct NamespaceNow {
     pub judged_by: JudgedBy,
 }
 
+/// A namespace that a requester made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedNamespace {
+    /// What they called it.
+    pub name: String,
+    /// What counts for it now.
+    pub rights: NamespaceRights,
+}
+
 /// Whether somebody may make a namespace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MayMake {
@@ -111,6 +120,22 @@ pub trait RightsSource: Send + Sync {
     /// # Errors
     /// [`RightsUnavailable`].
     async fn new_namespace(&self, requester: &Requester) -> Result<MayMake, RightsUnavailable>;
+
+    /// Whether it keeps what namespaces are called ([`Self::names`]).
+    fn keeps_names(&self) -> bool {
+        false
+    }
+
+    /// The namespaces of `tenant` that a requester made, all that were made before this
+    /// call. One whose records cannot be read is left out: it must not take the others
+    /// away.
+    ///
+    /// # Errors
+    /// [`RightsUnavailable`].
+    async fn names(&self, tenant: OrgId) -> Result<Vec<NamedNamespace>, RightsUnavailable> {
+        let _ = tenant;
+        Err(RightsUnavailable)
+    }
 }
 
 impl InMemoryGateway {

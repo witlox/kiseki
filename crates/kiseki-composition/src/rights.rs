@@ -5,7 +5,9 @@
 //! list sealed by itself ([`SealedRights`]).
 
 use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber, ShardId};
-use kiseki_common::rights::{made_by, Entry, Identity, NamespaceRights, TenantRights};
+use kiseki_common::rights::{
+    made_by, of_new_namespace, Entry, Identity, NamespaceRights, TenantRights,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::naming::NameKey;
@@ -19,6 +21,15 @@ pub const MAX_BYTES: usize = 8 * 1024;
 /// Longer than a provider makes an issuer or a subject. `OpenID` Connect allows a
 /// subject 255 bytes.
 const LONG_NAME: usize = 255;
+
+/// A maker whose entry takes the most room.
+fn long_name() -> Identity {
+    Identity {
+        issuer: format!("https://{}", "i".repeat(LONG_NAME)),
+        subject: "s".repeat(LONG_NAME),
+        groups: Vec::new(),
+    }
+}
 
 const LIST_VERSION: u8 = 1;
 const NOTE_VERSION: u8 = 1;
@@ -66,12 +77,18 @@ impl StoredList {
     /// that, nobody could make anything there.
     #[must_use]
     pub fn leaves_room(list: &[Entry]) -> bool {
-        let maker = Identity {
-            issuer: format!("https://{}", "i".repeat(LONG_NAME)),
-            subject: "s".repeat(LONG_NAME),
-            groups: Vec::new(),
-        };
-        Self::of(&made_by(Some(&maker), list, true)).is_ok()
+        Self::of(&made_by(Some(&long_name()), list, true)).is_ok()
+    }
+
+    /// Whether a new namespace that gets `beside` has room for the entry of its maker,
+    /// and what is made in it for that of another.
+    #[must_use]
+    pub fn leaves_room_in_new(beside: &[Entry]) -> bool {
+        // Somebody else than whoever makes a file there: two entries, not one.
+        let mut maker = long_name();
+        maker.subject.replace_range(..1, "n");
+        let list = of_new_namespace(Some(&maker), beside.to_vec());
+        Self::of(&list).is_ok() && Self::leaves_room(&list)
     }
 
     /// The entries, all of them.
@@ -182,6 +199,19 @@ impl SealedRecord {
         Self::seal((b'T', tenant.0), rights, set_by, key)
     }
 
+    /// What `namespace` is called. The change `set_by` made it.
+    ///
+    /// # Errors
+    /// As [`Self::of_namespace`].
+    pub fn of_name(
+        namespace: NamespaceId,
+        name: &str,
+        set_by: uuid::Uuid,
+        key: &dyn NameKey,
+    ) -> Result<Self, RecordError> {
+        Self::seal((b'C', namespace.0), &name, set_by, key)
+    }
+
     /// Which change set it.
     #[must_use]
     pub fn set_by(&self) -> uuid::Uuid {
@@ -211,6 +241,18 @@ impl SealedRecord {
         key: &dyn NameKey,
     ) -> Result<TenantRights, RecordError> {
         self.open((b'T', tenant.0), key)
+    }
+
+    /// What it says, if it is what `namespace` is called.
+    ///
+    /// # Errors
+    /// As [`Self::open_namespace`].
+    pub fn open_name(
+        &self,
+        namespace: NamespaceId,
+        key: &dyn NameKey,
+    ) -> Result<String, RecordError> {
+        self.open((b'C', namespace.0), key)
     }
 
     /// The first byte tells a record from a list in a row, which is sealed under

@@ -2612,14 +2612,16 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::PrepareMerge { .. }
         | C::RecordMerge { .. }
         | C::AbandonMerge { .. }
-        | C::CreateNamespace { .. }
+        | C::MakeNamespace { .. }
         | C::SetRetentionHold { .. }
         | C::ReleaseRetentionHold { .. }
         | C::RecordAccessRequest { .. }
         | C::AnswerAccessRequest { .. } => true,
+        // An operator's, submitted by the node that is asked.
+        C::CreateNamespace { .. }
         // Proposed locally by the node that decides them, or (placement
         // policy, workload params) by nothing in production.
-        C::UpsertNodeInventory { .. }
+        | C::UpsertNodeInventory { .. }
         | C::SetPlacementPolicy { .. }
         | C::SetWorkloadParams { .. }
         | C::SetNodeEvicted { .. }
@@ -2756,7 +2758,9 @@ async fn relayed(
             let what = audit_text![cmd, ": shards ", source, " and ", new];
             (AdminAction, tenant, what)
         }
-        C::CreateNamespace { tenant_id, .. } => (AdminAction, Some(*tenant_id), audit_text![cmd]),
+        C::CreateNamespace { tenant_id, .. } | C::MakeNamespace { tenant_id, .. } => {
+            (AdminAction, Some(*tenant_id), audit_text![cmd])
+        }
         C::SetRetentionHold { record, .. } => {
             (PolicyChange, held(Some(record.scope.clone())).await, {
                 let scope = match &record.scope {
@@ -2798,7 +2802,7 @@ async fn relayed(
     }
 }
 
-/// I-A7: a forwarded `CreateNamespace` is a gateway's first touch and nothing
+/// I-A7: a forwarded `MakeNamespace` is a gateway's first touch and nothing
 /// more: one new shard over the whole key range, placed on voters, with no
 /// policy. A storage node cannot choose a layout or a policy this way, or
 /// put a shard that is in use into a second map.
@@ -2808,10 +2812,11 @@ async fn first_touch_shape(
     cmd: &crate::cluster_control::ControlCommand,
 ) -> Result<(), Status> {
     use crate::cluster_control::ControlCommand as C;
-    let C::CreateNamespace {
+    let C::MakeNamespace {
         namespace_id,
         shards,
         fidelity,
+        name,
         ..
     } = cmd
     else {
@@ -2824,9 +2829,12 @@ async fn first_touch_shape(
     }
     let denied = |why: &str| {
         Err(Status::permission_denied(format!(
-            "SubmitControlCommand: a forwarded CreateNamespace {why}"
+            "SubmitControlCommand: a forwarded MakeNamespace {why}"
         )))
     };
+    if name.is_none() {
+        return denied("has a name");
+    }
     let [shard] = shards.as_slice() else {
         return denied("has one shard");
     };
@@ -6299,6 +6307,7 @@ mod tests {
     /// answered as one that exists, not as a misshapen one.
     #[tokio::test]
     async fn submit_control_command_admits_only_a_first_touch() {
+        const NAMED: &str = "00000000-0000-0000-0000-0000000000ab";
         use crate::cluster_control::commands::{NamespaceFidelity, ShardRecord};
         use crate::cluster_control::ControlCommand as C;
         use kiseki_common::ids::{NodeId, OrgId};
@@ -6330,8 +6339,8 @@ mod tests {
         let grpc = grpc_with(Arc::clone(&audit) as _);
         let forward = |shards: &[u128]| {
             Request::new(pb::SubmitControlCommandRequest {
-                command_json: serde_json::to_vec(&C::CreateNamespace {
-                    namespace_id: "ns".into(),
+                command_json: serde_json::to_vec(&C::MakeNamespace {
+                    namespace_id: NAMED.into(),
                     tenant_id: OrgId(uuid::Uuid::nil()),
                     shards: shards
                         .iter()
@@ -6344,6 +6353,10 @@ mod tests {
                         })
                         .collect(),
                     fidelity: NamespaceFidelity::default(),
+                    rights: None,
+                    name: Some(crate::cluster_control::rights::tests::sealed_settings(
+                        OrgId(uuid::Uuid::nil()),
+                    )),
                 })
                 .unwrap(),
                 wait_for_voters: false,
@@ -6354,14 +6367,14 @@ mod tests {
             .await
             .expect_err("two shards");
         assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
-        assert!(ctrl.state().namespace("ns").await.is_none());
+        assert!(ctrl.state().namespace(NAMED).await.is_none());
         // D41 step 4: what the leader cannot record it does not propose.
         let err = grpc_with(Arc::new(kiseki_audit::testing::RefusingAudit))
             .submit_control_command(forward(&[50]))
             .await
             .expect_err("unrecorded");
         assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
-        assert!(ctrl.state().namespace("ns").await.is_none());
+        assert!(ctrl.state().namespace(NAMED).await.is_none());
         grpc.submit_control_command(forward(&[50]))
             .await
             .expect("a first touch");
@@ -6375,9 +6388,8 @@ mod tests {
             },
         );
         assert_eq!(seen.len(), 1, "{seen:?}");
-        assert!(seen[0]
-            .description
-            .starts_with("relayed: CreateNamespace(ns=ns"));
+        let of_it = format!("relayed: MakeNamespace(ns={NAMED}");
+        assert!(seen[0].description.starts_with(&of_it));
         let err = grpc
             .submit_control_command(forward(&[50]))
             .await
@@ -6491,11 +6503,15 @@ mod tests {
             leader_node: NodeId(2),
             members: vec![NodeId(1), NodeId(2)],
         };
-        let create = |shards: Vec<ShardRecord>, fidelity| C::CreateNamespace {
+        let create = |shards: Vec<ShardRecord>, fidelity| C::MakeNamespace {
             namespace_id: "ns".into(),
             tenant_id: OrgId(uuid::Uuid::nil()),
             shards,
             fidelity,
+            rights: None,
+            name: Some(crate::cluster_control::rights::tests::sealed_settings(
+                OrgId(uuid::Uuid::nil()),
+            )),
         };
         let plain = NamespaceFidelity::default;
         first_touch_shape(&state, &voters, &create(vec![shard(50)], plain()))
@@ -6517,6 +6533,11 @@ mod tests {
             read_only: true,
             ..plain()
         };
+        // An operator's is made at their own node's leader, never forwarded.
+        let mut unnamed = create(vec![shard(50)], plain());
+        if let C::MakeNamespace { name, .. } = &mut unnamed {
+            *name = None;
+        }
         for (why, cmd) in [
             ("no shard", create(vec![], plain())),
             ("two shards", create(vec![shard(50), shard(51)], plain())),
@@ -6526,6 +6547,7 @@ mod tests {
             ("a policy", create(vec![shard(50)], read_only)),
             // The bootstrap shard is in use from the start.
             ("a used shard", create(vec![shard(1)], plain())),
+            ("no name", unnamed),
         ] {
             let err = first_touch_shape(&state, &voters, &cmd)
                 .await
@@ -6556,6 +6578,17 @@ mod tests {
                     tenant_id: OrgId(uuid::Uuid::nil()),
                     shards: Vec::new(),
                     fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
+                },
+                false,
+            ),
+            (
+                C::MakeNamespace {
+                    namespace_id: ns(),
+                    tenant_id: OrgId(uuid::Uuid::nil()),
+                    shards: Vec::new(),
+                    fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
+                    rights: Some(some_rights.clone()),
+                    name: Some(some_rights.clone()),
                 },
                 true,
             ),
@@ -6733,7 +6766,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 23, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 24, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -6769,6 +6802,7 @@ mod tests {
             "RevokeAccessKey",
             "SetNamespaceRights",
             "SetTenantRights",
+            "MakeNamespace",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

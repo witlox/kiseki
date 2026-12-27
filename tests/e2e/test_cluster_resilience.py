@@ -4,6 +4,8 @@ Tests consensus failure recovery, maintenance mode, and metrics.
 Requires docker-compose stack (single-node or 3-node).
 """
 
+import uuid
+
 import pytest
 import requests
 import grpc
@@ -94,11 +96,10 @@ class TestMaintenanceMode:
 
     def test_server_starts_not_in_maintenance(self):
         """Server should not be in maintenance mode by default."""
-        # If we can write, we're not in maintenance.
-        resp = requests.put(f"{S3_URL}/maint-test-bucket")
+        # If we can write, we're not in maintenance. A bucket cannot be removed, so
+        # each run makes its own.
+        resp = requests.put(f"{S3_URL}/maint-test-{uuid.uuid4().hex}")
         assert resp.status_code == 200
-        # Cleanup.
-        requests.delete(f"{S3_URL}/maint-test-bucket")
 
 
 class TestKeyRotationLifecycle:

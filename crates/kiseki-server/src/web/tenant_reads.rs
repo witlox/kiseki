@@ -554,6 +554,7 @@ mod tests {
             local_chunk_store: None,
             cluster_control: None,
             cluster_control_store: None,
+            rights: None,
             audit: Some(Arc::clone(&trail) as _),
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: Some(Arc::new(tenants)),

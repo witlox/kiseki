@@ -22,10 +22,7 @@
 //!     native binding has no `upload_part` verb; only the S3
 //!     listener accepts streaming uploads. FUSE does single-PUT
 //!     writes so this isn't on the hot path.
-//!   * `ensure_namespace` is a no-op. The server registers the
-//!     bootstrap namespace on boot; multi-tenant namespace
-//!     replication is the gateway's responsibility, not the
-//!     client's.
+//!   * Namespaces are made over S3 or by an operator, not here.
 
 #![cfg(feature = "native")]
 

@@ -984,7 +984,7 @@ fn emit_cross_tenant_audit_posture(
 /// - `GET /ui/fragment/*` — HTMX HTML partial endpoints
 /// - `GET /ui/logo` — Logo image
 #[allow(clippy::too_many_arguments)] // wire many distinct ops handles into the metrics server boot
-pub async fn run_metrics_server(
+pub(crate) async fn run_metrics_server(
     addr: SocketAddr,
     metrics: KisekiMetrics,
     peer_addrs: Vec<String>,
@@ -994,6 +994,7 @@ pub async fn run_metrics_server(
     local_chunk_store: Option<std::sync::Arc<dyn kiseki_chunk::AsyncChunkOps>>,
     cluster_control: Option<std::sync::Arc<crate::cluster_control::ControlStateMachine>>,
     cluster_control_store: Option<std::sync::Arc<crate::cluster_control::OpenRaftControlStore>>,
+    rights: Option<std::sync::Arc<crate::cluster_control::rights::KeptRights>>,
     audit: Option<crate::web::admin_extra::AuditHandle>,
     master_keys: kiseki_gateway::master_keys::MasterKeySlot,
     tenants: Option<crate::web::admin_extra::TenantHandle>,
@@ -1029,6 +1030,7 @@ pub async fn run_metrics_server(
         local_chunk_store,
         cluster_control,
         cluster_control_store,
+        rights,
         audit,
         master_keys,
         tenants,

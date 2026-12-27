@@ -7,14 +7,15 @@ use std::time::Duration;
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
-    in_force, may_make_namespace, Entry, NamespaceRights, Requester, Source, TenantRights, Unset,
+    in_force, may_make_namespace, of_new_namespace, Entry, NamespaceRights, Requester, Source,
+    TenantRights, Unset,
 };
 use kiseki_composition::naming::NameKeySource;
 use kiseki_composition::rights::{JudgedBy, RecordError, SealedRecord, StoredList};
 use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_control::rights::{RightsRegistry, Set};
 use kiseki_gateway::mem_gateway::rights::{
-    MayMake, NamespaceNow, RightsSource, RightsUnavailable, SeenNow,
+    MayMake, NamedNamespace, NamespaceNow, RightsSource, RightsUnavailable, SeenNow,
 };
 use tonic::Status;
 use uuid::Uuid;
@@ -84,6 +85,40 @@ impl KeptRights {
     }
 }
 
+impl KeptRights {
+    /// What `namespace` gets from the start that an operator makes for `tenant`: what
+    /// the tenant's settings give a new one. It has no maker in the tenant. `None`:
+    /// there are no settings.
+    ///
+    /// # Errors
+    /// [`RightsUnavailable`]: it must not be made then, it would be open to the whole
+    /// tenant.
+    pub(crate) async fn list_of_an_operators(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<Option<SealedRecord>, RightsUnavailable> {
+        let now = self.copy.confirm_now().await;
+        now.map_err(|_| RightsUnavailable)?;
+        let state = self.copy.recent(MAX_AGE).await;
+        let state = state.map_err(|_| RightsUnavailable)?;
+        let unread = |e| unavailable(tenant, Some(namespace), e);
+        let Some(settings) = self.settings(&state, tenant).await.map_err(unread)? else {
+            return Ok(None);
+        };
+        let key = self.keys.name_key(tenant).await;
+        let key = key.map_err(|e| unread(e.into()))?;
+        let rights = NamespaceRights {
+            list: of_new_namespace(None, settings.what.new_namespace),
+            policy: None,
+        };
+        let (judged_by, change) = (JudgedBy::default(), Uuid::new_v4());
+        SealedRecord::of_namespace(namespace, &rights, &judged_by, change, key.as_ref())
+            .map(Some)
+            .map_err(unread)
+    }
+}
+
 fn unavailable(tenant: OrgId, namespace: Option<NamespaceId>, e: RecordError) -> RightsUnavailable {
     let (tenant, namespace) = (tenant.0, namespace.map(|ns| ns.0));
     tracing::warn!(%tenant, ?namespace, error = %e, "rights that the control plane has cannot be read");
@@ -144,6 +179,39 @@ impl RightsSource for KeptRights {
             None => MayMake::Unset,
         })
     }
+
+    fn keeps_names(&self) -> bool {
+        true
+    }
+
+    async fn names(&self, tenant: OrgId) -> Result<Vec<NamedNamespace>, RightsUnavailable> {
+        // Whoever makes a bucket on one node and lists on another finds it.
+        let now = self.copy.confirm_now().await;
+        now.map_err(|_| RightsUnavailable)?;
+        let state = self.copy.recent(MAX_AGE).await;
+        let state = state.map_err(|_| RightsUnavailable)?;
+        let sealed = state.namespace_names(tenant).await;
+        if sealed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = self.keys.name_key(tenant).await;
+        let key = key.map_err(|e| unavailable(tenant, None, e.into()))?;
+        let unset = self.unset(&state, tenant).await;
+        let mut namespaces = Vec::with_capacity(sealed.len());
+        for (id, name, rights) in sealed {
+            let opened = name.open_name(id, key.as_ref()).and_then(|name| {
+                let set = rights.map(|r| r.open_namespace(id, key.as_ref()));
+                let set = set.transpose()?.map(|(rights, _)| rights);
+                let (rights, _) = in_force(set, unset);
+                Ok(NamedNamespace { name, rights })
+            });
+            match opened {
+                Ok(namespace) => namespaces.push(namespace),
+                Err(e) => drop(unavailable(tenant, Some(id), e)),
+            }
+        }
+        Ok(namespaces)
+    }
 }
 
 /// The rights on a server without a control plane, which is one of a single node.
@@ -176,13 +244,9 @@ impl RightsSource for NothingKept {
         })
     }
 
-    async fn new_namespace(&self, requester: &Requester) -> Result<MayMake, RightsUnavailable> {
-        let development = self.development == Some(requester.tenant());
-        Ok(if may_make_namespace(requester, None, development) {
-            MayMake::Unset
-        } else {
-            MayMake::No
-        })
+    /// Making one is not changing rights, so everybody of the tenant may (D8).
+    async fn new_namespace(&self, _: &Requester) -> Result<MayMake, RightsUnavailable> {
+        Ok(MayMake::Unset)
     }
 }
 
@@ -217,7 +281,11 @@ fn sized(list: &[Entry]) -> Result<(), Status> {
 /// Without this, nobody could make anything there.
 fn leaves_room(list: &[Entry]) -> Result<(), Status> {
     sized(list)?;
-    StoredList::leaves_room(list).then_some(()).ok_or_else(|| {
+    room(StoredList::leaves_room(list))
+}
+
+fn room(there_is: bool) -> Result<(), Status> {
+    there_is.then_some(()).ok_or_else(|| {
         let why = "the list leaves no room for the entry of whoever makes a file or directory: \
                    it needs fewer or shorter entries for files and directories";
         Status::invalid_argument(why)
@@ -316,7 +384,8 @@ impl RightsRegistry for RightsAdmin {
         replaces: Option<Uuid>,
     ) -> Result<Uuid, Status> {
         sized(&settings.who_makes_namespaces)?;
-        leaves_room(&settings.new_namespace)?;
+        let of_new = &settings.new_namespace;
+        room(StoredList::leaves_room_in_new(of_new))?;
         let key = self.kept.keys.name_key(tenant).await;
         let key = key.map_err(|e| told(e.into()))?;
         let change = Uuid::new_v4();

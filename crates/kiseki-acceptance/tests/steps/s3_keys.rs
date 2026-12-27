@@ -29,8 +29,6 @@ pub struct S3Keys {
     bucket: String,
     /// The object's id that was replaced.
     replaced: String,
-    /// The change that set the bucket's rights last.
-    rights: String,
 }
 
 const CONTENT: &str = "what the key's tenant stored";
@@ -85,6 +83,26 @@ fn admin(
 fn access_key(w: &KisekiWorld, tenant: &str, first: usize, args: &[&str]) -> serde_json::Value {
     let args = [&["access-key"], args].concat();
     admin(w, tenant, first, &args).expect("access-key")
+}
+
+/// A file for `kiseki-admin rights set`.
+fn rights_file(text: &str) -> tempfile::NamedTempFile {
+    let mut file = tempfile::NamedTempFile::new().expect("a file");
+    std::io::Write::write_all(&mut file, text.as_bytes()).expect("written");
+    file
+}
+
+/// What a new bucket gets for scenarios that are not about rights.
+pub(crate) const OPEN: &str = "allow anyone read,write,delete,list,add,pass this,files,directories";
+
+/// The tenant's admin lets anyone in it make buckets. A new one has `new` beside its
+/// maker's entry, which a request without an identity does not get: `nobody` shuts it.
+/// The tenant had no settings before.
+pub(crate) fn anyone_makes_buckets(w: &KisekiWorld, tenant: &str, new: &str) {
+    let text = format!("who-makes-buckets:\nallow anyone add this\nnew-bucket:\n{new}\n");
+    let file = rights_file(&text);
+    let path = file.path().to_str().expect("a path");
+    admin(w, tenant, 1, &["rights", "set", "--tenant", path]).expect("rights set");
 }
 
 fn new_key(w: &KisekiWorld, tenant: &str, first: usize) -> Key {
@@ -193,6 +211,7 @@ async fn then_the_key_works(w: &mut KisekiWorld) {
     let key = &w.s3_keys.keys[0];
     let bucket = format!("/{}", w.s3_keys.bucket);
     let object = format!("{bucket}/k");
+    anyone_makes_buckets(w, &key.tenant, OPEN);
     curl_until(w, 1, Some(parts(key)), ("PUT", &bucket, None), (200, SOON)).await;
     let put = ("PUT", object.as_str(), Some(CONTENT));
     curl_until(w, 1, Some(parts(key)), put, (200, SOON)).await;
@@ -290,6 +309,7 @@ async fn when_replaced(w: &mut KisekiWorld) {
     let bucket = format!("/{}", w.s3_keys.bucket);
     let object = format!("{bucket}/k");
     let key = Some(parts(&w.s3_keys.keys[0]));
+    anyone_makes_buckets(w, &w.s3_keys.keys[0].tenant, OPEN);
     curl_until(w, 1, key, ("PUT", &bucket, None), (200, SOON)).await;
     for content in ["the first", "the second"] {
         let put = ("PUT", object.as_str(), Some(content));
@@ -365,19 +385,41 @@ async fn then_both(w: &mut KisekiWorld) {
 const RIGHTS_COUNT: Duration = Duration::from_secs(60);
 
 /// `kiseki-admin rights set` with these entries in the place of what is there.
-fn set_rights(w: &mut KisekiWorld, entries: &str) {
+fn set_rights(w: &KisekiWorld, entries: &str) {
     let (tenant, bucket) = (&w.s3_keys.keys[0].tenant, &w.s3_keys.bucket);
-    let mut file = tempfile::NamedTempFile::new().expect("a file");
-    let change = &w.s3_keys.rights;
-    let text = if change.is_empty() {
-        entries.to_owned()
-    } else {
-        format!("change {change}\n{entries}")
+    let there = admin(w, tenant, 1, &["rights", "show", bucket]).expect("rights show");
+    let text = match there["change"].as_str().filter(|change| !change.is_empty()) {
+        Some(change) => format!("change {change}\n{entries}"),
+        None => entries.to_owned(),
     };
-    std::io::Write::write_all(&mut file, text.as_bytes()).expect("written");
+    let file = rights_file(&text);
     let path = file.path().to_str().expect("a path");
-    let set = admin(w, tenant, 1, &["rights", "set", bucket, path]).expect("rights set");
-    w.s3_keys.rights = set["change"].as_str().expect("a change").to_owned();
+    admin(w, tenant, 1, &["rights", "set", bucket, path]).expect("rights set");
+}
+
+/// An operator makes a bucket for a tenant whose admin has set nothing. It has no list,
+/// nor has what is made in it, so the bucket's list counts for that when it is set.
+async fn bucket_without_a_list(w: &KisekiWorld, tenant: &str, bucket: &str) {
+    let create = serde_json::json!({
+        "namespace_id": bucket, "tenant_id": tenant, "shards": 1,
+    });
+    let deadline = std::time::Instant::now() + SOON;
+    loop {
+        let mut last = String::new();
+        // Only the leader of the control plane makes it.
+        for node in NODES {
+            let node = cluster(w).node(node);
+            let url = node.admin_url("admin/topology/namespaces");
+            let answer = node.http.post(url).json(&create).send().await;
+            let answer = answer.expect("an answer");
+            if answer.status().is_success() {
+                return;
+            }
+            last = answer.text().await.unwrap_or_default();
+        }
+        assert!(std::time::Instant::now() < deadline, "no bucket: {last}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 #[when("a tenant stores an S3 object that every node serves")]
@@ -385,10 +427,9 @@ async fn when_stored(w: &mut KisekiWorld) {
     let tenant = uuid::Uuid::new_v4().to_string();
     w.s3_keys.keys = vec![new_key(w, &tenant, 0)];
     w.s3_keys.bucket = format!("rights-{}", uuid::Uuid::new_v4().simple());
-    let bucket = format!("/{}", w.s3_keys.bucket);
-    let object = format!("{bucket}/k");
+    bucket_without_a_list(w, &tenant, &w.s3_keys.bucket).await;
+    let object = format!("/{}/k", w.s3_keys.bucket);
     let key = Some(parts(&w.s3_keys.keys[0]));
-    curl_until(w, 1, key, ("PUT", &bucket, None), (200, SOON)).await;
     let put = ("PUT", object.as_str(), Some(CONTENT));
     curl_until(w, 1, key, put, (200, SOON)).await;
     for node in NODES {
@@ -696,5 +737,81 @@ async fn then_served(w: &mut KisekiWorld) {
         let get = ("GET", object.as_str(), None);
         let read = curl_until(w, node, key, get, (200, RIGHTS_COUNT)).await;
         assert_eq!(read, CONTENT, "from node {node}");
+    }
+}
+
+#[when("a tenant whose admin has said nothing asks each node for a bucket")]
+async fn when_asked_for_buckets(w: &mut KisekiWorld) {
+    let tenants = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+    let keys = tenants.map(|tenant| new_key(w, &tenant.to_string(), 0));
+    w.s3_keys.keys = keys.to_vec();
+    w.s3_keys.bucket = format!("made-{}", uuid::Uuid::new_v4().simple());
+}
+
+/// The names in `GET /`.
+fn buckets(w: &KisekiWorld, node: u64, key: Option<(&str, &str)>) -> Vec<String> {
+    let (status, listed) = curl(w, node, key, ("GET", "/", None));
+    assert_eq!(status, 200, "node {node}: {listed}");
+    let names = listed.split("<Name>").skip(1);
+    let names = names.filter_map(|rest| rest.split_once("</Name>"));
+    names.map(|(name, _)| name.to_owned()).collect()
+}
+
+#[then("every node refuses it, and shows no bucket")]
+async fn then_no_bucket(w: &mut KisekiWorld) {
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    for node in NODES {
+        // A node that has just started may not have the key yet.
+        curl_until(w, node, key, ("HEAD", &bucket, None), (404, SOON)).await;
+        refuses(w, node, ("PUT", &bucket, None));
+        curl_until(w, node, key, ("HEAD", &bucket, None), (404, SOON)).await;
+        assert!(buckets(w, node, key).is_empty(), "node {node}");
+    }
+}
+
+#[when("the tenant's admin lets anyone make buckets, in which anyone may list and no more")]
+async fn when_let_make(w: &mut KisekiWorld) {
+    let new = "allow anyone list,pass this";
+    anyone_makes_buckets(w, &w.s3_keys.keys[0].tenant, new);
+}
+
+/// The bucket has the list that the tenant's settings give, on every node and from its
+/// first moment: whoever asks has not to wait for anything but the bucket.
+#[then("a bucket made through one node is on every node, lets nobody store, and is made once")]
+async fn then_made(w: &mut KisekiWorld) {
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let object = format!("{bucket}/k");
+    let [own, other] = &w.s3_keys.keys[..] else {
+        panic!("two keys");
+    };
+    let (key, other) = (Some(parts(own)), Some(parts(other)));
+    curl_until(w, 2, key, ("PUT", &bucket, None), (200, SOON)).await;
+    for node in NODES {
+        curl_until(w, node, key, ("HEAD", &bucket, None), (200, SOON)).await;
+        assert_eq!(buckets(w, node, key), [w.s3_keys.bucket.as_str()]);
+        curl_until(w, node, key, ("GET", &bucket, None), (200, SOON)).await;
+        refuses(w, node, ("PUT", &object, Some(CONTENT)));
+        let (again, told) = curl(w, node, key, ("PUT", &bucket, None));
+        assert_eq!(again, 409, "node {node}: {told}");
+
+        let looked = curl(w, node, other, ("HEAD", &bucket, None)).0;
+        assert_eq!(looked, 404, "node {node}");
+        assert!(buckets(w, node, other).is_empty(), "node {node}");
+    }
+}
+
+#[then("nobody removes that bucket without the right to, and whoever has it is told that it is not built")]
+async fn then_not_removed(w: &mut KisekiWorld) {
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let delete = ("DELETE", bucket.as_str(), None);
+    for node in NODES {
+        refuses(w, node, delete);
+    }
+    set_rights(w, "allow anyone list,pass,delete this\n");
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    for node in NODES {
+        curl_until(w, node, key, delete, (501, RIGHTS_COUNT)).await;
+        curl_until(w, node, key, ("HEAD", &bucket, None), (200, SOON)).await;
     }
 }

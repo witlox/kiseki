@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/first_touch.rs
++++ b/crates/kiseki-server/src/first_touch.rs
+@@ -221,7 +221,7 @@
+     let writable = async {
+         loop {
+             if let Some(map) = state.namespace(&id).await {
+-                if state.namespace_made_by(namespace).await != Some(change) {
++                if state.namespace_made_by(namespace).await .is_none() {
+                     return Err(Status::already_exists("the name is taken"));
+                 }
+                 made = true;

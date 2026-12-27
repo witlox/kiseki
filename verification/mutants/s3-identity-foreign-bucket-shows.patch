@@ -1,13 +1,10 @@
-diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
-index 1e582bcf..8f01bbcc 100644
---- a/crates/kiseki-gateway/src/s3_server.rs
-+++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -1614,7 +1614,7 @@ async fn head_bucket<G: GatewayOps + Send + Sync + 'static>(
-     Path(bucket): Path<String>,
- ) -> impl IntoResponse {
-     let buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
--    if buckets.get(&bucket) == Some(&caller.who.tenant()) {
-+    if buckets.contains_key(&bucket) {
-         StatusCode::OK
-     } else {
-         StatusCode::NOT_FOUND
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4755,7 +4755,6 @@
+         who: &Requester,
+         namespace_id: kiseki_common::ids::NamespaceId,
+     ) -> Result<(), GatewayError> {
+-        self.posix_namespace(who, namespace_id).await?;
+         self.seen(who, namespace_id).await
+     }
+ 

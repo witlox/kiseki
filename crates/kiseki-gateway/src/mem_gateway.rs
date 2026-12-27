@@ -194,9 +194,11 @@ mod asked;
 mod changes;
 pub mod judge;
 mod made;
+pub mod namespaces;
 pub mod rights;
 mod seal;
 pub mod unnamed;
+pub use namespaces::NewNamespace;
 pub use unnamed::UnnamedObject;
 
 /// First-touch namespace provisioner (ADR-033 §1 + §4).
@@ -210,25 +212,20 @@ pub use unnamed::UnnamedObject;
 /// for that namespace through one Raft leader.
 ///
 /// `provision` is contracted to be:
-/// - **Idempotent**: a repeat call for an existing namespace must
-///   succeed (the control-plane apply already short-circuits).
+/// - **Made once** (ADR-059 D8): `Ok` means that this call made the namespace, with
+///   its list and its name in the same step. If somebody has it already, or was
+///   faster, the answer is [`namespaces::name_is_taken`]: whoever asked would
+///   otherwise take somebody else's list for theirs.
 /// - **Synchronous on the data path**: returns once the cluster-wide
 ///   shard topology is committed so the immediately-following gateway
 ///   write routes through `shard_map`. The data path serializes on
-///   this call only the first time a namespace is touched.
-/// - **Safe under concurrent calls**: gateways racing on one fresh namespace
-///   converge on one topology, and each of them succeeds.
+///   this call only when a namespace is made.
 /// - **Recorded** (I-A7): the creation is in the audit log before it takes
 ///   effect. An error means the caller must not create the namespace itself.
 #[async_trait::async_trait]
 pub trait NamespaceProvisioner: Send + Sync {
-    /// Ensure the namespace exists in the control-plane shard map
-    /// with multi-shard topology. Idempotent.
-    async fn provision(
-        &self,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        tenant_id: kiseki_common::ids::OrgId,
-    ) -> Result<(), GatewayError>;
+    /// Make the namespace.
+    async fn provision(&self, new: &NewNamespace) -> Result<(), GatewayError>;
 }
 
 /// ADR-048 §"Backpressure" — type alias for the per-pool slab-backlog
@@ -632,12 +629,20 @@ pub struct InMemoryGateway {
     /// for short, contended critical sections.
     decrypt_cache: parking_lot::Mutex<DecryptCache>,
     /// First-touch namespace provisioner (ADR-033). When wired,
-    /// `ensure_namespace_exists` consults the control-plane Raft
+    /// a new namespace is made through the control-plane Raft
     /// group to register a multi-shard topology for namespaces
     /// touched for the first time. Without this, fresh-namespace
     /// PUTs land on a single primary shard and PUT throughput
     /// collapses to one Raft leader.
     namespace_provisioner: std::sync::RwLock<Option<Arc<dyn NamespaceProvisioner>>>,
+    /// What the namespaces made here are called, and whose each is. `ListBuckets` has
+    /// only these where nothing keeps the names: on a server of one node.
+    names_here: std::sync::Mutex<
+        std::collections::HashMap<
+            kiseki_common::ids::NamespaceId,
+            (kiseki_common::ids::OrgId, String),
+        >,
+    >,
     /// This node's Raft id — the tie-breaker baked into every
     /// `PerspectiveSeq` so two writes ingressed on different nodes in
     /// the same physical millisecond still totally order (ADR-047 §1).
@@ -946,6 +951,7 @@ impl InMemoryGateway {
             decrypt_cache: parking_lot::Mutex::new(DecryptCache::new(read_decrypt_cache_ttl())),
             namespace_meta: std::sync::Arc::new(parking_lot::RwLock::new(namespace_meta_init)),
             namespace_provisioner: std::sync::RwLock::new(None),
+            names_here: std::sync::Mutex::default(),
             // ADR-047: default to node 0. The runtime calls `with_node_id`
             // to wire the real id; single-node / in-memory tests keep 0.
             // Decoupled-ack is THE write path for async-eligible surfaces —
@@ -2342,56 +2348,6 @@ impl InMemoryGateway {
 }
 
 impl InMemoryGateway {
-    /// Ensure a namespace exists — creates it if missing.
-    ///
-    /// Used by `create_bucket` so the composition store has a registered
-    /// namespace before any object write targets it.
-    ///
-    /// # Errors
-    /// The provisioner's refusal, [`register_new_namespace`]'s error, or
-    /// [`GatewayError::PreconditionFailed`] if another tenant has the name.
-    pub async fn ensure_namespace_exists(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<(), GatewayError> {
-        // ADR-033 §1: the control plane's shard map is the truth about a
-        // namespace. A provisioner creates it there, and in the audit log
-        // first (I-A7). If it cannot, nothing is registered here either: a
-        // namespace of this node's own would be unrecorded and off the map.
-        if self.mapped_tenant(namespace_id).is_none() {
-            let provisioner = self
-                .namespace_provisioner
-                .read()
-                .lock_or_die("mem_gateway.unknown")
-                .clone();
-            if let Some(p) = provisioner {
-                p.provision(namespace_id, tenant_id).await?;
-            }
-        }
-        // The map may name an owner before this node's store has it.
-        let mapped = self.mapped_tenant(namespace_id);
-        let known = self.compositions.namespace(namespace_id);
-        let owner = known.as_ref().map(|ns| ns.tenant_id).or(mapped);
-        if owner.is_some_and(|o| !same_tenant(o, tenant_id)) {
-            return Err(GatewayError::PreconditionFailed(
-                "the namespace name is taken".into(),
-            ));
-        }
-        if known.is_some() {
-            return Ok(());
-        }
-        let registered = register_new_namespace(&self.compositions, tenant_id, namespace_id).await;
-        if registered.is_err() && mapped.is_some() {
-            // The control plane registers it on every node, so the delta was
-            // a second copy of that news, and its loss costs nothing.
-            self.compositions
-                .add_namespace(new_namespace(tenant_id, namespace_id));
-            return Ok(());
-        }
-        registered
-    }
-
     /// The owner the control plane's shard map names.
     fn mapped_tenant(
         &self,
@@ -4780,17 +4736,40 @@ impl GatewayOps for InMemoryGateway {
         Ok(())
     }
 
+    // I-L7: not its name.
     #[tracing::instrument(
-        skip(self, who),
+        skip(self, who, name),
         fields(tenant_id = %who.tenant().0, namespace_id = %namespace_id.0),
     )]
-    async fn ensure_namespace(
+    async fn make_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        name: &str,
+    ) -> Result<(), GatewayError> {
+        self.make(who, namespace_id, name).await
+    }
+
+    async fn see_namespace(
         &self,
         who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<(), GatewayError> {
-        let tenant_id = who.tenant();
-        self.ensure_namespace_exists(tenant_id, namespace_id).await
+        self.posix_namespace(who, namespace_id).await?;
+        self.seen(who, namespace_id).await
+    }
+
+    async fn namespace_names(&self, who: &Requester) -> Result<Vec<String>, GatewayError> {
+        self.names_of_namespaces(who).await
+    }
+
+    async fn remove_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<(), GatewayError> {
+        self.see_namespace(who, namespace_id).await?;
+        self.remove(who, namespace_id).await
     }
 
     // tracing::instrument removed from delete (B3 — same rationale).
@@ -6437,7 +6416,8 @@ mod chunking_tests {
             kiseki_chunk::arc_async(ChunkStore::new()),
             SystemMasterKey::new([0xCC; 32], KeyEpoch(1)),
         );
-        gw.ensure_namespace_exists(tenant, namespace).await.unwrap();
+        let who = Requester::unidentified(tenant);
+        gw.make(&who, namespace, "b").await.unwrap();
         (gw, tenant, namespace)
     }
 
@@ -6467,7 +6447,7 @@ mod chunking_tests {
 
     #[async_trait::async_trait]
     impl NamespaceProvisioner for RefusingProvisioner {
-        async fn provision(&self, _: NamespaceId, _: OrgId) -> Result<(), GatewayError> {
+        async fn provision(&self, _: &NewNamespace) -> Result<(), GatewayError> {
             Err(GatewayError::ServiceUnavailable("not recorded".into()))
         }
     }
@@ -6479,7 +6459,7 @@ mod chunking_tests {
         let (gw, tenant, _) = build_gateway().await;
         gw.set_namespace_provisioner(Arc::new(RefusingProvisioner));
         let fresh = NamespaceId(uuid::Uuid::from_u128(902));
-        let refused = gw.ensure_namespace_exists(tenant, fresh).await;
+        let refused = gw.make(&Requester::unidentified(tenant), fresh, "b").await;
         assert!(
             matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
             "{refused:?}"
@@ -6567,12 +6547,18 @@ mod chunking_tests {
     async fn a_first_touch_of_another_tenants_namespace_is_refused() {
         let (gw, tenant, namespace) = build_gateway().await;
         let other = OrgId(uuid::Uuid::from_u128(903));
-        let refused = gw.ensure_namespace_exists(other, namespace).await;
+        let make = |who, id| {
+            let (gw, who) = (&gw, Requester::unidentified(who));
+            async move { gw.make(&who, id, "b").await }
+        };
+        let refused = make(other, namespace).await;
         assert!(
             matches!(refused, Err(GatewayError::PreconditionFailed(_))),
             "{refused:?}"
         );
-        gw.ensure_namespace_exists(tenant, namespace).await.unwrap();
+        // Nor is it made twice: there is one list, and it is the first one's.
+        let again = make(tenant, namespace).await;
+        assert!(matches!(again, Err(GatewayError::PreconditionFailed(_))));
 
         // The same when only the shard map has it so far.
         let mapped = NamespaceId(uuid::Uuid::from_u128(904));
@@ -6586,13 +6572,12 @@ mod chunking_tests {
         )
         .unwrap();
         gw.set_shard_map(map, None);
-        let refused = gw.ensure_namespace_exists(other, mapped).await;
+        let refused = make(other, mapped).await;
         assert!(
             matches!(refused, Err(GatewayError::PreconditionFailed(_))),
             "{refused:?}"
         );
         assert!(gw.compositions_handle().namespace(mapped).is_none());
-        gw.ensure_namespace_exists(tenant, mapped).await.unwrap();
     }
 
     /// Two tenants that ask for one name at once can both have found it free.
@@ -6803,7 +6788,8 @@ mod chunking_tests {
             CompositionStore::new(),
             kiseki_chunk::arc_async(ChunkStore::new()),
         );
-        gw.ensure_namespace_exists(tenant, namespace).await.unwrap();
+        let who = Requester::unidentified(tenant);
+        gw.make(&who, namespace, "b").await.unwrap();
         assert!(!gw.has_master_key());
         for size in [16usize, 2 * 1024 * 1024] {
             let err = gw
@@ -7372,7 +7358,8 @@ mod inline_ack_path_tests {
         )
         .with_inline_threshold(4096, Arc::clone(&store) as _);
         *gw.decrypt_cache.lock() = DecryptCache::new(ttl);
-        gw.ensure_namespace_exists(tenant, namespace).await.unwrap();
+        let who = Requester::unidentified(tenant);
+        gw.make(&who, namespace, "b").await.unwrap();
         (gw, store, tenant, namespace)
     }
 
@@ -7594,7 +7581,8 @@ mod phase_duration_tests {
             kiseki_chunk::arc_async(ChunkStore::new()),
             SystemMasterKey::new([0xAA; 32], KeyEpoch(1)),
         );
-        gw.ensure_namespace_exists(tenant, namespace).await.unwrap();
+        let who = Requester::unidentified(tenant);
+        gw.make(&who, namespace, "b").await.unwrap();
 
         let get_phase = make_phase_histogram("kiseki_gateway_get_phase_duration_seconds_test");
         let put_phase = make_phase_histogram("kiseki_gateway_put_phase_duration_seconds_test");

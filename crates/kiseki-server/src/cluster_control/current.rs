@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use super::{ControlStateMachine, OpenRaftControlStore};
 
 /// How long to wait for this node to have applied what is committed.
-pub(super) const CATCH_UP_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const CATCH_UP_WAIT: Duration = Duration::from_secs(5);
 
 /// How old this node's copy may be. A node that is cut off takes a revoked access
 /// key (ADR-058 D5), or goes by rights that were changed (ADR-059 D7), no longer

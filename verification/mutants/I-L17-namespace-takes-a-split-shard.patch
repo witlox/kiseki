@@ -1,8 +1,8 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -385,7 +385,7 @@
-                         namespace_id: namespace_id.clone(),
-                     };
+@@ -500,7 +500,7 @@
+                     let reason = reason.to_owned();
+                     return ControlResponse::SplitRejected { reason };
                  }
 -                let taken = |s: ShardId| self.is_of_a_split(s) || self.is_merged(s);
 +                let taken = |s: ShardId| self.is_merged(s);

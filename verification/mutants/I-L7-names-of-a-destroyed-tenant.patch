@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -166,8 +166,6 @@
+                 }
+             }
+         } else {
+-            // A tenant whose key was destroyed has no names any more (`I-L7`).
+-            self.tenant_name_key(tenant).await?;
+             for (id, name) in self.names_made_here(tenant) {
+                 if self.may_see(who, id).await? {
+                     seen.push(name);

@@ -1,8 +1,7 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -452,7 +452,7 @@
-                 fidelity,
+@@ -465,7 +465,7 @@
+                 ..
              } => {
                  let bootstrap = namespace_uuid(namespace_id) == bootstrap_namespace().0;
 -                if bootstrap || self.namespaces.contains_key(namespace_id) {

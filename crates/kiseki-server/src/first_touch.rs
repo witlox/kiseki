@@ -2,22 +2,28 @@
 //! (ADR-033 §1). The namespace is created through the control plane, or on a
 //! node without one in its composition store, and either way it is recorded in
 //! its tenant's audit trail first (I-A7, route (a), R1 rev 4). What cannot be
-//! recorded is not created.
+//! recorded is not created. The gateway has asked before whether the requester may
+//! (ADR-059 D8).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kiseki_common::ids::{NamespaceId, NodeId, OrgId};
+use kiseki_common::rights::NamespaceRights;
 use kiseki_composition::composition::CompositionStore;
+use kiseki_composition::naming::NameKeySource;
+use kiseki_composition::rights::{JudgedBy, RecordError, SealedRecord};
 use kiseki_control::control_audit::{
     audited, ControlAuditAction, ControlAuditRecorder, GATEWAY_ACTOR,
 };
 use kiseki_gateway::error::GatewayError;
-use kiseki_gateway::mem_gateway::{register_new_namespace, NamespaceProvisioner};
+use kiseki_gateway::mem_gateway::namespaces::name_is_taken;
+use kiseki_gateway::mem_gateway::{register_new_namespace, NamespaceProvisioner, NewNamespace};
 use tonic::Status;
 
 use crate::cluster_control::commands::ShardRecord;
+use crate::cluster_control::current::CATCH_UP_WAIT;
 use crate::cluster_control::hold_registry::ControlRaftRegistry;
 use crate::cluster_control::{
     bootstrap_namespace, ControlCommand, NamespaceFidelity, OpenRaftControlStore,
@@ -44,7 +50,9 @@ fn refusal(s: &Status) -> GatewayError {
     match s.code() {
         tonic::Code::Unavailable
         | tonic::Code::DeadlineExceeded
-        | tonic::Code::ResourceExhausted => GatewayError::ServiceUnavailable(why),
+        | tonic::Code::ResourceExhausted
+        // Something changed since this node looked.
+        | tonic::Code::FailedPrecondition => GatewayError::ServiceUnavailable(why),
         tonic::Code::AlreadyExists => GatewayError::PreconditionFailed(why),
         _ => GatewayError::Upstream(why),
     }
@@ -61,12 +69,50 @@ pub(crate) struct ControlPlaneNamespaces {
     /// openraft's `client_write` must run on the Raft runtime: on the host
     /// runtime it can deadlock with the leader's apply.
     pub(crate) raft_runtime: tokio::runtime::Handle,
+    /// For what the control plane keeps of a tenant's (`I-Acc8`).
+    pub(crate) keys: Arc<dyn NameKeySource>,
+}
+
+/// What the control plane keeps of a new namespace beside its shard: both are the
+/// tenant's, so both are sealed.
+struct Sealed {
+    rights: Option<SealedRecord>,
+    name: SealedRecord,
+}
+
+impl Sealed {
+    /// As made by the change `change`.
+    async fn of(
+        new: &NewNamespace,
+        change: uuid::Uuid,
+        keys: &dyn NameKeySource,
+    ) -> Result<Self, RecordError> {
+        let key = keys.name_key(new.tenant).await?;
+        let of_list = |list: &Vec<_>| {
+            let rights = NamespaceRights {
+                list: list.clone(),
+                policy: None,
+            };
+            // Nothing in it was judged by anything yet.
+            let judged_by = JudgedBy::default();
+            SealedRecord::of_namespace(new.id, &rights, &judged_by, change, key.as_ref())
+        };
+        Ok(Self {
+            rights: new.list.as_ref().map(of_list).transpose()?,
+            name: SealedRecord::of_name(new.id, &new.name, change, key.as_ref())?,
+        })
+    }
 }
 
 /// The command a first touch proposes. One shard: casual S3 use is
 /// sequential, and a tenant that writes in parallel has its namespace created
 /// with an explicit shard count (`POST /admin/topology/namespaces`).
-fn first_touch_command(namespace: NamespaceId, tenant: OrgId, nodes: &[NodeId]) -> ControlCommand {
+fn first_touch_command(
+    namespace: NamespaceId,
+    tenant: OrgId,
+    nodes: &[NodeId],
+    sealed: Sealed,
+) -> ControlCommand {
     let shards = kiseki_control::shard_topology::compute_shard_ranges(1, nodes)
         .into_iter()
         .map(|r| ShardRecord {
@@ -77,11 +123,14 @@ fn first_touch_command(namespace: NamespaceId, tenant: OrgId, nodes: &[NodeId]) 
             members: r.members,
         })
         .collect();
-    ControlCommand::CreateNamespace {
+    let Sealed { rights, name } = sealed;
+    ControlCommand::MakeNamespace {
         namespace_id: namespace.0.to_string(),
         tenant_id: tenant,
         shards,
         fidelity: NamespaceFidelity::default(),
+        rights,
+        name: Some(name),
     }
 }
 
@@ -102,19 +151,29 @@ fn placement(nodes: &[NodeId], leader: NodeId, draining: &BTreeSet<NodeId>) -> V
     fit
 }
 
-/// Record and submit `cmd`. A namespace that somebody else created first is
-/// there, which is all a first touch wants, but this record does not claim it.
-async fn create_recorded(
-    registry: Arc<ControlRaftRegistry>,
+/// Record and submit a creation, whose namespace and change are `new`. "It is there
+/// already" is no answer yet: what the control plane has of it says who made it
+/// ([`wait_until_writable`]). An answer that was lost is looked for ([`settled`])
+/// before the outcome is recorded.
+async fn create_recorded<Fut>(
+    control: Arc<OpenRaftControlStore>,
     audit: Arc<dyn ControlAuditRecorder>,
     action: ControlAuditAction,
-    cmd: ControlCommand,
-) -> Result<(), Status> {
+    new: (NamespaceId, uuid::Uuid),
+    create: impl FnOnce() -> Fut + Send + 'static,
+) -> Result<(), Status>
+where
+    Fut: std::future::Future<Output = Result<(), Status>> + Send + 'static,
+{
+    let (namespace, change) = new;
     let submitted = audited(
         audit,
         GATEWAY_ACTOR.to_owned(),
         action,
-        move || async move { registry.create_namespace(cmd).await },
+        move || async move {
+            let told = create().await;
+            settled(&control, namespace, change, told).await
+        },
     )
     .await;
     match submitted {
@@ -123,25 +182,61 @@ async fn create_recorded(
     }
 }
 
+/// What became of `change`, if the answer does not say: the leader may have committed
+/// it, and only its answer was lost. Told "try again", its maker would find the name
+/// taken, by themselves.
+///
+/// # Errors
+/// `told`'s, unless the control plane has the change. It may still get it, from a
+/// leader that is slow to propose it.
+async fn settled(
+    control: &OpenRaftControlStore,
+    namespace: NamespaceId,
+    change: uuid::Uuid,
+    told: Result<(), Status>,
+) -> Result<(), Status> {
+    use tonic::Code::{DeadlineExceeded, Unavailable, Unknown};
+    let Err(unsure) = told else {
+        return Ok(());
+    };
+    let open = matches!(unsure.code(), DeadlineExceeded | Unavailable | Unknown);
+    if open && control.catch_up(CATCH_UP_WAIT).await.is_ok() {
+        let made_by = control.state().namespace_made_by(namespace).await;
+        if made_by == Some(change) {
+            return Ok(());
+        }
+    }
+    Err(unsure)
+}
+
 /// Wait until this node knows the namespace and each of its shards has a
 /// leader. Before that a bucket exists that no write reaches.
 ///
+/// One that `change` made is made, also if its shards take longer: whoever is told to
+/// try again would find the name taken, by themselves. A write says that it has to
+/// wait.
+///
 /// # Errors
-/// `ALREADY_EXISTS` if the namespace is another tenant's; `UNAVAILABLE` after
-/// [`WRITABLE_WAIT`].
+/// `ALREADY_EXISTS` if it is not `change` that made the namespace: it is another
+/// tenant's, or has the list of somebody else in this one. `UNAVAILABLE` if this node
+/// does not know it after `within`.
 async fn wait_until_writable(
     control: &OpenRaftControlStore,
     shards: &kiseki_log::RaftShardStore,
-    namespace: &str,
-    tenant: OrgId,
+    namespace: NamespaceId,
+    change: uuid::Uuid,
+    within: Duration,
 ) -> Result<(), Status> {
     let state = control.state();
+    let id = namespace.0.to_string();
+    let mut made = false;
     let writable = async {
         loop {
-            if let Some(map) = state.namespace(namespace).await {
-                if map.tenant_id != tenant {
+            if let Some(map) = state.namespace(&id).await {
+                if state.namespace_made_by(namespace).await != Some(change) {
                     return Err(Status::already_exists("the name is taken"));
                 }
+                made = true;
                 let mut led = true;
                 for s in &map.shards {
                     let health = kiseki_log::LogOps::shard_health(shards, s.shard_id).await;
@@ -154,26 +249,32 @@ async fn wait_until_writable(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
-    tokio::time::timeout(WRITABLE_WAIT, writable)
-        .await
-        .unwrap_or_else(|_| {
-            Err(Status::unavailable(
-                "created, but its shards have no leader yet; retry",
-            ))
-        })
+    match tokio::time::timeout(within, writable).await {
+        Ok(told) => told,
+        Err(_) if made => {
+            tracing::warn!(namespace = %namespace.0, "made, but its shards have no leader yet");
+            Ok(())
+        }
+        Err(_) => Err(Status::unavailable(
+            "this node does not know yet whether it was created; retry",
+        )),
+    }
 }
 
 #[async_trait::async_trait]
 impl NamespaceProvisioner for ControlPlaneNamespaces {
-    async fn provision(
-        &self,
-        namespace_id: NamespaceId,
-        tenant_id: OrgId,
-    ) -> Result<(), GatewayError> {
+    async fn provision(&self, new: &NewNamespace) -> Result<(), GatewayError> {
+        let (namespace_id, tenant_id) = (new.id, new.tenant);
         // It is there from the start and never gets a map.
         if namespace_id == bootstrap_namespace() {
-            return Ok(());
+            return Err(name_is_taken());
         }
+        let change = uuid::Uuid::new_v4();
+        let sealed = Sealed::of(new, change, self.keys.as_ref()).await;
+        let sealed = sealed.map_err(|e| {
+            let why = format!("namespace not created: {e}");
+            GatewayError::ServiceUnavailable(why)
+        })?;
         let nodes = self.active_nodes.clone();
         let action = creation(namespace_id, tenant_id, 1);
         let (control, registry) = (Arc::clone(&self.control), Arc::clone(&self.registry));
@@ -187,9 +288,11 @@ impl NamespaceProvisioner for ControlPlaneNamespaces {
             };
             let draining = control.state().draining_nodes().await;
             let nodes = placement(&nodes, NodeId(leader), &draining);
-            let cmd = first_touch_command(namespace_id, tenant_id, &nodes);
-            create_recorded(registry, audit, action, cmd).await?;
-            wait_until_writable(&control, &shards, &namespace_id.0.to_string(), tenant_id).await
+            let cmd = first_touch_command(namespace_id, tenant_id, &nodes, sealed);
+            let create = move || async move { registry.create_namespace(cmd).await };
+            let new = (namespace_id, change);
+            create_recorded(Arc::clone(&control), audit, action, new, create).await?;
+            wait_until_writable(&control, &shards, namespace_id, change, WRITABLE_WAIT).await
         }));
         (&mut task.0)
             .await
@@ -202,17 +305,17 @@ impl NamespaceProvisioner for ControlPlaneNamespaces {
 pub(crate) struct LocalNamespaces {
     pub(crate) compositions: Arc<CompositionStore>,
     pub(crate) audit: Arc<dyn ControlAuditRecorder>,
+    /// One at a time: of two that ask for one name, one makes it.
+    pub(crate) making: tokio::sync::Mutex<()>,
 }
 
 #[async_trait::async_trait]
 impl NamespaceProvisioner for LocalNamespaces {
-    async fn provision(
-        &self,
-        namespace_id: NamespaceId,
-        tenant_id: OrgId,
-    ) -> Result<(), GatewayError> {
+    async fn provision(&self, new: &NewNamespace) -> Result<(), GatewayError> {
+        let (namespace_id, tenant_id) = (new.id, new.tenant);
+        let _one = self.making.lock().await;
         if self.compositions.namespace(namespace_id).is_some() {
-            return Ok(());
+            return Err(name_is_taken());
         }
         let store = Arc::clone(&self.compositions);
         audited(
@@ -240,11 +343,37 @@ mod tests {
     use crate::control_audit::ControlAuditLog;
     use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
     use kiseki_common::ids::{SequenceNumber, ShardId};
+    use kiseki_composition::naming::NameKey;
     use kiseki_control::retention::{DurableHoldScope, RetentionHoldRegistry};
     use kiseki_control::shard_topology::NamespaceShardMapStore;
 
     const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
     const NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(9));
+    const SHORT: Duration = Duration::from_millis(500);
+
+    fn new(id: NamespaceId, tenant: OrgId) -> NewNamespace {
+        NewNamespace {
+            id,
+            tenant,
+            name: "trials".into(),
+            list: None,
+        }
+    }
+
+    fn sealed(ns: NamespaceId, change: uuid::Uuid) -> Sealed {
+        use kiseki_gateway::tenant_key_cache::TenantKeyMaterial;
+        let roots = std::collections::BTreeMap::from([(1, [1; 32])]);
+        let key = TenantKeyMaterial::new(roots, [2; 32]).unwrap();
+        Sealed {
+            rights: None,
+            name: SealedRecord::of_name(ns, "trials", change, &key).unwrap(),
+        }
+    }
+
+    /// What another change makes of `ns`.
+    fn touch_of(ns: NamespaceId) -> ControlCommand {
+        first_touch_command(ns, TENANT, &[NodeId(1)], sealed(ns, uuid::Uuid::new_v4()))
+    }
 
     fn trail(audit: &AuditLog) -> Vec<String> {
         audit
@@ -271,8 +400,9 @@ mod tests {
         let refused = LocalNamespaces {
             compositions: Arc::clone(&store),
             audit: recorder(Arc::new(kiseki_audit::testing::RefusingAudit)),
+            making: tokio::sync::Mutex::default(),
         }
-        .provision(NS, TENANT)
+        .provision(&new(NS, TENANT))
         .await;
         assert!(
             matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
@@ -284,10 +414,14 @@ mod tests {
         let local = LocalNamespaces {
             compositions: Arc::clone(&store),
             audit: recorder(Arc::clone(&audit) as _),
+            making: tokio::sync::Mutex::default(),
         };
-        for _ in 0..2 {
-            local.provision(NS, TENANT).await.unwrap();
-        }
+        // Two at once: one of them made it.
+        let new = new(NS, TENANT);
+        let (one, other) = tokio::join!(local.provision(&new), local.provision(&new));
+        assert!(one.is_ok() != other.is_ok(), "{one:?} {other:?}");
+        let taken = one.and(other);
+        assert!(matches!(taken, Err(GatewayError::PreconditionFailed(_))));
         assert!(store.namespace(NS).is_some());
         let seen = trail(&audit);
         assert_eq!(seen.len(), 2, "{seen:?}");
@@ -341,6 +475,18 @@ mod tests {
         assert_eq!(place(3, &[1, 2, 3]), n(&[3, 1, 2]));
     }
 
+    struct NoKeys;
+
+    #[async_trait::async_trait]
+    impl NameKeySource for NoKeys {
+        async fn name_key(
+            &self,
+            _: OrgId,
+        ) -> Result<Arc<dyn NameKey>, kiseki_composition::sealing::DeltaCodecError> {
+            Err(kiseki_composition::sealing::DeltaCodecError::KeyUnavailable)
+        }
+    }
+
     /// @lemma I-V2. What is stored in the bootstrap namespace lies in the
     /// bootstrap shard, which would be in no map made for it later: a file
     /// stored before would have no order with what is said about it after.
@@ -361,19 +507,21 @@ mod tests {
             raft_runtime: raft_store.raft_runtime_handle(),
             raft_store,
             active_nodes: vec![NodeId(1)],
+            keys: Arc::new(NoKeys),
         };
-        let touched = gateway.provision(default, OrgId(uuid::Uuid::from_u128(1)));
-        let touched = tokio::time::timeout(Duration::from_secs(5), touched).await;
-        touched.expect("it is there already").unwrap();
+        let bucket = new(default, OrgId(uuid::Uuid::from_u128(1)));
+        let touched = tokio::time::timeout(Duration::from_secs(5), gateway.provision(&bucket));
+        let touched = touched.await.expect("it is there already");
+        assert!(matches!(touched, Err(GatewayError::PreconditionFailed(_))));
         assert!(trail(&audit).is_empty(), "nothing was created");
 
         for named in ["default".to_owned(), default.0.to_string()] {
-            let ControlCommand::CreateNamespace {
+            let ControlCommand::MakeNamespace {
                 tenant_id,
                 shards,
                 fidelity,
                 ..
-            } = first_touch_command(default, TENANT, &[NodeId(1)])
+            } = touch_of(default)
             else {
                 unreachable!()
             };
@@ -417,7 +565,7 @@ mod tests {
             mapped: std::sync::Mutex::default(),
         });
         let control = control_with(Arc::clone(&hook) as _, Some(maps)).await;
-        let create = first_touch_command(NS, TENANT, &[NodeId(1)]);
+        let create = touch_of(NS);
         control.submit(create).await.unwrap();
         for _ in 0..500 {
             if !hook.mapped.lock().unwrap().is_empty() {
@@ -428,28 +576,85 @@ mod tests {
         assert_eq!(*hook.mapped.lock().unwrap(), [true]);
     }
 
-    /// Two gateways touch one bucket. Both succeed, the shard map keeps the
-    /// first one's shard, and only that one's record says it was applied.
-    #[tokio::test]
+    /// The leader made it and the node did not hear so. Its requester and the audit log
+    /// are told what is, not that it failed: a second try would find the name taken.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_was_lost_is_looked_for() {
+        let control = control().await;
+        let registry = Arc::new(ControlRaftRegistry::new(Arc::clone(&control), 1));
+        let audit = Arc::new(AuditLog::new());
+        let change = uuid::Uuid::from_u128(21);
+        let cmd = first_touch_command(NS, TENANT, &[NodeId(1)], sealed(NS, change));
+        let create = move || async move {
+            registry.create_namespace(cmd).await?;
+            Err(Status::unavailable("the connection broke"))
+        };
+        let (action, a) = (creation(NS, TENANT, 1), recorder(Arc::clone(&audit) as _));
+        let told = create_recorded(control, a, action, (NS, change), create).await;
+        told.expect("it is made");
+        let seen = trail(&audit);
+        assert!(seen[1].ends_with(": applied"), "{seen:?}");
+    }
+
+    /// Two gateways touch one bucket. The shard map keeps the first one's shard,
+    /// only that one's record says it was applied, and only its requester is told
+    /// that the bucket was made (ADR-059 D8).
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_loser_of_a_race_does_not_record_a_creation() {
         let dns = &uuid::Uuid::NAMESPACE_DNS;
         let ns = NamespaceId(uuid::Uuid::new_v5(dns, b"trials"));
         let control = control().await;
         let registry = Arc::new(ControlRaftRegistry::new(Arc::clone(&control), 1));
         let audit = Arc::new(AuditLog::new());
-        let touch = |a: Arc<dyn ControlAuditRecorder>| {
-            let cmd = first_touch_command(ns, TENANT, &[NodeId(1)]);
-            create_recorded(Arc::clone(&registry), a, creation(ns, TENANT, 1), cmd)
+        let touch = |change: uuid::Uuid, a: Arc<dyn ControlAuditRecorder>| {
+            let cmd = first_touch_command(ns, TENANT, &[NodeId(1)], sealed(ns, change));
+            let registry = Arc::clone(&registry);
+            let create = move || async move { registry.create_namespace(cmd).await };
+            let action = creation(ns, TENANT, 1);
+            create_recorded(Arc::clone(&control), a, action, (ns, change), create)
         };
-        let refused = touch(recorder(Arc::new(kiseki_audit::testing::RefusingAudit))).await;
+        let (first_one, lost) = (uuid::Uuid::from_u128(21), uuid::Uuid::from_u128(22));
+        let refused = touch(
+            lost,
+            recorder(Arc::new(kiseki_audit::testing::RefusingAudit)),
+        )
+        .await;
         assert_eq!(refused.unwrap_err().code(), tonic::Code::Unavailable);
         let id = ns.0.to_string();
         assert!(control.state().namespace(&id).await.is_none(), "unrecorded");
 
-        touch(recorder(Arc::clone(&audit) as _)).await.unwrap();
+        let audited = || recorder(Arc::clone(&audit) as _);
+        touch(first_one, audited()).await.unwrap();
         let first = control.state().namespace(&id).await.unwrap().shards;
-        touch(recorder(Arc::clone(&audit) as _)).await.unwrap();
+        touch(lost, audited()).await.unwrap();
         assert_eq!(control.state().namespace(&id).await.unwrap().shards, first);
+        // It has the list of whoever made it, so nobody else is told that they did.
+        assert_eq!(control.state().namespace_made_by(ns).await, Some(first_one));
+        let shards = kiseki_log::RaftShardStore::new(1, std::collections::BTreeMap::new(), None);
+        let told = |by| wait_until_writable(&control, &shards, ns, by, SHORT);
+        let taken = told(lost).await.unwrap_err();
+        assert_eq!(taken.code(), tonic::Code::AlreadyExists);
+        // An answer that got lost is not a refusal, if the change is there.
+        let told = |by, code| {
+            let told = Err(Status::new(code, "told"));
+            settled(&control, ns, by, told)
+        };
+        told(first_one, tonic::Code::Unavailable)
+            .await
+            .expect("it is made");
+        told(lost, tonic::Code::Unavailable)
+            .await
+            .expect_err("somebody else's");
+        told(first_one, tonic::Code::PermissionDenied)
+            .await
+            .expect_err("a refusal");
+        // This node has no shard of it, so there is none with a leader. It is made.
+        let written = wait_until_writable(&control, &shards, ns, first_one, SHORT);
+        written.await.expect("it is made");
+        // Its runtime must not be dropped on an async thread.
+        tokio::task::spawn_blocking(move || drop(shards))
+            .await
+            .unwrap();
         // A hold on it is its owner's; one on an unknown name is nobody's.
         let on = |named: &str| DurableHoldScope::Namespace(named.to_owned());
         assert_eq!(registry.hold_tenant(&on(&id)).await, Some(TENANT));

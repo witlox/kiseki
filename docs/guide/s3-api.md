@@ -81,14 +81,14 @@ TLS its clients use certificates.
 
 | Operation | S3 API | What ships |
 |-----------|--------|-------|
-| Create bucket | `PUT /{bucket}` | Registers the namespace (UUIDv5 of the bucket name) and adds the name to this gateway's in-memory bucket set. A second create of the same name returns `409 BucketAlreadyExists`. |
-| Delete bucket | `DELETE /{bucket}` | Removes the name from the in-memory bucket set only. The namespace and its objects are **not** deleted and stay readable by key. |
-| Head bucket | `HEAD /{bucket}` | `200` or `404` from the in-memory bucket set, for your tenant's buckets. |
-| List buckets | `GET /` | XML `ListAllMyBucketsResult` from the in-memory bucket set, with your tenant's buckets. |
+| Create bucket | `PUT /{bucket}` | Makes the namespace (UUIDv5 of the bucket name) with its rights list, for whoever may: on a cluster with TLS that is whom the tenant's admin lets (`kiseki-admin rights set --tenant`). A name that is there already returns 409: `BucketAlreadyOwnedByYou` if it is your tenant's, else `BucketAlreadyExists`. A name follows the rules of AWS: 3 to 63 of `a-z`, `0-9`, `-` and `.`, with a letter or digit at both ends; else `400 InvalidBucketName`. |
+| Delete bucket | `DELETE /{bucket}` | Not built. `501 NotImplemented` for whoever has the right `delete` on the bucket, and nothing is removed. |
+| Head bucket | `HEAD /{bucket}` | `200`, `403` if you may not know more of it, or `404` if your tenant has none. |
+| List buckets | `GET /` | XML `ListAllMyBucketsResult` with your tenant's buckets that you may know of. |
 
-The bucket set is per process. It is not persisted across restarts and
-not shared between nodes, so `HEAD` / `GET /` can report a bucket as
-missing while its objects are still readable.
+Every node gives the same answers, also after a restart. `GET /` has the buckets that were
+made over S3 since names are kept; `HEAD` also finds older ones. A server of a single
+node keeps no names: there `GET /` has those made since it started.
 
 ### Object Operations
 
@@ -171,8 +171,7 @@ same condition gets `503` with `Retry-After: 1` (ADR-008 rev 2).
 
 The following are in the ADR-014 scope but have no handler today:
 
-- `DeleteBucket` deleting the namespace (today it only forgets the name).
-- `ListBuckets` scoped per tenant.
+- `DeleteBucket` (it answers 501 `NotImplemented`, and the bucket stays).
 - `ListMultipartUploads` (`GET /{bucket}?uploads`) and `ListParts`
   (`GET /{bucket}/{key}?uploadId=…`).
 - Versioning.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -494,7 +494,7 @@
+                 if let ControlCommand::MakeNamespace { rights, name, .. } = cmd {
+                     let id = namespace_uuid(namespace_id);
+                     let list = rights.iter().map(|rights| (id, rights.clone()));
+-                    self.rights.namespaces.extend(list);
++                    let _ = list;
+                     let name = name.iter().map(|name| (id, name.clone()));
+                     self.rights.names.extend(name);
+                 }

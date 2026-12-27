@@ -23,7 +23,7 @@ use crate::ops::{Directory, FileRef, ListedFile, FIND_TRIES};
 
 /// `δ_Z`: how old this node's copy of the namespace's rights may be. Where a read's
 /// own floor is stricter (D7), that floor has just confirmed the same copy.
-const OLDEST_RIGHTS: Duration = Duration::from_secs(60);
+pub(super) const OLDEST_RIGHTS: Duration = Duration::from_secs(60);
 
 /// What a request in a namespace is judged by, beside what the store has.
 pub(super) struct Counts {

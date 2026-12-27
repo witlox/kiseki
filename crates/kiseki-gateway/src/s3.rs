@@ -224,13 +224,37 @@ impl<G: GatewayOps> S3Gateway<G> {
         self.inner.delete_by_name(who, namespace_id, name).await
     }
 
-    /// Ensure a namespace exists for a bucket.
-    pub async fn ensure_namespace(
+    /// See [`GatewayOps::make_namespace`].
+    pub async fn make_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<(), GatewayError> {
+        self.inner.make_namespace(who, namespace_id, name).await
+    }
+
+    /// See [`GatewayOps::see_namespace`].
+    pub async fn see_namespace(
         &self,
         who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
-        self.inner.ensure_namespace(who, namespace_id).await
+        self.inner.see_namespace(who, namespace_id).await
+    }
+
+    /// See [`GatewayOps::namespace_names`].
+    pub async fn namespace_names(&self, who: &Requester) -> Result<Vec<String>, GatewayError> {
+        self.inner.namespace_names(who).await
+    }
+
+    /// See [`GatewayOps::remove_namespace`].
+    pub async fn remove_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+    ) -> Result<(), GatewayError> {
+        self.inner.remove_namespace(who, namespace_id).await
     }
 
     /// See [`GatewayOps::attributes`].

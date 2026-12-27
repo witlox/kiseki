@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1515,7 +1515,7 @@
+     let tenant_label = tenant_label(&caller);
+     let peers = caller.redirects(&state.peer_s3_addrs);
+ 
+-    if !is_bucket_name(&bucket) {
++    if !is_bucket_name(&bucket) && false {
+         let why = "The specified bucket is not valid.";
+         return s3_error_response(StatusCode::BAD_REQUEST, "InvalidBucketName", why);
+     }

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/first_touch.rs
++++ b/crates/kiseki-server/src/first_touch.rs
+@@ -172,7 +172,8 @@
+         action,
+         move || async move {
+             let told = create().await;
+-            settled(&control, namespace, change, told).await
++            let _ = (&control, namespace, change);
++        told
+         },
+     )
+     .await;

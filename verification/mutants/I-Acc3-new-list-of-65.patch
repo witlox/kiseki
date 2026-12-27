@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/rights.rs
++++ b/crates/kiseki-composition/src/rights.rs
+@@ -88,7 +88,7 @@
+         let mut maker = long_name();
+         maker.subject.replace_range(..1, "n");
+         let list = of_new_namespace(Some(&maker), beside.to_vec());
+-        Self::of(&list).is_ok() && Self::leaves_room(&list)
++        Self::leaves_room(&list)
+     }
+ 
+     /// The entries, all of them.
