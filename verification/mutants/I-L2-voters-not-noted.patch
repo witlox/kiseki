@@ -1,0 +1,10 @@
+--- a/crates/kiseki-raft/src/fjall_raft_log_store.rs
++++ b/crates/kiseki-raft/src/fjall_raft_log_store.rs
+@@ -437,7 +437,6 @@
+         // and clone-walked it, which was visible as ~14 % regression
+         // on the local 3-node profile run.
+         let entries: Vec<C::Entry> = entries.into_iter().collect();
+-        self.voters.before_append(&entries);
+         let sizes = self
+             .inner
+             .append_batch(entries.iter().map(|e| (e.index(), e)))?;

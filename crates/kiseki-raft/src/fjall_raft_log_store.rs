@@ -16,13 +16,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
-use openraft::alias::{LogIdOf, VoteOf};
+use openraft::alias::{LogIdOf, SnapshotMetaOf, VoteOf};
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
 use openraft::{LogState, RaftTypeConfig};
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::fjall_log_store::FjallLogStore;
+use crate::voter_changes::VoterChanges;
 
 /// Default LRU capacity for the in-memory log entry cache (GH #199).
 ///
@@ -68,6 +69,7 @@ const DEFAULT_ENTRY_CACHE_CAP: usize = 4096;
 pub struct FjallRaftLogStore<C: RaftTypeConfig> {
     inner: Arc<FjallLogStore>,
     entry_cache: Arc<Mutex<SizedEntryCache<C>>>,
+    voters: VoterChanges<C>,
     _phantom: std::marker::PhantomData<C>,
 }
 
@@ -113,6 +115,7 @@ impl<C: RaftTypeConfig> FjallRaftLogStore<C> {
         Self {
             inner,
             entry_cache: Arc::new(Mutex::new(LruCache::new(cap))),
+            voters: VoterChanges::default(),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -279,6 +282,32 @@ impl<C: RaftTypeConfig> FjallRaftLogStore<C>
 where
     C::Entry: DeserializeOwned + Clone,
 {
+    /// When the voters changed, by the log and by the `snapshot` that is before
+    /// it. Reads the log behind that, so ask before Raft starts on it.
+    ///
+    /// # Errors
+    /// The log cannot be read.
+    pub fn voter_changes(
+        &self,
+        snapshot: Option<&SnapshotMetaOf<C>>,
+    ) -> io::Result<VoterChanges<C>> {
+        const AT_ONCE: usize = 4 * 1024 * 1024;
+        if let Some(id) = snapshot.and_then(|meta| meta.last_membership.log_id().clone()) {
+            self.voters.installed(id);
+        }
+        let applied = snapshot.and_then(|meta| meta.last_log_id.as_ref());
+        let mut from = applied.map_or(0, |id| id.index() + 1);
+        loop {
+            let part = self.inner.range_budgeted(from, u64::MAX, AT_ONCE)?;
+            let Some((last, ..)) = part.last() else {
+                return Ok(self.voters.clone());
+            };
+            from = last + 1;
+            let entries: Vec<C::Entry> = part.into_iter().map(|(_, entry, _)| entry).collect();
+            self.voters.before_append(&entries);
+        }
+    }
+
     /// [`RaftLogReader::limited_get_log_entries`] body with an
     /// explicit `budget` — the trait method passes the env-backed
     /// [`crate::tcp_transport::replication_byte_budget`]; tests pass
@@ -408,6 +437,7 @@ where
         // and clone-walked it, which was visible as ~14 % regression
         // on the local 3-node profile run.
         let entries: Vec<C::Entry> = entries.into_iter().collect();
+        self.voters.before_append(&entries);
         let sizes = self
             .inner
             .append_batch(entries.iter().map(|e| (e.index(), e)))?;
@@ -444,6 +474,8 @@ where
             // Truncate everything — remove all entries.
             self.inner.truncate_before(u64::MAX)?;
         }
+        let last = last_log_id.as_ref().map(openraft::LogId::index);
+        self.voters.after_truncate(last);
         // GH #199: invalidate the LRU. Truncate-after is rare (only
         // happens on leader change / log conflict) so the brute-force
         // clear is fine — the next reads will repopulate the cache.
@@ -542,6 +574,64 @@ mod tests {
     /// the 2026-06-11 GCP cluster (committer `IncorporateIntents`
     /// entries embedding inline payloads).
     const MIB: usize = 1024 * 1024;
+
+    fn voters_entry(index: u64, voters: &[&[u64]], learners: &[u64]) -> TestEntry {
+        let sets = voters.iter().map(|set| set.iter().copied().collect());
+        let learners = learners.iter().copied();
+        let to = openraft::Membership::new_with_defaults(sets.collect(), learners);
+        RaftEntry::new(lid(index), EntryPayload::Membership(to))
+    }
+
+    /// ADR-047 R3-13: the newest change of voters is known from the moment that
+    /// its entry is stored, after a restart too, and goes when the log is cut.
+    #[tokio::test]
+    async fn the_log_tells_when_the_voters_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voters");
+        let newest = {
+            let mut store = FjallRaftLogStore::<TestConfig>::open(&path).unwrap();
+            let changes = store.voter_changes(None).unwrap();
+            assert_eq!(changes.newest(), None);
+            let entries = [
+                voters_entry(1, &[&[1, 2, 3]], &[]),
+                fat_entry(2, 9),
+                voters_entry(3, &[&[1, 2, 3]], &[4]),
+            ];
+            store.append(entries, noop()).await.unwrap();
+            assert_eq!(changes.newest(), Some(lid(1)), "a learner is no voter");
+            let joint = voters_entry(4, &[&[1, 2, 3], &[1, 2, 4]], &[]);
+            store.append([joint], noop()).await.unwrap();
+            assert_eq!(changes.newest(), Some(lid(4)));
+            store.truncate_after(Some(lid(3))).await.unwrap();
+            assert_eq!(changes.newest(), Some(lid(1)));
+            let single = voters_entry(4, &[&[1, 2, 4]], &[3]);
+            let entries = [single, fat_entry(5, 9), fat_entry(6, 9)];
+            store.append(entries, noop()).await.unwrap();
+            changes.newest()
+        };
+        assert_eq!(newest, Some(lid(4)));
+        let mut store = FjallRaftLogStore::<TestConfig>::open(&path).unwrap();
+        let changes = store.voter_changes(None).unwrap();
+        assert_eq!(changes.newest(), newest);
+
+        // The snapshot has it, and the log behind the snapshot another one that
+        // is not committed. When that is taken back, the first is still known.
+        let later = voters_entry(7, &[&[1, 2, 4], &[2, 4]], &[]);
+        store.append([later], noop()).await.unwrap();
+        store.purge(lid(6)).await.unwrap();
+        drop((store, changes));
+        let mut store = FjallRaftLogStore::<TestConfig>::open(&path).unwrap();
+        let to = openraft::Membership::new_with_defaults(vec![[1, 2, 4].into()], [3]);
+        let snapshot = SnapshotMetaOf::<TestConfig> {
+            last_log_id: Some(lid(6)),
+            last_membership: openraft::StoredMembership::new(Some(lid(4)), to),
+            snapshot_id: String::new(),
+        };
+        let changes = store.voter_changes(Some(&snapshot)).unwrap();
+        assert_eq!(changes.newest(), Some(lid(7)));
+        store.truncate_after(Some(lid(6))).await.unwrap();
+        assert_eq!(changes.newest(), Some(lid(4)));
+    }
 
     /// GH #255 (cold path) — a fresh store instance (empty GH #199
     /// cache, the follower-catch-up shape) must return a budget-bounded

@@ -75,20 +75,26 @@
 //! retries.
 
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use kiseki_common::ids::{NodeId, ShardId};
 use kiseki_common::locks::LockOrDie;
+use kiseki_raft::VoterChanges;
+use openraft::alias::LogIdOf;
 use tokio::sync::{oneshot, Notify};
 
 use crate::error::LogError;
 use crate::intent::{IntentStore, PerspectiveSeq, WriteIntent};
 use crate::intent_metrics;
 use crate::intent_sync::{PutAnswer, WireIntent, INTENT_PUT_TAG};
+use crate::raft::types::LogTypeConfig as C;
 
 /// One submitted PUT awaiting a coalesced ack.
 struct CoalesceReq {
@@ -127,6 +133,7 @@ pub struct IntentFanCoalescer {
 
 struct CoalescerInner {
     cfg: CoalescerConfig,
+    runtime: tokio::runtime::Handle,
     state: Mutex<State>,
     /// Waiter submitters signal this when they push an intent that
     /// brings pending up to `cap_max`. The flusher's `select!`
@@ -157,6 +164,9 @@ pub struct Quorum {
     /// The copies an acknowledgement needs. `None`: not known here yet, so
     /// nothing is acknowledged.
     pub min_acks: Option<usize>,
+    /// The last entry of the shard's Raft log that this node has applied: what
+    /// is above is as of this entry.
+    pub applied: Option<LogIdOf<C>>,
     /// Nothing at or below it is acknowledged.
     pub floor: Option<PerspectiveSeq>,
     /// The shard's first key and the first one behind it (`None`: it has all).
@@ -187,6 +197,8 @@ pub struct CoalescerConfig {
     pub shard_id: ShardId,
     /// Per-shard durable intent store.
     pub store: Arc<dyn IntentStore>,
+    /// When the shard's voters changed, by this node's Raft log.
+    pub voter_changes: VoterChanges<C>,
     /// What a flush counts by.
     pub resolver: QuorumResolver,
     /// Max intents per batch (`KISEKI_INTENT_FAN_BATCH_MAX`).
@@ -209,14 +221,13 @@ pub struct CoalescerConfig {
 /// Create a new coalescer for `cfg`. Unlike W12 there is **no spawned
 /// task** — the first submitter to arrive becomes the flusher inline.
 ///
-/// The `runtime` argument is kept for API compatibility with the W12
-/// call site (`RaftShardStore::spawn_intent_fan_coalescer`); it is
-/// no longer used because nothing is spawned at construction time.
+/// The flush of a submitter that goes away ends on `runtime`.
 #[must_use]
-pub fn spawn(_runtime: &tokio::runtime::Handle, cfg: CoalescerConfig) -> IntentFanCoalescer {
+pub fn spawn(runtime: &tokio::runtime::Handle, cfg: CoalescerConfig) -> IntentFanCoalescer {
     IntentFanCoalescer {
         inner: Arc::new(CoalescerInner {
             cfg,
+            runtime: runtime.clone(),
             state: Mutex::new(State::default()),
             cap_reached: Notify::new(),
             topup_seq: AtomicU64::new(0),
@@ -265,10 +276,45 @@ impl IntentFanCoalescer {
         };
 
         if im_flusher {
-            run_flush_cycle(Arc::clone(&self.inner)).await;
+            let cycle = Box::pin(run_flush_cycle(Arc::clone(&self.inner)));
+            Finished {
+                cycle: Some(cycle),
+                runtime: self.inner.runtime.clone(),
+            }
+            .await;
         }
 
         ack_rx.await.unwrap_or(Err(LogError::Unavailable))
+    }
+}
+
+/// A flush that comes to its end. It runs in the task of the submitter that
+/// began it, which is dropped if its client goes away. The others of the batch
+/// still wait then, and all that come later: they leave the flush to the one
+/// that is running.
+struct Finished {
+    cycle: Option<BoxFuture<'static, ()>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Future for Finished {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(cycle) = &mut self.cycle else {
+            return Poll::Ready(());
+        };
+        std::task::ready!(cycle.as_mut().poll(cx));
+        self.cycle = None;
+        Poll::Ready(())
+    }
+}
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        if let Some(cycle) = self.cycle.take() {
+            self.runtime.spawn(cycle);
+        }
     }
 }
 
@@ -326,6 +372,12 @@ struct Count {
     /// The voters that any answer named as fenced (ADR-047 R3-9).
     fenced: BTreeSet<u64>,
     acks: Vec<Option<oneshot::Sender<Result<(), LogError>>>>,
+    /// What this node had applied when the count began.
+    applied: Option<LogIdOf<C>>,
+    /// The newest change of voters that an answer named and this node had not
+    /// applied. Such an answer counts for nothing: the voters may be others, and
+    /// the copy in no quorum of theirs (ADR-047 R3-13).
+    newer: Option<LogIdOf<C>>,
 }
 
 impl Count {
@@ -338,6 +390,10 @@ impl Count {
             return;
         }
         self.fenced.extend(&answer.fenced);
+        if answer.voters > self.applied {
+            self.newer = self.newer.max(answer.voters);
+            return;
+        }
         for (i, held) in answer.held.iter().enumerate() {
             if *held {
                 self.copies[i].push(node.0);
@@ -365,6 +421,21 @@ impl Count {
         self.acks.iter().all(Option::is_none)
     }
 
+    /// Too few copies: the caller must not acknowledge the write.
+    fn shortfall(self) {
+        tracing::warn!(
+            shard_id = %self.shard_id.0,
+            copies = (0..self.copies.len()).map(|i| self.counted(i)).min(),
+            fenced = ?self.fenced,
+            refused = self.acks.iter().flatten().count(),
+            min_acks = self.min_acks,
+            voters = self.voters,
+            "intent fan coalescer: quorum shortfall — refusing to ack",
+        );
+        let shard_id = self.shard_id;
+        self.refuse(|| LogError::QuorumLost(shard_id));
+    }
+
     /// What is left is not acknowledged.
     fn refuse(self, error: impl Fn() -> LogError) {
         for ack in self.acks.into_iter().flatten() {
@@ -373,9 +444,16 @@ impl Count {
     }
 }
 
-// One flush is one linear quorum walk: local put, leader first, targeted
-// top-up, rescue, shortfall.
-#[allow(clippy::too_many_lines)]
+/// How often a node that has heard of a newer membership looks whether it has
+/// got there.
+const VOTERS_POLL: Duration = Duration::from_millis(5);
+
+/// A batch's intents, and who waits for each.
+type Asked = (
+    Vec<WriteIntent>,
+    Vec<Option<oneshot::Sender<Result<(), LogError>>>>,
+);
+
 async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     let cfg = &inner.cfg;
 
@@ -384,41 +462,106 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     // pif.enqueue_wait this partitions pif.total.
     kiseki_tracing::hot_timer_guard!(_ht_pif_flush_total = "pif.flush_total");
 
-    let quorum = (cfg.resolver)().await;
-    let mut intents = Vec::with_capacity(batch.len());
-    let mut acks = Vec::with_capacity(batch.len());
-    for req in batch {
-        let settled = Some(req.intent.perspective_seq) <= quorum.floor;
+    let mut quorum = (cfg.resolver)().await;
+    let asked = batch.into_iter().map(|req| (req.intent, Some(req.ack)));
+    let mut asked: Asked = asked.unzip();
+    let mut sent = false;
+    loop {
+        let (intents, acks) = admitted(cfg.shard_id, &quorum, asked, sent);
+        if intents.is_empty() {
+            return;
+        }
+        let mut count = Count {
+            shard_id: cfg.shard_id,
+            voters: quorum.voters,
+            min_acks: quorum.min_acks.unwrap_or(usize::MAX),
+            copies: vec![Vec::new(); intents.len()],
+            fenced: BTreeSet::new(),
+            acks,
+            applied: quorum.applied,
+            newer: None,
+        };
+        let wire: Vec<WireIntent> = intents.iter().map(WireIntent::from).collect();
+        let walked = walk(inner, quorum, intents, &wire, &mut count).await;
+        if walked.is_err() {
+            return count.refuse(|| LogError::Unavailable);
+        }
+        if count.done() {
+            return;
+        }
+        // The voters have changed, and this node is about to hear of it. The
+        // write goes to those of now, under its sequence.
+        let Some(newer) = count.newer else {
+            return count.shortfall();
+        };
+        let known = known_voters(cfg, newer);
+        let Ok(now) = tokio::time::timeout(cfg.peer_rpc_timeout, known).await else {
+            return count.shortfall();
+        };
+        (quorum, sent) = (now, true);
+        let Ok(intents) = wire.into_iter().map(WireIntent::into_intent).collect() else {
+            return count.refuse(|| LogError::Unavailable);
+        };
+        asked = (intents, count.acks);
+    }
+}
+
+/// What to count by when this node has applied the entry `newer`.
+async fn known_voters(cfg: &CoalescerConfig, newer: LogIdOf<C>) -> Quorum {
+    loop {
+        let now = (cfg.resolver)().await;
+        if now.applied >= Some(newer) {
+            return now;
+        }
+        tokio::time::sleep(VOTERS_POLL).await;
+    }
+}
+
+/// Without those that need no copy any more, or may have none. If they were
+/// `sent` before, voters may have them, and the log may take them yet: then
+/// nobody may hear that the shard kept nothing of it (I-L16).
+fn admitted(shard_id: ShardId, quorum: &Quorum, (intents, acks): Asked, sent: bool) -> Asked {
+    let mut admitted = Asked::default();
+    for (intent, ack) in intents.into_iter().zip(acks) {
+        let Some(ack) = ack else { continue };
+        let settled = Some(intent.perspective_seq) <= quorum.floor;
         if settled || quorum.min_acks.is_none() {
-            let _ = req.ack.send(Err(LogError::Unavailable));
-        } else if !quorum.takes(&req.intent) {
-            let _ = req.ack.send(Err(LogError::KeyOutOfRange(cfg.shard_id)));
+            let _ = ack.send(Err(LogError::Unavailable));
+        } else if !quorum.takes(&intent) {
+            let _ = ack.send(Err(if sent {
+                LogError::Unavailable
+            } else {
+                LogError::KeyOutOfRange(shard_id)
+            }));
         } else {
-            intents.push(req.intent);
-            acks.push(Some(req.ack));
+            admitted.0.push(intent);
+            admitted.1.push(Some(ack));
         }
     }
-    if intents.is_empty() {
-        return;
-    }
-    let mut count = Count {
-        shard_id: cfg.shard_id,
-        voters: quorum.voters,
-        min_acks: quorum.min_acks.unwrap_or(usize::MAX),
-        copies: vec![Vec::new(); intents.len()],
-        fenced: BTreeSet::new(),
-        acks,
-    };
+    admitted
+}
 
-    // The wire form is made once per flush, before the store takes the
-    // intents, and only if one copy is not enough.
+/// One linear quorum walk: local put, leader first, targeted top-up, rescue.
+/// Ends early when all of `count` is done.
+///
+/// # Errors
+/// The batch could not be sent or stored here.
+async fn walk(
+    inner: &CoalescerInner,
+    quorum: Quorum,
+    intents: Vec<WriteIntent>,
+    wire: &[WireIntent],
+    count: &mut Count,
+) -> Result<(), LogError> {
+    let cfg = &inner.cfg;
+
+    // Only if one copy is not enough.
     let needs_peers = count.min_acks.max(count.voters / 2 + 1) > 1 || quorum.local.is_none();
     let outer_bytes = if needs_peers {
-        let wire_batch: Vec<WireIntent> = intents.iter().map(WireIntent::from).collect();
         match kiseki_raft::tcp_transport::encode_aux_outer_tuple(
             cfg.shard_id,
             INTENT_PUT_TAG,
-            &wire_batch,
+            &wire,
         ) {
             Ok(b) => b,
             Err(e) => {
@@ -427,7 +570,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
                     error = %e,
                     "intent fan coalescer: wire encode failed; refusing batch",
                 );
-                return count.refuse(|| LogError::Unavailable);
+                return Err(LogError::Unavailable);
             }
         }
     } else {
@@ -443,7 +586,13 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
             if let Some(local) = quorum.local {
                 let held: Vec<bool> = outcomes.iter().map(|o| o.is_held()).collect();
                 let fenced = cfg.store.fenced();
-                count.answered(local, &PutAnswer { held, fenced });
+                let voters = cfg.voter_changes.newest();
+                let answer = PutAnswer {
+                    held,
+                    fenced,
+                    voters,
+                };
+                count.answered(local, &answer);
             }
         }
         Err(error) => {
@@ -452,11 +601,11 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
                 %error,
                 "intent fan coalescer: local put_batch failed; refusing batch",
             );
-            return count.refuse(|| LogError::Unavailable);
+            return Err(LogError::Unavailable);
         }
     }
     if count.done() {
-        return;
+        return Ok(());
     }
 
     // 2. The leader first (MF-3): it incorporates, so what it holds needs no
@@ -474,7 +623,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
             None => rescue_pool.push(leader),
         }
         if count.done() {
-            return;
+            return Ok(());
         }
     }
 
@@ -497,47 +646,54 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
             None => rescue_pool.push(peer),
         }
         if count.done() {
-            return;
+            return Ok(());
         }
     }
 
-    // 4. Rescue broadcast (GH #253): each candidate had one short window, and
-    // stalls of their disks are correlated. So before the write is refused,
-    // ask all that did not answer again, at once, under the full
-    // `peer_rpc_timeout`. The batch is idempotent on the receiver.
+    // 4. Those that did not answer, once more.
     if !rescue_pool.is_empty() {
-        intent_metrics::inc_topup_rescue();
-        kiseki_tracing::hot_timer_guard!(_ht_pif_rescue = "pif.rescue_fan");
-        let bytes = &outer_bytes;
-        let ask = |peer: &(NodeId, String)| {
-            let peer = peer.clone();
-            async move {
-                let answer = fan_one_batch(&peer, cfg.shard_id, bytes, cfg.peer_rpc_timeout).await;
-                (peer.0, answer)
-            }
+        rescue(cfg, &rescue_pool, &outer_bytes, count).await;
+    }
+    Ok(())
+}
+
+/// Rescue broadcast (GH #253): each candidate had one short window, and
+/// stalls of their disks are correlated. So before the write is refused,
+/// ask all that did not answer again, at once, under the full
+/// `peer_rpc_timeout`. The batch is idempotent on the receiver.
+/// It ends when this node has applied a change of voters that was named: then
+/// the voters of now are to be asked.
+async fn rescue(cfg: &CoalescerConfig, pool: &[(NodeId, String)], bytes: &[u8], count: &mut Count) {
+    intent_metrics::inc_topup_rescue();
+    kiseki_tracing::hot_timer_guard!(_ht_pif_rescue = "pif.rescue_fan");
+    let ask = |peer: &(NodeId, String)| {
+        let peer = peer.clone();
+        async move {
+            let answer = fan_one_batch(&peer, cfg.shard_id, bytes, cfg.peer_rpc_timeout).await;
+            (peer.0, answer)
+        }
+    };
+    let mut answers: FuturesUnordered<_> = pool.iter().map(ask).collect();
+    let newer = count.newer;
+    let caught_up = async {
+        match newer {
+            Some(newer) => drop(known_voters(cfg, newer).await),
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(caught_up);
+    loop {
+        let answer = tokio::select! {
+            answer = answers.next() => answer,
+            () = &mut caught_up => None,
         };
-        let mut answers: FuturesUnordered<_> = rescue_pool.iter().map(ask).collect();
-        while let Some((node, answer)) = answers.next().await {
-            count.answered(node, &answer.unwrap_or_default());
-            if count.done() {
-                intent_metrics::inc_topup_rescue_saved();
-                return;
-            }
+        let Some((node, answer)) = answer else { break };
+        count.answered(node, &answer.unwrap_or_default());
+        if count.done() {
+            intent_metrics::inc_topup_rescue_saved();
+            break;
         }
     }
-
-    // 5. Shortfall: the caller must not acknowledge the write.
-    tracing::warn!(
-        shard_id = %cfg.shard_id.0,
-        copies = (0..count.copies.len()).map(|i| count.counted(i)).min(),
-        fenced = ?count.fenced,
-        refused = count.acks.iter().flatten().count(),
-        min_acks = count.min_acks,
-        voters = count.voters,
-        "intent fan coalescer: quorum shortfall — refusing to ack",
-    );
-    let shard_id = count.shard_id;
-    count.refuse(|| LogError::QuorumLost(shard_id));
 }
 
 /// Fan ONE `intent_put` RPC to one peer, carrying the whole batch. Answers
@@ -694,6 +850,7 @@ mod tests {
             let cfg = CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(1)),
                 store: Arc::new(InMemIntentStore::new()),
+                voter_changes: VoterChanges::default(),
                 resolver: quorum(is),
                 cap_max: 3,
                 cap_timeout: Duration::from_secs(10),
@@ -732,10 +889,12 @@ mod tests {
             copies: vec![Vec::new(); 3],
             fenced: BTreeSet::new(),
             acks: acks.into_iter().map(Some).collect(),
+            applied: None,
+            newer: None,
         };
         let held = |held: &[bool]| PutAnswer {
             held: held.to_vec(),
-            fenced: Vec::new(),
+            ..PutAnswer::default()
         };
         count.answered(NodeId(1), &held(&[true, true, false]));
         count.answered(NodeId(2), &held(&[true, true]));
@@ -760,11 +919,18 @@ mod tests {
                 copies: vec![Vec::new()],
                 fenced: BTreeSet::new(),
                 acks: vec![Some(ack)],
+                applied: None,
+                newer: None,
             };
             for (node, fenced) in answers {
                 let held = vec![true];
                 let fenced = fenced.to_vec();
-                count.answered(NodeId(*node), &PutAnswer { held, fenced });
+                let answer = PutAnswer {
+                    held,
+                    fenced,
+                    voters: None,
+                };
+                count.answered(NodeId(*node), &answer);
             }
             answer.try_recv().is_ok()
         };
@@ -772,6 +938,93 @@ mod tests {
         assert!(!acknowledged(&[(1, &[]), (2, &[1])]));
         assert!(!acknowledged(&[(2, &[1]), (1, &[])]));
         assert!(acknowledged(&[(1, &[]), (2, &[1]), (3, &[1])]));
+    }
+
+    /// ADR-047 R3-13: a voter that has a change of voters in its log which this
+    /// node has not applied is not counted, whatever the order of the answers.
+    /// What this node has applied, or what a later leader took back, is no reason.
+    #[test]
+    fn a_voter_that_knows_of_newer_voters_does_not_count() {
+        let entry = |term, index| {
+            let leader = openraft::vote::leader_id_adv::LeaderId { term, node_id: 1 };
+            Some(openraft::LogId::new(leader, index))
+        };
+        let count_of = |answers: &[Option<LogIdOf<C>>]| {
+            let (ack, mut answer) = oneshot::channel();
+            let mut count = Count {
+                shard_id: ShardId(uuid::Uuid::from_u128(1)),
+                voters: 3,
+                min_acks: 2,
+                copies: vec![Vec::new()],
+                fenced: BTreeSet::new(),
+                acks: vec![Some(ack)],
+                applied: entry(2, 7),
+                newer: None,
+            };
+            for (node, voters) in (1..).zip(answers) {
+                let answer = PutAnswer {
+                    held: vec![true],
+                    fenced: Vec::new(),
+                    voters: *voters,
+                };
+                count.answered(NodeId(node), &answer);
+            }
+            (answer.try_recv().is_ok(), count.newer)
+        };
+        let newer = entry(2, 8);
+        assert_eq!(count_of(&[None, newer]), (false, newer));
+        assert_eq!(count_of(&[newer, None]), (false, newer));
+        assert_eq!(count_of(&[newer, entry(3, 1), None]), (false, entry(3, 1)));
+        assert_eq!(count_of(&[None, newer, entry(2, 7)]), (true, newer));
+        assert_eq!(count_of(&[None, entry(1, 9)]), (true, None));
+    }
+
+    /// The write that meets a change of voters is counted again when this node has
+    /// applied it, and by the voters of then. Without that it is refused.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_is_counted_again_when_the_voters_are_known() {
+        let leader = openraft::vote::leader_id_adv::LeaderId {
+            term: 1,
+            node_id: 1,
+        };
+        let submit = |known_after: u64, voters: usize, range| async move {
+            let voter_changes = VoterChanges::default();
+            let change = openraft::LogId::new(leader, 5);
+            voter_changes.installed(change);
+            let began = tokio::time::Instant::now();
+            let resolver: QuorumResolver = Arc::new(move || {
+                let known = began.elapsed() >= Duration::from_millis(known_after);
+                let index = if known { 5 } else { 4 };
+                Box::pin(std::future::ready(Quorum {
+                    applied: Some(openraft::LogId::new(leader, index)),
+                    voters: if known { voters } else { 1 },
+                    range: if known { range } else { None },
+                    ..alone()
+                }))
+            });
+            let cfg = CoalescerConfig {
+                shard_id: ShardId(uuid::Uuid::from_u128(1)),
+                store: Arc::new(InMemIntentStore::new()),
+                voter_changes,
+                resolver,
+                cap_max: 1,
+                cap_timeout: Duration::from_micros(100),
+                peer_rpc_timeout: Duration::from_millis(400),
+                topup_rpc_timeout: Duration::from_millis(100),
+            };
+            let fan = spawn(&tokio::runtime::Handle::current(), cfg);
+            let mut write = intent(seq(1, 0, 1));
+            write.append.delta.payload = crate::test_sealed::sealed(b"name");
+            fan.submit(write).await
+        };
+        assert!(submit(100, 1, None).await.is_ok());
+        let short = submit(100, 3, None).await;
+        assert!(short.is_err(), "one copy of three voters");
+        let unknown = submit(3000, 1, None).await;
+        assert!(unknown.is_err(), "it never heard who the voters are");
+        // The key has gone to another shard meanwhile, and maybe the write too.
+        let gone = submit(100, 1, Some(([1; 32], [2; 32]))).await;
+        assert!(matches!(gone, Err(LogError::Unavailable)), "{gone:?}");
     }
 
     /// D28g stage 1: on a learner the local copy is not a voter's copy, so
@@ -784,6 +1037,7 @@ mod tests {
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(1)),
                 store: Arc::clone(&store),
+                voter_changes: VoterChanges::default(),
                 resolver: quorum(Quorum {
                     local: None,
                     ..alone()
@@ -810,6 +1064,7 @@ mod tests {
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(1)),
                 store: Arc::clone(&store),
+                voter_changes: VoterChanges::default(),
                 resolver: quorum(alone()),
                 cap_max: 16,
                 cap_timeout: Duration::from_micros(100),
@@ -848,6 +1103,7 @@ mod tests {
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(9)),
                 store,
+                voter_changes: VoterChanges::default(),
                 resolver,
                 cap_max: 1,
                 cap_timeout: Duration::from_micros(100),
@@ -872,6 +1128,7 @@ mod tests {
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(2)),
                 store: Arc::clone(&store),
+                voter_changes: VoterChanges::default(),
                 resolver: quorum(alone()),
                 cap_max: 4,
                 cap_timeout: Duration::from_secs(10),
@@ -897,6 +1154,54 @@ mod tests {
         assert_eq!(store.pending_len().unwrap(), 4);
     }
 
+    /// A writer whose client goes away takes nobody with it: neither those that
+    /// wait for the same flush, nor all that come later.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_writer_that_goes_away_leaves_the_flush_running() {
+        let cfg = CoalescerConfig {
+            shard_id: ShardId(uuid::Uuid::from_u128(1)),
+            store: Arc::new(InMemIntentStore::new()),
+            voter_changes: VoterChanges::default(),
+            resolver: quorum(alone()),
+            cap_max: 16,
+            cap_timeout: Duration::from_millis(50),
+            peer_rpc_timeout: Duration::from_secs(1),
+            topup_rpc_timeout: Duration::from_millis(100),
+        };
+        let fan = spawn(&tokio::runtime::Handle::current(), cfg);
+        let (first, second) = (fan.clone(), fan.clone());
+        let first = tokio::spawn(async move { first.submit(intent(seq(1, 0, 1))).await });
+        let second = tokio::spawn(async move { second.submit(intent(seq(2, 0, 1))).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let within = Duration::from_secs(5);
+        let second = tokio::time::timeout(within, second).await;
+        assert!(second.expect("the same flush").unwrap().is_ok());
+        let later = tokio::time::timeout(within, fan.submit(intent(seq(3, 0, 1)))).await;
+        assert!(later.expect("a later flush").is_ok());
+    }
+
+    /// I-L16: once a write was sent, voters may have it, and the log may take it.
+    /// So the shard may not say any more that it kept nothing of it, which would
+    /// make the gateway write it a second time elsewhere.
+    #[test]
+    fn a_write_that_was_sent_is_never_out_of_range() {
+        let refused = |sent: bool| {
+            let (ack, mut answer) = oneshot::channel();
+            let quorum = Quorum {
+                range: Some(([1; 32], [2; 32])),
+                ..alone()
+            };
+            let asked = (vec![intent(seq(1, 0, 1))], vec![Some(ack)]);
+            let shard_id = ShardId(uuid::Uuid::from_u128(1));
+            assert!(admitted(shard_id, &quorum, asked, sent).0.is_empty());
+            answer.try_recv().unwrap().unwrap_err()
+        };
+        assert!(matches!(refused(false), LogError::KeyOutOfRange(_)));
+        assert!(matches!(refused(true), LogError::Unavailable));
+    }
+
     /// Sequential single-submitter calls work — each one becomes its
     /// own flusher; previous batches don't deadlock the next one.
     #[tokio::test(flavor = "current_thread")]
@@ -907,6 +1212,7 @@ mod tests {
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(3)),
                 store: Arc::clone(&store),
+                voter_changes: VoterChanges::default(),
                 resolver: quorum(alone()),
                 cap_max: 16,
                 cap_timeout: Duration::from_micros(50),
@@ -934,6 +1240,7 @@ mod tests {
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(4)),
                 store: Arc::clone(&store),
+                voter_changes: VoterChanges::default(),
                 resolver: quorum(alone()),
                 cap_max: 3,
                 cap_timeout: Duration::from_micros(100),

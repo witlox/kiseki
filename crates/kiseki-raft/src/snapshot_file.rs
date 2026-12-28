@@ -115,7 +115,10 @@ where
 
 /// Read only the meta of a snapshot file: the header and meta, never the
 /// image, which can be large. `Ok(None)` when there is no file.
-fn load_meta<C>(path: &Path) -> io::Result<Option<SnapshotMetaOf<C>>>
+///
+/// # Errors
+/// The file cannot be read, or is no snapshot.
+pub fn load_meta<C>(path: &Path) -> io::Result<Option<SnapshotMetaOf<C>>>
 where
     C: RaftTypeConfig,
     SnapshotMetaOf<C>: serde::de::DeserializeOwned,

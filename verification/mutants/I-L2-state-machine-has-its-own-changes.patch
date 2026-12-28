@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1611,7 +1611,7 @@
+     /// The voter changes that this shard's Raft log notes.
+     #[must_use]
+     pub(crate) fn with_voter_changes(mut self, changes: VoterChanges<C>) -> Self {
+-        self.voter_changes = changes;
++        let _ = changes;
+         self
+     }
+ }

@@ -10,7 +10,10 @@ mod common;
 mod ports;
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kiseki_common::ids::{NodeId, OrgId, SequenceNumber, ShardId};
@@ -66,8 +69,56 @@ fn intent(physical_ms: u64, key: u8) -> WriteIntent {
     }
 }
 
+/// The way to a node: while it is shut nobody gets to the node, which itself
+/// gets to all others.
+#[derive(Clone, Default)]
+struct Door {
+    shut: Arc<Mutex<bool>>,
+    passing: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Door {
+    /// From `outside` to `inside`.
+    fn between(outside: &str, inside: String) -> Self {
+        let door = Self::default();
+        let (listener, here) = (TcpListener::bind(outside).unwrap(), door.clone());
+        std::thread::spawn(move || {
+            for came in listener.incoming().flatten() {
+                let shut = here.shut.lock().unwrap();
+                let Ok(on) = TcpStream::connect(&inside) else {
+                    continue;
+                };
+                if *shut {
+                    continue;
+                }
+                for (from, to) in [(&came, &on), (&on, &came)] {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.flush();
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+                here.passing.lock().unwrap().push(came);
+            }
+        });
+        door
+    }
+
+    fn set_shut(&self, shut: bool) {
+        *self.shut.lock().unwrap() = shut;
+        if shut {
+            for came in self.passing.lock().unwrap().drain(..) {
+                let _ = came.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
 struct Cluster {
     peers: BTreeMap<u64, String>,
+    /// Where a node listens, if not where the others look for it.
+    inside: BTreeMap<u64, String>,
     voters: u64,
     dirs: BTreeMap<u64, tempfile::TempDir>,
     up: BTreeMap<u64, RaftShardStore>,
@@ -81,12 +132,20 @@ impl Cluster {
 
     /// The nodes after the first `voters` are learners of the shard.
     fn with_learners(voters: u64, learners: u64) -> Self {
+        Self::with_a_door(voters, learners, None).0
+    }
+
+    /// The others get to `node` through the door only.
+    fn with_a_door(voters: u64, learners: u64, node: Option<u64>) -> (Self, Option<Door>) {
         let nodes = voters + learners;
-        let ports = ports::find_ports(usize::try_from(nodes).unwrap());
-        let addrs = ports.iter().map(|port| format!("127.0.0.1:{port}"));
-        let peers = (1..=nodes).zip(addrs).collect();
+        let ports = ports::find_ports(usize::try_from(nodes + 1).unwrap());
+        let mut addrs = ports.iter().map(|port| format!("127.0.0.1:{port}"));
+        let inside = addrs.next().unwrap();
+        let peers: BTreeMap<u64, String> = (1..=nodes).zip(addrs).collect();
+        let door = node.map(|node| Door::between(&peers[&node], inside.clone()));
         let mut cluster = Self {
             peers,
+            inside: node.map(|node| (node, inside)).into_iter().collect(),
             voters,
             dirs: (1..=nodes)
                 .map(|i| (i, tempfile::tempdir().unwrap()))
@@ -96,14 +155,14 @@ impl Cluster {
         };
         (1..=nodes).for_each(|i| cluster.start(i));
         cluster.up[&1].initialize_shard(SHARD).unwrap();
-        cluster
+        (cluster, door)
     }
 
     fn start(&mut self, node: u64) {
         let dir = Some(self.dirs[&node].path().to_path_buf());
         let store = RaftShardStore::new(node, self.peers.clone(), dir);
         store.set_shard_voters(SHARD, (1..=self.voters).collect());
-        let addr = &self.peers[&node];
+        let addr = self.inside.get(&node).unwrap_or(&self.peers[&node]);
         store.create_shard(
             SHARD,
             TENANT,
@@ -475,6 +534,46 @@ fn a_dead_voter_is_removed_and_its_writes_stay() {
     while Instant::now() < until {
         cluster.write(dead, intent(now_ms(), 4)).unwrap_err();
     }
+}
+
+/// ADR-047 R3-13: node 3 hears nothing from the others, and they make a fourth
+/// node a voter. By the three voters that node 3 knows, its own copy and one more
+/// are enough; by the four of now they are not. The others say so.
+#[test]
+#[ignore = "slow: 4-node Raft with a membership change"]
+fn a_node_that_does_not_know_the_voters_acknowledges_nothing() {
+    let (cluster, door) = Cluster::with_a_door(3, 1, Some(3));
+    let door = door.unwrap();
+    eventually("a first write", || {
+        cluster.write(3, intent(now_ms(), 1)).is_ok()
+    });
+    eventually("another leader", || {
+        let leader = cluster.leader();
+        leader != 3 || {
+            let moved = cluster.up[&3].transfer_leader(SHARD, 1);
+            let _ = cluster.rt.block_on(moved);
+            false
+        }
+    });
+    let voters = |node: u64| cluster.up[&node].membership_view(SHARD).unwrap().voters;
+    door.set_shut(true);
+    eventually("a fourth voter", || {
+        let promote = cluster.up[&cluster.leader()].promote_learner(SHARD, 4);
+        cluster.rt.block_on(promote).is_ok()
+    });
+    assert_eq!(voters(1), (1..=4).collect());
+    assert_eq!(voters(3), (1..=3).collect());
+    let refused = cluster.write(3, intent(now_ms(), 2)).unwrap_err();
+    assert!(matches!(refused, LogError::QuorumLost(_)), "{refused:?}");
+    eventually("the others took it all the same", || {
+        cluster.log(cluster.leader()).contains(&2)
+    });
+
+    door.set_shut(false);
+    eventually("a write by the voters of now", || {
+        cluster.write(3, intent(now_ms(), 3)).is_ok()
+    });
+    assert_eq!(voters(3), (1..=4).collect());
 }
 
 /// One machine without power does not stop the reads that need a barrier.

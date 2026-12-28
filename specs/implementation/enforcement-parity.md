@@ -20903,3 +20903,47 @@ Mutants: `shared-disk-not-reported`, `shared-disk-only-the-same-filesystem`, `sh
 
 - *Default:* the Raft log is not among the four. It stays below `KISEKI_DATA_DIR` by ADR-049.
 - *Known limits:* of btrfs over several disks only the first is known; where the kernel names no disk, as in some containers, only the same filesystem is found.
+
+## The forced removal of a dead node (R3-13, started 2026-12-28)
+
+The owner's decision of 2026-12-26: a node may be forced out at the risk of losing acknowledged writes, if two admins say so.
+The design is ADR-047 R3-13 rev 3. No lemma changes its verdict by it; slice 1 closes a hole in I-L2.
+
+Gate 1 (adversary, two rounds, read only): revision 1 was rejected with four High findings, revision 2 with three changes to make. All are in revision 3, marked *(G1-n)* and
+*(A)* to *(D)*. The review also found that an evicted node keeps its seat in the control plane; that has its own escalation
+(`specs/escalations/2026-12-28-an-evicted-node-keeps-its-seat-in-the-control-plane.md`) and comes after this.
+
+**Slice 1, built (2026-12-28): what a voter's answer to a put names.** It is for every write, forced removal or not.
+- *The hole:* a node that hears nothing from the others counted its copies by the voters it knew. With a fourth voter made meanwhile, its own copy and one more
+  were an acknowledgement, though they are no majority of the four. `a_node_that_does_not_know_the_voters_acknowledges_nothing` (4 real nodes) shows it, and that writes go on
+  once the node hears from the others again.
+- *The rule:* a voter names the last change of voters in its Raft log, committed or not. Who has not applied it does not count the answer, waits up to 3 s until it
+  has, and counts again by the voters of then, under the same sequence. Otherwise the write is refused.
+- *Changed against revision 3:* the comparison is with the last applied entry, not with the entry of the membership; the reason is in the ADR.
+
+Adversary review of slice 1 (read only):
+
+| Finding | What became of it |
+|---|---|
+| High: after a restart, a voter that took back an uncommitted change named no change at all, though its snapshot had a committed one | the snapshot's membership is kept apart from those in the log; mutants `I-L2-cut-change-takes-the-snapshots`, `-start-ignores-the-snapshot` |
+| Medium: a write that was sent, and then counted again after its key had gone to another shard, was answered `KeyOutOfRange`; the gateway takes that for "nothing kept" and writes it again (I-L16) | "outcome unknown" once it was sent; mutant `I-L16-sent-and-out-of-range` |
+| Medium: one voter with a change that is never committed switched off the second round to slow voters | the second round runs, and ends when this node has applied what was named; mutant `I-L2-a-named-change-stops-the-rescue`. That it ends early has no test: it saves time only |
+| Medium: the time to wait began before the first count, so that a leader that hangs used it up | it begins after it |
+| Low: every start decodes the log of a shard once more | half closed: what the snapshot has is not read, at most 1,000 entries. Up to 4,000 behind it are read by this and again by openraft. *Owed:* let the applied entries tell of the voters, and read only what is behind the committed index |
+| Low: a snapshot with the same voters as before was not noted | its id is always taken |
+| Low: a voter's fences were dropped with its answer | taken first |
+| Low: a refusal in the cluster test could have had another reason | the test also finds the refused write at the others |
+| Low: a count takes up to 9 s (the leader 3 s, 0.1 s for each voter, the second round 3 s, the wait 3 s; before 6 s), and a change of voters is two entries | noted: only if a change is never committed and a voter is dead. An ordinary change costs two short waits |
+| Outside the slice: if the writer that began a flush goes away, `flusher_running` stays set | confirmed, below |
+
+**Found by the review, older than this: a client that hung up could stop all writes of a shard (2026-12-28).** The first writer of a batch collects the others for 0.5 ms and then sends the batch, all in its own task. If its
+client hung up in that time, the task was dropped, and the shard took every later write as one that joins a running flush, which nobody ran: they waited for ever, until the node was started
+again. If the client hung up while the batch was being sent, the other writers of the batch were refused. A flush now goes on without the one that began it (`Finished`).
+Test `a_writer_that_goes_away_leaves_the_flush_running` (a writer that goes in the first 0.5 ms; that the others were refused if it went later has none, it is the same guard), mutant `I-L2-flush-goes-with-its-writer`.
+*Known limit:* if the client goes because the process ends, the flush can go on for a moment with timers of a runtime that has stopped. Tokio panics then, and the release build ends with SIGABRT instead of 0. The clean stop is recorded before that, so nothing is lost (found by reading, not seen).
+
+The reviewer checked the fixes (2026-12-28, by reading) and found none that blocks, and no path on which a write that voters may hold is answered with "nothing was kept".
+
+- Mutants of the slice and of the review, all killed: `I-L2-old-voters-are-counted` (the cluster test), `-own-log-is-not-asked`, `-counted-again-by-the-old-voters`, `-voters-not-waited-for`,
+  `-put-names-no-voters`, `-voters-not-noted`, `-voters-forgotten-at-a-start`, `-cut-change-stays`, `-snapshot-voters-not-noted`, `-state-machine-has-its-own-changes`,
+  `-cut-change-takes-the-snapshots`, `-start-ignores-the-snapshot`, `-flush-goes-with-its-writer`; `I-L16-sent-and-out-of-range`, `-sent-is-not-asked`.

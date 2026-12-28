@@ -14,6 +14,8 @@ use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
 use openraft::{LogState, RaftTypeConfig};
 
+use crate::voter_changes::VoterChanges;
+
 #[derive(Debug)]
 struct Inner<C: RaftTypeConfig> {
     last_purged_log_id: Option<LogIdOf<C>>,
@@ -39,12 +41,14 @@ impl<C: RaftTypeConfig> Default for Inner<C> {
 #[derive(Debug)]
 pub struct MemLogStore<C: RaftTypeConfig> {
     inner: Arc<tokio::sync::Mutex<Inner<C>>>,
+    voters: VoterChanges<C>,
 }
 
 impl<C: RaftTypeConfig> Clone for MemLogStore<C> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            voters: self.voters.clone(),
         }
     }
 }
@@ -53,6 +57,7 @@ impl<C: RaftTypeConfig> Default for MemLogStore<C> {
     fn default() -> Self {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(Inner::default())),
+            voters: VoterChanges::default(),
         }
     }
 }
@@ -62,6 +67,12 @@ impl<C: RaftTypeConfig> MemLogStore<C> {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// When the voters changed, by the log.
+    #[must_use]
+    pub fn voter_changes(&self) -> VoterChanges<C> {
+        self.voters.clone()
     }
 }
 
@@ -140,7 +151,9 @@ where
     where
         I: IntoIterator<Item = C::Entry>,
     {
+        let entries: Vec<C::Entry> = entries.into_iter().collect();
         let mut inner = self.inner.lock().await;
+        self.voters.before_append(&entries);
         for entry in entries {
             inner.log.insert(entry.index(), entry);
         }
@@ -158,6 +171,8 @@ where
         for key in keys {
             inner.log.remove(&key);
         }
+        self.voters
+            .after_truncate(last_log_id.as_ref().map(openraft::LogId::index));
         Ok(())
     }
 

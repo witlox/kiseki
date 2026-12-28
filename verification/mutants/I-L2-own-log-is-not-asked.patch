@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_fan_coalescer.rs
++++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
+@@ -586,7 +586,7 @@
+             if let Some(local) = quorum.local {
+                 let held: Vec<bool> = outcomes.iter().map(|o| o.is_held()).collect();
+                 let fenced = cfg.store.fenced();
+-                let voters = cfg.voter_changes.newest();
++                let voters = None;
+                 let answer = PutAnswer {
+                     held,
+                     fenced,

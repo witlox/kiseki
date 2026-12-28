@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/fjall_raft_log_store.rs
++++ b/crates/kiseki-raft/src/fjall_raft_log_store.rs
+@@ -304,7 +304,7 @@
+             };
+             from = last + 1;
+             let entries: Vec<C::Entry> = part.into_iter().map(|(_, entry, _)| entry).collect();
+-            self.voters.before_append(&entries);
++            let _ = entries;
+         }
+     }
+ 

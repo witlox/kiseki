@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_fan_coalescer.rs
++++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
+@@ -651,7 +651,7 @@
+     }
+ 
+     // 4. Those that did not answer, once more.
+-    if !rescue_pool.is_empty() {
++    if !rescue_pool.is_empty() && count.newer.is_none() {
+         rescue(cfg, &rescue_pool, &outer_bytes, count).await;
+     }
+     Ok(())

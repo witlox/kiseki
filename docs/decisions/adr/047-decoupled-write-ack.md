@@ -338,6 +338,7 @@ others, and `(a − 1) + T > N − 1`, so it finds `s`, also if `D` stored it la
   answers is fenced, the leader moves the floor also on a shard without writes, so that the member can promise it.
 - A seal is not lifted when the removal fails. That is owed.
 
+
 ### Costs and limits
 - One synced promise per voter, round and shard, only when there is something to settle. Puts wait for that sync.
 - `S` holds about 15–20 s of writes, some 400,000 sequences at 20,000 writes/s, a few MB. A voter that hangs stretches
@@ -415,6 +416,121 @@ succeed. Such a write now takes the way of an NFS create:
 
 *Limits.* A write that the log refused leaves its chunk references, as a refused flush does. A client that repeats a write
 after an answer it did not get can be told 412 because of its own first try, as with any S3 service.
+
+### R3-13. Forcing out a voter although another one is missing
+**Design, revision 3, 2026-12-28; not built.** Decided by the owner on 2026-12-26: it may lose acknowledged writes, and takes
+two different cluster admins (`specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`). It is a step of a drain: only
+a draining node can be forced out, so its replacements are placed and `I-N3`'s floor of voters holds as always. Gate 1
+(adversary) rejected revision 1; what it found is marked *(G1-n)*, and what it found in revision 2 *(A)* to *(D)*.
+
+**Names.** `D` is the voter to be removed. The other voters are *complete*, *unsure* (they answer and are not complete, R3-3) or
+*silent*. `L` are those that answer, complete or not. `M` are the unsure and the silent ones.
+
+**What can be lost.** A write that was acknowledged before the fences of step 3, and whose copies were on `D` and voters of `M` only.
+
+**An ingress node with an old membership** *(G1-1)*. `D` and a silent voter can be alive, cut off, and take writes by a
+membership in which the two are a majority, for as long as the cut lasts. Fences do not help: no voter of `L` is asked. So
+every answer to a put also names the newest change of voters that the answering voter has in its Raft log, committed or not, read
+after the put is stored: its whole log id, term and index. An ingress node does not count an answer that names a newer one than the
+last entry it had applied when it began the count.
+- *Where it comes from (A).* The log store notes it when it takes the entry, before openraft hears that the entry is stored, and takes it
+  back when the log is truncated (`VoterChanges`). At a start it is read from the log, and from the snapshot before
+  that. A snapshot's membership is committed, so it is kept apart and stays when the log is cut: otherwise a voter that takes back an uncommitted change after a restart
+  would name none at all. Raft's metrics will not do: a voter can have helped to commit a change that they do not show yet.
+- *Why the last applied entry (slice 1).* Revision 3 compared with the entry of the ingress node's membership. A change that a later leader took back would then
+  be newer for ever at a voter that still has it. By the whole log id this cannot go wrong: if a change is committed and not newer than
+  an applied entry, the ingress node has applied it too.
+- *Why it is enough.* Leaving a membership takes a majority of it, or, out of a joint one, a majority of the new half; as one voter
+  changes at a time, that also meets every quorum of the old one. So a counted voter knew of the successor, or had stored the write before
+  that existed. An entry that is truncated later only causes refusals.
+- *What it costs.* A change of voters passes through every shard with a write in flight now and then. The ingress node waits until it has
+  applied what was named, for at most 3 s, and counts again under the same sequence. From then on it never says that the shard kept nothing of the write
+  (`KeyOutOfRange`): voters may have it, and the gateway would write it a second time elsewhere. An entry that changes no voter, as for a new learner, is not
+  named. If a change cannot be committed, because a voter dies in the middle, writes on the shard stop until it is; before, they were acknowledged and did not
+  reach the log.
+
+This is for every write, forced removal or not, and closes the same hole for a voter that comes back after a removal.
+
+**On the shard,** its leader, in order:
+1. *Without loss, if that can be.* R3-9 comes first, each time.
+2. *Only what was shown.* The request names for each shard its other voters that were unsure, and those that were silent. Each
+   voter that is not complete now must be named, and one that was shown as unsure must answer *(G1-6)*: it may have the only
+   copy, and the admins were not told that its answer would be missing. `L` with the leader must be a majority of the voters. Else nothing
+   happens.
+3. *Fences.* The removal goes to the audit log *(G1-8: writes can be lost before the membership changes)*. All of
+   `L` fence `D` (R3-9), and all must.
+4. *Waiting.* The floor will have to pass `W` = max(the clocks of `L`, the highest `F + lag` they have applied, both as they were at the fences) + 20 s
+   *(G1-7: so far ahead of its clock may a voter accept a sequence, R3-3)* + 5 s (the skew assumed between clocks, `A-NG18`). Until a majority of the
+   clocks is `lag` past `W`, rounds go on in which **`D` and the silent voters are excused**: a round counts if all voters that are not excused have
+   answered. They ask for the usual promise (clocks − `lag`), never for `W` itself: that would refuse everybody's new writes. They
+   bring everything into the log that `L` holds, and **propose no floor** *(C)*. Up to here nothing is lost, and giving up costs nothing.
+5. *The floor.* `D` is asked once more to seal itself. If it answers, this ends, and the removal without loss goes on. The request is
+   confirmed once more with the control plane. Then one floor is proposed, at or above `W`, from a last excused round. From here on what only `D` or `M` had
+   never enters the log.
+6. *The membership* changes, if it is still the one that was asked.
+
+**How long.** 35 s, and the spread between the clocks of `L`, and up to 5 s for the last round. If that spread is more than 20 s the removal is refused and names the
+node whose clock is off. New writes go on meanwhile if they went on before. Reads, barriers and deletes that were refused before stay refused until the end.
+
+**The excuse belongs to the removal.** It holds from step 3 until the removal has ended, one way or the other, on this leader. It
+covers the recovery round that a new leader needs before it may do anything *(G1-2)*: with `{1 dead, 2, 3 unsure, 4}` that round
+never has its three complete voters, so without the excuse nothing would begin. A removal asks for rounds by itself, so an idle shard
+runs them too. **An excused round is kept apart** *(B)*: no barrier from outside may pass on it, it makes no loss good, it does not count for the cut of a
+split, and a term that was recovered by one counts as not recovered as soon as the removal ends. A new leader begins at step 1, by the request in the control plane.
+
+**Why the floor has to move first.** A voter of `M` can come back. If it still had a write that the shard has given up, a later round
+would put it into the log. A newer PUT of the name would win over it, but a DELETE, a flush, a rename or a conditional create would be undone:
+those leave no time behind to compare with. A lost write must stay lost.
+
+**Why no more is lost.** Let `s` be acknowledged with a **complete** voter `v` of `L` among its copies. `v` stored it before it promised (R3-2), so its
+answer held `s`, or `s` is in the log. An unsure voter's answer has what it still has. After the fences no acknowledgement counts `D`
+if a voter of `L` is in it. `L` is a majority, so by the current membership one always is, and by an older one the rule above ends it.
+
+**After it** *(G1-10)*:
+
+| Voters | After 1 is forced out |
+|---|---|
+| `{1 dead, 2, 3 unsure, 4}`, `a = 2` | takes writes and answers barriers. All three answer, so 3 becomes complete |
+| five, two dead | takes writes; the second goes by R3-9 |
+| five, two dead, one unsure | takes writes; barriers and recovery wait until the second is forced out too, by a request of its own |
+| `{1 dead, 2, 3 silent, 4}` | refused: no majority. Raft itself cannot change such a group, and this is no way around that |
+
+**On the control plane:**
+- Both calls, *propose* and *answer*, are taken **at the leader of the control plane only, from the caller's own certificate** *(G1-4)*: a
+  cluster admin's (`OU=admin` and a name, `roles::admin_person`, as for `I-K22`). Neither is a command that another node may forward
+  (`forwardable`), so no node can speak for a person. Another node answers who leads. Without TLS: refused.
+- `ProposeForcedRemoval { node, reason, admin, at, shards }`. The state machine gives it its number when it applies it *(D: a proposer
+  who chose the number could let a request end and use it again for a larger loss)*. The leader asks every node, and the leader of each shard that lists `D`
+  answers which of its other voters are unsure and which are silent. Shards that need no force are left out. A shard without a leader is listed as one that
+  **cannot be helped** *(G1-3)*, shown, and left alone; it does not stop the others. Refused: a node that does not drain, and a request
+  that would help no shard.
+- `AnswerForcedRemoval { id, admin, approve, at }`. The state machine refuses the proposer's own name, and compares there, when the
+  entry is applied. The state of the shards is asked for once more before it: if one lacks more than was shown, the answer is refused and somebody proposes anew.
+- One request for a node, open or approved. An open one ends after an hour, an approved one an hour after its approval. The leader stamps `at` with
+  its own clock. Whether one still holds is asked of the control plane as confirmed now, by its leader's clock: before step 3 and again
+  in step 5.
+- Cancelling the drain ends the request. It does not bring back what the floor has already ruled out, and says so.
+- While a request is open or approved, the drain is not given up for taking too long (`KISEKI_DRAIN_TIMEOUT_SECS`) *(G1-9)*.
+
+**In the drain driver** *(G1-5)*: a shard with an approved request tries that removal before any other step. A step that fails does not
+keep the next one from being tried. Forced removals of several shards run beside each other, at most 16 on a node, because each takes most of a
+minute.
+
+**Audited before the effect** (`I-A7`): the proposal; the approval or refusal; for each shard the removal, before step 3, with both
+admins, the reason, and the voters that were unsure or silent; afterwards its result. The admin web page shows requests and takes none: it
+knows one shared token and no persons.
+
+**Limits.**
+- A drain needs other nodes that do not drain, as many as a chunk has copies (`I-N4`): 3 with 3 to 5 nodes, 6 from 6 nodes on. In a cluster of
+  exactly 3 or 6 a node has to be added first.
+- The control plane's own group keeps the seat of a dead node
+  (`specs/escalations/2026-12-28-an-evicted-node-keeps-its-seat-in-the-control-plane.md`).
+- Clocks are trusted as everywhere in this section: a sequence that is only on `D` and a silent voter was admitted by their clocks.
+- When a voter of `M` comes back, the alarm for intents that the floor passed unseen goes off for what was lost. That is what it is for.
+
+**Slices.** (1) What a put's answer names, for every write. *Built 2026-12-28; the others are not.* (2) The removal on the shard. (3) The request, the two calls, the driver, the audit, the command line.
+Tests that come first: an ingress node with an old membership, cut off together with a silent voter; a barrier that waits during an
+excused recovery; `D` coming back during the wait; a DELETE that a returning voter must not undo.
 
 ### Slices
 0: a sequence is used once. A: `F`, `S`, promise, round, prune, ingress rules. B: multipart

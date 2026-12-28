@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use futures::TryStreamExt;
 use kiseki_common::ids::{ChunkId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::inline_store::derive_inline_key;
+use kiseki_raft::VoterChanges;
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::storage::{EntryResponder, RaftStateMachine, Snapshot};
 use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder, StoredMembership};
@@ -337,7 +338,7 @@ pub struct ShardSmInner {
     pub(crate) watermarks: ConsumerWatermarks,
     pub(crate) shard_id: ShardId,
     pub(crate) tenant_id: OrgId,
-    last_applied_log: Option<LogIdOf<C>>,
+    pub(crate) last_applied_log: Option<LogIdOf<C>>,
     last_membership: StoredMembershipOf<C>,
     /// Inline content store for small files (ADR-030, I-SF5).
     /// When set, inline payloads are offloaded to this store on apply
@@ -1586,6 +1587,8 @@ pub struct ShardStateMachine {
     /// Where the latest snapshot is persisted (#372). `None` for an
     /// in-memory shard, whose log does not outlive the process either.
     snapshot_path: Option<Arc<std::path::PathBuf>>,
+    /// Told of the membership that a snapshot brings.
+    voter_changes: VoterChanges<C>,
 }
 
 impl ShardStateMachine {
@@ -1593,6 +1596,7 @@ impl ShardStateMachine {
         Self {
             inner,
             snapshot_path: None,
+            voter_changes: VoterChanges::default(),
         }
     }
 
@@ -1601,6 +1605,13 @@ impl ShardStateMachine {
     #[must_use]
     pub(crate) fn with_snapshot_path(mut self, path: std::path::PathBuf) -> Self {
         self.snapshot_path = Some(Arc::new(path));
+        self
+    }
+
+    /// The voter changes that this shard's Raft log notes.
+    #[must_use]
+    pub(crate) fn with_voter_changes(mut self, changes: VoterChanges<C>) -> Self {
+        self.voter_changes = changes;
         self
     }
 }
@@ -1810,6 +1821,9 @@ impl RaftStateMachine<C> for ShardStateMachine {
         }
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
+        if let Some(id) = *meta.last_membership.log_id() {
+            self.voter_changes.installed(id);
+        }
         Ok(())
     }
 
@@ -2902,9 +2916,13 @@ mod tests {
         let mut from = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(from)));
         let snapshot = from.build_snapshot().await.unwrap();
         let to = Arc::new(parking_lot::Mutex::new(fresh_inner()));
-        let mut machine = ShardStateMachine::new(Arc::clone(&to));
+        let changes = VoterChanges::default();
+        let mut machine =
+            ShardStateMachine::new(Arc::clone(&to)).with_voter_changes(changes.clone());
         let installed = machine.install_snapshot(&snapshot.meta, snapshot.snapshot);
         installed.await.unwrap();
+        let voters_of = changes.newest().map(|id| id.index);
+        assert_eq!(voters_of, Some(1), "R3-13: it names the voters it got");
         let mut to = to.lock();
         assert_eq!(to.settled, settled);
         assert_eq!(to.take_passed(), None, "not known after a snapshot");
