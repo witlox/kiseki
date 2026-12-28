@@ -7,6 +7,10 @@
   3. `policy_says`: a statement that denies wins, and one has to allow.
   4. `right_granted`: list, everything above, and the policy have to allow, unless the
      right is the admin's by office.
+
+  It is the decision that `I-Acc2` (what is read), `I-Acc3` (what is changed) and
+  `I-Acc5` (what is refused) say has to be asked. That it is asked, and of what, is not
+  shown here: `BridgeRightsKernel` has it as hypotheses.
 -/
 module
 prelude

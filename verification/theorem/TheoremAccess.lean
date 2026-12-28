@@ -125,6 +125,8 @@ inductive Ask where
   /-- New content. `fresh` if it was judged as a new object. `inherit` is the
       list that a new object gets. -/
   | put (fresh : Bool) (inherit : List Entry)
+  /-- A name for an object that never had one. `inherit` as above. -/
+  | name (inherit : List Entry)
   /-- A new list. -/
   | set (l : List Entry)
 
@@ -160,6 +162,8 @@ structure AccExec where
   /-- The keys above a key, the nearest first. They are part of its name, so no
       state is needed to tell them. -/
   above : Key → List Key
+  /-- The name of the topmost directory, which is in no other. -/
+  root : Key
   /-- Whether the version that a write made is a directory. -/
   isDir : Nat → Bool
   /-- The rights of a key's namespace at a step. -/
@@ -206,6 +210,11 @@ def AccExec.through (X : AccExec) (σ : State) (gx : Target × Right) : List Tar
 /-- The nearest directory above a key, or its namespace. -/
 def AccExec.dir (X : AccExec) (σ : State) (k : Key) : Target := (X.dirs σ k).head?
 
+/-- The directory that a key is in, by its name alone: nobody need have made it. A
+    policy knows names and no state, so this is what it is asked about whoever wants
+    to see the entries there. -/
+def AccExec.folder (X : AccExec) (k : Key) : Key := (X.above k).head?.getD X.root
+
 /-- The right that the tenant's admin has by office, and the only one
     (`I-Acc10`). Neither lists nor a policy take it away. -/
 def byOffice (i : Option Ident) (x : Right) : Bool :=
@@ -224,13 +233,16 @@ def AccExec.may (X : AccExec) (i : Option Ident) (k : Key) (R : List (Target × 
     (σ : State) (N : NsRights) : Bool :=
   X.listsAllow i R σ N && R.all fun gx => byOffice i gx.2 || N.allows i k gx.2
 
-/-- D17. What a change needs, given what it asks and what is there. -/
+/-- D17. What a change needs, given what it asks and what is there. Who gives a name to
+    an object that had none decides who may reach it, so that needs the right to change
+    rights on what is not there yet: nobody has that but by office (`I-Acc10`). -/
 def AccExec.need (X : AccExec) (σ : State) (d : Delta) : List (Target × Right) :=
   if d.tomb then [(some d.key, .delete)]
   else
     match X.ask d with
     | .put fresh _ =>
         if fresh && (σ d.key).isNone then [(X.dir σ d.key, .add)] else [(some d.key, .write)]
+    | .name _ => if (σ d.key).isNone then [(some d.key, .rights)] else [(some d.key, .write)]
     | .set _ => [(some d.key, .rights)]
 
 /-- A directory is put on a name that has something below it. That decides who
@@ -318,7 +330,7 @@ def AccExec.changesJudged (X : AccExec)
 def AccExec.mayKnow (X : AccExec)
     (D : Option Ident → Key → List (Target × Right) → State → NsRights → Bool)
     (i : Option Ident) (a : Key) (σ : State) (N : NsRights) : Bool :=
-  D i a [(some a, .read)] σ N || D i a [(X.dir σ a, .list)] σ N ||
+  D i a [(some a, .read)] σ N || D i (X.folder a) [(X.dir σ a, .list)] σ N ||
     ((match σ a with | some d => X.isDir d.idem | none => false) &&
       D i a [(some a, .pass)] σ N)
 
@@ -343,6 +355,8 @@ def Ask.after (a : Ask) (before : Option (List Entry)) : List Entry :=
   | .set l, _ => l
   | .put _ _, some l => l
   | .put _ l, none => l
+  | .name _, some l => l
+  | .name l, none => l
 
 def AccExec.listsKept (X : AccExec) : Prop :=
   ∀ t s i d, ((X.E.sys t).shards s).log[i]? = some d → d.tomb = false →

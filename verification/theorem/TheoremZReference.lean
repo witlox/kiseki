@@ -102,6 +102,7 @@ def layerW : AccExec where
   ask := fun _ => .put true listW
   listOf := fun _ => listW
   above := fun k => if k = kW then [kU] else []
+  root := kU
   isDir := fun _ => false
   ns := fun _ _ => nsW
   refusals := fun t => if t = 3 then refusedW else []

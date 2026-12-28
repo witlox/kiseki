@@ -21,7 +21,7 @@ def I_Acc1 (X : AccExec) : Prop :=
 def I_Acc2 (X : AccExec) : Prop :=
   X.readsJudged X.decide
 
-/-- **I-Acc3**: No write, creation, removal, rename or change of rights is acknowledged or enters an intent set or a log unless its requester had the right to it, judged at a prefix of each shard concerned that covers every change to the object and the directories above it that was acknowledged before the request began, and by the namespace's list and policy. The judgement is taken after the request's content has arrived. Whoever puts a directory on a name that has something below it needs the right to change rights above it, too, judged at a prefix that covers every acknowledged change to what is below. A file or directory without a name is not made. -/
+/-- **I-Acc3**: No write, creation, removal, rename or change of rights is acknowledged or enters an intent set or a log unless its requester had the right to it, judged at a prefix of each shard concerned that covers every change to the object and the directories above it that was acknowledged before the request began, and by the namespace's list and policy. The judgement is taken after the request's content has arrived. Whoever puts a directory on a name that has something below it needs the right to change rights above it, too, judged at a prefix that covers every acknowledged change to what is below; a server of one node keeps no lists of files and directories, so there a directory changes nobody's rights and nobody is asked. A file or directory without a name is not made. -/
 def I_Acc3 (X : AccExec) : Prop :=
   X.changesJudged X.decide
 
