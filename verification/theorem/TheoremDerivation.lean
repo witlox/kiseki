@@ -134,7 +134,7 @@ theorem clause_I (hL5 : I_L5 E) (hC2 : I_C2 E) (hC2b : I_C2b E) (hV4 : I_V4 E)
     of `E_sec` (`theorem.md` §4 (A)). -/
 theorem recorded_all (hNG23 : I_NG23 E) (hA6 : I_A6 E) (hT4c : I_T4c E)
     (hD2 : I_D2 E) (hN6 : I_N6 E) (hWA8 : I_WA8 E) (hA7 : I_A7 E) :
-    ∀ t, ∀ e ∈ E.eventsAt t, e.cls.late = false → InAudit (E.sys (t + 1)).audit e := by
+    ∀ t, ∀ e ∈ E.eventsAt t, e.cls.late = false → InAudit E.cfg.nodeOf (E.sys (t + 1)).audit e := by
   intro t e he hw
   cases hc : e.cls with
   | dataPlane => exact absurd hw (by rw [hc]; decide)
@@ -152,35 +152,38 @@ theorem recorded_all (hNG23 : I_NG23 E) (hA6 : I_A6 E) (hT4c : I_T4c E)
 
 /-- An append-only audit log turns route (a) by the next step into the
     windowed form: a windowed class may always be recorded at once. -/
-theorem windowed_of_recorded {c : Cls} (hA1 : I_A1 E) (h : Recorded E c) :
+theorem windowed_of_recorded {c : Cls} (hA1 : I_A1 E) (hA8 : I_A8 E) (h : Recorded E c) :
     WindowedRecorded E c :=
-  fun t₀ t ht e he hc _ =>
-    Or.inl (Or.inl ((mono_prefix (fun u => (E.sys u).audit) (fun u => (hA1 u).1)
-      (t₀ + 1) t ht).subset (h t₀ e he hc)))
+  fun t₀ _ ht e he hc _ hin =>
+    Or.inl (Or.inl (kept_along (fun u => (hA1 u).1) hA8.1 ht (h t₀ e he hc) (single_kept hin)))
 
-theorem clause_A (hA1 : I_A1 E) (hA2 : I_A2 E) (hNG7 : I_NG7 E) (hNG23 : I_NG23 E)
+/-- What the audit log says of `e` stays until the horizon passes `e`. -/
+theorem inAudit_kept (hA1 : I_A1 E) (hA8 : I_A8 E) {t t' : Nat} (h : t ≤ t') {e : Event}
+    (hin : E.inHorizon e t') (he : InAudit E.cfg.nodeOf (E.sys t).audit e) :
+    InAudit E.cfg.nodeOf (E.sys t').audit e := by
+  rcases he with h1 | ⟨fr, to, n, hm, hfr, hto, hn⟩
+  · exact Or.inl (kept_along (fun u => (hA1 u).1) hA8.1 h h1 (single_kept hin))
+  · refine Or.inr ⟨fr, to, n, kept_along (fun u => (hA1 u).1) hA8.1 h hm ?_, hfr, hto, hn⟩
+    simp only [Record.past, decide_eq_false_iff_not]
+    exact Nat.not_le.2 (Nat.lt_of_le_of_lt hin hto)
+
+theorem clause_A (hA1 : I_A1 E) (hA8 : I_A8 E) (hA2 : I_A2 E) (hNG7 : I_NG7 E) (hNG23 : I_NG23 E)
     (hA6 : I_A6 E) (hT4c : I_T4c E) (hD2 : I_D2 E) (hN6 : I_N6 E) (hWA8 : I_WA8 E)
     (hA7 : I_A7 E) : A E := by
-  have hrec : ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, E.due e t →
-      InAudit (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e := by
-    intro t₀ t h e he hdue
+  have hrec : ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, E.due e t → E.inHorizon e t →
+      InAudit E.cfg.nodeOf (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e := by
+    intro t₀ t h e he hdue hin
     cases hw : e.cls.late with
     | false =>
-      have hs := (mono_prefix (fun u => (E.sys u).audit) (fun u => (hA1 u).1) (t₀ + 1) t h).subset
-      exact Or.inl (match recorded_all hNG23 hA6 hT4c hD2 hN6 hWA8 hA7 t₀ e he hw with
-        | .inl h1 => .inl (hs h1)
-        | .inr ⟨fr, to, n, hm, h2⟩ => .inr ⟨fr, to, n, hs hm, h2⟩)
+      exact Or.inl (inAudit_kept hA1 hA8 h hin
+        (recorded_all hNG23 hA6 hT4c hD2 hN6 hWA8 hA7 t₀ e he hw))
     | true =>
-      have hb : e.time + E.cfg.aggWindow ≤ (E.sys t).now := by
-        rcases hdue with h0 | h0
-        · exact absurd (hw.symm.trans h0) (by decide)
-        · exact h0
       cases hc : e.cls with
       | dataPlane =>
-        rcases hNG7 t₀ t h e he hc hb with h1 | h1
+        rcases hNG7.1 t₀ t h e he hc hdue hin with h1 | h1
         · exact Or.inl (Or.inl h1)
         · exact Or.inr h1
-      | replicationBlocked => exact hA7.2.2.2.2 t₀ t h e he hc hb
+      | replicationBlocked => exact hA7.2.2.2.2 t₀ t h e he hc hdue hin
       | lease => exact absurd hw (by rw [hc]; decide)
       | keyLifecycle => exact absurd hw (by rw [hc]; decide)
       | tuning => exact absurd hw (by rw [hc]; decide)
@@ -191,12 +194,12 @@ theorem clause_A (hA1 : I_A1 E) (hA2 : I_A2 E) (hNG7 : I_NG7 E) (hNG23 : I_NG23 
       | policy => exact absurd hw (by rw [hc]; decide)
       | adminAccess => exact absurd hw (by rw [hc]; decide)
       | topology => exact absurd hw (by rw [hc]; decide)
-  refine ⟨fun t₀ t h e he hd => ?_, hA1, fun t₀ t h e he hd => ?_⟩
-  · rcases hrec t₀ t h e he hd with (h1 | h1) | h1
+  refine ⟨fun t₀ t h e he hd hin => ?_, hA1, hA8, hNG7.2.1, hNG7.2.2, fun t₀ t h e he hd hin => ?_⟩
+  · rcases hrec t₀ t h e he hd hin with (h1 | h1) | h1
     · exact Or.inl (Or.inl h1)
     · exact Or.inl (Or.inr (Or.inl h1))
     · exact Or.inr h1
-  · rcases hrec t₀ t h e he hd with (h1 | ⟨fr, to, n, hm, h2⟩) |
+  · rcases hrec t₀ t h e he hd hin with (h1 | ⟨fr, to, n, hm, h2⟩) |
         ⟨hw, hcr, fr, to, hm, h2⟩
     · exact Or.inl (Or.inl (hA2.1 _ _ _ h1 rfl))
     · exact Or.inl (Or.inr (Or.inl ⟨fr, to, n, hA2.1 _ _ _ hm rfl, h2⟩))
@@ -230,6 +233,7 @@ structure SafetyLemmas (E : Exec) : Prop where
   V5 : I_V5 E
   L4 : I_L4 E
   A1 : I_A1 E
+  A8 : I_A8 E
   A2 : I_A2 E
   NG7 : I_NG7 E
   NG23 : I_NG23 E
@@ -248,6 +252,6 @@ theorem safety_from_lemmas (h : SafetyLemmas E) : SafetyTODRIA E :=
     clause_D h.CS1 h.L2 h.L3 h.L5 h.C2 h.V4 h.K6 h.N3 h.L15 h.K21,
     clause_R h.V2 h.V3 h.CS1 h.CS2 h.K9 h.L3 h.V5,
     clause_I h.L5 h.C2 h.C2b h.V4 h.L4,
-    clause_A h.A1 h.A2 h.NG7 h.NG23 h.A6 h.T4c h.D2 h.N6 h.WA8 h.A7⟩
+    clause_A h.A1 h.A8 h.A2 h.NG7 h.NG23 h.A6 h.T4c h.D2 h.N6 h.WA8 h.A7⟩
 
 end Kiseki.Theorem

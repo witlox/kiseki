@@ -21008,3 +21008,82 @@ Adversary review of slice 3 (read only; no way found for one person to force a r
 | Low: two inner spaces made another person | any space is as good as another |
 | Low: every failure was recorded as "outcome unconfirmed" | "nothing was given up", except for the one that may have lost writes |
 | Low: statements about the second look, TLS for the list, and how long it takes | corrected |
+
+*Merged as #656 (slices 2 and 3), 2026-12-28.* Full scenario run 52301261097 on the final commit: 460 of 460, and 55 of 55 slow tests. Run locally, 52 of 53 slow tests of `kiseki-raft`, `kiseki-log` and
+`kiseki-server` passed. The one that failed, `ack_gate_engages_on_a_real_shard_and_only_that_shard`, was wrong itself: it gave its writes a time in 1970, and a shard takes no write from before its settled floor, which
+follows the clock every 5 s. It now takes its sequences from the clock. `I-N3`'s mutant was killed again by its scenario.
+
+## I-NG7, slice S1: what (A) says of records that grow old, or cannot be stored (G48, 2026-12-28)
+
+Analyst and Lean, spec only; no code. The owner's decisions are those of 2026-12-26 above.
+
+- *New in the theorem:* a horizon for each tenant, event class and node (D13c). (A) is owed from it on. `A_retention` says when it may advance and when a record may leave, `A_reads` which
+  reads are always recorded. Nothing of a windowed or deferred class is owed while a node cannot reach the audit log.
+- *New safety lemma `I-A8`:* when a record may leave the audit log. **The gate reads 28 ENFORCED, 20 WIRED, 4 UNBUILT of 52**; the built ones are the same 48. It is its own lemma
+  and not a part of I-A1, because each fails alone: a log can lose nothing but what is past the horizon while the horizon runs too far.
+- *`I-A1`* allows a record to go only if the horizon passed it. *`I-NG7`* is written anew: every surface, what is recorded always, the switch for reads, the identity, no names.
+- *In Lean:* the reference system removes records. The witness execution removes one for its age, that its pipeline has, and one that is not old, for want of room; a second one reads where reads are switched on. All derivations hold.
+- *ADR-009, amendment of 2026-12-28:* two places for records, segments and cursors, the limits, the room, when a record goes, the hold, the pipeline, and the record that comes first in backpressure mode.
+
+Adversary's review of the first version (read only): 6 High, 6 Medium, 2 Low. All but the last are fixed.
+
+| Finding | What became of it |
+|---|---|
+| High: the horizon could pass a record before it was owed: no record, no gap | it stays `δ_A` behind the clock, and does not move while the node cannot hand records over |
+| High: "the pipeline has it" was also true if it had a gap record, or if the event was still in the shard's log | it has this very record when that leaves, and keeps what it has |
+| High: one horizon for all nodes, but limits for each node: one full node let the others lose theirs | a horizon for each node; "full" is for a tenant on a node |
+| High: a cut longer than `δ_A` broke the clause whatever the system did | not owed while the node is away, nor for `δ_A` after it |
+| High: a record on one disk is not "never lost", which D29b promises to a tenant in backpressure mode | its record is in the audit log before the answer |
+| High: a segment for all tenants: one tenant's hold or dead receiver kept everybody's and filled the ceiling | a segment and a chain for each tenant, and a room that no tenant can fill |
+| Medium: an admin could shorten the retention, and so remove the record of what they did | a floor, and a shorter one counts for later records only |
+| Medium: a hold was asked when the horizon moved, not when a record left | asked at both; the text says what a hold covers |
+| Medium: which hold was not said; ADR-010's is on every HIPAA namespace for six years | a hold of its own; it wins over the limits and not over the ceiling |
+| Medium: the log could say that more was removed than was | it says exactly where the horizon is |
+| Medium: the switch for reads was not in the clause | it is state, and to turn it is recorded |
+| Medium: a pipeline could not be set up later | it is state, and is asked when a record leaves |
+| Low: texts that still said the old | corrected |
+| Low: a shard's gap record never leaves | accepted, and said in G48 |
+
+A second adversary's review of the second version: 4 High, 8 Medium, 2 Low. The Lean of the first three was changed, the rest is text and design.
+
+| Finding | What became of it |
+|---|---|
+| High: "away", a hold, a pipeline and the switch were free state; a system without any record could meet the clause | each changes only by a step of its own, and all but "away" are recorded |
+| High: a tenant without room made the node "away": nothing was owed to the others there, and nothing could expire, so the room was never freed | two causes, two steps; no room is for one tenant and excuses nothing else |
+| High: the refusal of an operation that cannot be recorded had to be recorded | it is the one refusal outside `E_sec`; it is counted |
+| High: a tenant with a hold could fill the ceiling, and others with little there got no place | a tenant gets a place while it has less than what is free |
+| Medium: the witness did not show the removal for want of room, nor a read under the switch | it does |
+| Medium: the log could also hold a marker that says too much | excluded |
+| Medium: the formula did not say when a deferred class is owed | it does |
+| Medium: a node that never comes back owed nothing for ever, and its records stayed for ever | taken out of the cluster, it leaves a gap and its records age; that absences have no bound is said |
+| Medium: nothing was said of the other classes at the ceiling | the act is refused, with an alert at half |
+| Medium: in backpressure mode an effect could be seen and its record be lost | the record comes before the effect |
+| Medium: whose clock a horizon is in | the node's record time, which never goes back |
+| Medium: a hold between horizon and deletion; no floor for the share; an object for each operation in backpressure mode | one command; 0.1%; the group keeps those records until a segment has them |
+| Low: three stale figures | corrected |
+| Low: a tenant learns from its horizon that there was no room | accepted, and said in the ADR |
+
+The same reviewer looked at those fixes: they hold, but for four new High findings and five Medium. All were taken up.
+
+| Finding | What became of it |
+|---|---|
+| High: that the record comes first in backpressure mode was not in the Lean, and the formula asked for another record | a line of its own in (A), `A_first`, a conjunct of `I_NG7`; the second witness has such a tenant |
+| High: one tenant's hold pushed the other tenants' records out | what a hold or a receiver that is away keeps does not count towards the 1% |
+| High: a full audit group refused what would free it, and refused it to everybody | room for each tenant there too, and a tenth for what must always be possible |
+| High: the group kept records of operations taken on without a bound | 64 MiB, shared by the same rule; beyond it the operation is refused |
+| Medium: "away" was free at the start | never ahead of the clock |
+| Medium: "less than what is free" halves the room for each tenant that comes later | said; a tenth is for records that nothing keeps, and a tenant first lets its own oldest go |
+| Medium: "free" was not defined for a shared disk and for copies | one ceiling for each physical disk, each copy counted where it is |
+| Medium: a node that started with its clock ahead had records that could not leave for years | the group refuses a time ahead of its own; the node stamps again |
+| Medium: a refusal by rights and one for want of a record had no order | taken on first, judged after |
+
+*Changed after these reviews, and not in them* (architect; it goes into the review of slices S2 and S3): the group keeps a list of segments with their hashes, not the end of a chain. With a chain nothing could be removed at
+its beginning without a list anyway, and a month of ten-second segments is 260,000 for each tenant and node. The node merges sixteen of a size into one of the next, so the list stays at about a hundred. A record's number goes on over a
+restart of the node.
+
+*Analyst's and architect's defaults (the owner may reverse any):* strict = backpressure mode or a HIPAA tag; **a tenant in backpressure mode waits for its record, also when it reads**; the lower bounds
+(90 days, 1 day, 0.1%); a lower limit counts for later records; the tenant with the most records on a node gives way first, and a tenant gets a place while it has less there than is free; an act of another class that has no room for its record is refused; the hold on audit records and who sets it; the horizon moves before the bytes go;
+a pipeline may get a record twice and never not at all; changes of attributes are recorded always; the identity in a record is sealed under the tenant's key and is gone after a crypto-shred, the rest is not.
+
+*Slices as they are now.* S2: record, segment, spool, writer, the reserved tenant and its refusals. S3: cursors, gap, close. S4: emission, one protocol after the other, with the switch. S5: query, pipeline, hold, removal.
+S6: the scenario on three servers.

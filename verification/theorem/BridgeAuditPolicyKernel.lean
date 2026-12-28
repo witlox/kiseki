@@ -99,8 +99,9 @@ theorem bridge_I_A1_append_only (E : Exec)
     (hstep : ∀ t, ∃ s : SeqStore, (E.sys t).audit = s.abs ∧ s.tip < u64Max ∧
       ((E.sys (t + 1)).audit = s.abs ∨
         ∃ next r, SatisfiesIA1NextSeq s.tip next ∧ (E.sys (t + 1)).audit = (s.write next r).abs)) :
-    ∀ t, (E.sys t).audit <+: (E.sys (t + 1)).audit := by
+    ∀ t, Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit := by
   intro t
+  refine kept_of_prefix ?_
   obtain ⟨s, hs, hlt, hnext⟩ := hstep t
   rcases hnext with h | ⟨next, r, hk, h⟩
   · rw [hs, h]

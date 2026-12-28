@@ -1,6 +1,6 @@
 # Formal Verification (Lean 4)
 
-Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **27 Anneal units** prove per-function contracts of **176 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 44 modules) **derives all eight safety clauses**, (N) and (Z) included, **from 51 lemma hypotheses** and proves them satisfiable and non-vacuous (**23 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **83 replayed bridge theorems** connect all ten protocol modules, and ten Anneal units, to those lemmas. **164 of the 231 invariants** in `specs/invariants.md` are claimed by a gated row, and 188 are named by some `.lean` file.
+Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **27 Anneal units** prove per-function contracts of **176 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 44 modules) **derives all eight safety clauses**, (N) and (Z) included, **from 52 lemma hypotheses** and proves them satisfiable and non-vacuous (**23 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **83 replayed bridge theorems** connect all ten protocol modules, and ten Anneal units, to those lemmas. **164 of the 232 invariants** in `specs/invariants.md` are claimed by a gated row, and 188 are named by some `.lean` file.
 
 Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, property-based tests, Cucumber BDD scenarios, and multi-node fault injection) exercises runtime behavior across sampled executions, an Anneal proof covers **every** legal input and caller-memory layout of the function it targets — with **zero code duplication** (`0` `.rs` files in `verification/`). A protocol module covers every interleaving **of its model**, and nothing connects the model to the shipped code.
 
@@ -8,7 +8,7 @@ Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, proper
 
 [The Correctness Theorem](theorem.md) states what Kiseki must guarantee: clauses (T), (O), (D), (R), (I), (N), (A) and progress (P), under the failure model Ax-F. **The safety half of the theorem is mechanized** (its §8). `verification/theorem/` states the model, the failure model and every §4 line in Lean. It proves:
 
-- **The derivation.** 51 safety lemmas imply T∧O∧D∧R∧I∧N∧A∧Z, plus (A)'s `π_adm` line, for every execution (`kiseki_safety`).
+- **The derivation.** 52 safety lemmas imply T∧O∧D∧R∧I∧N∧A∧Z, plus (A)'s `π_adm` line, for every execution (`kiseki_safety`).
 - **Satisfiability.** Some execution in F meets every lemma (`reference_satisfies_all`).
 - **Non-vacuity.** That execution acks, reads, prunes with an audit gap, pins, splits and crypto-shreds, and an outsider sees a sealed payload it cannot tell apart from another (`witness`, `n_witness`).
 
@@ -19,7 +19,7 @@ Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, proper
   - All ten modules are connected to the theorem: a bridge in `verification/theorem/` maps each module's model into the abstract one and proves an abstract lemma from the module's own theorems. Most bridges are conditional on hypotheses they state.
   - A module claims only the invariants its theorems support.
   - A bridge that contradicts the spec produces a spec finding (`specs/theorem-gaps.md`), never a weaker proof.
-- **"164 of 231"** counts invariants whose ID a gated README row claims. 188 of 231 (2026-12-28) are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
+- **"164 of 232"** counts invariants whose ID a gated README row claims. 188 of 232 (2026-12-28) are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
 
 Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced** is recorded in `specs/escalations/` and `specs/architecture/enforcement-map.md`, not here.
 
@@ -53,7 +53,7 @@ Kiseki's formal verification suite operates at three layers:
    - **Absence of panics and UB (`WellFormed`)**: no division-by-zero faults, out-of-bounds accesses, misaligned pointer dereferences, or uninitialized reads occur for any valid input. **The trap-checked build is not the proven MIR.** Every receipt records `"overflow_checks": false` and `"panic": "unwind"`. Every workspace profile builds with `overflow-checks = true`, and release also uses `panic = "abort"` (`Cargo.toml`). So no shipped build is the MIR that was proven. What still carries over: where a contract pins an operation's result exactly (for example `endOff = off + len` in `SatisfiesEndSaturating`), a wrapped result would falsify the post, so that operation cannot wrap, and the checked build cannot trap there. Operations whose results no contract pins rest on the hand audit of 2026-12-11, which covered the 21 kernels of that date. Functions appended since were not part of it. See D37 in `specs/implementation/enforcement-parity.md`.
    - **Exact relational postconditions (`Behavior` & `SatisfiesPost`)**: Return values and mutated `CallerMemory` allocations satisfy declarative specifications authored directly from `specs/invariants.md` and Kiseki's ADRs.
 2. **Mechanized distributed protocol & crash-recovery proofs (`verification/protocols/`)**: 10 Lean 4 modules (plus an `AllProtocols` aggregator) whose **81 replayed theorems** (`verify.sh` `REPLAY_DECLS`) prove properties of abstract models — decoupled ack and durability, out-of-order refcount convergence, hydrator compaction-gap handling, shard drain, slab compaction, key/envelope separation, native-gateway semantics, advisory isolation, boot order and composition overlay. All ten are bridged to the theorem's lemmas (`verification/theorem/Bridge*.lean`). The models are not bound to production code.
-3. **The mechanized theorem (`verification/theorem/`)**: the abstract model, the failure model and every clause line of [the theorem](theorem.md) in Lean. `kiseki_safety` derives the safety clauses (T)(O)(D)(R)(I)(N)(A)(Z) from 51 lemma hypotheses, each generated from its `invariants.md` row; `reference_satisfies_all` shows them jointly satisfiable, and the witnesses show them non-vacuous. Progress (P) is stated, not proved. The theorem's §8 lists what is proven, assumed and stated.
+3. **The mechanized theorem (`verification/theorem/`)**: the abstract model, the failure model and every clause line of [the theorem](theorem.md) in Lean. `kiseki_safety` derives the safety clauses (T)(O)(D)(R)(I)(N)(A)(Z) from 52 lemma hypotheses, each generated from its `invariants.md` row; `reference_satisfies_all` shows them jointly satisfiable, and the witnesses show them non-vacuous. Progress (P) is stated, not proved. The theorem's §8 lists what is proven, assumed and stated.
 
 ---
 
@@ -154,12 +154,12 @@ Where pure decision logic lives alongside `serde`-, `tokio`-, or `libc`-dependen
 
 ---
 
-## Coverage: 164 of 231 invariants claimed
+## Coverage: 164 of 232 invariants claimed
 
 `python3 verification/invariant-attribution.py --coverage` computes two figures:
 
-- **164 of 231 invariants are claimed** by a README row, and the attribution gate checks every such claim.
-- **188 of 231 are named** (2026-12-28) by some `.lean` file outside `verification/theorem/`.
+- **164 of 232 invariants are claimed** by a README row, and the attribution gate checks every such claim.
+- **188 of 232 are named** (2026-12-28) by some `.lean` file outside `verification/theorem/`.
 
 Lemma hypotheses are excluded by rule, because naming an ID as a hypothesis assumes the invariant rather than proving it.
 

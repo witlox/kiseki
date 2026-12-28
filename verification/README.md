@@ -7,10 +7,10 @@ This directory contains Kiseki's machine-checked formal verification suite combi
 3. **The mechanized theorem** (`verification/theorem/`, Phase 23 of `specs/implementation/enforcement-parity.md`). It contains:
    - `specs/theorem.md`'s abstract model and failure model;
    - a symbolic security layer for (N);
-   - every §4 line as a Lean definition, 23 of 23. `theorem-sync.py --final` keeps the definitions in step with the spec.
+   - every §4 line as a Lean definition, 32 of 32. `theorem-sync.py --final` keeps the definitions in step with the spec.
 
    **13 theorems are replayed**:
-   - `kiseki_safety`: T∧O∧D∧R∧I∧N∧A∧Z and (A)'s `π_adm` line follow from 51 lemma hypotheses under symbolic Ax-C. Each hypothesis is generated from its `invariants.md` row by `gen_lemmas.py`;
+   - `kiseki_safety`: T∧O∧D∧R∧I∧N∧A∧Z and (A)'s `π_adm` line follow from 52 lemma hypotheses under symbolic Ax-C. Each hypothesis is generated from its `invariants.md` row by `gen_lemmas.py`;
    - `reference_satisfies_all`: some execution in F meets every hypothesis;
    - `safety_from_lemmas` and `n_from_lemmas`: the two halves of the derivation;
    - `reference_satisfies`, `reference_lemmas` and `ref_NLemmas`: satisfiability;
@@ -26,8 +26,8 @@ This directory contains Kiseki's machine-checked formal verification suite combi
 
 **Coverage, re-measured 2026-12-15 after Phase 23c.** `python3 verification/invariant-attribution.py --coverage` gives two figures:
 
-- **164 of the 231 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
-- **188 of 231 are named** (2026-12-28) by some `.lean` file outside `verification/theorem/`. This figure counts docstring mentions too.
+- **164 of the 232 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
+- **188 of 232 are named** (2026-12-28) by some `.lean` file outside `verification/theorem/`. This figure counts docstring mentions too.
 
 Lemma hypotheses in `verification/theorem/` are excluded by rule, because naming an ID there assumes the invariant.
 

@@ -83,12 +83,13 @@ LEMMAS = [
     ((E.sys (t + 1)).shards s).b ≤ ((E.sys (t + 1)).shards s).auditW ∧
     E.cfg.maj (.shard s) ≤ (E.sys (t + 1)).copies (.shard s) ∧
     ((E.sys (t + 1)).shards s).transferable = true"""),
-    ("I-A1", "I_A1", """∀ t, (E.sys t).audit <+: (E.sys (t + 1)).audit ∧
+    ("I-A1", "I_A1", """∀ t, Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit ∧
     E.cfg.maj .audit ≤ (E.sys t).copies .audit"""),
     ("I-A2", "I_A2", """(∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
     r ∈ E.cfg.tenantExport ten recs) ∧
   (∀ ten (recs : List Record) r, r ∈ E.cfg.tenantExport ten recs → r.tenant = ten)"""),
-    ("I-NG7", "I_NG7", """DeferredRecorded E .dataPlane"""),
+    ("I-A8", "I_A8", """A_retention E"""),
+    ("I-NG7", "I_NG7", """DeferredRecorded E .dataPlane ∧ A_reads E ∧ A_first E"""),
     ("I-NG23", "I_NG23", """Recorded E .lease"""),
     ("I-A6", "I_A6", """Recorded E .tuning"""),
     ("I-T4c", "I_T4c", """Recorded E .adminPoolModification"""),
@@ -121,48 +122,41 @@ namespace Kiseki.Theorem
     produces it. -/
 def Recorded (E : Exec) (c : Cls) : Prop :=
   ∀ t, ∀ e ∈ E.eventsAt t, e.cls = c →
-    Record.single e.id e.tenant e.cls ∈ (E.sys (t + 1)).audit
+    Record.single e.id e.tenant e.cls e.time ∈ (E.sys (t + 1)).audit
 
 /-- Routes (a) or (b) of §4 (A): `e` has its own record in `recs`, or an
     aggregate record of its class and tenant whose window contains it. -/
-def InAudit (recs : List Record) (e : Event) : Prop :=
-  Record.single e.id e.tenant e.cls ∈ recs ∨
-  ∃ fr to n, Record.aggregate e.cls e.tenant fr to n ∈ recs ∧
+def InAudit (nd : Nat → Nat) (recs : List Record) (e : Event) : Prop :=
+  Record.single e.id e.tenant e.cls e.time ∈ recs ∨
+  ∃ fr to n, Record.aggregate e.cls e.tenant (nd e.id) fr to n ∈ recs ∧
     fr ≤ e.time ∧ e.time < to ∧ 0 < n
 
 /-- G40b: every event of the windowed class `c` is recorded by route (a)
-    or (b) from `δ_A` after it, or its window, lost to a crash, is named by a
-    gap record — never for a tenant in backpressure mode. -/
+    or (b) from when it is owed until the horizon passes it, or its window, lost
+    to a crash or not taken by `𝒜`, is named by a gap record — never for a
+    tenant in backpressure mode. -/
 def WindowedRecorded (E : Exec) (c : Cls) : Prop :=
   ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, e.cls = c →
-    e.time + E.cfg.aggWindow ≤ (E.sys t).now →
-    InAudit (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e
+    E.due e t → E.inHorizon e t →
+    InAudit E.cfg.nodeOf (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e
 
 /-- G41c (D29b): every event of the deferred class `c` has its own record
-    (route (a)) from `δ_A` after it, or its window, lost to a crash, is
-    named by a gap record — never for a tenant in backpressure mode. No
-    aggregate. -/
+    (route (a)) from when it is owed until the horizon passes it, or its
+    window, lost to a crash or not taken by `𝒜` (G48), is named by a gap
+    record — never for a tenant in backpressure mode. No aggregate. -/
 def DeferredRecorded (E : Exec) (c : Cls) : Prop :=
   ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, e.cls = c →
-    e.time + E.cfg.aggWindow ≤ (E.sys t).now →
-    Record.single e.id e.tenant e.cls ∈ (E.sys t).audit ∨ E.windowLost (E.sys t).audit t₀ t e
+    E.due e t → E.inHorizon e t →
+    Record.single e.id e.tenant e.cls e.time ∈ (E.sys t).audit ∨ E.windowLost (E.sys t).audit t₀ t e
 
-/-- G41c: route (a) by the step after the event, over an audit log that
-    only grows, meets the deferred form: recording at once is always
-    allowed. -/
+/-- G41c: route (a) by the step after the event meets the deferred form:
+    recording at once is always allowed. -/
 theorem deferred_of_recorded {E : Exec} {c : Cls}
-    (hmono : ∀ u, (E.sys u).audit <+: (E.sys (u + 1)).audit) (h : Recorded E c) :
-    DeferredRecorded E c := by
-  intro t₀ t ht e he hc _
-  refine Or.inl ?_
-  have key : ∀ n, (E.sys (t₀ + 1)).audit <+: (E.sys (t₀ + 1 + n)).audit := by
-    intro n
-    induction n with
-    | zero => exact List.prefix_refl _
-    | succ n ih => exact ih.trans (hmono _)
-  obtain ⟨n, hn⟩ : ∃ n, t = t₀ + 1 + n := ⟨t - (t₀ + 1), by omega⟩
-  subst hn
-  exact (key n).subset (h t₀ e he hc)
+    (hkept : ∀ u, Kept E.cfg.nodeOf (E.sys (u + 1)).horizon (E.sys u).audit (E.sys (u + 1)).audit)
+    (hhor : ∀ u ten c x, (E.sys u).horizon ten c x ≤ (E.sys (u + 1)).horizon ten c x)
+    (h : Recorded E c) : DeferredRecorded E c :=
+  fun t₀ _ ht e he hc _ hin =>
+    Or.inl (kept_along hkept hhor ht (h t₀ e he hc) (single_kept hin))
 '''
 
 

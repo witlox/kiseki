@@ -51,7 +51,8 @@ advantage.
 | D10 | Principals `P` | Tenant workloads, tenant admins, the cluster admin, Kiseki processes, and the adversaries of `A-E4` (malicious insider, physical thief, network observer). `keys(P)` — the key material `P` holds, **or may cause to be used on its behalf**: a workload authorized for `t` has `K_t ∈ keys(P)` in this sense, because the gateway decrypts for it (`I-T1`, `I-T4`; §7 G36b) |
 | D11 | Observation `obs_P(E)` | Everything `P` can observe in execution `E`: bytes on any device it can read, traffic on any link it can watch, logs, metrics, admin / advisory / telemetry responses, timing. A **random variable** over the system's coins (nonces, key generation). `obs_P^{≥τ}(E)` — the part observed at or after `τ`. `obs_P^{∖t}(E)` — the part outside `t`'s **client domain**: the processes of workloads authorized for `t` and the compute nodes they run on, including the client library's cache there (`I-CC2`, §7 G36b) |
 | D12 | Tenant-equivalence `E ≈_t E'` | `E` and `E'` differ only in tenant `t`'s plaintexts, and agree on (a) the length of every plaintext — of every chunk, which under content-defined chunking is a function of content, not only of total length, and of every delta payload (names, attributes, inline data; `I-L7`), which `I-T1` declassifies except where `I-K14` padding applies (§7 G36a); (b) for tenants that opt in to cross-tenant dedup, the chunk ID `H(p)` of each chunk `p`, which lets anyone who sees chunk IDs confirm a candidate plaintext and subsumes equality with another tenant's; (c) for every other tenant (the default, §7 G37), which of `t`'s own chunks are equal — the per-tenant keyed ID still deduplicates within the tenant; (d) which of `t`'s object names are equal that are bound in one namespace, or were and are still in its log (§7 G45): a store looks a name up by a keyed token, `HMAC(namespace ‖ name, K)` under a key of `t`, so whoever reads the store sees a name used again, never the name; the token is also the routing key in the header of a delta about the name (ADR-033 §6), which shows the same. (a)–(d) are the **declared declassification**: `A-K4` accepts (b); `I-X2` and `I-K10` imply (c); (d) follows from D26e's lookup by keyed hash; (a) follows from the chunking rule in `ubiquitous-language.md` and **no assumption yet accepts it** (G27). **Structure is common to `E` and `E'`** (§7 G38): only `t`'s plaintexts differ, so which objects each tenant owns and references, every cleartext delta header (`I-K3`), and so **which tenant references which chunk** are declassified, not hidden. Shards are single-tenant and a delta's header names its shard, so attribution is visible by construction |
-| D13 | Audit log `𝒜` | Append-only sequence of audit records. `π_t(𝒜)` — tenant `t`'s export; `π_adm(𝒜)` — the cluster-admin view |
+| D13 | Audit log `𝒜` | Append-only sequence of audit records, from a horizon on (D13c). Physically the audit group's log and the segments of records that it names. `π_t(𝒜)` — tenant `t`'s export; `π_adm(𝒜)` — the cluster-admin view |
+| D13c | Horizon `h(t, c, x)` | One for each tenant, event class and node `x` that wrote the records: records of events before it have been removed from `𝒜` (`I-A8`). It starts at 0 and only advances. For each node, because the limits are a node's: that one is full says nothing of what another keeps |
 | D13b | Security-relevant events `E_sec` | The **closed** set of event classes clause (A) quantifies over — enumerated in §4 (A). An event outside it is not required to be audited. Adding a class is a spec change |
 | D14 | `ack(δ, t)` | The client receives success, at time `t`, for the write carrying `δ` |
 | D15 | Abstraction `α_X` | For a physical store `X`, the map from its contents to the object of this table it represents. The composition store's is `α_cs`, onto `κ_s,b` |
@@ -280,16 +281,20 @@ storage layer or backups taken before `τ`; those are outside the theorem
 ### (A) Accountability — every security-relevant act is recorded
 
 ```
-e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways:
-               (a) a record of e in 𝒜 — for a deferred class, owed only from δ_A after e
+e ∈ E_sec, other than a data operation of a tenant in backpressure mode, and not before the horizon of its tenant, class and node  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways:
+               (a) a record of e in 𝒜 — for a deferred class, owed only from δ_A after e, and from δ_A
+                   after the last time that e's node was cut off from 𝒜
                (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class
-                   — only for a windowed class, and owed only from δ_A after e
+                   — only for a windowed class, and owed only from when a deferred class is
                (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained
                (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under
-                   I-A5's safety valve or for a windowed or deferred class's window lost to a crash,
-                   and never for a tenant in backpressure mode
-𝒜 is append-only and satisfies (D)
-π_t(𝒜) is complete for t
+                   I-A5's safety valve or for a windowed or deferred class's window that a crash lost, that
+                   the node could not get into 𝒜, or that it had no room for, and never for a tenant in backpressure mode
+𝒜 is append-only from its horizon on, and satisfies (D)
+the horizon only advances, and not under a hold, nor past what is not owed yet; it advances to where the retention of the class has ended, or further for a deferred class while the node's records of the tenant take more room than they may; it is never ahead of the clock, and 𝒜 says where it is, and says no more; and a record leaves 𝒜 only without a hold, and if the tenant's audit pipeline has it, if there is one, and what that has it keeps; and that a hold or a pipeline is set or taken away is in E_sec
+every read of a strict tenant, and every read where reads are switched on, is in E_sec, and so is each change of the switch
+a data operation of a tenant in backpressure mode has a record in 𝒜 before it is acknowledged or answered
+π_t(𝒜) is complete for t, from the horizon on
 π_adm(𝒜) reveals nothing (N) forbids
 ```
 
@@ -322,6 +327,52 @@ event still has its own record. A window lost to a crash is answered as
 for a windowed class, by a gap record in route (d)'s shape, never for a
 tenant in backpressure mode, whose records must survive a crash.
 
+**A window that `𝒜` could not take (G48, owner 2026-12-26).** A node whose
+shards have their majority on its side of a partition, and the audit group on
+the other, goes on answering. No crash happens, and its records cannot reach
+`𝒜`. While that lasts, and for `δ_A` after it, a windowed or deferred event is
+not owed: the node keeps its record on its own disk, and hands it over when it
+can. If it cannot keep it, or the disk is lost, the window becomes a gap, as if
+a crash had lost it. This has no bound of its own: a node that is cut off again
+and again within `δ_A` owes nothing all the while, and (A) says so. So it has to
+be seen by the operator. It ends when the node is taken out of the cluster: a
+node that is no member is not cut off, and what it had not handed over becomes a
+gap. A tenant for whose records the node has no room is another matter: that
+is a gap of this tenant, and excuses nothing that is owed to others.
+
+**In backpressure mode the record comes first (G48).** D29b lets a client be
+answered before the record is durable, "never lost for a tenant in backpressure
+mode". A record on one node's disk can be lost with the node, and a record that
+is made after the effect can be lost between the two. So for such a tenant a
+record that the node takes the operation on is in `𝒜` before anything else is
+done, the judgement of rights included. How it ended is added later; a record to
+which nothing was added says that the end is not known. An operation whose record
+cannot get there is refused, whatever its rights are, and had no effect. That refusal is
+the one that is not in `E_sec`: it could not be recorded either, by its very cause,
+and it says nothing about the tenant's data. It is counted, the state is told to
+the operator, and the node writes it to its own disk if it can, so that somebody who
+tries the doors meanwhile leaves a trace. The tenant pays with slower operations, as
+ADR-009 has it.
+
+**Records have an age (G48, owner 2026-12-26).** Until then clause (A) said
+that `𝒜` never loses a record, and one record for each data operation, kept
+for ever, is more than a cluster can hold. Now a record is owed until the
+horizon passes it, and `A_retention` says when it may: `I-A8`. A retention is
+no promise for data-plane records: they go earlier when they take more room
+than they may ("whichever comes first"). For the other classes it is one. A
+record is never removed before it was owed: else it could vanish without a
+trace. Two things are kept. What leaves was delivered first, where there is a
+pipeline; and up to when records were removed can be read in `𝒜`, neither more
+nor less. So an auditor can tell "nothing happened" from "the record was
+removed", which a silent removal would not let them.
+
+**Which reads are recorded (G48, owner 2026-12-26).** Writes, deletes,
+renames, creates and refusals are always in `E_sec`. A read, a listing or a
+lookup is where the tenant or the namespace has that switched on, and always
+for a *strict* tenant: one in backpressure mode, or with a HIPAA tag. So
+without the switch (A) says nothing about who read what. To turn the switch, to
+set a hold and to change a pipeline are policy changes, and recorded.
+
 Route (d)'s safety valve is the one place the specification
 deliberately trades a safety clause for progress. The crash-window gap
 above trades it, for one windowed class only, for audit volume. `I-A5` (Confirmed) and ADR-009 let data GC
@@ -344,7 +395,7 @@ requires it; the set is closed (D13b).
 
 | Class | Required by | Recorded as |
 |---|---|---|
-| Tenant data-plane operations (S3, NFS, FUSE, native) — **deferred** | `I-NG7`; D29b | (a) within `δ_A` |
+| Tenant data-plane operations (S3, NFS, FUSE, native); reads, listings and lookups only where they are switched on or the tenant is strict — **deferred** | `I-NG7`; D29b, G48 | (a) within `δ_A`, once the node can reach `𝒜`; before the effect for a tenant in backpressure mode |
 | Lease acquire / release | `I-NG23` | (a) |
 | Key lifecycle — rotation, destruction / crypto-shred, post-shred cache wipe, provider configuration and migration | `I-A7` (G34); ADR-057 §1 | (a) |
 | Tuning-parameter changes | `I-A6` | (a) |
@@ -562,7 +613,7 @@ The counts below are derived from this table, not maintained separately.
 | **R** | I-V2, I-V3, I-V5, I-CS2, I-K9 | 5 |
 | **I** | I-L4, I-C2, I-C2b, I-V4 | 4 |
 | **N** | I-T1, I-T3, I-K1, I-K2, I-K4, I-K10, I-K15, I-L7, I-Auth1, I-WA5, I-CC12 | 11 |
-| **A** | I-A1, I-A2, I-A3, I-A6, I-A7, I-T4c, I-D2, I-N6, I-NG7, I-NG23, I-WA8 | 11 |
+| **A** | I-A1, I-A2, I-A3, I-A6, I-A7, I-A8, I-T4c, I-D2, I-N6, I-NG7, I-NG23, I-WA8 | 12 |
 | **Z** | I-Acc1, I-Acc2, I-Acc3, I-Acc4, I-Acc5, I-Acc7 | 6 |
 | **P** | I-L6, I-K12, I-K18, I-O1, I-O9, I-N2, I-N7, I-WA2, I-SE6, I-SF7, I-PN5, I-PN9, I-CC9, I-NG8, I-NG11, I-NG14, I-NG28, I-FUSE-1, I-FUSE-2, I-FUSE-3, I-FUSE-4, I-FUSE-7, I-FUSE-8 | 23 |
 | **C** | I-L8, I-NG4, I-K5, I-K11, I-CS3, I-WA1, I-WA9, I-PN2, I-CC8 | 9 |
@@ -570,9 +621,9 @@ The counts below are derived from this table, not maintained separately.
 | **Π** | I-L10, I-L11, I-L12, I-L13, I-C3, I-C5, I-D3, I-T2, I-O4, I-O6, I-O7, I-K20, I-Auth2, I-N1, I-WA7, I-WA12, I-WA13, I-WA16, I-WA17, I-WA18, I-WA19, I-SF1, I-SF2, I-SF4, I-SF8, I-CC10, I-PN4, I-PN6, I-PN8, I-NG9, I-NG13, I-NG19, I-NG27, I-FUSE-5, I-FUSE-6, I-TQ1, I-TQ2, I-TQ3, I-TQ4, I-SE5, I-DI1, I-DI2, I-DI3, I-DI4, I-DI5, I-DI6, I-DI7, I-DI8, I-DI9, I-DI10, I-DI12, I-DI13, I-C4, I-C6, I-C7, I-DI11, I-T6, I-SF6, I-A5, I-K7, I-K14, I-K16, I-Auth3, I-Auth4, I-NG6c, I-NG26, I-O10, I-Auth6, I-K22, I-Acc9, I-Acc10 | 71 |
 <!-- lemma-index:end -->
 
-**51 safety lemmas, 23 progress
-lemmas, 9 corollaries, 77 refinements, 71 obligations — 231.** The
-derivation needs 33 lemmas for (T)(O)(D)(R)(I)(A). (N) and the `π_adm`
+**52 safety lemmas, 23 progress
+lemmas, 9 corollaries, 77 refinements, 71 obligations — 232.** The
+derivation needs 34 lemmas for (T)(O)(D)(R)(I)(A). (N) and the `π_adm`
 line need 12: the 11 of row N, plus `I-A3`. Among the invariants that
 concern confidentiality but are not (N) lemmas, `I-K7` is Ax-C's AEAD
 (Π), `I-K14` is an opt-in that D12 (a) prices (Π), and the rest are
@@ -626,13 +677,13 @@ hypothesis and every clause.
 
 | Part | Where |
 |---|---|
-| Abstract model (D1–D18), failure model F, and every §4 line, one tagged `def` each. `theorem-sync --final` passes: 29 of 29 lines are stated and none is deferred | `TheoremModel.lean`, `TheoremFailure.lean`, `TheoremClauses.lean`, `TheoremCrypto.lean`, `TheoremAccess.lean` |
-| **(T)(O)(D)(R)(I)(A) derived from 33 lemmas** (`safety_from_lemmas`), for every execution, not only the reference's | `TheoremLemmas.lean`, `TheoremDerivation.lean` |
+| Abstract model (D1–D18), failure model F, and every §4 line, one tagged `def` each. `theorem-sync --final` passes: 32 of 32 lines are stated and none is deferred | `TheoremModel.lean`, `TheoremFailure.lean`, `TheoremClauses.lean`, `TheoremCrypto.lean`, `TheoremAccess.lean` |
+| **(T)(O)(D)(R)(I)(A) derived from 34 lemmas** (`safety_from_lemmas`), for every execution, not only the reference's | `TheoremLemmas.lean`, `TheoremDerivation.lean` |
 | **(N), both lines, and (A)'s `π_adm` line derived from 12 lemmas** (`clause_N`, `clause_A_adm`, `n_from_lemmas`), symbolically | `TheoremNLemmas.lean`, `TheoremNDerivation.lean` |
 | **(Z) derived from 6 lemmas** (`clause_Z`, `z_from_lemmas`). Its last line needs none: a policy narrows by the definition of `may` (`policy_narrows`) | `TheoremZLemmas.lean`, `TheoremZDerivation.lean` |
 | **The theorem as one statement** (`kiseki_safety`) | `TheoremMain.lean` |
-| Satisfiable: every execution of a reference system in F satisfies (T)–(A) (`reference_satisfies`). The reference meets all 33 + 12 + 6 lemmas (`reference_lemmas`, `ref_NLemmas`, `ref_ZLemmas`). `refX` meets every hypothesis of `kiseki_safety` (`reference_satisfies_all`) | `TheoremSatisfiable.lean`, `TheoremRefLemmas.lean`, `TheoremNReference.lean`, `TheoremMain.lean` |
-| Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard and destroys a tenant key. In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
+| Satisfiable: every execution of a reference system in F satisfies (T)–(A) (`reference_satisfies`). The reference meets all 34 + 12 + 6 lemmas (`reference_lemmas`, `ref_NLemmas`, `ref_ZLemmas`). `refX` meets every hypothesis of `kiseki_safety` (`reference_satisfies_all`) | `TheoremSatisfiable.lean`, `TheoremRefLemmas.lean`, `TheoremNReference.lean`, `TheoremMain.lean` |
+| Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard, destroys a tenant key, and removes one audit record for its age and one for want of room. In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
 | **Key derivation** (§7 G37, ADR-003 Rev 2). Knowledge is closed under derivation as well as unwrapping, and `I_K4` requires that deriving a key of `t`'s domain needs a key of `t`'s domain. The reference derives each DEK from the system master key and the object's `K_t`-wrapped secret; its cluster admin holds the master key and still learns nothing (`n_witness`). Under Rev 1's derivation, a DEK from the master key alone, the same execution meets every other (N) lemma and (N) fails (`rev1_breaks_N`, `rev1_other_lemmas`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
 | **Rights** (§7 G52). In the reference one identity makes an object and reads it; another of the same tenant asks for it and is told that there is none (`z_witness`). The same execution in a system that lets everybody through, as the code does today, meets every other lemma of (Z), and (Z) fails (`everybody_breaks_Z`, `open_other_lemmas`) | `TheoremAccess.lean`, `TheoremZReference.lean` |
 | **Equality of names** (§7 G45). The reference stores a sealed name and its lookup token for two bindings. Two contents that agree on every other item of D12, one binding a name twice and one binding two names, are told apart by an outsider, so item (d) is declared, not idle (`names_item_is_needed`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |

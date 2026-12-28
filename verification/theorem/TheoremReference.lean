@@ -14,6 +14,7 @@
   always enabled here; the failure model `F` is what restricts them, and the
   proofs take it as a hypothesis.
 -/
+import TheoremClauses
 import TheoremModel
 import TheoremFailure
 
@@ -79,8 +80,8 @@ def Shard.pruneTo (sh : Shard) (b' : Nat) : Shard :=
 def Sys.setShard (S : Sys) (s : ShardId) (f : Shard → Shard) : Sys :=
   { S with shards := fun x => if x = s then f (S.shards x) else S.shards x }
 
-def recordsOf (s : ShardId) (ds : List Delta) : List Record :=
-  ds.map (fun d => .single d.idem s.1 .dataPlane)
+def recordsOf (now : Nat) (s : ShardId) (ds : List Delta) : List Record :=
+  ds.map (fun d => .single d.idem s.1 .dataPlane now)
 
 /-- Every consumer of shard `s`, unexpired pins included, is at or past `b'`. -/
 def Sys.consumersPassed (S : Sys) (s : ShardId) (b' : Nat) : Prop :=
@@ -120,11 +121,15 @@ def Sys.retopo (cfg : Cfg) (S : Sys) (retire fresh : List ShardId)
       | .shard x => if x ∈ fresh then cfg.rf (.shard x) else S.copies (.shard x)
       | g => S.copies g
     cpLog := S.cpLog ++ [⟨id⟩]
-    audit := S.audit ++ [.single id (retire.headD (0, 0)).1 .topology] }
+    audit := S.audit ++ [.single id (retire.headD (0, 0)).1 .topology S.now] }
 
 def enabled (cfg : Cfg) (S : Sys) : Label → Prop
   | .noop | .tick | .writeChunk _ | .rotateKey _ | .destroyKey _ _ | .emit _ _ _ => True
-  | .crash _ | .repair _ | .kmsLoss _ | .loseChunk _ => True
+  | .crash _ | .repair _ | .kmsLoss _ | .loseChunk _ | .setHold _ _ _ | .setPipeline _ _ _
+  | .setReads _ _ _ | .setFull _ _ _ | .auditAway _ | .noRoom _ _ | .takeOn _ _ => True
+  | .expire t c x h => S.auditHold t = false ∧ S.horizon t c x ≤ h ∧
+      h + cfg.aggWindow ≤ S.now ∧ S.lastAway x + cfg.aggWindow ≤ S.now ∧
+      (h + cfg.retain t c ≤ S.now ∨ (c.deferred = true ∧ S.auditFull t x = true))
   | .ackIntent s d => S.writable s d
   | .ackSync s d => S.writable s d ∧ (S.shards s).intents = []
   | .incorporate s => (S.shards s).used = true ∧ (S.shards s).retired = false
@@ -149,7 +154,8 @@ def enabled (cfg : Cfg) (S : Sys) : Label → Prop
       (∀ k, map' k = S.map k ∨ (S.map k ∈ retire ∧ map' k ∈ fresh)) ∧
       (∀ k, S.map k ∈ retire → map' k ∈ fresh) ∧
       (∀ k, (map' k).1 = k.1)
-  | .read r => r.answer = refAnswer S r ∧ r.bound ≤ r.maxAge
+  | .read r => r.answer = refAnswer S r ∧ r.bound ≤ r.maxAge ∧
+      (cfg.strict r.key.1 = true ∨ S.readsOn r.key = true → r.recorded = true)
   | .retireEpoch e => ∀ s, ∀ d ∈ (S.shards s).log ++ (S.shards s).intents, d.epoch ≠ e
 
 def rstep (cfg : Cfg) (S : Sys) : Label → Sys
@@ -157,11 +163,11 @@ def rstep (cfg : Cfg) (S : Sys) : Label → Sys
   | .tick => { S with now := S.now + 1 }
   | .writeChunk c => { S with durable := fun x => if x = c then true else S.durable x }
   | .ackIntent s d =>
-      let S' := { S with audit := S.audit ++ [.single d.idem d.key.1 .dataPlane] }
+      let S' := { S with audit := S.audit ++ [.single d.idem d.key.1 .dataPlane S.now] }
       if d.idem ∈ (S.shards s).truthIdems then S'
       else S'.setShard s (fun sh => { sh with intents := sh.intents ++ [d] })
   | .ackSync s d =>
-      let S' := { S with audit := S.audit ++ [.single d.idem d.key.1 .dataPlane] }
+      let S' := { S with audit := S.audit ++ [.single d.idem d.key.1 .dataPlane S.now] }
       if d.idem ∈ (S.shards s).truthIdems then S'
       else S'.setShard s (fun sh => sh.appendLog [d])
   | .incorporate s =>
@@ -178,7 +184,7 @@ def rstep (cfg : Cfg) (S : Sys) : Label → Sys
   | .auditAdvance s w =>
       let sh := S.shards s
       { S.setShard s (fun sh => { sh with auditW := w }) with
-        audit := S.audit ++ recordsOf s ((sh.log.drop sh.auditW).take (w - sh.auditW)) }
+        audit := S.audit ++ recordsOf S.now s ((sh.log.drop sh.auditW).take (w - sh.auditW)) }
   | .prune s b' =>
       S.setShard s (fun sh => sh.pruneTo b')
   | .pruneWithGap s b' =>
@@ -188,13 +194,32 @@ def rstep (cfg : Cfg) (S : Sys) : Label → Sys
   | .pin s exp => { S with pins := S.pins ++ [⟨s, (S.shards s).log.length, exp⟩] }
   | .gc c => { S with durable := fun x => if x = c then false else S.durable x }
   | .retopo retire fresh map' id => S.retopo cfg retire fresh map' id
-  | .read r => { S with audit := S.audit ++ [.single r.op r.key.1 .dataPlane] }
-  | .emit id t c => { S with audit := S.audit ++ [.single id t c] }
+  | .read r => { S with audit := S.audit ++ [.single r.op r.key.1 .dataPlane S.now] }
+  | .emit id t c => { S with audit := S.audit ++ [.single id t c S.now] }
   | .rotateKey e => { S with sysKeys := S.sysKeys ++ [e] }
   | .retireEpoch e => { S with sysKeys := S.sysKeys.filter (fun x => x != e) }
   | .destroyKey t id =>
       { S with tenantKey := fun x => if x = t then .destroyed else S.tenantKey x,
-               audit := S.audit ++ [.single id t .keyLifecycle] }
+               audit := S.audit ++ [.single id t .keyLifecycle S.now] }
+  | .expire t c x h =>
+      let hz := fun t' c' x' => if t' = t ∧ c' = c ∧ x' = x then h else S.horizon t' c' x'
+      { S with horizon := hz, piped := S.piped ++ S.audit,
+               audit := S.audit.filter (fun r => !(r.tenant == t && r.past cfg.nodeOf hz)) ++
+                 [.expired c t x h] }
+  | .setHold id t on =>
+      { S with auditHold := fun y => if y = t then on else S.auditHold y,
+               audit := S.audit ++ [.single id t .policy S.now] }
+  | .setPipeline id t on =>
+      { S with pipeline := fun y => if y = t then on else S.pipeline y,
+               audit := S.audit ++ [.single id t .policy S.now] }
+  | .setReads id k on =>
+      { S with readsOn := fun y => if y = k then on else S.readsOn y,
+               audit := S.audit ++ [.single id k.1 .policy S.now] }
+  | .setFull t x on =>
+      { S with auditFull := fun t' x' => if t' = t ∧ x' = x then on else S.auditFull t' x' }
+  | .noRoom _ _ => S
+  | .takeOn id t => { S with audit := S.audit ++ [.single id t .dataPlane S.now] }
+  | .auditAway x => { S with lastAway := fun y => if y = x then S.now else S.lastAway y }
   | .crash g => { S with copies := fun x => if x = g then S.copies x - 1 else S.copies x }
   | .repair g => { S with copies := fun x => if x = g then cfg.rf x else S.copies x }
   | .kmsLoss t => { S with tenantKey := fun x => if x = t then .lost else S.tenantKey x }
@@ -217,6 +242,8 @@ def sys0 (cfg : Cfg) : Sys where
 /-- `E` is an execution of the reference system. -/
 def Reference (E : Exec) : Prop :=
   E.sys 0 = sys0 E.cfg ∧
-  ∀ t, enabled E.cfg (E.sys t) (E.label t) ∧ E.sys (t + 1) = rstep E.cfg (E.sys t) (E.label t)
+  (∀ t, enabled E.cfg (E.sys t) (E.label t) ∧
+    E.sys (t + 1) = rstep E.cfg (E.sys t) (E.label t)) ∧
+  A_first E
 
 end Kiseki.Theorem

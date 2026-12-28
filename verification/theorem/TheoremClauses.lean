@@ -164,41 +164,142 @@ def I (E : Exec) : Prop := I_live E ∧ I_gc E ∧ I_prune E
 def Exec.eventsAt (E : Exec) (t₀ : Nat) : List Event :=
   (E.label t₀).events (E.sys t₀).now
 
--- spec: e ∈ E_sec ⇒ e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways: (a) a record of e in 𝒜 — for a deferred class, owed only from δ_A after e (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class — only for a windowed class, and owed only from δ_A after e (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under I-A5's safety valve or for a windowed or deferred class's window lost to a crash, and never for a tenant in backpressure mode
-/-- §4 (A), G40b, G41c: `e` is owed at step `t` — at once, or for a windowed
-    or deferred class from `δ_A` after it. -/
-def Exec.due (E : Exec) (e : Event) (t : Nat) : Prop :=
-  e.cls.late = false ∨ e.time + E.cfg.aggWindow ≤ (E.sys t).now
+-- spec: e ∈ E_sec, other than a data operation of a tenant in backpressure mode, and not before the horizon of its tenant, class and node ⇒ e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways: (a) a record of e in 𝒜 — for a deferred class, owed only from δ_A after e, and from δ_A after the last time that e's node was cut off from 𝒜 (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class — only for a windowed class, and owed only from when a deferred class is (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under I-A5's safety valve or for a windowed or deferred class's window that a crash lost, that the node could not get into 𝒜, or that it had no room for, and never for a tenant in backpressure mode
+/-- A data operation of a tenant in backpressure mode, which `A_first` is about. -/
+def Exec.first (E : Exec) (e : Event) : Prop :=
+  e.cls.deferred = true ∧ E.cfg.backpressure e.tenant = true
 
-/-- §4 (A) route (d), G40b: a windowed event's window was lost to a crash.
-    Some crash step lies between the event and `t` (the model does not say
-    which group hosts the aggregator), and `recs` holds a gap record naming
-    the class, the tenant and an interval containing the event. Never for a
+/-- §4 (A), G40b, G41c, G48: `e` is owed at step `t`. At once; for a windowed or
+    deferred class from `δ_A` after it, and not while the node cannot get
+    records into `𝒜`, nor for `δ_A` after that. -/
+def Exec.due (E : Exec) (e : Event) (t : Nat) : Prop :=
+  e.cls.late = false ∨
+  (¬ E.first e ∧ e.time + E.cfg.aggWindow ≤ (E.sys t).now ∧
+    (E.sys t).lastAway (E.cfg.nodeOf e.id) + E.cfg.aggWindow ≤ (E.sys t).now)
+
+/-- §4 (A) route (d), G40b, G48: a windowed or deferred event's window was
+    lost to a crash, or the node could not get it into `𝒜`, or had no room for it.
+    Some such step lies between the event and `t` (the model does not say which
+    group crashed), and `recs` holds a gap record naming the class, the tenant,
+    the node and an interval containing the event. Never for a
     tenant in backpressure mode. -/
 def Exec.windowLost (E : Exec) (recs : List Record) (t₀ t : Nat) (e : Event) : Prop :=
   e.cls.late = true ∧
-  (∃ t', t₀ ≤ t' ∧ t' < t ∧ ∃ g, E.label t' = .crash g) ∧
-  ∃ fr to, Record.windowGap e.cls e.tenant fr to ∈ recs ∧ fr ≤ e.time ∧ e.time < to ∧
+  (∃ t', t₀ ≤ t' ∧ t' < t ∧ ((∃ g, E.label t' = .crash g) ∨
+    E.label t' = .auditAway (E.cfg.nodeOf e.id) ∨
+    E.label t' = .noRoom e.tenant (E.cfg.nodeOf e.id))) ∧
+  ∃ fr to, Record.windowGap e.cls e.tenant (E.cfg.nodeOf e.id) fr to ∈ recs ∧ fr ≤ e.time ∧ e.time < to ∧
     E.cfg.backpressure e.tenant = false
 
+/-- D13c: `e` is at or after the horizon of its tenant, class and node at step
+    `t`. -/
+def Exec.inHorizon (E : Exec) (e : Event) (t : Nat) : Prop :=
+  (E.sys t).horizon e.tenant e.cls (E.cfg.nodeOf e.id) ≤ e.time
+
 def A_recoverable (E : Exec) : Prop :=
-  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, E.due e t →
-    recoverableFrom (E.sys t).audit (E.sys t) E.cfg.backpressure e ∨
+  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, E.due e t → E.inHorizon e t →
+    recoverableFrom E.cfg.nodeOf (E.sys t).audit (E.sys t) E.cfg.backpressure e ∨
     E.windowLost (E.sys t).audit t₀ t e
 
--- spec: 𝒜 is append-only and satisfies (D)
+/-- One step of an append-only log with a horizon: new records come at the
+    end, the others keep their order, and only past ones are gone. -/
+def Kept (nd : Nat → Nat) (h : TenantId → Cls → Nat → Nat) (a a' : List Record) : Prop :=
+  ∃ kept new, a' = kept ++ new ∧ kept.Sublist a ∧ ∀ r ∈ a, r.past nd h = false → r ∈ kept
+
+/-- A log that loses nothing is one. -/
+theorem kept_of_prefix {nd : Nat → Nat} {h : TenantId → Cls → Nat → Nat}
+    {a a' : List Record} (hp : a <+: a') : Kept nd h a a' := by
+  obtain ⟨new, hn⟩ := hp
+  exact ⟨a, new, hn.symm, List.Sublist.refl a, fun _ hr _ => hr⟩
+
+/-- An event's own record is as old as the event. -/
+theorem single_kept {E : Exec} {e : Event} {t : Nat} (h : E.inHorizon e t) :
+    (Record.single e.id e.tenant e.cls e.time).past E.cfg.nodeOf (E.sys t).horizon = false := by
+  simp only [Record.past, decide_eq_false_iff_not]
+  exact Nat.not_lt.2 h
+
+/-- A record that a further horizon keeps, a nearer one keeps too. -/
+theorem past_mono {nd : Nat → Nat} {h h' : TenantId → Cls → Nat → Nat}
+    (hh : ∀ t c x, h t c x ≤ h' t c x) {r : Record}
+    (hr : r.past nd h' = false) : r.past nd h = false := by
+  cases r with
+  | gap s lo hi => rfl
+  | single i t c y =>
+    have := hh t c (nd i); simp only [Record.past, decide_eq_false_iff_not] at *; omega
+  | aggregate c t x y z n =>
+    have := hh t c x; simp only [Record.past, decide_eq_false_iff_not] at *; omega
+  | windowGap c t x y z =>
+    have := hh t c x; simp only [Record.past, decide_eq_false_iff_not] at *; omega
+  | expired c t x y =>
+    have := hh t c x; simp only [Record.past, decide_eq_false_iff_not] at *; omega
+
+/-- What is in the audit log stays until the horizon passes it. -/
+theorem kept_along {E : Exec}
+    (hkept : ∀ u, Kept E.cfg.nodeOf (E.sys (u + 1)).horizon (E.sys u).audit (E.sys (u + 1)).audit)
+    (hhor : ∀ u ten c x, (E.sys u).horizon ten c x ≤ (E.sys (u + 1)).horizon ten c x)
+    {t t' : Nat} (h : t ≤ t') {r : Record} (hr : r ∈ (E.sys t).audit)
+    (hp : r.past E.cfg.nodeOf (E.sys t').horizon = false) : r ∈ (E.sys t').audit := by
+  induction h with
+  | refl => exact hr
+  | step _ ih =>
+    obtain ⟨kept, new, he, _, hk⟩ := hkept _
+    rw [he]
+    exact List.mem_append_left _ (hk r (ih (past_mono (hhor _) hp)) hp)
+
+-- spec: 𝒜 is append-only from its horizon on, and satisfies (D)
 def A_appendOnly (E : Exec) : Prop :=
-  ∀ t, (E.sys t).audit <+: (E.sys (t + 1)).audit ∧
+  ∀ t, Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit ∧
     E.cfg.maj .audit ≤ (E.sys t).copies .audit
 
--- spec: π_t(𝒜) is complete for t
+-- spec: the horizon only advances, and not under a hold, nor past what is not owed yet; it advances to where the retention of the class has ended, or further for a deferred class while the node's records of the tenant take more room than they may; it is never ahead of the clock, and 𝒜 says where it is, and says no more; and a record leaves 𝒜 only without a hold, and if the tenant's audit pipeline has it, if there is one, and what that has it keeps; and that a hold or a pipeline is set or taken away is in E_sec
+def A_retention (E : Exec) : Prop :=
+  (∀ t ten c x, (E.sys t).horizon ten c x ≤ (E.sys (t + 1)).horizon ten c x) ∧
+  (∀ t ten c x, (E.sys t).horizon ten c x < (E.sys (t + 1)).horizon ten c x →
+    (E.sys t).auditHold ten = false ∧
+    (E.sys (t + 1)).horizon ten c x + E.cfg.aggWindow ≤ (E.sys t).now ∧
+    (E.sys t).lastAway x + E.cfg.aggWindow ≤ (E.sys t).now ∧
+    ((E.sys (t + 1)).horizon ten c x + E.cfg.retain ten c ≤ (E.sys t).now ∨
+      (c.deferred = true ∧ (E.sys t).auditFull ten x = true))) ∧
+  (∀ t ten c x, 0 < (E.sys t).horizon ten c x →
+    (E.sys t).horizon ten c x ≤ (E.sys t).now ∧
+    Record.expired c ten x ((E.sys t).horizon ten c x) ∈ (E.sys t).audit) ∧
+  (∀ t ten c x to, Record.expired c ten x to ∈ (E.sys t).audit →
+    to ≤ (E.sys t).horizon ten c x) ∧
+  (∀ t, ∀ r ∈ (E.sys t).audit, r ∉ (E.sys (t + 1)).audit →
+    (E.sys t).auditHold r.tenant = false ∧
+    ((E.sys t).pipeline r.tenant = true → r ∈ (E.sys (t + 1)).piped)) ∧
+  (∀ t, ∀ r ∈ (E.sys t).piped, r ∈ (E.sys (t + 1)).piped) ∧
+  (∀ t x, (E.sys t).lastAway x ≤ (E.sys t).now) ∧
+  (∀ t x, (E.sys (t + 1)).lastAway x ≠ (E.sys t).lastAway x →
+    E.label t = .auditAway x ∧ (E.sys (t + 1)).lastAway x = (E.sys t).now) ∧
+  (∀ t ten, (E.sys (t + 1)).auditHold ten ≠ (E.sys t).auditHold ten →
+    ∃ i, E.label t = .setHold i ten ((E.sys (t + 1)).auditHold ten)) ∧
+  (∀ t ten, (E.sys (t + 1)).pipeline ten ≠ (E.sys t).pipeline ten →
+    ∃ i, E.label t = .setPipeline i ten ((E.sys (t + 1)).pipeline ten))
+
+-- spec: every read of a strict tenant, and every read where reads are switched on, is in E_sec, and so is each change of the switch
+def A_reads (E : Exec) : Prop :=
+  (∀ t r, E.label t = .read r →
+    E.cfg.strict r.key.1 = true ∨ (E.sys t).readsOn r.key = true → r.recorded = true) ∧
+  (∀ t k, (E.sys (t + 1)).readsOn k ≠ (E.sys t).readsOn k →
+    ∃ i, E.label t = .setReads i k ((E.sys (t + 1)).readsOn k))
+
+-- spec: a data operation of a tenant in backpressure mode has a record in 𝒜 before it is acknowledged or answered
+/-- The record says that the node took the operation on, so it can be older than
+    the event. -/
+def A_first (E : Exec) : Prop :=
+  ∀ t, ∀ e ∈ E.eventsAt t, E.first e →
+    ∃ since, since ≤ e.time ∧ Record.single e.id e.tenant e.cls since ∈ (E.sys t).audit
+
+-- spec: π_t(𝒜) is complete for t, from the horizon on
 def A_export (E : Exec) : Prop :=
-  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, E.due e t →
-    recoverableFrom (E.cfg.tenantExport e.tenant (E.sys t).audit) (E.sys t) E.cfg.backpressure e ∨
+  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, E.due e t → E.inHorizon e t →
+    recoverableFrom E.cfg.nodeOf (E.cfg.tenantExport e.tenant (E.sys t).audit) (E.sys t) E.cfg.backpressure e ∨
     E.windowLost (E.cfg.tenantExport e.tenant (E.sys t).audit) t₀ t e
 
 
-def A (E : Exec) : Prop := A_recoverable E ∧ A_appendOnly E ∧ A_export E
+def A (E : Exec) : Prop :=
+  A_recoverable E ∧ A_appendOnly E ∧ A_retention E ∧ A_reads E ∧ A_first E ∧ A_export E
 
 /-- The safety clauses mechanized in Phase 23a. (N) joins in Phase 23c. -/
 def SafetyTODRIA (E : Exec) : Prop := T E ∧ O E ∧ D E ∧ R E ∧ I E ∧ A E

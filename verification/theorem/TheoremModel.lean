@@ -177,18 +177,32 @@ structure Event where
 
 /-- D13. Audit records: (a) single, (b) aggregate, (d) gap: a log gap left
     by `I-A5`'s safety valve, or a windowed class's window lost to a crash
-    (`windowGap`, G40b). -/
+    (`windowGap`, G40b). `expired` says up to when the records of a class and
+    tenant were removed (`I-A8`, G48). -/
 inductive Record where
-  | single (id : Nat) (tenant : TenantId) (cls : Cls)
-  | aggregate (cls : Cls) (tenant : TenantId) (fromT toT : Nat) (count : Nat)
+  | single (id : Nat) (tenant : TenantId) (cls : Cls) (time : Nat)
+  | aggregate (cls : Cls) (tenant : TenantId) (node : Nat) (fromT toT : Nat) (count : Nat)
   | gap (s : ShardId) (lo hi : Nat)
-  | windowGap (cls : Cls) (tenant : TenantId) (fromT toT : Nat)
+  | windowGap (cls : Cls) (tenant : TenantId) (node : Nat) (fromT toT : Nat)
+  | expired (cls : Cls) (tenant : TenantId) (node : Nat) (toT : Nat)
+deriving DecidableEq
 
 def Record.tenant : Record → TenantId
-  | .single _ t _ => t
-  | .aggregate _ t _ _ _ => t
+  | .single _ t _ _ => t
+  | .aggregate _ t _ _ _ _ => t
   | .gap s _ _ => s.1
-  | .windowGap _ t _ _ => t
+  | .windowGap _ t _ _ _ => t
+  | .expired _ t _ _ => t
+
+/-- D13c. `r` speaks only of events before the horizon `h` of its tenant,
+    class and node, so it may leave `𝒜`. `nd` says which node an event was at. A
+    shard's gap record never leaves. -/
+def Record.past (nd : Nat → Nat) (h : TenantId → Cls → Nat → Nat) : Record → Bool
+  | .single i t c time => decide (time < h t c (nd i))
+  | .aggregate c t x _ to _ => decide (to ≤ h t c x)
+  | .gap _ _ _ => false
+  | .windowGap c t x _ to => decide (to ≤ h t c x)
+  | .expired c t x to => decide (to < h t c x)
 
 /-- D5b. A control-plane log entry (shard map updates and the rest). -/
 structure CpEntry where
@@ -213,6 +227,23 @@ structure Sys where
   cpLog : List CpEntry
   /-- D13. `𝒜`. -/
   audit : List Record
+  /-- D13c. The horizon: records of events of this tenant, class and node before it
+      have been removed from `𝒜` (`I-A8`). -/
+  horizon : TenantId → Cls → Nat → Nat := fun _ _ _ => 0
+  /-- A hold on the tenant's records: none is removed. -/
+  auditHold : TenantId → Bool := fun _ => false
+  /-- The data-plane records that a node keeps of a tenant take more room than
+      they may. -/
+  auditFull : TenantId → Nat → Bool := fun _ _ => false
+  /-- When a node last could not get its records into `𝒜`: now, while it cannot
+      (G48). -/
+  lastAway : Nat → Nat := fun _ => 0
+  /-- Whether the tenant's records go to an audit pipeline. -/
+  pipeline : TenantId → Bool := fun _ => false
+  /-- Where reads are switched on to be recorded (D13b). -/
+  readsOn : Key → Bool := fun _ => false
+  /-- What the audit pipelines outside of Kiseki have taken. -/
+  piped : List Record := []
 
 /-- D6. `σ(t) = ⨆_{s ∈ M(t)} σ_s(t)`. -/
 def Sys.sigma (S : Sys) : State := fun k => (S.shards (S.map k)).visible k
@@ -266,6 +297,9 @@ structure Read where
   /-- The staleness bound the system applied to this read. -/
   bound : Nat
   answer : Answer
+  /-- Whether the read is in `E_sec`: the tenant's or namespace's switch says
+      that reads are recorded (D13b, G48). -/
+  recorded : Bool := true
 
 /-- How old the read may be: the stricter, so smaller, of the preference and
     the compliance floor (`I-K9`). -/
@@ -304,6 +338,25 @@ inductive Label where
       policy change, a cluster-admin access, and so on. The model does not
       describe what these do, only that they happen and must be audited. -/
   | emit (id : Nat) (t : TenantId) (c : Cls)
+  /-- Records of tenant `t`, class `c` and node `x` before `h` leave `𝒜`
+      (`I-A8`). -/
+  | expire (t : TenantId) (c : Cls) (x : Nat) (h : Nat)
+  /-- A node takes on operation `id` of `t`: a record of it is in `𝒜` before it
+      is carried out (G48). -/
+  | takeOn (id : Nat) (t : TenantId)
+  /-- A hold on a tenant's records is set or lifted: a policy change. -/
+  | setHold (id : Nat) (t : TenantId) (on : Bool)
+  /-- A tenant's audit pipeline is set or taken away: a policy change. -/
+  | setPipeline (id : Nat) (t : TenantId) (on : Bool)
+  /-- Reads of `k` are to be recorded, or not any more: a policy change. -/
+  | setReads (id : Nat) (k : Key) (on : Bool)
+  /-- A node's records of a tenant pass their limit of room, or are below it. -/
+  | setFull (t : TenantId) (x : Nat) (on : Bool)
+  /-- Node `x` cannot get its records into `𝒜` now: it is cut off from it (G48). -/
+  | auditAway (x : Nat)
+  /-- Node `x` has no room for a record of `t` now. It says nothing of any other
+      tenant (G48). -/
+  | noRoom (t : TenantId) (x : Nat)
   | crash (g : Group)
   | repair (g : Group)
   | kmsLoss (t : TenantId)
@@ -317,7 +370,10 @@ def Label.isRetopo : Label → Bool
 def Label.events (now : Nat) : Label → List Event
   | .ackIntent s d => [⟨d.idem, d.key.1, .dataPlane, now, some s⟩]
   | .ackSync s d => [⟨d.idem, d.key.1, .dataPlane, now, some s⟩]
-  | .read r => [⟨r.op, r.key.1, .dataPlane, now, none⟩]
+  | .setHold id t _ => [⟨id, t, .policy, now, none⟩]
+  | .setPipeline id t _ => [⟨id, t, .policy, now, none⟩]
+  | .setReads id k _ => [⟨id, k.1, .policy, now, none⟩]
+  | .read r => if r.recorded then [⟨r.op, r.key.1, .dataPlane, now, none⟩] else []
   | .destroyKey t id => [⟨id, t, .keyLifecycle, now, none⟩]
   | .retopo retire _ _ id => [⟨id, (retire.headD (0, 0)).1, .topology, now, none⟩]
   | .emit id t c => [⟨id, t, c, now, none⟩]
@@ -333,6 +389,17 @@ structure Cfg where
   tenantExport : TenantId → List Record → List Record
   /-- `δ_A`, the aggregation window of §4 (A) route (b) (G40b). -/
   aggWindow : Nat := 0
+  /-- `I-A8`: how long the records of a tenant and class are kept, unless those
+      of the data plane run out of room before that. -/
+  retain : TenantId → Cls → Nat := fun _ _ => 0
+  /-- Which node an event was at, by the event's id. -/
+  nodeOf : Nat → Nat := fun _ => 0
+  /-- A tenant with a tag (HIPAA) that asks for a record of every read. -/
+  readTag : TenantId → Bool := fun _ => false
+
+/-- D13b, G48. A strict tenant, whose reads are always recorded: one in
+    backpressure mode, or one with a tag that asks for it. -/
+def Cfg.strict (c : Cfg) (t : TenantId) : Bool := c.backpressure t || c.readTag t
 
 /-- A majority of a group's voters. -/
 def Cfg.maj (cfg : Cfg) (g : Group) : Nat := cfg.rf g / 2 + 1
@@ -358,10 +425,10 @@ def Sys.entryAt (S : Sys) (s : ShardId) (i : Nat) (id : Nat) : Prop :=
 
 /-- §4 (A): `e` is recoverable from the records `recs` together with the
     truth of `S`, by route (a), (b), (c) or (d). -/
-def recoverableFrom (recs : List Record) (S : Sys) (bp : TenantId → Bool)
+def recoverableFrom (nd : Nat → Nat) (recs : List Record) (S : Sys) (bp : TenantId → Bool)
     (e : Event) : Prop :=
-  Record.single e.id e.tenant e.cls ∈ recs ∨
-  (∃ fr to n, Record.aggregate e.cls e.tenant fr to n ∈ recs ∧
+  Record.single e.id e.tenant e.cls e.time ∈ recs ∨
+  (∃ fr to n, Record.aggregate e.cls e.tenant (nd e.id) fr to n ∈ recs ∧
       fr ≤ e.time ∧ e.time < to ∧ 0 < n) ∨
   (∃ s, e.anchor = some s ∧
       e.id ∈ (((S.shards s).log.drop (S.shards s).b) ++ (S.shards s).intents).map

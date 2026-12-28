@@ -20,48 +20,41 @@ namespace Kiseki.Theorem
     produces it. -/
 def Recorded (E : Exec) (c : Cls) : Prop :=
   ∀ t, ∀ e ∈ E.eventsAt t, e.cls = c →
-    Record.single e.id e.tenant e.cls ∈ (E.sys (t + 1)).audit
+    Record.single e.id e.tenant e.cls e.time ∈ (E.sys (t + 1)).audit
 
 /-- Routes (a) or (b) of §4 (A): `e` has its own record in `recs`, or an
     aggregate record of its class and tenant whose window contains it. -/
-def InAudit (recs : List Record) (e : Event) : Prop :=
-  Record.single e.id e.tenant e.cls ∈ recs ∨
-  ∃ fr to n, Record.aggregate e.cls e.tenant fr to n ∈ recs ∧
+def InAudit (nd : Nat → Nat) (recs : List Record) (e : Event) : Prop :=
+  Record.single e.id e.tenant e.cls e.time ∈ recs ∨
+  ∃ fr to n, Record.aggregate e.cls e.tenant (nd e.id) fr to n ∈ recs ∧
     fr ≤ e.time ∧ e.time < to ∧ 0 < n
 
 /-- G40b: every event of the windowed class `c` is recorded by route (a)
-    or (b) from `δ_A` after it, or its window, lost to a crash, is named by a
-    gap record — never for a tenant in backpressure mode. -/
+    or (b) from when it is owed until the horizon passes it, or its window, lost
+    to a crash or not taken by `𝒜`, is named by a gap record — never for a
+    tenant in backpressure mode. -/
 def WindowedRecorded (E : Exec) (c : Cls) : Prop :=
   ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, e.cls = c →
-    e.time + E.cfg.aggWindow ≤ (E.sys t).now →
-    InAudit (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e
+    E.due e t → E.inHorizon e t →
+    InAudit E.cfg.nodeOf (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e
 
 /-- G41c (D29b): every event of the deferred class `c` has its own record
-    (route (a)) from `δ_A` after it, or its window, lost to a crash, is
-    named by a gap record — never for a tenant in backpressure mode. No
-    aggregate. -/
+    (route (a)) from when it is owed until the horizon passes it, or its
+    window, lost to a crash or not taken by `𝒜` (G48), is named by a gap
+    record — never for a tenant in backpressure mode. No aggregate. -/
 def DeferredRecorded (E : Exec) (c : Cls) : Prop :=
   ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, e.cls = c →
-    e.time + E.cfg.aggWindow ≤ (E.sys t).now →
-    Record.single e.id e.tenant e.cls ∈ (E.sys t).audit ∨ E.windowLost (E.sys t).audit t₀ t e
+    E.due e t → E.inHorizon e t →
+    Record.single e.id e.tenant e.cls e.time ∈ (E.sys t).audit ∨ E.windowLost (E.sys t).audit t₀ t e
 
-/-- G41c: route (a) by the step after the event, over an audit log that
-    only grows, meets the deferred form: recording at once is always
-    allowed. -/
+/-- G41c: route (a) by the step after the event meets the deferred form:
+    recording at once is always allowed. -/
 theorem deferred_of_recorded {E : Exec} {c : Cls}
-    (hmono : ∀ u, (E.sys u).audit <+: (E.sys (u + 1)).audit) (h : Recorded E c) :
-    DeferredRecorded E c := by
-  intro t₀ t ht e he hc _
-  refine Or.inl ?_
-  have key : ∀ n, (E.sys (t₀ + 1)).audit <+: (E.sys (t₀ + 1 + n)).audit := by
-    intro n
-    induction n with
-    | zero => exact List.prefix_refl _
-    | succ n ih => exact ih.trans (hmono _)
-  obtain ⟨n, hn⟩ : ∃ n, t = t₀ + 1 + n := ⟨t - (t₀ + 1), by omega⟩
-  subst hn
-  exact (key n).subset (h t₀ e he hc)
+    (hkept : ∀ u, Kept E.cfg.nodeOf (E.sys (u + 1)).horizon (E.sys u).audit (E.sys (u + 1)).audit)
+    (hhor : ∀ u ten c x, (E.sys u).horizon ten c x ≤ (E.sys (u + 1)).horizon ten c x)
+    (h : Recorded E c) : DeferredRecorded E c :=
+  fun t₀ _ ht e he hc _ hin =>
+    Or.inl (kept_along hkept hhor ht (h t₀ e he hc) (single_kept hin))
 
 /-- **I-X3**: A composition's current state is fully reconstructible from its shard's truth — the shard base plus the retained deltas (`theorem.md` D4–D5). Its mutation *history* is reconstructible from deltas only above the GC boundary. Amended 2026-12-15 (`theorem.md` §7 G1): the previous text — "mutation history is fully reconstructible from its shard's deltas" — could not hold alongside I-L4's pruning. -/
 def I_X3 (E : Exec) : Prop :=
@@ -199,20 +192,24 @@ def I_L4 (E : Exec) : Prop :=
     E.cfg.maj (.shard s) ≤ (E.sys (t + 1)).copies (.shard s) ∧
     ((E.sys (t + 1)).shards s).transferable = true
 
-/-- **I-A1**: Audit log is append-only, immutable, system-wide. Same durability guarantees as the Log. -/
+/-- **I-A1**: Audit log is append-only, immutable, system-wide. Same durability guarantees as the Log. A record leaves it only as `I-A8` says (G48). -/
 def I_A1 (E : Exec) : Prop :=
-  ∀ t, (E.sys t).audit <+: (E.sys (t + 1)).audit ∧
+  ∀ t, Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit ∧
     E.cfg.maj .audit ≤ (E.sys t).copies .audit
 
-/-- **I-A2**: Tenant audit export: filtered to tenant's events + relevant system events. Delivered on tenant VLAN. Coherent enough for independent compliance demonstration. -/
+/-- **I-A2**: Tenant audit export: filtered to tenant's events + relevant system events. Complete from the horizon of `I-A8` on. Delivered on tenant VLAN. Coherent enough for independent compliance demonstration. -/
 def I_A2 (E : Exec) : Prop :=
   (∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
     r ∈ E.cfg.tenantExport ten recs) ∧
   (∀ ten (recs : List Record) r, r ∈ E.cfg.tenantExport ten recs → r.tenant = ten)
 
-/-- **I-NG7**: Every native data-plane operation produces an audit event identical in shape to the existing S3 / NFS / FUSE audit events when it reaches the gateway dispatch path (auto-fires through `GatewayOps`); operations rejected at the proto-handler boundary (e.g., I-NG1 SAN/payload mismatch, I-NG6c missing dual-flag, I-NG11 stream cap exceeded, I-NG12 fenced write, I-NG14 lease-against-draining-node, etc.) emit a *security-failure* audit event via an explicit emit hook at the proto-handler boundary so no native op — accepted or rejected — escapes the audit pipeline. The `principal` field carries the cert SAN URI in canonical form; the `tenant_id`, `namespace_id`, and `workflow_ref` fields carry the validated request payload values (workflow_ref defaults to the literal `unattributed` when absent and tenant policy permits). The record need not be durable before the operation is acknowledged: it is owed within the audit window `δ_A`, and a window lost to a crash is answered by a gap record, never for a tenant in backpressure mode (amended 2026-12-19, `theorem.md` §4 (A) deferred classes, §7 G41c, D29b). -/
+/-- **I-A8**: A record leaves the audit log only when it is older than the retention of its class, or, for a data-plane record, when the node's records of that tenant take more room than they may; only after it was owed; only when no hold covers the tenant; and only when the tenant's audit pipeline, if there is one, has confirmed this very record. Removal goes by a horizon for each tenant, class and node, which only advances, and the log itself says where it is, neither more nor less. A horizon is in the time that the node gave its records, which never goes back, and does not pass what the node has handed over. That it moves and that the records leave is one step. A hold covers what is at or after the horizon when it is set, and whoever sets it is told where that is. The limits of data-plane records are 30 days and 1% of the node's capacity, whichever comes first; what a hold or an unconfirmed delivery keeps does not count towards them, and shortens nobody else's. All together never take more than 10% of a disk, and no tenant can take all of that. The other classes are kept 1 year, or longer where a compliance tag says so. The limits are settings of the cluster, and those of data-plane records also of a node; none is below 90 days for the other classes, or 1 day and 0.1% for data-plane records, and a lower one counts only for records made after it was set (owner, 2026-12-26; `theorem.md` §4 (A), §7 G48). -/
+def I_A8 (E : Exec) : Prop :=
+  A_retention E
+
+/-- **I-NG7**: Every data-plane operation of a tenant, on every surface (S3, NFS, FUSE, native), is recorded once for each request of the client, at the edge of the protocol: writes, deletes, renames, creates, changes of attributes and rights, and refusals always; reads, listings and lookups where the tenant or the namespace has them switched on, and always for a strict tenant, which is one in backpressure mode or with a HIPAA tag. To turn the switch is a policy change (`I-A7`). A refusal at the edge of the native protocol (`I-NG1`, `I-NG6c`, `I-NG11`, `I-NG12`, `I-NG14`) is recorded as a *security failure*. A record has the time, the protocol, the operation, the outcome from a closed list, the principal (the certificate's SAN) and the identity if there is one (`I-Acc1`), the namespace, the object's id and never its name, the `workflow_ref` (`unattributed` when there is none and the tenant's policy permits that), and the bytes. It need not be durable before the operation is acknowledged: it is owed within the audit window `δ_A`, which begins anew when a node that could not reach the audit log can again. A window that is lost by then is answered by a gap record. For a tenant in backpressure mode the record is in the audit log before the operation is judged or has any effect, how it ended is added later, and an operation whose record cannot get there is refused, which is counted and not recorded (amended 2026-12-19, G41c, D29b; 2026-12-28, G48, owner's decisions of 2026-12-26). -/
 def I_NG7 (E : Exec) : Prop :=
-  DeferredRecorded E .dataPlane
+  DeferredRecorded E .dataPlane ∧ A_reads E ∧ A_first E
 
 /-- **I-NG23**: `AcquireLease` and `ReleaseLease` produce audit events as gateway-dispatched ops do (per I-NG7). `RenewLease` does NOT emit per-event audit; instead the metric `kiseki_native_lease_renewals_total{tenant, namespace}` increments on each successful renewal. Renewals at default 1/3-TTL cadence on 10 000 active leases would otherwise produce 3.6 M audit events / hour; the counter conveys the same SLO signal at fixed cost. (Resolves gate-1 F-M2.) Renewals are therefore outside `theorem.md` §4 (A)'s E_sec, and acquire and release are recorded by route (a) (G40d). -/
 def I_NG23 (E : Exec) : Prop :=
