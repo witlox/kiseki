@@ -61,3 +61,15 @@ impl Session {
         vouched.then_some(()).ok_or(Over::Ended)
     }
 }
+
+/// What the pass in a client's own certificate stands for, by which it says over NFS who it
+/// is (ADR-059 D3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pass {
+    /// SHA-256 of the public key, as a certificate has it (`SubjectPublicKeyInfo`). It is of
+    /// no use without the private one.
+    pub of: [u8; 32],
+    /// Who it was given to, by the same rules as an S3 key.
+    pub session: Session,
+}

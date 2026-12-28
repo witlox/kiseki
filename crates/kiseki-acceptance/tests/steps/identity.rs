@@ -32,6 +32,8 @@ use super::s3_keys::{
 };
 use crate::KisekiWorld;
 
+mod nfs;
+
 const COUNTS: Duration = Duration::from_secs(60);
 
 /// The tenant's identity provider, as far as it signs.
@@ -170,6 +172,8 @@ pub struct People {
     file: Option<tempfile::NamedTempFile>,
     /// Where the mounts of [`HERS_AND_HIS`] read theirs.
     files: Vec<tempfile::NamedTempFile>,
+    /// Where the tool has put their certificates for NFS.
+    nfs: Vec<tempfile::TempDir>,
     /// Her short-lived S3 keys, one from each node.
     s3: Vec<S3Session>,
     /// The bucket's list before Alice did anything to it.

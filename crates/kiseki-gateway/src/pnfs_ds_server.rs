@@ -28,19 +28,18 @@
 #![allow(clippy::doc_markdown)]
 
 use kiseki_common::ids::OrgId;
-use kiseki_common::rights::{Requester, Whose};
-use std::io;
+use kiseki_common::rights::Requester;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
-
-use rustls::ServerConfig;
 
 use crate::error::GatewayError;
 use crate::nfs4_server::{
     again, compound_answer, nfs4_status, op, op_create_session, op_destroy_session,
     op_exchange_id_with_role, op_sequence, refused, Sequence, ServerRole, SessionManager,
 };
-use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
+use crate::nfs_connection::{Door, Service};
+use crate::nfs_pass::NfsTls;
+use crate::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::{GatewayOps, ReadRequest};
 use crate::pnfs::{FhValidateError, PnfsFhMacKey, PnfsFileHandle};
 
@@ -71,6 +70,8 @@ pub const ALLOWED_DS_OPS: [u32; 9] = [
 /// What a data server works with. One per storage node; it keeps no state of
 /// the files (I-PN2).
 pub struct DsContext<G: GatewayOps + Send + Sync + 'static> {
+    /// Whose files are served.
+    pub tenant_id: OrgId,
     /// Underlying gateway used to satisfy `GatewayOps::read` (decrypts
     /// chunks server-side per I-PN3).
     pub gateway: Arc<G>,
@@ -127,87 +128,28 @@ struct DsCompoundState {
     current_fh: Option<PnfsFileHandle>,
 }
 
-/// Drive a single connection (sync — caller spawns a thread).
-/// Mirrors `handle_nfs4_connection` from the MDS path.
-///
-/// Generic over the stream type so the same dispatcher serves both
-/// raw `TcpStream` (plaintext fallback) and `rustls::StreamOwned`
-/// (TLS default) per ADR-038 §D4.
-pub async fn handle_ds_connection<G, S>(
-    stream: &mut S,
-    ctx: &Arc<DsContext<G>>,
-    sessions: &SessionManager,
-) -> io::Result<()>
-where
-    G: GatewayOps + Send + Sync + 'static,
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    loop {
-        let buf = match crate::nfs_opening::read_call(stream).await {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => {
-                // 2026-05-10: surface the first bytes the framing layer
-                // tripped on. Without this, node2/node3 silently rejected
-                // the kernel's first frame as "frame exceeds 16MB" with
-                // no way to tell what the kernel actually sent. Diagnostic
-                // for the Phase 3 read-hang investigation.
-                tracing::debug!(
-                    error = %e,
-                    "DS framing error; closing connection"
-                );
-                return Err(e);
-            }
-        };
-        let mut reader = XdrReader::new(&buf);
+struct DataServer<G: GatewayOps + Send + Sync + 'static> {
+    ctx: Arc<DsContext<G>>,
+    sessions: SessionManager,
+}
 
-        let header = RpcCallHeader::decode(&mut reader)?;
+impl<G: GatewayOps + Send + Sync + 'static> Service for DataServer<G> {
+    const LOWEST: u32 = 4;
 
-        // RFC 8881 §20: kernel pNFS clients use the SAME forward TCP
-        // connection for back-channel callback probes (NFS4_CB_PROGRAM
-        // CB_NULL, procedure 0). Without this the kernel rejects the
-        // DS as un-bindable for callbacks and falls back to slow MDS
-        // reads — same shape as the MDS handler at `nfs4_server.rs:
-        // 306-311`. Pre-fix the DS handler missed this; nodes that
-        // received CB_NULL replied PROG_MISMATCH, leaving the kernel
-        // stuck waiting on a ~5 s connection-establishment retry timer.
-        if header.program == crate::nfs4_server::NFS4_CB_PROGRAM && header.procedure == 0 {
-            let mut w = XdrWriter::new();
-            encode_reply_accepted(&mut w, header.xid, 0); // SUCCESS
-            crate::nfs_xdr::write_rm_message_async(stream, &w.into_bytes()).await?;
-            continue;
-        }
+    fn tenant(&self) -> OrgId {
+        self.ctx.tenant_id
+    }
 
-        if header.program != 100_003 || header.version != 4 {
-            let mut w = XdrWriter::new();
-            encode_reply_accepted(&mut w, header.xid, 2); // PROG_MISMATCH
-                                                          // Per RFC 5531: PROG_MISMATCH carries (low, high) version
-                                                          // hints. Without these the kernel may misinterpret the
-                                                          // reply and retry with malformed framing — matches the
-                                                          // MDS handler.
-            w.write_u32(4); // low
-            w.write_u32(4); // high
-            crate::nfs_xdr::write_rm_message_async(stream, &w.into_bytes()).await?;
-            continue;
-        }
-
-        // RFC 5531: procedure 0 is the NFS NULL ping (no-op). Reply
-        // with empty SUCCESS — same shape as MDS.
-        if header.procedure == 0 {
-            let mut w = XdrWriter::new();
-            encode_reply_accepted(&mut w, header.xid, 0); // SUCCESS
-            crate::nfs_xdr::write_rm_message_async(stream, &w.into_bytes()).await?;
-            continue;
-        }
-        if header.procedure != 1 {
-            let mut w = XdrWriter::new();
-            encode_reply_accepted(&mut w, header.xid, 3); // PROC_UNAVAIL
-            crate::nfs_xdr::write_rm_message_async(stream, &w.into_bytes()).await?;
-            continue;
-        }
-
-        let reply = dispatch_ds_compound(&header, &mut reader, ctx, sessions).await;
-        crate::nfs_xdr::write_rm_message_async(stream, &reply).await?;
+    async fn answer(
+        &self,
+        header: &RpcCallHeader,
+        message: &[u8],
+        who: Requester,
+        _: Option<u32>,
+    ) -> Vec<u8> {
+        let mut reader = XdrReader::new(message);
+        let _ = RpcCallHeader::decode(&mut reader);
+        dispatch_ds_compound(header, &mut reader, &self.ctx, &self.sessions, &who).await
     }
 }
 
@@ -221,7 +163,7 @@ pub async fn run_ds_server<G: GatewayOps + Send + Sync + 'static>(
     addr: SocketAddr,
     ctx: Arc<DsContext<G>>,
     shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
-    tls: Option<Arc<ServerConfig>>,
+    tls: Option<NfsTls>,
 ) {
     let listener = match TcpListener::bind(addr) {
         Ok(l) => l,
@@ -240,7 +182,7 @@ pub async fn serve_ds_listener<G: GatewayOps + Send + Sync + 'static>(
     listener: TcpListener,
     ctx: Arc<DsContext<G>>,
     shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
-    tls: Option<Arc<ServerConfig>>,
+    tls: Option<NfsTls>,
 ) {
     let _ = listener.set_nonblocking(true);
     if let Ok(addr) = listener.local_addr() {
@@ -254,8 +196,9 @@ pub async fn serve_ds_listener<G: GatewayOps + Send + Sync + 'static>(
         }
     };
 
-    let tls = tls.map(|tls| Arc::new(crate::nfs_opening::Opening::new(&tls)));
-    let sessions = Arc::new(SessionManager::new());
+    let door = Arc::new(Door::new(tls));
+    let sessions = SessionManager::new();
+    let server = Arc::new(DataServer { ctx, sessions });
 
     loop {
         if let Some(ref s) = shutdown {
@@ -275,30 +218,9 @@ pub async fn serve_ds_listener<G: GatewayOps + Send + Sync + 'static>(
             Err(_) => continue,
         };
 
-        let ctx = Arc::clone(&ctx);
-        let sessions = Arc::clone(&sessions);
-        let tls = tls.clone();
+        let (door, server) = (Arc::clone(&door), Arc::clone(&server));
         tokio::spawn(async move {
-            let _ = stream.set_nodelay(true);
-            if let Some(tls) = tls {
-                match tls.open(stream, peer, &|_, _| None).await {
-                    Ok(None) => {}
-                    Ok(Some(mut tls_stream)) => {
-                        if let Err(e) = handle_ds_connection(&mut tls_stream, &ctx, &sessions).await
-                        {
-                            tracing::debug!(error = %e, peer = %peer, "DS-over-TLS connection ended");
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, peer = %peer, "DS: no TLS connection was made");
-                    }
-                }
-            } else {
-                let mut s = stream;
-                if let Err(e) = handle_ds_connection(&mut s, &ctx, &sessions).await {
-                    tracing::debug!(error = %e, peer = %peer, "DS plaintext connection ended");
-                }
-            }
+            door.serve(stream, peer, server.as_ref()).await;
         });
     }
 }
@@ -310,6 +232,7 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
     reader: &mut XdrReader<'_>,
     ctx: &DsContext<G>,
     sessions: &SessionManager,
+    who: &Requester,
 ) -> Vec<u8> {
     let t_start = std::time::Instant::now();
     let _tag = reader.read_opaque().unwrap_or_default();
@@ -331,7 +254,7 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
         if op_code == op::SEQUENCE {
             // A session gives nothing here: each READ is judged by itself.
             let place = (op_results.len(), num_ops);
-            let begun = op_sequence(reader, sessions, &nobody(), place);
+            let begun = op_sequence(reader, sessions, &who.whose(), place);
             match begun {
                 Ok(Sequence::New(turn, answer)) => {
                     in_turn = Some(turn);
@@ -347,7 +270,7 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
             }
         }
 
-        let (status, result) = process_ds_op(op_code, reader, ctx, sessions, &mut state).await;
+        let (status, result) = process_ds_op(op_code, reader, ctx, sessions, who, &mut state).await;
         op_results.push(result);
 
         if status != nfs4_status::NFS4_OK {
@@ -379,21 +302,12 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
     buf
 }
 
-/// Whose the clients and sessions here are.
-fn nobody() -> Whose {
-    asked_by(OrgId(uuid::Uuid::nil())).whose()
-}
-
-/// Who asks: a data server knows nobody yet (ADR-059 step 8).
-fn asked_by(tenant: OrgId) -> Requester {
-    Requester::unidentified(tenant)
-}
-
 async fn process_ds_op<G: GatewayOps + Send + Sync + 'static>(
     op_code: u32,
     reader: &mut XdrReader<'_>,
     ctx: &DsContext<G>,
     sessions: &SessionManager,
+    who: &Requester,
     state: &mut DsCompoundState,
 ) -> (u32, Vec<u8>) {
     if !crate::pnfs_security_kernel::is_allowed_ds_opcode(op_code) {
@@ -402,7 +316,7 @@ async fn process_ds_op<G: GatewayOps + Send + Sync + 'static>(
         w.write_u32(nfs4_status::NFS4ERR_NOTSUPP);
         return (nfs4_status::NFS4ERR_NOTSUPP, w.into_bytes());
     }
-    let whose = nobody();
+    let whose = who.whose();
     match op_code {
         op::EXCHANGE_ID => op_exchange_id_with_role(reader, sessions, &whose, ServerRole::Ds).await,
         op::CREATE_SESSION => op_create_session(reader, sessions, &whose).await,
@@ -411,8 +325,8 @@ async fn process_ds_op<G: GatewayOps + Send + Sync + 'static>(
             crate::nfs4_server::op_destroy_clientid(reader, sessions, &whose).await
         }
         op::RECLAIM_COMPLETE => crate::nfs4_server::op_reclaim_complete(reader).await,
-        op::PUTFH => op_putfh_ds(reader, ctx, state).await,
-        op::READ => op_read_ds(reader, ctx, state).await,
+        op::PUTFH => op_putfh_ds(reader, ctx, who, state).await,
+        op::READ => op_read_ds(reader, ctx, who, state).await,
         op::GETATTR => op_getattr_ds(reader, ctx, state).await,
         // I-PN7: every other op is rejected.
         _ => {
@@ -446,6 +360,7 @@ fn fh_shape(fh: &PnfsFileHandle) -> FhShape {
 async fn op_putfh_ds<G: GatewayOps + Send + Sync + 'static>(
     reader: &mut XdrReader<'_>,
     ctx: &DsContext<G>,
+    who: &Requester,
     state: &mut DsCompoundState,
 ) -> (u32, Vec<u8>) {
     let mut w = XdrWriter::new();
@@ -456,7 +371,8 @@ async fn op_putfh_ds<G: GatewayOps + Send + Sync + 'static>(
         return (nfs4_status::NFS4ERR_BADHANDLE, w.into_bytes());
     };
 
-    let Ok(fh) = PnfsFileHandle::decode(&bytes) else {
+    let fh = PnfsFileHandle::decode(&bytes).ok();
+    let Some(fh) = fh.filter(|fh| fh.tenant_id == who.tenant()) else {
         w.write_u32(nfs4_status::NFS4ERR_BADHANDLE);
         return (nfs4_status::NFS4ERR_BADHANDLE, w.into_bytes());
     };
@@ -521,6 +437,7 @@ async fn op_putfh_ds<G: GatewayOps + Send + Sync + 'static>(
 async fn op_read_ds<G: GatewayOps + Send + Sync + 'static>(
     reader: &mut XdrReader<'_>,
     ctx: &DsContext<G>,
+    who: &Requester,
     state: &DsCompoundState,
 ) -> (u32, Vec<u8>) {
     let _stateid = reader.read_opaque_fixed(16).unwrap_or_default();
@@ -562,11 +479,9 @@ async fn op_read_ds<G: GatewayOps + Send + Sync + 'static>(
         // names the object from before.
         let id = fh.composition_id;
         let posix = crate::ops::ReadSurface::Posix;
-        // The handle says what it is for, not who may (ADR-059 D6). Its tenant is
-        // the listener's, which takes no other one's certificate. The connection
-        // will say who asks once NFS can show an identity (D3).
-        let who = asked_by(fh.tenant_id);
-        let name = ctx.gateway.current_name(&who, fh.namespace_id, id, posix);
+        // The handle says what it is for, not who may: that the connection says
+        // (ADR-059 D6).
+        let name = ctx.gateway.current_name(who, fh.namespace_id, id, posix);
         if name.await?.is_none() {
             return Err(GatewayError::NotFound("replaced or removed".into()));
         }
@@ -633,6 +548,12 @@ mod tests {
     use crate::pnfs::derive_pnfs_fh_mac_key;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    const TENANT: OrgId = OrgId(uuid::Uuid::from_bytes([0x11; 16]));
+
+    fn nobody() -> Requester {
+        Requester::unidentified(TENANT)
+    }
+
     fn fixed_clock(t: u64) -> Arc<dyn Fn() -> u64 + Send + Sync> {
         Arc::new(move || t)
     }
@@ -683,6 +604,7 @@ mod tests {
     fn make_ctx() -> (Arc<DsContext<TrackingGateway>>, PnfsFhMacKey) {
         let key = derive_pnfs_fh_mac_key(&[0xab; 32], &[0xcd; 16]);
         let ctx = DsContext {
+            tenant_id: TENANT,
             gateway: Arc::new(TrackingGateway {
                 reads: AtomicU64::new(0),
                 fixed_response: vec![0xee; 4096],
@@ -749,7 +671,7 @@ mod tests {
         let inner = buf.into_bytes();
         let mut reader = XdrReader::new(&inner);
 
-        let (status, _) = op_putfh_ds(&mut reader, &ctx, &mut state).await;
+        let (status, _) = op_putfh_ds(&mut reader, &ctx, &nobody(), &mut state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
         assert_eq!(state.current_fh, Some(fh));
     }
@@ -767,7 +689,7 @@ mod tests {
         let mut reader = XdrReader::new(&inner);
 
         let mut state = DsCompoundState::default();
-        let (status, _) = op_putfh_ds(&mut reader, &ctx, &mut state).await;
+        let (status, _) = op_putfh_ds(&mut reader, &ctx, &nobody(), &mut state).await;
         assert_eq!(status, nfs4_status::NFS4ERR_BADHANDLE);
         assert!(state.current_fh.is_none());
     }
@@ -786,7 +708,8 @@ mod tests {
         };
         let mut state = DsCompoundState::default();
         let inner = putfh(issue_fh(&key, 5_000, 3));
-        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        let (status, _) =
+            op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &nobody(), &mut state).await;
         assert_eq!(
             status,
             nfs4_status::NFS4_OK,
@@ -794,7 +717,8 @@ mod tests {
         );
         let mut state = DsCompoundState::default();
         let inner = putfh(issue_fh(&key, 500, 3)); // expiry < now
-        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        let (status, _) =
+            op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &nobody(), &mut state).await;
         assert_eq!(
             status,
             nfs4_status::NFS4ERR_BADHANDLE,
@@ -803,7 +727,8 @@ mod tests {
         assert!(state.current_fh.is_none());
         let foreign = derive_pnfs_fh_mac_key(&[0x01; 32], &[0x02; 16]);
         let inner = putfh(issue_fh(&foreign, 5_000, 3));
-        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        let (status, _) =
+            op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &nobody(), &mut state).await;
         assert_eq!(
             status,
             nfs4_status::NFS4ERR_BADHANDLE,
@@ -830,6 +755,7 @@ mod tests {
         ));
         let (base, _) = make_ctx();
         let ctx = DsContext {
+            tenant_id: TENANT,
             gateway: Arc::clone(&base.gateway),
             mac_key: key.clone(),
             stripe_size_bytes: 1_048_576,
@@ -851,7 +777,8 @@ mod tests {
         buf.write_opaque(&layout.stripes[0].fh.encode());
         let inner = buf.into_bytes();
         let mut state = DsCompoundState::default();
-        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        let (status, _) =
+            op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &nobody(), &mut state).await;
         assert_eq!(
             status,
             nfs4_status::NFS4_OK,
@@ -859,7 +786,8 @@ mod tests {
         );
         assert!(mgr.recall_composition(comp, crate::pnfs::RecallReason::ShardSplit, 1_000, 1_000));
         let mut state = DsCompoundState::default();
-        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        let (status, _) =
+            op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &nobody(), &mut state).await;
         assert_eq!(
             status,
             nfs4_status::NFS4ERR_BADHANDLE,
@@ -885,6 +813,7 @@ mod tests {
         ));
         let (base, _) = make_ctx();
         let ctx = DsContext {
+            tenant_id: TENANT,
             gateway: Arc::clone(&base.gateway),
             mac_key: key.clone(),
             stripe_size_bytes: 1_048_576,
@@ -897,7 +826,8 @@ mod tests {
         buf.write_opaque(&fh.encode());
         let inner = buf.into_bytes();
         let mut state = DsCompoundState::default();
-        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        let (status, _) =
+            op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &nobody(), &mut state).await;
         assert_eq!(
             status,
             nfs4_status::NFS4_OK,
@@ -905,7 +835,8 @@ mod tests {
         );
         mgr.revoke_for_test(&fh);
         let mut state = DsCompoundState::default();
-        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        let (status, _) =
+            op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &nobody(), &mut state).await;
         assert_eq!(
             status,
             nfs4_status::NFS4ERR_BADHANDLE,
@@ -926,7 +857,7 @@ mod tests {
         let mut reader = XdrReader::new(&inner);
 
         let mut state = DsCompoundState::default();
-        let (status, _) = op_putfh_ds(&mut reader, &ctx, &mut state).await;
+        let (status, _) = op_putfh_ds(&mut reader, &ctx, &nobody(), &mut state).await;
         assert_eq!(status, nfs4_status::NFS4ERR_BADHANDLE);
         assert!(state.current_fh.is_none());
     }
@@ -942,7 +873,7 @@ mod tests {
         let mut reader = XdrReader::new(&inner);
 
         let state = DsCompoundState::default();
-        let (status, _) = op_read_ds(&mut reader, &ctx, &state).await;
+        let (status, _) = op_read_ds(&mut reader, &ctx, &nobody(), &state).await;
         assert_eq!(status, nfs4_status::NFS4ERR_NOFILEHANDLE);
         // No GatewayOps call.
         assert_eq!(ctx.gateway.reads.load(Ordering::SeqCst), 0);
@@ -967,7 +898,7 @@ mod tests {
         let inner = buf.into_bytes();
         let mut reader = XdrReader::new(&inner);
 
-        let (status, _) = op_read_ds(&mut reader, &ctx, &state).await;
+        let (status, _) = op_read_ds(&mut reader, &ctx, &nobody(), &state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
         assert_eq!(ctx.gateway.reads.load(Ordering::SeqCst), 1);
         // A legacy per-stripe handle's offset is stripe-relative: the
@@ -993,8 +924,12 @@ mod tests {
     async fn a_read_is_done_once() {
         let (ctx, key) = make_ctx();
         let sessions = SessionManager::new();
-        let (client, _) = sessions.client(&nobody(), b"client", [1; 8]).unwrap();
-        let session = sessions.create_session(&nobody(), client, 1).unwrap();
+        let (client, _) = sessions
+            .client(&nobody().whose(), b"client", [1; 8])
+            .unwrap();
+        let session = sessions
+            .create_session(&nobody().whose(), client, 1)
+            .unwrap();
         let header = [7, 0, 2, 100_003, 4, 1, 0, 0, 0, 0].map(u32::to_be_bytes);
         let header = RpcCallHeader::decode(&mut XdrReader::new(&header.concat())).unwrap();
         let read = async |number: u32, keep: bool| {
@@ -1013,7 +948,8 @@ mod tests {
             w.write_u32(4096);
             let asked = w.into_bytes();
             let mut reader = XdrReader::new(&asked);
-            let answer = dispatch_ds_compound(&header, &mut reader, &ctx, &sessions).await;
+            let answer =
+                dispatch_ds_compound(&header, &mut reader, &ctx, &sessions, &nobody()).await;
             let status = u32::from_be_bytes(answer[24..28].try_into().unwrap());
             (status, ctx.gateway.reads.load(Ordering::SeqCst))
         };
@@ -1027,7 +963,7 @@ mod tests {
         }
         let (status, _) = read(9, false).await;
         assert_eq!(status, nfs4_status::NFS4ERR_SEQ_MISORDERED);
-        sessions.destroy_session(&nobody(), &session);
+        sessions.destroy_session(&nobody().whose(), &session);
         let (status, reads) = read(3, false).await;
         assert_eq!((status, reads), (nfs4_status::NFS4ERR_BADSESSION, 2));
     }
@@ -1051,7 +987,7 @@ mod tests {
         let inner = buf.into_bytes();
         let mut reader = XdrReader::new(&inner);
 
-        let (status, _) = op_read_ds(&mut reader, &ctx, &state).await;
+        let (status, _) = op_read_ds(&mut reader, &ctx, &nobody(), &state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
         assert_eq!(ctx.gateway.reads.load(Ordering::SeqCst), 1);
         // Indirect: TrackingGateway always returns its fixed_response,
@@ -1077,8 +1013,15 @@ mod tests {
         let inner = buf.into_bytes();
         let mut reader = XdrReader::new(&inner);
 
-        let (status, _) =
-            process_ds_op(ALLOCATE_OP, &mut reader, &ctx, &session_mgr, &mut state).await;
+        let (status, _) = process_ds_op(
+            ALLOCATE_OP,
+            &mut reader,
+            &ctx,
+            &session_mgr,
+            &nobody(),
+            &mut state,
+        )
+        .await;
         assert_eq!(status, nfs4_status::NFS4ERR_NOTSUPP);
         assert!(state.current_fh.is_none());
     }

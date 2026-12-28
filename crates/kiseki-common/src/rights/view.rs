@@ -245,7 +245,7 @@ fn joined(here: &[Entry], below: &[Entry]) -> Vec<Entry> {
 /// it. What a directory hands on to things made below it stays too.
 ///
 /// Whom an entry denies something is not let in: what the mode gives the group comes after
-/// every such entry. What the list denied everybody, or the group itself after it had
+/// every such entry. What it keeps from the group comes at the group's place. What the list denied everybody, or the group itself after it had
 /// allowed it something, the mode says anew.
 #[must_use]
 pub fn with_mode(list: &[Entry], mode: u32, directory: bool) -> Vec<Entry> {
@@ -271,6 +271,9 @@ pub fn with_mode(list: &[Entry], mode: u32, directory: bool) -> Vec<Entry> {
     let owner_at = first(&owner).map(after_denials);
     let group_named = first(&group);
     let group_at = group_named.map(|at| at.max(after_denials(here.len())));
+    // What it is denied opens nothing, so that comes as early as the owner lets it: before
+    // what everybody has.
+    let group_shut = group_named.max(owner_at.filter(|_| group.is_some()));
 
     let mut new = Vec::with_capacity(list.len() + 6);
     let mut shut = Rights::default();
@@ -284,12 +287,13 @@ pub fn with_mode(list: &[Entry], mode: u32, directory: bool) -> Vec<Entry> {
             if group_named == Some(at) {
                 new.push(names(who));
             }
+            let groups = mode >> 3;
             if group_at == Some(at) {
-                let (groups, others) = (mode >> 3, reach_of(mode, directory));
-                let not = others.but(reach_of(groups, directory));
-                let theirs = [(true, rights_of(groups, directory)), (false, not)];
-                let theirs = theirs.into_iter().filter(|(_, rights)| !rights.is_empty());
-                new.extend(theirs.map(|(allow, rights)| just(who, allow, rights)));
+                new.push(just(who, true, rights_of(groups, directory)));
+            }
+            if group_shut == Some(at) {
+                let not = reach_of(mode, directory).but(reach_of(groups, directory));
+                new.push(just(who, false, not));
             }
         }
         if let Some(old) = here.get(at) {

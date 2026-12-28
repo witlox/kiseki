@@ -9,6 +9,7 @@ use kiseki_common::ids::OrgId;
 use kiseki_common::rights::{Identity, Requester};
 use zeroize::Zeroizing;
 
+pub use crate::mem_gateway::rights::NotGiven;
 use crate::mem_gateway::same_tenant;
 use crate::s3_auth::{AccessKeyStore, AuthError, SignedBody};
 
@@ -41,18 +42,6 @@ pub struct GivenKey {
     pub expires: u64,
     /// Whom the provider vouched for.
     pub who: Identity,
-}
-
-/// Why no key is given.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NotGiven {
-    /// The token does not hold, or there is no such tenant or provider. Which of them is
-    /// told to nobody: this is a door for everybody.
-    Refused,
-    /// The token holds, and with its groups the session token would be too long.
-    TooLong,
-    /// This node can't tell now, or can't record it.
-    Unavailable,
 }
 
 /// That a node has the settings of all tenants as they were when it was asked to

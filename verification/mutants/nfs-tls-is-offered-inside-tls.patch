@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
-index 22c6c500..bf8de651 100644
---- a/crates/kiseki-gateway/src/nfs_opening.rs
-+++ b/crates/kiseki-gateway/src/nfs_opening.rs
-@@ -188,7 +188,7 @@ where
-     loop {
-         let message = read_rm_message_async(stream).await?;
-         match RpcCallHeader::decode_with_flavor(&mut XdrReader::new(&message)) {
--            Ok((header, AUTH_TLS)) => {
-+            Ok((header, AUTH_TLS)) if false => {
-                 write_rm_message_async(stream, &auth_error(header.xid, AUTH_BADCRED)).await?;
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -234,7 +234,7 @@
+             if self.ends_ms.is_some_and(|(until, _)| until <= now_ms()) {
+                 return self.refuse("its certificate is over").await;
              }
-             _ => return Ok(message),
+-            let known = if flavor == AUTH_TLS {
++            let known = if flavor == AUTH_TLS && header.procedure > 99 {
+                 // There is TLS already, or none on this listener (RFC 9289 §4.1).
+                 Some(auth_error(header.xid, AUTH_BADCRED))
+             } else {

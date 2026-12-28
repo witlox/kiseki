@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -148,7 +148,7 @@
+             audit: None,
+             files: Arc::default(),
+             passes: Arc::new(crate::nfs_pass::NoPasses),
+-            asking: Arc::new(crate::places::Places::new(crate::places::OF_A_TENANT)),
++            asking: Arc::new(crate::places::Places::new(100_000)),
+         }
+     }
+ 

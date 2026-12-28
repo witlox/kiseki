@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/nfs_certificate.rs
++++ b/crates/kiseki-client/src/nfs_certificate.rs
+@@ -222,7 +222,7 @@
+     let read = || {
+         let opened = std::fs::File::open(file)?;
+         let is = opened.metadata()?;
+-        if is.uid() != of || is.permissions().mode() & 0o077 != 0 {
++        if is.permissions().mode() & 0o077 != 0 {
+             return Err(Error::other(
+                 "others can read this key, or have put it here. Remove it and the certificate \
+                  beside it: a new one is made then",

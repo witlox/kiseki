@@ -102,6 +102,7 @@ fn node(log: &Arc<MemShardStore>, chunks: Arc<dyn AsyncChunkOps>) -> Node {
         Some(Arc::clone(&layouts)),
     );
     let ds = DsContext {
+        tenant_id: TENANT,
         gateway: Arc::clone(&gw),
         mac_key,
         stripe_size_bytes: 1_048_576,
@@ -252,7 +253,8 @@ impl Node {
         let body = compound(fh, code, op);
         let mut reader = XdrReader::new(&body);
         let sessions = SessionManager::new();
-        second(&dispatch_ds_compound(&call, &mut reader, &self.ds, &sessions).await)
+        let nobody = Requester::unidentified(TENANT);
+        second(&dispatch_ds_compound(&call, &mut reader, &self.ds, &sessions, &nobody).await)
     }
 
     async fn read(&self, fh: &[u8]) -> Result<Vec<u8>, u32> {

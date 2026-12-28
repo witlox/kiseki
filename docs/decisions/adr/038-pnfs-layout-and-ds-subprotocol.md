@@ -130,6 +130,14 @@ with a TLS-wrapping listener built from the same cert/key/CA bundle
 already loaded at boot in `runtime.rs`. **No new crypto code**, no
 new key material, no new trust roots.
 
+**Amendment of 2026-12-28 (ADR-059 D3, step 8).** A client may show a
+certificate that it signed itself, if this carries a pass that the cluster
+made for its public key. The pass says who the client is; a certificate of
+the Cluster CA says only which tenant it belongs to. Both listeners judge
+it at each call. An fh4 still names a file and nobody: the data server
+judges each READ by who shows it. The trust root of such a certificate is
+the tenant's key, under which the pass is sealed.
+
 **Client kernel requirement**: NFS-over-TLS lands in mainline Linux
 kernel 6.5 (Aug 2023) and stabilizes in 6.7 (Jan 2024). pNFS+TLS
 specifically is solid as of 6.7+. As of 2026, mainstream distros

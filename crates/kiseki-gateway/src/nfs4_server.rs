@@ -16,7 +16,6 @@
 #![allow(clippy::unused_async)]
 
 use std::io;
-use std::sync::Arc;
 
 use crate::nfs4_acl::{self, Ace, Unfit};
 use crate::nfs4_state::{Begun, Locker, NoLock, SessionId, Turn, LEASE, MAX_KEPT, SLOTS};
@@ -195,58 +194,20 @@ pub async fn handle_nfs4_first_compound<G: GatewayOps>(
     dispatch_compound(header, &mut reader, ctx, sessions).await
 }
 
-/// Handle one NFSv4 connection (after the first message). Async-native.
-pub async fn handle_nfs4_connection<G: GatewayOps, S>(
-    mut stream: S,
-    ctx: Arc<NfsContext<G>>,
-    sessions: Arc<SessionManager>,
-) -> io::Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    loop {
-        let msg = match crate::nfs_opening::read_call(&mut stream).await {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e),
-        };
-
-        let mut reader = XdrReader::new(&msg);
-        let header = RpcCallHeader::decode(&mut reader)?;
-
-        // RFC 8881 §20 — accept CB_NULL on the back-channel program.
-        if header.program == NFS4_CB_PROGRAM && header.procedure == 0 {
-            let mut w = XdrWriter::new();
-            encode_reply_accepted(&mut w, header.xid, 0); // SUCCESS
-            crate::nfs_xdr::write_rm_message_async(&mut stream, &w.into_bytes()).await?;
-            continue;
-        }
-
-        if header.program != NFS4_PROGRAM || header.version != NFS4_VERSION {
-            let mut w = XdrWriter::new();
-            encode_reply_accepted(&mut w, header.xid, 2); // PROG_MISMATCH
-            w.write_u32(NFS4_VERSION);
-            w.write_u32(NFS4_VERSION);
-            crate::nfs_xdr::write_rm_message_async(&mut stream, &w.into_bytes()).await?;
-            continue;
-        }
-
-        if header.procedure == 0 {
-            let mut w = XdrWriter::new();
-            encode_reply_accepted(&mut w, header.xid, 0); // SUCCESS
-            crate::nfs_xdr::write_rm_message_async(&mut stream, &w.into_bytes()).await?;
-            continue;
-        }
-        if header.procedure != 1 {
-            let mut w = XdrWriter::new();
-            encode_reply_accepted(&mut w, header.xid, 3); // PROC_UNAVAIL
-            crate::nfs_xdr::write_rm_message_async(&mut stream, &w.into_bytes()).await?;
-            continue;
-        }
-
-        let reply = dispatch_compound(&header, &mut reader, &ctx, &sessions).await;
-        crate::nfs_xdr::write_rm_message_async(&mut stream, &reply).await?;
-    }
+/// The answer to a COMPOUND that this node cannot judge now: nothing of it was done, and the
+/// client sends it again. Its slot has not seen it.
+pub(crate) fn later(header: &RpcCallHeader, message: &[u8]) -> Vec<u8> {
+    let mut reader = XdrReader::new(message);
+    let _ = RpcCallHeader::decode(&mut reader);
+    let _tag = reader.read_opaque();
+    let _minor_version = reader.read_u32();
+    let first = reader
+        .read_u32()
+        .is_ok_and(|ops| ops > 0)
+        .then(|| reader.read_u32());
+    let first = first.and_then(Result::ok);
+    let results = first.map(|op| refused(op, nfs4_status::NFS4ERR_DELAY).1);
+    compound_answer(header, nfs4_status::NFS4ERR_DELAY, results.as_slice(), None)
 }
 
 /// The status of an operation on a name: only a gateway that says there

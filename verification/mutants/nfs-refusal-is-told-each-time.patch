@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/nfs_certificate.rs b/crates/kiseki-client/src/nfs_certificate.rs
+index 1afa2f6f..f4ccddfb 100644
+--- a/crates/kiseki-client/src/nfs_certificate.rs
++++ b/crates/kiseki-client/src/nfs_certificate.rs
+@@ -146,7 +146,7 @@ impl<G: GivesPasses> NfsCertificate<G> {
+                     (now, wrong) = (new, None);
+                 }
+                 Err(why) => {
+-                    if wrong.as_ref() != Some(&why) {
++                    if wrong.as_ref() != Some(&why) || now.life().is_zero() {
+                         told(Err(&why));
+                     }
+                     wrong = Some(why);

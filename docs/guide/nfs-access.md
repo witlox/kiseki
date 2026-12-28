@@ -42,7 +42,8 @@ opt-ins.
 
 With a TLS bundle, a client either begins with the TLS handshake or asks for it
 as RFC 9289 has it, which is what Linux does with `xprtsec=mtls`. The client
-needs a certificate of the cluster's CA. `xprtsec=tls` shows none, so the server
+needs a certificate: one that says [who it is](#who-the-client-is), or one of the
+cluster's CA. `xprtsec=tls` shows none, so the server
 ends the handshake. Before the handshake the server answers only what `mount`
 needs: whether there is TLS, which versions there are, and, for NFSv3, the
 handle of the export's root. Everything else is refused (`AUTH_TOOWEAK`).
@@ -72,6 +73,10 @@ mount -t nfs -o vers=3,proto=tcp,port=2049,mountport=2049,xprtsec=mtls <node>:/ 
 Leave out `xprtsec=mtls` if the cluster has no TLS. With it, `tlshd` (of `ktls-utils`) must run
 on the client and know the client's certificate and key, and the cluster's CA.
 
+For pNFS over TLS, the certificate of each storage node must name the node's **address**
+(`iPAddress`), because Linux checks a data server by that. A node that lacks it warns when it
+starts, and clients then read through the node that they mounted.
+
 Each machine needs a host name of its own. NFSv4 tells clients apart by it, and if two that show
 no identity have the same, each ends what the other has open and locked. Where names repeat (images,
 containers), set the module option `nfs.nfs4_unique_id`.
@@ -88,10 +93,10 @@ mount -t nfs -o vers=4.2,proto=tcp,port=2049 127.0.0.1:/ /mnt/kiseki
 ## Rights
 
 A bucket is closed until its tenant's admin sets rights
-([`kiseki-admin rights`](../api/cli.md#rights)), also `default`, which is what NFS shows. **NFS
-cannot say yet who you are inside the tenant**: the user and group numbers that a client
-sends are not believed. So a mount has what the lists give `anyone`, and everything that
-they deny to somebody is denied to it. For example, for everybody of the tenant:
+([`kiseki-admin rights`](../api/cli.md#rights)), also `default`, which is what NFS shows. The user
+and group numbers that a client sends are not believed: anybody can send any. Who a client is, its
+certificate says. One without that has only what the lists give `anyone`, and everything that they
+deny to somebody is denied to it. For example, for everybody of the tenant:
 
 ```
 allow anyone pass,list,add,delete this,directories
@@ -100,10 +105,57 @@ allow anyone read,write,delete files
 
 The development setups (a single node, or `KISEKI_PROFILE=dev` without TLS) need no list.
 
+### Who the client is
+
+A client says who it is with a certificate that it makes from a token of the tenant's own identity
+provider ([which the tenant's admin enters](../api/cli.md#rights)):
+
+```bash
+kiseki-client nfs-certificate --endpoint kiseki://<node>:<port> \
+    --ca ca.pem --cert tenant.pem --key tenant.key \
+    --token-file /run/kiseki/token --out /etc/kiseki --renew
+```
+
+- `--cert` and `--key` are the tenant's certificate, as for `mount`. The new certificate is
+  `/etc/kiseki/nfs.crt`, and its key `/etc/kiseki/nfs.key`. The key is made once, never leaves the
+  machine, and without it the certificate is of no use to anybody. The directory has to be there, and to
+  be writable for nobody else. To change the key, remove both files: also a program that runs with
+  `--renew` makes new ones then.
+- `/etc/kiseki/nfs.who` says for whom the certificate is. A token of somebody else is refused, because a
+  mount goes on, with what it has read, as whomever the certificate names. To change the identity of a
+  machine, unmount, remove that file, and start the program again.
+- It holds for one hour, or for `--seconds` (900 to 43200), and never longer than the token. With
+  `--renew` the program stays and makes a new one when a third of the time is left. Something else has
+  to renew the token in the file.
+- In the configuration of `tlshd` (`/etc/tlshd/config`; older versions read `/etc/tlshd.conf`, which wins if
+  both are there):
+
+  ```ini
+  [authenticate.client]
+  x509.truststore = /etc/kiseki/ca.pem
+  x509.certificate = /etc/kiseki/nfs.crt
+  x509.private_key = /etc/kiseki/nfs.key
+  ```
+
+  The server's certificate has to have the name or the address that the `mount` command uses.
+
+**This is one identity for the whole machine.** `tlshd` shows the same certificate for every mount, and
+everybody who reaches the mount acts as that identity. It suits a machine of one job or one service. On
+a machine that several people share, use the [FUSE mount](fuse-mount.md), which has an identity for each
+mount.
+
+When the certificate is over and there is no new one, or the tenant's admin has ended the provider's
+sessions, the server ends the connection. The mount then waits, as for a server that is away (with `soft`
+it gives errors). Linux connects again by itself, and goes on once there is a new certificate. The
+server's log says that a client is not served, and why.
+
+One certificate cannot be withdrawn alone. To shut out a machine, the tenant's admin ends all sessions
+of the provider (`kiseki-admin identity-provider end-sessions`), and the others get new certificates.
+
 ## Authentication
 
-**What ships:** AUTH_SYS. There is no RPCSEC_GSS implementation on the
-wire.
+**What ships:** the client's certificate, see [Who the client is](#who-the-client-is). The credential in
+the calls is AUTH_SYS, which decides nothing. There is no RPCSEC_GSS implementation on the wire.
 
 **Specified, not built:** Kerberos (RPCSEC_GSS: krb5, krb5i, krb5p) for
 production. `nfs_auth.rs` defines the credential types and a
@@ -151,8 +203,15 @@ Every file has a rights list, the same over every protocol
 ([mount guide](fuse-mount.md#modes-and-owners)). The mode, owner and group that `ls -l` shows are
 worked out from it.
 
-**A request over NFS has no identity yet**: Kiseki does not believe the user number that a client sends.
-It may do what the list gives to `anyone`, and nothing else. For `chmod` that means:
+With [a certificate that says who the client is](#who-the-client-is), modes work as on a mount: a new
+file is its maker's, `chmod` changes its list, and a private mode is private. Over NFSv4 the owner is shown
+by name. Over NFSv3 a file of the client's own identity is shown with the user number that the first call
+by somebody other than root had, and everybody else's as `nobody` (65534). A connection ends with its
+certificate, so where several users share a mount that number can change with the next one. It decides
+nothing at the server, but programs that compare owners (`git`, `ssh`) can refuse files. Use NFSv4 there.
+
+**Without one a request has no identity.** It may do what the list gives to `anyone`, and nothing else.
+For `chmod` that means:
 
 - `chmod` to the mode that is shown succeeds. Any other is "Operation not permitted", unless the
   list gives `anyone` the right `rights` and the file has an owner.
@@ -224,6 +283,6 @@ namespaces as a top-level directory, matching the S3 bucket mapping.
 2. **Times cannot be set**: `touch -d` reports success and changes nothing. Without an identity
    `chmod` is refused.
 3. **Locks are of one node**: use one node for all clients that lock the same files.
-4. **No Kerberos**: AUTH_SYS only.
+4. **No Kerberos**: a certificate says who the client is, for the whole machine.
 5. **No extended attributes, no POSIX ACLs, no writable shared mmap.**
 6. **One exported namespace** per listener.

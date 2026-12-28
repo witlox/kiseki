@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/places.rs b/crates/kiseki-gateway/src/places.rs
-index 2457bf6d..964efc9c 100644
 --- a/crates/kiseki-gateway/src/places.rs
 +++ b/crates/kiseki-gateway/src/places.rs
-@@ -11,7 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+@@ -11,7 +11,7 @@
  
  /// How many of one address are looked at together. Many jobs of a tenant may start at once
  /// behind one address: the others wait.
 -pub(crate) const OF_AN_ADDRESS: usize = 64;
 +pub(crate) const OF_AN_ADDRESS: usize = 6400;
- const PLACE_WAIT: Duration = Duration::from_secs(5);
- 
- /// How many addresses or tenants without a request may be remembered.
+ /// How many of one tenant are.
+ #[cfg(any(feature = "native", feature = "s3"))]
+ pub(crate) const OF_A_TENANT: usize = 256;

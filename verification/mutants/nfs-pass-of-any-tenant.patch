@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/passes.rs b/crates/kiseki-server/src/cluster_control/passes.rs
+index a644f26c..52288f7f 100644
+--- a/crates/kiseki-server/src/cluster_control/passes.rs
++++ b/crates/kiseki-server/src/cluster_control/passes.rs
+@@ -23,7 +23,7 @@ impl S3Keys {
+     ) -> Result<(Requester, u64), NoPass> {
+         let text = Some(shown.pass.as_str()).filter(|text| text.len() <= MAX_TOKEN);
+         let (pass, of) = text.and_then(read_pass).ok_or(NoPass::Over)?;
+-        if of != tenant {
++        if of != tenant && of == OrgId(uuid::Uuid::nil()) {
+             return Err(NoPass::Over);
+         }
+         let open = |keys: &TenantKeyMaterial| {

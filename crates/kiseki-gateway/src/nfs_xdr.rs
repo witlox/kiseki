@@ -293,6 +293,23 @@ impl RpcCallHeader {
     }
 }
 
+/// The number of the user that the call `message` says it is of (`AUTH_SYS`). It proves
+/// nothing, and only a client's own files are shown to it by that.
+pub(crate) fn auth_sys_uid(message: &[u8]) -> Option<u32> {
+    const AUTH_SYS: u32 = 1;
+    let mut r = XdrReader::new(message);
+    for _ in 0..6 {
+        r.read_u32().ok()?;
+    }
+    let says = OpaqueAuth::decode(&mut r).ok()?;
+    let mut body = XdrReader::new(&says.body);
+    body.read_u32().ok()?; // stamp
+    body.read_opaque().ok()?; // the machine's name
+    let uid = body.read_u32().ok()?;
+    // The highest is nobody's: `chown` takes it for "as it was".
+    (says.flavor == AUTH_SYS && uid != u32::MAX).then_some(uid)
+}
+
 /// The answer to a call whose credential does not do: `why` is an `auth_stat` of RFC 5531.
 pub(crate) fn auth_error(xid: u32, why: u32) -> Vec<u8> {
     let mut w = XdrWriter::new();
@@ -352,37 +369,42 @@ pub fn write_rm_message<W: Write>(writer: &mut W, data: &[u8]) -> io::Result<()>
     writer.flush()
 }
 
-/// Async variant of [`read_rm_message`] for the tokio-native NFS
-/// server. Same multi-fragment RM framing semantics, async I/O.
-pub async fn read_rm_message_async<R>(reader: &mut R) -> io::Result<Vec<u8>>
+/// Async variant of [`read_rm_message`] for the tokio-native NFS server. No more than the
+/// first `keep` bytes are kept, and memory is taken as they arrive: what a header announces
+/// need not come.
+pub async fn read_rm_message_async<R>(reader: &mut R, keep: usize) -> io::Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt;
+    /// A WRITE, and what is said beside the data.
+    const USUAL: usize = (1 << 20) + 4096;
     let mut buf = Vec::new();
+    let mut whole = 0;
     loop {
-        let mut hdr = [0u8; 4];
-        reader.read_exact(&mut hdr).await?;
-        let fragment_header = u32::from_be_bytes(hdr);
+        let fragment_header = reader.read_u32().await?;
         let last = (fragment_header & 0x8000_0000) != 0;
         let len = (fragment_header & 0x7FFF_FFFF) as usize;
-
-        if buf.len() + len > MAX_NFS_FRAME_SIZE {
+        whole += len;
+        if whole > MAX_NFS_FRAME_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "NFS frame exceeds 16MB limit",
             ));
         }
-
-        let start = buf.len();
-        buf.resize(start + len, 0);
-        reader.read_exact(&mut buf[start..]).await?;
-
+        let kept = len.min(keep - buf.len());
+        buf.reserve(kept.min(USUAL));
+        let mut part = (&mut *reader).take(kept as u64);
+        let mut got = part.read_to_end(&mut buf).await? as u64;
+        let mut rest = (&mut *reader).take((len - kept) as u64);
+        got += tokio::io::copy(&mut rest, &mut tokio::io::sink()).await?;
+        if got < len as u64 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         if last {
-            break;
+            return Ok(buf);
         }
     }
-    Ok(buf)
 }
 
 /// Async variant of [`write_rm_message`].

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/roles.rs
+index ce072e7a..ab72e803 100644
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -317,7 +317,7 @@ pub fn names_address(cert_der: &[u8], address: std::net::IpAddr) -> Option<bool>
+     Some(cert.extensions().iter().any(|e| {
+         matches!(e.parsed_extension(), ParsedExtension::SubjectAlternativeName(san)
+             if san.general_names.iter().any(|n|
+-                matches!(n, GeneralName::IPAddress(named) if *named == octets)))
++                matches!(n, GeneralName::IPAddress(named) if named.len() == octets.len())))
+     }))
+ }
+ 

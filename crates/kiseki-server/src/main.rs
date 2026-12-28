@@ -24,6 +24,7 @@ pub(crate) mod cluster_control;
 mod config;
 pub(crate) mod control_audit;
 pub(crate) mod drain_driver;
+mod ds_certificate;
 pub(crate) mod event_streams;
 pub(crate) mod first_touch;
 mod idp_fetch;

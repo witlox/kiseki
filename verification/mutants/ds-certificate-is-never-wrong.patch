@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/ds_certificate.rs b/crates/kiseki-server/src/ds_certificate.rs
+index 0802b74b..9a76b9f4 100644
+--- a/crates/kiseki-server/src/ds_certificate.rs
++++ b/crates/kiseki-server/src/ds_certificate.rs
+@@ -21,7 +21,7 @@ pub(crate) fn fault(pem: &[u8], at: &str) -> Option<String> {
+     }
+     let certificate = CertificateDer::from_pem_slice(pem).ok()?;
+     let named = names_address(&certificate, address)?;
+-    (!named).then(|| format!("this node's certificate does not name its address {address}"))
++    (named && false).then(|| format!("this node's certificate does not name its address {address}"))
+ }
+ 
+ #[cfg(test)]

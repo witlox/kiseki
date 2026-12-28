@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/nfs_certificate.rs
++++ b/crates/kiseki-client/src/nfs_certificate.rs
+@@ -125,7 +125,7 @@
+         let pem = made.map_err(|e| format!("no certificate can be made with the pass: {e}"))?;
+         // Another key may have been put there meanwhile.
+         let now = key_in(&self.dir).map_err(|e| e.to_string())?;
+-        if now.public_key_raw() != key.public_key_raw() {
++        if now.public_key_raw().is_empty() {
+             return Err("the key was replaced just now".into());
+         }
+         place(&self.dir, CERTIFICATE, 0o644, pem.as_bytes(), Over::Old)

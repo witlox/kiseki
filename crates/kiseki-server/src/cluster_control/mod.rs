@@ -34,6 +34,7 @@ mod identities;
 pub mod merges;
 pub mod metrics;
 pub(crate) mod opener;
+mod passes;
 pub(crate) mod policies;
 pub mod profile_watch;
 pub(crate) mod provider_keys;

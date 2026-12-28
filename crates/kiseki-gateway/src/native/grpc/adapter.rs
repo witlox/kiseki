@@ -562,6 +562,20 @@ impl GatewayDataService for GrpcAdapter {
             .map(Response::new)
     }
 
+    // ----- NFS -----
+
+    async fn get_nfs_pass(
+        &self,
+        request: Request<np::GetNfsPassRequest>,
+    ) -> Result<Response<np::GetNfsPassResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .get_nfs_pass(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
     // ----- Topology -----
 
     async fn get_topology(

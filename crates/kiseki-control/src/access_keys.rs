@@ -15,6 +15,8 @@ pub const MAX_ACCESS_KEYS: usize = 100;
 const PREFIX: &str = "KS";
 /// Of a key that comes with a session token (ADR-059 D4).
 const SESSION_PREFIX: &str = "KT";
+/// Of a pass for NFS, which has a name in the audit log only (ADR-059 D3).
+const PASS_PREFIX: &str = "KN";
 const ID_LENGTH: usize = 20;
 const LETTERS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -28,6 +30,12 @@ pub fn access_key_id(random: [u8; ID_LENGTH - PREFIX.len()]) -> String {
 #[must_use]
 pub fn session_key_id(random: [u8; ID_LENGTH - PREFIX.len()]) -> String {
     id_of(SESSION_PREFIX, random)
+}
+
+/// The same for a pass.
+#[must_use]
+pub fn pass_id(random: [u8; ID_LENGTH - PREFIX.len()]) -> String {
+    id_of(PASS_PREFIX, random)
 }
 
 fn id_of(prefix: &str, random: [u8; ID_LENGTH - PREFIX.len()]) -> String {
@@ -118,6 +126,7 @@ mod tests {
         let id = access_key_id(random);
         assert_eq!(id, "KSAP6N4L2JYHWFUDSBQ7");
         assert_eq!(session_key_id(random), "KTAP6N4L2JYHWFUDSBQ7");
+        assert_eq!(pass_id(random), "KNAP6N4L2JYHWFUDSBQ7");
         let short_lived = session_key_id(random);
         assert!(!is_access_key_id(&short_lived) && is_session_key_id(&short_lived));
         assert!(!is_session_key_id(&id));

@@ -4,19 +4,19 @@
 //! the first call determines which dispatcher handles the connection.
 //! NFSv3 = version 3, NFSv4.x = version 4.
 
-use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::Requester;
-use rustls::ServerConfig;
 
 use crate::nfs::NfsGateway;
-use crate::nfs3_server::handle_nfs3_connection;
-use crate::nfs4_server::handle_nfs4_connection;
+use crate::nfs3_server::handle_nfs3_first_message;
+use crate::nfs4_server::handle_nfs4_first_compound;
+use crate::nfs_connection::{Door, Service};
 use crate::nfs_ops::{NfsContext, NfsShared};
-use crate::nfs_xdr::{RpcCallHeader, XdrReader};
+use crate::nfs_pass::NfsTls;
+use crate::nfs_xdr::RpcCallHeader;
 use crate::ops::GatewayOps;
 
 /// RFC 9289 §4.2 — recommended keep-alive cadence on a long-lived
@@ -90,7 +90,7 @@ pub async fn serve_nfs_listener<G: GatewayOps + Send + Sync + 'static>(
     namespace_id: NamespaceId,
     storage_nodes: Vec<String>,
     shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
-    tls: Option<Arc<ServerConfig>>,
+    tls: Option<NfsTls>,
 ) {
     serve_nfs_listener_with_mgr(
         listener,
@@ -160,7 +160,7 @@ pub async fn serve_nfs_listener_with_mgr<G: GatewayOps + Send + Sync + 'static>(
     storage_nodes: Vec<String>,
     mds_layout_manager: Option<Arc<crate::pnfs::MdsLayoutManager>>,
     shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
-    tls: Option<Arc<ServerConfig>>,
+    tls: Option<NfsTls>,
 ) {
     let files = files(
         gateway,
@@ -172,8 +172,8 @@ pub async fn serve_nfs_listener_with_mgr<G: GatewayOps + Send + Sync + 'static>(
     serve_files(listener, files, shutdown, tls).await;
 }
 
-/// The files of a namespace, for whoever comes over NFS: it shows nobody's
-/// identity yet (ADR-059 D3).
+/// The files of a namespace, for whoever comes over NFS and
+/// does not say who they are (ADR-059 D3).
 pub fn files<G: GatewayOps>(
     gateway: NfsGateway<G>,
     tenant_id: OrgId,
@@ -195,13 +195,13 @@ pub async fn serve_files<G: GatewayOps + Send + Sync + 'static>(
     listener: TcpListener,
     ctx: Arc<NfsContext<G>>,
     shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
-    tls: Option<Arc<ServerConfig>>,
+    tls: Option<NfsTls>,
 ) {
     if let Ok(addr) = listener.local_addr() {
         tracing::info!(addr = %addr, "NFS server listening (NFSv3 + NFSv4.2)");
     }
     watch(ctx.shared());
-    let tls = tls.map(|tls| Arc::new(crate::nfs_opening::Opening::new(&tls)));
+    let door = Arc::new(Door::new(tls));
     // Convert to tokio listener for async accept. The std listener
     // was set_nonblocking(true) + busy-looped before; tokio's
     // listener gives us proper readiness notification + cooperative
@@ -236,76 +236,44 @@ pub async fn serve_files<G: GatewayOps + Send + Sync + 'static>(
         };
 
         let ctx = Arc::clone(&ctx);
-        let tls = tls.clone();
+        let door = Arc::clone(&door);
         // Spawn a tokio task per connection — no OS thread per
         // connection, no block_on per request. Native-equivalent
         // scheduling for NFS handlers.
         tokio::spawn(async move {
-            // Disable Nagle's algorithm — same rationale as the
-            // pre-async server: NFS RPC is request/reply with many
-            // sub-MSS replies, Nagle + Linux's 40 ms delayed-ACK
-            // would cap throughput around 0.5-7 MB/s.
-            let _ = stream.set_nodelay(true);
-            if let Some(tls) = tls {
-                let clear = |header: &RpcCallHeader, message: &[u8]| {
-                    crate::nfs3_mount::in_the_clear(header, message, &ctx)
-                };
-                match tls.open(stream, peer, &clear).await {
-                    Ok(None) => {}
-                    Ok(Some(tls_stream)) => {
-                        if let Err(e) = handle_connection(tls_stream, ctx).await {
-                            tracing::debug!(error = %e, peer = %peer, "NFS-over-TLS connection ended");
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, peer = %peer, "NFS: no TLS connection was made");
-                    }
-                }
-            } else if let Err(e) = handle_connection(stream, ctx).await {
-                tracing::debug!(error = %e, peer = %peer, "NFS plaintext connection ended");
-            }
+            door.serve(stream, peer, ctx.as_ref()).await;
         });
     }
 }
 
-/// Handle a connection — peek at the first RPC to determine version,
-/// then delegate to v3 or v4 handler for the rest. Async-native.
-async fn handle_connection<G: GatewayOps, S>(
-    mut stream: S,
-    ctx: Arc<NfsContext<G>>,
-) -> io::Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    // Read first message to determine program + version.
-    let first_msg = crate::nfs_opening::read_call(&mut stream).await?;
-    let mut reader = XdrReader::new(&first_msg);
-    let header = RpcCallHeader::decode(&mut reader)?;
-    tracing::debug!(
-        program = header.program,
-        version = header.version,
-        procedure = header.procedure,
-        "NFS dispatch first message"
-    );
+impl<G: GatewayOps + Send + Sync + 'static> Service for NfsContext<G> {
+    const LOWEST: u32 = 3;
 
-    if header.program == crate::nfs3_mount::MOUNT3_PROGRAM {
-        let reply = crate::nfs3_mount::handle_mount3_message(&header, &first_msg, &ctx);
-        crate::nfs_xdr::write_rm_message_async(&mut stream, &reply).await?;
-        return crate::nfs3_mount::handle_mount3_connection(stream, ctx).await;
+    fn tenant(&self) -> OrgId {
+        self.shared().tenant_id
     }
 
-    if header.version == 4 {
-        // NFSv4 — process first COMPOUND, then continue with v4 handler.
-        let sessions = Arc::clone(&ctx.sessions);
-        let reply =
-            crate::nfs4_server::handle_nfs4_first_compound(&header, &first_msg, &ctx, &sessions)
-                .await;
-        crate::nfs_xdr::write_rm_message_async(&mut stream, &reply).await?;
-        handle_nfs4_connection(stream, ctx, sessions).await
-    } else {
-        // NFSv3 (or unknown — v3 handler returns PROG_MISMATCH for wrong versions).
-        let reply = crate::nfs3_server::handle_nfs3_first_message(&header, &first_msg, &ctx).await;
-        crate::nfs_xdr::write_rm_message_async(&mut stream, &reply).await?;
-        handle_nfs3_connection(stream, ctx).await
+    fn in_the_clear(&self, header: &RpcCallHeader, message: &[u8]) -> Option<Vec<u8>> {
+        crate::nfs3_mount::in_the_clear(header, message, self)
+    }
+
+    fn for_everybody(&self, header: &RpcCallHeader, message: &[u8]) -> Option<Vec<u8>> {
+        let mount = header.program == crate::nfs3_mount::MOUNT3_PROGRAM;
+        mount.then(|| crate::nfs3_mount::handle_mount3_message(header, message, self))
+    }
+
+    async fn answer(
+        &self,
+        header: &RpcCallHeader,
+        message: &[u8],
+        who: Requester,
+        own_uid: Option<u32>,
+    ) -> Vec<u8> {
+        let files = self.asked_by(who).with_own_uid(own_uid);
+        if header.version == 4 {
+            handle_nfs4_first_compound(header, message, &files, &self.sessions).await
+        } else {
+            handle_nfs3_first_message(header, message, &files).await
+        }
     }
 }

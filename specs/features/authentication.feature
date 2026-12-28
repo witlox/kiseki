@@ -252,6 +252,20 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When Alice gives the first to Bob, with the client's tool
     Then it is his on both mounts, and he closes it to her
 
+  # ADR-059 D3: over NFS a client is whom its certificate names, which the client's tool made
+  # from a token of the tenant's provider. The number that a client sends decides nothing.
+  # Mutants: I-Acc1-nfs-has-no-passes, nfs-pass-is-anybody.
+  @integration @lemma:I-Acc1
+  Scenario: An NFS client is whom the token names that its certificate was made from (I-Acc1)
+    Given a 3-node mTLS kiseki cluster of its own
+    When the identity provider of the tenant that NFS serves vouches for people who may add files
+    Then within 60 seconds Alice and Bob each make a file over NFS, with a certificate from a token
+    And each reads their own over NFS at every node, and is refused the other's
+    And a machine of that tenant that shows no identity reads and makes nothing there
+    And every node's data server takes her certificate too
+    When the tenant's admin ends the sessions of that provider
+    Then within 60 seconds no NFS server takes her certificate, and all take one from a new token
+
   # Whom the tenant's settings let make a bucket, and what the bucket lets others do
   # from its first moment (ADR-059 D6, D8). Mutants: I-Acc3-anybody-makes-a-namespace,
   # I-Acc3-a-new-namespace-has-no-list.

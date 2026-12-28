@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -280,7 +280,7 @@
+             Shown::Wrong => return By::Over("its certificate cannot be read"),
+         };
+         let now = now_ms();
+-        if until_ms <= now {
++        if until_ms == 0 {
+             return By::Over("its certificate is over");
+         }
+         let quiet = until_ms.saturating_sub(LAST_MS);

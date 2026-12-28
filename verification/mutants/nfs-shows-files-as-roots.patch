@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -293,7 +293,7 @@
+     /// The client's number for whom its pass names: that of the first call that is not root's.
+     /// Linux makes the first calls of a mount as root, whoever uses it then. `NFSv4` has names.
+     fn hear_uid(&mut self, header: &RpcCallHeader, message: &[u8]) {
+-        let settled = self.own_uid.is_some_and(|uid| uid != 0);
++        let settled = self.own_uid.is_some();
+         if header.version == 3 && matches!(self.shown, Shown::Pass(_)) && !settled {
+             self.own_uid = auth_sys_uid(message).or(self.own_uid);
+         }

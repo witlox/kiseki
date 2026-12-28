@@ -15,7 +15,7 @@ use super::cluster_harness::ClusterHarness;
 use crate::KisekiWorld;
 
 /// An access key, and the tenant whose it is.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Key {
     pub(super) tenant: String,
     id: String,
@@ -29,6 +29,21 @@ pub struct S3Keys {
     pub(super) bucket: String,
     /// The object's id that was replaced.
     replaced: String,
+}
+
+impl S3Keys {
+    /// For a scenario about a bucket that is there, and about no key.
+    pub(super) fn about(tenant: &str, bucket: &str) -> Self {
+        let key = Key {
+            tenant: tenant.to_owned(),
+            ..Key::default()
+        };
+        Self {
+            keys: vec![key],
+            bucket: bucket.to_owned(),
+            replaced: String::new(),
+        }
+    }
 }
 
 pub(super) const CONTENT: &str = "what the key's tenant stored";

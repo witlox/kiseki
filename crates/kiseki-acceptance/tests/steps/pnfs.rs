@@ -21,6 +21,7 @@ use cucumber::{given, then, when};
 use kiseki_audit::event::AuditEventType;
 use kiseki_audit::store::AuditOps;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::rights::Requester;
 use kiseki_gateway::nfs4_server::SessionManager;
 use kiseki_gateway::nfs_security::{evaluate, NfsSecurity, NfsSecurityError, NfsTransport};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
@@ -53,6 +54,7 @@ fn build_ds_ctx(
     mac_key: PnfsFhMacKey,
 ) -> Arc<DsContext<kiseki_gateway::mem_gateway::InMemoryGateway>> {
     Arc::new(DsContext {
+        tenant_id: world.legacy.nfs_ctx.tenant_id,
         gateway: Arc::clone(&world.legacy.gateway),
         mac_key,
         stripe_size_bytes: STRIPE_BYTES,
@@ -106,7 +108,8 @@ async fn run_compound(
         procedure: 1,
     };
     let mut reader = XdrReader::new(&bytes);
-    let reply = dispatch_ds_compound(&header, &mut reader, ctx, sessions).await;
+    let nobody = Requester::unidentified(ctx.tenant_id);
+    let reply = dispatch_ds_compound(&header, &mut reader, ctx, sessions, &nobody).await;
 
     // Decode the COMPOUND reply: skip RPC accept header (xid + 0 + 0 + 0
     // + 0 + 0 = 24 bytes), then compound_status (4) + tag (4) + num_ops (4)
@@ -1694,7 +1697,8 @@ async fn on_data_server(world: &mut KisekiWorld, op_code: u32, args: XdrWriter) 
     };
     let sessions = SessionManager::new();
     let mut reader = XdrReader::new(&body);
-    answer(&dispatch_ds_compound(&header, &mut reader, &ctx, &sessions).await)
+    let nobody = Requester::unidentified(ctx.tenant_id);
+    answer(&dispatch_ds_compound(&header, &mut reader, &ctx, &sessions, &nobody).await)
 }
 
 async fn read_from_data_server(world: &mut KisekiWorld) -> (u32, Vec<u8>) {

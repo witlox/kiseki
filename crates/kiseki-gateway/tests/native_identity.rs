@@ -10,8 +10,8 @@ mod hydrate;
 #[path = "common/lists.rs"]
 mod lists;
 
-use kiseki_common::ids::CompositionId;
-use kiseki_common::rights::{Right, Who, CERTIFICATE_ISSUER};
+use kiseki_common::ids::{CompositionId, OrgId};
+use kiseki_common::rights::{Requester, Right, Who, CERTIFICATE_ISSUER};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_control::control_audit::{AuditPhase, ControlAuditAction, ControlAuditRecorder};
 use kiseki_crypto::keys::SystemMasterKey;
@@ -22,11 +22,14 @@ use kiseki_gateway::native::signing_keys::SigningKeys;
 use kiseki_gateway::native::tcp_framed::connection::serve_connection;
 use kiseki_gateway::native::tcp_framed::TcpFramedPrincipal;
 use kiseki_gateway::native::ServerImpl;
+use kiseki_gateway::nfs_pass::{GivenPass, NoPass, Passes};
+use kiseki_gateway::s3_identity::NotGiven;
 use kiseki_proto::native_contract::wire_tcp_framed::{
     decode_response_frame, encode_request_frame, WireStatus, VERB_SHOW_TOKEN,
 };
 use kiseki_proto::native_contract::ConnectionId;
 use kiseki_proto::v1::native as np;
+use kiseki_transport::nfs_pass::{public_key_hash, ShownPass};
 use lists::{entry, makes, person, who, write, Cluster, Kept, ALL_OF_IT, NS, TENANT};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tonic::Code;
@@ -50,6 +53,40 @@ impl ControlAuditRecorder for Taken {
         _: &AuditPhase,
     ) -> Result<(), tonic::Status> {
         Ok(())
+    }
+}
+
+/// Gives a pass that says what it was given for.
+struct Given;
+
+#[tonic::async_trait]
+impl Passes for Given {
+    async fn judge(&self, _: OrgId, _: &ShownPass) -> Result<(Requester, u64), NoPass> {
+        Err(NoPass::Over)
+    }
+
+    async fn give(
+        &self,
+        tenant: OrgId,
+        token: &str,
+        key: [u8; 32],
+        seconds: Option<u64>,
+    ) -> Result<GivenPass, NotGiven> {
+        assert_eq!(tenant, TENANT);
+        // The time stands for what else can go wrong.
+        match seconds {
+            Some(901) => return Err(NotGiven::Refused),
+            Some(902) => return Err(NotGiven::TooLong),
+            Some(903) => return Err(NotGiven::Unavailable),
+            Some(904) => std::future::pending().await,
+            _ => {}
+        }
+        let who = person(token.strip_prefix("person:").unwrap());
+        Ok(GivenPass {
+            pass: format!("{key:?}"),
+            expires: seconds.unwrap_or(1),
+            who: who.identity().unwrap().clone(),
+        })
     }
 }
 
@@ -77,7 +114,9 @@ async fn there_where(makers: &[&str]) -> There {
     let key = SystemMasterKey::new([0; 32], KeyEpoch(1));
     let keys = Arc::new(SigningKeys::new(&key, 60_000));
     let refused = prometheus::IntCounter::new("refused", "refused").unwrap();
-    let server = ServerImpl::new(gw as _, keys).with_tokens_refused_counter(refused.clone());
+    let server = ServerImpl::new(gw as _, keys)
+        .with_tokens_refused_counter(refused.clone())
+        .with_passes(Arc::new(Given));
     There {
         _cluster: cluster,
         server: Arc::new(server),
@@ -415,4 +454,92 @@ async fn a_connection_shows_a_token_for_what_comes_after_it() {
     );
     let expected = [no, ok, ok, ok, wrong, ok, no, ok, ok];
     assert_eq!(client.answers(expected.len()).await, expected);
+}
+
+fn public_key() -> Vec<u8> {
+    use rcgen::PublicKeyData as _;
+    let key = rcgen::KeyPair::generate().unwrap();
+    key.subject_public_key_info()
+}
+
+/// A pass for NFS is given to whom a token names, with the tenant's certificate, and for a
+/// key that they have.
+#[tokio::test]
+async fn a_pass_for_nfs_is_for_whom_the_token_names() {
+    let there = there().await;
+    let key = public_key();
+    let ask = |public_key: &[u8], seconds, tenant: OrgId| np::GetNfsPassRequest {
+        tenant_id: Some(kiseki_proto::v1::OrgId {
+            value: tenant.0.to_string(),
+        }),
+        public_key: public_key.to_vec(),
+        seconds,
+    };
+    let alice = showing("person:alice");
+    let get = |shown: Shown, request| {
+        let server = Arc::clone(&there.server);
+        async move {
+            let principal = TonicPrincipal::new(san(), ConnectionId(1)).showing(shown);
+            let given = server.get_nfs_pass(&principal, request).await;
+            given.map_err(|e| e.code())
+        }
+    };
+    let given = get(alice.clone(), ask(&key, Some(900), TENANT)).await;
+    let given = given.unwrap();
+    let who = given.who.unwrap();
+    let hash = public_key_hash(&key).unwrap();
+    assert_eq!((given.pass, given.expires), (format!("{hash:?}"), 900));
+    assert_eq!(
+        (&*who.issuer, &*who.name),
+        ("https://login.example", "alice")
+    );
+
+    let of_nobody = [Shown::default(), admins(), showing("made up")];
+    for shown in of_nobody {
+        let told = get(shown.clone(), ask(&key, None, TENANT)).await;
+        assert_eq!(told, Err(Code::Unauthenticated), "{shown:?}");
+    }
+    let later = get(showing("later"), ask(&key, None, TENANT)).await;
+    assert_eq!(later, Err(Code::Unavailable));
+    let other = OrgId(uuid::Uuid::from_u128(8));
+    let mut two = key.clone();
+    two.extend_from_slice(&key);
+    for (request, told) in [
+        (ask(&key, None, other), Code::PermissionDenied),
+        (ask(&key, Some(899), TENANT), Code::InvalidArgument),
+        (ask(&key, Some(43_201), TENANT), Code::InvalidArgument),
+        (ask(&[], None, TENANT), Code::InvalidArgument),
+        (ask(&two, None, TENANT), Code::InvalidArgument),
+        (ask(&key, Some(901), TENANT), Code::Unauthenticated),
+        (ask(&key, Some(902), TENANT), Code::InvalidArgument),
+        (ask(&key, Some(903), TENANT), Code::Unavailable),
+    ] {
+        assert_eq!(get(alice.clone(), request).await, Err(told));
+    }
+}
+
+/// One tenant cannot have a node make passes for it alone.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_asks_for_so_many_passes_at_once() {
+    let there = there().await;
+    let key = public_key();
+    let ask = |seconds| {
+        let server = Arc::clone(&there.server);
+        let request = np::GetNfsPassRequest {
+            tenant_id: control().unwrap().tenant_id,
+            public_key: key.clone(),
+            seconds: Some(seconds),
+        };
+        async move {
+            let principal = TonicPrincipal::new(san(), ConnectionId(1));
+            let principal = principal.showing(showing("person:alice"));
+            let given = server.get_nfs_pass(&principal, request).await;
+            given.map(|_| ()).map_err(|e| e.code())
+        }
+    };
+    let mut waiting: Vec<_> = (0..256).map(|_| tokio::spawn(ask(904))).collect();
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    assert_eq!(ask(900).await, Err(Code::ResourceExhausted));
+    waiting.pop().unwrap().abort();
+    assert_eq!(ask(900).await, Ok(()));
 }

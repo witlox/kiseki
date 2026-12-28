@@ -36,6 +36,7 @@ use kiseki_gateway::ops::{
 };
 
 use kiseki_proto::native_contract::wire_tcp_framed::WireStatus;
+use kiseki_proto::v1::native::{GetNfsPassRequest, GetNfsPassResponse};
 
 use crate::native::{TcpFramedClient, TcpFramedClientError};
 use crate::posix::{CallError, PosixServer};
@@ -101,6 +102,9 @@ impl Clone for NativeRemoteGateway {
 
 /// See [`NativeRemoteGateway::accepted`].
 const ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long to wait for a pass. The cluster records it before it gives it.
+const PASS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Default pool size when `KISEKI_NATIVE_GATEWAY_POOL` isn't set.
 /// Matches the typical FUSE worker concurrency.
@@ -187,6 +191,38 @@ impl NativeRemoteGateway {
             Ok(Ok(_) | Err(TcpFramedClientError::ServerError { .. })) | Err(_) => Ok(()),
             Ok(Err(e)) => Err(std::io::Error::other(format!("no answer: {e}"))),
         }
+    }
+
+    /// A pass for NFS, for the key `public` (a DER `SubjectPublicKeyInfo`) and for whom the
+    /// token names (ADR-059 D3).
+    ///
+    /// # Errors
+    /// Why there is none, for a person to read.
+    pub async fn nfs_pass(
+        &self,
+        tenant: OrgId,
+        public: Vec<u8>,
+        seconds: Option<u64>,
+    ) -> Result<GetNfsPassResponse, String> {
+        let asked = GetNfsPassRequest {
+            tenant_id: Some(kiseki_proto::v1::OrgId {
+                value: tenant.0.to_string(),
+            }),
+            public_key: public,
+            seconds,
+        };
+        let asked = postcard::to_allocvec(&asked).map_err(|e| e.to_string())?;
+        let ask = async {
+            let client = self.pick().await.map_err(|e| e.to_string())?;
+            let answer = client.call_ok("get_nfs_pass", asked, Vec::new()).await;
+            answer.map_err(|e| match e {
+                TcpFramedClientError::ServerError { reason, .. } => reason,
+                other => other.to_string(),
+            })
+        };
+        let answer = tokio::time::timeout(PASS_WAIT, ask).await;
+        let (given, _) = answer.map_err(|_| "the cluster does not answer")??;
+        postcard::from_bytes(&given).map_err(|_| "the cluster's answer cannot be read".into())
     }
 
     fn key_state_request(tenant: OrgId) -> Vec<u8> {

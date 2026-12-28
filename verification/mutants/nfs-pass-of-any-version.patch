@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/nfs_pass.rs
++++ b/crates/kiseki-transport/src/nfs_pass.rs
+@@ -81,7 +81,7 @@
+     if others || offices.any(|ou| ou.as_str().map_or(true, |ou| OFFICES.contains(&ou))) {
+         return Some(Err("it has a pass and another name or role"));
+     }
+-    let Some(pass) = pass.strip_prefix(NFS_PASS) else {
++    let Some(pass) = pass.strip_prefix(NFS_PASS).or(Some(pass)) else {
+         return Some(Err("its pass is of a version that is not known here"));
+     };
+     if !rest.is_empty() {

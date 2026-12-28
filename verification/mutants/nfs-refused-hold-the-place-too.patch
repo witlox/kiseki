@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -346,7 +346,6 @@
+             refused.places.take_now(Source::of(peer.ip()))
+         });
+         if waits.is_some() {
+-            self.unjudged = None;
+             // Until the client goes by itself.
+             let mut nowhere = tokio::io::sink();
+             let read = tokio::io::copy(&mut self.stream, &mut nowhere);

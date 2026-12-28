@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/places.rs b/crates/kiseki-gateway/src/places.rs
-index 2457bf6d..5956b7bb 100644
 --- a/crates/kiseki-gateway/src/places.rs
 +++ b/crates/kiseki-gateway/src/places.rs
-@@ -50,7 +50,7 @@ impl<K: Eq + Hash> Places<K> {
-     pub(crate) async fn take(&self, whose: K) -> Option<OwnedSemaphorePermit> {
-         let places = {
-             let mut of = self.of.lock().unwrap_or_else(PoisonError::into_inner);
--            if of.len() >= MAX_IDLE {
-+            if false {
-                 // A place that is taken or waited for holds on to them.
-                 of.retain(|_, places| Arc::strong_count(places) > 1);
-             }
+@@ -63,7 +63,7 @@
+ 
+     fn of(&self, whose: K) -> Arc<Semaphore> {
+         let mut of = self.of.lock().unwrap_or_else(PoisonError::into_inner);
+-        if of.len() >= MAX_IDLE {
++        if of.len() == usize::MAX {
+             // A place that is taken or waited for holds on to them.
+             of.retain(|_, places| Arc::strong_count(places) > 1);
+         }

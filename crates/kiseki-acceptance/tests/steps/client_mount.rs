@@ -251,7 +251,7 @@ pub(super) async fn mount_showing(
     Ok(mount)
 }
 
-const OWNER: uuid::Uuid = uuid::Uuid::from_u128(1);
+pub(super) const OWNER: uuid::Uuid = uuid::Uuid::from_u128(1);
 
 #[given("a client mount with the certificate of the tenant that owns the bucket")]
 async fn given_mount_over_tls(w: &mut KisekiWorld) {

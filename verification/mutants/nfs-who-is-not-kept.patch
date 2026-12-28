@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/nfs_certificate.rs
++++ b/crates/kiseki-client/src/nfs_certificate.rs
+@@ -139,7 +139,7 @@
+         let file = self.dir.join(WHO);
+         match place(&self.dir, WHO, 0o600, line.as_bytes(), Over::Nothing) {
+             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+-            placed => return placed.map_err(|e| e.to_string()),
++            _ => return std::fs::remove_file(&file).map_err(|e| e.to_string()),
+         }
+         let is = read(&file).map_err(|e| about(&file, &e).to_string())?;
+         if is == line {

@@ -33,6 +33,8 @@ pub mod key_epoch_dedup_kernel;
 pub mod keys;
 pub(crate) mod mem_protect;
 pub mod name_seal;
+pub mod nfs_pass;
+mod note;
 pub mod object_key;
 pub mod s3_session;
 pub mod shred;

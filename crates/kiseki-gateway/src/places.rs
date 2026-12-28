@@ -12,6 +12,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// How many of one address are looked at together. Many jobs of a tenant may start at once
 /// behind one address: the others wait.
 pub(crate) const OF_AN_ADDRESS: usize = 64;
+/// How many of one tenant are.
+#[cfg(any(feature = "native", feature = "s3"))]
+pub(crate) const OF_A_TENANT: usize = 256;
 const PLACE_WAIT: Duration = Duration::from_secs(5);
 
 /// How many addresses or tenants without a request may be remembered.
@@ -48,17 +51,24 @@ impl<K: Eq + Hash> Places<K> {
 
     /// A place of `whose`, for as long as the answer is kept; `None` if none becomes free.
     pub(crate) async fn take(&self, whose: K) -> Option<OwnedSemaphorePermit> {
-        let places = {
-            let mut of = self.of.lock().unwrap_or_else(PoisonError::into_inner);
-            if of.len() >= MAX_IDLE {
-                // A place that is taken or waited for holds on to them.
-                of.retain(|_, places| Arc::strong_count(places) > 1);
-            }
-            let places = of.entry(whose);
-            Arc::clone(places.or_insert_with(|| Arc::new(Semaphore::new(self.each))))
-        };
-        let place = tokio::time::timeout(PLACE_WAIT, places.acquire_owned()).await;
-        place.ok()?.ok()
+        let place = self.of(whose).acquire_owned();
+        tokio::time::timeout(PLACE_WAIT, place).await.ok()?.ok()
+    }
+
+    /// The same, if one is free now.
+    #[cfg(feature = "nfs")]
+    pub(crate) fn take_now(&self, whose: K) -> Option<OwnedSemaphorePermit> {
+        self.of(whose).try_acquire_owned().ok()
+    }
+
+    fn of(&self, whose: K) -> Arc<Semaphore> {
+        let mut of = self.of.lock().unwrap_or_else(PoisonError::into_inner);
+        if of.len() >= MAX_IDLE {
+            // A place that is taken or waited for holds on to them.
+            of.retain(|_, places| Arc::strong_count(places) > 1);
+        }
+        let places = of.entry(whose);
+        Arc::clone(places.or_insert_with(|| Arc::new(Semaphore::new(self.each))))
     }
 }
 

@@ -40,6 +40,7 @@ native = [
     "dep:base64",
     "dep:tonic",
     "dep:dashmap",
+    "dep:rcgen",
     "dep:tokio-rustls",
     "dep:rustls",
     "dep:rustls-pemfile",
@@ -66,6 +67,8 @@ base64 = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
 dashmap = { version = "6", optional = true }
 postcard = { workspace = true }
+# Makes the certificate that a machine shows over NFS (ADR-059 D3).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
 tokio-rustls = { version = "0.26", optional = true }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"], optional = true }
 rustls-pemfile = { workspace = true, optional = true }

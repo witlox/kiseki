@@ -341,17 +341,16 @@ top of this page.
 
 ### Spoofing (identity)
 
-> **Warning — over NFS nobody is told apart inside a tenant.** Every operation asks for
+> **Warning — without a token nobody is told apart inside a tenant.** Every operation asks for
 > rights that the tenant's admin sets
-> ([`kiseki-admin rights`](../api/cli.md#rights)). A request on the native API, of a mount or
-> over S3 can show who makes it, with a token or a short-lived key. Over NFS, and with an
-> ordinary access key, whoever has any credential of a tenant (an access key, a
+> ([`kiseki-admin rights`](../api/cli.md#rights)). A request shows who makes it with a token, or
+> with a short-lived key (S3) or a certificate (NFS) that was made from one. With an
+> ordinary access key or a tenant's certificate alone, whoever has any credential of a tenant (an access key, a
 > certificate, or a network connection where a surface has no TLS) has what the
 > lists give `anyone`. Without a list a bucket is open to nobody, except on a server of a
-> single node and to the first tenant of a cluster for development. The owner and mode that NFS and FUSE show are not stored and
-> not enforced. Identities are being built
+> single node and to the first tenant of a cluster for development. A certificate for NFS is one identity for the
+> whole machine; Kerberos, which tells the users of a machine apart, is being built
 > ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-26-nobody-is-told-apart-inside-a-tenant.md)).
-> Until then, give people who must not see each other's data separate tenants.
 
 | Threat | Attack surface | Mitigation | Source |
 |--------|---------------|------------|-----------|
@@ -359,7 +358,7 @@ top of this page.
 | Client impersonates tenant | Data fabric connection | mTLS with a per-tenant certificate; no anonymous access. On the native path, the payload `tenant_id` must equal the canonical SAN tenant | I-Auth1, I-NG1 |
 | Forged S3 request | S3 gateway | Over TLS: SigV4 signature validation, and the access key maps to a tenant; or the tenant's certificate. Production does not start without TLS | ADR-023, ADR-058 |
 | Forged workload credential | Second-stage auth | Credential validated against the tenant IdP's authorization | I-Auth2 |
-| NFS UID spoofing | NFS gateway | `AUTH_SYS` trusts the client-asserted UID. Restrict NFS to trusted networks | ADR-023 |
+| NFS UID spoofing | NFS gateway | The UID decides nothing. The identity is the one in the client's certificate, or none | ADR-059 |
 | Replay of requests | S3 gateway, native gateway | SigV4 binds a request timestamp. Native handle tokens are bound to the certificate SAN; CXI attestation envelopes carry a nonce and a ±30 s replay window | ADR-023, I-NG17, I-NG25 |
 
 **Residual risk**: `AUTH_SYS` is inherently spoofable, and the specs

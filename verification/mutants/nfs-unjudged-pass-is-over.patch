@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -275,7 +275,7 @@
+                 Ok(_) | Err(NoPass::Over) => {
+                     return By::Over("its pass is over, or none that this cluster gave")
+                 }
+-                Err(NoPass::Unavailable) => return By::Later,
++                Err(NoPass::Unavailable) => return By::Over(""),
+             },
+             Shown::Wrong => return By::Over("its certificate cannot be read"),
+         };

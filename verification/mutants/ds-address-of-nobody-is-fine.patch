@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/ds_certificate.rs b/crates/kiseki-server/src/ds_certificate.rs
+index 0802b74b..b1a529b8 100644
+--- a/crates/kiseki-server/src/ds_certificate.rs
++++ b/crates/kiseki-server/src/ds_certificate.rs
+@@ -14,7 +14,7 @@ pub(crate) fn fault(pem: &[u8], at: &str) -> Option<String> {
+     let Some(address) = resolved(at).map(|to| to.ip()) else {
+         return Some(format!("{at} is no address"));
+     };
+-    if address.is_unspecified() {
++    if address.is_multicast() {
+         return Some(format!(
+             "clients are sent to {address}, which is no node's address: set KISEKI_DS_PEERS"
+         ));

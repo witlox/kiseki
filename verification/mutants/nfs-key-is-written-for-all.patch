@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/nfs_certificate.rs
++++ b/crates/kiseki-client/src/nfs_certificate.rs
+@@ -248,7 +248,7 @@
+ fn make_key(dir: &Path) -> std::io::Result<KeyPair> {
+     let key = KeyPair::generate().map_err(Error::other)?;
+     let pem = zeroize::Zeroizing::new(key.serialize_pem());
+-    match place(dir, KEY, 0o600, pem.as_bytes(), Over::Nothing) {
++    match place(dir, KEY, 0o644, pem.as_bytes(), Over::Nothing) {
+         Err(e) if e.kind() == ErrorKind::AlreadyExists => read_key(&dir.join(KEY), this_user()),
+         placed => placed.map(|()| key),
+     }

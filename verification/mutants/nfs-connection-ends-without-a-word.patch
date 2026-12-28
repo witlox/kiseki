@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -358,7 +358,7 @@
+     /// End it so that the client has all that was sent to it.
+     async fn end(mut self) -> io::Result<()> {
+         let end = async {
+-            self.stream.shutdown().await?;
++            if DRAIN.is_zero() { self.stream.shutdown().await?; }
+             tokio::io::copy(&mut self.stream, &mut tokio::io::sink()).await
+         };
+         tokio::time::timeout(DRAIN, end)

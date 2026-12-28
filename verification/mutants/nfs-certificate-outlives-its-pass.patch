@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/nfs_certificate.rs
++++ b/crates/kiseki-client/src/nfs_certificate.rs
+@@ -194,7 +194,7 @@
+     // refuse it.
+     let before = from.checked_sub(Duration::from_secs(300));
+     params.not_before = before.unwrap_or(UNIX_EPOCH).into();
+-    params.not_after = until.into();
++    params.not_after = (until + Duration::from_secs(9)).into();
+     Ok(params.self_signed(key)?.pem())
+ }
+ 
