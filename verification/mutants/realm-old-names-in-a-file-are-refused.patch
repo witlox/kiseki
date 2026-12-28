@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -313,7 +313,7 @@
+         let is_new = |new: &&Entry| {
+             let mut old = found.list.iter();
+             match &what {
+-                FileRightsChange::List => !found.list.contains(new),
++                FileRightsChange::List => found.list.len() < 9999,
+                 _ => !old.any(|old| old.who == new.who),
+             }
+         };

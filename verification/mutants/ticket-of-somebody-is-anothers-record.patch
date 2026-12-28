@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/tickets.rs b/crates/kiseki-server/src/cluster_control/tickets.rs
+index 478eed09..51d27234 100644
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -82,7 +82,7 @@ impl Seen {
+     fn use_of(&self, tenant: OrgId, ticket: &Ticket, now: u64) -> Arc<OnceCell<()>> {
+         let mut used = self.used.lock();
+         let of = used.entry(tenant).or_default();
+-        let which = (ticket.digest, ticket.key);
++        let which = ([0; 32], ticket.key);
+         if let Some(used) = of.get(&which) {
+             return Arc::clone(&used.recorded);
+         }

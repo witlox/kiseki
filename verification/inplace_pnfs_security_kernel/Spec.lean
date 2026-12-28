@@ -4,7 +4,7 @@
   `I-PN4`, `I-PN6`, `I-PN7`, `I-PN8`, `ADR-038`, `ADR-039`):
   1. `evaluate_nfs_security_outcome` (`I-PN7`): dual-flag single-tenant plaintext downgrade gate.
   2. `effective_nfs_layout_ttl_secs` (`I-PN4`, `I-PN7`): mandatory 60s TTL clamp in plaintext mode.
-  3. `is_allowed_ds_opcode` (`I-PN7`): strict 9-opcode DS allowlist (ADR-038 rev 4: no WRITE, no COMMIT).
+  3. `is_allowed_ds_opcode` (`I-PN7`): strict 10-opcode DS allowlist (ADR-038 rev 4: no WRITE, no COMMIT).
   4. `pnfs_fh_valid_on_ds` (`I-PN1`, `ADR-039`): unrevoked + MAC-verified + `expiry > now` + `stripe_index = 0`.
   5. `node_eligible_for_new_layout` (`I-PN6`): active namespace membership & non-draining node state.
   6. `layout_segment_covers_request` (`I-PN8`): full `(offset, length)` segment coverage predicate.
@@ -49,7 +49,7 @@ def SatisfiesIPN7Ttl (isPlain : Bool) (cfgTtl effTtl : Nat) : Prop :=
 
 def SatisfiesIPN7DsOpcode (op : Nat) (ok : Bool) : Prop :=
   ok = true ↔
-    (op = 9 ∨ op = 22 ∨ op = 25 ∨ op = 42 ∨ op = 43 ∨ op = 44 ∨
+    (op = 9 ∨ op = 22 ∨ op = 25 ∨ op = 41 ∨ op = 42 ∨ op = 43 ∨ op = 44 ∨
      op = 53 ∨ op = 57 ∨ op = 58)
 
 def SatisfiesIPN1FhValid

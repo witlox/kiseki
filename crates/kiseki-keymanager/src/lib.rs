@@ -22,6 +22,7 @@ pub mod grpc;
 pub mod health;
 pub mod instrumented;
 pub mod internal_provider;
+pub mod kerberos;
 pub mod key_audit;
 pub mod keyserver;
 pub mod keyserver_client;

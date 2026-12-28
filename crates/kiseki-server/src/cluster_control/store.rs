@@ -1228,6 +1228,7 @@ impl OpenRaftControlStore {
             | ControlCommand::SetNamespaceRights { .. }
             | ControlCommand::SetTenantRights { .. }
             | ControlCommand::SetTenantProviders { .. }
+            | ControlCommand::SetTenantServices { .. }
             // The gateway asks the state machine at every read (I-K9).
             | ControlCommand::RecordTenantTags { .. }
             | ControlCommand::SetReadStaleness { .. } => {}

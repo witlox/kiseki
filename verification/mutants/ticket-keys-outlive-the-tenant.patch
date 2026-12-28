@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/tickets.rs b/crates/kiseki-server/src/cluster_control/tickets.rs
+index 478eed09..fb594b48 100644
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -146,7 +146,6 @@ impl S3Keys {
+         // Nobody will ever be able to tell more than this.
+         let keys = self.tenant_keys.tenant(tenant).await;
+         if matches!(keys, Err(DeltaCodecError::TenantShredded)) {
+-            self.kept.forget(tenant);
+             return Err(NoPass::Over);
+         }
+         let known = self.kept.with_service_keys(tenant).await;

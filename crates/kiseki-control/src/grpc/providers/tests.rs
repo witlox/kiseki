@@ -33,6 +33,8 @@ fn provider() -> pb::IdentityProvider {
             claim: "hd".into(),
             value: "example.org".into(),
         }],
+        subject_claim: "sub".into(),
+        realm: None,
     }
 }
 
@@ -41,6 +43,7 @@ fn enter(provider: pb::IdentityProvider, key_set: String) -> Asked {
         provider: Some(provider),
         key_set,
         bring_back: false,
+        means_others: false,
     })
 }
 
@@ -83,6 +86,7 @@ async fn a_provider_is_shown_as_it_was_entered() {
         key_ids: vec!["k1".into(), "k2".into()],
         removed_key_ids: Vec::new(),
         ended: None,
+        services: Vec::new(),
     };
     let now = listed(&svc).await;
     assert_eq!((now.providers, &now.change), (vec![shown], &by));
@@ -254,4 +258,91 @@ async fn only_the_tenants_admin_has_to_do_with_its_providers() {
         of_other.into_inner(),
         pb::ListIdentityProvidersResponse::default()
     );
+}
+
+/// A provider with a realm, whose tickets are for `nfs/node-1.example.org`.
+#[tokio::test]
+async fn a_realm_and_the_keys_of_its_services() {
+    let (svc, trail, _) = with();
+    let signer = Signer::ec();
+    let mut with_realm = provider();
+    with_realm.required.clear();
+    with_realm.subject_claim = "login".into();
+    let naming = with_realm.clone();
+    let realm = pb::KerberosRealm {
+        name: "EXAMPLE.ORG".into(),
+        in_subject: true,
+        ignores_case: true,
+    };
+    with_realm.realm = Some(realm);
+    let set = || published(&[("k1", &signer)]);
+    let first = change(&svc, enter(naming, set())).await.unwrap();
+    let keytab = |bytes: &[u8]| {
+        Asked::Keytab(ask::Keytab {
+            issuer: ISSUER.into(),
+            keytab: bytes.to_vec(),
+        })
+    };
+    let too_early = change(&svc, keytab(&[20])).await;
+    assert_eq!(too_early, Err(Code::FailedPrecondition));
+
+    // The names in the lists would mean others.
+    let asked = |means_others| {
+        let Asked::Enter(mut enters) = enter(with_realm.clone(), String::new()) else {
+            unreachable!("it enters one")
+        };
+        enters.means_others = means_others;
+        Asked::Enter(enters)
+    };
+    let not_said = change_seeing(&svc, asked(false), &first).await;
+    assert_eq!(not_said, Err(Code::FailedPrecondition));
+    change_seeing(&svc, asked(true), &first).await.unwrap();
+
+    trail.seen.lock().unwrap().clear();
+    let request = pb::ChangeIdentityProvidersRequest {
+        change: Some(keytab(&[20, 23, 18])),
+        replaces: String::new(),
+    };
+    assert!(!format!("{request:?}").contains("20, 23"), "no log gets it");
+    let answer = svc.change_identity_providers(admin(request)).await;
+    assert_eq!(answer.unwrap().into_inner().left_out, ["kind 23"]);
+    let (tenant, what) = (TENANT, ProviderChange::Keytab);
+    let recorded = ControlAuditAction::ChangeProviders { tenant, what };
+    assert_eq!(trail.one(ADMIN), recorded);
+    let shown = listed(&svc).await.providers.remove(0);
+    assert_eq!(shown.provider, Some(with_realm.clone()));
+    let key = |kind: &str| pb::kerberos_service::Key {
+        version: 3,
+        kind: kind.into(),
+    };
+    let service = pb::KerberosService {
+        name: "nfs/node-1.example.org".into(),
+        keys: vec![key("kind 20"), key("kind 18")],
+    };
+    assert_eq!(shown.services, [service]);
+    // They are not another provider's, that has a realm too.
+    let mut other = with_realm.clone();
+    other.issuer = "https://b.org".into();
+    other.realm.as_mut().unwrap().name = "B.ORG".into();
+    change(&svc, enter(other, set())).await.unwrap();
+    let both = listed(&svc).await.providers;
+    let how_many: Vec<_> = both.iter().map(|shown| shown.services.len()).collect();
+    assert_eq!(how_many, [1, 0]);
+
+    trail.seen.lock().unwrap().clear();
+    let take = |version| {
+        Asked::TakeAwayServiceKeys(ask::TakeAwayServiceKeys {
+            issuer: ISSUER.into(),
+            service: "nfs/node-1.example.org".into(),
+            version,
+        })
+    };
+    assert_eq!(change(&svc, take(Some(4))).await, Err(Code::NotFound));
+    trail.seen.lock().unwrap().clear();
+    change(&svc, take(Some(3))).await.unwrap();
+    let what = ProviderChange::TakeAwayServiceKeys;
+    let recorded = ControlAuditAction::ChangeProviders { tenant, what };
+    assert_eq!(trail.one(ADMIN), recorded);
+    let provider = listed(&svc).await.providers.remove(0);
+    assert_eq!(provider.services, []);
 }

@@ -10,7 +10,7 @@
 use std::sync::{Arc, Weak};
 
 use kiseki_common::ids::{NamespaceId, OrgId};
-use kiseki_common::rights::{Identity, Requester};
+use kiseki_common::rights::{Groups, Identity, Requester};
 use kiseki_control::control_audit::{audited, ControlAuditAction, ControlAuditRecorder};
 use kiseki_control::policy_text;
 use kiseki_gateway::error::GatewayError;
@@ -62,14 +62,7 @@ impl PolicyChanges {
             _ => return Err(Status::invalid_argument("a policy is missing")),
         };
         let who = match ask.asked_by {
-            Some(by) => Requester::identified(
-                tenant,
-                Identity {
-                    issuer: by.issuer,
-                    subject: by.subject,
-                    groups: by.groups,
-                },
-            ),
+            Some(by) => Requester::identified(tenant, heard(by)),
             None => Requester::unidentified(tenant),
         };
         let bucket = &ask.bucket;
@@ -140,15 +133,35 @@ impl PolicyChanges {
                 Some(text) => What::Policy(text.into()),
                 None => What::Remove(true),
             }),
-            asked_by: who.identity().map(|i| pb::AskingIdentity {
-                issuer: i.issuer.clone(),
-                subject: i.subject.clone(),
-                groups: i.groups.clone(),
-            }),
+            asked_by: who.identity().map(said),
         };
         let admin = self.admin()?;
         let answer = admin.registry.change_policy_for(ask).await?;
         Ok(answer.outcome())
+    }
+}
+
+/// An identity as one node tells it another.
+fn said(who: &Identity) -> pb::AskingIdentity {
+    pb::AskingIdentity {
+        issuer: who.issuer.clone(),
+        subject: who.subject.clone(),
+        groups: who.groups.said().unwrap_or_default().to_vec(),
+        groups_unknown: who.groups.said().is_none(),
+    }
+}
+
+/// The same, back again. That the groups are not known must not become "in no group": what is
+/// denied to one would then be open to them.
+fn heard(by: pb::AskingIdentity) -> Identity {
+    Identity {
+        issuer: by.issuer,
+        subject: by.subject,
+        groups: if by.groups_unknown {
+            Groups::Unknown
+        } else {
+            Groups::Known(by.groups)
+        },
     }
 }
 

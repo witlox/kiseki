@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use kiseki_common::ids::OrgId;
-use kiseki_common::rights::{inherited, view, Identity, Requester};
+use kiseki_common::rights::{inherited, view, Groups, Identity, Requester};
 use proptest::prelude::*;
 
 use super::*;
@@ -13,7 +13,10 @@ fn list_allows(list: &[Entry], who: &Requester, right: Right) -> bool {
         (Who::Anyone, _) | (Who::Every, Some(_)) => true,
         (_, None) => !entry.allow,
         (Who::Identity { subject, .. }, Some(who)) => *subject == who.subject,
-        (Who::Group { name, .. }, Some(who)) => who.groups.contains(name),
+        (Who::Group { name, .. }, Some(who)) => match who.groups.said() {
+            Some(groups) => groups.contains(name),
+            None => !entry.allow,
+        },
     };
     let here = |entry: &&Entry| entry.applies_to.itself && entry.rights.has(right);
     let first = list.iter().filter(here).find(names);
@@ -76,12 +79,13 @@ fn lists() -> impl Strategy<Value = Vec<Entry>> {
     proptest::collection::vec(entry, 0..7)
 }
 
-fn requesters() -> impl Strategy<Value = Option<(String, Vec<String>)>> {
+fn requesters() -> impl Strategy<Value = Option<(String, Option<Vec<String>>)>> {
     let groups = proptest::collection::vec("[gh@% ]{1,3}", 0..3);
+    let groups = proptest::option::of(groups);
     proptest::option::of(("[ab@% ]{1,3}", groups))
 }
 
-fn requester(who: Option<(String, Vec<String>)>) -> Requester {
+fn requester(who: Option<(String, Option<Vec<String>>)>) -> Requester {
     let tenant = OrgId(uuid::Uuid::nil());
     let Some((subject, groups)) = who else {
         return Requester::unidentified(tenant);
@@ -90,7 +94,7 @@ fn requester(who: Option<(String, Vec<String>)>) -> Requester {
     let identity = Identity {
         issuer,
         subject,
-        groups,
+        groups: groups.map_or(Groups::Unknown, Groups::Known),
     };
     Requester::identified(tenant, identity)
 }
@@ -157,7 +161,7 @@ proptest! {
         let who = Requester::identified(tenant, Identity {
             issuer: "https://i".into(),
             subject: "a".into(),
-            groups: vec!["g".into()],
+            groups: vec!["g".into()].into(),
         });
         // RFC 8881 §6.2.1: bit by bit, the first that names it decides.
         let allowed = |bit: u32| {

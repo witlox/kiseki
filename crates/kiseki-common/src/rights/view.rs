@@ -86,7 +86,7 @@ fn somebody(whom: Option<&Who>) -> Requester {
     let identity = Identity {
         issuer,
         subject,
-        groups,
+        groups: groups.into(),
     };
     Requester::identified(OrgId(uuid::Uuid::nil()), identity)
 }
@@ -165,7 +165,7 @@ impl View {
             return false;
         };
         who.identity()
-            .is_some_and(|id| id.issuer == *issuer && id.groups.contains(name))
+            .is_some_and(|id| id.issuer == *issuer && id.groups.count_for(name, true))
     }
 }
 

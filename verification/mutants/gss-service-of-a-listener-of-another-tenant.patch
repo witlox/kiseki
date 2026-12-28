@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss.rs b/crates/kiseki-gateway/src/nfs_gss.rs
+index 7cea222d..eaa611c0 100644
+--- a/crates/kiseki-gateway/src/nfs_gss.rs
++++ b/crates/kiseki-gateway/src/nfs_gss.rs
+@@ -298,7 +298,7 @@ impl Gss {
+         now: u64,
+     ) -> Asked<'m> {
+         let no = |why| Asked::Answer(auth_error(header.xid, why));
+-        let Some(read) = Read::of(message).filter(|_| tenant == self.tenant) else {
++        let Some(read) = Read::of(message).filter(|_| !tenant.0.is_max()) else {
+             return no(CREDPROBLEM);
+         };
+         let credential = match Credential::read(&read.credential) {

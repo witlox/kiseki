@@ -9,7 +9,7 @@
 //! ```
 
 use kiseki_control::rights_text::{
-    block, bucket_list, lines, read, tenant_lists, Asked, MAKES, NEW,
+    block, bucket_list, lines, note_of_groups, read, tenant_lists, Asked, MAKES, NEW,
 };
 use kiseki_proto::v1 as pb;
 use pb::control_service_client::ControlServiceClient as Client;
@@ -178,6 +178,7 @@ fn of_effect(of: &Of) -> &'static str {
 /// Show or set rights of the tenant whose admin's certificate this is.
 pub fn run(step: &Step, of: &Of, control: &ServerTarget, json: bool) -> Result<String, String> {
     use pb::set_namespace_policy_request::What;
+    let note;
     let change = match (step, of) {
         (Step::ShowPolicy, Of::Bucket(bucket)) => return show_policy(bucket, control, json),
         (Step::SetPolicy { file }, Of::Bucket(bucket)) => {
@@ -209,6 +210,7 @@ pub fn run(step: &Step, of: &Of, control: &ServerTarget, json: bool) -> Result<S
         }
         (Step::Set { file }, Of::Bucket(bucket)) => {
             let (list, replaces) = bucket_list(from_file(file)?)?;
+            note = note_of_groups(Some(&list));
             let ask = pb::SetNamespaceRightsRequest {
                 namespace_id: Some(namespace_of(bucket)),
                 list: Some(list),
@@ -223,6 +225,9 @@ pub fn run(step: &Step, of: &Of, control: &ServerTarget, json: bool) -> Result<S
         }
         (Step::Set { file }, Of::Tenant) => {
             let (rights, replaces) = tenant_lists(from_file(file)?)?;
+            let lists = [&rights.who_makes_namespaces, &rights.new_namespace];
+            let notes = lists.map(|list| note_of_groups(list.as_ref()));
+            note = notes.into_iter().max().unwrap_or_default();
             let ask = pb::SetTenantRightsRequest {
                 rights: Some(rights),
                 replaces,
@@ -238,7 +243,7 @@ pub fn run(step: &Step, of: &Of, control: &ServerTarget, json: bool) -> Result<S
     Ok(if json {
         format!(r#"{{"change":"{}"}}"#, json_escape(&change))
     } else {
-        format!("set by change {change}\n{}", of_effect(of))
+        format!("set by change {change}\n{}{note}", of_effect(of))
     })
 }
 
@@ -256,6 +261,18 @@ allow identity:https://idp.example#a%23b#c%25 all this
 allow every read,list,pass this,files
 allow anyone add directories
 ";
+
+    #[test]
+    fn a_denial_to_a_group_is_told_of() {
+        let note = |text: &str| {
+            let (list, _) = bucket_list(read(text).unwrap()).unwrap();
+            note_of_groups(Some(&list))
+        };
+        assert!(note(LIST).contains("Kerberos"));
+        let others = LIST.replace("deny group:", "allow group:");
+        assert_eq!(note(&others), "");
+        assert_eq!(note(&LIST.replace("deny group:", "deny identity:")), "");
+    }
 
     /// What is shown can be changed and set again, whatever names are in it.
     #[test]

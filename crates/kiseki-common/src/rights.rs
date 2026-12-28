@@ -23,8 +23,56 @@ pub struct Identity {
     pub issuer: String,
     /// The person, job or service, as the provider names it.
     pub subject: String,
-    /// Groups, by the provider's names. They belong to `issuer`.
-    pub groups: Vec<String>,
+    /// Its groups. They belong to `issuer`.
+    pub groups: Groups,
+}
+
+/// What a credential says of the groups of whom it names.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Groups {
+    /// All of them, by the provider's names.
+    Known(Vec<String>),
+    /// Nothing, as a Kerberos ticket. To take that for "in none" would let them out of
+    /// every entry that denies something to a group.
+    Unknown,
+}
+
+impl std::fmt::Debug for Groups {
+    /// See [`Identity`]'s.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Known(_) => "Known(<sealed>)",
+            Self::Unknown => "Unknown",
+        })
+    }
+}
+
+impl Groups {
+    /// Whether an entry that allows (or denies) something to the group `name` is for
+    /// them. Whose groups nobody knows cannot show that they are allowed it, nor that
+    /// they are not denied it (`I-Acc4`).
+    #[must_use]
+    pub fn count_for(&self, name: &String, allow: bool) -> bool {
+        match self {
+            Self::Known(groups) => groups.contains(name),
+            Self::Unknown => !allow,
+        }
+    }
+
+    /// Those that the credential says, and whether it says any.
+    #[must_use]
+    pub fn said(&self) -> Option<&[String]> {
+        match self {
+            Self::Known(groups) => Some(groups),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl From<Vec<String>> for Groups {
+    fn from(groups: Vec<String>) -> Self {
+        Self::Known(groups)
+    }
 }
 
 /// Identities are tenant data (`I-Acc8`), so they do not print themselves.
@@ -249,13 +297,14 @@ impl std::fmt::Debug for Who {
 }
 
 impl Who {
-    fn names(&self, requester: &Identity) -> bool {
+    /// Whether it means `requester` in an entry that allows, or one that denies.
+    fn names(&self, requester: &Identity, allow: bool) -> bool {
         match self {
             Self::Identity { issuer, subject } => {
                 *issuer == requester.issuer && *subject == requester.subject
             }
             Self::Group { issuer, name } => {
-                *issuer == requester.issuer && requester.groups.contains(name)
+                *issuer == requester.issuer && requester.groups.count_for(name, allow)
             }
             Self::Every | Self::Anyone => true,
         }
@@ -266,7 +315,7 @@ impl Who {
         entry_applies(
             identity.is_some(),
             matches!(self, Self::Anyone),
-            identity.is_some_and(|i| self.names(i)),
+            identity.is_some_and(|i| self.names(i, allow)),
             allow,
             has_right,
         )

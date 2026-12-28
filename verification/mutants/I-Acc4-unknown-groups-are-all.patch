@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -55,7 +55,7 @@
+     pub fn count_for(&self, name: &String, allow: bool) -> bool {
+         match self {
+             Self::Known(groups) => groups.contains(name),
+-            Self::Unknown => !allow,
++            Self::Unknown => true,
+         }
+     }
+ 

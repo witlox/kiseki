@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..d13f9c50 100644
+index 7493e9ae..03e1ab20 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -828,7 +828,7 @@ impl State {
+@@ -1153,7 +1153,7 @@ impl State {
      /// while another opens it, the client may not know yet that the second is served.
-     fn open_now(&mut self, client: u64, id: &StateId) -> Result<&mut Open, u32> {
+     fn open_now(&mut self, user: &User, id: &StateId) -> Result<&mut Open, u32> {
          let open = self.opens.get_mut(&id.other());
--        let open = open.filter(|open| open.client == client);
-+        let open = open.filter(|open| open.client == client || client > 0);
+-        let open = open.filter(|open| user.is(open.client, &open.whose));
++        let open = open.filter(|open| user.client > 0 && open.client > 0);
          let open = open.ok_or(nfs4_status::NFS4ERR_BAD_STATEID)?;
          match id.changes() {
              // Zero is "as it is now" (RFC 8881 §8.2.2).

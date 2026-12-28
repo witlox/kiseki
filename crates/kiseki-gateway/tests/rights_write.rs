@@ -280,7 +280,7 @@ async fn an_upload_is_whose_who_started_it() {
     }
     // The provider may name other groups by now. It is still Alice.
     let regrouped = Identity {
-        groups: vec!["night shift".into()],
+        groups: vec!["night shift".into()].into(),
         ..alice.identity().unwrap().clone()
     };
     let alice_later = as_asked_by(&upload, &Requester::identified(TENANT, regrouped));

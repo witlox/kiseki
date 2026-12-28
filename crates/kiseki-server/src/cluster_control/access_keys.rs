@@ -92,6 +92,7 @@ pub struct S3Keys {
     /// Knows the tenants' identity providers.
     pub(super) kept: Arc<KeptRights>,
     pub(super) audit: Arc<dyn ControlAuditRecorder>,
+    pub(super) seen: super::tickets::Seen,
 }
 
 impl S3Keys {
@@ -108,6 +109,7 @@ impl S3Keys {
             tenant_keys,
             kept,
             audit,
+            seen: super::tickets::Seen::default(),
         }
     }
 }

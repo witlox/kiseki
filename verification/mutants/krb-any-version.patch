@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..c23106fb 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -334,7 +334,7 @@ impl<'a> Request<'a> {
+             if !key.service.is_nfs()
+                 || key.service != self.service
+                 || Some(key.key.etype()) != self.ticket.etype
+-                || version.is_some_and(|version| version != i64::from(key.version))
++                || version.is_some_and(|version| version < 0)
+             {
+                 continue;
+             }

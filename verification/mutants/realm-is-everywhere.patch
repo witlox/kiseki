@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -224,7 +224,7 @@
+     async fn has_realm(&self, tenant: OrgId) -> Result<bool, NoPass> {
+         let known = self.known(tenant).await?;
+         let mut all = known.iter().flat_map(|(providers, _)| providers.all());
+-        Ok(all.any(|kept| kept.provider.naming.realm.is_some()))
++        Ok(all.any(|kept| !kept.provider.issuer.is_empty()))
+     }
+ }
+ 

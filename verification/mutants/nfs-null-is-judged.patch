@@ -1,12 +1,14 @@
 diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..2ecc9bed 100644
 --- a/crates/kiseki-gateway/src/nfs_connection.rs
 +++ b/crates/kiseki-gateway/src/nfs_connection.rs
-@@ -238,7 +238,7 @@
-                 // There is TLS already, or none on this listener (RFC 9289 §4.1).
-                 Some(auth_error(header.xid, AUTH_BADCRED))
-             } else {
--                known::<F>(&header).or_else(|| files.for_everybody(&header, &message))
-+                known::<F>(&header).filter(|_| header.procedure != 0).or_else(|| files.for_everybody(&header, &message))
-             };
-             let answer = if let Some(answer) = known {
-                 answer
+@@ -309,7 +309,8 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
+         header: &RpcCallHeader,
+         message: &[u8],
+     ) -> Done {
+-        if let Some(answer) = self.for_everybody(files, header, message).await {
++        let answer = self.for_everybody(files, header, message).await;
++        if let Some(answer) = answer.filter(|_| header.procedure != 0) {
+             return Done::Answer(answer);
+         }
+         let who = if self.unjudged.is_some() {

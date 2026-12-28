@@ -100,6 +100,7 @@ fn there(signer: Signer) -> There {
         groups_claim: "groups".into(),
         group_prefix: String::new(),
         conditions: Vec::new(),
+        naming: Naming::default(),
         keys,
     };
     assert_eq!(provider.check(), Ok(()));
@@ -138,7 +139,7 @@ fn alice(change: &Value) -> Value {
 }
 
 fn groups(answer: Result<Vouched, Refused>) -> Result<Vec<String>, Refused> {
-    answer.map(|vouched| vouched.identity.groups)
+    answer.map(|vouched| vouched.identity.groups.said().unwrap().to_vec())
 }
 
 #[test]
@@ -149,7 +150,7 @@ fn a_token_that_holds_says_who_shows_it() {
             identity: Identity {
                 issuer: ISSUER.into(),
                 subject: "alice".into(),
-                groups: vec!["physics".into(), "staff".into()],
+                groups: vec!["physics".into(), "staff".into()].into(),
             },
             expires: NOW + 600,
             issued: Some(NOW - 60),

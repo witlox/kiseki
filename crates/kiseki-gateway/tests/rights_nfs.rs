@@ -77,7 +77,7 @@ fn of_the_team(name: &str) -> Requester {
     let identity = Identity {
         issuer: IDP.into(),
         subject: name.into(),
-        groups: vec!["team".into()],
+        groups: vec!["team".into()].into(),
     };
     Requester::identified(TENANT, identity)
 }
@@ -671,7 +671,7 @@ async fn an_entry_without_rights_does_not_choose_the_group() {
     let intern = Identity {
         issuer: IDP.into(),
         subject: "erin".into(),
-        groups: vec!["interns".into(), "team".into()],
+        groups: vec!["interns".into(), "team".into()].into(),
     };
     let intern = Requester::identified(TENANT, intern);
     assert!(there.reads(&of_the_team("dave"), "f").await);

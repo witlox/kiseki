@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..3b43f368 100644
 --- a/crates/kiseki-gateway/src/nfs_connection.rs
 +++ b/crates/kiseki-gateway/src/nfs_connection.rs
-@@ -234,7 +234,7 @@
-             if self.ends_ms.is_some_and(|(until, _)| until <= now_ms()) {
-                 return self.refuse("its certificate is over").await;
+@@ -288,7 +288,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
              }
--            let known = if flavor == AUTH_TLS {
-+            let known = if flavor == AUTH_TLS && header.procedure > 99 {
+             let done = match flavor {
                  // There is TLS already, or none on this listener (RFC 9289 §4.1).
-                 Some(auth_error(header.xid, AUTH_BADCRED))
-             } else {
+-                AUTH_TLS => Done::Answer(auth_error(header.xid, AUTH_BADCRED)),
++                AUTH_TLS if header.procedure > 99 => Done::Answer(auth_error(header.xid, AUTH_BADCRED)),
+                 RPCSEC_GSS => self.in_a_context(files, &header, &message).await,
+                 _ => self.as_shown(files, &header, &message).await,
+             };

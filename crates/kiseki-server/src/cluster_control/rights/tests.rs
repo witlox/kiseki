@@ -5,10 +5,12 @@ use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNIN
 use kiseki_common::ids::{SequenceNumber, ShardId};
 use kiseki_common::rights::{AppliesTo, Names, Policy, Right, Rights, Statement, Who};
 use kiseki_composition::rights::MAX_RECORD_BYTES;
+use kiseki_control::idp::kerberos::{Naming, Realm};
 use kiseki_control::idp::providers::{MAX_PROVIDERS, MAX_PROVIDER_BYTES};
 use kiseki_control::idp::{Provider, PublicKey, SigningKey};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::tenant_key_cache::TenantKeyMaterial;
+use kiseki_keymanager::kerberos::testing;
 use tonic::Code;
 
 use super::super::access_keys::tests::{access_keys_from, Roots, OTHER};
@@ -399,7 +401,7 @@ async fn a_tenants_settings_say_who_makes_namespaces() {
         kiseki_common::rights::Identity {
             issuer: "certificate".into(),
             subject: "CN=bob".into(),
-            groups: Vec::new(),
+            groups: Vec::new().into(),
         },
     );
     let shut = Ok(MayMake::With(Vec::new()));
@@ -526,6 +528,7 @@ fn provider(issuer: &str) -> Provider {
         groups_claim: "groups".into(),
         group_prefix: String::new(),
         conditions: Vec::new(),
+        naming: Naming::default(),
         keys: vec![SigningKey {
             id: "k1".into(),
             public: PublicKey::P256 { point },
@@ -537,6 +540,7 @@ fn enter(issuer: &str) -> Change {
     Change::Enter {
         provider: provider(issuer),
         bring_back: false,
+        means_others: false,
     }
 }
 
@@ -560,10 +564,10 @@ async fn the_most_that_a_tenant_can_enter_fits_into_its_record() {
             .collect();
         let bytes = (0..MAX_PROVIDER_BYTES).rev().find(|bytes| {
             short(&mut most, *bytes);
-            all.clone().enter(most.clone(), true).is_ok()
+            all.clone().enter(most.clone(), true, false).is_ok()
         });
         assert!(bytes.is_some_and(|bytes| bytes > 0));
-        all.enter(most, true).unwrap();
+        all.enter(most, true, false).unwrap();
         for k in 0..64 {
             all.take_away(&issuer, &format!("{n}{k:0>250}")).unwrap();
         }
@@ -595,6 +599,7 @@ async fn a_tenant_is_not_open_with_or_without_a_provider() {
     let enter = Change::Enter {
         provider: entered.clone(),
         bring_back: false,
+        means_others: false,
     };
     let change = admin.change_providers(TENANT, enter, None);
     let change = change.await.unwrap();
@@ -679,6 +684,277 @@ async fn providers_of_another_tenant_are_not_read() {
     };
     admin.registry.at_leader("Set", cmd).await.unwrap();
     assert!(admin.providers(TENANT).await.is_err());
+}
+
+/// The provider of `issuer`, with the realm `EXAMPLE.ORG`.
+fn enter_with_realm(issuer: &str) -> Change {
+    let mut provider = provider(issuer);
+    provider.naming.realm = Some(Realm {
+        name: "EXAMPLE.ORG".into(),
+        in_subject: false,
+        ignores_case: false,
+    });
+    Change::Enter {
+        provider,
+        bring_back: false,
+        means_others: true,
+    }
+}
+
+/// ADR-059 D3, step 9: whoever has such a key can be anybody of the realm.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_keys_of_a_service_are_kept_sealed_and_go_with_the_realm() {
+    const ISSUER: &str = "https://a.org";
+    let admin = admin(&Arc::default(), None).await;
+    let enter = enter_with_realm(ISSUER);
+    admin.change_providers(TENANT, enter, None).await.unwrap();
+    let service = |name: &str| testing::principal(name, "EXAMPLE.ORG");
+    let keys = [
+        testing::service_key(&service("nfs/a"), 2, Etype::Aes256Sha1),
+        testing::service_key(&service("nfs/b"), 1, Etype::Aes256Sha384),
+        testing::service_key(&service("mallory"), 1, Etype::Aes256Sha384),
+    ];
+    let (new, left_out) = admin.read_keytab(&testing::keytab(&keys)).unwrap();
+    assert_eq!(left_out, ["a key that is not of nfs/<name>"]);
+    let add = |keys| Change::AddServiceKeys {
+        issuer: ISSUER.into(),
+        keys,
+    };
+    let change = admin
+        .change_providers(TENANT, add(new), None)
+        .await
+        .unwrap();
+    // It is one change of both.
+    let set = admin.providers(TENANT).await.unwrap().unwrap();
+    assert_eq!(set.change, change);
+    let kept = admin.services(TENANT).await.unwrap();
+    let find = |name: &str| kept.values().find(|of| of.name == name).unwrap();
+    let a = &find("nfs/a").keys[0];
+    assert_eq!((a.version, a.kind), (2, 18));
+    assert_eq!(&a.secret.0[..], keys[0].key.bytes());
+    assert_eq!(find("nfs/b").keys.len(), 1);
+    assert_eq!(kept.len(), 2);
+
+    // Neither names nor keys are to be seen in what is kept, and no other tenant has them.
+    let sealed = admin.store.state().tenant_services(TENANT).await;
+    for (_, sealed) in &sealed {
+        let bytes = postcard::to_stdvec(sealed).unwrap();
+        for secret in [
+            keys[0].key.bytes(),
+            keys[1].key.bytes(),
+            b"nfs/",
+            b"EXAMPLE",
+        ] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret));
+        }
+    }
+    assert!(admin.services(OTHER).await.unwrap().is_empty());
+    let key = admin.kept.keys.name_key(TENANT).await.unwrap();
+    let as_other = sealed[0].1.open_service::<Service>(OTHER, key.as_ref());
+    assert!(as_other.is_err());
+
+    // One goes, the other stays as it was.
+    let take = Change::TakeAwayServiceKeys {
+        issuer: ISSUER.into(),
+        service: "nfs/a".into(),
+        version: None,
+    };
+    admin.change_providers(TENANT, take, None).await.unwrap();
+    let left = admin.store.state().tenant_services(TENANT).await;
+    assert_eq!(left.len(), 1);
+    assert!(sealed.contains(&left[0]));
+
+    // A change of the provider alone leaves them, and they go with it.
+    let end = Change::End {
+        issuer: Some(ISSUER.into()),
+    };
+    admin.change_providers(TENANT, end, None).await.unwrap();
+    assert_eq!(admin.store.state().tenant_services(TENANT).await, left);
+    let issuer = ISSUER.into();
+    let remove = Change::Remove { issuer };
+    admin.change_providers(TENANT, remove, None).await.unwrap();
+    assert!(admin.services(TENANT).await.unwrap().is_empty());
+}
+
+/// Somebody whom the provider would never name so is not entered anywhere. What is there
+/// already does not keep the rest from being changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_entered_otherwise_than_their_provider_names_them() {
+    const ISSUER: &str = "https://a.org";
+    let admin = admin(&Arc::default(), None).await;
+    let ns = bootstrap_namespace();
+    let whom = |subject: &str| Who::Identity {
+        issuer: ISSUER.into(),
+        subject: subject.into(),
+    };
+    let entries = |names: &[&str]| -> Vec<_> {
+        let one = |name: &&str| Entry {
+            who: whom(name),
+            ..list(&[Right::Read])[0].clone()
+        };
+        names.iter().map(one).collect()
+    };
+    let settings = |names: &[&str], new: &[&str]| TenantRights {
+        who_makes_namespaces: entries(names)
+            .into_iter()
+            .map(|entry| Entry {
+                rights: Rights::of(&[Right::Add]),
+                ..entry
+            })
+            .collect(),
+        new_namespace: entries(new),
+    };
+    // Before the provider says that it writes everybody in lower case.
+    let old = admin.set_namespace(TENANT, ns, entries(&["Old"]), None);
+    old.await.unwrap();
+    let set = admin.set_policy(TENANT, ns, Some(policy(whom("Old"), "")), None);
+    set.await.unwrap();
+    let set = admin.set_tenant(TENANT, settings(&["Old"], &["Old"]), None);
+    let set = set.await.unwrap();
+    let Change::Enter {
+        mut provider,
+        bring_back,
+        means_others,
+    } = enter_with_realm(ISSUER)
+    else {
+        unreachable!()
+    };
+    provider.naming.realm.as_mut().unwrap().ignores_case = true;
+    let enter = Change::Enter {
+        provider,
+        bring_back,
+        means_others,
+    };
+    admin.change_providers(TENANT, enter, None).await.unwrap();
+
+    let refused = |answer: Result<Uuid, Status>| {
+        assert_eq!(answer.unwrap_err().code(), Code::InvalidArgument);
+    };
+    let list = entries(&["Old", "Alice"]);
+    refused(admin.set_namespace(TENANT, ns, list, None).await);
+    let one = Some(policy(whom("Alice"), ""));
+    refused(admin.set_policy(TENANT, ns, one, None).await);
+    for (makers, new) in [(&["Alice"][..], &[][..]), (&[], &["Alice"])] {
+        let set = admin.set_tenant(TENANT, settings(makers, new), Some(set));
+        refused(set.await);
+    }
+    // What stays is an entry, not a name: another one with it is a mistake.
+    let mut denied = entries(&["Old"]);
+    denied[0].allow = false;
+    refused(admin.set_namespace(TENANT, ns, denied.clone(), None).await);
+    let mut denying = policy(whom("Old"), "");
+    denying.statements[0].allow = !denying.statements[0].allow;
+    let set_policy = admin.set_policy(TENANT, ns, Some(denying), None);
+    refused(set_policy.await);
+    for (makers, new) in [(true, false), (false, true)] {
+        let mut other = settings(&["Old"], &["Old"]);
+        for (changes, list) in [
+            (makers, &mut other.who_makes_namespaces),
+            (new, &mut other.new_namespace),
+        ] {
+            list[0].allow = !changes;
+        }
+        refused(admin.set_tenant(TENANT, other, Some(set)).await);
+    }
+    // On a node that judges a file's list.
+    let ask = |who: Who| {
+        let kept = Arc::clone(&admin.kept);
+        async move { kept.names_nobody(TENANT, &who).await.unwrap() }
+    };
+    assert!(ask(whom("Alice")).await && !ask(whom("alice")).await);
+    let elsewhere = Who::Identity {
+        issuer: "https://b.org".into(),
+        subject: "Alice".into(),
+    };
+    assert!(!ask(elsewhere).await && !ask(Who::Every).await);
+
+    let list = entries(&["Old", "alice"]);
+    let seen = admin.policy(TENANT, ns).await.unwrap().unwrap().change;
+    let set_list = admin.set_namespace(TENANT, ns, list, Some(seen));
+    set_list.await.unwrap();
+    let mut both = policy(whom("Old"), "");
+    both.statements.extend(policy(whom("alice"), "").statements);
+    let set_policy = admin.set_policy(TENANT, ns, Some(both), None);
+    set_policy.await.unwrap();
+    let new = settings(&["Old", "alice"], &["Old"]);
+    admin.set_tenant(TENANT, new, Some(set)).await.unwrap();
+}
+
+/// A node that has not seen another change puts neither of the two in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn services_come_with_their_providers_or_not_at_all() {
+    let admin = admin(&Arc::default(), None).await;
+    let enter = enter_with_realm("https://a.org");
+    let first = admin.change_providers(TENANT, enter, None).await.unwrap();
+    let key = admin.kept.keys.name_key(TENANT).await.unwrap();
+    let by = Uuid::from_u128(5);
+    let providers =
+        SealedRecord::of_providers(TENANT, &Providers::default(), by, key.as_ref()).unwrap();
+    let service = SealedRecord::of_service(TENANT, &"x", by, key.as_ref()).unwrap();
+    let id = Uuid::from_u128(6);
+    let with = |replaces| ControlCommand::SetTenantServices {
+        tenant_id: TENANT,
+        replaces,
+        providers: providers.clone(),
+        services: vec![(id, Some(service.clone()))],
+    };
+    let refused = admin.registry.at_leader("Set", with(None)).await;
+    assert_eq!(refused.unwrap_err().code(), Code::FailedPrecondition);
+    assert_eq!(admin.store.state().tenant_services(TENANT).await.len(), 0);
+    let done = admin.registry.at_leader("Set", with(Some(first))).await;
+    done.unwrap();
+    let there = admin.store.state().tenant_services(TENANT).await;
+    assert_eq!(there, [(id, service)]);
+}
+
+/// ADR-059 D2: to end something is never refused, also if a service cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_cannot_be_read_does_not_keep_anything_from_ending() {
+    const ISSUER: &str = "https://a.org";
+    let admin = admin(&Arc::default(), None).await;
+    let enter = enter_with_realm(ISSUER);
+    let first = admin.change_providers(TENANT, enter, None).await.unwrap();
+    let key = admin.kept.keys.name_key(TENANT).await.unwrap();
+    let set = admin.providers(TENANT).await.unwrap().unwrap();
+    let by = Uuid::from_u128(5);
+    let cmd = ControlCommand::SetTenantServices {
+        tenant_id: TENANT,
+        replaces: Some(first),
+        providers: SealedRecord::of_providers(TENANT, &set.what, by, key.as_ref()).unwrap(),
+        services: vec![(
+            Uuid::from_u128(6),
+            Some(SealedRecord::of_service(TENANT, &(), by, key.as_ref()).unwrap()),
+        )],
+    };
+    admin.registry.at_leader("Set", cmd).await.unwrap();
+    assert!(admin.services(TENANT).await.is_err());
+    let issuer = || ISSUER.to_owned();
+    let id = set.what.all()[0].provider.keys[0].id.clone();
+    for change in [
+        Change::TakeAway {
+            issuer: issuer(),
+            key: id,
+        },
+        Change::End {
+            issuer: Some(issuer()),
+        },
+        Change::End { issuer: None },
+    ] {
+        admin.change_providers(TENANT, change, None).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_no_keytab_is_refused() {
+    let admin = admin(&Arc::default(), None).await;
+    let user = testing::principal("mallory", "EXAMPLE.ORG");
+    let of_a_user = [testing::service_key(&user, 1, Etype::Aes256Sha1)];
+    for file in [b"no".to_vec(), testing::keytab(&of_a_user)] {
+        let refused = admin.read_keytab(&file).unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument);
+    }
+    assert_eq!(admin.kind(20), "aes256-cts-hmac-sha384-192");
+    assert_eq!(admin.kind(23), "23");
 }
 
 /// The tenant's keys. As they are asked for the first time the cluster puts fetched keys in

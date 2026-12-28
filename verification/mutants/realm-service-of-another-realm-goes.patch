@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -261,7 +261,7 @@
+ ) -> Result<(), BadProvider> {
+     let mut found = false;
+     services.retain(|_, of| {
+-        if of.name == service && of.realm == realm {
++        if of.name == service {
+             let before = of.keys.len();
+             of.keys
+                 .retain(|key| version.is_some_and(|version| version != key.version));

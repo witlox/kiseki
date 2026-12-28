@@ -376,6 +376,206 @@ native API by whoever reads the file, without the private key.
 *Slices.* 8a the opening; 8b locks and the state of NFSv4; 8c the pass, its verb and its check;
 8d the tool, the uid, the guide and a scenario on a cluster.
 
+#### NFS: Kerberos (amendment for step 9, 2026-12-28; after gate 1, two readings)
+
+*What the Linux client does* (read in the source of Linux and of nfs-utils, 2026-12-28; not tried):
+the kernel asks a helper, `rpc.gssd`, for a security context for each local user. **The helper makes
+it over a connection of its own, in the clear**, by a NULL call with the flavor RPCSEC_GSS, also if the
+mount has `xprtsec=mtls`. It hands handle and keys to the kernel, which uses them over the mount's
+connection. The service that it asks a ticket for is `nfs@<server's name>`. A machine that has a keytab
+makes the state of NFSv4 (client id, session) under a principal of its own, with `krb5i`, whatever `sec=`
+the mount has; one without does that with `AUTH_SYS`. Users then work in that session, each with their own
+context, over one connection.
+
+1. **Kerberos says who somebody is, and the certificate says which tenant.** It is an addition to TLS
+   and no replacement (`I-Auth1`): a call with a context is done only over TLS, on a connection with a
+   certificate of the tenant or with a pass. In the clear only the making of a context is answered:
+   a NULL of NFS with RPCSEC_GSS_INIT, of at most 64 KiB, beside what step 8 answers there. The handle
+   that it gives is of no use without the keys of the context and a connection with TLS. On a listener
+   without TLS, which production does not have, a context is refused. This is the one thing that came in the
+   clear and counts later, an exception to point 1 of step 8: what protects it is the ticket.
+   - *On a connection with a pass* the ticket has to name the same identity as the pass, by issuer
+     and subject, or the call is refused with `AUTH_TOOWEAK`, and the connection stays. The groups are
+     then those of the pass. *A machine that has both a keytab and a pass* begins its state as itself; with
+     that answer Linux gives Kerberos up for it and goes on with the pass.
+   - *A call that shows a context that does not hold* is refused (`RPCSEC_GSS_CREDPROBLEM`, by which Linux
+     makes a new one). It is not served as unidentified, nor as the pass. A call with `AUTH_SYS` is
+     whom the connection shows, as before.
+2. **The realm belongs to a provider.** `(issuer, subject)` has to be the same person over S3 and over
+   NFS, or a file made over one is not theirs over the other. So the tenant's admin states a realm *of a
+   provider* that is entered, and with it how a principal is written as a subject: `name@REALM` or
+   `name`. A token of that provider names the same person only if its subject is that text. For providers
+   whose `sub` is something else (most), the admin can name the claim that has it (`subject_claim`,
+   default `sub`).
+   *That claim decides who somebody is.* It has to be one that people cannot change themselves and that
+   is never given to a second person; `email` often is neither. The tool and the guide say so.
+   - *Claim, realm, form and whether case counts decide whom the stored lists mean*, and an old subject can be somebody else's new
+     name. So a change of any of them is refused unless the admin confirms that all lists of this issuer
+     mean other people from then on. It raises the epoch. The same holds for a provider that was
+     taken out and is entered again: the lists stayed. How the last 32 of them named people is remembered,
+     as a hash; once there are more, each provider that is entered needs the confirmation.
+   - A realm belongs to one provider of a tenant; a second one with the same is refused.
+   - *One person has to have one text*, or a denial of `alice` is not for `Alice`. The admin says
+     whether the KDC ignores case. If it does, only names in lower-case ASCII are taken, from tickets and
+     from tokens of that provider, and the server refuses a new entry or statement that names somebody of it otherwise, also if an older one with that name stays. *A machine of
+     Active Directory is `HOST$`, in capitals; it then works without an identity.* Other names for
+     one account have to be switched off at the KDC. **Active Directory is not called supported** until it was
+     tried; what is said here of it is from memory.
+   - *A mount goes on comparing `sub`* when its token is renewed, also if another claim names people: a
+     provider gives a `sub` to nobody else (OpenID Connect Core §2), so what the mount has read it shows to
+     the same account. (This said until 2026-12-28 that it compares whom the server names. The tool for
+     NFS certificates does, since the server tells it.)
+   - A provider with claims that must have a value takes no realm, and one with a realm no such claims:
+     a ticket has none, so the condition could not be judged there.
+   - *Every principal of the realm is "every identity"*, machines and services too.
+3. **Groups are not in a ticket.** So whoever comes with one is *of unknown groups*: an entry that
+   allows something to a group of that provider is not for them, and one that denies something to such a
+   group is. They cannot show that it is not meant, which is the reason for the same rule about requests
+   without an identity (D3). *That they are unknown is said wherever an identity is passed on*: lost on the way it would
+   read as "in no group", and a denial would not hold. One entry or statement that denies something to a group shuts out
+   everybody who comes with a ticket, the machines' own principals too; the tool says so when it is stored. Nothing is gained by coming with a ticket rather than with a token (theorem `unknown_groups_least`).
+   Active Directory puts groups into the ticket (the PAC). To read them is owed: there is nothing
+   here to try it with, and a wrong reading would let somebody out of a denial.
+4. **Service keys** are what the KDC seals tickets with. The admin exports them as a keytab and enters
+   it (`kiseki-admin identity-provider keytab`), for `nfs/<name>@REALM`: one name for each name under which
+   clients mount, and one for each data server of pNFS, which Linux asks by its address or by what that resolves to.
+   Each name is a record of its own, up to 512 names with 8 keys each, all numbered by the tenant's one counter.
+   For up to `δ_Z` after a keytab was entered, a node may not know the new key yet and refuse its tickets. A new keytab adds keys; the old ones are
+   removed when the longest ticket is over. They are settings of the tenant like the provider: sealed under the
+   tenant's key before they are proposed to the control-plane group (`I-Acc8`), never shown again, nor given to
+   a cluster admin. *Whoever has such a key can make a ticket for anybody of the realm, for this service*:
+   that is how Kerberos works, and the reason that D2 takes no HS256. It gives a storage node nothing it
+   does not have, since it holds the tenant's root while it serves the tenant.
+   - *A sealed record does not say that it is the present one.* Whoever can write the control plane's
+     store could put back a service record that was removed, and its number would count again. The same is
+     true of every record of D8: the seal keeps them from being read and from being another tenant's.
+   - *Two tenants have to have two accounts at the KDC*, also in one realm: with one key each could make
+     tickets that count at the other. They do not count without a certificate of that tenant.
+   - Only `aes256-cts-hmac-sha384-192`, `aes128-cts-hmac-sha256-128`, `aes256-cts-hmac-sha1-96` and
+     `aes128-cts-hmac-sha1-96`. A keytab that has others is taken without them, and the tool says which.
+     If none is left it is refused. The session's key and the keys that a client
+     proposes have to be of these four too.
+   - Each key has a number as a signing key has (D2): what a key that was removed vouched for does not
+     count any more.
+5. **What of a ticket is checked**: that a key of the tenant opens it, chosen by service, version and
+   kind; that it is of the provider's realm and passed through no other; that it has begun and is not over; that it is
+   not anonymous and not marked invalid; that its authenticator is by the same principal and at most 5 min
+   old or ahead. A name with a character
+   that is a sign in the text of a principal (`/ @ \`, or a control character, inside of a component) is
+   refused, so two principals never have one text. *Tickets of other realms are refused*, also if that realm is
+   trusted by this one.
+   Only the key of a principal `nfs/<name>` opens tickets. A keytab can have others beside it, and who knows
+   the password of a user could make a ticket for anybody with that user's key.
+   *Proof of the server is given to a client that asks for it, and is not asked of it* (amended after the
+   review of 9a, which tried it: `gssd` built with the `rpc_gss_seccreate` of today's libtirpc sets no flags, so it
+   asks for none and takes no key from the server. Such builds are also those that try once more, below). TLS has
+   proved the server before a context counts. *Without it the keys of the context are the client's*, and a copy of
+   its first token makes another context with the same ones, also at another node. Nothing that was recorded fits
+   there, because each call signs the handle of its context: so a handle is 16 random bytes, and no two contexts have one.
+   *An authenticator makes one context at a node.* It is remembered for as long as it could count: 5 min after the time in it, which can be 5 min ahead (at most
+   262,144 for a tenant, then the oldest is forgotten). A copy gives nobody the rights of its owner, who alone knows the keys,
+   but many copies would push out the contexts that the owner works with (point 10).
+   *Every refusal that is about the ticket has the same answer*: `GSS_S_FAILURE` with the minor status
+   `KRB5KRB_AP_ERR_BAD_INTEGRITY`. It tells nobody why, and it is the one by which `gssd` gets a new ticket (for the
+   machine a new login) and tries once more. Without that, a machine would go on with its old ticket until it runs out.
+   A `gssd` that was built without it has to be started anew; the guide says so.
+6. **How long.** A context counts as long as the ticket, and at most 12 h after the KDC gave or renewed
+   it (`I-Acc9`); `gssd` then gets a new ticket. *It is checked twice.* When it is made, against what the node knows, without
+   asking anybody about that ticket: whoever has a ticket and no certificate gets that far. (The node may bring its copy of the
+   control plane's state up to date for it, at most once a second, and fetch the tenant's key, as it does for any request.) At its first call over TLS it is judged as a
+   pass is and recorded (point 11), and it is judged again at each call: time, epoch, number of the key. If the
+   node cannot tell, the call is answered with "later". "End all sessions" ends what rests on a login (`authtime`)
+   before it, also renewed.
+   A context is of the tenant whose listener made it, and is not there for another.
+7. **The protocol** (RFC 2203, version 1; mechanism `1.2.840.113554.1.2.2`; RFC 4121 tokens). `krb5`, `krb5i` and
+   `krb5p` are all taken; with `krb5` only the header is signed, and the arguments rest on TLS, without which no call
+   counts. Each reply is signed. A call is taken once: its number has to be in a window of 1024
+   below the highest seen and not have been seen, else it is dropped without an answer, as RFC 2203 §5.3.3.1
+   says, **and the connection ends in order**: Linux does not send a call of NFSv4 again while it lasts, and
+   calls overtake each other when a mount has several. A number of 2³¹ or more is `RPCSEC_GSS_CTXPROBLEM`. More than one step to make
+   a context is not offered. `RPCSEC_GSS_DESTROY` ends a context that holds, over TLS, and is not answered otherwise. The signature of the header is checked before the number counts. A procedure that is answered
+   to everybody is too, but not to a context that does not hold.
+   Contexts are of the node that made them; a client that comes to another makes a new one by itself.
+8. **State of NFSv4** (amends point 6 of step 8). A session is made by the machine and used by its users.
+   So on a connection with a certificate of the tenant, a session may be used by whoever is on a connection
+   on which its maker has made, bound or used it. Whoever comes first on another such connection hears
+   `CONN_NOT_BOUND_TO_SESSION`, on which Linux binds it as the machine; for anybody else to bind it is `BADSESSION`. *That tells
+   somebody who knows the 16 random bytes of a session's name that it exists, and nothing more.*
+   On a connection that has an identity itself, by a pass, there is one requester, and somebody else's session is `BADSESSION`.
+   A connection remembers the last 8 sessions that it is of.
+   - **A repeated call gets its kept answer first, on whichever connection**, or "later" while it is being done. Only
+     a new call is asked whether the connection is bound. Else Linux, which gives the slot back without counting
+     on, sends another call under the old number, and takes the old answer for its own.
+   - The slot also keeps a digest of the call. Another call under the same number is `SEQ_FALSE_RETRY`. *The digest is of
+     the arguments as they are after `krb5i` or `krb5p` is taken off, without the RPC header and without SEQUENCE's
+     `sa_highest_slotid`*: those are new each time that the same call is sent.
+   - The data server of pNFS answers `BIND_CONN_TO_SESSION` too (amends `I-PN7`, ADR-038 and its verified list of operations).
+   - An answer that is kept for a repeated call is given again only to whom it was given first.
+     To another it is `SEQ_FALSE_RETRY` (RFC 8881 §2.10.6.1.3.1). *Without this, somebody at the same machine
+     reads what another one was answered.*
+   - Opens, owners of locks and locks are kept with who made them, and only they can change or close them;
+     the machine's end ends them all. *A lock gives way 90 s after the last ticket that its owner showed
+     there stopped counting*, if somebody else wants it: Linux gives a lock back with the credential of its user,
+     and cannot once the ticket is over. That a ticket ended before its time (all sessions were ended, or its key was
+     taken away) is found when somebody is refused the lock, and the 90 s begin then. A ticket whose context was pushed out still counts, and so does one of which the
+     node cannot tell. Only locks give way; that a file is open blocks nobody.
+     *At unmount* a user whose ticket is over cannot close, so the machine hears `CLIENTID_BUSY`, which RFC 8881
+     §18.50 asks for. Linux tries again for some seconds and then leaves; what it had ends with the lease.
+     **A lock that gave way is remembered until its client ends, frees its name or closes the file** (this changes point 6 of step 8, by which the name of a
+     lock in a READ or WRITE is not looked at): READ, WRITE and LOCKU with its name are `NFS4ERR_EXPIRED`, and
+     TEST_STATEID says so. Linux then fails the program's I/O. *Otherwise a program that computed for longer than
+     its ticket would write beside the new holder of the lock.* The data server does not look at it: it knows no
+     locks, and refuses whoever has no ticket or no right. With a new ticket a program reads there under a lock that
+     it lost; its writes are looked at, as they go to the metadata server. The guide says that a program has to keep its
+     ticket renewed while it holds a lock.
+   - **A client of a machine without an identity is named by its certificate's key too**, where it is named by
+     what can be guessed: at EXCHANGE_ID, and at the CREATE_SESSION that replaces a client. Otherwise anybody
+     with a certificate of the tenant could begin a machine's client anew under its name and so end the locks of its
+     users. Whoever without an identity names the 16 random bytes of a living session goes on with it, and the client is then that key's:
+     certificates that are issued by a machine come with a new key each time. Machines that share one
+     key are not told apart. The guide asks for a keytab on each machine whose users have tickets.
+   - What a client holds counts for the maker's budget. Machines without an identity share one, as before.
+   - State protection (`SP4_MACH_CRED`) is not offered; Linux goes on without. With it the machine
+     could give back what its users hold; the rule above does that without a second way to act for somebody.
+9. **What a client is told to use.** SECINFO, SECINFO_NO_NAME and the list in the answer to MNT name
+   `AUTH_SYS` first and, if the tenant has a realm, `krb5`, `krb5i` and `krb5p`. Who mounts without `sec=` goes on as before.
+   A node that cannot tell whether there is a realm answers SECINFO with "later", and MNT, which has no such answer,
+   with all of them: a mount with `sec=krb5` that does not find it fails for good.
+   Over NFSv3 a call with a context has no number for its user, so what is theirs is shown as nobody's;
+   Linux asks the server (ACCESS) and does not judge by it. Over NFSv4 owners are names.
+10. **Limits.** Making a context has a place of its address, as an opening has (point 9 of step 8), and
+    ends after 10 s. *Over TLS it has neither of its own*: the connection has its place by then, and does one call at a time. A tenant has 65,536 contexts at a node and one principal 16,384 of them, as many as clients: a
+    job runs on many machines. *Contexts that no call has used have places of their own*, 4,096 for a tenant and 256 for one principal; the oldest unused
+    one makes way for one more. At its first call a context moves to the used ones. If those are full, the one
+    used longest ago goes, of the principal that has the most. So copies of what somebody sent, which make only
+    unused ones, push out nothing that works. An unused one is gone after 60 s.
+11. **Records.** A context is recorded in the tenant's audit log at its first call over TLS, as a session is, but once for
+    each principal, key and ticket: `gssd` makes them again and again. *So somebody who gets ticket after ticket from the
+    KDC makes a record with each*, as with tokens; to put those together is for the pipeline of `I-NG7`. If it cannot be recorded, the call is
+    answered with "later". What the operator's log says is that a ticket was refused and why, and no name (`I-Acc8`).
+12. **Not served.** Behind a balancer that spreads the connections of one client over nodes, the context is at another node than
+    the mount.
+
+*Where it is* (ADR-043 §"What stays out"). MIT Kerberos and Heimdal stay out. The tickets, the tokens and the
+four kinds of encryption are in `kiseki-keymanager`, on aws-lc-rs. The gateway knows a trait: make a
+context, sign, check, seal, open. The server connects the two, as with the passes.
+
+*What else changes with this.* `I-Auth5` loses the sentence that Kerberos is no credential of the
+specification: it says who, and never which tenant. `I-Acc4` gets the rule of point 3, `I-Acc1` names the ticket.
+`I-PN7` and ADR-038 get the operation of point 8, and the kernel of the data server
+with them. `I-Acc9` keeps its 12 h.
+
+*Alternatives.* **Kerberos without TLS** (`krb5p` seals the calls by itself): the usual way elsewhere. It would
+be a second way into the data path beside mTLS, against `I-Auth1`, and MOUNT and the names of handles would
+be outside of it. It can be allowed later without a change of anything here. **An identity of its own for the
+realm** (`krb5:REALM`): nothing to configure, but a person would be two, and one's files closed to the
+other. **Asking a directory** (LDAP) for groups: a service that has to be there for each request, with
+credentials of its own, and groups that Kiseki would then keep.
+
+*Slices.* 9a tickets, tokens and encryption, with the vectors of the RFCs and tickets made by MIT Kerberos;
+9b the realm, its keys and the subject's claim in the settings, unknown groups in the decision, in Lean and in the tool;
+9c RPCSEC_GSS on the listeners, contexts, SECINFO, the sessions of a machine and the data server's list of operations (Lean); 9d the guide and a scenario on a cluster.
+
 ### D4. Short-lived S3 keys
 
 `POST /` with `Action=AssumeRoleWithWebIdentity` on the S3 address, over TLS only:
@@ -698,7 +898,7 @@ or not.
 | Operation | S3 | POSIX, native | Needs | Policy is asked |
 |---|---|---|---|---|
 | read content | GET | READ, SEEK, READLINK, GetObject, a layout for reading | `read` on the object | `read` on its name |
-| attributes | HEAD | GETATTR, LOOKUP, ACCESS, HeadObject, LookupByName, PathLookup | `read` on the object, or `list` on its dir; **of a directory, the root included, also `pass` on it** | the same right, on the name or the dir; for `pass` nothing |
+| attributes | HEAD | GETATTR, LOOKUP, SECINFO, ACCESS, HeadObject, LookupByName, PathLookup | `read` on the object, or `list` on its dir; **of a directory, the root included, also `pass` on it** | the same right, on the name or the dir; for `pass` nothing |
 | names | ListObjects, ListUploads | READDIR, ListObjects | `list` on each dir whose names are shown, **and `pass` on it if sizes and times are shown too**, as over S3 and in the native ListObjects; what is in a dir that does not let the requester is left out **before the page is made up**, so that neither its size nor the mark for the next page tells of it | `list` on the name of **every** directory between what is listed and the name shown, by the names alone; for a common prefix, on that prefix, which is shown only if something below it is |
 | new object | PUT, start and complete an upload | CREATE, OPEN with create, SYMLINK, PutObject | `add` on dir | `add` on the new name |
 | new directory | | MKDIR | `add` on dir; `rights` too, if something is below the name | the same, on the new name with a slash |
@@ -728,7 +928,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | Row | GatewayOps | S3 | native | NFSv4 | NFSv3 |
 |---|---|---|---|---|---|
 | read content | `read` | `get_object` | `GetObject` `GetObjectStream` `Readlink` `Read` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
-| attributes | `attributes` `current_name` `lookup_object_by_name` `file_now` `file_rights` | `head_object` | `HeadObject` `LookupByName` `PathLookup` `Getattr` `Access` | `GETATTR` `LOOKUP` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
+| attributes | `attributes` `current_name` `lookup_object_by_name` `file_now` `file_rights` | `head_object` | `HeadObject` `LookupByName` `PathLookup` `Getattr` `Access` | `GETATTR` `LOOKUP` `SECINFO` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
 | names | `list` `list_named` `list_files` `list_directory` | `list_objects` | `ListObjects` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
 | new object | `write` `write_with_forwarding` `create_node` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
 | new directory | `create_node` | | `Mkdir` | `CREATE` | `MKDIR` |

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..1d837468 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -696,7 +696,7 @@ impl SessionManager {
+             return Err(nfs4_status::NFS4ERR_DELAY);
+         }
+         let whose = &user.by.whose;
+-        let key = ((client, Arc::clone(whose), owner.to_vec()), file);
++        let key = ((client, Arc::new(kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(uuid::Uuid::nil())).whose()), owner.to_vec()), file);
+         if let Some(id) = state.opened.get(&key).copied() {
+             let open = state.opens.get_mut(&id);
+             let open = open.ok_or(nfs4_status::NFS4ERR_SERVERFAULT)?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -105,7 +105,7 @@
+     pub fn of_ticket(&self, name: &str) -> Option<String> {
+         let realm = self.realm.as_ref()?;
+         let subject = if realm.in_subject {
+-            format!("{name}@{}", realm.name)
++            { let _ = &realm.name; name.to_owned() }
+         } else {
+             name.to_owned()
+         };

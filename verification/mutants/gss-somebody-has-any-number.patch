@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -141,7 +141,7 @@
+     /// have too many, of whom has the most.
+     fn add(&mut self, handle: Handle, held: Arc<Held>, now: u64) {
+         let theirs = self.each.get(&held.name).map_or(0, BTreeSet::len);
+-        if theirs >= self.limits.of_somebody {
++        if theirs >= usize::MAX {
+             self.drop_oldest_of(&held.name);
+         } else if self.held.len() >= self.limits.of_a_tenant {
+             let most = self.counts.last().map(|(_, name)| Arc::clone(name));

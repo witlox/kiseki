@@ -59,7 +59,11 @@ fn gateway() -> InMemoryGateway {
 
 fn without_passes(config: Arc<ServerConfig>) -> NfsTls {
     let passes = Arc::new(NoPasses);
-    NfsTls { config, passes }
+    NfsTls {
+        config,
+        passes,
+        gss: None,
+    }
 }
 
 /// A server with TLS, or without.

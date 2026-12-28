@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/tickets.rs b/crates/kiseki-server/src/cluster_control/tickets.rs
+index 478eed09..b68b5d97 100644
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -107,7 +107,7 @@ impl Seen {
+     /// Whether `why` is to be in the log now.
+     fn says(&self, why: &str) -> bool {
+         let mut said = self.said.lock();
+-        let is_new = said.get(why).is_none_or(|at| at.elapsed() >= SAY_EVERY);
++        let is_new = said.get(why).is_none_or(|at| at.elapsed() >= Duration::ZERO);
+         if is_new {
+             said.insert(why.to_owned(), Instant::now());
+         }

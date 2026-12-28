@@ -9,6 +9,7 @@ use kiseki_common::rights::{
     made_by, of_new_namespace, Entry, Identity, NamespaceRights, TenantRights,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::naming::NameKey;
 use crate::sealing::DeltaCodecError;
@@ -27,7 +28,7 @@ fn long_name() -> Identity {
     Identity {
         issuer: format!("https://{}", "i".repeat(LONG_NAME)),
         subject: "s".repeat(LONG_NAME),
-        groups: Vec::new(),
+        groups: Vec::new().into(),
     }
 }
 
@@ -226,6 +227,32 @@ impl SealedRecord {
         Self::seal((b'P', tenant.0), providers, set_by, key)
     }
 
+    /// A service of `tenant` that people get Kerberos tickets for, with its keys (ADR-059 D3),
+    /// which this crate does not look into either.
+    ///
+    /// # Errors
+    /// As [`Self::of_namespace`].
+    pub fn of_service(
+        tenant: OrgId,
+        service: &impl Serialize,
+        set_by: uuid::Uuid,
+        key: &dyn NameKey,
+    ) -> Result<Self, RecordError> {
+        Self::seal((b'K', tenant.0), service, set_by, key)
+    }
+
+    /// What it says, if it is a service of `tenant`.
+    ///
+    /// # Errors
+    /// As [`Self::open_namespace`].
+    pub fn open_service<T: serde::de::DeserializeOwned>(
+        &self,
+        tenant: OrgId,
+        key: &dyn NameKey,
+    ) -> Result<T, RecordError> {
+        self.open((b'K', tenant.0), key)
+    }
+
     /// Who made a change in `tenant`, for its audit log (ADR-059 D10).
     ///
     /// # Errors
@@ -322,7 +349,10 @@ impl SealedRecord {
         set_by: uuid::Uuid,
         key: &dyn NameKey,
     ) -> Result<Self, RecordError> {
-        let text = postcard::to_extend(what, Self::head(whose));
+        // There may be keys in it. A buffer that grew would leave copies.
+        let mut room = Vec::with_capacity(MAX_RECORD_BYTES + 1);
+        room.extend(Self::head(whose));
+        let text = postcard::to_extend(what, room).map(Zeroizing::new);
         let text = text.ok().filter(|text| text.len() <= MAX_RECORD_BYTES);
         let sealed = key.seal_rights(set_by, &text.ok_or(ListError::TooLarge)?)?;
         Ok(Self(SealedRights { set_by, sealed }))
@@ -333,7 +363,7 @@ impl SealedRecord {
         whose: (u8, uuid::Uuid),
         key: &dyn NameKey,
     ) -> Result<T, RecordError> {
-        let text = key.open_rights(self.0.set_by, &self.0.sealed)?;
+        let text = Zeroizing::new(key.open_rights(self.0.set_by, &self.0.sealed)?);
         let body = text.strip_prefix(Self::head(whose).as_slice());
         match body.map(postcard::take_from_bytes) {
             Some(Ok((what, []))) => Ok(what),
@@ -531,6 +561,15 @@ mod tests {
         let nobody = SealedRecord::of_providers(OrgId(one), &nobody, other, &key()).unwrap();
         let as_settings = nobody.open_tenant(OrgId(one), &key());
         assert_eq!(as_settings, Err(RecordError::List(ListError::Unreadable)));
+        // Nor is one of these a service, or the other way round.
+        let unread = Err::<String, _>(RecordError::List(ListError::Unreadable));
+        assert_eq!(sealed_who.open_service(OrgId(one), &key()), unread);
+        let service = "service".to_owned();
+        let service = SealedRecord::of_service(OrgId(one), &service, other, &key()).unwrap();
+        assert_eq!(service.open_providers(OrgId(one), &key()), unread);
+        assert_eq!(service.open_service(OrgId(other), &key()), unread);
+        let read = service.open_service::<String>(OrgId(one), &key());
+        assert_eq!(read.as_deref(), Ok("service"));
         // Nor is a list of a row a record, though the key opens it.
         let row = SealedRights::seal(&StoredList::of(&[]).unwrap(), other, &key()).unwrap();
         let row = SealedRecord(row).open_namespace(NamespaceId(one), &key());

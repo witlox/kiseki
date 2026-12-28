@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index efdedeb0..07181e5e 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -39,7 +39,7 @@ const TLS_HANDSHAKE: u8 = 0x16;
+ /// ([`MAX_INIT`]). The longest is an `MNT` with its path.
+ const MAX_CLEAR: usize = 1024;
+ /// How long the part in the clear may take. Linux allows itself 10 s for the handshake.
+-const CLEAR_WAIT: Duration = Duration::from_secs(10);
++const CLEAR_WAIT: Duration = Duration::from_secs(30);
+ const HANDSHAKE_WAIT: Duration = Duration::from_secs(20);
+ 
+ /// What a call is answered with before there is TLS; `None` if it needs TLS.

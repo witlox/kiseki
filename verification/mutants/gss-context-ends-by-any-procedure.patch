@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss.rs b/crates/kiseki-gateway/src/nfs_gss.rs
+index 7cea222d..9fb94ed1 100644
+--- a/crates/kiseki-gateway/src/nfs_gss.rs
++++ b/crates/kiseki-gateway/src/nfs_gss.rs
+@@ -344,7 +344,7 @@ impl Gss {
+             held,
+             number: credential.number,
+             service,
+-            ends: ends && header.procedure == 0,
++            ends,
+         })
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -755,7 +755,7 @@
+         let mut left_out: Vec<_> = read.left_out.iter().map(ToString::to_string).collect();
+         left_out.sort_unstable();
+         left_out.dedup();
+-        if read.keys.is_empty() {
++        if read.keys.is_empty() && left_out.is_empty() {
+             return Err(bad(&format!(
+                 "no key in the keytab can be used; it has: {}",
+                 left_out.join(", ")

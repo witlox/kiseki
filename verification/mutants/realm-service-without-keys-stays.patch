@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -267,7 +267,7 @@
+                 .retain(|key| version.is_some_and(|version| version != key.version));
+             found |= of.keys.len() < before;
+         }
+-        !of.keys.is_empty()
++        true
+     });
+     found.then_some(()).ok_or(BadProvider::NoServiceKey)
+ }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -232,7 +232,7 @@
+             })
+         };
+         let (version, kind, secret) = (key.version, key.kind, key.secret);
+-        let same = |k: &ServiceKey| k.version == version && k.kind == kind && k.secret == secret;
++        let same = |k: &ServiceKey| k.version == version && k.kind == kind;
+         if of.keys.iter().any(same) {
+             continue;
+         }

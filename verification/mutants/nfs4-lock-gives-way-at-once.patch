@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..c4d3723b 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -179,7 +179,7 @@ impl Holder {
+     /// cannot when that is over.
+     fn gives_way(&self, at: u64) -> bool {
+         let over = self.over.unwrap_or(u64::MAX).min(self.ticket.until);
+-        at >= over.saturating_add(LEASE.as_secs())
++        at >= over
+     }
+ 
+     /// They showed this one, and it counts.

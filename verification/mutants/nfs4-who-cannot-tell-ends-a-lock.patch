@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss.rs b/crates/kiseki-gateway/src/nfs_gss.rs
+index 7cea222d..0e615401 100644
+--- a/crates/kiseki-gateway/src/nfs_gss.rs
++++ b/crates/kiseki-gateway/src/nfs_gss.rs
+@@ -363,7 +363,7 @@ impl Gss {
+     /// Whether `ticket`, by which somebody has a lock, counts at `at`, or this node cannot tell.
+     pub(crate) async fn may_count(&self, ticket: &Ticket, at: u64) -> bool {
+         let judged = self.tickets.judge(self.tenant, ticket, at).await;
+-        !matches!(judged, Err(NoPass::Over))
++        judged.is_ok()
+     }
+ 
+     /// The context of `call` ends if that is what it asks for.

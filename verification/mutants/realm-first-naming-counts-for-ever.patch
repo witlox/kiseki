@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -368,7 +368,7 @@
+             at
+         } else {
+             let left = Left::of(&provider);
+-            self.left.retain(|other| other.issuer != left.issuer);
++            let _ = &left;
+             self.kept.push(Kept {
+                 provider,
+                 since: Vec::new(),

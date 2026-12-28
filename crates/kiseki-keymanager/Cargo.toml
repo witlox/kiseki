@@ -13,6 +13,8 @@ kms-vault = []
 kms-aws = []
 kms-azure = []
 kms-gcp = []
+# Tickets that a test makes itself (`kerberos::testing`).
+test-tickets = []
 
 [lints]
 workspace = true

@@ -4,6 +4,8 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use kiseki_common::rights::Groups;
+use kiseki_control::idp::kerberos::Naming;
 use kiseki_control::idp::providers::Change;
 use kiseki_control::idp::{Provider, PublicKey, SigningKey};
 use kiseki_control::rights::RightsRegistry;
@@ -86,6 +88,7 @@ pub(in crate::cluster_control) fn provider_of(issuer: &str, keys: Vec<SigningKey
         groups_claim: "groups".into(),
         group_prefix: String::new(),
         conditions: Vec::new(),
+        naming: Naming::default(),
         keys,
     }
 }
@@ -94,6 +97,7 @@ async fn enter(admin: &RightsAdmin, tenant: OrgId, keys: Vec<SigningKey>) {
     let enter = Change::Enter {
         provider: provider(keys),
         bring_back: true,
+        means_others: false,
     };
     let seen = admin.providers(tenant).await.unwrap().map(|set| set.change);
     admin.change_providers(tenant, enter, seen).await.unwrap();
@@ -125,7 +129,7 @@ async fn a_token_shows_who_somebody_of_its_tenant_is() {
     for _ in 0..2 {
         let alice = admin.kept.who_shows(TENANT, &token, || NOW).await.unwrap();
         assert_eq!((&*alice.issuer, &*alice.subject), (ISSUER, "alice"));
-        assert_eq!(alice.groups, ["readers"]);
+        assert_eq!(alice.groups.said().unwrap(), ["readers"]);
         // It is remembered for this tenant only.
         let there = admin.kept.who_shows(OTHER, &token, || NOW).await;
         assert!(matches!(there, Err(NoIdentity::Refused(_))), "{there:?}");
@@ -286,7 +290,7 @@ fn held(subject: &str, groups: usize) -> Arc<Held> {
     let identity = Identity {
         issuer: ISSUER.into(),
         subject: subject.into(),
-        groups: (0..groups).map(|n| format!("{n:02}")).collect(),
+        groups: Groups::Known((0..groups).map(|n| format!("{n:02}")).collect()),
     };
     let (key, issuer) = ("1".into(), ISSUER.into());
     let under = Under {

@@ -1070,6 +1070,10 @@ fn print_usage() {
          \x20 identity-provider set <issuer> --audience NAME [--keys <file>]\n\
          \x20                                [--groups-claim CLAIM] [--group-prefix TEXT]\n\
          \x20                                [--require CLAIM=VALUE]...   Enter or change one\n\
+         \x20                                [--subject-claim CLAIM]\n\
+         \x20                                [--realm REALM [--realm-in-subject] [--ignores-case]]\n\
+         \x20 identity-provider keytab <issuer> <file>        Enter the keys of nfs/<name> in the realm\n\
+         \x20 identity-provider remove-service-key <issuer> nfs/<name> [--version N]\n\
          \x20 identity-provider keys <issuer> <file>   Take the key set that it publishes now\n\
          \x20 identity-provider remove-key <issuer> <key id>   End what one key vouched for\n\
          \x20 identity-provider remove <issuer>\n\

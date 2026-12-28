@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..fb5f5a75 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -184,7 +184,7 @@ impl Holder {
+ 
+     /// They showed this one, and it counts.
+     fn shows(&mut self, ticket: &Arc<Ticket>) {
+-        if self.over.is_some() || ticket.until > self.ticket.until {
++        if ticket.until > self.ticket.until {
+             self.ticket = Arc::clone(ticket);
+             self.over = None;
+         }

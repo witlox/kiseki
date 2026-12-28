@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/tickets.rs b/crates/kiseki-server/src/cluster_control/tickets.rs
+index 478eed09..5a5ab9c4 100644
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -91,7 +91,7 @@ impl Seen {
+         }
+         if of.len() >= MAX_USED {
+             // They are recorded once more.
+-            of.clear();
++
+         }
+         let recorded = Arc::default();
+         of.insert(

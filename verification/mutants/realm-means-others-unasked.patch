@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -331,7 +331,7 @@
+         if has_it.is_some_and(|kept| kept.provider.issuer != provider.issuer) {
+             return Err(BadProvider::RealmTaken);
+         }
+-        if !means_others && self.named_otherwise(at, &provider) {
++        if !means_others && at.is_none() && self.named_otherwise(at, &provider) {
+             return Err(BadProvider::MeansOthers);
+         }
+         let here = at.map_or(&[][..], |at| &self.kept[at].provider.keys);

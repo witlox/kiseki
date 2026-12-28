@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss/contexts.rs b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+index 86b62568..904a4d02 100644
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -189,7 +189,7 @@ impl Kind {
+             let name = Arc::clone(&held.name);
+             self.change(&name, |theirs| {
+                 theirs.remove(&(before, *handle));
+-                theirs.insert((now, *handle));
++                theirs.insert((before, *handle));
+             });
+         }
+         true

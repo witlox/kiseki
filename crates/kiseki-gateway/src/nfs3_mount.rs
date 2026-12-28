@@ -76,11 +76,24 @@ pub mod mountstat3 {
 /// elsewhere via TLS.
 const AUTH_SYS: u32 = 1;
 
+/// `krb5`, `krb5i` and `krb5p`, as MOUNT names them (RFC 2623 §2.3.3).
+const TICKETS: [u32; 3] = [390_003, 390_004, 390_005];
+
 /// Process a single MOUNT3 message. Returns the reply bytes.
 pub fn handle_mount3_message<G: GatewayOps>(
     header: &RpcCallHeader,
     raw_msg: &[u8],
     ctx: &NfsContext<G>,
+) -> Vec<u8> {
+    answer(header, raw_msg, ctx, false)
+}
+
+/// The same. `tickets`: a client may say with one who asks.
+pub(crate) fn answer<G: GatewayOps>(
+    header: &RpcCallHeader,
+    raw_msg: &[u8],
+    ctx: &NfsContext<G>,
+    tickets: bool,
 ) -> Vec<u8> {
     if header.version != MOUNT3_VERSION {
         let mut w = XdrWriter::new();
@@ -91,7 +104,7 @@ pub fn handle_mount3_message<G: GatewayOps>(
     }
     let mut reader = XdrReader::new(raw_msg);
     let _ = RpcCallHeader::decode(&mut reader);
-    dispatch_mount3(header, &mut reader, ctx)
+    dispatch_mount3(header, &mut reader, ctx, tickets)
 }
 
 /// What a client may ask before there is TLS (ADR-059 D3): Linux sends the MOUNT calls of
@@ -101,16 +114,18 @@ pub(crate) fn in_the_clear<G: GatewayOps>(
     header: &RpcCallHeader,
     message: &[u8],
     ctx: &NfsContext<G>,
+    tickets: bool,
 ) -> Option<Vec<u8>> {
     let mount = header.program == MOUNT3_PROGRAM && header.version == MOUNT3_VERSION;
     let asked = [proc::MNT, proc::UMNT].contains(&header.procedure);
-    (mount && asked).then(|| handle_mount3_message(header, message, ctx))
+    (mount && asked).then(|| answer(header, message, ctx, tickets))
 }
 
 fn dispatch_mount3<G: GatewayOps>(
     header: &RpcCallHeader,
     reader: &mut XdrReader<'_>,
     ctx: &NfsContext<G>,
+    tickets: bool,
 ) -> Vec<u8> {
     tracing::debug!(
         xid = header.xid,
@@ -119,7 +134,7 @@ fn dispatch_mount3<G: GatewayOps>(
     );
     match header.procedure {
         proc::NULL => reply_null(header.xid),
-        proc::MNT => reply_mnt(header.xid, reader, ctx),
+        proc::MNT => reply_mnt(header.xid, reader, ctx, tickets),
         proc::UMNT => reply_umnt(header.xid),
         proc::UMNTALL => reply_umntall(header.xid),
         proc::DUMP | proc::EXPORT => reply_empty_list(header.xid),
@@ -153,7 +168,12 @@ fn reply_null(xid: u32) -> Vec<u8> {
 ///       int        auth_flavors<>; /* sec flavors the export accepts */
 ///   };
 ///   ```
-fn reply_mnt<G: GatewayOps>(xid: u32, reader: &mut XdrReader<'_>, ctx: &NfsContext<G>) -> Vec<u8> {
+fn reply_mnt<G: GatewayOps>(
+    xid: u32,
+    reader: &mut XdrReader<'_>,
+    ctx: &NfsContext<G>,
+    tickets: bool,
+) -> Vec<u8> {
     let dirpath = reader.read_string().unwrap_or_default();
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0); // SUCCESS
@@ -179,9 +199,12 @@ fn reply_mnt<G: GatewayOps>(xid: u32, reader: &mut XdrReader<'_>, ctx: &NfsConte
     w.write_opaque(&root_fh);
     // auth_flavors<> — list. Linux accepts the mount when AUTH_SYS
     // is offered. We don't enforce any auth in MOUNT; the namespace
-    // ACL gate happens at NFSv3 op time.
-    w.write_u32(1); // count
-    w.write_u32(AUTH_SYS);
+    // ACL gate happens at NFSv3 op time. A mount without `sec=` takes the first.
+    let tickets: &[u32] = if tickets { &TICKETS } else { &[] };
+    w.write_u32(1 + tickets.len() as u32);
+    for flavor in [AUTH_SYS].iter().chain(tickets) {
+        w.write_u32(*flavor);
+    }
     w.into_bytes()
 }
 

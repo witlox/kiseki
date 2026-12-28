@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..ac5ec2ab 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -357,7 +357,7 @@ impl SessionManager {
+@@ -537,7 +537,7 @@
              std::mem::replace(starts, now)
          });
          let before = starts.and_then(|starts| starts.confirmed);
@@ -10,4 +9,4 @@ index 18d84c61..ac5ec2ab 100644
 +        if let Some(before) = before.filter(|before| *before != client && client == 0) {
              state.forget(before);
          }
-         Ok(id)
+         by.bind(id);

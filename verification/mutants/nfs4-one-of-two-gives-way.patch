@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..490aa061 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -1274,6 +1274,7 @@ impl State {
+                 gone.clients.insert(owner.client);
+             } else if holder.is_some_and(|holder| holder.gives_way(asks.by.way.at)) {
+                 gone.owners.insert(held.by);
++                return Ok(gone);
+             } else {
+                 return Err(NoLock::Held(held.range, held.write));
+             }

@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use tonic::Status;
 
 mod passes;
+mod tickets;
 
 use super::super::access_keys::tests::OTHER;
 use super::super::identities::tests::{provider_of, Signer, NOW};
@@ -115,6 +116,7 @@ impl There {
             Change::Enter {
                 provider,
                 bring_back,
+                means_others: false,
             },
         )
         .await;
@@ -152,7 +154,7 @@ fn person(subject: &str) -> Identity {
     Identity {
         issuer: ISSUER.into(),
         subject: subject.into(),
-        groups: vec!["readers".into()],
+        groups: vec!["readers".into()].into(),
     }
 }
 
@@ -225,7 +227,7 @@ async fn another_session_token_is_none() {
     let keys = there.s3.tenant_keys.tenant(TENANT).await.unwrap();
     let (what, _) = keys.open_session(&token).unwrap();
     let mut session: Session = postcard::from_bytes(&what).unwrap();
-    session.who.groups = vec!["g".repeat(MAX_TOKEN)];
+    session.who.groups = vec!["g".repeat(MAX_TOKEN)].into();
     let what = postcard::to_allocvec(&session).unwrap();
     let long = keys.seal_session(TENANT, &what).unwrap();
     assert_eq!(find(&alices.id, Some(&long)).await, NoKey::Token);

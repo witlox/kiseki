@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -356,8 +356,9 @@
+     old: &'a [T],
+     whom: impl Fn(&'a T) -> &'a [Who],
+ ) -> Vec<&'a Who> {
+-    let new = new.iter().filter(|new| !old.contains(new));
+-    new.flat_map(whom).collect()
++    let new = new.iter().filter(|_| true);
++    let old: Vec<_> = old.iter().flat_map(&whom).collect();
++    new.flat_map(whom).filter(|who| !old.contains(who)).collect()
+ }
+ 
+ fn in_new_entries<'a>(new: &'a [Entry], old: &'a [Entry]) -> Vec<&'a Who> {

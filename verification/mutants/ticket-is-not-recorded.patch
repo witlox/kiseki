@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/tickets.rs b/crates/kiseki-server/src/cluster_control/tickets.rs
+index 478eed09..22cd6355 100644
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -217,7 +217,6 @@ impl Tickets for S3Keys {
+         if !counts {
+             return Err(NoPass::Over);
+         }
+-        self.is_recorded(tenant, ticket, now).await?;
+         Ok(Requester::identified(tenant, ticket.who.clone()))
+     }
+ 

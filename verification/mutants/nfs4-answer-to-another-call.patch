@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..08cdd09b 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -600,7 +600,7 @@ impl SessionManager {
+             }
+         } else if number != there.last || there.last == 0 {
+             return no(nfs4_status::NFS4ERR_SEQ_MISORDERED);
+-        } else if there.whose.as_ref() != Some(&by.whose) || there.digest != digest {
++        } else if there.whose.as_ref() != Some(&by.whose) {
+             return no(nfs4_status::NFS4ERR_SEQ_FALSE_RETRY);
+         }
+         if there.busy {

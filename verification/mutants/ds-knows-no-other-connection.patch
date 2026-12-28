@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/pnfs_security_kernel.rs b/crates/kiseki-gateway/src/pnfs_security_kernel.rs
+index 6d8cb29e..7d295537 100644
+--- a/crates/kiseki-gateway/src/pnfs_security_kernel.rs
++++ b/crates/kiseki-gateway/src/pnfs_security_kernel.rs
+@@ -73,7 +73,6 @@ pub const fn is_allowed_ds_opcode(opcode: u32) -> bool {
+     opcode == 9
+         || opcode == 22
+         || opcode == 25
+-        || opcode == 41
+         || opcode == 42
+         || opcode == 43
+         || opcode == 44

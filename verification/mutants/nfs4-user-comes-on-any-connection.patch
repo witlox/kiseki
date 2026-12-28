@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..ad66ea36 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -581,7 +581,7 @@ impl SessionManager {
+             return Err(nfs4_status::NFS4ERR_BADSESSION);
+         }
+         // Whoever may not use it here hears that, whatever else is wrong.
+-        let bound = made_it || by.is_bound(&session);
++        let bound = made_it || by.way.bound.is_some();
+         let no = |status| {
+             Err(if bound {
+                 status

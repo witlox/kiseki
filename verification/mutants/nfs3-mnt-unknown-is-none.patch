@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..068baf2e 100644
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -401,7 +401,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
+         }
+         let tickets = match self.gss {
+             // One tries what a list names, and does without what it does not name.
+-            Some(gss) => gss.has_realm().await.unwrap_or(true),
++            Some(gss) => gss.has_realm().await.unwrap_or(false),
+             None => false,
+         };
+         files.for_everybody(header, message, tickets)

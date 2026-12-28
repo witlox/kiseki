@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/der.rs b/crates/kiseki-keymanager/src/kerberos/der.rs
+index 09e7f6ee..37b4c17d 100644
+--- a/crates/kiseki-keymanager/src/kerberos/der.rs
++++ b/crates/kiseki-keymanager/src/kerberos/der.rs
+@@ -112,7 +112,7 @@ impl<'a> Reader<'a> {
+         let longer = rest
+             .first()
+             .is_some_and(|next| (*first == 0 && *next < 0x80) || (*first == 0xFF && *next >= 0x80));
+-        if longer || bytes.len() > 8 {
++        if bytes.len() > 8 {
+             return Err(Wrong);
+         }
+         let sign = if negative { -1 } else { 0 };

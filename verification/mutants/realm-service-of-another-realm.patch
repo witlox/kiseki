@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -218,7 +218,7 @@
+         if !host.is_some_and(|host| is_name(host) && !host.contains('/')) {
+             return Err(BadProvider::NotNfs);
+         }
+-        let is_it = |of: &&mut Service| of.name == key.service && of.realm == realm;
++        let is_it = |of: &&mut Service| of.name == key.service;
+         let of = if let Some(of) = services.values_mut().find(is_it) {
+             of
+         } else {

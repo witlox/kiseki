@@ -4,6 +4,7 @@
 //! left out: a condition that nobody asks would make a policy say something else than its
 //! author thinks.
 
+use crate::rights_text::TICKETS;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -292,14 +293,19 @@ pub fn note(policy: &Policy) -> String {
     } else {
         notes.push("no statement allows \"*\", so they can read, list and change nothing");
     }
-    if notes.is_empty() {
-        return String::new();
+    let mut said = Vec::new();
+    if !notes.is_empty() {
+        said.push(format!(
+            "For requests without an identity: {}. Those are requests with a long-lived access \
+             key, and with a certificate but no token.",
+            notes.join("; ")
+        ));
     }
-    format!(
-        "For requests without an identity: {}. Those are requests over NFS, with a long-lived \
-         access key, and with a certificate but no token.",
-        notes.join("; ")
-    )
+    let group = |who: &Who| matches!(who, Who::Group { .. });
+    if (policy.statements.iter()).any(|s| !s.allow && s.who.iter().any(group)) {
+        said.push(TICKETS.to_owned());
+    }
+    said.join(" ")
 }
 
 /// Whether `said` has the shape of a policy as far as what reads it is less strict: it takes

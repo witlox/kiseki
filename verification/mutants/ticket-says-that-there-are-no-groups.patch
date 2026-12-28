@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-control/src/idp/providers.rs b/crates/kiseki-control/src/idp/providers.rs
+index 8de85e4d..253fa2f4 100644
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -520,7 +520,7 @@ impl Providers {
+         let who = Identity {
+             issuer: kept.provider.issuer.clone(),
+             subject,
+-            groups: Groups::Unknown,
++            groups: Groups::Known(Vec::new()),
+         };
+         Ok((who, kept.epoch))
+     }

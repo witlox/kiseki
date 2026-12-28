@@ -266,6 +266,21 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin ends the sessions of that provider
     Then within 60 seconds no NFS server takes her certificate, and all take one from a new token
 
+  # The same with Kerberos, which tells the users of one machine apart: the machine's certificate says of
+  # which tenant they are, and each ticket who.
+  # Mutants: I-Acc1-nfs-has-no-tickets, I-Acc1-ticket-of-an-ended-login.
+  @integration @lemma:I-Acc1
+  Scenario: Each user of an NFS client is whom their Kerberos ticket names (I-Acc1)
+    Given a 3-node mTLS kiseki cluster of its own
+    When the identity provider of the tenant that NFS serves has a Kerberos realm, and people may add files
+    Then within 60 seconds Alice and Bob each make a file over NFS from one machine, with a ticket
+    And each reads their own with it at every node, and is refused the other's
+    And with a certificate from a token Alice is the same person
+    And a machine of that tenant that shows no identity reads and makes nothing there
+    And every node's data server takes her ticket too
+    When the tenant's admin ends the sessions of that provider
+    Then within 60 seconds no NFS server takes her ticket, and all take one from a new login
+
   # Whom the tenant's settings let make a bucket, and what the bucket lets others do
   # from its first moment (ADR-059 D6, D8). Mutants: I-Acc3-anybody-makes-a-namespace,
   # I-Acc3-a-new-namespace-has-no-list.

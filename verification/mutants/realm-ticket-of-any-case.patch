@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -109,7 +109,7 @@
+         } else {
+             name.to_owned()
+         };
+-        self.takes(&subject).then_some(subject)
++        Some(subject)
+     }
+ }
+ 

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..92118c38 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -178,7 +178,7 @@ impl Holder {
+     /// Their locks give way. A client gives a lock back with the ticket of whoever has it, and
+     /// cannot when that is over.
+     fn gives_way(&self, at: u64) -> bool {
+-        let over = self.over.unwrap_or(u64::MAX).min(self.ticket.until);
++        let over = self.ticket.until;
+         at >= over.saturating_add(LEASE.as_secs())
+     }
+ 

@@ -471,6 +471,32 @@ message IdentityProvider {
   // Only groups that begin with this count.
   string group_prefix = 4;
   repeated RequiredClaim required = 5;
+  // The claim that says who somebody is. Empty: "sub".
+  string subject_claim = 6;
+  // Whose tickets name somebody of this provider too. Not together with `required`.
+  KerberosRealm realm = 7;
+}
+
+message KerberosRealm {
+  // As its KDC writes it.
+  string name = 1;
+  // `name@REALM` says who somebody is, and not `name`.
+  bool in_subject = 2;
+  // The KDC does not tell `Alice` from `alice`. Then only names in lower-case ASCII count.
+  bool ignores_case = 3;
+}
+
+// Keys that a KDC seals tickets with for one service. Their bytes are never shown.
+message KerberosService {
+  message Key {
+    // The KDC's number for it.
+    uint32 version = 1;
+    // The kind of encryption, such as aes256-cts-hmac-sha384-192.
+    string kind = 2;
+  }
+  // The principal without its realm.
+  string name = 1;
+  repeated Key keys = 2;
 }
 
 message ListIdentityProvidersRequest {}
@@ -483,6 +509,7 @@ message ListIdentityProvidersResponse {
     repeated string removed_key_ids = 3;
     // Unix time in seconds. What was issued before does not count.
     optional uint64 ended = 4;
+    repeated KerberosService services = 5;
   }
   repeated Entered providers = 1;
   // Empty: nobody ever entered one.
@@ -497,6 +524,9 @@ message ChangeIdentityProvidersRequest {
     string key_set = 2;
     // Also keys that were taken away. Without it a set that has one is refused.
     bool bring_back = 3;
+    // Without it a provider that is there keeps the claim and the realm that say who
+    // somebody is: with others, the names in stored lists and policies mean other people.
+    bool means_others = 4;
   }
   // The key set that the provider publishes now.
   message Published {
@@ -515,12 +545,28 @@ message ChangeIdentityProvidersRequest {
     // Empty: of every provider.
     string issuer = 1;
   }
+  // Its keys come beside those that are there.
+  message Keytab {
+    // The provider that has the realm.
+    string issuer = 1;
+    bytes keytab = 2;
+  }
+  // They go for good, with what they vouched for.
+  message TakeAwayServiceKeys {
+    string issuer = 1;
+    // The principal without its realm.
+    string service = 2;
+    // Absent: all.
+    optional uint32 version = 3;
+  }
   oneof change {
     Enter enter = 1;
     Published published = 2;
     TakeAwayKey take_away_key = 3;
     Remove remove = 4;
     EndSessions end_sessions = 5;
+    Keytab keytab = 7;
+    TakeAwayServiceKeys take_away_service_keys = 8;
   }
   // The `change` that ListIdentityProviders answered with. To enter a provider that is
   // there already it has to be named; elsewhere empty means that nobody looked.
@@ -529,4 +575,6 @@ message ChangeIdentityProvidersRequest {
 
 message ChangeIdentityProvidersResponse {
   string change = 1;
+  // Why keys in the keytab are not used.
+  repeated string left_out = 2;
 }

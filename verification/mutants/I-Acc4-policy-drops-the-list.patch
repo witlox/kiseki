@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-server/src/cluster_control/rights.rs b/crates/kiseki-server/src/cluster_control/rights.rs
+index 03444af3..14974e9a 100644
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -501,7 +501,7 @@
-                 "somebody else changed the rights of this bucket",
-             ));
-         }
+@@ -634,7 +634,7 @@ impl RightsAdmin {
+         let old = statements(set.what.policy.as_ref());
+         let new = in_new(statements(policy.as_ref()), old, |new| &new.who);
+         self.names_somebody(state, tenant, new).await?;
 -        let list = set.what.list;
 +        let list = Vec::new();
          let rights = NamespaceRights { list, policy };

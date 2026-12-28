@@ -113,13 +113,14 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Named(hold_id)": 1,
         # A tenancy's id, and an access key's: the server makes the latter, and
         # one of a request is recorded only if it has that form (20 letters). So is a pass's.
-        "Named(id)": 4,
+        # A Kerberos ticket's is a digest.
+        "Named(id)": 5,
         "Named(namespace_id)": 2,
         "Named(ns)": 2,
         "Named(policy)": 1,
         # Who vouched for a session or a pass, in the tenant's own log: the tenant's admin
         # entered both, and I-Acc10 wants them named. They say nothing of whom.
-        "Named(provider)": 2,
+        "Named(provider)": 3,
         "Named(request_id)": 2,
         "Named(scope)": 1,
         "Named(signing_key)": 2,

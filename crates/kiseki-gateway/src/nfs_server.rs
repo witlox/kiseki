@@ -13,7 +13,7 @@ use kiseki_common::rights::Requester;
 use crate::nfs::NfsGateway;
 use crate::nfs3_server::handle_nfs3_first_message;
 use crate::nfs4_server::handle_nfs4_first_compound;
-use crate::nfs_connection::{Door, Service};
+use crate::nfs_connection::{Caller, Door, Service};
 use crate::nfs_ops::{NfsContext, NfsShared};
 use crate::nfs_pass::NfsTls;
 use crate::nfs_xdr::RpcCallHeader;
@@ -253,23 +253,28 @@ impl<G: GatewayOps + Send + Sync + 'static> Service for NfsContext<G> {
         self.shared().tenant_id
     }
 
-    fn in_the_clear(&self, header: &RpcCallHeader, message: &[u8]) -> Option<Vec<u8>> {
-        crate::nfs3_mount::in_the_clear(header, message, self)
-    }
-
-    fn for_everybody(&self, header: &RpcCallHeader, message: &[u8]) -> Option<Vec<u8>> {
-        let mount = header.program == crate::nfs3_mount::MOUNT3_PROGRAM;
-        mount.then(|| crate::nfs3_mount::handle_mount3_message(header, message, self))
-    }
-
-    async fn answer(
+    fn in_the_clear(
         &self,
         header: &RpcCallHeader,
         message: &[u8],
-        who: Requester,
-        own_uid: Option<u32>,
-    ) -> Vec<u8> {
-        let files = self.asked_by(who).with_own_uid(own_uid);
+        tickets: bool,
+    ) -> Option<Vec<u8>> {
+        crate::nfs3_mount::in_the_clear(header, message, self, tickets)
+    }
+
+    fn for_everybody(
+        &self,
+        header: &RpcCallHeader,
+        message: &[u8],
+        tickets: bool,
+    ) -> Option<Vec<u8>> {
+        let mount = header.program == crate::nfs3_mount::MOUNT3_PROGRAM;
+        mount.then(|| crate::nfs3_mount::answer(header, message, self, tickets))
+    }
+
+    async fn answer(&self, header: &RpcCallHeader, message: &[u8], by: Caller) -> Vec<u8> {
+        let files = self.asked_by(by.who).with_own_uid(by.own_uid);
+        let files = files.with_way(by.way);
         if header.version == 4 {
             handle_nfs4_first_compound(header, message, &files, &self.sessions).await
         } else {

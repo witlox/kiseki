@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..89142547 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -160,7 +160,7 @@ impl User {
+     }
+ 
+     fn is(&self, client: u64, whose: &Arc<Whose>) -> bool {
+-        (self.client, &self.by.whose) == (client, whose)
++        whose == whose && self.client == client
+     }
+ }
+ 

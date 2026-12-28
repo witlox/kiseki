@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/policies.rs
++++ b/crates/kiseki-server/src/cluster_control/policies.rs
+@@ -157,7 +157,7 @@
+     Identity {
+         issuer: by.issuer,
+         subject: by.subject,
+-        groups: if by.groups_unknown {
++        groups: if by.groups_unknown && !by.groups.is_empty() {
+             Groups::Unknown
+         } else {
+             Groups::Known(by.groups)

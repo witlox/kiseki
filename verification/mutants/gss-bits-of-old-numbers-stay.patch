@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss/contexts.rs b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+index 86b62568..a4e275c8 100644
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -95,7 +95,7 @@ impl Numbers {
+             let first = self.end.max((number + 1).saturating_sub(WINDOW));
+             for skipped in first..number {
+                 let (word, bit) = Self::at(skipped);
+-                self.had[word] &= !bit;
++                let _ = (word, bit);
+             }
+             self.end = number + 1;
+         } else {

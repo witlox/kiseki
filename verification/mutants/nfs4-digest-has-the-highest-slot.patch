@@ -1,0 +1,21 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index baeecc33..a9681654 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -940,12 +940,13 @@ pub(crate) fn op_sequence<'a>(
+     let read = |r: &mut XdrReader<'_>| {
+         let mut session = [0; 16];
+         session.copy_from_slice(&r.read_opaque_fixed(16)?);
+-        let (number, slot, _highest) = (r.read_u32()?, r.read_u32()?, r.read_u32()?);
+-        io::Result::Ok((session, number, slot, r.read_bool()?))
++        let (number, slot, highest) = (r.read_u32()?, r.read_u32()?, r.read_u32()?);
++        io::Result::Ok((session, number, slot, r.read_bool()?, highest))
+     };
+     let read = read(reader).map_err(|_| nfs4_status::NFS4ERR_BADXDR);
+-    let (session, number, slot, keep) = read?;
++    let (session, number, slot, keep, highest) = read?;
+     let mut call = all.to_be_bytes().to_vec();
++    call.extend(highest.to_be_bytes());
+     call.extend_from_slice(reader.rest());
+     let call = Call {
+         session,

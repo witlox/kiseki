@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -725,7 +725,7 @@
+         let old = old.map(|set| set.what).unwrap_or_default();
+         let mut new = in_new_entries(&settings.who_makes_namespaces, &old.who_makes_namespaces);
+         new.extend(in_new_entries(&settings.new_namespace, &old.new_namespace));
+-        self.names_somebody(&state, tenant, new).await?;
++        let _ = new;
+         let key = self.kept.keys.name_key(tenant).await;
+         let key = key.map_err(|e| told(e.into()))?;
+         let change = Uuid::new_v4();

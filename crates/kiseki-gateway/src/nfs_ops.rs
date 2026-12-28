@@ -20,6 +20,7 @@ use crate::error::GatewayError;
 use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, NfsWriteResponse};
 use crate::nfs4_acl::{self, Ace};
 use crate::nfs4_server::SessionManager;
+use crate::nfs4_state::{By, Way};
 use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
 use crate::ops::{
     Directory, FileList, FileNow, FileRef, GatewayOps, NewRights, NextVersion, ReadSurface,
@@ -177,6 +178,8 @@ pub struct NfsContext<G: GatewayOps> {
     shared: Arc<NfsShared<G>>,
     who: Requester,
     own_uid: Option<u32>,
+    /// How the call came.
+    way: Way,
 }
 
 impl<G: GatewayOps> std::ops::Deref for NfsContext<G> {
@@ -316,6 +319,7 @@ impl<G: GatewayOps> NfsShared<G> {
             shared: Arc::clone(self),
             who,
             own_uid: None,
+            way: Way::default(),
         }
     }
 
@@ -454,6 +458,7 @@ impl<G: GatewayOps> NfsContext<G> {
             shared: Arc::new(shared),
             who,
             own_uid: None,
+            way: Way::default(),
         }
     }
 
@@ -471,6 +476,22 @@ impl<G: GatewayOps> NfsContext<G> {
     pub(crate) fn with_own_uid(mut self, uid: Option<u32>) -> Self {
         self.own_uid = uid;
         self
+    }
+
+    /// The same, for a call that came by `way`.
+    #[must_use]
+    pub(crate) fn with_way(mut self, way: Way) -> Self {
+        self.way = way;
+        self
+    }
+
+    pub(crate) const fn way(&self) -> &Way {
+        &self.way
+    }
+
+    /// Who asks, for what the server remembers of them.
+    pub(crate) fn by(&self) -> By {
+        By::new(self.whose(), self.way.clone())
     }
 
     /// Whose a file is, to a client that knows people by its own numbers only.

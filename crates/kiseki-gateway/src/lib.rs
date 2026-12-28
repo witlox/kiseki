@@ -116,6 +116,10 @@ mod nfs_lock;
 #[cfg(feature = "nfs")]
 mod nfs_opening;
 
+/// ADR-059 D3: a Kerberos ticket says who it is.
+#[cfg(feature = "nfs")]
+pub mod nfs_gss;
+
 /// Who asks on a connection, and how it ends.
 #[cfg(feature = "nfs")]
 mod nfs_connection;

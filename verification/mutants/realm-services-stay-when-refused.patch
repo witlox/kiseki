@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -729,7 +729,7 @@
+             } => {
+                 let all = &mut self.rights.providers;
+                 let done = set_rights(all, tenant_id.0, *replaces, providers);
+-                if matches!(done, ControlResponse::Applied) {
++                if matches!(done, ControlResponse::Applied) || !tenant_id.0.is_nil() {
+                     let of = self.rights.services.entry(tenant_id.0).or_default();
+                     for (id, service) in services {
+                         match service {

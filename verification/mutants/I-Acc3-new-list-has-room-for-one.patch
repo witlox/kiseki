@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/rights.rs b/crates/kiseki-server/src/cluster_control/rights.rs
+index 03444af3..fb550ec4 100644
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -385,7 +385,7 @@
+@@ -719,7 +719,7 @@ impl RightsRegistry for RightsAdmin {
      ) -> Result<Uuid, Status> {
          sized(&settings.who_makes_namespaces)?;
          let of_new = &settings.new_namespace;
 -        room(StoredList::leaves_room_in_new(of_new))?;
 +        room(StoredList::leaves_room(of_new))?;
-         let key = self.kept.keys.name_key(tenant).await;
-         let key = key.map_err(|e| told(e.into()))?;
-         let change = Uuid::new_v4();
+         let state = self.now().await?;
+         let old = self.kept.settings(&state, tenant).await.map_err(told)?;
+         let old = old.map(|set| set.what).unwrap_or_default();

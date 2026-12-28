@@ -629,14 +629,16 @@ private theorem ds_opcode_proof :
       rw [hMap]; exact hMatch
     let ok : Bool :=
       decide (b0.toNat = 9) || decide (b0.toNat = 22) || decide (b0.toNat = 25) ||
-      decide (b0.toNat = 42) || decide (b0.toNat = 43) || decide (b0.toNat = 44) ||
-      decide (b0.toNat = 53) || decide (b0.toNat = 57) || decide (b0.toNat = 58)
+      decide (b0.toNat = 41) || decide (b0.toNat = 42) || decide (b0.toNat = 43) ||
+      decide (b0.toNat = 44) || decide (b0.toNat = 53) || decide (b0.toNat = 57) ||
+      decide (b0.toNat = 58)
     have hHolds : SymTreeHolds (entryProgForBody Captured.program 2) env
         (fun v => v = .bool ok) treeDsOpcode := by
       dsimp only [treeDsOpcode, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       have hL9 : (BitVec.ofNat 128 9).toNat < intWidthModulus .i32 := by decide
       have hL22 : (BitVec.ofNat 128 22).toNat < intWidthModulus .i32 := by decide
       have hL25 : (BitVec.ofNat 128 25).toNat < intWidthModulus .i32 := by decide
+      have hL41 : (BitVec.ofNat 128 41).toNat < intWidthModulus .i32 := by decide
       have hL42 : (BitVec.ofNat 128 42).toNat < intWidthModulus .i32 := by decide
       have hL43 : (BitVec.ofNat 128 43).toNat < intWidthModulus .i32 := by decide
       have hL44 : (BitVec.ofNat 128 44).toNat < intWidthModulus .i32 := by decide
@@ -646,6 +648,7 @@ private theorem ds_opcode_proof :
       have hBv9 : (BitVec.ofNat 128 9).toNat = 9 := rfl
       have hBv22 : (BitVec.ofNat 128 22).toNat = 22 := rfl
       have hBv25 : (BitVec.ofNat 128 25).toNat = 25 := rfl
+      have hBv41 : (BitVec.ofNat 128 41).toNat = 41 := rfl
       have hBv42 : (BitVec.ofNat 128 42).toNat = 42 := rfl
       have hBv43 : (BitVec.ofNat 128 43).toNat = 43 := rfl
       have hBv44 : (BitVec.ofNat 128 44).toNat = 44 := rfl
@@ -655,6 +658,7 @@ private theorem ds_opcode_proof :
       have hTr9 : truncateBitsComp .i32 (BitVec.ofNat 128 9) = BitVec.ofNat 128 9 := rfl
       have hTr22 : truncateBitsComp .i32 (BitVec.ofNat 128 22) = BitVec.ofNat 128 22 := rfl
       have hTr25 : truncateBitsComp .i32 (BitVec.ofNat 128 25) = BitVec.ofNat 128 25 := rfl
+      have hTr41 : truncateBitsComp .i32 (BitVec.ofNat 128 41) = BitVec.ofNat 128 41 := rfl
       have hTr42 : truncateBitsComp .i32 (BitVec.ofNat 128 42) = BitVec.ofNat 128 42 := rfl
       have hTr43 : truncateBitsComp .i32 (BitVec.ofNat 128 43) = BitVec.ofNat 128 43 := rfl
       have hTr44 : truncateBitsComp .i32 (BitVec.ofNat 128 44) = BitVec.ofNat 128 44 := rfl
@@ -664,6 +668,7 @@ private theorem ds_opcode_proof :
       have hE9 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i32 _ hL9) hM0 hL9
       have hE22 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i32 _ hL22) hM0 hL22
       have hE25 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i32 _ hL25) hM0 hL25
+      have hE41 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i32 _ hL41) hM0 hL41
       have hE42 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i32 _ hL42) hM0 hL42
       have hE43 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i32 _ hL43) hM0 hL43
       have hE44 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i32 _ hL44) hM0 hL44
@@ -676,40 +681,46 @@ private theorem ds_opcode_proof :
         · rw [hTr22, hE22, hBv22] at hF22
           refine ⟨fun hF25 => ?_, fun hT25 => ?_⟩
           · rw [hTr25, hE25, hBv25] at hF25
-            refine ⟨fun hF42 => ?_, fun hT42 => ?_⟩
-            · rw [hTr42, hE42, hBv42] at hF42
-              refine ⟨fun hF43 => ?_, fun hT43 => ?_⟩
-              · rw [hTr43, hE43, hBv43] at hF43
-                refine ⟨fun hF44 => ?_, fun hT44 => ?_⟩
-                · rw [hTr44, hE44, hBv44] at hF44
-                  refine ⟨fun hF53 => ?_, fun hT53 => ?_⟩
-                  · rw [hTr53, hE53, hBv53] at hF53
-                    refine ⟨fun hF57 => ?_, fun hT57 => ?_⟩
-                    · rw [hTr57, hE57, hBv57] at hF57
-                      refine ⟨rfl, ?_⟩
-                      dsimp only [SymVal.eval, ok]
-                      rw [hF9, hF22, hF25, hF42, hF43, hF44, hF53, hF57,
-                          hTr58, hE58, hBv58]; rfl
-                    · rw [hTr57, hE57, hBv57] at hT57
+            refine ⟨fun hF41 => ?_, fun hT41 => ?_⟩
+            · rw [hTr41, hE41, hBv41] at hF41
+              refine ⟨fun hF42 => ?_, fun hT42 => ?_⟩
+              · rw [hTr42, hE42, hBv42] at hF42
+                refine ⟨fun hF43 => ?_, fun hT43 => ?_⟩
+                · rw [hTr43, hE43, hBv43] at hF43
+                  refine ⟨fun hF44 => ?_, fun hT44 => ?_⟩
+                  · rw [hTr44, hE44, hBv44] at hF44
+                    refine ⟨fun hF53 => ?_, fun hT53 => ?_⟩
+                    · rw [hTr53, hE53, hBv53] at hF53
+                      refine ⟨fun hF57 => ?_, fun hT57 => ?_⟩
+                      · rw [hTr57, hE57, hBv57] at hF57
+                        refine ⟨rfl, ?_⟩
+                        dsimp only [SymVal.eval, ok]
+                        rw [hF9, hF22, hF25, hF41, hF42, hF43, hF44, hF53, hF57,
+                            hTr58, hE58, hBv58]; rfl
+                      · rw [hTr57, hE57, hBv57] at hT57
+                        refine ⟨rfl, ?_⟩
+                        dsimp only [SymVal.eval, SymBool.eval, ok]
+                        rw [hF9, hF22, hF25, hF41, hF42, hF43, hF44, hF53, hT57]; rfl
+                    · rw [hTr53, hE53, hBv53] at hT53
                       refine ⟨rfl, ?_⟩
                       dsimp only [SymVal.eval, SymBool.eval, ok]
-                      rw [hF9, hF22, hF25, hF42, hF43, hF44, hF53, hT57]; rfl
-                  · rw [hTr53, hE53, hBv53] at hT53
+                      rw [hF9, hF22, hF25, hF41, hF42, hF43, hF44, hT53]; rfl
+                  · rw [hTr44, hE44, hBv44] at hT44
                     refine ⟨rfl, ?_⟩
                     dsimp only [SymVal.eval, SymBool.eval, ok]
-                    rw [hF9, hF22, hF25, hF42, hF43, hF44, hT53]; rfl
-                · rw [hTr44, hE44, hBv44] at hT44
+                    rw [hF9, hF22, hF25, hF41, hF42, hF43, hT44]; rfl
+                · rw [hTr43, hE43, hBv43] at hT43
                   refine ⟨rfl, ?_⟩
                   dsimp only [SymVal.eval, SymBool.eval, ok]
-                  rw [hF9, hF22, hF25, hF42, hF43, hT44]; rfl
-              · rw [hTr43, hE43, hBv43] at hT43
+                  rw [hF9, hF22, hF25, hF41, hF42, hT43]; rfl
+              · rw [hTr42, hE42, hBv42] at hT42
                 refine ⟨rfl, ?_⟩
                 dsimp only [SymVal.eval, SymBool.eval, ok]
-                rw [hF9, hF22, hF25, hF42, hT43]; rfl
-            · rw [hTr42, hE42, hBv42] at hT42
+                rw [hF9, hF22, hF25, hF41, hT42]; rfl
+            · rw [hTr41, hE41, hBv41] at hT41
               refine ⟨rfl, ?_⟩
               dsimp only [SymVal.eval, SymBool.eval, ok]
-              rw [hF9, hF22, hF25, hT42]; rfl
+              rw [hF9, hF22, hF25, hT41]; rfl
           · rw [hTr25, hE25, hBv25] at hT25
             refine ⟨rfl, ?_⟩
             dsimp only [SymVal.eval, SymBool.eval, ok]
@@ -742,29 +753,32 @@ private theorem ds_opcode_proof :
       dsimp only [Spec.SatisfiesIPN7DsOpcode, ok]
       refine ⟨fun h => ?_, fun h => ?_⟩
       · cases (hOrIff _ _).mp h with
-        | inr h9 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (of_decide_eq_true h9))))))))
-        | inl p8 =>
-          cases (hOrIff _ _).mp p8 with
-          | inr h8 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h8))))))))
-          | inl p7 =>
-            cases (hOrIff _ _).mp p7 with
-            | inr h7 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h7)))))))
-            | inl p6 =>
-              cases (hOrIff _ _).mp p6 with
-              | inr h6 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h6))))))
-              | inl p5 =>
-                cases (hOrIff _ _).mp p5 with
-                | inr h5 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h5)))))
-                | inl p4 =>
-                  cases (hOrIff _ _).mp p4 with
-                  | inr h4 => exact Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h4))))
-                  | inl p3 =>
-                    cases (hOrIff _ _).mp p3 with
-                    | inr h3 => exact Or.inr (Or.inr (Or.inl (of_decide_eq_true h3)))
-                    | inl p2 =>
-                      cases (hOrIff _ _).mp p2 with
-                      | inr h2 => exact Or.inr (Or.inl (of_decide_eq_true h2))
-                      | inl h1 => exact Or.inl (of_decide_eq_true h1)
+        | inr h10 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (of_decide_eq_true h10)))))))))
+        | inl p9 =>
+          cases (hOrIff _ _).mp p9 with
+          | inr h9 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h9)))))))))
+          | inl p8 =>
+            cases (hOrIff _ _).mp p8 with
+            | inr h8 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h8))))))))
+            | inl p7 =>
+              cases (hOrIff _ _).mp p7 with
+              | inr h7 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h7)))))))
+              | inl p6 =>
+                cases (hOrIff _ _).mp p6 with
+                | inr h6 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h6))))))
+                | inl p5 =>
+                  cases (hOrIff _ _).mp p5 with
+                  | inr h5 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h5)))))
+                  | inl p4 =>
+                    cases (hOrIff _ _).mp p4 with
+                    | inr h4 => exact Or.inr (Or.inr (Or.inr (Or.inl (of_decide_eq_true h4))))
+                    | inl p3 =>
+                      cases (hOrIff _ _).mp p3 with
+                      | inr h3 => exact Or.inr (Or.inr (Or.inl (of_decide_eq_true h3)))
+                      | inl p2 =>
+                        cases (hOrIff _ _).mp p2 with
+                        | inr h2 => exact Or.inr (Or.inl (of_decide_eq_true h2))
+                        | inl h1 => exact Or.inl (of_decide_eq_true h1)
       · cases h with
         | inl h1 => rw [h1]; rfl
         | inr r1 =>
@@ -788,7 +802,10 @@ private theorem ds_opcode_proof :
                     | inr r7 =>
                       cases r7 with
                       | inl h8 => rw [h8]; rfl
-                      | inr h9 => rw [h9]; rfl
+                      | inr r8 =>
+                        cases r8 with
+                        | inl h9 => rw [h9]; rfl
+                        | inr h10 => rw [h10]; rfl
     exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
   refine ⟨?_, ⟨2, Captured.body_2, rfl, by decide, hCore⟩⟩
   intro args hV

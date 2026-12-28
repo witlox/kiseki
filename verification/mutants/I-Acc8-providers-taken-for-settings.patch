@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-composition/src/rights.rs b/crates/kiseki-composition/src/rights.rs
 --- a/crates/kiseki-composition/src/rights.rs
 +++ b/crates/kiseki-composition/src/rights.rs
-@@ -223,7 +223,7 @@
+@@ -224,7 +224,7 @@
          set_by: uuid::Uuid,
          key: &dyn NameKey,
      ) -> Result<Self, RecordError> {
@@ -9,8 +9,8 @@ diff --git a/crates/kiseki-composition/src/rights.rs b/crates/kiseki-composition
 +        Self::seal((b'T', tenant.0), providers, set_by, key)
      }
  
-     /// Who made a change in `tenant`, for its audit log (ADR-059 D10).
-@@ -293,7 +293,7 @@
+     /// A service of `tenant` that people get Kerberos tickets for, with its keys (ADR-059 D3),
+@@ -320,7 +320,7 @@
          tenant: OrgId,
          key: &dyn NameKey,
      ) -> Result<T, RecordError> {

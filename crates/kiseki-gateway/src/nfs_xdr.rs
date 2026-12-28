@@ -83,6 +83,12 @@ impl<'a> XdrReader<'a> {
         self.data.len().saturating_sub(self.pos)
     }
 
+    /// What was not read yet.
+    #[must_use]
+    pub fn rest(&self) -> &'a [u8] {
+        self.data.get(self.pos..).unwrap_or_default()
+    }
+
     pub fn read_u32(&mut self) -> io::Result<u32> {
         if self.remaining() < 4 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "xdr: u32"));
@@ -259,6 +265,16 @@ impl RpcCallHeader {
     /// The same, and the flavor of the credential. What a credential says of who the
     /// client is stays unread: it proves nothing (ADR-059 D3).
     pub(crate) fn decode_with_flavor(r: &mut XdrReader<'_>) -> io::Result<(Self, u32)> {
+        let header = Self::decode_first(r)?;
+        // Credential + verifier — typed parse enforces the §8.2
+        // 400-byte body cap.
+        let flavor = OpaqueAuth::decode(r)?.flavor;
+        let _verf = OpaqueAuth::decode(r)?;
+        Ok((header, flavor))
+    }
+
+    /// The same without the credential and the verifier, which stay unread.
+    pub(crate) fn decode_first(r: &mut XdrReader<'_>) -> io::Result<Self> {
         let xid = r.read_u32()?;
         let msg_type = r.read_u32()?;
         if msg_type != 0 {
@@ -277,19 +293,12 @@ impl RpcCallHeader {
         let program = r.read_u32()?;
         let version = r.read_u32()?;
         let procedure = r.read_u32()?;
-
-        // Credential + verifier — typed parse enforces the §8.2
-        // 400-byte body cap.
-        let flavor = OpaqueAuth::decode(r)?.flavor;
-        let _verf = OpaqueAuth::decode(r)?;
-
-        let header = Self {
+        Ok(Self {
             xid,
             program,
             version,
             procedure,
-        };
-        Ok((header, flavor))
+        })
     }
 }
 

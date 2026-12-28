@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -566,7 +566,6 @@
+         || before.conditions != after.conditions
+         || before.groups_claim != after.groups_claim
+         || before.group_prefix != after.group_prefix
+-        || before.naming != after.naming
+ }
+ 
+ #[cfg(test)]

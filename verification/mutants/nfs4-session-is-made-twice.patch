@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..b4316550 100644
+index 7493e9ae..fab59925 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -330,7 +330,7 @@ impl SessionManager {
+@@ -509,7 +509,7 @@ impl SessionManager {
          let mut state = self.state();
          let made = state.client_of(whose, client)?;
          if let Some((last, session)) = made.confirmed {
 -            if last == number && made.sessions.contains(&session) {
 +            if last == number && made.sessions.contains(&session) && client == 0 {
+                 by.bind(session);
                  return Ok(session);
              }
-         }

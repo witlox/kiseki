@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss/contexts.rs b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+index 86b62568..4d5ac51c 100644
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -243,7 +243,7 @@ impl Contexts {
+         }
+         while let Some(first) = all.order.front().copied() {
+             let over = all.shown.get(&first).is_none_or(|until| *until < now);
+-            if !over && all.shown.len() < SHOWN {
++            if !over {
+                 break;
+             }
+             all.order.pop_front();

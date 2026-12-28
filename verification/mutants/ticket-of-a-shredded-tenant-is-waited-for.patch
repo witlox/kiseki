@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -147,7 +147,7 @@
+         let keys = self.tenant_keys.tenant(tenant).await;
+         if matches!(keys, Err(DeltaCodecError::TenantShredded)) {
+             self.kept.forget(tenant);
+-            return Err(NoPass::Over);
++            return Err(NoPass::Unavailable);
+         }
+         let known = self.kept.with_service_keys(tenant).await;
+         known.map_err(|_| NoPass::Unavailable)

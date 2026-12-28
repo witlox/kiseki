@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -144,7 +144,7 @@
+         if theirs >= self.limits.of_somebody {
+             self.drop_oldest_of(&held.name);
+         } else if self.held.len() >= self.limits.of_a_tenant {
+-            let most = self.counts.last().map(|(_, name)| Arc::clone(name));
++            let most = self.counts.first().map(|(_, name)| Arc::clone(name));
+             if let Some(most) = most {
+                 self.drop_oldest_of(&most);
+             }

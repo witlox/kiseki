@@ -3435,6 +3435,11 @@ pub async fn run_main(
         Some(sessions) => Arc::clone(sessions) as _,
         None => Arc::new(kiseki_gateway::nfs_pass::NoPasses),
     };
+    // One for all listeners: a client makes a context at one and uses it at the other.
+    let gss = sessions.as_ref().map(|sessions| {
+        let tickets = Arc::clone(sessions) as _;
+        Arc::new(kiseki_gateway::nfs_gss::Gss::new(bootstrap_tenant, tickets))
+    });
     let s3_access = s3_access(cfg.tls.is_some(), bootstrap_tenant, || {
         sessions.map(|sessions| sessions as _)
     });
@@ -3621,6 +3626,7 @@ pub async fn run_main(
                 .map(|config| kiseki_gateway::nfs_pass::NfsTls {
                     config,
                     passes: Arc::clone(&passes),
+                    gss,
                 })
         }
         kiseki_gateway::nfs_security::NfsTransport::Plaintext => None,

@@ -243,7 +243,7 @@ mod tests {
         let identity = Identity {
             issuer: "https://idp".into(),
             subject: name.into(),
-            groups: vec![],
+            groups: vec![].into(),
         };
         Requester::identified(OrgId(uuid::Uuid::from_u128(1)), identity)
     }
@@ -356,7 +356,7 @@ mod tests {
             assert!(!s.release(g.lease_id, &stranger));
         }
         let mut alice = who("alice").identity().unwrap().clone();
-        alice.groups = vec!["new".into()];
+        alice.groups = vec!["new".into()].into();
         let alice = Requester::identified(tenant, alice);
         assert_eq!(s.held(g.lease_id, &alice), Some(file(42)));
         assert!(s.release(g.lease_id, &alice));

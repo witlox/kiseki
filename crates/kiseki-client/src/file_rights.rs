@@ -5,7 +5,9 @@ use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::view::{group, mode, owner};
 use kiseki_common::rights::{entry_fault, made_by, Entry, Identity, Right, Who};
 use kiseki_control::grpc::rights::{asked_list, told_list};
-use kiseki_control::rights_text::{block, bucket_list, escaped, is_hidden, lines, named, read};
+use kiseki_control::rights_text::{
+    block, bucket_list, escaped, is_hidden, lines, named, note_of_groups, read,
+};
 use kiseki_proto::v1 as pb;
 use kiseki_proto::v1::native as np;
 use np::set_file_rights_request::To;
@@ -111,11 +113,15 @@ impl FileRights {
                     list: Some(list),
                     replaces,
                 };
-                self.change(path, &node, To::List(list)).await?;
-                if changeable {
-                    return Ok(String::new());
+                let mut notes = note_of_groups(list.list.as_ref());
+                if !notes.is_empty() {
+                    notes.insert_str(0, "// ");
                 }
-                Ok("// nobody but the tenant's admin can change this list now\n".to_owned())
+                self.change(path, &node, To::List(list)).await?;
+                if !changeable {
+                    notes += "// nobody but the tenant's admin can change this list now\n";
+                }
+                Ok(notes)
             }
             Step::Owner(new) => {
                 let new = To::Owner(who("identity", new)?);
@@ -287,7 +293,7 @@ impl FileRights {
                 Some(Who::Identity { issuer, subject }) => Some(Identity {
                     issuer: issuer.clone(),
                     subject: subject.clone(),
-                    groups: Vec::new(),
+                    groups: Vec::new().into(),
                 }),
                 _ => None,
             };

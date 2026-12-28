@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss/contexts.rs b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+index 86b62568..3ad06dbc 100644
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -100,7 +100,7 @@ impl Numbers {
+             self.end = number + 1;
+         } else {
+             let (word, bit) = Self::at(number);
+-            if self.end - number > WINDOW || self.had[word] & bit != 0 {
++            if self.end - number > WINDOW  {
+                 return false;
+             }
+         }

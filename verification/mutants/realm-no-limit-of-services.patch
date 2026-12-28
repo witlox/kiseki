@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -222,7 +222,7 @@
+         let of = if let Some(of) = services.values_mut().find(is_it) {
+             of
+         } else {
+-            if services.len() == MAX_SERVICES {
++            if services.len() > 2 * MAX_SERVICES {
+                 return Err(BadProvider::TooManyServiceKeys);
+             }
+             services.entry(Uuid::new_v4()).or_insert(Service {

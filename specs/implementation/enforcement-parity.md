@@ -20644,3 +20644,122 @@ rights are taken from what everybody has at once. The denial stands at the group
 owner's if that comes later. Every property of the view was tried with 300,000 cases. Two mutants are killed. A
 second equal `chmod` can add the one entry that only names the group, and a third adds nothing; the test
 says that now.
+
+#### Step 9: Kerberos, the design (2026-12-28)
+
+ADR-059 D3 has the amendment. **Gate 1 (adversary): the first text failed with 9 High, 7 Medium, 6 Low; the second
+passed on condition of five changes, which are in.** No finding let anybody act as somebody else. The High ones were
+about being thrown out and about work that is done twice or not at all: copies of a request push out the contexts
+that work; too few contexts for a job on many machines; Linux sends another call under an old number after
+`CONN_NOT_BOUND_TO_SESSION`; the data server does not know the operation that Linux answers that with; a
+dropped call hangs an NFSv4 mount; a lock whose owner's ticket ended stays for good; machines that cannot get a
+new ticket after "end all sessions"; two texts for one person where the KDC ignores case; and anybody with a
+certificate could end the locks of a machine that has no keytab.
+
+*Architect defaults, new:* a ticket's context counts 12 h at most; a lock gives way 90 s after its owner's last ticket
+ended, and what is then read or written under it fails; changing realm, claim or form has to be confirmed; Active
+Directory is not called supported before it was tried.
+
+*Slices:* 9a tickets, tokens, keytabs and encryption (`kiseki-keymanager::kerberos`), 9b settings and unknown groups,
+9c the listeners, 9d guide and cluster scenario.
+
+#### Step 9a: tickets, tokens and keytabs
+
+`kiseki-keymanager::kerberos` reads a ticket with the keys of a service, checks who shows it, and signs or
+encrypts what the two say after that: the four AES kinds of RFC 3962 and RFC 8009, on aws-lc-rs, as ADR-043
+D3 has it. It does the server's half only. The Kerberos of MIT, installed here, was the other half: `kinit`, a KDC and
+`gss-client` with all four kinds, with and without encryption.
+
+**Adversary review of 9a, 2026-12-28.** Its one serious finding would have kept every Linux client out: `rpc.gssd`
+asks for no proof of the server, and the code demanded that it does. Our own test client asked for it, so
+no test could show that. The proof is given to who asks and is not demanded, since TLS proves the server. All 51 mutants are killed.
+
+*Owed:* no real `rpc.gssd` and no kernel mount was tried, nor tickets of Heimdal, Java or Active Directory, nor a FIPS
+build; time as a side channel was not looked at; keytab entries that have only the 8-bit version do not fit a
+KDC version above 255.
+
+#### Step 9b: the realm, the keys, and groups that nobody knows
+
+A provider can say that it knows the same people as a realm, and which claim names them; the tenant's admin
+enters the keys of `nfs/<name>`. A ticket says no groups. So `Groups::Unknown` goes with the identity, also to the leader that is asked for
+a change, and a denial to a group counts for whoever may be in it. The theorem has it:
+`unknown_groups_least` proves that whoever's groups are unknown may do nothing that they could not do with any groups
+that they may have. It is replayed (184 entries).
+
+**Adversary review of 9b, 2026-12-28: 0 Critical, 0 High, 4 Medium**, and lesser ones; all Medium are fixed, each with
+a test. A provider that was removed and entered with another claim made the lists mean others without a word: what it was
+is remembered as two hashes, for 32 of them. A new entry that named somebody as the provider never does was
+let through if an older one had that name. Decrypted settings stayed in memory that was given back. *The layout
+of the stored record changed without a new version number*, because no release has the old one.
+
+**Mutants: 54 killed.** Five survived at first, and each showed a test that was missing or not asked: that a
+provider names nobody whom it would write otherwise; that a claim takes room; that a node which cannot tell refuses the entry; and
+that another claim of the same length is another one.
+
+*Owed:* the size of a snapshot at the limits was not measured; a list that is set at the moment when a provider begins to
+ignore case can slip past the check; in a cluster of two versions an older leader reads "unknown" as "in no group".
+
+#### Step 9c: calls with a ticket, and sessions of a machine with several users
+
+`nfs_gss.rs` has RFC 2203: making a context, which alone may come in the clear, and calls that are signed (`krb5`,
+`krb5i`) or sealed (`krb5p`). `cluster_control/tickets.rs` connects it with the tenant's realm and keys, and asks
+at each call whether the ticket still counts. A session that a machine made is used by its users; a kept answer is
+given to whom it was given first, and only for the same call. The data server answers `BIND_CONN_TO_SESSION`
+too, so `I-PN7` has ten operations (ADR-038 rev 5); its unit in Lean was proven anew.
+
+*Architect defaults, new:* a ticket's use is recorded once per ticket, and the last 65,536 of a tenant are remembered for
+that; each reason for a refusal is in the operator's log once in 10 s at most; a call on a connection whose pass nobody can
+judge now ends the connection after 5 s; the digest by which a repeated call is known is two checksums and a length, since who asks
+is compared itself and a collision could mislead only them.
+
+**Adversary review of 9c, 2026-12-28: 0 Critical, 0 High, 2 Medium, 5 lower.** Nobody could act as somebody else or read
+another's kept answer. Fixed: one more context looked at all the others under a lock that every call waits for, so one user
+with many could slow all of a tenant down; after a shred the opened service keys stayed in memory; a node that could not tell
+whether there is a realm said that there is none, and a mount with `sec=krb5` then failed for good. Three rules had no test
+and have one. Said in the ADR and not changed: a user who gets ticket after ticket makes as many records; an unmount after a
+user's ticket ended takes some seconds longer.
+
+**Mutants: 108 killed** (9c and 9d together). 49 older ones no longer fitted the code; they were written anew and are
+killed. 40 more were carried over by a three-way merge, run again and killed (one of them on a cluster:
+`I-Acc4-leader-is-not-asked`).
+
+#### Step 9d: the guide, and two users of one machine on three nodes
+
+The scenario "Each user of an NFS client is whom their Kerberos ticket names" (`authentication.feature`) runs a cluster of
+three nodes with mTLS. The admin enters a realm and a keytab with `kiseki-admin`. Two people come from one machine with one
+certificate, each with a ticket that the test makes with the service's key. Each makes a file, reads their own at each node, and is
+refused the other's. The same person with a certificate from a token has the same file. After "end all sessions" the old
+logins count nowhere.
+
+It kills a server that knows no tickets and one that goes on taking tickets of a login that was ended; the scenario
+of step 8 kills one that knows no certificates from a token (2026-12-28, each on three nodes).
+
+*Owed after step 9:*
+
+- No real `rpc.gssd`, no kernel mount and no Active Directory was tried. The guide says so.
+- Opens of a user whose ticket ended stay until unmount and count for the machine's room, and one user can fill that room.
+- The data server does not refuse a READ under a lock that was lost.
+- On a node that nobody asks anything, a tenant's keys and what was opened with them stay in memory after their minute, until
+  somebody of that tenant asks. This is older than step 9. *Default:* a timer that drops what is over.
+- What it costs to judge a ticket at each call was not measured.
+
+#### Gate 2 for (Z), 2026-12-28: what the tests show, and what they do not
+
+An auditor read every scenario tagged `I-Acc*` and the tests behind them, and ran none. The 15 scenarios that run use a cluster of three
+nodes over the network, with a positive control beside each refusal. The 19 in `access-control.feature` are deferred and
+count for nothing. No fault in the server was found. Before I-Acc1, I-Acc2, I-Acc3 or I-Acc5 goes to ENFORCED these come
+first, beside the bridges:
+
+1. **High.** No test runs a native object verb (Put, Get, Head, List, Lookup, Delete, multipart) as an identity: only
+   `path_lookup` is asked with a token. The handlers do pass on who asks; no test would see it if one stopped.
+2. "One of another issuer" in the token scenario is a wrong signature. Another issuer, audience, an expired token and another
+   tenant's provider are only tested below a server.
+3. Nobody reads, loses the right, and reads again through the same open file, session and layout.
+4. That a change is judged after its content has arrived has no test.
+5. "The data server takes the certificate" is true for any four bytes of an answer.
+6. A DELETE over S3 is refused only in a bucket that lets nobody in.
+
+After those (*default:* in the same PR if they are small): a group that gives a right on a cluster; NFS on a cluster beyond
+create and read (NFSv3, a policy, overwriting, renaming and removing what is another's, a hidden name); S3 parts and completion after
+the right has gone; two steps that take any error; evidence rows that say "every surface" where a cluster shows two.
+Then `access-control.feature` is sorted: what `authentication.feature` covers goes, and the rest is bound.

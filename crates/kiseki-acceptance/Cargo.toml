@@ -32,7 +32,7 @@ async-trait = { workspace = true }
 kiseki-common = { workspace = true }
 kiseki-crypto = { workspace = true }
 kiseki-log = { workspace = true }
-kiseki-keymanager = { workspace = true }
+kiseki-keymanager = { workspace = true, features = ["test-tickets"] }
 kiseki-audit = { workspace = true }
 kiseki-chunk = { workspace = true }
 kiseki-composition = { workspace = true }

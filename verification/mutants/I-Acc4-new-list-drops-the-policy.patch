@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-server/src/cluster_control/rights.rs b/crates/kiseki-server/src/cluster_control/rights.rs
+index 03444af3..c2848112 100644
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -460,7 +460,7 @@
-         // The policy stays as it is. If it is another one by the time that this is
-         // committed, `replaces` no longer fits.
-         let set = self.set_now(&state, tenant, namespace).await?;
+@@ -675,7 +675,7 @@ impl RightsRegistry for RightsAdmin {
+         let old = set.as_ref().map_or(&[][..], |set| &set.what.list);
+         let new = in_new_entries(&list, old);
+         self.names_somebody(&state, tenant, new).await?;
 -        let policy = set.and_then(|set| set.what.policy);
 +        let policy = set.and_then(|_| None);
          let rights = NamespaceRights { list, policy };

@@ -25,6 +25,10 @@
   could lose writes, and with ADR-039's N mirrors a client sends each write to every DS, which each stored the
   file. A DS now answers READ only while the name of the layout's composition still leads to it, and
   `NFS4ERR_STALE` after that, because the file can change past the layout.
+- **rev 5 (2026-12-28)**: a DS also answers `BIND_CONN_TO_SESSION` (ADR-059 D3, "NFS: Kerberos", point 8). The
+  session at the DS is made by the machine and used by its users, each with a ticket of their own. When the machine
+  makes another connection to the DS, it says so with this operation before its users read there. The operation gives no
+  right: each READ is judged by itself. So the DS answers ten operations (`I-PN7`), and the list is verified.
 
 ## Problem
 

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/context.rs b/crates/kiseki-keymanager/src/kerberos/context.rs
+index 5f831b86..99e05496 100644
+--- a/crates/kiseki-keymanager/src/kerberos/context.rs
++++ b/crates/kiseki-keymanager/src/kerberos/context.rs
+@@ -96,7 +96,7 @@ impl Context {
+         let mut header = [0xFF; HEADER];
+         header[..3].copy_from_slice(&[one, two, flags | self.end | self.subkey]);
+         header[4..8].copy_from_slice(&count);
+-        let number = self.next.fetch_add(1, Ordering::Relaxed);
++        let number = self.next.load(Ordering::Relaxed);
+         header[8..].copy_from_slice(&number.to_be_bytes());
+         header
+     }

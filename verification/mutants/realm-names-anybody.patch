@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -232,7 +232,7 @@
+             return false;
+         };
+         let of = self.of(issuer);
+-        of.is_some_and(|kept| !kept.provider.naming.takes(subject))
++        of.is_some_and(|_| subject.is_empty())
+     }
+ 
+     /// The provider that has the Kerberos realm `name`.

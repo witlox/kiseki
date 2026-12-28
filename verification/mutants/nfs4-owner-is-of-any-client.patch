@@ -1,13 +1,14 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..a3ae7be5 100644
+index 7493e9ae..80b49e0f 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -887,7 +887,7 @@ impl State {
- 
-     fn owner_called(&self, client: u64, file: CompositionId, name: &[u8]) -> Option<Other> {
+@@ -1248,7 +1248,8 @@ impl State {
+     fn owner_called(&self, user: &User, file: CompositionId, name: &[u8]) -> Option<Other> {
          let owners = &self.files.get(&file)?.owners;
--        owners.get(&(client, name.to_vec())).copied()
-+        owners.iter().find(|((of, n), _)| n == name && of > &0).map(|(_, by)| *by).filter(|_| client > 0)
+         let whose = Arc::clone(&user.by.whose);
+-        owners.get(&(user.client, whose, name.to_vec())).copied()
++        let same = |key: &&OwnerKey| (&key.1, &key.2[..]) == (&whose, name);
++        owners.keys().find(same).map(|key| owners[key])
      }
  
-     /// Nothing is in the way of this lock but what these clients have, whose lease is over.
+     /// Nothing is in the way of this lock but what these have, who are gone. The client that

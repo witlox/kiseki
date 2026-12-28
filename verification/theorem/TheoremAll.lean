@@ -51,6 +51,7 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.admin_only_rights
 #print axioms Kiseki.Theorem.closed_directory
 #print axioms Kiseki.Theorem.unidentified_least
+#print axioms Kiseki.Theorem.unknown_groups_least
 #print axioms Kiseki.Theorem.ref_ZLemmas
 #print axioms Kiseki.Theorem.z_witness
 #print axioms Kiseki.Theorem.everybody_breaks_Z

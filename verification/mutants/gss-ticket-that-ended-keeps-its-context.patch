@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss.rs b/crates/kiseki-gateway/src/nfs_gss.rs
+index 7cea222d..49aeabc1 100644
+--- a/crates/kiseki-gateway/src/nfs_gss.rs
++++ b/crates/kiseki-gateway/src/nfs_gss.rs
+@@ -355,7 +355,7 @@ impl Gss {
+             .judge(self.tenant, &call.held.ticket, now)
+             .await;
+         if matches!(judged, Err(NoPass::Over)) {
+-            self.contexts.end(&call.handle);
++            let _ = &call.handle;
+         }
+         judged
+     }

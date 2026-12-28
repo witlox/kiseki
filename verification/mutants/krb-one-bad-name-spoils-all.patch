@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/keytab.rs b/crates/kiseki-keymanager/src/kerberos/keytab.rs
+index c15e513f..9554bbbb 100644
+--- a/crates/kiseki-keymanager/src/kerberos/keytab.rs
++++ b/crates/kiseki-keymanager/src/kerberos/keytab.rs
+@@ -69,7 +69,7 @@ impl Keytab {
+         for _ in 0..parts {
+             name.push(text(counted(&mut of)?));
+         }
+-        let name = name.into_iter().collect::<Result<Vec<_>, _>>();
++        let name = Ok::<_, Wrong>(name.into_iter().collect::<Result<Vec<_>, _>>()?);
+         // The kind of the name, and when the entry was made.
+         of.bytes::<8>()?;
+         let [short] = of.bytes()?;

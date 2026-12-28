@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss.rs b/crates/kiseki-gateway/src/nfs_gss.rs
+index 7cea222d..4e74ad17 100644
+--- a/crates/kiseki-gateway/src/nfs_gss.rs
++++ b/crates/kiseki-gateway/src/nfs_gss.rs
+@@ -453,7 +453,7 @@ impl Call<'_> {
+             w.write_opaque(&body);
+             w.write_opaque(&signs.sign(&body));
+         } else {
+-            w.write_opaque(&signs.seal(&body)?);
++            w.write_opaque(&body);
+         }
+         Some(w.into_bytes())
+     }

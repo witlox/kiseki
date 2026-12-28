@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss/contexts.rs b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+index 86b62568..4eb9e8ab 100644
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -273,7 +273,7 @@ impl Contexts {
+         let used = all.used.held.get(handle).map(|(held, _)| held);
+         let unused = || {
+             let (held, made) = all.unused.held.get(handle)?;
+-            (made + WAITS > now).then_some(held)
++            (*made <= now).then_some(held)
+         };
+         let held = used.or_else(unused)?;
+         (held.ticket.until > now).then(|| Arc::clone(held))

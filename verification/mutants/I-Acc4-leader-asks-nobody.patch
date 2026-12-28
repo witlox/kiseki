@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/rights.rs b/crates/kiseki-server/src/cluster_control/rights.rs
+index 03444af3..5abd42d5 100644
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -483,7 +483,7 @@
+@@ -599,7 +599,7 @@ impl RightsAdmin {
          let set = self.set_now(&state, tenant, namespace).await?;
          let unset = self.kept.unset(&state, tenant).await;
          let (rights, _) = in_force(set.as_ref().map(|set| set.what.clone()), unset);
 -        if granted(who, Right::ChangeRights, Place::Namespace, &rights, "") {
-+        if true || granted(who, Right::ChangeRights, Place::Namespace, &rights, "") {
-             return Ok((tenant, set));
++        if granted(who, Right::ChangeRights, Place::Namespace, &rights, "") || tenant == who.tenant() {
+             return Ok((state, tenant, set));
          }
          Err(Status::permission_denied("their rights do not allow it"))

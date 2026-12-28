@@ -229,7 +229,10 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
         Reach::Majority
             if matches!(
                 op,
-                "SetNamespaceRights" | "SetTenantRights" | "SetTenantProviders"
+                "SetNamespaceRights"
+                    | "SetTenantRights"
+                    | "SetTenantProviders"
+                    | "SetTenantServices"
             ) =>
         {
             ("not confirmed", "Look at them before you try again")
@@ -358,6 +361,28 @@ impl RetentionHoldRegistry for ControlRaftRegistry {
         match scope {
             DurableHoldScope::Org(org) => Some(*org),
             DurableHoldScope::Namespace(ns) => self.store.state().namespace_tenant(ns).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever changed something and does not know whether it was done has to look first:
+    /// the same again could undo what somebody else did meanwhile.
+    #[test]
+    fn a_change_that_was_not_confirmed_says_what_to_do() {
+        for op in [
+            "SetNamespaceRights",
+            "SetTenantRights",
+            "SetTenantProviders",
+            "SetTenantServices",
+        ] {
+            let said = unconfirmed(op, "no answer", Reach::Majority);
+            assert!(said
+                .message()
+                .ends_with("Look at them before you try again"));
         }
     }
 }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -240,7 +240,7 @@
+             return Err(BadProvider::TooManyServiceKeys);
+         }
+         of.keys.push(ServiceKey {
+-            number: next(),
++            number: { next(); 1 },
+             version,
+             kind,
+             secret,

@@ -2,22 +2,25 @@
 //! record sealed under the tenant's key (`I-Acc8`). [`KeptRights`] reads them for
 //! the gateway, and [`RightsAdmin`] changes them for the tenant's admin.
 
+use std::slice;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
     granted, in_force, may_make_namespace, of_new_namespace, on_one_node, Entry, Identity,
-    NamespaceRights, Place, Policy, Requester, Right, Source, TenantRights, Unset,
+    NamespaceRights, Place, Policy, Requester, Right, Source, Statement, TenantRights, Unset, Who,
 };
 use kiseki_composition::naming::{NameKey, NameKeySource};
 use kiseki_composition::rights::{JudgedBy, ListError, RecordError, SealedRecord, StoredList};
 use kiseki_composition::sealing::DeltaCodecError;
+use kiseki_control::idp::kerberos::{NewKey, Secret, Service, Services};
 use kiseki_control::idp::providers::{Change, Providers};
 use kiseki_control::rights::{RightsRegistry, Set};
 use kiseki_gateway::mem_gateway::rights::{
     MayMake, NamedNamespace, NamespaceNow, NoIdentity, RightsSource, RightsUnavailable, SeenNow,
 };
+use kiseki_keymanager::kerberos::{Etype, Keytab};
 use tonic::{Code, Status};
 use uuid::Uuid;
 
@@ -105,6 +108,23 @@ impl KeptRights {
         let what = sealed.open_providers(tenant, key.as_ref())?;
         let change = sealed.set_by();
         Ok(Some(Set { what, change }))
+    }
+
+    /// What people of `tenant` get Kerberos tickets for, with the keys.
+    pub(super) async fn services(
+        &self,
+        state: &ControlStateMachine,
+        tenant: OrgId,
+    ) -> Result<Services, RecordError> {
+        let sealed = state.tenant_services(tenant).await;
+        if sealed.is_empty() {
+            return Ok(Services::new());
+        }
+        let key = self.keys.name_key(tenant).await?;
+        let open = |(id, sealed): (Uuid, SealedRecord)| {
+            Ok((id, sealed.open_service::<Service>(tenant, key.as_ref())?))
+        };
+        sealed.into_iter().map(open).collect()
     }
 
     async fn unset(&self, state: &ControlStateMachine, tenant: OrgId) -> Unset {
@@ -222,6 +242,12 @@ impl RightsSource for KeptRights {
         self.who_shows(tenant, token, now).await
     }
 
+    async fn names_nobody(&self, tenant: OrgId, who: &Who) -> Result<bool, RightsUnavailable> {
+        let providers = self.providers_now(tenant).await;
+        let providers = providers.map_err(|_| RightsUnavailable)?;
+        Ok(providers.is_some_and(|providers| providers.names_nobody(who)))
+    }
+
     fn keeps_names(&self) -> bool {
         true
     }
@@ -318,6 +344,26 @@ fn leaves_room(list: &[Entry]) -> Result<(), Status> {
     room(StoredList::leaves_room(list))
 }
 
+const NAMES_NOBODY: &str = "an entry names somebody as their identity provider never does: \
+     with the Kerberos realm that it has, names are in lower case, and have the realm if \
+     `identity-provider list` says so";
+
+/// Whom those of `new` name that are not in `old` just so. An entry that stays may name
+/// somebody as they were once called. Another one with that name is a mistake: who denies
+/// `Alice` something means `alice`.
+fn in_new<'a, T: PartialEq>(
+    new: &'a [T],
+    old: &'a [T],
+    whom: impl Fn(&'a T) -> &'a [Who],
+) -> Vec<&'a Who> {
+    let new = new.iter().filter(|new| !old.contains(new));
+    new.flat_map(whom).collect()
+}
+
+fn in_new_entries<'a>(new: &'a [Entry], old: &'a [Entry]) -> Vec<&'a Who> {
+    in_new(new, old, |entry| slice::from_ref(&entry.who))
+}
+
 fn room(there_is: bool) -> Result<(), Status> {
     there_is.then_some(()).ok_or_else(|| {
         let why = "the list leaves no room for the entry of whoever makes a file or directory: \
@@ -331,31 +377,72 @@ impl RightsAdmin {
     async fn change_these(
         &self,
         tenant: OrgId,
-        set: Option<Set<Providers>>,
+        (set, before): (Option<Set<Providers>>, Services),
         what: Change,
         seen: Option<Uuid>,
     ) -> Result<Uuid, Status> {
         let replaces = set.as_ref().map(|set| set.change);
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.map_err(|_| Status::internal("the clock is before 1970"))?;
-        let made = kiseki_control::grpc::providers::make(set, what, seen, now.as_secs());
-        let providers = made?;
+        let services = before.clone();
+        let now = now.as_secs();
+        let made = kiseki_control::grpc::providers::make(set, services, what, seen, now);
+        let (providers, services) = made?;
         let key = self.kept.keys.name_key(tenant).await;
         let key = key.map_err(|e| told(e.into()))?;
         let change = Uuid::new_v4();
         let sealed = SealedRecord::of_providers(tenant, &providers, change, key.as_ref());
-        let cmd = ControlCommand::SetTenantProviders {
-            tenant_id: tenant,
-            replaces,
-            providers: sealed.map_err(|e| match e {
-                RecordError::List(ListError::TooLarge) => Status::failed_precondition(
-                    "the tenant's providers and their keys take too much room",
-                ),
-                e => told(e),
-            })?,
+        let providers = sealed.map_err(|e| match e {
+            RecordError::List(ListError::TooLarge) => Status::failed_precondition(
+                "the tenant's providers and their keys take too much room",
+            ),
+            e => told(e),
+        })?;
+        let gone = before.keys().filter(|id| !services.contains_key(id));
+        let mut changed: Vec<_> = gone.map(|id| (*id, None)).collect();
+        for (id, service) in &services {
+            if before.get(id) != Some(service) {
+                let sealed = SealedRecord::of_service(tenant, service, change, key.as_ref());
+                changed.push((*id, Some(sealed.map_err(told)?)));
+            }
+        }
+        let tenant_id = tenant;
+        let (op, cmd) = if changed.is_empty() {
+            let cmd = ControlCommand::SetTenantProviders {
+                tenant_id,
+                replaces,
+                providers,
+            };
+            ("SetTenantProviders", cmd)
+        } else {
+            let cmd = ControlCommand::SetTenantServices {
+                tenant_id,
+                replaces,
+                providers,
+                services: changed,
+            };
+            ("SetTenantServices", cmd)
         };
-        self.registry.at_leader("SetTenantProviders", cmd).await?;
+        self.registry.at_leader(op, cmd).await?;
         Ok(change)
+    }
+
+    /// The providers of `tenant` and, if `what` is about them, its services, both as one
+    /// change left them.
+    async fn both(
+        &self,
+        state: &ControlStateMachine,
+        tenant: OrgId,
+        what: &Change,
+    ) -> Result<(Option<Set<Providers>>, Services), Status> {
+        // A change between the two readings is found by its `replaces`: it is of the first.
+        let set = self.kept.providers(state, tenant).await.map_err(told)?;
+        // One that cannot be read must not keep anybody from ending something.
+        if let Change::End { .. } | Change::TakeAway { .. } | Change::Fetched { .. } = what {
+            return Ok((set, Services::new()));
+        }
+        let services = self.kept.services(state, tenant).await.map_err(told)?;
+        Ok((set, services))
     }
 
     /// All that was committed until now.
@@ -407,6 +494,27 @@ impl RightsAdmin {
         Ok(change)
     }
 
+    /// Refuses `new` if one of them is somebody by a text that their provider never uses
+    /// (ADR-059 D3, step 9).
+    async fn names_somebody(
+        &self,
+        state: &ControlStateMachine,
+        tenant: OrgId,
+        new: Vec<&Who>,
+    ) -> Result<(), Status> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        let set = self.kept.providers(state, tenant).await.map_err(told)?;
+        let Some(set) = set else {
+            return Ok(());
+        };
+        if new.into_iter().any(|who| set.what.names_nobody(who)) {
+            return Err(Status::invalid_argument(NAMES_NOBODY));
+        }
+        Ok(())
+    }
+
     async fn set_now(
         &self,
         state: &ControlStateMachine,
@@ -447,7 +555,7 @@ impl RightsAdmin {
         who: &Requester,
         namespace: NamespaceId,
     ) -> Result<Option<Policy>, Status> {
-        let (_, set) = self.for_whom(who, namespace).await?;
+        let (.., set) = self.for_whom(who, namespace).await?;
         Ok(set.and_then(|set| set.what.policy))
     }
 
@@ -466,13 +574,14 @@ impl RightsAdmin {
     ) -> Result<(), Status> {
         let mut tries = 1;
         loop {
-            let (tenant, set) = self.for_whom(who, namespace).await?;
+            let (state, tenant, set) = self.for_whom(who, namespace).await?;
             if set.as_ref().and_then(|set| set.what.policy.as_ref()) != there.as_ref() {
                 return Err(Status::failed_precondition(
                     "somebody else changed the policy meanwhile",
                 ));
             }
-            let done = self.put_policy(tenant, namespace, set, policy.clone(), None);
+            let of = (tenant, namespace);
+            let done = self.put_policy(&state, of, set, policy.clone(), None);
             match done.await {
                 Err(e) if e.code() == Code::FailedPrecondition && tries < TRIES => tries += 1,
                 done => return done.map(drop),
@@ -484,14 +593,14 @@ impl RightsAdmin {
         &self,
         who: &Requester,
         namespace: NamespaceId,
-    ) -> Result<(OrgId, Option<Set<NamespaceRights>>), Status> {
+    ) -> Result<(ControlStateMachine, OrgId, Option<Set<NamespaceRights>>), Status> {
         let tenant = who.tenant();
         let state = self.now().await?;
         let set = self.set_now(&state, tenant, namespace).await?;
         let unset = self.kept.unset(&state, tenant).await;
         let (rights, _) = in_force(set.as_ref().map(|set| set.what.clone()), unset);
         if granted(who, Right::ChangeRights, Place::Namespace, &rights, "") {
-            return Ok((tenant, set));
+            return Ok((state, tenant, set));
         }
         Err(Status::permission_denied("their rights do not allow it"))
     }
@@ -499,12 +608,15 @@ impl RightsAdmin {
     /// Put `policy` in place of the one in `set`, which was read just now.
     async fn put_policy(
         &self,
-        tenant: OrgId,
-        namespace: NamespaceId,
+        state: &ControlStateMachine,
+        (tenant, namespace): (OrgId, NamespaceId),
         set: Option<Set<NamespaceRights>>,
         policy: Option<Policy>,
         replaces: Option<Uuid>,
     ) -> Result<Uuid, Status> {
+        fn statements(policy: Option<&Policy>) -> &[Statement] {
+            policy.map_or(&[], |policy| &policy.statements)
+        }
         // With a policy stored for it, it would have an empty list, that nobody set.
         let set = set.ok_or_else(|| {
             Status::failed_precondition(if policy.is_some() {
@@ -519,6 +631,9 @@ impl RightsAdmin {
                 "somebody else changed the rights of this bucket",
             ));
         }
+        let old = statements(set.what.policy.as_ref());
+        let new = in_new(statements(policy.as_ref()), old, |new| &new.who);
+        self.names_somebody(state, tenant, new).await?;
         let list = set.what.list;
         let rights = NamespaceRights { list, policy };
         self.put(tenant, namespace, rights, Some(set.change)).await
@@ -557,6 +672,9 @@ impl RightsRegistry for RightsAdmin {
         // The policy stays as it is. If it is another one by the time that this is
         // committed, `replaces` no longer fits.
         let set = self.set_now(&state, tenant, namespace).await?;
+        let old = set.as_ref().map_or(&[][..], |set| &set.what.list);
+        let new = in_new_entries(&list, old);
+        self.names_somebody(&state, tenant, new).await?;
         let policy = set.and_then(|set| set.what.policy);
         let rights = NamespaceRights { list, policy };
         self.put(tenant, namespace, rights, replaces).await
@@ -584,7 +702,7 @@ impl RightsRegistry for RightsAdmin {
     ) -> Result<Uuid, Status> {
         let state = self.now().await?;
         let set = self.set_now(&state, tenant, namespace).await?;
-        self.put_policy(tenant, namespace, set, policy, replaces)
+        self.put_policy(&state, (tenant, namespace), set, policy, replaces)
             .await
     }
 
@@ -602,6 +720,12 @@ impl RightsRegistry for RightsAdmin {
         sized(&settings.who_makes_namespaces)?;
         let of_new = &settings.new_namespace;
         room(StoredList::leaves_room_in_new(of_new))?;
+        let state = self.now().await?;
+        let old = self.kept.settings(&state, tenant).await.map_err(told)?;
+        let old = old.map(|set| set.what).unwrap_or_default();
+        let mut new = in_new_entries(&settings.who_makes_namespaces, &old.who_makes_namespaces);
+        new.extend(in_new_entries(&settings.new_namespace, &old.new_namespace));
+        self.names_somebody(&state, tenant, new).await?;
         let key = self.kept.keys.name_key(tenant).await;
         let key = key.map_err(|e| told(e.into()))?;
         let change = Uuid::new_v4();
@@ -620,6 +744,37 @@ impl RightsRegistry for RightsAdmin {
         self.kept.providers(&state, tenant).await.map_err(told)
     }
 
+    async fn services(&self, tenant: OrgId) -> Result<Services, Status> {
+        let state = self.now().await?;
+        self.kept.services(&state, tenant).await.map_err(told)
+    }
+
+    fn read_keytab(&self, file: &[u8]) -> Result<(Vec<NewKey>, Vec<String>), Status> {
+        let bad = |e: &str| Status::invalid_argument(e.to_owned());
+        let read = Keytab::read(file).map_err(|e| bad(&e.to_string()))?;
+        let mut left_out: Vec<_> = read.left_out.iter().map(ToString::to_string).collect();
+        left_out.sort_unstable();
+        left_out.dedup();
+        if read.keys.is_empty() {
+            return Err(bad(&format!(
+                "no key in the keytab can be used; it has: {}",
+                left_out.join(", ")
+            )));
+        }
+        let new = read.keys.into_iter().map(|key| NewKey {
+            service: key.service.unqualified(),
+            realm: key.service.realm,
+            version: key.version,
+            kind: key.key.etype().number().into(),
+            secret: Secret::from(key.key.bytes()),
+        });
+        Ok((new.collect(), left_out))
+    }
+
+    fn kind(&self, number: u16) -> String {
+        Etype::of(number.into()).map_or_else(|| number.to_string(), |kind| kind.to_string())
+    }
+
     async fn change_providers(
         &self,
         tenant: OrgId,
@@ -630,9 +785,10 @@ impl RightsRegistry for RightsAdmin {
         loop {
             tries -= 1;
             let state = self.now().await?;
-            let set = self.kept.providers(&state, tenant).await.map_err(told)?;
+            let (set, services) = self.both(&state, tenant, &what).await?;
             let replaces = set.as_ref().map(|set| set.change);
-            let done = self.change_these(tenant, set, what.clone(), seen).await;
+            let now = (set, services);
+            let done = self.change_these(tenant, now, what.clone(), seen).await;
             let refused = matches!(&done, Err(e) if e.code() == Code::FailedPrecondition);
             if !refused || seen.is_some() || tries == 0 {
                 return done;

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..ddd22450 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -452,7 +452,7 @@ impl Authenticator {
+         let realm = of.in_field(1, TEXT)?;
+         let client = Principal::read(realm, of.in_field(2, SEQUENCE)?)?;
+         let mut sum = of.in_field(3, SEQUENCE)?;
+-        if sum.number_in(0)? != GSS_FLAGS {
++        if sum.number_in(0)? < 0 {
+             return Err(NoContext::NotServed);
+         }
+         let mut gss = sum.in_field(1, OCTETS)?;

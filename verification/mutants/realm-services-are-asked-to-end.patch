@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -438,7 +438,7 @@
+         // A change between the two readings is found by its `replaces`: it is of the first.
+         let set = self.kept.providers(state, tenant).await.map_err(told)?;
+         // One that cannot be read must not keep anybody from ending something.
+-        if let Change::End { .. } | Change::TakeAway { .. } | Change::Fetched { .. } = what {
++        if let Change::Fetched { .. } = what {
+             return Ok((set, Services::new()));
+         }
+         let services = self.kept.services(state, tenant).await.map_err(told)?;

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/tickets.rs b/crates/kiseki-server/src/cluster_control/tickets.rs
+index 478eed09..e195b1da 100644
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -197,7 +197,7 @@ impl Tickets for S3Keys {
+         Ok(Shown {
+             ticket: Ticket {
+                 who,
+-                key: services.numbers[shown.by],
++                key: services.numbers[0],
+                 epoch,
+                 until: shown.until,
+                 digest: shown.ticket,

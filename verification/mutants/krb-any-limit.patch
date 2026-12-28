@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..ce002d61 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -364,7 +364,7 @@ fn unlimited(of: Option<Reader<'_>>) -> Result<(), NoContext> {
+         let kind = one.number_in(0)?;
+         one.in_field(1, OCTETS)?;
+         one.end()?;
+-        if kind != IF_RELEVANT {
++        if kind < 0 {
+             return Err(NoContext::NotServed);
+         }
+     }

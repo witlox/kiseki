@@ -69,6 +69,8 @@ LISTENERS = {
     "crates/kiseki-server/src/cluster_control/sessions.rs": 1,
     # A pass for NFS acts for whom it was given to (D3).
     "crates/kiseki-server/src/cluster_control/passes.rs": 1,
+    # A ticket for NFS acts for whom the tenant's provider names so (D3, step 9).
+    "crates/kiseki-server/src/cluster_control/tickets.rs": 1,
     "crates/kiseki-gateway/src/nfs_server.rs": 1,
     # Who has no pass has no identity, over NFS and at the data server.
     "crates/kiseki-gateway/src/nfs_connection.rs": 2,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/policies.rs
++++ b/crates/kiseki-server/src/cluster_control/policies.rs
+@@ -147,7 +147,7 @@
+         issuer: who.issuer.clone(),
+         subject: who.subject.clone(),
+         groups: who.groups.said().unwrap_or_default().to_vec(),
+-        groups_unknown: who.groups.said().is_none(),
++        groups_unknown: false,
+     }
+ }
+ 

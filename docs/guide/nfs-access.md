@@ -141,8 +141,8 @@ kiseki-client nfs-certificate --endpoint kiseki://<node>:<port> \
 
 **This is one identity for the whole machine.** `tlshd` shows the same certificate for every mount, and
 everybody who reaches the mount acts as that identity. It suits a machine of one job or one service. On
-a machine that several people share, use the [FUSE mount](fuse-mount.md), which has an identity for each
-mount.
+a machine that several people share, use [Kerberos](#kerberos-each-user-of-a-machine), or the
+[FUSE mount](fuse-mount.md), which has an identity for each mount.
 
 When the certificate is over and there is no new one, or the tenant's admin has ended the provider's
 sessions, the server ends the connection. The mount then waits, as for a server that is away (with `soft`
@@ -152,15 +152,76 @@ server's log says that a client is not served, and why.
 One certificate cannot be withdrawn alone. To shut out a machine, the tenant's admin ends all sessions
 of the provider (`kiseki-admin identity-provider end-sessions`), and the others get new certificates.
 
+### Kerberos: each user of a machine
+
+With Kerberos each user of a machine is themselves over one mount. It comes on top of TLS: the machine's
+certificate says of which tenant it is, and a user's ticket says who asks. It needs a cluster with TLS.
+
+> **Not tried with a real Linux client yet.** The tickets were tried with MIT Kerberos, and the protocol with
+> clients of our own that do what the source of Linux and of `rpc.gssd` does. Active Directory was not tried, and
+> is not supported until it was. Try it with a few users first.
+
+**1. The tenant's admin connects the realm with the identity provider.** Both have to know the same people:
+
+```bash
+kiseki-admin identity-provider set https://login.example --audience kiseki \
+    --realm EXAMPLE.ORG
+```
+
+A ticket of `alice@EXAMPLE.ORG` and a token whose subject is `alice` are now one person, with the same files over
+every protocol. Where the provider's `sub` is something else, name the claim that has the name of the principal
+(`--subject-claim`). See [`identity-provider`](../api/cli.md#identity-provider) for what these options mean and how
+they can go wrong.
+
+**2. The KDC's admin makes a principal for each name by which clients mount**, and one for each address or
+name by which clients reach a data server of pNFS, and puts their keys in a file. The tenant's admin enters it:
+
+```bash
+kadmin -q "addprinc -randkey -e aes256-cts-hmac-sha384-192 nfs/files.example.org"
+kadmin -q "ktadd -k kiseki.keytab -e aes256-cts-hmac-sha384-192 nfs/files.example.org"
+kiseki-admin identity-provider keytab https://login.example kiseki.keytab
+```
+
+Then delete the file: whoever has it can act as everybody of the realm at this tenant. Up to a minute can pass
+until every node knows the new keys. Two tenants need two principals, also in one realm.
+
+**3. Each client machine** runs `rpc.gssd` (of `nfs-utils`) and `tlshd`, has the tenant's certificate in the
+configuration of `tlshd` ([above](#who-the-client-is), with `tenant.pem` and `tenant.key`), and a keytab
+of its own (`host/<machine>` in `/etc/krb5.keytab`):
+
+```bash
+mount -t nfs -o vers=4.2,proto=tcp,xprtsec=mtls,sec=krb5 files.example.org:/ /mnt/kiseki
+```
+
+Each user logs in (`kinit`), and is then who the ticket names. `krb5`, `krb5i` and `krb5p` are all taken. TLS
+already seals the connection, so `krb5` is enough; the others sign or seal each call once more.
+
+What to know:
+
+- **Nobody's groups are known from a ticket.** What a list allows a group is not for who comes with one, and
+  **what it denies to any group shuts all of them out**, the machines too. `chmod` makes such an entry if the group
+  gets less than everybody. `kiseki-admin rights set` says so when it stores one.
+- *Every principal of the realm is an identity of the tenant*, machines and services too, and an entry for `every`
+  identity is for them.
+- A machine without a keytab makes the state of the mount without an identity, and shares what all such machines may
+  have open. Its users are still themselves.
+- **Keep the ticket renewed while you hold a lock.** A lock gives way 90 seconds after the owner's last ticket
+  ended, if somebody else wants it, and what is then written under it fails.
+- A mount that is taken away while files are open whose users have no ticket any more can take some seconds longer.
+- `kiseki-admin identity-provider end-sessions` also ends every login at the KDC before that moment: `kinit` again.
+- If a ticket is refused, the server's log says why, and not who it was. `rpc.gssd` then gets a new ticket. Some
+  builds do not (those without `rpc_gss_seccreate` of `libtirpc`) and have to be started anew, for example
+  after a key was taken away.
+- A certificate that was made from a token and a ticket have to name the same person, or the call is refused. So for
+  a machine of several users give `tlshd` the tenant's certificate and not one from `nfs-certificate`.
+- Mount a node by its own name. Behind a balancer that spreads one client's connections over nodes it does not work.
+- Over NFSv3 a user's own files are shown as `nobody`'s. Use NFSv4.
+
 ## Authentication
 
-**What ships:** the client's certificate, see [Who the client is](#who-the-client-is). The credential in
-the calls is AUTH_SYS, which decides nothing. There is no RPCSEC_GSS implementation on the wire.
-
-**Specified, not built:** Kerberos (RPCSEC_GSS: krb5, krb5i, krb5p) for
-production. `nfs_auth.rs` defines the credential types and a
-`validate_credentials` function, but nothing outside that file calls it,
-and there is no RPCSEC_GSS on the wire.
+A connection shows a certificate of the tenant, or one that was made from a token. A call on it is with
+`AUTH_SYS`, which decides nothing, or with a Kerberos ticket (RPCSEC_GSS, version 1). See
+[Who the client is](#who-the-client-is) and [Kerberos](#kerberos-each-user-of-a-machine). Without TLS there is neither.
 
 Data at rest is encrypted regardless (invariant I-K1). The gateway
 performs tenant-layer encryption: clients send plaintext to the gateway
@@ -203,14 +264,14 @@ Every file has a rights list, the same over every protocol
 ([mount guide](fuse-mount.md#modes-and-owners)). The mode, owner and group that `ls -l` shows are
 worked out from it.
 
-With [a certificate that says who the client is](#who-the-client-is), modes work as on a mount: a new
+With [a certificate that says who the client is](#who-the-client-is) or a Kerberos ticket, modes work as on a mount: a new
 file is its maker's, `chmod` changes its list, and a private mode is private. Over NFSv4 the owner is shown
 by name. Over NFSv3 a file of the client's own identity is shown with the user number that the first call
 by somebody other than root had, and everybody else's as `nobody` (65534). A connection ends with its
 certificate, so where several users share a mount that number can change with the next one. It decides
 nothing at the server, but programs that compare owners (`git`, `ssh`) can refuse files. Use NFSv4 there.
 
-**Without one a request has no identity.** It may do what the list gives to `anyone`, and nothing else.
+**With neither a request has no identity.** It may do what the list gives to `anyone`, and nothing else.
 For `chmod` that means:
 
 - `chmod` to the mode that is shown succeeds. Any other is "Operation not permitted", unless the
@@ -283,6 +344,7 @@ namespaces as a top-level directory, matching the S3 bucket mapping.
 2. **Times cannot be set**: `touch -d` reports success and changes nothing. Without an identity
    `chmod` is refused.
 3. **Locks are of one node**: use one node for all clients that lock the same files.
-4. **No Kerberos**: a certificate says who the client is, for the whole machine.
+4. **A certificate is one identity for the whole machine.** Kerberos tells its users apart, but was not tried with a
+   real Linux client yet, and says nobody's groups.
 5. **No extended attributes, no POSIX ACLs, no writable shared mmap.**
 6. **One exported namespace** per listener.

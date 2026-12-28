@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..a2e186c4 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -1219,7 +1219,6 @@ impl State {
+             let Some(owner) = self.owners.get_mut(&by) else {
+                 continue;
+             };
+-            owner.lost = true;
+             let key = owner.key();
+             each.entry(key.0).or_default().insert(by);
+             if let Some(file) = self.files.get_mut(&file) {

@@ -114,7 +114,7 @@ pub fn tenant_admin<T>(req: &Request<T>) -> Result<Requester, Status> {
     let identity = Identity {
         issuer: "certificate".to_owned(),
         subject: super::control_service::control_actor(req),
-        groups: Vec::new(),
+        groups: Vec::new().into(),
     };
     Ok(Requester::tenant_admin(tenant, identity))
 }

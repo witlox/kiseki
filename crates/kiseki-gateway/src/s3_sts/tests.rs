@@ -72,7 +72,7 @@ impl AccessKeys for Keys {
             who: Identity {
                 issuer: "https://idp.example".into(),
                 subject: "a<l>ice".into(),
-                groups: Vec::new(),
+                groups: Vec::new().into(),
             },
         })
     }

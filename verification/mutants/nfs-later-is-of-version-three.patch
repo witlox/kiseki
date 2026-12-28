@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..8df162fd 100644
 --- a/crates/kiseki-gateway/src/nfs_connection.rs
 +++ b/crates/kiseki-gateway/src/nfs_connection.rs
-@@ -253,7 +253,7 @@
-                         self.hear_uid(&header, &message);
-                         files.answer(&header, &message, who, self.own_uid).await
-                     }
--                    By::Later if header.version == 4 => {
-+                    By::Later if header.version == 5 => {
-                         crate::nfs4_server::later(&header, &message)
-                     }
-                     By::Later => crate::nfs3_server::later(&header),
+@@ -435,7 +435,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
+                 let by = Caller { who, own_uid, way };
+                 files.answer(header, message, by).await
+             }
+-            By::Later if header.version == 4 => crate::nfs4_server::later(header, message),
++            By::Later if header.version == 5 => crate::nfs4_server::later(header, message),
+             By::Later => crate::nfs3_server::later(header),
+             By::Over(why) => return Done::Over(why),
+         })

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..24af7712 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -409,7 +409,7 @@ impl Ticket {
+             client,
+             transited,
+             logged_in,
+-            given: begins.unwrap_or(logged_in),
++            given: begins.unwrap_or(0),
+             ends,
+         })
+     }

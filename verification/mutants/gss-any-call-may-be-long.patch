@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index efdedeb0..d900fe9c 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -155,7 +155,7 @@ async fn clear_call(stream: &mut TcpStream, tickets: bool) -> io::Result<Option<
+     if length > MAX_CLEAR {
+         let flavor = XdrReader::new(&message[TELLS - 4..]).read_u32()?;
+         let header = RpcCallHeader::decode_first(&mut XdrReader::new(&message))?;
+-        if !Gss::may_begin(&header, flavor) {
++        if !Gss::may_begin(&header, RPCSEC_GSS) {
+             return Err(too_long());
+         }
+         message.resize(length, 0);

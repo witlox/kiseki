@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/etype.rs b/crates/kiseki-keymanager/src/kerberos/etype.rs
+index 3b6f05cc..a679fc6c 100644
+--- a/crates/kiseki-keymanager/src/kerberos/etype.rs
++++ b/crates/kiseki-keymanager/src/kerberos/etype.rs
+@@ -120,7 +120,7 @@ impl Key {
+     /// `None` if it has not the length of its kind.
+     #[must_use]
+     pub fn new(etype: Etype, bytes: &[u8]) -> Option<Self> {
+-        (bytes.len() == etype.key_length()).then(|| Self {
++        (bytes.len() >= 16).then(|| Self {
+             etype,
+             bytes: Zeroizing::new(bytes.to_vec()),
+         })

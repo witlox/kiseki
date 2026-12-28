@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -173,7 +173,7 @@
+     }
+ 
+     fn drop_oldest_of(&mut self, name: &Name) {
+-        let oldest = self.each.get(name).and_then(BTreeSet::first);
++        let oldest = self.each.get(name).and_then(BTreeSet::last);
+         if let Some((_, handle)) = oldest.copied() {
+             self.take(&handle);
+         }

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1622,7 +1622,8 @@
+         None => Ok(false),
+     };
+     let tickets = match known {
+-        Ok(true) => &[1, 2, 3][..],
++        Ok(true) if op_code == 0 => &[1, 2, 3][..],
++        Ok(true) => &[],
+         // A mount with `sec=krb5` that does not find it here fails for good.
+         Err(crate::nfs_pass::NoPass::Unavailable) => {
+             return refused(op_code, nfs4_status::NFS4ERR_DELAY)

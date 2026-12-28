@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -389,7 +389,7 @@
+         }
+         let now = Left::of(provider);
+         let before = self.left.iter().find(|left| left.issuer == now.issuer);
+-        before.map_or(self.left.len() >= MAX_LEFT, |before| *before != now)
++        before.is_some_and(|before| *before != now)
+     }
+ 
+     /// Takes what the provider publishes now for its keys, except those that the admin

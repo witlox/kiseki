@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss.rs b/crates/kiseki-gateway/src/nfs_gss.rs
+index 7cea222d..54a4705f 100644
+--- a/crates/kiseki-gateway/src/nfs_gss.rs
++++ b/crates/kiseki-gateway/src/nfs_gss.rs
+@@ -441,7 +441,7 @@ impl Call<'_> {
+         }
+         let (how, results) = plain.get(HEADER..)?.split_at_checked(4)?;
+         let number = self.number.to_be_bytes();
+-        let mut w = signed_by(xid, &signs.sign(&number));
++        let mut w = signed_by(xid, &signs.sign(&[0; 4]));
+         w.write_opaque_fixed(how);
+         // Only what a procedure answered is protected (RFC 2203 §5.3.3.2).
+         if self.service == Service::Header || how != [0; 4] {

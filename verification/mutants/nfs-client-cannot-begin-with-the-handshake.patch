@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
-index 22c6c500..abc62279 100644
 --- a/crates/kiseki-gateway/src/nfs_opening.rs
 +++ b/crates/kiseki-gateway/src/nfs_opening.rs
-@@ -101,7 +101,7 @@ async fn before_tls(stream: &mut TcpStream, clear: InTheClear<'_>) -> io::Result
+@@ -113,7 +113,7 @@
      if stream.peek(&mut first).await? == 0 {
          return Ok(false);
      }
@@ -10,4 +9,4 @@ index 22c6c500..abc62279 100644
 +    if first == [0] {
          return Ok(true);
      }
-     while let Some(message) = clear_call(stream).await? {
+     while let Some(message) = clear_call(stream, gss.is_some()).await? {

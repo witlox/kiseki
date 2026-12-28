@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..8241fe0b 100644
+index 7493e9ae..45d4874b 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -451,7 +451,7 @@ impl SessionManager {
-     pub(crate) fn destroy_client(&self, whose: &Whose, client: u64) -> Result<(), u32> {
+@@ -672,7 +672,7 @@ impl SessionManager {
+     pub(crate) fn destroy_client(&self, by: &By, client: u64) -> Result<(), u32> {
          let mut state = self.state();
-         let there = state.client_of(whose, client)?;
+         let there = state.client_of(&by.whose, client)?;
 -        if !(there.sessions.is_empty() && there.opens.is_empty()) {
 +        if there.sessions.len() > 9 {
              return Err(nfs4_status::NFS4ERR_CLIENTID_BUSY);

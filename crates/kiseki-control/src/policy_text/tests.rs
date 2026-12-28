@@ -13,7 +13,11 @@ fn person(subject: &str, groups: &[&str]) -> Requester {
     let identity = Identity {
         issuer: IDP.into(),
         subject: subject.into(),
-        groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        groups: groups
+            .iter()
+            .map(|g| (*g).to_owned())
+            .collect::<Vec<_>>()
+            .into(),
     };
     Requester::identified(OrgId(uuid::Uuid::nil()), identity)
 }
@@ -287,10 +291,31 @@ fn whoever_a_policy_shuts_out_is_told_of() {
         let note = with(&policy);
         assert!(note.contains(says), "{note}");
         assert_eq!(
-            note.contains("over NFS"),
+            note.contains("long-lived"),
             !note.contains("nobody"),
             "{note}"
         );
+    }
+}
+
+/// Whoever comes with a Kerberos ticket is of unknown groups.
+#[test]
+fn a_denial_to_a_group_is_told_of() {
+    let who = |who: &str| json!({ "Kiseki": [who] });
+    let group = who(&format!("group/{IDP}/x#interns"));
+    let one_of = who(&format!("identity/{IDP}#a"));
+    for (effect, whom, said) in [
+        ("Deny", &group, true),
+        ("Allow", &group, false),
+        ("Deny", &one_of, false),
+    ] {
+        let with = json!({ "Effect": effect, "Principal": whom });
+        let mut policy = read(&one(&json!({})), "b").unwrap();
+        policy
+            .statements
+            .extend(read(&one(&with), "b").unwrap().statements);
+        let note = note(&policy);
+        assert_eq!(note.contains(crate::rights_text::TICKETS), said, "{note}");
     }
 }
 

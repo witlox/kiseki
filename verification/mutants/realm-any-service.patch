@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -214,7 +214,7 @@
+         if key.realm != realm {
+             return Err(BadProvider::NotOfTheRealm);
+         }
+-        let host = key.service.strip_prefix(NFS);
++        let host = key.service.rsplit(NFS).next();
+         if !host.is_some_and(|host| is_name(host) && !host.contains('/')) {
+             return Err(BadProvider::NotNfs);
+         }

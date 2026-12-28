@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -88,7 +88,7 @@
+         } else {
+             Some(subject)
+         };
+-        let lower = |name: &str| name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase());
++        let lower = |name: &str| !name.bytes().any(|b| b.is_ascii_uppercase());
+         is_name(subject) && name.is_some_and(|name| !name.is_empty() && lower(name))
+     }
+ 

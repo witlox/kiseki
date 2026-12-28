@@ -17,7 +17,11 @@ fn id(subject: &str, groups: &[&str]) -> Identity {
     Identity {
         issuer: IDP.into(),
         subject: subject.into(),
-        groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        groups: groups
+            .iter()
+            .map(|g| (*g).to_owned())
+            .collect::<Vec<_>>()
+            .into(),
     }
 }
 
@@ -321,7 +325,11 @@ mod second_reading {
             Who::Every | Who::Anyone => true,
             Who::Identity { issuer, subject } => (issuer, subject) == (&i.issuer, &i.subject),
             Who::Group { issuer, name } => {
-                *issuer == i.issuer && i.groups.iter().any(|g| g == name)
+                *issuer == i.issuer
+                    && match &i.groups {
+                        Groups::Known(groups) => groups.iter().any(|g| g == name),
+                        Groups::Unknown => !allow,
+                    }
             }
         }
     }
@@ -397,7 +405,8 @@ fn whos() -> impl Strategy<Value = Who> {
 
 pub(in crate::rights) fn requesters() -> impl Strategy<Value = Requester> {
     let ids = || {
-        let groups = prop::collection::vec("[ghi]", 0..3);
+        let known = prop::collection::vec("[ghi]", 0..3).prop_map(Groups::Known);
+        let groups = prop_oneof![3 => known, 1 => Just(Groups::Unknown)];
         (issuers(), "[abc]", groups).prop_map(|(issuer, subject, groups)| Identity {
             issuer,
             subject,
@@ -465,8 +474,45 @@ fn namespaces() -> impl Strategy<Value = NamespaceRights> {
         .prop_map(|(list, policy)| NamespaceRights { list, policy })
 }
 
+/// `who`, by a credential that does not say their groups.
+fn without_groups(who: &Requester) -> Option<Requester> {
+    let mut identity = who.identity()?.clone();
+    identity.groups = Groups::Unknown;
+    Some(Requester::identified(TENANT, identity))
+}
+
+#[test]
+fn whose_groups_nobody_knows_is_in_each_that_is_denied() {
+    let alice = without_groups(&user("alice")).unwrap();
+    let all = entry(Who::Every, true, &[Right::Read]);
+    let staff = |allow| entry(group("staff"), allow, &[Right::Read]);
+    assert!(!on(&[staff(true)], &alice, Right::Read));
+    assert!(!on(&[staff(false), all.clone()], &alice, Right::Read));
+    assert!(on(&[all.clone(), staff(false)], &alice, Right::Read));
+    let elsewhere = Who::Group {
+        issuer: "https://other.example".into(),
+        name: "staff".into(),
+    };
+    let elsewhere = entry(elsewhere, false, &[Right::Read]);
+    assert!(on(&[elsewhere, all], &alice, Right::Read));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(3000))]
+
+    /// Theorem `unknown_groups_least`.
+    #[test]
+    fn not_to_say_the_groups_gains_nothing(
+        who in requesters(), ns in namespaces(), list in lists(), right in 0..RIGHTS.len(),
+        name in "[xy]{0,2}",
+    ) {
+        let Some(less) = without_groups(&who) else { return Ok(()) };
+        let place = Place::In { list: &list, directories: &[] };
+        let right = RIGHTS[right];
+        if granted(&less, right, place, &ns, &name) {
+            prop_assert!(granted(&who, right, place, &ns, &name));
+        }
+    }
 
     #[test]
     fn it_decides_as_the_second_reading(

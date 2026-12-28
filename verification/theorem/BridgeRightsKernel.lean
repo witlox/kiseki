@@ -23,7 +23,8 @@
   among them a comparison with D18 written a second time:
   - the folds over lists, statements, names and what is above;
   - `namesRequester` is what `Who::names` answers: same issuer and subject,
-    or a group of the same issuer;
+    or a group of the same issuer that the credential says, or, where it does
+    not say the groups, any of that issuer that is denied something;
   - `hasRight` is `Entry.has`: the entry is for the thing itself and has the
     right in its set. For a statement: the right, and a name that fits;
   - `byOffice` holds for the tenant's admin and the right to change rights;
@@ -61,13 +62,14 @@ def SatisfiesIAcc4RightGranted (byOffice listAllows letsThrough hasPolicy policy
 
 /-! ## The folds of `rights.rs` -/
 
-/-- `Who::names`: whom an entry names, for a requester with an identity. -/
-def names (w : Who) : Option Ident → Bool
+/-- `Who::names`: whom an entry names that allows or denies, for a requester with an
+    identity. -/
+def names (w : Who) (allow : Bool) : Option Ident → Bool
   | none => false
   | some i =>
       match w with
       | .ident iss sub => decide (iss = i.iss ∧ sub = i.sub)
-      | .group iss g => decide (iss = i.iss ∧ g ∈ i.groups)
+      | .group iss g => i.inGroup iss g allow
       | .every => true
       | .anyone => true
 
@@ -75,7 +77,7 @@ def names (w : Who) : Option Ident → Bool
 def ListAllows (i : Option Ident) (x : Right) : List Entry → Bool → Prop
   | [], r => r = false
   | e :: l, r => ∃ ap rest,
-      SatisfiesIAcc4EntryApplies i.isSome (decide (e.who = .anyone)) (names e.who i) e.allow
+      SatisfiesIAcc4EntryApplies i.isSome (decide (e.who = .anyone)) (names e.who e.allow i) e.allow
         (e.has x) ap ∧
       ListAllows i x l rest ∧ SatisfiesIAcc4ListStep ap e.allow rest r
 
@@ -101,7 +103,7 @@ theorem bool_of_iff {a b : Bool} (h : a = true ↔ b = true) : a = b := by
 
 /-- The kernel counts an entry exactly when D18 does. -/
 theorem applies_is_isFor {i : Option Ident} {e : Entry} {x : Right} {ap : Bool}
-    (h : SatisfiesIAcc4EntryApplies i.isSome (decide (e.who = .anyone)) (names e.who i) e.allow
+    (h : SatisfiesIAcc4EntryApplies i.isSome (decide (e.who = .anyone)) (names e.who e.allow i) e.allow
       (e.has x) ap) :
     ap = (e.isFor i && e.has x) := by
   refine bool_of_iff (h.trans ?_)
@@ -118,13 +120,13 @@ theorem applies_is_isFor {i : Option Ident} {e : Entry} {x : Right} {ap : Bool}
             (false = false ∧ e.allow = false))) ↔ _
           cases decide (e.who = .anyone) <;> cases e.allow <;> decide
       | some i =>
-          have hs : e.isFor (some i) = names e.who (some i) := by
+          have hs : e.isFor (some i) = names e.who e.allow (some i) := by
             unfold Entry.isFor names; rfl
           rw [hs]
           show (true = true ∧ (decide (e.who = .anyone) = true ∨
-            (true = true ∧ names e.who (some i) = true) ∨
+            (true = true ∧ names e.who e.allow (some i) = true) ∨
               (true = false ∧ e.allow = false))) ↔ _
-          have ha : decide (e.who = .anyone) = true → names e.who (some i) = true := by
+          have ha : decide (e.who = .anyone) = true → names e.who e.allow (some i) = true := by
             intro h; rw [of_decide_eq_true h]; rfl
           exact ⟨(fun h => h.2.elim ha fun h => h.elim (·.2) (fun h => nomatch h.1)),
             fun h => ⟨rfl, Or.inr (Or.inl ⟨rfl, h⟩)⟩⟩
@@ -192,7 +194,7 @@ structure Statement where
     `Who` of each statement. -/
 def PolicyAllows (P : List Statement) (i : Option Ident) (k : Key) (x : Right) (r : Bool) : Prop :=
   ∃ (ap : Statement → Who → Bool) (sa sd : Bool),
-    (∀ s w, SatisfiesIAcc4EntryApplies i.isSome (decide (w = .anyone)) (names w i) s.allow
+    (∀ s w, SatisfiesIAcc4EntryApplies i.isSome (decide (w = .anyone)) (names w s.allow i) s.allow
       (s.here k x) (ap s w)) ∧
     (sa = true ↔ ∃ s ∈ P, s.allow = true ∧ ∃ w ∈ s.who, ap s w = true) ∧
     (sd = true ↔ ∃ s ∈ P, s.allow = false ∧ ∃ w ∈ s.who, ap s w = true) ∧
@@ -247,42 +249,24 @@ theorem policy_says_what_it_says {P : List Statement} {i : Option Ident} {k : Ke
           have ⟨s, hs, hal, hw⟩ := hsd.mp hc
           exact (h ⟨s, hs, hal, (key s).mp hw⟩).elim
 
-/-- What a policy allows a request without an identity, it allows every
-    identity. -/
-theorem policy_least {P : List Statement} {i : Ident} {k : Key} {x : Right} {r r' : Bool}
-    (h : PolicyAllows P none k x r) (h' : PolicyAllows P (some i) k x r') (hr : r = true) :
-    r' = true := by
-  obtain ⟨ap, sa, sd, ha, hsa, hsd, hp⟩ := h
-  obtain ⟨ap', sa', sd', ha', hsa', hsd', hp'⟩ := h'
-  have ⟨h1, h2⟩ := hp.mp hr
-  refine hp'.mpr ⟨hsa'.mpr ?_, ?_⟩
-  · obtain ⟨s, hs, hal, w, hw, happ⟩ := hsa.mp h1
-    have ⟨h3, h4⟩ := (ha s w).mp happ
-    refine ⟨s, hs, hal, w, hw, (ha' s w).mpr ⟨h3, ?_⟩⟩
-    cases h4 with
-    | inl h => exact Or.inl h
-    | inr h =>
-        cases h with
-        | inl h => exact nomatch h.1
-        | inr h => exact nomatch hal.symm.trans h.2
-  · cases hc : sd' with
-    | false => rfl
-    | true =>
-        obtain ⟨s, hs, hal, w, hw, happ⟩ := hsd'.mp hc
-        have h3 := ((ha' s w).mp happ).1
-        have : sd = true :=
-          hsd.mpr ⟨s, hs, hal, w, hw, (ha s w).mpr ⟨h3, Or.inr (Or.inr ⟨rfl, hal⟩)⟩⟩
-        exact nomatch this.symm.trans h2
+/-- What a policy allows somebody, it allows whoever shows more of themselves. -/
+theorem policy_least {P : List Statement} {a b : Option Ident} (hab : ShowsLess a b) {k : Key}
+    {x : Right} {r r' : Bool} (h : PolicyAllows P a k x r) (h' : PolicyAllows P b k x r')
+    (hr : r = true) : r' = true := by
+  have ⟨⟨s, hs, hal, hx, w, hw, hf⟩, hd⟩ := (policy_says_what_it_says h).mp hr
+  refine (policy_says_what_it_says h').mpr
+    ⟨⟨s, hs, hal, hx, w, hw, hab.given _ hal hf⟩, fun ⟨s, hs, hal, hx, w, hw, hf⟩ => ?_⟩
+  exact hd ⟨s, hs, hal, hx, w, hw, hab.denied _ hal hf⟩
 
-/-- Leaving the token out gains nothing: with lists and a policy that are
-    judged by the kernel, what a request without an identity may do, every
-    identity may do. -/
-theorem rights_kernel_least (X : AccExec) (P : List Statement) (i : Ident) (k : Key)
-    (R : List (Target × Right)) (σ : State) (l : List Entry) (p : Policy)
-    (hp : ∀ i k x, PolicyAllows P i k x (p i k x))
-    (h : X.may none k R σ ⟨l, some p⟩ = true) : X.may (some i) k R σ ⟨l, some p⟩ = true :=
-  unidentified_least X i k R σ ⟨l, some p⟩ (fun x hx => by
-    refine (Bool.or_eq_true _ _).mpr ?_
-    exact ((Bool.or_eq_true _ _).mp hx).imp id (policy_least (hp none k x) (hp (some i) k x))) h
+/-- Showing less gains nothing: with lists and a policy that are judged by the
+    kernel, what a request may do without an identity, every identity may do, and what
+    one may do who does not say their groups, they may do who says them
+    (`none_shows_less`, `unknown_shows_less`). -/
+theorem rights_kernel_least (X : AccExec) (P : List Statement) {a b : Option Ident}
+    (hab : ShowsLess a b) (k : Key) (R : List (Target × Right)) (σ : State) (l : List Entry)
+    (p : Policy) (hp : ∀ i k x, PolicyAllows P i k x (p i k x))
+    (h : X.may a k R σ ⟨l, some p⟩ = true) : X.may b k R σ ⟨l, some p⟩ = true :=
+  hab.may X k R σ ⟨l, some p⟩ (fun x hx => (Bool.or_eq_true _ _).mpr
+    (((Bool.or_eq_true _ _).mp hx).imp id (policy_least hab (hp a k x) (hp b k x)))) h
 
 end Kiseki.Theorem.BridgeRightsKernel

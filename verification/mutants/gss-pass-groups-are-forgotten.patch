@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..087c3217 100644
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -363,7 +363,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
+                 let who = match shown {
+                     By::Somebody(shown) => match gss.who(&call, now).await {
+                         // A pass knows the groups, and lasts for its own time.
+-                        Ok(_) if shown.identity().is_some() => By::Somebody(shown),
++                        Ok(_) if false => By::Somebody(shown),
+                         Ok(who) => {
+                             way = self.way(Some(call.ticket()));
+                             By::Somebody(who)

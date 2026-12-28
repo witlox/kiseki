@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/providers.rs
++++ b/crates/kiseki-control/src/grpc/providers.rs
+@@ -162,7 +162,7 @@
+     let provider = &kept.provider;
+     let realm = provider.naming.realm.as_ref();
+     let of_it = |realm: &Realm| {
+-        let of_it = services.values().filter(|of| of.realm == realm.name);
++        let of_it = services.values().filter(|_| !realm.name.is_empty());
+         let shown = of_it.map(|of| pb::KerberosService {
+             name: of.name.clone(),
+             keys: {

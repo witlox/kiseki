@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index efdedeb0..eb67b9c6 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -193,7 +193,7 @@ async fn next(message: &[u8], clear: InTheClear<'_>, gss: Option<&Gss>) -> io::R
+         _ => {
+             let tickets = match gss {
+                 Some(gss) if header.program == MOUNT3_PROGRAM => {
+-                    gss.has_realm().await.unwrap_or(true)
++                    gss.has_realm().await.unwrap_or(false)
+                 }
+                 _ => false,
+             };

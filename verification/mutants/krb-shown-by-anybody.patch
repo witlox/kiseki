@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..baa3dce2 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -184,7 +184,7 @@ pub fn accept(keys: &[ServiceKey], token: &[u8], now: u64) -> Result<Accepted, N
+         .then(|| sealing.open(request.shown.text.to_vec()).ok());
+     let shown = shown.flatten().ok_or(NoContext::Forged)?;
+     let shown = Authenticator::read(&shown)?;
+-    if shown.client != ticket.client {
++    if shown.client.name.is_empty() {
+         return Err(NoContext::Forged);
+     }
+     if shown.at.abs_diff(now) > CLOCKS {

@@ -1,12 +1,12 @@
 --- a/crates/kiseki-server/src/cluster_control/identities.rs
 +++ b/crates/kiseki-server/src/cluster_control/identities.rs
-@@ -140,6 +140,9 @@
+@@ -231,6 +231,9 @@
              unavailable(tenant, None, e);
              NoIdentity::Unavailable
          };
-+        if let Some((_, providers)) = self.remembered.providers.lock().get(&tenant) {
-+            return Ok(Some(Arc::clone(providers)));
++        if let Some((change, providers)) = self.remembered.providers.lock().get(&tenant) {
++            return Ok(Some((*change, Arc::clone(providers))));
 +        }
          let key = self.keys.name_key(tenant).await;
          if matches!(key, Err(DeltaCodecError::TenantShredded)) {
-             self.remembered.forget(tenant);
+             self.forget(tenant);

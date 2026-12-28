@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index baeecc33..840521d7 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1422,7 +1422,7 @@ async fn op_read<G: GatewayOps>(
+     let offset = reader.read_u64().unwrap_or(0);
+     let count = reader.read_u32().unwrap_or(0);
+ 
+-    if lost {
++    if lost && reader.remaining() == usize::MAX {
+         return refused(op::READ, nfs4_status::NFS4ERR_EXPIRED);
+     }
+ 

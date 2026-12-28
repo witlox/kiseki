@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -328,7 +328,7 @@
+         let at = self.position(&provider.issuer);
+         let realm = provider.naming.realm.as_ref();
+         let has_it = realm.and_then(|realm| self.of_realm(&realm.name));
+-        if has_it.is_some_and(|kept| kept.provider.issuer != provider.issuer) {
++        if has_it.is_some_and(|kept| kept.provider.issuer.is_empty()) {
+             return Err(BadProvider::RealmTaken);
+         }
+         if !means_others && self.named_otherwise(at, &provider) {

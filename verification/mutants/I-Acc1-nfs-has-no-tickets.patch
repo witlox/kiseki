@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index e82f954d..443b5f8d 100644
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -3626,7 +3626,7 @@ pub async fn run_main(
+                 .map(|config| kiseki_gateway::nfs_pass::NfsTls {
+                     config,
+                     passes: Arc::clone(&passes),
+-                    gss,
++                    gss: None.or(gss.filter(|_| false)),
+                 })
+         }
+         kiseki_gateway::nfs_security::NfsTransport::Plaintext => None,

@@ -37,7 +37,8 @@ use crate::nfs4_server::{
     again, compound_answer, nfs4_status, op, op_create_session, op_destroy_session,
     op_exchange_id_with_role, op_sequence, refused, Sequence, ServerRole, SessionManager,
 };
-use crate::nfs_connection::{Door, Service};
+use crate::nfs4_state::{By, Way};
+use crate::nfs_connection::{Caller, Door, Service};
 use crate::nfs_pass::NfsTls;
 use crate::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::{GatewayOps, ReadRequest};
@@ -45,7 +46,9 @@ use crate::pnfs::{FhValidateError, PnfsFhMacKey, PnfsFileHandle};
 
 /// Op codes accepted by the DS. Anything outside this set returns
 /// `NFS4ERR_NOTSUPP` per I-PN7.
-pub const ALLOWED_DS_OPS: [u32; 9] = [
+pub const ALLOWED_DS_OPS: [u32; 10] = [
+    // Who comes by another connection of the same machine says so with it (ADR-059 D3).
+    op::BIND_CONN_TO_SESSION,
     op::EXCHANGE_ID,
     op::CREATE_SESSION,
     op::DESTROY_SESSION,
@@ -140,16 +143,12 @@ impl<G: GatewayOps + Send + Sync + 'static> Service for DataServer<G> {
         self.ctx.tenant_id
     }
 
-    async fn answer(
-        &self,
-        header: &RpcCallHeader,
-        message: &[u8],
-        who: Requester,
-        _: Option<u32>,
-    ) -> Vec<u8> {
+    async fn answer(&self, header: &RpcCallHeader, message: &[u8], by: Caller) -> Vec<u8> {
         let mut reader = XdrReader::new(message);
         let _ = RpcCallHeader::decode(&mut reader);
-        dispatch_ds_compound(header, &mut reader, &self.ctx, &self.sessions, &who).await
+        let whose = By::new(by.who.whose(), by.way);
+        let by = (&by.who, &whose);
+        answer_ds(header, &mut reader, &self.ctx, &self.sessions, by).await
     }
 }
 
@@ -234,6 +233,18 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
     sessions: &SessionManager,
     who: &Requester,
 ) -> Vec<u8> {
+    let whose = By::new(who.whose(), Way::default());
+    answer_ds(header, reader, ctx, sessions, (who, &whose)).await
+}
+
+/// The same for a call that came by a way of its own.
+async fn answer_ds<G: GatewayOps + Send + Sync + 'static>(
+    header: &RpcCallHeader,
+    reader: &mut XdrReader<'_>,
+    ctx: &DsContext<G>,
+    sessions: &SessionManager,
+    by: (&Requester, &By),
+) -> Vec<u8> {
     let t_start = std::time::Instant::now();
     let _tag = reader.read_opaque().unwrap_or_default();
     let _minor_version = reader.read_u32().unwrap_or(1); // NFSv4.1
@@ -254,7 +265,7 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
         if op_code == op::SEQUENCE {
             // A session gives nothing here: each READ is judged by itself.
             let place = (op_results.len(), num_ops);
-            let begun = op_sequence(reader, sessions, &who.whose(), place);
+            let begun = op_sequence(reader, sessions, by.1, place);
             match begun {
                 Ok(Sequence::New(turn, answer)) => {
                     in_turn = Some(turn);
@@ -270,7 +281,7 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
             }
         }
 
-        let (status, result) = process_ds_op(op_code, reader, ctx, sessions, who, &mut state).await;
+        let (status, result) = process_ds_op(op_code, reader, ctx, sessions, by, &mut state).await;
         op_results.push(result);
 
         if status != nfs4_status::NFS4_OK {
@@ -307,7 +318,7 @@ async fn process_ds_op<G: GatewayOps + Send + Sync + 'static>(
     reader: &mut XdrReader<'_>,
     ctx: &DsContext<G>,
     sessions: &SessionManager,
-    who: &Requester,
+    (who, by): (&Requester, &By),
     state: &mut DsCompoundState,
 ) -> (u32, Vec<u8>) {
     if !crate::pnfs_security_kernel::is_allowed_ds_opcode(op_code) {
@@ -316,14 +327,14 @@ async fn process_ds_op<G: GatewayOps + Send + Sync + 'static>(
         w.write_u32(nfs4_status::NFS4ERR_NOTSUPP);
         return (nfs4_status::NFS4ERR_NOTSUPP, w.into_bytes());
     }
-    let whose = who.whose();
     match op_code {
-        op::EXCHANGE_ID => op_exchange_id_with_role(reader, sessions, &whose, ServerRole::Ds).await,
-        op::CREATE_SESSION => op_create_session(reader, sessions, &whose).await,
-        op::DESTROY_SESSION => op_destroy_session(reader, sessions, &whose).await,
-        op::DESTROY_CLIENTID => {
-            crate::nfs4_server::op_destroy_clientid(reader, sessions, &whose).await
+        op::EXCHANGE_ID => op_exchange_id_with_role(reader, sessions, by, ServerRole::Ds).await,
+        op::CREATE_SESSION => op_create_session(reader, sessions, by).await,
+        op::DESTROY_SESSION => op_destroy_session(reader, sessions, by).await,
+        op::BIND_CONN_TO_SESSION => {
+            crate::nfs4_server::op_bind_conn_to_session(reader, sessions, by).await
         }
+        op::DESTROY_CLIENTID => crate::nfs4_server::op_destroy_clientid(reader, sessions, by).await,
         op::RECLAIM_COMPLETE => crate::nfs4_server::op_reclaim_complete(reader).await,
         op::PUTFH => op_putfh_ds(reader, ctx, who, state).await,
         op::READ => op_read_ds(reader, ctx, who, state).await,
@@ -639,10 +650,11 @@ mod tests {
 
     /// I-PN7: changes here need an ADR.
     #[test]
-    fn allowed_ds_ops_are_exactly_nine() {
+    fn allowed_ds_ops_are_exactly_ten() {
         let mut ops: Vec<u32> = ALLOWED_DS_OPS.into();
         ops.sort_unstable();
         let mut expected = [
+            op::BIND_CONN_TO_SESSION,
             op::EXCHANGE_ID,
             op::CREATE_SESSION,
             op::DESTROY_SESSION,
@@ -924,12 +936,9 @@ mod tests {
     async fn a_read_is_done_once() {
         let (ctx, key) = make_ctx();
         let sessions = SessionManager::new();
-        let (client, _) = sessions
-            .client(&nobody().whose(), b"client", [1; 8])
-            .unwrap();
-        let session = sessions
-            .create_session(&nobody().whose(), client, 1)
-            .unwrap();
+        let by = By::new(nobody().whose(), Way::default());
+        let (client, _) = sessions.client(&by, b"client", [1; 8]).unwrap();
+        let session = sessions.create_session(&by, client, 1).unwrap();
         let header = [7, 0, 2, 100_003, 4, 1, 0, 0, 0, 0].map(u32::to_be_bytes);
         let header = RpcCallHeader::decode(&mut XdrReader::new(&header.concat())).unwrap();
         let read = async |number: u32, keep: bool| {
@@ -963,7 +972,7 @@ mod tests {
         }
         let (status, _) = read(9, false).await;
         assert_eq!(status, nfs4_status::NFS4ERR_SEQ_MISORDERED);
-        sessions.destroy_session(&nobody().whose(), &session);
+        sessions.destroy_session(&by, &session);
         let (status, reads) = read(3, false).await;
         assert_eq!((status, reads), (nfs4_status::NFS4ERR_BADSESSION, 2));
     }
@@ -1018,7 +1027,7 @@ mod tests {
             &mut reader,
             &ctx,
             &session_mgr,
-            &nobody(),
+            (&nobody(), &By::new(nobody().whose(), Way::default())),
             &mut state,
         )
         .await;

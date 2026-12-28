@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -85,7 +85,7 @@
+         naming.update(&(claim.len() as u64).to_be_bytes());
+         naming.update(claim.as_bytes());
+         if let Some(realm) = realm {
+-            naming.update(&[1, realm.in_subject.into(), realm.ignores_case.into()]);
++            naming.update(&[1, 0, 0]);
+             naming.update(realm.name.as_bytes());
+         }
+         let issuer = digest::digest(&digest::SHA256, provider.issuer.as_bytes());

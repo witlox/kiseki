@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..61a0091b 100644
 --- a/crates/kiseki-gateway/src/nfs_connection.rs
 +++ b/crates/kiseki-gateway/src/nfs_connection.rs
-@@ -130,7 +130,7 @@
-             // The handshake lets nobody through without one.
-             let shown = shown.unwrap_or(Shown::Certificate { until_ms: 0 });
+@@ -155,7 +155,7 @@ impl Door {
+             let shown = shown.unwrap_or(Shown::Wrong);
              let mut connection = Connection::new(stream, shown, passes.as_ref());
+             connection.gss = gss;
 -            connection.unjudged = Some(place);
 +            drop(place);
              connection.refused = Some((&self.refused, peer));

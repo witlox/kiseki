@@ -91,6 +91,15 @@ impl RightsSource for Kept {
         })
     }
 
+    /// The provider writes everybody in lower case. Of `later` this cannot be told now.
+    async fn names_nobody(&self, _: OrgId, who: &Who) -> Result<bool, RightsUnavailable> {
+        if matches!(who, Who::Identity { subject, .. } if subject == "later") {
+            return Err(RightsUnavailable);
+        }
+        let upper = |name: &str| name.bytes().any(|b| b.is_ascii_uppercase());
+        Ok(matches!(who, Who::Identity { subject, .. } if upper(subject)))
+    }
+
     fn keeps_names(&self) -> bool {
         self.keeps.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -171,7 +180,7 @@ pub fn person(name: &str) -> Requester {
     let identity = Identity {
         issuer: "https://login.example".into(),
         subject: name.into(),
-        groups: Vec::new(),
+        groups: Vec::new().into(),
     };
     Requester::identified(TENANT, identity)
 }

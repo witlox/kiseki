@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -284,7 +284,7 @@
+         let mut all = lock(&self.0);
+         if !all.used.is_used(handle, now) {
+             if let Some(held) = all.unused.take(handle) {
+-                all.used.add(*handle, held, now);
++                all.unused.add(*handle, held, now);
+             }
+         }
+     }

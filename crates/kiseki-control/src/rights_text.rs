@@ -31,6 +31,24 @@ pub const MAKES: &str = "who-makes-buckets:";
 /// Above the entries that a new bucket gets.
 pub const NEW: &str = "new-bucket:";
 
+/// What an admin has to know who denies a group something (ADR-059 D3, step 9).
+pub const TICKETS: &str = "What is denied to a group is denied to everybody who comes with a \
+                           Kerberos ticket too: a ticket does not say who is in it.";
+
+/// [`TICKETS`] and a line end, if an entry of `list` denies a group something.
+#[must_use]
+pub fn note_of_groups(list: Option<&pb::RightsList>) -> String {
+    let denies = |e: &pb::RightsEntry| {
+        e.effect() == pb::RightsEffect::Deny && matches!(e.who, Some(Who::Group(_)))
+    };
+    let any = list.is_some_and(|list| list.entries.iter().any(denies));
+    if any {
+        format!("{TICKETS}\n")
+    } else {
+        String::new()
+    }
+}
+
 /// Whether a terminal would obey this or not show it: control characters, those that turn the
 /// direction of what follows, and those without a width.
 #[must_use]

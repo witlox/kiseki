@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-control/src/idp/providers.rs b/crates/kiseki-control/src/idp/providers.rs
+index 8de85e4d..f200e284 100644
 --- a/crates/kiseki-control/src/idp/providers.rs
 +++ b/crates/kiseki-control/src/idp/providers.rs
-@@ -349,7 +349,7 @@
-     #[must_use]
+@@ -489,7 +489,7 @@ impl Providers {
      pub fn still_counts(&self, under: &Under) -> bool {
-         self.of(&under.issuer)
--            .is_some_and(|kept| under.epoch >= kept.epoch && kept.since.contains(&under.key))
-+            .is_some_and(|kept| under.epoch >= kept.epoch)
+         let of = self.of(&under.issuer);
+         self.is_still_of(&under.issuer, under.epoch)
+-            && of.is_some_and(|kept| kept.since.contains(&under.key))
++            && of.is_some_and(|kept| !kept.since.is_empty())
      }
  
-     /// Whether `under` is of a later change than any that is in here, so that these are
+     /// Whether nothing ended what was vouched for by `issuer` in `epoch`, whatever key it was
