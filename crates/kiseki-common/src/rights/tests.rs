@@ -2,7 +2,7 @@ use proptest::prelude::*;
 
 use super::*;
 
-const IDP: &str = "https://idp.example";
+pub(in crate::rights) const IDP: &str = "https://idp.example";
 const RIGHTS: [Right; 7] = [
     Right::Read,
     Right::Write,
@@ -395,7 +395,7 @@ fn whos() -> impl Strategy<Value = Who> {
     ]
 }
 
-fn requesters() -> impl Strategy<Value = Requester> {
+pub(in crate::rights) fn requesters() -> impl Strategy<Value = Requester> {
     let ids = || {
         let groups = prop::collection::vec("[ghi]", 0..3);
         (issuers(), "[abc]", groups).prop_map(|(issuer, subject, groups)| Identity {
@@ -416,7 +416,7 @@ fn right_sets() -> impl Strategy<Value = Rights> {
     prop_oneof![Just(Rights::ALL), (0u8..=0x7f).prop_map(Rights)]
 }
 
-fn lists() -> impl Strategy<Value = Vec<Entry>> {
+pub(in crate::rights) fn lists() -> impl Strategy<Value = Vec<Entry>> {
     let applies =
         (prop::bool::weighted(0.8), any::<bool>()).prop_map(|(itself, files)| AppliesTo {
             itself,

@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1031,7 +1031,7 @@
+@@ -1394,7 +1394,7 @@
              _ => new_write_verifier(),
          };
          let node = NodeCreate {
 -            condition: NameCondition::Absent,
 +            condition: NameCondition::Any, // MUTANT
              verifier: Some(verifier),
+             mode,
              ..NodeCreate::default()
-         };

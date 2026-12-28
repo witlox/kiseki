@@ -1,11 +1,11 @@
---- a/crates/kiseki-gateway/src/mem_gateway.rs
-+++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4649,7 +4649,7 @@
-             .ok_or_else(unknown)?;
-         let key = self.name_key(tenant_id, namespace_id).await?;
-         let key = key.ok_or_else(unknown)?;
--        let directory = node.kind == kiseki_composition::node::NodeKind::Directory;
-+        let directory = node.kind != kiseki_composition::node::NodeKind::File;
-         let rights = self
-             .rights_to_make(who, namespace_id, name, directory, node.condition)
-             .await?;
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -178,7 +178,7 @@
+         node: &NodeCreate,
+     ) -> Result<RightsNote, GatewayError> {
+         let (condition, mode) = (node.condition, node.mode);
+-        let directory = node.kind == NodeKind::Directory;
++        let directory = node.kind != NodeKind::File;
+         let wants = if directory {
+             Wants::CreateDirectory { over_names: false }
+         } else if condition == NameCondition::Absent {

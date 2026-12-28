@@ -9,15 +9,12 @@
 
 use std::sync::{Arc, Weak};
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{Identity, Requester};
-use kiseki_composition::rights::SealedRecord;
 use kiseki_control::control_audit::{audited, ControlAuditAction, ControlAuditRecorder};
 use kiseki_control::policy_text;
 use kiseki_gateway::error::GatewayError;
-use kiseki_gateway::mem_gateway::rights::{AskedPolicy, ChangesPolicies};
+use kiseki_gateway::mem_gateway::rights::{in_the_records, AskedPolicy, ChangesPolicies};
 use kiseki_proto::v1 as pb;
 use pb::change_policy_for_request::What;
 use pb::change_policy_for_response::Outcome;
@@ -158,15 +155,8 @@ impl PolicyChanges {
 /// Who it is, for the tenant's audit log: sealed under the tenant's key, as the operator
 /// reads the log too (`I-Acc8`).
 async fn by(admin: &RightsAdmin, who: &Requester) -> Result<String, Status> {
-    let Some(identity) = who.identity() else {
-        return Ok("a request without an identity".into());
-    };
     let key = admin.name_key(who.tenant()).await?;
-    let sealed =
-        SealedRecord::of_whoever(who.tenant(), identity, uuid::Uuid::new_v4(), key.as_ref());
-    let sealed = postcard::to_allocvec(&sealed.map_err(told)?);
-    let sealed = sealed.map_err(|e| Status::internal(e.to_string()))?;
-    Ok(STANDARD.encode(sealed))
+    in_the_records(who, key.as_ref()).map_err(told)
 }
 
 /// What the gateway answers. Everything that is not certain may be in force, and may be

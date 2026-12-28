@@ -7,6 +7,7 @@ syntax = "proto3";
 package kiseki.v1.native;
 
 import "kiseki/v1/common.proto";
+import "kiseki/v1/control.proto";
 
 option go_package = "github.com/witlox/kiseki/control/proto/kiseki/v1/native";
 
@@ -44,6 +45,8 @@ service GatewayDataService {
   rpc Getattr(GetattrRequest) returns (GetattrResponse);
   rpc Access(AccessRequest) returns (AccessResponse);
   rpc Setattr(SetattrRequest) returns (SetattrResponse);
+  rpc GetFileRights(GetFileRightsRequest) returns (GetFileRightsResponse);
+  rpc SetFileRights(SetFileRightsRequest) returns (SetFileRightsResponse);
   rpc ReadDir(ReadDirRequest) returns (ReadDirResponse);
   rpc Create(CreateRequest) returns (CreateResponse);
   rpc Mkdir(MkdirRequest) returns (MkdirResponse);
@@ -598,6 +601,19 @@ message Attr {
   // Another number for each version of a file's content. What a client has
   // cached of a file is good while this is the same.
   uint64 version = 7;
+  // Whose it is, by its rights list. The server has no numbers of anybody, so `uid`
+  // says nothing. `gid` is a number for the group that tells it from others, and no
+  // system's; 0 if the list names none (ADR-059 D5).
+  Belongs owner = 8;
+  Belongs group = 9;
+}
+
+enum Belongs {
+  // This server keeps no rights lists, or this one names nobody.
+  BELONGS_UNSPECIFIED = 0;
+  // The requester is the owner, or in the group.
+  BELONGS_TO_REQUESTER = 1;
+  BELONGS_TO_ANOTHER = 2;
 }
 
 message PathLookupRequest {
@@ -629,11 +645,53 @@ message SetattrRequest {
 }
 
 message AttrUpdate {
-  // Sparse. Only a size is stored; mode, owner and times are not.
+  // Sparse. Times are not stored.
   optional uint64 size = 1;
+  // What `chmod` sets, by the rules of ADR-059 D5. Needs the right `rights`.
+  optional uint32 mode = 2;
 }
 
 message SetattrResponse {
+  Attr attr = 1;
+}
+
+message GetFileRightsRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+}
+
+// The rights list that decides about a node (ADR-059 D5), for whoever may read the node
+// or change the list.
+message GetFileRightsResponse {
+  kiseki.v1.RightsList list = 1;
+  // The change that set it, for `replaces`. Empty: the node is from before there were
+  // lists, and this is what it inherits.
+  string change = 2;
+}
+
+message SetFileRightsRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+  oneof to {
+    FileRightsList list = 4;
+    // Another owner: an identity. It gets what the one before had.
+    kiseki.v1.NamedByIssuer owner = 5;
+    kiseki.v1.NamedByIssuer group = 6;
+  }
+}
+
+message FileRightsList {
+  kiseki.v1.RightsList list = 1;
+  // `GetFileRightsResponse.change` of the list that this one was made from. If the node
+  // has another one by now, nothing is changed.
+  string replaces = 2;
+}
+
+message SetFileRightsResponse {
+  // Not there if the same request had made the change before, and who asks may not
+  // know of the file any more. The same in SetattrResponse.
   Attr attr = 1;
 }
 
@@ -665,6 +723,9 @@ message CreateRequest {
   // 8 bytes, for CREATE_MODE_EXCLUSIVE: the same create sent again finds
   // the file that it made.
   bytes verifier = 6;
+  // The mode of a new file, less the umask. If it gives the group and the others
+  // nothing, the file is its maker's alone (ADR-059 D5).
+  optional uint32 permissions = 7;
 }
 
 enum CreateMode {
@@ -686,6 +747,8 @@ message MkdirRequest {
   kiseki.v1.NamespaceId namespace_id = 2;
   Node parent = 3;
   string name = 4;
+  // As in CreateRequest.
+  optional uint32 permissions = 5;
 }
 
 message MkdirResponse {

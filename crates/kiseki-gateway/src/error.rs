@@ -117,6 +117,11 @@ pub enum GatewayError {
     #[error("the rights list that this would inherit is too long")]
     RightsListFull,
 
+    /// A rights list is to take the place of one that is not there any more
+    /// (`I-Acc7`): somebody else changed it.
+    #[error("somebody else changed the rights meanwhile")]
+    RightsChanged,
+
     /// The requester does not have the right to it, and may know that it is there
     /// (`I-Acc5`). To anybody else the answer is what a missing name is answered.
     #[error("access denied")]

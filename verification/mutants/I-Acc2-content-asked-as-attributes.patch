@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4977,7 +4977,7 @@
+@@ -4990,7 +4990,7 @@
          let wants = match tells {
-             Tells::Nothing => None,
+             Tells::Nothing | Tells::Changed => None,
              Tells::Attributes => Some(judge::Wants::Attributes),
 -            Tells::Content => Some(judge::Wants::Read),
 +            Tells::Content => Some(judge::Wants::Attributes),

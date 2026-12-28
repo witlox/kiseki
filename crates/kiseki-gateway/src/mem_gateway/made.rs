@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use kiseki_common::locks::LockOrDie as _;
+use kiseki_common::rights::view::made_with;
 use kiseki_common::rights::{inherited, made_by, Entry, Requester, Source};
 use kiseki_composition::look::Look;
 use kiseki_composition::node::NameCondition;
@@ -29,13 +30,14 @@ fn unwritten(now: &NamespaceNow) -> bool {
 /// The list of what is made at a name, if the log finds nothing there. If something
 /// has the name now, this is new content for it, and whoever writes that is not its
 /// maker. If the log is to take it only where nothing is (`condition`), whoever asks
-/// makes it.
+/// makes it, with the `mode` that they want.
 fn list_at(
     who: &Requester,
     now: &NamespaceNow,
     look: &Look,
     directory: bool,
     condition: NameCondition,
+    mode: Option<u32>,
 ) -> Result<Option<StoredList>, GatewayError> {
     if unwritten(now) {
         return Ok(None);
@@ -45,7 +47,11 @@ fn list_at(
     let list = if judge.list().is_some() && condition != NameCondition::Absent {
         inherited(above, directory)
     } else {
-        made_by(who.maker(), above, directory)
+        let made = made_by(who.maker(), above, directory);
+        match mode.filter(|_| who.maker().is_some()) {
+            Some(mode) => made_with(&made, mode, directory),
+            None => made,
+        }
     };
     if directory && !StoredList::leaves_room(&list) {
         return Err(GatewayError::RightsListFull);
@@ -59,14 +65,10 @@ pub(super) fn list_of_new(
     allowed: &Allowed,
     directory: bool,
     condition: NameCondition,
+    mode: Option<u32>,
 ) -> Result<Option<StoredList>, GatewayError> {
-    list_at(
-        who,
-        &allowed.counts.now,
-        &allowed.look,
-        directory,
-        condition,
-    )
+    let Allowed { counts, look } = allowed;
+    list_at(who, &counts.now, look, directory, condition, mode)
 }
 
 /// The list that counts for what is renamed, if it has none of its own: at its new

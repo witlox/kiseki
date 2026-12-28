@@ -234,6 +234,24 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     And the keys of that mount's tenant are destroyed
     Then within 90 seconds neither mount's client has what was written, and both say why
 
+  # ADR-059 D5: the mode, the owner and the group that a mount shows are worked out from the
+  # rights list, and `chmod` and `chown` change that list, which every protocol goes by.
+  # A list stays with its file. Mutants: I-Acc7, I-Acc7-mode-is-not-sent,
+  # I-Acc7-a-made-mode-is-dropped.
+  @integration @s3 @lemma:I-Acc7
+  Scenario: A file's mode and owner are a view of its rights, over every protocol (I-Acc7)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's identity provider vouches for people who may read what others make there
+    Then within 60 seconds Alice and Bob each have a mount of it, on a node of their own
+    When Alice makes a file there for herself, and one that she says nothing about
+    Then Bob is shown whose they are, and opens only the second, on his mount and over S3
+    When Alice opens the first to everybody by its mode, and closes the second
+    And she renames both and back, and writes them anew, on her mount and over S3
+    Then Bob opens only the first, on his mount and over S3, and changes the mode of neither
+    When Alice gives the first to Bob, with the client's tool
+    Then it is his on both mounts, and he closes it to her
+
   # Whom the tenant's settings let make a bucket, and what the bucket lets others do
   # from its first moment (ADR-059 D6, D8). Mutants: I-Acc3-anybody-makes-a-namespace,
   # I-Acc3-a-new-namespace-has-no-list.

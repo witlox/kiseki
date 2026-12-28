@@ -1,6 +1,6 @@
---- a/crates/kiseki-server/src/bin/admin/rights.rs
-+++ b/crates/kiseki-server/src/bin/admin/rights.rs
-@@ -228,7 +228,7 @@
+--- a/crates/kiseki-control/src/rights_text.rs
++++ b/crates/kiseki-control/src/rights_text.rs
+@@ -222,7 +222,7 @@
              if asked.lists.iter().any(|(heading, _)| heading == line) {
                  return Err(format!("line {} has {line} again", at + 1));
              }

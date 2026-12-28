@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -466,7 +466,7 @@
+@@ -471,7 +471,7 @@
              }
              Some(HandleKind::Directory(id)) => {
                  let now = node(id).await?.filter(is_directory);
--                return now.map(|_| directory_attrs(fh)).ok_or_else(gone);
-+                return Ok(now.map_or_else(|| directory_attrs(fh), |_| directory_attrs(fh)));
+-                return now.map(|now| attrs_of(fh, &now)).ok_or_else(gone);
++                return Ok(now.map_or_else(|| directory_attrs(fh), |now| attrs_of(fh, &now)));
              }
              Some(HandleKind::Symlink(id)) => {
                  let now = node(id).await?;

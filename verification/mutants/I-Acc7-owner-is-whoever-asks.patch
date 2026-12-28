@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1829,7 +1829,7 @@
+         let Some(view) = &attrs.view else {
+             return (None, None);
+         };
+-        let owner = view.owner.as_ref().map(|_| view.is_owner(&self.who));
++        let owner = view.owner.as_ref().map(|_| true);
+         let group = view.group.as_ref().map(|_| view.has_in_group(&self.who));
+         (owner, group)
+     }

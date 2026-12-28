@@ -84,6 +84,10 @@ pub struct NodeCreate {
     pub posix: Option<PosixAttrs>,
     /// The Content-Type of an S3 object.
     pub content_type: Option<String>,
+    /// The mode that its maker asks for. It decides which list it gets (ADR-059 D5),
+    /// and only that is in the log.
+    #[serde(skip)]
+    pub mode: Option<u32>,
 }
 
 /// A Rename's payload, and a Delete's that is by name, and a change of rights:

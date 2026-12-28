@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -253,7 +253,7 @@
+ fn in_place_of(list: &[Entry], old: &Who, new: &Who) -> Vec<Entry> {
+     let stays = |entry: &&Entry| entry.who == *old || entry.who != *new || !entry.allow;
+     let renamed = |entry: &Entry| Entry {
+-        who: if entry.who == *old { new } else { &entry.who }.clone(),
++        who: if entry.who == *old && !entry.allow { new } else { &entry.who }.clone(),
+         ..entry.clone()
+     };
+     list.iter().filter(stays).map(renamed).collect()

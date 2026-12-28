@@ -1,0 +1,12 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -531,9 +531,6 @@
+         return Some(list.to_vec());
+     }
+     let (here, below) = split(list);
+-    if here.iter().any(|entry| entry.who == new && !entry.allow) {
+-        return None;
+-    }
+     let of_all = |entry: &Entry| matches!(entry.who, Who::Every | Who::Anyone);
+     let is_old = |entry: &Entry| Some(&entry.who) == old.as_ref();
+     // What the group is allowed and denied by its own entries, and what is decided for all

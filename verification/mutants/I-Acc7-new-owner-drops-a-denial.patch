@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -251,7 +251,7 @@
+ 
+ /// `list` with `new` wherever it names `old`. What else it allowed `new` goes.
+ fn in_place_of(list: &[Entry], old: &Who, new: &Who) -> Vec<Entry> {
+-    let stays = |entry: &&Entry| entry.who == *old || entry.who != *new || !entry.allow;
++    let stays = |entry: &&Entry| entry.who == *old || entry.who != *new;
+     let renamed = |entry: &Entry| Entry {
+         who: if entry.who == *old { new } else { &entry.who }.clone(),
+         ..entry.clone()

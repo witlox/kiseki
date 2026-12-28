@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -352,7 +352,7 @@
+         _umask: u32,
+         reply: ReplyEntry,
+     ) {
+-        let mode = Some(mode & 0o777);
++        let mode = Some(mode & 0o777).filter(|_| false);
+         let new = text(name).and_then(|n| self.fs.mkdir_with(parent, n, mode));
+         self.entry(reply, new);
+     }

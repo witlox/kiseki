@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1075,7 +1075,7 @@
+     /// Set the permission bits. The server changes the rights by them, and answers
+     /// with what they show then.
+     pub fn setattr(&self, ino: Ino, mode: Option<u32>) -> Result<FileAttr, i32> {
+-        if let Some(mode) = mode {
++        if let Some(mode) = mode.filter(|_| false) {
+             let (control, namespace_id) = self.remote.header();
+             let request = np::SetattrRequest {
+                 control,

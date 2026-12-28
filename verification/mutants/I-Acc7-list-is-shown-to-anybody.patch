@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -220,8 +220,7 @@
+         let judge = Judge::new(who, &counts.now.rights, &look);
+         match judge.says(Wants::SeeRights) {
+             Verdict::Yes => {}
+-            Verdict::Refused => return Err(GatewayError::AccessDenied),
+-            Verdict::NotThere => return Ok(None),
++            Verdict::Refused | Verdict::NotThere => {}
+         }
+         let there = look.there.as_ref();
+         Ok(judge.list().map(|list| FileList {

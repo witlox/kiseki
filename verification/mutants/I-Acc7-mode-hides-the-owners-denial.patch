@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -402,7 +402,7 @@
+     let stay = Rights::of(&stay.collect::<Vec<_>>());
+     let keeps = rights_of(mode >> 6, directory).and(stay);
+     let shown = reach_of(of_anybody_else(mode, grouped), directory);
+-    [just(who, true, keeps), just(who, false, shown.but(keeps))]
++    [just(who, true, keeps), just(who, false, shown.but(shown))]
+ }
+ 
+ /// What stays of an entry that was there. `class`: the bits that are about it.

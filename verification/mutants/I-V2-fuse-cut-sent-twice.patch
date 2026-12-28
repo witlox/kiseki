@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -1022,7 +1022,7 @@
-             node: Some(node.proto()),
-             update: Some(np::AttrUpdate { size: Some(size) }),
+@@ -1103,7 +1103,7 @@
+                 ..np::AttrUpdate::default()
+             }),
          };
 -        let done = self.wait(self.remote.ask_once("setattr", &request))?;
 +        let done = Some(self.ask::<np::SetattrResponse>("setattr", &request)?);

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -93,7 +93,7 @@
+     let owner = match attr.mine {
+         None => 0,
+         Some(true) => mounted_by.0,
+-        Some(false) => NOBODY,
++        Some(false) => mounted_by.0,
+     };
+     let group = if attr.group == 0 {
+         mounted_by.1

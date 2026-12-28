@@ -346,9 +346,8 @@ fn a_row_without_a_list_has_what_it_would_inherit() {
         Verdict::Yes,
         "the entry that denies is first"
     );
-    // A rename writes this down.
+    // A rename writes this down. What is for directories only is not in a file's.
     let entries = [
-        entry(true, &[Right::Pass], AppliesTo::ITSELF),
         entry(false, &[Right::Read], AppliesTo::ITSELF),
         entry(true, &[Right::Read, Right::Write], AppliesTo::ITSELF),
     ];

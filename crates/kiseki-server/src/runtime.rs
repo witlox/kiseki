@@ -4199,6 +4199,7 @@ pub async fn run_main(
         );
         let changes = Arc::new(changes);
         gw.set_changes_policies(Arc::clone(&changes) as _);
+        gw.set_rights_records(Arc::clone(&namespace_audit));
         policies = Some(changes);
         if let Some(fetcher) = idp_fetcher {
             let keys = crate::cluster_control::provider_keys::ProviderKeys::new(

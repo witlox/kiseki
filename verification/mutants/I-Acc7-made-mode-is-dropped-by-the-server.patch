@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -229,7 +229,7 @@
+         group: to(group).into(),
+         node: node(files, fh),
+         size: attrs.size,
+-        mode: attrs.mode,
++        mode: 0o644,
+         uid: attrs.uid,
+         gid: attrs.gid,
+         mtime_nanos_since_epoch: u64::try_from(attrs.modified.as_nanos()).unwrap_or(u64::MAX),

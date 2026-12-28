@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -238,7 +238,7 @@
+         namespace: NamespaceId,
+         which: FileRef<'_>,
+     ) -> Result<Found, GatewayError> {
+-        let allowed = self.may_change(who, namespace, which, Wants::ChangeRights);
++        let allowed = self.may_change(who, namespace, which, Wants::SeeRights);
+         let allowed = allowed.await?.ok_or_else(no_lists)?;
+         let now = &allowed.counts.now;
+         let judge = Judge::new(who, &now.rights, &allowed.look);

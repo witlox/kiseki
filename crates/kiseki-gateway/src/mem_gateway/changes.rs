@@ -6,7 +6,7 @@ use std::time::Instant;
 use kiseki_common::ids::{CompositionId, NamespaceId, ShardId};
 use kiseki_common::rights::{Requester, Source};
 use kiseki_composition::look::{names_above, Look};
-use kiseki_composition::node::NameCondition;
+use kiseki_composition::node::{NameCondition, NodeCreate, NodeKind};
 use kiseki_composition::rights::{JudgedBy, RightsNote, StoredList};
 
 use super::asked::Counts;
@@ -175,9 +175,10 @@ impl InMemoryGateway {
         who: &Requester,
         namespace: NamespaceId,
         name: &str,
-        directory: bool,
-        condition: NameCondition,
+        node: &NodeCreate,
     ) -> Result<RightsNote, GatewayError> {
+        let (condition, mode) = (node.condition, node.mode);
+        let directory = node.kind == NodeKind::Directory;
         let wants = if directory {
             Wants::CreateDirectory { over_names: false }
         } else if condition == NameCondition::Absent {
@@ -191,7 +192,7 @@ impl InMemoryGateway {
             return Ok(RightsNote::default());
         };
         let judged_by = self.positions(&allowed, directory)?;
-        let list = super::made::list_of_new(who, &allowed, directory, condition)?;
+        let list = super::made::list_of_new(who, &allowed, directory, condition, mode)?;
         Ok(RightsNote {
             list,
             judged_by,
@@ -302,7 +303,7 @@ impl InMemoryGateway {
             return Ok(RightsNote::default());
         };
         Ok(RightsNote {
-            list: super::made::list_of_new(who, &allowed, false, condition)?,
+            list: super::made::list_of_new(who, &allowed, false, condition, None)?,
             judged_by: self.positions(&allowed, false)?,
             ..RightsNote::default()
         })

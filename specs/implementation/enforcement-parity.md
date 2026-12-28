@@ -20410,3 +20410,48 @@ likely cause, not proven, is the test program: up to four scenarios share one of
 step that waits for `curl` or `kiseki-admin` stops the others, for longer than the 10 s that a
 server gives a TLS handshake. The harness dials in a task of its own since. Run 52178726566, with
 that: 455 of 455, and the slow tests pass.
+
+### Step 7a and 7b: owner and mode are a view of the list (2026-12-27)
+
+7a is the view itself (`kiseki_common::rights::view`), 7b what changes a list: the gateway, the native
+API, the mount and `kiseki-client rights`. 7c is NFS. Lemma: `I-Acc7`; also `I-A7`, `I-Acc8`.
+
+*Architect defaults, in ADR-059 D5 and D6 (the owner may reverse any):*
+- A mode in a request that makes something counts only if it is private. `0644` opens nothing.
+- A mode takes `rights` from everybody but the owner, and leaves `delete`.
+- What has no owner gets one by the first `chmod` of somebody who may change its rights.
+- Whoever may read a file may see its list.
+- A mount shows its own files as the local user's, others' as `65534`; `chown` by number works for
+  what is shown already only. Names are set with the client's tool.
+- A server of one node, and the bucket's own directory, take no mode but the one shown.
+- `kiseki-client rights apply` brings a directory's list to what is there already. It can open what
+  somebody closed on purpose; the docs and the help say so.
+- *Left:* there is no native verb for a bucket's policy (S3 and the control API have it).
+- `chgrp` by number names no group. `chown` to somebody whom the list denies `rights`, and `chgrp` to a
+  group that an entry denies something, are refused: they would not be what the list then shows.
+- The group is the first group whose first entry for the thing itself allows something. One that is
+  denied something first is kept out whatever the mode is, and no `chgrp` makes it the group.
+- `chgrp` says nothing of what a directory hands on: that stays with the group it names.
+- On a mount each group has a large number of its own, made from the tenant's name key. Whoever
+  guesses a group's name can check it.
+- A request that is sent again after its sender lost the right is told that it was made, and nothing
+  of how the file is now.
+
+*Reviews.* The first adversary review: 0 Critical, 2 High, 9 Medium, 7 Low. Nobody without the right
+could change a list. The second, of the fixes: 0 Critical, 2 High, 5 Medium, 7 Low. Its two High
+were that `chgrp` could let in somebody whom an entry denies, and that a group that was locked out
+counted as the group, so that a `chmod` or `chgrp` let it in. All High and Medium findings are
+fixed or stated in ADR-059 as limits.
+
+*Evidence.* Property tests over random lists and random sequences of `chmod` and `chgrp`, 60,000 cases
+each on 2026-12-27; the scenario `@lemma:I-Acc7` on a cluster of three with TLS and two mounts. The
+mutants of this step were run on 2026-12-27 and -28. Two survived at first
+(`I-Acc4-new-group-loses-a-denial`, `I-A7-unclear-is-recorded-as-not-done`) and have a test now; one ran
+out of time and was run with a narrower choice of tests. All are killed.
+
+*Owed.*
+- Times are not stored: `touch`, `cp -p`, `rsync -a` and `tar` complain about them.
+- L2 of the second review: if a request is given up while its outcome is being recorded, a second
+  outcome, "not confirmed", can follow the first. If the record that it was asked for fails for its
+  sender but is in the log, no outcome follows.
+- Not looked at: a split or merge during a change of rights; `rights apply` on very large trees.

@@ -1,6 +1,6 @@
---- a/crates/kiseki-server/src/bin/admin/rights.rs
-+++ b/crates/kiseki-server/src/bin/admin/rights.rs
-@@ -184,7 +184,7 @@
+--- a/crates/kiseki-control/src/rights_text.rs
++++ b/crates/kiseki-control/src/rights_text.rs
+@@ -173,7 +173,7 @@
      if list.version != LIST_VERSION {
          return Err("the list is of a version that this tool does not know".into());
      }

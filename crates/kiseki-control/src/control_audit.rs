@@ -145,6 +145,20 @@ pub enum ControlAuditAction {
         /// The namespace whose list it is. `None`: the tenant's own settings.
         namespace: Option<kiseki_common::ids::NamespaceId>,
     },
+    /// The rights list, mode, owner or group of one file or directory (a policy change;
+    /// ADR-059 D10). Never its name, nor whom the list names.
+    ChangeFileRights {
+        /// The tenant whose file it is.
+        tenant: OrgId,
+        /// Its namespace.
+        namespace: kiseki_common::ids::NamespaceId,
+        /// The file.
+        file: kiseki_common::ids::CompositionId,
+        /// Which of them.
+        what: FileRightsChange,
+        /// Who does it, sealed under the tenant's key (`I-Acc8`).
+        by: String,
+    },
     /// `SetNamespacePolicy` of this service, or the same over S3 (a policy change: what
     /// narrows a bucket's rights; ADR-059 D9). Never whom or what it names.
     ChangePolicy {
@@ -213,6 +227,19 @@ pub enum ControlAuditAction {
     },
 }
 
+/// What about the rights of a file is changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRightsChange {
+    /// Its whole list.
+    List,
+    /// Its mode.
+    Mode,
+    /// Its owner.
+    Owner,
+    /// Its group.
+    Group,
+}
+
 /// Which record of an action this is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuditPhase {
@@ -266,22 +293,31 @@ const EFFECT_LIMIT: Duration = Duration::from_secs(20);
 /// # Errors
 /// `UNAVAILABLE` after that wait.
 pub async fn place(actor: &str) -> Result<OwnedSemaphorePermit, Status> {
+    let places = if actor == GATEWAY_ACTOR {
+        GATEWAY_PLACES
+    } else {
+        1
+    };
+    place_among(actor, places).await
+}
+
+/// The same for a caller that may have `places` actions in progress, always the same
+/// number.
+///
+/// # Errors
+/// As [`place`].
+pub async fn place_among(actor: &str, places: usize) -> Result<OwnedSemaphorePermit, Status> {
     static PLACES: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> = LazyLock::new(Mutex::default);
-    let places = {
+    let of_the_caller = {
         let mut all = PLACES.lock().lock_or_die("control_audit.places");
         // A place held or waited for holds its semaphore too.
         all.retain(|_, s| Arc::strong_count(s) > 1);
-        let n = if actor == GATEWAY_ACTOR {
-            GATEWAY_PLACES
-        } else {
-            1
-        };
         Arc::clone(
             all.entry(actor.to_owned())
-                .or_insert_with(|| Arc::new(Semaphore::new(n))),
+                .or_insert_with(|| Arc::new(Semaphore::new(places))),
         )
     };
-    tokio::time::timeout(PLACE_WAIT, places.acquire_owned())
+    tokio::time::timeout(PLACE_WAIT, of_the_caller.acquire_owned())
         .await
         .map_err(|_| {
             Status::unavailable("an earlier action by this caller is unfinished; not attempted")

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1092,7 +1092,7 @@
+             // Not asked for: whoever set the mode may have closed it to themselves.
+             let attr = done.ok_or(libc::EIO)?.attr;
+             // None if the first answer was lost and they have been shut out since.
+-            if let Some(attr) = attr.filter(|_| ino != ROOT) {
++            if let Some(attr) = attr.filter(|_| ino == ROOT) {
+                 let end = match node.kind() {
+                     FileKind::Regular => self.file(ino)?.1.end(),
+                     _ => 0,

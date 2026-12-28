@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -330,7 +330,7 @@
+         let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+         let by = self.admit(principal, control, ns, true).await?;
+         let update = req.update.unwrap_or_default();
+-        if let Some(mode) = update.mode {
++        if let Some(mode) = update.mode.filter(|_| false) {
+             let fh = handle(&by.files, req.node.as_ref())?;
+             let new = NewRights::Mode(mode);
+             let changed = by.files.change_rights(&fh, new, by.request_for(&mode));

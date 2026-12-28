@@ -1,0 +1,17 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -566,10 +566,11 @@
+         if at == named_at {
+             list.extend([names(&new), just(&new, false, denied)]);
+         }
+-        if of_all(entry) {
++        if at == named_at.min(1) || of_all(entry) {
+             // From here on it is decided for all: this is the last place.
+-            list.extend(gets(both(left, entry.rights)));
+-            left = left.but(entry.rights);
++            let rights = if of_all(entry) { entry.rights } else { left };
++            list.extend(gets(both(left, rights)));
++            left = left.but(rights);
+         }
+         if is_old(entry) {
+             let rest = entry.rights.but(allowed).but(denied);

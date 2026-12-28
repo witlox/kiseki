@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -367,7 +367,8 @@
+         let on_record = tokio::spawn(async move {
+             let asked = AuditPhase::Requested;
+             let taken = recorder.commit(GATEWAY_ACTOR, &action, &asked).await;
+-            taken.ok().map(|()| OnRecord {
++            let _ = taken;
++            Some(OnRecord {
+                 recorder,
+                 action,
+                 place: Some(place),

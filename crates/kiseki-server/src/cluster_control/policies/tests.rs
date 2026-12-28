@@ -3,9 +3,11 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use kiseki_common::ids::SequenceNumber;
 use kiseki_common::rights::{AppliesTo, Entry, Right, Rights, Who};
-use kiseki_composition::rights::JudgedBy;
+use kiseki_composition::rights::{JudgedBy, SealedRecord};
 use kiseki_control::control_audit::AuditPhase;
 use kiseki_control::rights::RightsRegistry as _;
 use kiseki_gateway::mem_gateway::rights::SeenNow;

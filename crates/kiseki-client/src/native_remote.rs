@@ -326,11 +326,12 @@ fn map_native_err(verb: &'static str, e: &TcpFramedClientError) -> GatewayError 
 /// A change that its caller stopped waiting for must not reach the server any
 /// more, if it has not yet: the program was told that it failed, and what it
 /// does next goes out on another connection.
-const CHANGES: [&str; 8] = [
+const CHANGES: [&str; 9] = [
     "create",
     "mkdir",
     "rename_within_shard",
     "rmdir",
+    "set_file_rights",
     "setattr",
     "symlink",
     "unlink",

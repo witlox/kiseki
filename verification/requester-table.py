@@ -72,6 +72,8 @@ LISTENERS = {
     # The fourth has no identity: whoever's certificate holds hears that the tenant's keys
     # were destroyed, and nothing else (I-CC12).
     "crates/kiseki-gateway/src/native/server.rs": 4,
+    # Somebody imagined, to work out which mode a list shows: nobody's request.
+    "crates/kiseki-common/src/rights/view.rs": 2,
     # The tenant's admin, by the certificate.
     "crates/kiseki-control/src/grpc/authz.rs": 1,
 }

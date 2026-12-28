@@ -13,6 +13,7 @@ mod lists;
 use kiseki_common::ids::CompositionId;
 use kiseki_common::rights::{Right, Who, CERTIFICATE_ISSUER};
 use kiseki_common::tenancy::KeyEpoch;
+use kiseki_control::control_audit::{AuditPhase, ControlAuditAction, ControlAuditRecorder};
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::native::grpc::TonicPrincipal;
@@ -37,6 +38,21 @@ struct There {
     file: CompositionId,
 }
 
+/// An audit log that takes every record.
+struct Taken;
+
+#[tonic::async_trait]
+impl ControlAuditRecorder for Taken {
+    async fn commit(
+        &self,
+        _: &str,
+        _: &ControlAuditAction,
+        _: &AuditPhase,
+    ) -> Result<(), tonic::Status> {
+        Ok(())
+    }
+}
+
 /// Alice's file `f`, which she and Carol may read, by Carol's certificate, and nobody else.
 async fn there() -> There {
     there_where(&["alice"]).await
@@ -55,6 +71,7 @@ async fn there_where(makers: &[&str]) -> There {
         list.push(entry(carol.clone(), right, ALL_OF_IT));
     }
     let gw: Arc<InMemoryGateway> = Arc::new(cluster.live(&Kept::stored(list)));
+    gw.set_rights_records(Arc::new(Taken));
     let file = write(&gw, &person("alice"), "f", None).await.unwrap();
     lists::list_of(&gw, "f", Some(file)).await;
     let key = SystemMasterKey::new([0; 32], KeyEpoch(1));
@@ -180,6 +197,7 @@ async fn a_request_is_repeated_by_its_maker_only() {
             namespace_id: namespace(),
             parent: parent.clone(),
             name: "d".into(),
+            ..np::MkdirRequest::default()
         };
         let made = there.server.mkdir(&principal, mkdir).await;
         assert_eq!(made.map(drop).map_err(|e| e.code()), wanted, "{who}");
@@ -193,6 +211,125 @@ async fn a_request_is_repeated_by_its_maker_only() {
         let made = there.server.symlink(&principal, symlink).await;
         assert_eq!(made.map(drop).map_err(|e| e.code()), wanted, "{who}");
     }
+}
+
+/// @lemma I-Acc7. A mount shows whose a file is and sets its mode by the rights list, and
+/// the mode decides for others at once.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_mode_is_shown_and_set_by_the_rights_list() {
+    let there = there_where(&["alice", "bob"]).await;
+    let by = |who: &str| {
+        let principal = TonicPrincipal::new(san(), ConnectionId(1));
+        principal.showing(showing(&format!("person:{who}")))
+    };
+    let create = |name: &str, permissions| np::CreateRequest {
+        control: control(),
+        namespace_id: namespace(),
+        parent: Some(np::Node {
+            kind: np::NodeKind::Root.into(),
+            id: vec![],
+        }),
+        name: name.into(),
+        mode: np::CreateMode::Open.into(),
+        permissions,
+        ..Default::default()
+    };
+    let made = |who: &str, name: &str, permissions| {
+        let (by, request) = (by(who), create(name, permissions));
+        let server = Arc::clone(&there.server);
+        async move { server.create(&by, request).await.unwrap().attr.unwrap() }
+    };
+    let look = |who: &str, node: &Option<np::Node>| {
+        let (by, node, server) = (by(who), node.clone(), Arc::clone(&there.server));
+        async move {
+            let request = np::GetattrRequest {
+                control: control(),
+                namespace_id: namespace(),
+                node,
+            };
+            let told = server.getattr(&by, request).await;
+            told.map(|told| told.attr.unwrap()).map_err(|e| e.code())
+        }
+    };
+    let chmod = |who: &str, node: &Option<np::Node>, mode| {
+        let (by, node, server) = (by(who), node.clone(), Arc::clone(&there.server));
+        async move {
+            let request = np::SetattrRequest {
+                control: control(),
+                namespace_id: namespace(),
+                node,
+                update: Some(np::AttrUpdate {
+                    mode: Some(mode),
+                    ..Default::default()
+                }),
+            };
+            let told = server.setattr(&by, request).await;
+            told.map(|told| told.attr.unwrap()).map_err(|e| e.code())
+        }
+    };
+
+    // Closed as it is made. Bob made none of it and is told nothing about it.
+    let closed = made("alice", "closed", Some(0o600)).await;
+    assert_eq!(closed.mode & 0o777, 0o600);
+    assert_eq!(closed.owner(), np::Belongs::ToRequester);
+    assert!(look("bob", &closed.node).await.is_err());
+
+    // Whom the list lets read it is shown that it is somebody else's.
+    let open = made("alice", "open", None).await;
+    let bobs = look("bob", &open.node).await.unwrap();
+    assert_eq!(bobs.owner(), np::Belongs::ToAnother);
+    assert_eq!(
+        chmod("bob", &open.node, 0o777).await,
+        Err(Code::PermissionDenied)
+    );
+
+    // Its group, which neither of them is in.
+    assert_eq!(bobs.group(), np::Belongs::Unspecified);
+    let team = kiseki_proto::v1::NamedByIssuer {
+        issuer: "https://login.example".into(),
+        name: "team".into(),
+    };
+    let request = np::SetFileRightsRequest {
+        control: control(),
+        namespace_id: namespace(),
+        node: open.node.clone(),
+        to: Some(np::set_file_rights_request::To::Group(team)),
+    };
+    let set = there.server.set_file_rights(&by("alice"), request).await;
+    set.unwrap();
+    let bobs = look("bob", &open.node).await.unwrap();
+    assert_eq!(bobs.group(), np::Belongs::ToAnother);
+
+    let now = chmod("alice", &open.node, 0o600).await.unwrap();
+    assert_eq!(now.mode & 0o777, 0o600);
+    assert!(look("bob", &open.node).await.is_err());
+    let now = chmod("alice", &open.node, 0o644).await.unwrap();
+    assert_eq!(now.mode & 0o777, 0o644);
+    let bobs = look("bob", &open.node).await.unwrap();
+    assert_eq!(bobs.mode & 0o777, 0o644);
+
+    // Alice gives it away and closes the door behind her. The same request again is told that
+    // it was made, and nothing of what is there now.
+    let give = np::SetFileRightsRequest {
+        control: control(),
+        namespace_id: namespace(),
+        node: closed.node.clone(),
+        to: Some(np::set_file_rights_request::To::Owner(
+            kiseki_proto::v1::NamedByIssuer {
+                issuer: "https://login.example".into(),
+                name: "bob".into(),
+            },
+        )),
+    };
+    let told = there
+        .server
+        .set_file_rights(&by("alice"), give.clone())
+        .await;
+    assert!(told.unwrap().attr.is_some());
+    assert!(look("alice", &closed.node).await.is_err());
+    let told = there.server.set_file_rights(&by("alice"), give).await;
+    assert_eq!(told.unwrap().attr, None);
 }
 
 #[tokio::test]

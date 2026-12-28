@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -456,7 +456,7 @@
+         // A maker can always go on with what they made.
+         return with_mode(list, mode | 0o600, directory);
+     }
+-    let mut list = if mode % 0o10 == 0 {
++    let mut list = if mode % 0o10 == 8 {
+         closed_to_others(list, directory)
+     } else {
+         list.to_vec()

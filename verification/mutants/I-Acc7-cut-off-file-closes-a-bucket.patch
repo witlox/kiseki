@@ -1,7 +1,7 @@
---- a/crates/kiseki-server/src/bin/admin/rights.rs
-+++ b/crates/kiseki-server/src/bin/admin/rights.rs
-@@ -252,7 +252,7 @@
- fn bucket_list(asked: Asked) -> Result<(pb::RightsList, String), String> {
+--- a/crates/kiseki-control/src/rights_text.rs
++++ b/crates/kiseki-control/src/rights_text.rs
+@@ -251,7 +251,7 @@
+ pub fn bucket_list(asked: Asked) -> Result<(pb::RightsList, String), String> {
      let entries = match <[_; 1]>::try_from(asked.lists) {
          Ok([(heading, entries)]) if heading.is_empty() => entries,
 -        Err(lists) if lists.is_empty() => None,

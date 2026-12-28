@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -54,7 +54,7 @@
+     let nowhere = NamespaceId(uuid::Uuid::nil());
+     Some(view.numbered(|issuer, name| {
+         let token = key.token(nowhere, &format!("group {issuer}#{name}")).0;
+-        u32::from_be_bytes([token[0], token[1], token[2], token[3]])
++        u32::from(token[0]) & 1
+     }))
+ }
+ 

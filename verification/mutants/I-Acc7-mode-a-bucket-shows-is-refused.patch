@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -152,7 +152,7 @@
+                 // The tenant's admin changes rights by office, and gets none by that
+                 // (`I-Acc10`).
+                 let owner = who.maker().filter(|_| !owned);
+-                let stays = !self.kept || self.row.is_none() || (!owned && owner.is_none());
++                let stays = !self.kept || (!owned && owner.is_none());
+                 // Programs set the mode that is there already.
+                 if stays && mode_of(old, directory) == mode {
+                     return Ok(None);

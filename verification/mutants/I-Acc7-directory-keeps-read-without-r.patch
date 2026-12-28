@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -418,7 +418,7 @@
+         // The mode says it anew.
+         (Some(_), false) => old.rights.but(modes),
+         (Some(bits), true) => {
+-            let gone = reach.but(reach_of(bits, directory));
++            let gone = modes.but(rights_of(bits, directory));
+             old.rights.but(modes).but(gone)
+         }
+         (None, true) => {

@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1533,7 +1533,7 @@
-         uid: 0,
-         gid: 0,
+@@ -2564,7 +2564,7 @@
+         view: None,
          fileid: number(fh),
--        change: number(now.object.0.as_bytes()),
+         version,
+-        change: version,
 +        change: number(fh), // MUTANT
          modified: modified(now),
      }
- }
+     .seen_as(view, now.rights)

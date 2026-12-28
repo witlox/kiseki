@@ -9,11 +9,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
-use kiseki_common::rights::Requester;
+use kiseki_common::rights::{entry_fault, Identity, Requester};
 use kiseki_composition::node::NodeKind;
+use kiseki_control::grpc::rights::{asked_list, asked_replaces, told_list};
 use kiseki_proto::native_contract::posix_errno::PosixErrno;
 use kiseki_proto::native_contract::RequestPrincipal;
 use kiseki_proto::v1::native as np;
+use kiseki_proto::v1::NamedByIssuer;
 use tonic::Status;
 
 use super::server::{
@@ -24,7 +26,7 @@ use crate::nfs::NfsGateway;
 use crate::nfs_ops::{
     handle_of, CreateHow, FileHandle, HandleKind, NfsAttrs, NfsContext, NfsShared, Place,
 };
-use crate::ops::GatewayOps;
+use crate::ops::{GatewayOps, NewRights, RightsChange};
 
 /// The file layer of one namespace, as a requester has it.
 pub type Files = NfsContext<Arc<dyn GatewayOps>>;
@@ -80,6 +82,19 @@ struct Admitted<'a> {
 }
 
 impl Admitted<'_> {
+    /// The same for a change of rights to `what`. A key that a client uses again for another
+    /// change does not make it the same one: that would be told as made, and was not.
+    fn request_for(&self, what: &impl serde::Serialize) -> Option<[u8; 8]> {
+        let what = postcard::to_allocvec(what).ok()?;
+        let key = uuid::Uuid::new_v5(
+            &uuid::Uuid::from_u64_pair(0, u64::from_be_bytes(self.request()?)),
+            &what,
+        );
+        let mut by = [0; 8];
+        by.copy_from_slice(&key.as_bytes()[..8]);
+        Some(by)
+    }
+
     /// The same for a request that is sent again, by whoever sent it first: a client chooses
     /// its key as it likes.
     #[allow(clippy::unnecessary_wraps)] // As it is used.
@@ -121,6 +136,9 @@ pub(super) fn refused(e: GatewayError) -> Status {
         E::IsADirectory => (Code::FailedPrecondition, P::IsDirectory),
         E::DirectoryNotEmpty => (Code::FailedPrecondition, P::NotEmpty),
         E::CrossShardRename => (Code::FailedPrecondition, P::CrossDevice),
+        // The caller looks at the new list first.
+        // Not "again": what the caller has is of the list before.
+        E::RightsChanged => (Code::Aborted, P::Stale),
         E::NameTooLong => (Code::InvalidArgument, P::NameTooLong),
         E::FileTooLarge => (Code::OutOfRange, P::FileTooLarge),
         // As `setfacl` answers.
@@ -200,14 +218,22 @@ fn node(files: &Files, fh: &FileHandle) -> Option<np::Node> {
 }
 
 fn attr(files: &Files, fh: &FileHandle, attrs: &NfsAttrs) -> np::Attr {
+    let to = |of_them: Option<bool>| match of_them {
+        None => np::Belongs::Unspecified,
+        Some(true) => np::Belongs::ToRequester,
+        Some(false) => np::Belongs::ToAnother,
+    };
+    let (owner, group) = files.belongs(attrs);
     np::Attr {
+        owner: to(owner).into(),
+        group: to(group).into(),
         node: node(files, fh),
         size: attrs.size,
         mode: attrs.mode,
         uid: attrs.uid,
         gid: attrs.gid,
         mtime_nanos_since_epoch: u64::try_from(attrs.modified.as_nanos()).unwrap_or(u64::MAX),
-        version: attrs.change,
+        version: attrs.version,
     }
 }
 
@@ -295,7 +321,7 @@ impl ServerImpl {
         Ok(np::GetattrResponse { attr })
     }
 
-    /// Set the size of a file, stored before the answer.
+    /// Set the mode of something, or the size of a file, stored before the answer.
     pub async fn setattr(
         &self,
         principal: &dyn RequestPrincipal,
@@ -303,18 +329,84 @@ impl ServerImpl {
     ) -> Result<np::SetattrResponse, Status> {
         let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
         let by = self.admit(principal, control, ns, true).await?;
-        let attr = if let Some(size) = req.update.and_then(|u| u.size) {
+        let update = req.update.unwrap_or_default();
+        if let Some(mode) = update.mode {
+            let fh = handle(&by.files, req.node.as_ref())?;
+            let new = NewRights::Mode(mode);
+            let changed = by.files.change_rights(&fh, new, by.request_for(&mode));
+            let changed = changed.await.map_err(refused)?;
+            if update.size.is_none() {
+                self.done(&by);
+                if changed == RightsChange::MadeBefore {
+                    return Ok(np::SetattrResponse { attr: None });
+                }
+            }
+        }
+        let attr = if let Some(size) = update.size {
             let fh = file(&by.files, req.node.as_ref())?;
             by.files.set_size(&fh, size).await.map_err(refused)?;
             self.done(&by);
             attr_resized(&by.files, &fh, size).await?
         } else {
             let fh = handle(&by.files, req.node.as_ref())?;
-            let set = by.files.setattr(&fh, None, None).await;
-            set.map_err(refused)?;
+            if update.mode.is_none() {
+                let set = by.files.setattr(&fh, None, None).await;
+                set.map_err(refused)?;
+            }
             attr_after(&by.files, &fh).await?
         };
         Ok(np::SetattrResponse { attr: Some(attr) })
+    }
+
+    /// The rights list of a node, for whoever may read it or change the list.
+    pub async fn get_file_rights(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::GetFileRightsRequest,
+    ) -> Result<np::GetFileRightsResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, false).await?;
+        let fh = handle(&by.files, req.node.as_ref())?;
+        let told = by.files.list_of(&fh).await.map_err(refused)?;
+        Ok(np::GetFileRightsResponse {
+            list: Some(told_list(told.list)),
+            change: told.change.map_or_else(String::new, |c| c.to_string()),
+        })
+    }
+
+    /// Give a node another list, owner or group.
+    pub async fn set_file_rights(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::SetFileRightsRequest,
+    ) -> Result<np::SetFileRightsResponse, Status> {
+        use np::set_file_rights_request::To;
+        let to = req.to.clone();
+        let new = match req.to {
+            Some(To::List(np::FileRightsList { list, replaces })) => NewRights::List {
+                list: asked_list(list, entry_fault)?,
+                seen: asked_replaces(&replaces)?,
+            },
+            Some(To::Owner(NamedByIssuer { issuer, name })) => NewRights::Owner(Identity {
+                issuer,
+                subject: name,
+                groups: Vec::new(),
+            }),
+            Some(To::Group(NamedByIssuer { issuer, name })) => NewRights::Group { issuer, name },
+            None => return Err(Status::invalid_argument("it does not say what to change")),
+        };
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, true).await?;
+        let fh = handle(&by.files, req.node.as_ref())?;
+        let asked = by.request_for(&to);
+        let changed = by.files.change_rights(&fh, new, asked);
+        let changed = changed.await.map_err(refused)?;
+        self.done(&by);
+        let attr = match changed {
+            RightsChange::Made => Some(attr_after(&by.files, &fh).await?),
+            RightsChange::MadeBefore => None,
+        };
+        Ok(np::SetFileRightsResponse { attr })
     }
 
     /// The names in a directory after `after`, as many as fit.
@@ -359,7 +451,8 @@ impl ServerImpl {
         let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
         let by = self.admit(principal, control, ns, true).await?;
         let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-        let made = by.files.open_or_make(at, how).await;
+        let made = by.files.open_or_make(at.with_mode(req.permissions), how);
+        let made = made.await;
         let (fh, new) = made.map_err(refused_name)?;
         self.done(&by);
         let attr = if let CreateHow::Unchecked { size: Some(size) } = how {
@@ -382,6 +475,7 @@ impl ServerImpl {
         let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
         let by = self.admit(principal, control, ns, true).await?;
         let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+        let at = at.with_mode(req.permissions);
         let made = by.files.make(at, NodeKind::Directory, by.request());
         let (fh, attrs) = made.await.map_err(refused_name)?;
         self.done(&by);
@@ -565,5 +659,6 @@ async fn attr_resized(files: &Files, fh: &FileHandle, size: u64) -> Result<np::A
         mtime_nanos_since_epoch: u64::try_from(now.as_nanos()).unwrap_or(u64::MAX),
         // Of no version: the next answer has another one.
         version: uuid::Uuid::new_v4().as_u64_pair().0,
+        ..np::Attr::default()
     })
 }

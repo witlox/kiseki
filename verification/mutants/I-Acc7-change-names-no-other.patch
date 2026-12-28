@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -424,7 +424,7 @@
+         };
+         let note = RightsNote {
+             list: Some(list),
+-            replaces: row.set_by,
++            replaces: None,
+             judged_by: row.judged_by.clone(),
+         };
+         let payload = kiseki_composition::encode_named_change(&change, &note);

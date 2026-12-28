@@ -15,7 +15,9 @@
 
 use kiseki_chunk::dying::Stopwatch;
 use kiseki_chunk::Held;
+use kiseki_common::rights::view::View;
 use kiseki_common::rights::{Identity, Requester, Rights};
+use kiseki_control::control_audit::ControlAuditRecorder;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::sync::Arc;
@@ -28,7 +30,7 @@ use kiseki_composition::hydration_signal::{Judged, Outcome as Verdict};
 use kiseki_composition::log_bridge;
 use kiseki_composition::naming::{NameKey, NameKeySource as _};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
-use kiseki_composition::rights::RightsNote;
+use kiseki_composition::rights::{RightsNote, SealedRights};
 use kiseki_log::traits::Placed;
 
 /// Pre-resolved children of the put-phase `HistogramVec` — one
@@ -192,6 +194,7 @@ use seal::Sealed;
 
 mod asked;
 mod changes;
+mod file_rights;
 pub mod judge;
 mod made;
 pub mod namespaces;
@@ -637,6 +640,8 @@ pub struct InMemoryGateway {
     namespace_provisioner: std::sync::RwLock<Option<Arc<dyn NamespaceProvisioner>>>,
     /// Set once, when the server starts.
     changes_policies: std::sync::OnceLock<Arc<dyn rights::ChangesPolicies>>,
+    /// Where a change of a file's rights is recorded before it is made.
+    rights_records: std::sync::OnceLock<Arc<dyn ControlAuditRecorder>>,
     /// What the namespaces made here are called, and whose each is. `ListBuckets` has
     /// only these where nothing keeps the names: on a server of one node.
     names_here: std::sync::Mutex<
@@ -954,6 +959,7 @@ impl InMemoryGateway {
             namespace_meta: std::sync::Arc::new(parking_lot::RwLock::new(namespace_meta_init)),
             namespace_provisioner: std::sync::RwLock::new(None),
             changes_policies: std::sync::OnceLock::new(),
+            rights_records: std::sync::OnceLock::new(),
             names_here: std::sync::Mutex::default(),
             // ADR-047: default to node 0. The runtime calls `with_node_id`
             // to wire the real id; single-node / in-memory tests keep 0.
@@ -3505,7 +3511,12 @@ impl InMemoryGateway {
         for (name, object, file) in names {
             // Pull the composition for size + tenant filter.
             let found = match comps.get(object) {
-                Ok(object) => Some(FoundFile { file, name, object }),
+                Ok(object) => Some(FoundFile {
+                    file,
+                    name,
+                    object,
+                    view: None,
+                }),
                 // Replaced since the names were listed, or removed. It may have
                 // been renamed as well, and had this name then.
                 Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {
@@ -3521,7 +3532,10 @@ impl InMemoryGateway {
                 }
                 Err(e) => return Err(composition_error(&e)),
             };
-            let Some(FoundFile { file, name, object }) = found else {
+            let Some(FoundFile {
+                file, name, object, ..
+            }) = found
+            else {
                 continue;
             };
             if same_tenant(object.tenant_id, tenant_id) {
@@ -3557,7 +3571,12 @@ impl InMemoryGateway {
                 };
                 let name = key.open(&now.name).map_err(|e| name_error(&e.into()))?;
                 let object = now.object;
-                return Ok(Some(FoundFile { file, name, object }));
+                return Ok(Some(FoundFile {
+                    file,
+                    name,
+                    object,
+                    view: None,
+                }));
             }
             FileRef::Name(name) => name,
         };
@@ -3570,7 +3589,12 @@ impl InMemoryGateway {
             match comps.get(id) {
                 Ok(object) => {
                     let name = name.to_owned();
-                    return Ok(Some(FoundFile { file, name, object }));
+                    return Ok(Some(FoundFile {
+                        file,
+                        name,
+                        object,
+                        view: None,
+                    }));
                 }
                 // Replaced or removed since the line above.
                 Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {}
@@ -3867,6 +3891,8 @@ struct FoundFile {
     file: CompositionId,
     name: String,
     object: kiseki_composition::Composition,
+    /// See [`crate::ops::FileNow::view`]. Only what a look at its rights found has one.
+    view: Option<View>,
 }
 
 use crate::logged_change::{Became, ChangeSender, LoggedChange, SharedLog};
@@ -4643,10 +4669,7 @@ impl GatewayOps for InMemoryGateway {
             .ok_or_else(unknown)?;
         let key = self.name_key(tenant_id, namespace_id).await?;
         let key = key.ok_or_else(unknown)?;
-        let directory = node.kind == kiseki_composition::node::NodeKind::Directory;
-        let rights = self
-            .rights_to_make(who, namespace_id, name, directory, node.condition)
-            .await?;
+        let rights = self.rights_to_make(who, namespace_id, name, &node).await?;
         let id = kiseki_common::ids::CompositionId(uuid::Uuid::new_v4());
         let Some(log) = self.compositions.log() else {
             self.compositions
@@ -4965,7 +4988,7 @@ impl GatewayOps for InMemoryGateway {
             };
         }
         let wants = match tells {
-            Tells::Nothing => None,
+            Tells::Nothing | Tells::Changed => None,
             Tells::Attributes => Some(judge::Wants::Attributes),
             Tells::Content => Some(judge::Wants::Read),
             Tells::May(wants) => Some(wants),
@@ -4975,8 +4998,18 @@ impl GatewayOps for InMemoryGateway {
             // not say so.
             let told = self.told(who, namespace_id, which, found, wants, until);
             found = told.await?.filter(theirs);
+        } else if let Some(found) = found.as_mut().filter(|_| tells == Tells::Changed) {
+            // The change is made: that this node cannot tell now does not undo it.
+            let view = self.view_now(who, namespace_id, FileRef::Id(found.file), until);
+            found.view = view.await.ok().flatten();
         }
-        let Some(FoundFile { file, name, object }) = found else {
+        let Some(FoundFile {
+            file,
+            name,
+            object,
+            view,
+        }) = found
+        else {
             return Ok(None);
         };
         let kind = match object.node.kind {
@@ -4995,7 +5028,32 @@ impl GatewayOps for InMemoryGateway {
             size: object.size,
             verifier: object.node.verifier,
             at_ms: object.node.at_ms,
+            rights: object.node.rights.as_ref().map(SealedRights::set_by),
+            view,
         }))
+    }
+
+    async fn file_list(
+        &self,
+        who: &Requester,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        which: FileRef<'_>,
+    ) -> Result<Option<crate::ops::FileList>, GatewayError> {
+        self.list_of_file(who, namespace_id, which).await
+    }
+
+    // I-L7, I-Acc8: no name and nobody in a span.
+    #[tracing::instrument(skip(self, who, which, new, request), fields(tenant_id = %who.tenant().0, namespace_id = %namespace_id.0))]
+    async fn change_file_rights(
+        &self,
+        who: &Requester,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        which: FileRef<'_>,
+        new: crate::ops::NewRights,
+        request: Option<[u8; 8]>,
+    ) -> Result<crate::ops::RightsChange, GatewayError> {
+        self.set_file_rights(who, namespace_id, which, new, request)
+            .await
     }
 
     // I-L7: no object name in a span; spans reach the node's logs.
@@ -5162,7 +5220,7 @@ impl GatewayOps for InMemoryGateway {
         who: &Requester,
         namespace_id: NamespaceId,
         which: FileRef<'_>,
-    ) -> Result<Option<Rights>, GatewayError> {
+    ) -> Result<Option<(Rights, Option<View>)>, GatewayError> {
         self.rights_on(who, namespace_id, which).await
     }
 

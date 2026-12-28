@@ -67,7 +67,11 @@ fn asked_entry(entry: pb::RightsEntry) -> Result<Entry, &'static str> {
     Ok(entry)
 }
 
-fn asked_list(
+/// A list as a request has it. `fault` says what is wrong with an entry.
+///
+/// # Errors
+/// `INVALID_ARGUMENT`: what is missing, unknown or wrong.
+pub fn asked_list(
     list: Option<pb::RightsList>,
     fault: fn(&Entry) -> Option<&'static str>,
 ) -> Result<Vec<Entry>, Status> {
@@ -111,14 +115,20 @@ fn told_entry(entry: Entry) -> pb::RightsEntry {
     }
 }
 
-fn told_list(list: Vec<Entry>) -> pb::RightsList {
+/// A list as an answer has it.
+#[must_use]
+pub fn told_list(list: Vec<Entry>) -> pb::RightsList {
     pb::RightsList {
         version: LIST_VERSION,
         entries: list.into_iter().map(told_entry).collect(),
     }
 }
 
-pub(super) fn asked_replaces(replaces: &str) -> Result<Option<Uuid>, Status> {
+/// Which change a request says that it replaces. `None`: there was none.
+///
+/// # Errors
+/// `INVALID_ARGUMENT`: it is no id.
+pub fn asked_replaces(replaces: &str) -> Result<Option<Uuid>, Status> {
     if replaces.is_empty() {
         return Ok(None);
     }

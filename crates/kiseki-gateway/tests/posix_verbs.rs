@@ -17,6 +17,7 @@ mod lists;
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
+use kiseki_common::rights::view::View;
 use kiseki_common::rights::{Identity, Requester, Rights};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
@@ -31,8 +32,9 @@ use kiseki_gateway::native::{ServerImpl, SigningKeys};
 use kiseki_gateway::nfs::NfsGateway;
 use kiseki_gateway::nfs_ops::NfsContext;
 use kiseki_gateway::ops::{
-    Directory, FileNow, FileRef, GatewayOps, ListedFile, ReadRequest, ReadResponse, ReadSurface,
-    Sends, Tells, WriteRequest, WriteResponse, WriteSurface,
+    Directory, FileList, FileNow, FileRef, GatewayOps, ListedFile, NewRights, ReadRequest,
+    ReadResponse, ReadSurface, RightsChange, Sends, Tells, WriteRequest, WriteResponse,
+    WriteSurface,
 };
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
@@ -167,6 +169,7 @@ impl Mount {
             name: name.into(),
             mode: mode.into(),
             verifier: vec![verifier; 8],
+            ..np::CreateRequest::default()
         };
         let (done, _): (np::CreateResponse, _) = self.call("create", &req, &[]).await?;
         Ok(done.attr.unwrap())
@@ -178,6 +181,7 @@ impl Mount {
             namespace_id: ns(),
             parent,
             name: name.into(),
+            ..np::MkdirRequest::default()
         };
         let (done, _): (np::MkdirResponse, _) = self.call("mkdir", &req, &[]).await?;
         Ok(done.attr.unwrap())
@@ -262,7 +266,10 @@ impl Mount {
             control: self.control(),
             namespace_id: ns(),
             node,
-            update: Some(np::AttrUpdate { size: Some(size) }),
+            update: Some(np::AttrUpdate {
+                size: Some(size),
+                ..np::AttrUpdate::default()
+            }),
         };
         let (now, _): (np::SetattrResponse, _) = self.call("setattr", &req, &[]).await?;
         Ok(now.attr.unwrap())
@@ -775,8 +782,26 @@ impl GatewayOps for Lossy {
         t: &Requester,
         n: NamespaceId,
         w: FileRef<'_>,
-    ) -> Result<Option<Rights>, GatewayError> {
+    ) -> Result<Option<(Rights, Option<View>)>, GatewayError> {
         self.inner.file_rights(t, n, w).await
+    }
+    async fn file_list(
+        &self,
+        t: &Requester,
+        n: NamespaceId,
+        w: FileRef<'_>,
+    ) -> Result<Option<FileList>, GatewayError> {
+        self.inner.file_list(t, n, w).await
+    }
+    async fn change_file_rights(
+        &self,
+        t: &Requester,
+        n: NamespaceId,
+        w: FileRef<'_>,
+        new: NewRights,
+        request: Option<[u8; 8]>,
+    ) -> Result<RightsChange, GatewayError> {
+        self.inner.change_file_rights(t, n, w, new, request).await
     }
     async fn list_directory(
         &self,

@@ -198,7 +198,7 @@ fn tls_cluster(w: &KisekiWorld) -> &super::cluster_harness::ClusterHarness {
 
 /// `tenant`'s certificate and key, in files of their own. The paths are the
 /// CA's, the certificate's and the key's.
-fn certificate(w: &KisekiWorld, tenant: uuid::Uuid) -> (tempfile::TempDir, [String; 3]) {
+pub(super) fn certificate(w: &KisekiWorld, tenant: uuid::Uuid) -> (tempfile::TempDir, [String; 3]) {
     let certs = tls_cluster(w).mtls_certs().expect("a cluster that has TLS");
     let cert = certs.mint_kiseki_tenant_cert(&tenant.to_string());
     let dir = tempfile::tempdir().expect("certificate directory");

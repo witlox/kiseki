@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId, ShardId};
 use kiseki_common::locks::LockOrDie as _;
+use kiseki_common::rights::view::View;
 use kiseki_common::rights::{Requester, Rights};
 use kiseki_composition::look::{Below, Look, Looked, There};
 use kiseki_composition::namespace::Namespace;
@@ -44,6 +45,17 @@ fn no_look(e: &CompositionError) -> GatewayError {
 
 fn keeps_changing() -> GatewayError {
     GatewayError::ServiceUnavailable("the name keeps changing".into())
+}
+
+/// The owner, group and mode of what has the name.
+fn view_of(judge: &Judge<'_>, key: &dyn NameKey) -> Option<View> {
+    let view = View::of(judge.list()?, judge.is_directory());
+    // The tokens of a namespace that there is not: they are no name's.
+    let nowhere = NamespaceId(uuid::Uuid::nil());
+    Some(view.numbered(|issuer, name| {
+        let token = key.token(nowhere, &format!("group {issuer}#{name}")).0;
+        u32::from_be_bytes([token[0], token[1], token[2], token[3]])
+    }))
 }
 
 /// Whether a look at the name that led to `file` still found that one.
@@ -266,11 +278,36 @@ impl InMemoryGateway {
             Verdict::Refused => return Err(GatewayError::AccessDenied),
             Verdict::NotThere => return Ok(None),
         }
+        let view = view_of(
+            &Judge::new(who, &counts.now.rights, &look),
+            counts.key.as_ref(),
+        );
         let Look { name, there, .. } = look;
         Ok(there.map(|there| FoundFile {
             file: there.file,
             name,
             object: there.object,
+            view,
+        }))
+    }
+
+    /// The owner, group and mode of something, for whoever has just changed it.
+    pub(super) async fn view_now(
+        &self,
+        who: &Requester,
+        namespace: NamespaceId,
+        which: FileRef<'_>,
+        until: Instant,
+    ) -> Result<Option<View>, GatewayError> {
+        let Some(counts) = self.what_counts(who.tenant(), namespace).await? else {
+            return Ok(None);
+        };
+        let look = self.look_at(&counts, which, until).await?;
+        Ok(look.and_then(|look| {
+            view_of(
+                &Judge::new(who, &counts.now.rights, &look),
+                counts.key.as_ref(),
+            )
         }))
     }
 
@@ -280,7 +317,7 @@ impl InMemoryGateway {
         who: &Requester,
         namespace: NamespaceId,
         which: FileRef<'_>,
-    ) -> Result<Option<Rights>, GatewayError> {
+    ) -> Result<Option<(Rights, Option<View>)>, GatewayError> {
         let (confirmed, key, until) = self.named_floor(who.tenant(), namespace).await?;
         let Some(key) = key else {
             return Ok(None);
@@ -296,7 +333,7 @@ impl InMemoryGateway {
         }
         let Some(counts) = self.what_counts(who.tenant(), namespace).await? else {
             let there = is_root || self.find_file(namespace, which, key.as_ref())?.is_some();
-            return Ok(there.then_some(Rights::ALL));
+            return Ok(there.then_some((Rights::ALL, None)));
         };
         let look = self.look_at(&counts, which, until).await?;
         let theirs = |look: &Look| {
@@ -308,7 +345,7 @@ impl InMemoryGateway {
         };
         let judge = Judge::new(who, &counts.now.rights, &look);
         match judge.says(Wants::Attributes) {
-            Verdict::Yes => Ok(Some(judge.rights())),
+            Verdict::Yes => Ok(Some((judge.rights(), view_of(&judge, counts.key.as_ref())))),
             Verdict::Refused => Err(GatewayError::AccessDenied),
             Verdict::NotThere => Ok(None),
         }

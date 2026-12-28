@@ -12,6 +12,7 @@ use aws_lc_rs::digest;
 use futures::StreamExt;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::rights::view::View;
 use kiseki_common::rights::{Requester, Right, Rights, Whose};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 
@@ -21,8 +22,8 @@ use crate::nfs4_server::SessionManager;
 use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
 use crate::nfs_lock::LockManager;
 use crate::ops::{
-    Directory, FileNow, FileRef, GatewayOps, NextVersion, ReadSurface, Sends, Tells, Wants,
-    FIND_TRIES,
+    Directory, FileList, FileNow, FileRef, GatewayOps, NewRights, NextVersion, ReadSurface,
+    RightsChange, Sends, Tells, Wants, FIND_TRIES,
 };
 use crate::write_memory::{no_room, Full, Patience, Room, Wanted, WriteMemory};
 use kiseki_common::locks::LockOrDie;
@@ -55,8 +56,13 @@ pub struct NfsAttrs {
     pub nlink: u32,
     pub uid: u32,
     pub gid: u32,
+    /// Whose it is, by the rights list that the mode is from. `None`: this server has
+    /// none.
+    pub view: Option<View>,
     pub fileid: u64,
     /// Another number whenever the file holds something else.
+    pub version: u64,
+    /// The same, and whenever its rights are others.
     pub change: u64,
     /// When it was last written, since 1970: mtime and ctime. A client keeps
     /// what it has cached of a file while this is the same.
@@ -449,23 +455,23 @@ impl<G: GatewayOps> NfsContext<G> {
     /// The same for the answer to a change of `fh`, which its maker is told
     /// whatever else they may see.
     pub(crate) async fn getattr_changed(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
-        self.attributes(fh, Tells::Nothing).await
+        self.attributes(fh, Tells::Changed).await
     }
 
     async fn attributes(&self, fh: &FileHandle, tells: Tells) -> Result<NfsAttrs, GatewayError> {
         let node = |id| self.find(FileRef::Id(id), ReadSurface::PosixFloorMet, tells);
         let now = match self.handles.kind(fh) {
             Some(HandleKind::PseudoRoot | HandleKind::Root) => {
-                if tells != Tells::Nothing {
-                    // Whether there is a namespace is no secret, so that is not
-                    // looked at.
-                    self.rights(FileRef::Name("")).await?;
-                }
-                return Ok(directory_attrs(fh));
+                // Whether there is a namespace is no secret, so that is not looked at.
+                let view = match self.rights_and_view(FileRef::Name("")).await {
+                    Err(_) if tells == Tells::Changed => None,
+                    rights => rights?.and_then(|(_, view)| view),
+                };
+                return Ok(directory_attrs(fh).seen_as(view, None));
             }
             Some(HandleKind::Directory(id)) => {
                 let now = node(id).await?.filter(is_directory);
-                return now.map(|_| directory_attrs(fh)).ok_or_else(gone);
+                return now.map(|now| attrs_of(fh, &now)).ok_or_else(gone);
             }
             Some(HandleKind::Symlink(id)) => {
                 let now = node(id).await?;
@@ -550,6 +556,12 @@ impl<G: GatewayOps> NfsContext<G> {
             .await
     }
 
+    /// The same, to answer whoever has just made or changed it.
+    async fn changed(&self, id: CompositionId) -> Result<Option<FileNow>, GatewayError> {
+        self.find(FileRef::Id(id), ReadSurface::PosixFloorMet, Tells::Changed)
+            .await
+    }
+
     /// The same by name.
     async fn named(&self, name: &str) -> Result<Option<FileNow>, GatewayError> {
         let which = FileRef::Name(name);
@@ -617,6 +629,15 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// What whoever asks may do with it, `None` if it is not there for them.
     async fn rights(&self, which: FileRef<'_>) -> Result<Option<Rights>, GatewayError> {
+        let rights = self.rights_and_view(which).await?;
+        Ok(rights.map(|(rights, _)| rights))
+    }
+
+    /// The same, and whose it is.
+    async fn rights_and_view(
+        &self,
+        which: FileRef<'_>,
+    ) -> Result<Option<(Rights, Option<View>)>, GatewayError> {
         let rights = self
             .gateway
             .file_rights(&self.who, self.namespace_id, which);
@@ -1313,7 +1334,7 @@ impl<G: GatewayOps> NfsContext<G> {
             let _name = self.names.lock(name).await;
             self.check_parent(&at).await?;
             let (now, new) = match (self.named(name).await?, how) {
-                (None, _) => self.create_locked(name, how).await?,
+                (None, _) => self.create_locked(name, how, at.mode).await?,
                 (Some(now), CreateHow::Unchecked { .. }) if now.kind == NodeKind::File => {
                     (now, false)
                 }
@@ -1365,6 +1386,7 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         name: &str,
         how: CreateHow,
+        mode: Option<u32>,
     ) -> Result<(FileNow, bool), GatewayError> {
         // Of this request alone if the client has none.
         let verifier = match how {
@@ -1374,15 +1396,16 @@ impl<G: GatewayOps> NfsContext<G> {
         let node = NodeCreate {
             condition: NameCondition::Absent,
             verifier: Some(verifier),
+            mode,
             ..NodeCreate::default()
         };
-        let made = self
+        let created = self
             .gateway
             .create_node(&self.who, self.namespace_id, name, node)
             .await;
         // Another node may have renamed or removed it by now.
         let moved = || GatewayError::ServiceUnavailable("the name changed meanwhile".into());
-        let refused = match made {
+        let refused = match created {
             Ok(file) => {
                 let now = self.node(file).await?.ok_or_else(moved)?;
                 return Ok((now, true));
@@ -1768,6 +1791,63 @@ impl<G: GatewayOps> NfsContext<G> {
         self.getattr_changed(fh).await
     }
 
+    /// Change whom it lets do what (`I-Acc7`).
+    ///
+    /// # Errors
+    /// `AccessDenied`; `NotFound`: it is gone, or they may not know of it.
+    /// `OperationNotSupported`: it has no list of its own here. Else as
+    /// [`GatewayOps::change_file_rights`].
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) async fn change_rights(
+        &self,
+        fh: &FileHandle,
+        new: NewRights,
+        request: Option<[u8; 8]>,
+    ) -> Result<RightsChange, GatewayError> {
+        let which = self.which(fh)?;
+        let changed =
+            self.gateway
+                .change_file_rights(&self.who, self.namespace_id, which, new, request);
+        changed.await
+    }
+
+    /// Its rights list.
+    ///
+    /// # Errors
+    /// As [`Self::change_rights`].
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) async fn list_of(&self, fh: &FileHandle) -> Result<FileList, GatewayError> {
+        let which = self.which(fh)?;
+        let list = self
+            .gateway
+            .file_list(&self.who, self.namespace_id, which)
+            .await?;
+        list.ok_or_else(|| GatewayError::NotFound("no such file or directory".into()))
+    }
+
+    /// Whether it is whoever asks who owns it, and whether they are in its group.
+    /// `None`: this server keeps no rights, or the list names nobody as that.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn belongs(&self, attrs: &NfsAttrs) -> (Option<bool>, Option<bool>) {
+        let Some(view) = &attrs.view else {
+            return (None, None);
+        };
+        let owner = view.owner.as_ref().map(|_| view.is_owner(&self.who));
+        let group = view.group.as_ref().map(|_| view.has_in_group(&self.who));
+        (owner, group)
+    }
+
+    /// What a handle leads to.
+    fn which(&self, fh: &FileHandle) -> Result<FileRef<'static>, GatewayError> {
+        match self.handles.kind(fh) {
+            Some(HandleKind::PseudoRoot | HandleKind::Root) => Ok(FileRef::Name("")),
+            Some(HandleKind::Directory(id) | HandleKind::File(id) | HandleKind::Symlink(id)) => {
+                Ok(FileRef::Id(id))
+            }
+            None => Err(GatewayError::ProtocolError("stale handle".into())),
+        }
+    }
+
     /// The path of a directory from the namespace root, empty for the root.
     ///
     /// # Errors
@@ -1807,6 +1887,7 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(Place {
             path: within(&dir, name),
             dir: Some(fh),
+            mode: None,
         })
     }
 
@@ -1891,6 +1972,7 @@ impl<G: GatewayOps> NfsContext<G> {
             kind,
             condition: NameCondition::Absent,
             verifier: by,
+            mode: at.mode,
             ..NodeCreate::default()
         };
         let made = self
@@ -1907,7 +1989,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 }
                 return Err(e);
             }
-            made => self.node(made?).await?,
+            made => self.changed(made?).await?,
         };
         // Another node may have removed it by now.
         Ok(seen(&now.ok_or_else(gone)?))
@@ -1925,13 +2007,7 @@ impl<G: GatewayOps> NfsContext<G> {
     /// # Errors
     /// `NotFound`: it is gone, or they may not know of it. `AccessDenied`.
     pub async fn access(&self, fh: &FileHandle) -> Result<u32, GatewayError> {
-        let which = match self.handles.kind(fh) {
-            Some(HandleKind::PseudoRoot | HandleKind::Root) => FileRef::Name(""),
-            Some(HandleKind::Directory(id) | HandleKind::File(id) | HandleKind::Symlink(id)) => {
-                FileRef::Id(id)
-            }
-            None => return Err(GatewayError::ProtocolError("stale handle".into())),
-        };
+        let which = self.which(fh)?;
         let rights = self.rights(which).await?;
         if rights.is_none() && matches!(which, FileRef::Name(_)) {
             // There is no namespace yet: nothing says no, and nothing is there.
@@ -2331,6 +2407,16 @@ pub struct Place {
     path: String,
     /// The directory a client named; by now it may have another path.
     dir: Option<FileHandle>,
+    /// What a client wants the mode of a thing to be that is made here.
+    mode: Option<u32>,
+}
+
+impl Place {
+    /// The place where something is to be made with this mode.
+    #[must_use]
+    pub fn with_mode(self, mode: Option<u32>) -> Self {
+        Self { mode, ..self }
+    }
 }
 
 impl std::ops::Deref for Place {
@@ -2351,6 +2437,7 @@ impl From<&str> for Place {
         Self {
             path: path.to_owned(),
             dir: None,
+            mode: None,
         }
     }
 }
@@ -2463,11 +2550,13 @@ pub(crate) fn handle_of<T>(kind: &NodeKind<T>, file: CompositionId) -> FileHandl
 }
 
 fn attrs_of(fh: &FileHandle, now: &FileNow) -> NfsAttrs {
+    let view = now.view.clone();
     let (file_type, size, mode) = match &now.kind {
         NodeKind::File => (FileType::Regular, now.size, 0o644),
         NodeKind::Symlink(target) => (FileType::Symlink, target.len() as u64, 0o777),
-        NodeKind::Directory => return directory_attrs(fh),
+        NodeKind::Directory => return directory_attrs(fh).seen_as(view, now.rights),
     };
+    let version = number(now.object.0.as_bytes());
     NfsAttrs {
         file_type,
         size,
@@ -2475,9 +2564,31 @@ fn attrs_of(fh: &FileHandle, now: &FileNow) -> NfsAttrs {
         nlink: 1,
         uid: 0,
         gid: 0,
+        view: None,
         fileid: number(fh),
-        change: number(now.object.0.as_bytes()),
+        version,
+        change: version,
         modified: modified(now),
+    }
+    .seen_as(view, now.rights)
+}
+
+impl NfsAttrs {
+    /// With what the rights list shows, which `change` set.
+    fn seen_as(mut self, view: Option<View>, change: Option<uuid::Uuid>) -> Self {
+        // The bits of a symlink say nothing anywhere.
+        if let Some(view) = view
+            .as_ref()
+            .filter(|_| self.file_type != FileType::Symlink)
+        {
+            self.mode = view.mode;
+        }
+        // Both halves: a request that is sent again repeats the first.
+        let both = |change: uuid::Uuid| number(change.as_bytes()) ^ number(&change.as_bytes()[8..]);
+        self.change ^= change.map_or(0, both);
+        self.gid = view.as_ref().map_or(0, |view| view.group_number);
+        self.view = view;
+        self
     }
 }
 
@@ -2525,7 +2636,9 @@ pub(crate) fn directory_attrs(fh: &FileHandle) -> NfsAttrs {
         nlink: 2,
         uid: 0,
         gid: 0,
+        view: None,
         fileid: number(fh),
+        version: number(fh),
         change: number(fh),
         modified: time_now(),
     }

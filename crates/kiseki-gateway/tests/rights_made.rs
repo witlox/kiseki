@@ -103,11 +103,7 @@ async fn what_is_made_has_its_maker_and_what_it_inherits() {
     assert_eq!(directory, inherits);
 
     // Bob's own entry, and what Alice's gives her here.
-    let of_d = [
-        itself(made_directory("alice")),
-        itself(everybody_reads()),
-        itself(lets_through.clone()),
-    ];
+    let of_d = [made_file("alice"), itself(everybody_reads())];
     let bobs: Vec<Entry> = [made_file("bob")].into_iter().chain(of_d.clone()).collect();
     assert_eq!(put(&gw, &bob, "d/f").await.unwrap(), bobs);
     let id = write(&gw, &bob, "d/typed", Some("text/plain"))
@@ -141,11 +137,7 @@ async fn what_is_made_has_its_maker_and_what_it_inherits() {
     let nobody = Requester::unidentified(TENANT);
     assert_eq!(put(&gw, &nobody, "d/g").await.unwrap(), of_d);
     // Not below `d`, whatever the name looks like.
-    let at_root = [
-        made_file("bob"),
-        itself(everybody_reads()),
-        itself(lets_through),
-    ];
+    let at_root = [made_file("bob"), itself(everybody_reads())];
     assert_eq!(put(&gw, &bob, "dd/f").await.unwrap(), at_root);
 }
 
@@ -351,6 +343,7 @@ async fn on_a_server_of_one_node_no_list_is_written() {
     rights.set(Some((vec![anyone.clone()], Source::Development)));
     let itself = Entry {
         applies_to: AppliesTo::ITSELF,
+        rights: Rights::of(&[Right::Read, Right::Write, Right::Delete]),
         ..anyone
     };
     assert_eq!(put(&gw, &nobody, "g").await.unwrap(), [itself]);

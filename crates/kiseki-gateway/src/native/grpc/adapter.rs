@@ -347,6 +347,26 @@ impl GatewayDataService for GrpcAdapter {
         self.inner.setattr(&principal, req).await.map(Response::new)
     }
 
+    async fn get_file_rights(
+        &self,
+        request: Request<np::GetFileRightsRequest>,
+    ) -> Result<Response<np::GetFileRightsResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        let told = self.inner.get_file_rights(&principal, req).await;
+        told.map(Response::new)
+    }
+
+    async fn set_file_rights(
+        &self,
+        request: Request<np::SetFileRightsRequest>,
+    ) -> Result<Response<np::SetFileRightsResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        let told = self.inner.set_file_rights(&principal, req).await;
+        told.map(Response::new)
+    }
+
     async fn read_dir(
         &self,
         request: Request<np::ReadDirRequest>,

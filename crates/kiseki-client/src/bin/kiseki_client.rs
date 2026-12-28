@@ -17,12 +17,12 @@
 use std::path::PathBuf;
 
 use kiseki_client::cache::{CacheConfig, CacheManager, CacheMode};
-#[cfg(all(feature = "fuse", feature = "native"))]
+#[cfg(feature = "native")]
 use kiseki_client::native_remote::NativeRemoteGateway;
 use kiseki_client::staging::{StagingConfig, StagingManager};
-#[cfg(all(feature = "fuse", feature = "native"))]
+#[cfg(feature = "native")]
 use kiseki_client::tls_files::TlsFiles;
-#[cfg(all(feature = "fuse", feature = "native"))]
+#[cfg(feature = "native")]
 use kiseki_client::token_file::TokenFile;
 use kiseki_common::ids::OrgId;
 
@@ -97,6 +97,14 @@ fn main() {
 
     match args[1].as_str() {
         "mount" => handle_mount(&args[2..]),
+        #[cfg(feature = "native")]
+        "rights" => match rights(&args[2..]) {
+            Ok(told) => print!("{told}"),
+            Err(why) => {
+                eprintln!("Error: {}", why.trim_end());
+                std::process::exit(1);
+            }
+        },
         "stage" => handle_stage(&args[2..]),
         "cache" => handle_cache(&args[2..]),
         "whoami" => handle_whoami(&args[2..]),
@@ -126,6 +134,7 @@ USAGE:
 
 COMMANDS:
     mount       Mount a Kiseki filesystem via FUSE
+    rights      Show or change who may do what with a file or a directory
     stage       Dataset staging (pre-fetch, status, release)
     cache       Cache management (stats, wipe)
     whoami      Show authenticated tenant identity (scrapes /cluster/info)
@@ -160,6 +169,19 @@ MOUNT OPTIONS:
     --read-write             Compatibility alias for the default (RW) — kept so
                              existing scripts that opt in explicitly still work.
     --cache-dir <path>       Cache directory (default: /tmp/kiseki-cache)
+
+RIGHTS (without a mount; --endpoint, --ca, --cert, --key, --token-file and
+--namespace as for a mount, and PATH as it is in the bucket):
+    rights show PATH             The list, the mode, the owner and the group
+    rights set PATH FILE         Put the list in FILE (- for the standard input)
+                                 in its place. Take it from `show`: it names the
+                                 change it was made from, so that nobody's later
+                                 one is lost
+    rights apply PATH            Give everything below the directory the list that
+                                 it would get if its owner made it there now. What
+                                 somebody has closed since is opened by that
+    rights owner PATH identity:ISSUER#SUBJECT
+    rights group PATH group:ISSUER#NAME
 
 STAGE OPTIONS:
     --dataset <path>     Stage a dataset (pre-fetch chunks into L2 cache)
@@ -218,7 +240,7 @@ fn unmountable(endpoint: Option<&str>) -> Option<String> {
 
 /// What to connect with, and the tenant to mount: the certificate's, or
 /// `without` one the bootstrap tenant.
-#[cfg(all(feature = "fuse", feature = "native"))]
+#[cfg(feature = "native")]
 fn tls_and_tenant(
     ca: Option<PathBuf>,
     cert: Option<PathBuf>,
@@ -231,7 +253,7 @@ fn tls_and_tenant(
 }
 
 /// A pool of connections to `addr`, if that server answers on them.
-#[cfg(all(feature = "fuse", feature = "native"))]
+#[cfg(feature = "native")]
 async fn connected(
     addr: String,
     tls: Option<TlsFiles>,
@@ -245,6 +267,82 @@ async fn connected(
     };
     gw.accepted(tenant).await?;
     Ok(gw)
+}
+
+/// `kiseki-client rights`: what it has to say.
+#[cfg(feature = "native")]
+fn rights(args: &[String]) -> Result<String, String> {
+    use kiseki_client::file_rights::{FileRights, Step};
+    let file = |name| std::env::var_os(name).map(PathBuf::from);
+    let mut endpoint = None;
+    let mut bucket = "default".to_owned();
+    let [mut ca, mut cert, mut key, mut token] = [
+        "KISEKI_CA_PATH",
+        "KISEKI_CERT_PATH",
+        "KISEKI_KEY_PATH",
+        "KISEKI_TOKEN_FILE",
+    ]
+    .map(file);
+    let mut words = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if !arg.starts_with("--") {
+            words.push(arg.as_str());
+            continue;
+        }
+        let value = args.next().ok_or_else(|| format!("{arg} takes a value"));
+        match arg.as_str() {
+            "--endpoint" => endpoint = Some(value?),
+            "--namespace" => bucket.clone_from(value?),
+            "--ca" => ca = Some(value?.into()),
+            "--cert" => cert = Some(value?.into()),
+            "--key" => key = Some(value?.into()),
+            "--token-file" => token = Some(value?.into()),
+            _ => return Err(format!("unknown option {arg}")),
+        }
+    }
+    let (step, path) = match words[..] {
+        ["show", path] => (Step::Show, path),
+        ["set", path, file] => {
+            let text = if file == "-" {
+                std::io::read_to_string(std::io::stdin())
+            } else {
+                std::fs::read_to_string(file)
+            };
+            (Step::Set(text.map_err(|e| format!("{file}: {e}"))?), path)
+        }
+        ["apply", path] => (Step::Apply, path),
+        ["owner", path, who] => (Step::Owner(who.into()), path),
+        ["group", path, who] => (Step::Group(who.into()), path),
+        _ => return Err("takes show, set, apply, owner or group; see kiseki-client help".into()),
+    };
+    let endpoint = endpoint.ok_or("--endpoint kiseki://HOST:PORT is missing")?;
+    let addr = endpoint.strip_prefix("kiseki://");
+    let addr = addr.ok_or("--endpoint takes kiseki://HOST:PORT")?;
+    let (tls, tenant) = tls_and_tenant(ca, cert, key, OrgId(uuid::Uuid::from_u128(1)))?;
+    if token.is_some() && tls.is_none() {
+        return Err("--token-file needs TLS: whoever sees a token can use it".into());
+    }
+    let namespace = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_DNS,
+        bucket.as_bytes(),
+    ));
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let tokens = match token {
+            Some(file) => {
+                let opened = TokenFile::open(file).await;
+                Some(opened.map_err(|e| format!("--token-file: {e}"))?)
+            }
+            None => None,
+        };
+        let addr = addr.trim_end_matches('/').to_owned();
+        let server = connected(addr, tls, tenant, 1, tokens).await;
+        let server = server.map_err(|e| format!("{endpoint}: {e}"))?;
+        FileRights::new(server, tenant, namespace)
+            .run(&step, path)
+            .await
+    })
 }
 
 #[allow(clippy::too_many_lines)] // mount has lots of CLI flag wiring

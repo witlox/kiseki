@@ -18,6 +18,7 @@ pub mod cache;
 pub mod client_cache_kernel;
 pub mod discovery;
 pub mod error;
+pub mod file_rights;
 #[cfg(feature = "fuse")]
 #[allow(missing_docs, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub mod fuse_daemon;
