@@ -212,6 +212,25 @@ pub(crate) fn describe(
                 outcome
             ],
         ),
+        ControlAuditAction::UseTicket {
+            tenant,
+            id,
+            provider,
+            service_key,
+        } => (
+            AuditEventType::AuthSuccess,
+            Some(*tenant),
+            audit_text![
+                "Kerberos ticket ",
+                Named(id),
+                " of the realm of ",
+                Named(provider),
+                ", opened with the service key ",
+                service_key,
+                ": ",
+                outcome
+            ],
+        ),
         ControlAuditAction::ChangeUnnamedObject {
             tenant,
             namespace,
@@ -297,6 +316,8 @@ pub(crate) fn describe(
                     ProviderChange::TakeAwayKey => "a key taken away",
                     ProviderChange::Remove => "one removed",
                     ProviderChange::EndSessions => "sessions ended",
+                    ProviderChange::Keytab => "a keytab entered",
+                    ProviderChange::TakeAwayServiceKeys => "Kerberos keys taken away",
                 },
                 ": ",
                 outcome
@@ -976,6 +997,36 @@ mod tests {
                 Some(t),
                 "NFS pass KN1, vouched for by https://idp.example with the signing key k1: \
                  applied",
+            ),
+            (
+                ControlAuditAction::UseTicket {
+                    tenant: t,
+                    id: "0a1b".into(),
+                    provider: "https://idp.example".into(),
+                    service_key: 7,
+                },
+                AuditEventType::AuthSuccess,
+                Some(t),
+                "Kerberos ticket 0a1b of the realm of https://idp.example, opened with the \
+                 service key 7: applied",
+            ),
+            (
+                ControlAuditAction::ChangeProviders {
+                    tenant: t,
+                    what: ProviderChange::Keytab,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "ChangeIdentityProviders, a keytab entered: applied",
+            ),
+            (
+                ControlAuditAction::ChangeProviders {
+                    tenant: t,
+                    what: ProviderChange::TakeAwayServiceKeys,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "ChangeIdentityProviders, Kerberos keys taken away: applied",
             ),
             (
                 ControlAuditAction::ChangeProviders {

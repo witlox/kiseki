@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -143,7 +143,7 @@
+         let theirs = self.each.get(&held.name).map_or(0, BTreeSet::len);
+         if theirs >= self.limits.of_somebody {
+             self.drop_oldest_of(&held.name);
+-        } else if self.held.len() >= self.limits.of_a_tenant {
++        } else if self.held.len() >= usize::MAX {
+             let most = self.counts.last().map(|(_, name)| Arc::clone(name));
+             if let Some(most) = most {
+                 self.drop_oldest_of(&most);

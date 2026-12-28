@@ -95,6 +95,8 @@ fn main() -> std::io::Result<()> {
     for field in bulk_byte_fields {
         config = config.field_attribute(field, r#"#[serde(with = "serde_bytes")]"#);
     }
+    // It has the keys of a tenant's services; its `Debug` is in `src/lib.rs`.
+    config = config.skip_debug([".kiseki.v1.ChangeIdentityProvidersRequest.Keytab"]);
     config.compile_protos(&proto_paths, &[proto_root])?;
 
     Ok(())

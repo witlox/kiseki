@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index baeecc33..4e0ab14b 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1667,7 +1667,7 @@ async fn op_secinfo<G: GatewayOps>(
+     state: &mut CompoundState,
+ ) -> (u32, Vec<u8>) {
+     let (status, _) = op_lookup(reader, ctx, state).await;
+-    if status != nfs4_status::NFS4_OK {
++    if status == u32::MAX {
+         return refused(op::SECINFO, status);
+     }
+     state.current_fh = None;

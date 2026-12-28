@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..85500fc2 100644
+index 7493e9ae..9741f38b 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -426,7 +426,7 @@ impl SessionManager {
+@@ -647,7 +647,7 @@ impl SessionManager {
  
      fn keep(&self, turn: &Turn<'_>, answer: &[u8]) {
          let mut state = self.state();
 -        let kept = answer.len() <= MAX_KEPT && state.slot(turn).is_some_and(|slot| slot.keep);
 +        let kept = state.slot(turn).is_some_and(|slot| slot.keep);
-         if kept && state.holds_more(turn.client, weight(answer.len())) {
+         if kept && state.holds_more(turn.user.client, weight(answer.len())) {
              if let Some(slot) = state.slot(turn) {
                  slot.answer = Some(answer.to_vec());

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -95,7 +95,7 @@
+     /// Whom a token with these `claims` names.
+     pub(super) fn of_token(&self, claims: &Value) -> Result<String, Refused> {
+         let subject = claims.get(&self.claim).and_then(Value::as_str);
+-        let subject = subject.filter(|subject| self.takes(subject));
++        let subject = subject.filter(|subject| super::is_name(subject));
+         subject.map(str::to_owned).ok_or(Refused::Claim)
+     }
+ 

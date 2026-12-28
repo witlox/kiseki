@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-control/src/idp/providers.rs b/crates/kiseki-control/src/idp/providers.rs
 --- a/crates/kiseki-control/src/idp/providers.rs
 +++ b/crates/kiseki-control/src/idp/providers.rs
-@@ -293,6 +293,7 @@
-         let at = self.position(issuer).ok_or(BadProvider::Unknown)?;
-         let gone = self.kept.remove(at);
+@@ -433,6 +433,7 @@
+             self.left.push(Left::of(&gone.provider));
+         }
          self.ended = self.ended.max(gone.ended);
 +        self.removed.retain(|key| key.issuer != issuer);
          Ok(())

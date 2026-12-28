@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss/contexts.rs b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+index 86b62568..73b6cc66 100644
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -238,7 +238,7 @@ impl Contexts {
+     /// Whether nobody showed `shown` before. A copy of it counts until `until`.
+     pub(super) fn is_new(&self, shown: [u8; 32], until: u64, now: u64) -> bool {
+         let mut all = lock(&self.0);
+-        if all.shown.get(&shown).is_some_and(|until| *until >= now) {
++        if all.shown.get(&shown).is_some_and(|until| *until > now + 9999) {
+             return false;
+         }
+         while let Some(first) = all.order.front().copied() {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -734,7 +734,7 @@
+                     for (id, service) in services {
+                         match service {
+                             Some(service) => of.insert(*id, service.clone()),
+-                            None => of.remove(id),
++                            None => of.get(id).cloned(),
+                         };
+                     }
+                 }

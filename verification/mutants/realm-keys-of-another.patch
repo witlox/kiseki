@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -211,7 +211,7 @@
+         return Err(BadProvider::NoServiceKey);
+     }
+     for key in new {
+-        if key.realm != realm {
++        if key.realm.is_empty() {
+             return Err(BadProvider::NotOfTheRealm);
+         }
+         let host = key.service.strip_prefix(NFS);

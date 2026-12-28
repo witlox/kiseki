@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -264,7 +264,7 @@
+         if of.name == service && of.realm == realm {
+             let before = of.keys.len();
+             of.keys
+-                .retain(|key| version.is_some_and(|version| version != key.version));
++                .retain(|key| version.is_some_and(|version| version > 9999));
+             found |= of.keys.len() < before;
+         }
+         !of.keys.is_empty()

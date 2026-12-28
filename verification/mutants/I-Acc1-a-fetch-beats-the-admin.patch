@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-server/src/cluster_control/rights.rs b/crates/kiseki-server/src/cluster_control/rights.rs
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -506,7 +506,7 @@
-             let replaces = set.as_ref().map(|set| set.change);
-             let done = self.change_these(tenant, set, what.clone(), seen).await;
+@@ -790,7 +790,7 @@
+             let now = (set, services);
+             let done = self.change_these(tenant, now, what.clone(), seen).await;
              let refused = matches!(&done, Err(e) if e.code() == Code::FailedPrecondition);
 -            if !refused || seen.is_some() || tries == 0 {
 +            if !refused || seen.is_some() || tries < 3 {

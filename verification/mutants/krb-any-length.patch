@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..9768a279 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -172,7 +172,7 @@ pub struct Accepted {
+ /// # Errors
+ /// Why nobody is let in.
+ pub fn accept(keys: &[ServiceKey], token: &[u8], now: u64) -> Result<Accepted, NoContext> {
+-    if token.len() > MAX_TOKEN {
++    if token.is_empty() {
+         return Err(NoContext::Unreadable);
+     }
+     let request = Request::read(token)?;

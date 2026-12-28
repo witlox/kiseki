@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/etype.rs b/crates/kiseki-keymanager/src/kerberos/etype.rs
+index 3b6f05cc..37f3f3d6 100644
+--- a/crates/kiseki-keymanager/src/kerberos/etype.rs
++++ b/crates/kiseki-keymanager/src/kerberos/etype.rs
+@@ -148,7 +148,7 @@ impl Key {
+     /// The key that is made of this one for a use (RFC 3961 §5.3, RFC 8009 §5).
+     fn derived(&self, usage: u32, what: u8, length: usize) -> Result<Zeroizing<Vec<u8>>, Wrong> {
+         let mut label = [0; 5];
+-        label[..4].copy_from_slice(&usage.to_be_bytes());
++        label[..4].copy_from_slice(&(usage.min(2)).to_be_bytes());
+         label[4] = what;
+         let mut out = Zeroizing::new(Vec::with_capacity(64));
+         if self.etype.is_sha1() {

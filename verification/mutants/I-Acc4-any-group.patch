@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-common/src/rights.rs b/crates/kiseki-common/src/rights.rs
+index 384a90f0..541abc48 100644
 --- a/crates/kiseki-common/src/rights.rs
 +++ b/crates/kiseki-common/src/rights.rs
-@@ -181,7 +181,7 @@
+@@ -304,7 +304,7 @@ impl Who {
                  *issuer == requester.issuer && *subject == requester.subject
              }
              Self::Group { issuer, name } => {
--                *issuer == requester.issuer && requester.groups.contains(name)
-+                *issuer == requester.issuer && !name.is_empty()
+-                *issuer == requester.issuer && requester.groups.count_for(name, allow)
++                *issuer == requester.issuer && (!name.is_empty() || allow)
              }
              Self::Every | Self::Anyone => true,
          }

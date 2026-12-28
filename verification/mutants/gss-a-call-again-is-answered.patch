@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..1cc8a6d7 100644
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -343,7 +343,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
+         let call = match gss.asked(tenant, header, message, now).await {
+             Asked::Call(call) => call,
+             Asked::Answer(answer) => return Done::Answer(answer),
+-            Asked::Again => return Done::Dropped,
++            Asked::Again => return weak(),
+         };
+         let answer = if gss.end(&call) {
+             self.for_everybody(files, header, message).await

@@ -7,6 +7,7 @@ use kiseki_common::rights::{Entry, Policy, Source, TenantRights};
 use tonic::Status;
 use uuid::Uuid;
 
+use crate::idp::kerberos::{NewKey, Services};
 use crate::idp::providers::{Change, Providers};
 
 /// What somebody set, and the change that did.
@@ -113,4 +114,19 @@ pub trait RightsRegistry: Send + Sync {
         change: Change,
         seen: Option<Uuid>,
     ) -> Result<Uuid, Status>;
+
+    /// What a tenant gets tickets for, and the keys.
+    ///
+    /// # Errors
+    /// As [`Self::providers`].
+    async fn services(&self, tenant: OrgId) -> Result<Services, Status>;
+
+    /// Reads a keytab. Why some of its keys are not used comes with it.
+    ///
+    /// # Errors
+    /// It is none, or none of its keys can be used.
+    fn read_keytab(&self, file: &[u8]) -> Result<(Vec<NewKey>, Vec<String>), Status>;
+
+    /// What a kind of encryption is called.
+    fn kind(&self, number: u16) -> String;
 }

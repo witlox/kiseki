@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/hold_registry.rs
++++ b/crates/kiseki-server/src/cluster_control/hold_registry.rs
+@@ -232,7 +232,6 @@
+                 "SetNamespaceRights"
+                     | "SetTenantRights"
+                     | "SetTenantProviders"
+-                    | "SetTenantServices"
+             ) =>
+         {
+             ("not confirmed", "Look at them before you try again")

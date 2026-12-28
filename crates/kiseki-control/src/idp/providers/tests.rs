@@ -1,3 +1,4 @@
+use super::super::kerberos::Naming;
 use super::super::session::{Over, Session, DEFAULT_LIFE_S};
 use super::super::tests::{token, Signer, ISSUER, NOW};
 use super::*;
@@ -14,6 +15,7 @@ fn provider(issuer: &str, keys: &[(&str, &Signer)]) -> Provider {
         groups_claim: "groups".into(),
         group_prefix: String::new(),
         conditions: Vec::new(),
+        naming: Naming::default(),
         keys: keys.iter().map(key).collect(),
     }
 }
@@ -25,7 +27,7 @@ fn having(keys: &[(&str, &Signer)]) -> Providers {
 }
 
 fn enter(providers: &mut Providers, provider: Provider) {
-    providers.enter(provider, false).unwrap();
+    providers.enter(provider, false, false).unwrap();
 }
 
 /// Alice's token of a minute ago, signed by `signer` under the id `key`.
@@ -61,13 +63,13 @@ fn a_key_that_is_taken_away_ends_what_it_vouched_for_and_nothing_else() {
     for published in [&both, &renamed] {
         let keys = published.keys.clone();
         assert_eq!(providers.fetched(ISSUER, keys), Ok(false));
-        let again = providers.enter(published.clone(), false);
+        let again = providers.enter(published.clone(), false, false);
         assert_eq!(again, Err(BadProvider::TakenAway));
     }
     assert!(!providers.still_counts(&by_one));
 
     // The admin may bring it back. That does not bring back what it vouched for.
-    providers.enter(both, true).unwrap();
+    providers.enter(both, true, false).unwrap();
     assert!(!providers.still_counts(&by_one));
     assert!(providers.still_counts(&by_two));
     under(&providers, &one, "k1");
@@ -270,7 +272,10 @@ fn there_is_an_end_to_what_is_kept() {
         enter(&mut providers, provider(&issuer, &[("k1", &signer)]));
     }
     let ninth = provider(ISSUER, &[("k1", &signer)]);
-    assert_eq!(providers.enter(ninth, false), Err(BadProvider::TooMany));
+    assert_eq!(
+        providers.enter(ninth, false, false),
+        Err(BadProvider::TooMany)
+    );
     // One that is there can still be changed, but not be longer than its share.
     let first = "https://p0.org";
     enter(&mut providers, provider(first, &[("k2", &signer)]));
@@ -280,8 +285,31 @@ fn there_is_an_end_to_what_is_kept() {
     let before = providers.clone();
     let fetched = providers.fetched(first, many.keys.clone());
     assert_eq!(fetched, Err(BadProvider::TooLarge));
-    assert_eq!(providers.enter(many, false), Err(BadProvider::TooLarge));
+    assert_eq!(
+        providers.enter(many, false, false),
+        Err(BadProvider::TooLarge)
+    );
     assert_eq!(providers, before);
+}
+
+/// How somebody is named is a part of what is kept.
+#[test]
+fn a_long_claim_leaves_less_room_for_keys() {
+    let signer = Signer::ec();
+    let longest = |claim: &str| {
+        let fits = |length: &usize| {
+            let mut ids: Vec<_> = (0..14).map(|n| format!("{n:0>210}")).collect();
+            ids.push("k".repeat(*length));
+            let keys: Vec<_> = ids.iter().map(|id| (id.as_str(), &signer)).collect();
+            let mut provider = provider(ISSUER, &keys);
+            provider.naming.claim = claim.into();
+            Providers::default().enter(provider, false, false).is_ok()
+        };
+        (1..=255).rev().find(fits).unwrap()
+    };
+    let short = longest("sub");
+    assert!(short < 255, "it is the room that ends it");
+    assert_eq!(longest(&"c".repeat(53)), short - 50);
 }
 
 /// Taking away is never refused. When no more can be remembered, nothing is taken any
@@ -307,10 +335,10 @@ fn a_key_is_taken_away_also_when_no_more_can_be_remembered() {
         let both = provider(ISSUER, &[("k1", &one), ("k2", &two)]);
         let fetched = providers.fetched(ISSUER, both.keys.clone());
         assert_eq!(fetched, Err(BadProvider::TooManyRemoved));
-        let entered = providers.enter(both.clone(), false);
+        let entered = providers.enter(both.clone(), false, false);
         assert_eq!(entered, Err(BadProvider::TakenAway));
         enter(&mut providers, provider(ISSUER, &[("k2", &two)]));
-        providers.enter(both, true).unwrap();
+        providers.enter(both, true, false).unwrap();
         under(&providers, &one, "k1");
     }
 }
@@ -355,7 +383,7 @@ fn a_session_ends_with_what_it_rests_on() {
     let session = session(&before, &one, None);
     let after = |change| {
         let mut now = before.clone();
-        now.make(change, NOW).unwrap();
+        now.make(&mut Services::new(), change, NOW).unwrap();
         session.counts(&now, NOW)
     };
     let issuer = || ISSUER.to_owned();

@@ -24,7 +24,7 @@ fn identity(name: &str) -> Identity {
     Identity {
         issuer: ISSUER.into(),
         subject: name.into(),
-        groups: Vec::new(),
+        groups: Vec::new().into(),
     }
 }
 

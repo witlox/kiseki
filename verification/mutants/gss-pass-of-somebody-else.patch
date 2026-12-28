@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..07c35103 100644
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -356,7 +356,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
+                     By::Somebody(shown) => shown.identity(),
+                     _ => None,
+                 };
+-                if pass.is_some_and(|pass| !call.is_of(pass)) {
++                if pass.is_some_and(|pass| pass.subject.is_empty()) {
+                     return weak();
+                 }
+                 let mut way = self.way(None);

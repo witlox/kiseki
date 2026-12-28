@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -236,7 +236,7 @@
+         if of.keys.iter().any(same) {
+             continue;
+         }
+-        if of.keys.len() == MAX_SERVICE_KEYS {
++        if of.keys.len() > 2 * MAX_SERVICE_KEYS {
+             return Err(BadProvider::TooManyServiceKeys);
+         }
+         of.keys.push(ServiceKey {

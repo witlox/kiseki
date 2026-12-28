@@ -1,10 +1,11 @@
+diff --git a/crates/kiseki-control/src/idp/providers.rs b/crates/kiseki-control/src/idp/providers.rs
 --- a/crates/kiseki-control/src/idp/providers.rs
 +++ b/crates/kiseki-control/src/idp/providers.rs
-@@ -416,7 +416,6 @@
+@@ -598,7 +598,6 @@
  fn asks_otherwise(before: &Provider, after: &Provider) -> bool {
      before.audience != after.audience
          || before.conditions != after.conditions
 -        || before.groups_claim != after.groups_claim
          || before.group_prefix != after.group_prefix
+         || before.naming != after.naming
  }
- 

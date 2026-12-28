@@ -18,15 +18,16 @@
 use std::io;
 
 use crate::nfs4_acl::{self, Ace, Unfit};
-use crate::nfs4_state::{Begun, Locker, NoLock, SessionId, Turn, LEASE, MAX_KEPT, SLOTS};
+use crate::nfs4_state::{digest, Begun, By, Call, Locker, NoLock, SessionId, Turn, User};
 pub use crate::nfs4_state::{SessionManager, StateId};
+use crate::nfs4_state::{LEASE, MAX_KEPT, SLOTS};
 use crate::nfs_lock::Range;
 use crate::nfs_ops::{AclRefused, CreateHow, FileHandle, HandleKind, NfsContext, Place};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::{GatewayOps, NewRights};
 use kiseki_common::ids::CompositionId;
 use kiseki_common::locks::LockOrDie;
-use kiseki_common::rights::{Identity, Who, Whose};
+use kiseki_common::rights::{Groups, Identity, Who};
 
 /// NFSv4 program/version constants.
 pub(crate) const NFS4_PROGRAM: u32 = 100003;
@@ -81,6 +82,7 @@ pub mod op {
     // Without these, OP_ILLEGAL aborts the kernel's session bring-up
     // (Phase 15 e2e blocker, surfaced 2026-04-27).
     pub const BIND_CONN_TO_SESSION: u32 = 41;
+    pub const SECINFO: u32 = 33;
     pub const SECINFO_NO_NAME: u32 = 52;
     /// The client needs an owner of locks no more. Linux says so when a file is closed.
     pub const FREE_STATEID: u32 = 45;
@@ -132,9 +134,12 @@ pub mod nfs4_status {
     pub const NFS4ERR_STALE_CLIENTID: u32 = 10012;
     pub const NFS4ERR_BADSESSION: u32 = 10052;
     pub const NFS4ERR_BADSLOT: u32 = 10053;
+    pub const NFS4ERR_CONN_NOT_BOUND_TO_SESSION: u32 = 10055;
     pub const NFS4ERR_SEQ_MISORDERED: u32 = 10063;
+    pub const NFS4ERR_SEQ_FALSE_RETRY: u32 = 10076;
     pub const NFS4ERR_SEQUENCE_POS: u32 = 10064;
     pub const NFS4ERR_RETRY_UNCACHED_REP: u32 = 10068;
+    pub const NFS4ERR_EXPIRED: u32 = 10011;
     pub const NFS4ERR_OLD_STATEID: u32 = 10024;
     pub const NFS4ERR_BAD_STATEID: u32 = 10025;
     pub const NFS4ERR_DENIED: u32 = 10010;
@@ -159,8 +164,8 @@ struct CompoundState {
     /// What this COMPOUND has made or changed. Who did is shown it, whatever else they may
     /// see (ADR-059 D6), and the GETATTR after the change is how a client asks.
     changed: Option<FileHandle>,
-    /// Whose session it is in, as SEQUENCE said.
-    client: Option<u64>,
+    /// Who asks in a session of whom, as SEQUENCE said.
+    client: Option<User>,
 }
 
 /// Process a single already-decoded NFSv4 COMPOUND and return the reply bytes.
@@ -541,6 +546,7 @@ async fn dispatch_compound<G: GatewayOps>(
     // can still follow a mutation.
     let mut floor_checked = false;
     let mut in_turn = None;
+    let by = &ctx.by();
     for _ in 0..num_ops {
         let op_code = match reader.read_u32() {
             Ok(c) => c,
@@ -550,10 +556,10 @@ async fn dispatch_compound<G: GatewayOps>(
 
         if op_code == op::SEQUENCE {
             let place = (op_results.len(), num_ops);
-            let begun = op_sequence(reader, sessions, &ctx.whose(), place);
+            let begun = op_sequence(reader, sessions, by, place);
             match begun {
                 Ok(Sequence::New(turn, answer)) => {
-                    state.client = Some(turn.client);
+                    state.client = Some(turn.user.clone());
                     in_turn = Some(turn);
                     op_results.push(answer);
                     continue;
@@ -586,7 +592,7 @@ async fn dispatch_compound<G: GatewayOps>(
             }
         }
 
-        let (status, result) = process_op(op_code, reader, ctx, sessions, &mut state).await;
+        let (status, result) = process_op(op_code, reader, ctx, (sessions, by), &mut state).await;
         op_results.push(result);
 
         if status != nfs4_status::NFS4_OK {
@@ -653,14 +659,14 @@ async fn process_op<G: GatewayOps>(
     op_code: u32,
     reader: &mut XdrReader<'_>,
     ctx: &NfsContext<G>,
-    sessions: &SessionManager,
+    (sessions, by): (&SessionManager, &By),
     state: &mut CompoundState,
 ) -> (u32, Vec<u8>) {
     match op_code {
         op::ACCESS => op_access(reader, ctx, state).await,
-        op::EXCHANGE_ID => op_exchange_id(reader, sessions, &ctx.whose()).await,
-        op::CREATE_SESSION => op_create_session(reader, sessions, &ctx.whose()).await,
-        op::DESTROY_SESSION => op_destroy_session(reader, sessions, &ctx.whose()).await,
+        op::EXCHANGE_ID => op_exchange_id(reader, sessions, by).await,
+        op::CREATE_SESSION => op_create_session(reader, sessions, by).await,
+        op::DESTROY_SESSION => op_destroy_session(reader, sessions, by).await,
         op::PUTROOTFH => op_putrootfh(ctx, state).await,
         op::PUTFH => op_putfh(reader, state).await,
         op::GETFH => op_getfh(state).await,
@@ -675,7 +681,7 @@ async fn process_op<G: GatewayOps>(
         op::FREE_STATEID => op_free_stateid(reader, sessions, state),
         op::TEST_STATEID => op_test_stateid(reader, sessions, state),
         op::OPEN_DOWNGRADE => op_open_downgrade(reader, sessions, state),
-        op::READ => op_read(reader, ctx, state).await,
+        op::READ => op_read(reader, ctx, sessions, state).await,
         op::WRITE => op_write(reader, ctx, sessions, state).await,
         op::REMOVE => op_remove(reader, ctx, state).await,
         op::RENAME => op_rename(reader, ctx, state).await,
@@ -693,9 +699,10 @@ async fn process_op<G: GatewayOps>(
         op::GETDEVICEINFO => op_getdeviceinfo(reader, ctx).await,
         op::SEEK => op_seek(reader).await,
         op::LAYOUTERROR => op_layouterror(reader).await,
-        op::BIND_CONN_TO_SESSION => op_bind_conn_to_session(reader, sessions, &ctx.whose()).await,
-        op::SECINFO_NO_NAME => op_secinfo_no_name(reader).await,
-        op::DESTROY_CLIENTID => op_destroy_clientid(reader, sessions, &ctx.whose()).await,
+        op::BIND_CONN_TO_SESSION => op_bind_conn_to_session(reader, sessions, by).await,
+        op::SECINFO => op_secinfo(reader, ctx, state).await,
+        op::SECINFO_NO_NAME => op_secinfo_no_name(reader, ctx, state).await,
+        op::DESTROY_CLIENTID => op_destroy_clientid(reader, sessions, by).await,
         // RFC 7862 v4.2 ops kiseki claims to recognize but does not
         // implement — return NFS4ERR_NOTSUPP per §15.5 (the op is in
         // the registry; we just don't do it).
@@ -720,9 +727,9 @@ async fn process_op<G: GatewayOps>(
 pub(crate) async fn op_exchange_id(
     reader: &mut XdrReader<'_>,
     sessions: &SessionManager,
-    whose: &Whose,
+    by: &By,
 ) -> (u32, Vec<u8>) {
-    op_exchange_id_with_role(reader, sessions, whose, ServerRole::Mds).await
+    op_exchange_id_with_role(reader, sessions, by, ServerRole::Mds).await
 }
 
 /// `EXCHANGE_ID` server role — selects the `EXCHGID4_FLAG_USE_PNFS_*`
@@ -742,7 +749,7 @@ pub enum ServerRole {
 pub(crate) async fn op_exchange_id_with_role(
     reader: &mut XdrReader<'_>,
     sessions: &SessionManager,
-    whose: &Whose,
+    by: &By,
     role: ServerRole,
 ) -> (u32, Vec<u8>) {
     let start = reader.read_opaque_fixed(8).unwrap_or_default();
@@ -753,7 +760,7 @@ pub(crate) async fn op_exchange_id_with_role(
     let _flags = reader.read_u32().unwrap_or(0);
     let _state_protect = reader.read_u32().unwrap_or(0);
 
-    let client = sessions.client(whose, &name, start.try_into().unwrap_or_default());
+    let client = sessions.client(by, &name, start.try_into().unwrap_or_default());
     let (client_id, confirmed) = match client {
         Ok(client) => client,
         Err(status) => return refused(op::EXCHANGE_ID, status),
@@ -797,7 +804,7 @@ pub(crate) async fn op_exchange_id_with_role(
 pub(crate) async fn op_create_session(
     reader: &mut XdrReader<'_>,
     sessions: &SessionManager,
-    whose: &Whose,
+    by: &By,
 ) -> (u32, Vec<u8>) {
     // RFC 8881 §18.36.1 CREATE_SESSION4args:
     //   clientid + seqid + flags
@@ -866,7 +873,7 @@ pub(crate) async fn op_create_session(
         }
     }
 
-    let session_id = match sessions.create_session(whose, client_id, number) {
+    let session_id = match sessions.create_session(by, client_id, number) {
         Ok(id) => id,
         Err(status) => return refused(op::CREATE_SESSION, status),
     };
@@ -900,7 +907,7 @@ pub(crate) async fn op_create_session(
 pub(crate) async fn op_destroy_session(
     reader: &mut XdrReader<'_>,
     sessions: &SessionManager,
-    whose: &Whose,
+    by: &By,
 ) -> (u32, Vec<u8>) {
     let sid_bytes = reader.read_opaque_fixed(16).unwrap_or_default();
     let mut session_id = [0u8; 16];
@@ -910,7 +917,7 @@ pub(crate) async fn op_destroy_session(
 
     let mut w = XdrWriter::new();
     w.write_u32(op::DESTROY_SESSION);
-    if sessions.destroy_session(whose, &session_id) {
+    if sessions.destroy_session(by, &session_id) {
         w.write_u32(nfs4_status::NFS4_OK);
         (nfs4_status::NFS4_OK, w.into_bytes())
     } else {
@@ -924,7 +931,7 @@ pub(crate) async fn op_destroy_session(
 pub(crate) fn op_sequence<'a>(
     reader: &mut XdrReader<'_>,
     sessions: &'a SessionManager,
-    whose: &Whose,
+    by: &By,
     (before, all): (usize, u32),
 ) -> Result<Sequence<'a>, u32> {
     if before > 0 {
@@ -938,7 +945,16 @@ pub(crate) fn op_sequence<'a>(
     };
     let read = read(reader).map_err(|_| nfs4_status::NFS4ERR_BADXDR);
     let (session, number, slot, keep) = read?;
-    let begun = sessions.begin(whose, session, slot, number, keep)?;
+    let mut call = all.to_be_bytes().to_vec();
+    call.extend_from_slice(reader.rest());
+    let call = Call {
+        session,
+        slot,
+        number,
+        keep,
+        digest: digest(&call),
+    };
+    let begun = sessions.begin(by, &call)?;
     let mut w = XdrWriter::new();
     w.write_u32(op::SEQUENCE);
     w.write_u32(nfs4_status::NFS4_OK);
@@ -1398,12 +1414,17 @@ async fn op_getattr<G: GatewayOps>(
 async fn op_read<G: GatewayOps>(
     reader: &mut XdrReader<'_>,
     ctx: &NfsContext<G>,
+    sessions: &SessionManager,
     state: &CompoundState,
 ) -> (u32, Vec<u8>) {
     // stateid (16 bytes) + offset + count
-    let _stateid = reader.read_opaque_fixed(16).unwrap_or_default();
+    let lost = read_stateid(reader).is_ok_and(|id| sessions.is_lost(&id));
     let offset = reader.read_u64().unwrap_or(0);
     let count = reader.read_u32().unwrap_or(0);
+
+    if lost {
+        return refused(op::READ, nfs4_status::NFS4ERR_EXPIRED);
+    }
 
     let mut w = XdrWriter::new();
     w.write_u32(op::READ);
@@ -1442,7 +1463,7 @@ async fn op_write<G: GatewayOps>(
     state: &mut CompoundState,
 ) -> (u32, Vec<u8>) {
     // stateid + offset + stable + data
-    let sid_bytes = reader.read_opaque_fixed(16).unwrap_or_default();
+    let lost = read_stateid(reader).is_ok_and(|id| sessions.is_lost(&id));
     let offset = reader.read_u64().unwrap_or(0);
     let stable = reader.read_u32().unwrap_or(2); // FILE_SYNC4
     let data = reader.read_opaque().unwrap_or_default();
@@ -1450,19 +1471,12 @@ async fn op_write<G: GatewayOps>(
     let mut w = XdrWriter::new();
     w.write_u32(op::WRITE);
 
-    // Stateid is observed but not validated — same posture as op_read,
-    // which has read since Phase 14. RFC 8881 §8.2 special stateids
-    // (all-zero, all-ones) are valid for buffered writes; per-op
-    // share-lock enforcement is not implemented (kiseki compositions
-    // are write-once-immutable, so per-write share locking adds no
-    // safety property today). A stricter check rejects the kernel's
-    // OPEN-issued stateid in legitimate cases — Phase 15c.8 perf:
-    // fio NFSv4.1 --rw=write returned NFS4ERR_BAD_STATEID in a tight
-    // retry loop because the kernel re-presented an OPEN stateid that
-    // our SessionManager hadn't registered (CLAIM_FH OPEN binds a new
-    // stateid every time and the kernel may use a previous one).
-    let _ = sessions;
-    let _ = sid_bytes;
+    // Who may write is judged by the rights to the file, and any other name of a state is
+    // taken: Linux may name an earlier open. But whoever lost their locks would write beside
+    // the one that has them now.
+    if lost {
+        return refused(op::WRITE, nfs4_status::NFS4ERR_EXPIRED);
+    }
 
     // UNSTABLE writes are collected, and stored as one composition on COMMIT
     // or CLOSE. Until then the client has to keep the data.
@@ -1566,22 +1580,18 @@ async fn op_layouterror(reader: &mut XdrReader<'_>) -> (u32, Vec<u8>) {
 /// BIND_CONN_TO_SESSION (RFC 8881 §18.34) — the client claims a
 /// connection for forward / back / both channels of a session.
 /// Linux 6.x mount.nfs4 emits this in some session bring-up paths.
-/// kiseki uses a single bidirectional connection for both channels
-/// implicitly, so we accept the bind without further state.
-async fn op_bind_conn_to_session(
+/// Whoever made the session does it with a connection on which its users come next.
+pub(crate) async fn op_bind_conn_to_session(
     reader: &mut XdrReader<'_>,
     sessions: &SessionManager,
-    whose: &Whose,
+    by: &By,
 ) -> (u32, Vec<u8>) {
     let sessionid = reader.read_opaque_fixed(16).unwrap_or_default();
     let dir = reader.read_u32().unwrap_or(0);
     let _use_rdma = reader.read_bool().unwrap_or(false);
 
     let session = SessionId::try_from(sessionid.as_slice()).ok();
-    if session
-        .and_then(|id| sessions.session(whose, &id))
-        .is_none()
-    {
+    if !session.is_some_and(|id| sessions.bind(by, &id)) {
         return refused(op::BIND_CONN_TO_SESSION, nfs4_status::NFS4ERR_BADSESSION);
     }
 
@@ -1601,27 +1611,67 @@ async fn op_bind_conn_to_session(
     (nfs4_status::NFS4_OK, w.into_bytes())
 }
 
-/// SECINFO_NO_NAME (RFC 8881 §18.31) — the client asks "what auth
-/// flavors does the current_fh accept?". Linux 6.x mount.nfs4
-/// emits SEQUENCE+PUTROOTFH+SECINFO_NO_NAME(style=CURRENT_FH) as
-/// the FINAL pre-mount probe; OP_ILLEGAL aborts the mount with
-/// "Operation not supported" (Phase 15 e2e blocker, 2026-04-27).
-///
-/// Reply layout per §18.31.4: secinfo4<>, where secinfo4 = u32
-/// flavor + (if RPCSEC_GSS) sec_oid + qop + service. kiseki only
-/// advertises AUTH_SYS today; emit a single secinfo4 entry with
-/// flavor=1 (AUTH_SYS) and no extra body.
-async fn op_secinfo_no_name(reader: &mut XdrReader<'_>) -> (u32, Vec<u8>) {
-    let _style = reader.read_u32().unwrap_or(0);
-
+/// How a client may say who asks: with `AUTH_SYS`, by which nobody is anybody and which a
+/// mount without `sec=` takes, or with a ticket if the tenant has a realm. A mount asks for
+/// it last of all, and Linux does without if it may not.
+async fn flavors<G: GatewayOps>(op_code: u32, ctx: &NfsContext<G>) -> (u32, Vec<u8>) {
+    /// 1.2.840.113554.1.2.2, as Linux compares it: without the tag and the length.
+    const KRB5: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02];
+    let known = match &ctx.way().gss {
+        Some(gss) => gss.has_realm().await,
+        None => Ok(false),
+    };
+    let tickets = match known {
+        Ok(true) => &[1, 2, 3][..],
+        // A mount with `sec=krb5` that does not find it here fails for good.
+        Err(crate::nfs_pass::NoPass::Unavailable) => {
+            return refused(op_code, nfs4_status::NFS4ERR_DELAY)
+        }
+        Ok(false) | Err(crate::nfs_pass::NoPass::Over) => &[],
+    };
     let mut w = XdrWriter::new();
-    w.write_u32(op::SECINFO_NO_NAME);
+    w.write_u32(op_code);
     w.write_u32(nfs4_status::NFS4_OK);
-    // secinfo4<> count = 1 — AUTH_SYS.
-    w.write_u32(1);
-    // secinfo4: flavor (u32). For AUTH_SYS (=1) there is no body.
+    w.write_u32(1 + u32::try_from(tickets.len()).unwrap_or(0));
     w.write_u32(1); // AUTH_SYS
+    for service in tickets {
+        w.write_u32(crate::nfs_gss::RPCSEC_GSS);
+        w.write_opaque(&KRB5);
+        w.write_u32(0); // the default quality of protection
+        w.write_u32(*service);
+    }
     (nfs4_status::NFS4_OK, w.into_bytes())
+}
+
+/// SECINFO_NO_NAME (RFC 8881 §18.45), of the current directory or the one above it.
+async fn op_secinfo_no_name<G: GatewayOps>(
+    reader: &mut XdrReader<'_>,
+    ctx: &NfsContext<G>,
+    state: &mut CompoundState,
+) -> (u32, Vec<u8>) {
+    if reader.read_u32().is_err() {
+        return refused(op::SECINFO_NO_NAME, nfs4_status::NFS4ERR_BADXDR);
+    }
+    // It takes the handle with it (RFC 8881 §2.6.3.1.1.8).
+    if state.current_fh.take().is_none() {
+        return refused(op::SECINFO_NO_NAME, nfs4_status::NFS4ERR_NOFILEHANDLE);
+    }
+    flavors(op::SECINFO_NO_NAME, ctx).await
+}
+
+/// SECINFO (RFC 8881 §18.29), of a name. Whoever may not know that it is there does not hear
+/// it here either.
+async fn op_secinfo<G: GatewayOps>(
+    reader: &mut XdrReader<'_>,
+    ctx: &NfsContext<G>,
+    state: &mut CompoundState,
+) -> (u32, Vec<u8>) {
+    let (status, _) = op_lookup(reader, ctx, state).await;
+    if status != nfs4_status::NFS4_OK {
+        return refused(op::SECINFO, status);
+    }
+    state.current_fh = None;
+    flavors(op::SECINFO, ctx).await
 }
 
 /// DESTROY_CLIENTID (RFC 8881 §18.50) — clean up a clientid record.
@@ -1633,10 +1683,10 @@ async fn op_secinfo_no_name(reader: &mut XdrReader<'_>) -> (u32, Vec<u8>) {
 pub(crate) async fn op_destroy_clientid(
     reader: &mut XdrReader<'_>,
     sessions: &SessionManager,
-    whose: &Whose,
+    by: &By,
 ) -> (u32, Vec<u8>) {
     let client = reader.read_u64().unwrap_or(0);
-    let gone = sessions.destroy_client(whose, client);
+    let gone = sessions.destroy_client(by, client);
     refused(
         op::DESTROY_CLIENTID,
         gone.err().unwrap_or(nfs4_status::NFS4_OK),
@@ -2150,7 +2200,7 @@ async fn op_open<G: GatewayOps>(
         Ok(owner) => owner,
         Err(status) => return refused(op::OPEN, status),
     };
-    let Some(client) = state.client else {
+    let Some(user) = state.client.clone() else {
         return refused(op::OPEN, nfs4_status::NFS4ERR_OP_NOT_IN_SESSION);
     };
 
@@ -2251,7 +2301,7 @@ async fn op_open<G: GatewayOps>(
         match ctx.open_or_make(path.clone().with_mode(mode), how).await {
             Ok((fh, new)) => {
                 state.changed = new.then_some(fh);
-                let sid = match sessions.open_file(client, &owner, fh) {
+                let sid = match sessions.open_file(&user, &owner, fh) {
                     Ok(sid) => sid,
                     Err(status) => return failed(w, status),
                 };
@@ -2291,7 +2341,7 @@ async fn op_open<G: GatewayOps>(
             // As by name: whoever may not know of it is told what LOOKUP tells them.
             Some(fh) if ctx.handles.kind(&fh).is_some() => match ctx.getattr(&fh).await {
                 Ok(_) => {
-                    let sid = match sessions.open_file(client, &owner, fh) {
+                    let sid = match sessions.open_file(&user, &owner, fh) {
                         Ok(sid) => sid,
                         Err(status) => return failed(w, status),
                     };
@@ -2319,7 +2369,7 @@ async fn op_open<G: GatewayOps>(
         tracing::debug!(name = %name, "nfs4 op_open: NOCREATE (lookup) path");
         match ctx.lookup_by_name(&path).await {
             Ok(Some((fh, _attrs))) => {
-                let sid = match sessions.open_file(client, &owner, fh) {
+                let sid = match sessions.open_file(&user, &owner, fh) {
                     Ok(sid) => sid,
                     Err(status) => return failed(w, status),
                 };
@@ -2382,7 +2432,8 @@ async fn op_close<G: GatewayOps>(
         }
     }
 
-    let closed = state.client.ok_or(nfs4_status::NFS4ERR_OP_NOT_IN_SESSION);
+    let user = state.client.as_ref();
+    let closed = user.ok_or(nfs4_status::NFS4ERR_OP_NOT_IN_SESSION);
     if let Err(status) = closed.and_then(|client| sessions.close_file(client, &id)) {
         return refused(op::CLOSE, status);
     }
@@ -2468,7 +2519,7 @@ impl LockArgs {
 fn to_lock<G: GatewayOps>(
     ctx: &NfsContext<G>,
     state: &CompoundState,
-) -> Result<(u64, FileHandle, CompositionId), u32> {
+) -> Result<(User, FileHandle, CompositionId), u32> {
     let handle = state.current_fh.ok_or(nfs4_status::NFS4ERR_NOFILEHANDLE)?;
     let file = match ctx.handles.kind(&handle) {
         Some(HandleKind::File(id)) => id,
@@ -2476,9 +2527,9 @@ fn to_lock<G: GatewayOps>(
         Some(_) => return Err(nfs4_status::NFS4ERR_ISDIR),
         None => return Err(nfs4_status::NFS4ERR_STALE),
     };
-    let client = state.client;
-    let client = client.ok_or(nfs4_status::NFS4ERR_OP_NOT_IN_SESSION)?;
-    Ok((client, handle, file))
+    let user = state.client.clone();
+    let user = user.ok_or(nfs4_status::NFS4ERR_OP_NOT_IN_SESSION)?;
+    Ok((user, handle, file))
 }
 
 /// Why a range is not locked. Whose lock is in the way is nobody's business: it is somebody
@@ -2511,7 +2562,7 @@ async fn op_lock<G: GatewayOps>(
         Ok(asked) => asked,
         Err(status) => return no(status),
     };
-    let (client, handle, file) = match to_lock(ctx, state) {
+    let (user, handle, file) = match to_lock(ctx, state) {
         Ok(of) => of,
         Err(status) => return no(status),
     };
@@ -2525,9 +2576,34 @@ async fn op_lock<G: GatewayOps>(
     if let Err(e) = ctx.may_lock(&handle, asked.write).await {
         return no(failure_on(ctx, &handle, &e));
     }
-    match sessions.lock(client, (&handle, file), asked.locker, asked.write, range) {
+    match sessions.lock(&user, (&handle, file), asked.locker, asked.write, range) {
         Ok(id) => with_stateid(op::LOCK, state, id),
-        Err(why) => no_lock(op::LOCK, &why),
+        Err(why) => {
+            if let NoLock::Held(..) = why {
+                look_at_ticket(ctx, sessions, (&user, file), asked.write, range).await;
+            }
+            no_lock(op::LOCK, &why)
+        }
+    }
+}
+
+/// Whether the ticket of whoever has a lock still counts. If not, the lock gives way a while
+/// after this, when the client that wants it asks again.
+async fn look_at_ticket<G: GatewayOps>(
+    ctx: &NfsContext<G>,
+    sessions: &SessionManager,
+    (user, file): (&User, CompositionId),
+    write: bool,
+    range: Range,
+) {
+    let Some(gss) = &ctx.way().gss else {
+        return;
+    };
+    if let Some(held) = sessions.ticket_in_the_way(user, file, write, range) {
+        let at = ctx.way().at;
+        if !gss.may_count(&held.ticket, at).await {
+            sessions.is_over(&held, at);
+        }
     }
 }
 
@@ -2562,7 +2638,7 @@ async fn op_lockt<G: GatewayOps>(
         Ok(owner) => owner,
         Err(status) => return no(status),
     };
-    let (client, handle, file) = match to_lock(ctx, state) {
+    let (user, handle, file) = match to_lock(ctx, state) {
         Ok(of) => of,
         Err(status) => return no(status),
     };
@@ -2572,7 +2648,7 @@ async fn op_lockt<G: GatewayOps>(
     if let Err(e) = ctx.may_lock(&handle, write).await {
         return no(failure_on(ctx, &handle, &e));
     }
-    match sessions.could_lock(client, file, &owner, write, range) {
+    match sessions.could_lock(&user, file, &owner, write, range) {
         Ok(()) => refused(op::LOCKT, nfs4_status::NFS4_OK),
         Err(why) => no_lock(op::LOCKT, &why),
     }
@@ -2596,14 +2672,14 @@ fn op_locku<G: GatewayOps>(
     let Ok((lock, range)) = read(reader) else {
         return no(nfs4_status::NFS4ERR_BADXDR);
     };
-    let (client, _, file) = match to_lock(ctx, state) {
+    let (user, _, file) = match to_lock(ctx, state) {
         Ok(of) => of,
         Err(status) => return no(status),
     };
     let Some(range) = range else {
         return no(nfs4_status::NFS4ERR_INVAL);
     };
-    match sessions.unlock(client, file, &lock, range) {
+    match sessions.unlock(&user, file, &lock, range) {
         Ok(id) => with_stateid(op::LOCKU, state, id),
         Err(status) => no(status),
     }
@@ -2627,7 +2703,7 @@ fn op_test_stateid(
     let Ok(ids) = read(reader) else {
         return no(nfs4_status::NFS4ERR_BADXDR);
     };
-    let Some(client) = state.client else {
+    let Some(user) = &state.client else {
         return no(nfs4_status::NFS4ERR_OP_NOT_IN_SESSION);
     };
     let mut w = XdrWriter::new();
@@ -2635,11 +2711,8 @@ fn op_test_stateid(
     w.write_u32(nfs4_status::NFS4_OK);
     w.write_u32(u32::try_from(ids.len()).unwrap_or(u32::MAX));
     for id in ids {
-        w.write_u32(if sessions.knows(client, &id) {
-            nfs4_status::NFS4_OK
-        } else {
-            nfs4_status::NFS4ERR_BAD_STATEID
-        });
+        let known = sessions.knows(user, &id);
+        w.write_u32(known.err().unwrap_or(nfs4_status::NFS4_OK));
     }
     (nfs4_status::NFS4_OK, w.into_bytes())
 }
@@ -2658,7 +2731,8 @@ fn op_open_downgrade(
         io::Result::Ok(id)
     };
     let id = read(reader).map_err(|_| nfs4_status::NFS4ERR_BADXDR);
-    let client = state.client.ok_or(nfs4_status::NFS4ERR_OP_NOT_IN_SESSION);
+    let client = state.client.as_ref();
+    let client = client.ok_or(nfs4_status::NFS4ERR_OP_NOT_IN_SESSION);
     match id.and_then(|id| sessions.downgrade(client?, &id)) {
         Ok(id) => with_stateid(op::OPEN_DOWNGRADE, state, id),
         Err(status) => refused(op::OPEN_DOWNGRADE, status),
@@ -2670,7 +2744,7 @@ fn op_free_stateid(
     sessions: &SessionManager,
     state: &CompoundState,
 ) -> (u32, Vec<u8>) {
-    let freed = match (read_stateid(reader), state.client) {
+    let freed = match (read_stateid(reader), &state.client) {
         (Err(_), _) => Err(nfs4_status::NFS4ERR_BADXDR),
         (_, None) => Err(nfs4_status::NFS4ERR_OP_NOT_IN_SESSION),
         (Ok(id), Some(client)) => sessions.free(client, &id),
@@ -2975,7 +3049,7 @@ async fn set_attributes<G: GatewayOps>(
         set[1] |= 1 << fattr4::MODE_W1;
     }
     if let Some((issuer, subject)) = new.0 {
-        let groups = Vec::new();
+        let groups = Groups::Unknown;
         let to = NewRights::Owner(Identity {
             issuer,
             subject,
@@ -3292,12 +3366,17 @@ mod tests {
     use crate::error::GatewayError;
     use crate::mem_gateway::InMemoryGateway;
     use crate::nfs::NfsGateway;
+    use crate::nfs4_state::Way;
+    use crate::nfs_gss::{Gss, Shown, Ticket, Tickets};
     use crate::nfs_ops::NfsContext;
+    use crate::nfs_pass::NoPass;
     use kiseki_chunk::store::ChunkStore;
     use kiseki_common::ids::{NamespaceId, OrgId};
+    use kiseki_common::rights::Requester;
     use kiseki_common::tenancy::KeyEpoch;
     use kiseki_composition::composition::CompositionStore;
     use kiseki_crypto::keys::SystemMasterKey;
+    use std::sync::{Arc, Mutex};
 
     fn test_ctx() -> NfsContext<InMemoryGateway> {
         let master_key = SystemMasterKey::new([0u8; 32], KeyEpoch(1));
@@ -3330,15 +3409,15 @@ mod tests {
     }
 
     /// Whoever has no identity.
-    fn nobody() -> Whose {
-        test_ctx().whose()
+    fn nobody() -> By {
+        test_ctx().by()
     }
 
     /// A client with a session.
-    fn a_client(sessions: &SessionManager) -> u64 {
+    fn a_client(sessions: &SessionManager) -> User {
         let (client, _) = sessions.client(&nobody(), b"client", [1; 8]).unwrap();
         sessions.create_session(&nobody(), client, 1).unwrap();
-        client
+        User::new(client, nobody())
     }
 
     fn test_sessions() -> SessionManager {
@@ -3831,14 +3910,14 @@ mod tests {
             .expect("answered")
             .unwrap();
         let client = a_client(&sessions);
-        let sid = sessions.open_file(client, b"owner", fh).unwrap();
+        let sid = sessions.open_file(&client, b"owner", fh).unwrap();
 
         let mut state = CompoundState {
             current_fh: Some(fh),
             saved_fh: None,
             current_stateid: Some(sid),
             changed: None,
-            client: Some(client),
+            client: Some(client.clone()),
         };
 
         let mut body = XdrWriter::new();
@@ -3852,7 +3931,7 @@ mod tests {
 
         // The stateid should no longer be valid.
         assert!(
-            sessions.close_file(client, &sid).is_err(),
+            sessions.close_file(&client, &sid).is_err(),
             "stateid should be invalidated after CLOSE"
         );
     }
@@ -3864,13 +3943,13 @@ mod tests {
 
         // Open a file.
         let fh = [0x11u8; 32];
-        let sid = sessions.open_file(client, b"owner", fh).unwrap();
+        let sid = sessions.open_file(&client, b"owner", fh).unwrap();
 
         // Close it.
-        sessions.close_file(client, &sid).unwrap();
+        sessions.close_file(&client, &sid).unwrap();
 
         // Verify the stateid is invalid.
-        let again = sessions.close_file(client, &sid);
+        let again = sessions.close_file(&client, &sid);
         assert_eq!(again, Err(nfs4_status::NFS4ERR_BAD_STATEID));
     }
 
@@ -4538,6 +4617,132 @@ mod tests {
         );
     }
 
+    /// Alice's ticket counts as this says, and everybody else's always does.
+    struct Alices(Mutex<Result<(), NoPass>>);
+
+    #[async_trait::async_trait]
+    impl Tickets for Alices {
+        async fn accept(&self, _: OrgId, _: &[u8], _: u64) -> Result<Shown, NoPass> {
+            Err(NoPass::Over)
+        }
+
+        async fn judge(&self, tenant: OrgId, ticket: &Ticket, _: u64) -> Result<Requester, NoPass> {
+            if ticket.who.subject == "alice" {
+                (*self.0.lock().unwrap())?;
+            }
+            Ok(Requester::identified(tenant, ticket.who.clone()))
+        }
+
+        async fn has_realm(&self, _: OrgId) -> Result<bool, NoPass> {
+            Ok(true)
+        }
+    }
+
+    /// `I-Acc9`: whose ticket stopped counting before its time loses a lock that somebody
+    /// else waits for, and hears that, instead of writing beside them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lock_without_a_ticket_gives_way_to_who_waits_for_it() {
+        const NOW: u64 = 1_800_000_000;
+        let nfs = test_ctx();
+        let sessions = SessionManager::new();
+        let tickets = Arc::new(Alices(Mutex::new(Ok(()))));
+        let tenant = nfs.who().tenant();
+        let gss = Arc::new(Gss::new(tenant, Arc::clone(&tickets) as _));
+        let on = Arc::default();
+        // Somebody on the machine, at a time.
+        let by = |name: &str, at| {
+            let who = Identity {
+                issuer: "https://login.example".into(),
+                subject: name.into(),
+                groups: Groups::Unknown,
+            };
+            let ticket = Ticket {
+                who: who.clone(),
+                key: 1,
+                epoch: 0,
+                until: NOW + 36_000,
+                digest: [0; 32],
+            };
+            let way = Way {
+                bound: Some(Arc::clone(&on)),
+                key: None,
+                gss: Some(Arc::clone(&gss)),
+                ticket: Some(Arc::new(ticket)),
+                at,
+            };
+            let who = Requester::identified(tenant, who);
+            nfs.asked_by(who).with_way(way)
+        };
+        let host = by("host", NOW).by();
+        let (client, _) = sessions.client(&host, b"machine", [1; 8]).unwrap();
+        sessions.create_session(&host, client, 1).unwrap();
+        let (fh, _) = nfs.write_named("f", b"content".to_vec()).await.unwrap();
+        // What an operation of somebody answers, after its number.
+        let does = async |name: &str, at: u64, op: u32, arguments: Vec<u8>| {
+            let ctx = by(name, at);
+            let by = ctx.by();
+            let mut state = CompoundState {
+                current_fh: Some(fh),
+                saved_fh: None,
+                current_stateid: None,
+                changed: None,
+                client: Some(User::new(client, by.clone())),
+            };
+            let mut r = XdrReader::new(&arguments);
+            let (status, body) = process_op(op, &mut r, &ctx, (&sessions, &by), &mut state).await;
+            assert_eq!(body[4..8], status.to_be_bytes());
+            (status, body[8..].to_vec())
+        };
+        let locks = |open: &StateId| {
+            let mut w = XdrWriter::new();
+            w.write_u32(2); // for writing
+            w.write_bool(false);
+            w.write_u64(0);
+            w.write_u64(u64::MAX);
+            w.write_bool(true);
+            w.write_u32(0);
+            w.write_opaque_fixed(&open.0);
+            w.write_u32(0);
+            w.write_u64(client);
+            w.write_opaque(b"owner");
+            w.into_bytes()
+        };
+        let of = |name| User::new(client, by(name, NOW).by());
+        let opens = |name| sessions.open_file(&of(name), b"o", fh).unwrap();
+        let (hers, his) = (opens("alice"), opens("bob"));
+        let (status, lock) = does("alice", NOW, op::LOCK, locks(&hers)).await;
+        assert_eq!(status, nfs4_status::NFS4_OK);
+        let wants = async |at| does("bob", at, op::LOCK, locks(&his)).await.0;
+        let denied = nfs4_status::NFS4ERR_DENIED;
+        // As long as it counts, or as nobody can tell, nothing begins.
+        for counts in [Ok(()), Err(NoPass::Unavailable)] {
+            *tickets.0.lock().unwrap() = counts;
+            assert_eq!(wants(NOW + 1).await, denied);
+        }
+        *tickets.0.lock().unwrap() = Err(NoPass::Over);
+        assert_eq!(wants(NOW + 1000).await, denied);
+        assert_eq!(wants(NOW + 1089).await, denied);
+        let reads = [&lock[..], &[0; 8], &[0, 0, 0, 7]].concat();
+        let writes = [&lock[..], &[0; 8], &[0, 0, 0, 2], &[0, 0, 0, 1], b"x\0\0\0"].concat();
+        for (op, arguments) in [(op::READ, &reads), (op::WRITE, &writes)] {
+            assert_eq!(does("alice", NOW, op, arguments.clone()).await.0, 0);
+        }
+        assert_eq!(wants(NOW + 1090).await, nfs4_status::NFS4_OK);
+        let expired = nfs4_status::NFS4ERR_EXPIRED;
+        for (op, arguments) in [(op::READ, &reads), (op::WRITE, &writes)] {
+            assert_eq!(does("alice", NOW, op, arguments.clone()).await.0, expired);
+        }
+        // Linux asks about each of its states whether it is still there.
+        let ids = |ids: &[&[u8]]| [&2u32.to_be_bytes()[..], &ids.concat()].concat();
+        let asked = ids(&[&lock, &hers.0]);
+        let (status, got) = does("alice", NOW, op::TEST_STATEID, asked).await;
+        assert_eq!(status, nfs4_status::NFS4_OK);
+        let mut r = XdrReader::new(&got);
+        let got = [(); 3].map(|()| r.read_u32().unwrap());
+        assert_eq!(got, [2, expired, nfs4_status::NFS4_OK]);
+        assert_eq!(does("alice", NOW, op::FREE_STATEID, lock).await.0, 0);
+    }
+
     // ---------- SECINFO_NO_NAME (RFC 8881 §18.31) ----------
     #[tokio::test(flavor = "multi_thread")]
     async fn secinfo_no_name_returns_a_single_auth_sys_flavor() {
@@ -4547,8 +4752,17 @@ mod tests {
         w.write_u32(0); // SECINFO_STYLE4_CURRENT_FH
         let bytes = w.into_bytes();
         let mut reader = XdrReader::new(&bytes);
-        let (status, body) = op_secinfo_no_name(&mut reader).await;
+        let ctx = test_ctx();
+        let mut state = CompoundState {
+            current_fh: Some(ctx.handles.root_handle()),
+            saved_fh: None,
+            current_stateid: None,
+            changed: None,
+            client: None,
+        };
+        let (status, body) = op_secinfo_no_name(&mut reader, &ctx, &mut state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
+        assert!(state.current_fh.is_none(), "RFC 8881 §2.6.3.1.1.8");
 
         let mut r = XdrReader::new(&body);
         assert_eq!(r.read_u32().unwrap(), op::SECINFO_NO_NAME);
@@ -5055,7 +5269,7 @@ mod tests {
         let fh = ctx.open_or_create("f", CreateHow::Guarded).await.unwrap();
         ctx.buffer_write(&fh, 0, b"payload").await.unwrap();
         let client = a_client(&sessions);
-        let sid = sessions.open_file(client, b"owner", fh).unwrap();
+        let sid = sessions.open_file(&client, b"owner", fh).unwrap();
         let mut args = XdrWriter::new();
         args.write_u32(0); // seqid
         args.write_opaque_fixed(&sid.0);
@@ -5065,7 +5279,7 @@ mod tests {
             saved_fh: None,
             current_stateid: Some(sid),
             changed: None,
-            client: Some(client),
+            client: Some(client.clone()),
         };
 
         keys.set(NO_KEY);
@@ -5082,7 +5296,7 @@ mod tests {
         let fh = ctx.open_or_create("g", CreateHow::Guarded).await.unwrap();
         ctx.buffer_write(&fh, 0, b"lost").await.unwrap();
         let client = a_client(&sessions);
-        let sid = sessions.open_file(client, b"owner", fh).unwrap();
+        let sid = sessions.open_file(&client, b"owner", fh).unwrap();
         let mut args = XdrWriter::new();
         args.write_u32(0);
         args.write_opaque_fixed(&sid.0);
@@ -5092,7 +5306,7 @@ mod tests {
         let (status, _) = op_close(&mut XdrReader::new(&args), &ctx, &sessions, &mut state).await;
         assert_eq!(status, nfs4_status::NFS4ERR_SERVERFAULT);
         assert!(
-            sessions.close_file(client, &sid).is_err(),
+            sessions.close_file(&client, &sid).is_err(),
             "the open is gone"
         );
     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -265,7 +265,7 @@
+             let before = of.keys.len();
+             of.keys
+                 .retain(|key| version.is_some_and(|version| version != key.version));
+-            found |= of.keys.len() < before;
++            found |= of.keys.len() <= before;
+         }
+         !of.keys.is_empty()
+     });

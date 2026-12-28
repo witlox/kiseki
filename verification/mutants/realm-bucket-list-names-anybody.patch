@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -674,7 +674,7 @@
+         let set = self.set_now(&state, tenant, namespace).await?;
+         let old = set.as_ref().map_or(&[][..], |set| &set.what.list);
+         let new = in_new_entries(&list, old);
+-        self.names_somebody(&state, tenant, new).await?;
++        let _ = new;
+         let policy = set.and_then(|set| set.what.policy);
+         let rights = NamespaceRights { list, policy };
+         self.put(tenant, namespace, rights, replaces).await

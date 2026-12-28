@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -211,7 +211,7 @@
+             } => kerberos::take_away(services, self.realm_of(&issuer)?, &service, version),
+         }?;
+         // Nobody could take them away any more without their realm.
+-        services.retain(|_, service| self.of_realm(&service.realm).is_some());
++        
+         Ok(())
+     }
+ 

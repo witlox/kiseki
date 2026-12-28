@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index baeecc33..f1c2b72a 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1625,7 +1625,7 @@ async fn flavors<G: GatewayOps>(op_code: u32, ctx: &NfsContext<G>) -> (u32, Vec<
+         Ok(true) => &[1, 2, 3][..],
+         // A mount with `sec=krb5` that does not find it here fails for good.
+         Err(crate::nfs_pass::NoPass::Unavailable) => {
+-            return refused(op_code, nfs4_status::NFS4ERR_DELAY)
++            &[]
+         }
+         Ok(false) | Err(crate::nfs_pass::NoPass::Over) => &[],
+     };

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..4f3aedc8 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -885,7 +885,7 @@ impl SessionManager {
+         let holder = client.and_then(|client| client.holders.get_mut(&held.whose));
+         // They may have shown another since.
+         if let Some(holder) = holder.filter(|holder| Arc::ptr_eq(&holder.ticket, &held.ticket)) {
+-            holder.over.get_or_insert(at);
++            holder.over = Some(at);
+         }
+     }
+ 

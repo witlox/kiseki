@@ -62,7 +62,7 @@ For each spec below:
 | **RFC 4506** — XDR external data representation | `kiseki-gateway` (`nfs_xdr.rs`) | `crates/kiseki-gateway/tests/rfc4506.rs` | ✅ — Group I 2026-04-27: strict bool + opaque pad | Y — every NFS XDR field depends on it |
 | **RFC 5531** — ONC RPC v2 (call/reply framing, AUTH discriminant) | `kiseki-gateway` | `crates/kiseki-gateway/tests/rfc5531.rs` | ✅ — Group I 2026-04-27: §8.2 400-byte cap on opaque_auth body | Y — wraps every NFSv2/v3/v4 call |
 | **RFC 1057** — ONC RPC v1 AUTH flavors (AUTH_NONE, AUTH_SYS) | `kiseki-gateway` (`nfs_auth.rs`) | `crates/kiseki-gateway/tests/rfc1057.rs` | ✅ — Group I 2026-04-27: typed `AuthSysParams::decode`, `OpaqueAuth::decode_strict` | Y — current AUTH_SYS path |
-| **RFC 2203** — RPCSEC_GSS protocol (Kerberos for NFS) | `kiseki-gateway` (`nfs_auth.rs` future) | `crates/kiseki-gateway/tests/rpcsec_gss.rs` | ❌ — not implemented today (canonical reject path tested) | N (until enterprise tenants need Kerberos) |
+| **RFC 2203** — RPCSEC_GSS protocol (Kerberos for NFS) | `kiseki-gateway` (`nfs_gss.rs`), tickets in `kiseki-keymanager` (`kerberos`) | `crates/kiseki-gateway/tests/nfs_tickets.rs` | ✅ — version 1, ADR-059 step 9, 2026-12-28; no real Linux client tried | N |
 | **RFC 5403** — RPCSEC_GSS Version 2 | `kiseki-gateway` (`nfs_auth.rs` future) | `crates/kiseki-gateway/tests/rpcsec_gss.rs` | ❌ — not implemented today | N |
 | **RFC 7204** — RPCSEC_GSS contextual definitions | `kiseki-gateway` (`nfs_auth.rs` future) | (folded into rpcsec_gss.rs) | ❌ — not implemented today | N |
 

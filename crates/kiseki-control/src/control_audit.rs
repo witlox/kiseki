@@ -38,6 +38,10 @@ pub enum ProviderChange {
     Remove,
     /// What was issued before now ends.
     EndSessions,
+    /// A keytab is entered.
+    Keytab,
+    /// Keys of a Kerberos service are taken away.
+    TakeAwayServiceKeys,
 }
 
 /// A control-plane action that must be recorded. One variant per audited
@@ -70,6 +74,17 @@ pub enum ControlAuditAction {
         provider: String,
         /// The provider's name of the key that it signed with.
         signing_key: String,
+    },
+    /// Somebody comes over NFS with a Kerberos ticket (ADR-059 D3). It is recorded once.
+    UseTicket {
+        /// Of which tenant.
+        tenant: OrgId,
+        /// The ticket: the beginning of its digest.
+        id: String,
+        /// The provider whose realm it is.
+        provider: String,
+        /// Our number of the service's key that opened it.
+        service_key: u64,
     },
     /// `SetRetentionHold` (a policy change).
     SetRetentionHold {

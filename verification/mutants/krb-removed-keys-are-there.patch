@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/keytab.rs b/crates/kiseki-keymanager/src/kerberos/keytab.rs
+index c15e513f..712e9887 100644
+--- a/crates/kiseki-keymanager/src/kerberos/keytab.rs
++++ b/crates/kiseki-keymanager/src/kerberos/keytab.rs
+@@ -55,7 +55,7 @@ impl Keytab {
+             let length = usize::try_from(size.unsigned_abs()).map_err(|_| NoKeytab)?;
+             let entry = file.take(length)?;
+             // The place of one that was removed has its length with a minus.
+-            if size > 0 {
++            if size != 0 {
+                 read.entry(Reader::new(entry))?;
+             }
+         }

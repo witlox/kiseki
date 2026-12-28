@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..3e103917 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -987,7 +987,7 @@ impl State {
+         if let Some(starts) = theirs.names.get_mut(&before) {
+             starts.confirmed = None;
+             if starts.new.is_none() {
+-                theirs.names.remove(&before);
++                let _ = &before;
+             }
+         }
+     }

@@ -23,7 +23,7 @@ fn person(subject: &str) -> Requester {
     let identity = Identity {
         issuer: ISSUER.into(),
         subject: subject.into(),
-        groups: vec!["staff".into()],
+        groups: vec!["staff".into()].into(),
     };
     Requester::identified(TENANT, identity)
 }
@@ -278,6 +278,7 @@ fn ask(who: Option<&str>, what: Option<What>) -> pb::ChangePolicyForRequest {
             issuer: ISSUER.into(),
             subject: subject.into(),
             groups: Vec::new(),
+            groups_unknown: false,
         }),
     }
 }
@@ -349,4 +350,20 @@ fn an_answer_that_says_nothing_is_not_yes() {
     }
     let told = answer(Err(Status::invalid_argument("no policy"))).unwrap_err();
     assert!(matches!(told, GatewayError::InvalidArgument(_)));
+}
+
+#[test]
+fn a_node_tells_the_leader_whether_the_groups_are_known() {
+    for groups in [
+        Groups::Unknown,
+        Groups::Known(Vec::new()),
+        Groups::Known(vec!["staff".into()]),
+    ] {
+        let who = Identity {
+            issuer: "https://login.example".into(),
+            subject: "alice".into(),
+            groups,
+        };
+        assert_eq!(heard(said(&who)), who);
+    }
 }

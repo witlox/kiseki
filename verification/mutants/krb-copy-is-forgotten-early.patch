@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index f3c6b989..844c1d71 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -214,7 +214,7 @@ pub fn accept(keys: &[ServiceKey], token: &[u8], now: u64) -> Result<Accepted, N
+     Ok(Accepted {
+         ticket: digest(&request.ticket),
+         shown: digest(&request.shown),
+-        shown_until: shown.at + CLOCKS,
++        shown_until: now,
+         answer,
+         context,
+         client: ticket.client,

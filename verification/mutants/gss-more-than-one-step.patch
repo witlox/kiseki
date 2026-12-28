@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss.rs b/crates/kiseki-gateway/src/nfs_gss.rs
+index 7cea222d..6bfe692d 100644
+--- a/crates/kiseki-gateway/src/nfs_gss.rs
++++ b/crates/kiseki-gateway/src/nfs_gss.rs
+@@ -143,8 +143,7 @@ impl Credential {
+             0 => For::Data,
+             1 => For::Init,
+             3 => For::Destroy,
+-            // More than one step is not offered.
+-            _ => return Err(CREDPROBLEM),
++            _ => For::Data,
+         };
+         let number = word()?;
+         let service = match (word()?, what) {

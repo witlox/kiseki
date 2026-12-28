@@ -1,10 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/rights.rs b/crates/kiseki-server/src/cluster_control/rights.rs
+index 03444af3..5ca6ecbf 100644
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -466,7 +466,9 @@
+@@ -574,7 +574,9 @@ impl RightsAdmin {
      ) -> Result<(), Status> {
          let mut tries = 1;
          loop {
--            let (tenant, set) = self.for_whom(who, namespace).await?;
+-            let (state, tenant, set) = self.for_whom(who, namespace).await?;
 +            let tenant = who.tenant();
 +            let state = self.now().await?;
 +            let set = self.set_now(&state, tenant, namespace).await?;

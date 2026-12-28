@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/context.rs b/crates/kiseki-keymanager/src/kerberos/context.rs
+index 5f831b86..7a139b1c 100644
+--- a/crates/kiseki-keymanager/src/kerberos/context.rs
++++ b/crates/kiseki-keymanager/src/kerberos/context.rs
+@@ -151,7 +151,7 @@ impl Context {
+         let mut plain = self.opens.open(sealed).ok()?;
+         let end = plain.len().checked_sub(HEADER)?;
+         // All of the header is sealed too, but for by how much it was turned.
+-        if plain[end..][..6] != header[..6] || plain[end..][8..] != header[8..] {
++        if plain[end..][..2] != header[..2] {
+             return None;
+         }
+         plain.truncate(end.checked_sub(extra)?);

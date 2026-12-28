@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+index e917ce25..414d6ebd 100644
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -146,7 +146,7 @@ impl<G: GatewayOps + Send + Sync + 'static> Service for DataServer<G> {
+     async fn answer(&self, header: &RpcCallHeader, message: &[u8], by: Caller) -> Vec<u8> {
+         let mut reader = XdrReader::new(message);
+         let _ = RpcCallHeader::decode(&mut reader);
+-        let whose = By::new(by.who.whose(), by.way);
++        let whose = By::new(by.who.whose(), Way::default());
+         let by = (&by.who, &whose);
+         answer_ds(header, &mut reader, &self.ctx, &self.sessions, by).await
+     }

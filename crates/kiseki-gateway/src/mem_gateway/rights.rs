@@ -9,7 +9,7 @@ use base64::Engine as _;
 use futures::future::join_all;
 use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::locks::LockOrDie as _;
-use kiseki_common::rights::{Entry, Identity, NamespaceRights, Requester, Source};
+use kiseki_common::rights::{Entry, Identity, NamespaceRights, Requester, Source, Who};
 use kiseki_composition::look::names_above;
 use kiseki_composition::namespace::Namespace;
 use kiseki_composition::naming::NameKey;
@@ -211,6 +211,16 @@ pub trait RightsSource: Send + Sync {
         let _ = (tenant, token);
         let why = "no identity provider can be entered on this server";
         Err(NoIdentity::Refused(why.into()))
+    }
+
+    /// Whether `who` is an identity that its provider never gives anybody, by the
+    /// providers of `tenant`: in another case than the one it uses, for example.
+    ///
+    /// # Errors
+    /// [`RightsUnavailable`].
+    async fn names_nobody(&self, tenant: OrgId, who: &Who) -> Result<bool, RightsUnavailable> {
+        let _ = (tenant, who);
+        Ok(false)
     }
 
     /// Whether it keeps what namespaces are called ([`Self::names`]).

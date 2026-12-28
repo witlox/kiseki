@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -83,7 +83,6 @@
+         let kerberos::Naming { claim, realm } = &provider.naming;
+         let mut naming = digest::Context::new(&digest::SHA256);
+         naming.update(&(claim.len() as u64).to_be_bytes());
+-        naming.update(claim.as_bytes());
+         if let Some(realm) = realm {
+             naming.update(&[1, realm.in_subject.into(), realm.ignores_case.into()]);
+             naming.update(realm.name.as_bytes());

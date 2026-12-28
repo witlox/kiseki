@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..289fcf07 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -193,7 +193,7 @@ pub fn accept(keys: &[ServiceKey], token: &[u8], now: u64) -> Result<Accepted, N
+     if request.mutual != (shown.flags & MUTUAL != 0) {
+         return Err(NoContext::NotServed);
+     }
+-    let theirs = shown.key.as_ref().unwrap_or(&ticket.key);
++    let theirs = &ticket.key;
+     // `rpc.gssd` with a libtirpc of today does not ask who the server is, and then takes no key
+     // from it. TLS has said it.
+     let (context, answer) = if request.mutual {

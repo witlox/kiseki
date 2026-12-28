@@ -172,8 +172,13 @@ sends plaintext over TLS, and the gateway encrypts before writing
 - **AUTH_SYS decides nothing.** The numbers in it are what the client says
   of itself. A request has the identity that the client's certificate
   shows, if it was made from a token
-  ([Who the client is](../guide/nfs-access.md#who-the-client-is)), and
+  ([Who the client is](../guide/nfs-access.md#who-the-client-is)), or that of
+  the Kerberos ticket that the call comes with
+  ([Kerberos](../guide/nfs-access.md#kerberos-each-user-of-a-machine)), and
   none otherwise.
+- **Kerberos (RPCSEC_GSS) says who, and never which tenant.** It counts only
+  over TLS. The realm belongs to one of the tenant's identity providers, and
+  the keys that open its tickets are sealed settings of the tenant.
 - **Plaintext fallback (I-PN7).** It exists only when two independent
   opt-ins are both set. In that mode:
   - the layout TTL is halved;
@@ -190,7 +195,7 @@ credential: the canonical SAN of the client's mTLS certificate (native
 gateway; NFS-over-TLS with `xprtsec=mtls`), the pass in the certificate that an NFS client
 made itself, or the SigV4 access key (S3).
 A credential that maps to no tenant, or to more than one, is rejected.
-Kerberos (RPCSEC_GSS) is not a credential of the specification.
+A Kerberos ticket is none of these: it says who in the tenant asks, never which tenant.
 
 ---
 
@@ -218,8 +223,8 @@ is away, the last good set counts.
 > credential of a tenant (an access key, a certificate, or a network connection where a
 > surface has no TLS) has what the lists give `anyone`. Without a list a bucket is open to
 > nobody, except on a server of a single node and to the first tenant of a cluster for
-> development. A certificate for NFS is one identity for the whole machine; Kerberos, which
-> tells the users of a machine apart, is being built
+> development. A certificate for NFS is one identity for the whole machine; with Kerberos each
+> user of a machine is told apart, if they come with a ticket
 > ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-26-nobody-is-told-apart-inside-a-tenant.md)).
 
 Optional second-stage authentication validates workload identity

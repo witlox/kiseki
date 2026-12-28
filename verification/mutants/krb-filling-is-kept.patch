@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/context.rs b/crates/kiseki-keymanager/src/kerberos/context.rs
+index 5f831b86..3d8926d6 100644
+--- a/crates/kiseki-keymanager/src/kerberos/context.rs
++++ b/crates/kiseki-keymanager/src/kerberos/context.rs
+@@ -154,7 +154,7 @@ impl Context {
+         if plain[end..][..6] != header[..6] || plain[end..][8..] != header[8..] {
+             return None;
+         }
+-        plain.truncate(end.checked_sub(extra)?);
++        plain.truncate(end);
+         Some(plain)
+     }
+ }

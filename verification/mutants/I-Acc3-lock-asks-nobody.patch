@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
-index 2fac2736..3fa8a243 100644
 --- a/crates/kiseki-gateway/src/nfs4_server.rs
 +++ b/crates/kiseki-gateway/src/nfs4_server.rs
-@@ -2561,7 +2561,7 @@ async fn op_lock<G: GatewayOps>(
+@@ -2565,7 +2565,7 @@
          return no(nfs4_status::NFS4ERR_NO_GRACE);
      }
      // A lock says that somebody reads or writes the file.
@@ -10,4 +9,4 @@ index 2fac2736..3fa8a243 100644
 +    if let (Err(e), false) = (ctx.may_lock(&handle, asked.write).await, true) {
          return no(failure_on(ctx, &handle, &e));
      }
-     match sessions.lock(client, (&handle, file), asked.locker, asked.write, range) {
+     match sessions.lock(&user, (&handle, file), asked.locker, asked.write, range) {

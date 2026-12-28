@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/etype.rs b/crates/kiseki-keymanager/src/kerberos/etype.rs
+index 3b6f05cc..b5c4a006 100644
+--- a/crates/kiseki-keymanager/src/kerberos/etype.rs
++++ b/crates/kiseki-keymanager/src/kerberos/etype.rs
+@@ -359,7 +359,7 @@ fn n_fold(label: [u8; 5]) -> [u8; BLOCK] {
+     for chunk in copies.chunks_exact(BLOCK) {
+         let mut carry = 0;
+         // Twice at most: a carry out of the first round is added in the second.
+-        for part in [chunk, &[0; BLOCK]] {
++        for part in [chunk] {
+             for (to, add) in sum.iter_mut().zip(part).rev() {
+                 let all = u16::from(*to) + u16::from(*add) + carry;
+                 [_, *to] = all.to_be_bytes();

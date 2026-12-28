@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -401,7 +401,7 @@
+         }
+         let tickets = match self.gss {
+             // One tries what a list names, and does without what it does not name.
+-            Some(gss) => gss.has_realm().await.unwrap_or(true),
++            Some(gss) => gss.has_realm().await.unwrap_or(true) && header.version > 3,
+             None => false,
+         };
+         files.for_everybody(header, message, tickets)

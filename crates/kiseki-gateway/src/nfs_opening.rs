@@ -19,6 +19,7 @@ use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
 use crate::nfs3_mount::MOUNT3_PROGRAM;
+use crate::nfs_gss::{unix_seconds, Gss, MAX_INIT, RPCSEC_GSS};
 use crate::nfs_xdr::{
     auth_error, encode_reply_accepted, write_rm_message_async, RpcCallHeader, XdrReader, XdrWriter,
 };
@@ -29,19 +30,24 @@ pub(crate) const NFS_PROGRAM: u32 = 100_003;
 pub(crate) const AUTH_TLS: u32 = 7;
 /// `auth_stat` of RFC 5531 §9.
 pub(crate) const AUTH_BADCRED: u32 = 1;
-const AUTH_TOOWEAK: u32 = 5;
+pub(crate) const AUTH_TOOWEAK: u32 = 5;
 
 /// The first byte of a TLS record with a handshake. As an RPC it would be the beginning of
 /// a fragment of more than 300 MB.
 const TLS_HANDSHAKE: u8 = 0x16;
-/// The most that a call in the clear may be. The longest is an `MNT` with its path.
+/// The most that a call in the clear may be, but for one that makes a context of Kerberos
+/// ([`MAX_INIT`]). The longest is an `MNT` with its path.
 const MAX_CLEAR: usize = 1024;
 /// How long the part in the clear may take. Linux allows itself 10 s for the handshake.
 const CLEAR_WAIT: Duration = Duration::from_secs(10);
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(20);
 
 /// What a call is answered with before there is TLS; `None` if it needs TLS.
-pub(crate) type InTheClear<'a> = &'a (dyn Fn(&RpcCallHeader, &[u8]) -> Option<Vec<u8>> + Sync);
+pub(crate) type InTheClear<'a> =
+    &'a (dyn Fn(&RpcCallHeader, &[u8], bool) -> Option<Vec<u8>> + Sync);
+
+/// How much of a call says whether it can be of the longer kind: its header, up to the flavor.
+const TELLS: usize = 28;
 
 /// What may be asked for next.
 enum Next {
@@ -78,10 +84,11 @@ impl Opening {
         mut stream: TcpStream,
         peer: SocketAddr,
         clear: InTheClear<'_>,
+        gss: Option<&Gss>,
     ) -> io::Result<Option<(TlsStream<TcpStream>, OwnedSemaphorePermit)>> {
         let place = self.places.take(Source::of(peer.ip())).await;
         let place = place.ok_or_else(|| late("too many connections of this address"))?;
-        let ready = tokio::time::timeout(CLEAR_WAIT, before_tls(&mut stream, clear)).await;
+        let ready = tokio::time::timeout(CLEAR_WAIT, before_tls(&mut stream, clear, gss)).await;
         if !ready.map_err(|_| late("no handshake was asked for"))?? {
             return Ok(None);
         }
@@ -97,7 +104,11 @@ fn late(why: &'static str) -> io::Error {
 }
 
 /// Answer what may be asked in the clear. Is a handshake what comes next?
-async fn before_tls(stream: &mut TcpStream, clear: InTheClear<'_>) -> io::Result<bool> {
+async fn before_tls(
+    stream: &mut TcpStream,
+    clear: InTheClear<'_>,
+    gss: Option<&Gss>,
+) -> io::Result<bool> {
     let mut first = [0];
     if stream.peek(&mut first).await? == 0 {
         return Ok(false);
@@ -105,8 +116,8 @@ async fn before_tls(stream: &mut TcpStream, clear: InTheClear<'_>) -> io::Result
     if first == [TLS_HANDSHAKE] {
         return Ok(true);
     }
-    while let Some(message) = clear_call(stream).await? {
-        match next(&message, clear)? {
+    while let Some(message) = clear_call(stream, gss.is_some()).await? {
+        match next(&message, clear, gss).await? {
             Next::Call(answer) => write_rm_message_async(stream, &answer).await?,
             Next::Handshake(answer) => {
                 write_rm_message_async(stream, &answer).await?;
@@ -123,7 +134,7 @@ async fn before_tls(stream: &mut TcpStream, clear: InTheClear<'_>) -> io::Result
 }
 
 /// The next call: one fragment, and a short one. `None` if the client is gone.
-async fn clear_call(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+async fn clear_call(stream: &mut TcpStream, tickets: bool) -> io::Result<Option<Vec<u8>>> {
     let mut head = [0; 4];
     match stream.read_exact(&mut head).await {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -131,16 +142,29 @@ async fn clear_call(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     };
     let head = u32::from_be_bytes(head);
     let length = usize::try_from(head & 0x7FFF_FFFF).unwrap_or(usize::MAX);
-    if head & 0x8000_0000 == 0 || length > MAX_CLEAR {
+    let too_long = || {
         let why = "a call in the clear is too long";
-        return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        io::Error::new(io::ErrorKind::InvalidData, why)
+    };
+    let most = if tickets { MAX_INIT } else { MAX_CLEAR };
+    if head & 0x8000_0000 == 0 || length > most {
+        return Err(too_long());
     }
-    let mut message = vec![0; length];
+    let mut message = vec![0; length.min(MAX_CLEAR)];
     stream.read_exact(&mut message).await?;
+    if length > MAX_CLEAR {
+        let flavor = XdrReader::new(&message[TELLS - 4..]).read_u32()?;
+        let header = RpcCallHeader::decode_first(&mut XdrReader::new(&message))?;
+        if !Gss::may_begin(&header, flavor) {
+            return Err(too_long());
+        }
+        message.resize(length, 0);
+        stream.read_exact(&mut message[MAX_CLEAR..]).await?;
+    }
     Ok(Some(message))
 }
 
-fn next(message: &[u8], clear: InTheClear<'_>) -> io::Result<Next> {
+async fn next(message: &[u8], clear: InTheClear<'_>, gss: Option<&Gss>) -> io::Result<Next> {
     let (header, flavor) = RpcCallHeader::decode_with_flavor(&mut XdrReader::new(message))?;
     let known = [NFS_PROGRAM, MOUNT3_PROGRAM].contains(&header.program);
     Ok(match (flavor, header.procedure) {
@@ -155,11 +179,29 @@ fn next(message: &[u8], clear: InTheClear<'_>) -> io::Result<Next> {
             Next::Handshake(w.into_bytes())
         }
         (AUTH_TLS, _) => Next::End(auth_error(header.xid, AUTH_BADCRED)),
+        (RPCSEC_GSS, _) => {
+            let begun = match gss {
+                Some(gss) => gss.begin(&header, message, unix_seconds()).await,
+                None => None,
+            };
+            match begun {
+                Some(answer) => Next::Call(answer),
+                None => Next::End(auth_error(header.xid, AUTH_TOOWEAK)),
+            }
+        }
         (_, 0) if known => Next::Call(null(&header)),
-        _ => match clear(&header, message) {
-            Some(answer) => Next::Call(answer),
-            None => Next::End(auth_error(header.xid, AUTH_TOOWEAK)),
-        },
+        _ => {
+            let tickets = match gss {
+                Some(gss) if header.program == MOUNT3_PROGRAM => {
+                    gss.has_realm().await.unwrap_or(true)
+                }
+                _ => false,
+            };
+            match clear(&header, message, tickets) {
+                Some(answer) => Next::Call(answer),
+                None => Next::End(auth_error(header.xid, AUTH_TOOWEAK)),
+            }
+        }
     })
 }
 

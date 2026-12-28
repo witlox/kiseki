@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/identities.rs b/crates/kiseki-server/src/cluster_control/identities.rs
+index d79d456b..a0a1bdeb 100644
+--- a/crates/kiseki-server/src/cluster_control/identities.rs
++++ b/crates/kiseki-server/src/cluster_control/identities.rs
+@@ -201,7 +201,7 @@ impl KeptRights {
+             return Ok(None);
+         };
+         if let Some((of, services)) = self.remembered.services.lock().get(&tenant) {
+-            if *of == change {
++            if !of.is_nil() {
+                 return Ok(Some((providers, Arc::clone(services))));
+             }
+         }

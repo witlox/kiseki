@@ -7,10 +7,11 @@ use std::time::Instant;
 use tokio::sync::OwnedSemaphorePermit;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::rights::view::{
     made_with, mode as mode_of, owner, with_group, with_mode, with_owner, View,
 };
-use kiseki_common::rights::{named_fault, Entry, Requester, Source};
+use kiseki_common::rights::{named_fault, Entry, Requester, Source, Who};
 use kiseki_composition::hydration_signal::Outcome;
 use kiseki_composition::node::NamedChange;
 use kiseki_composition::rights::{JudgedBy, RightsNote, SealedRights, StoredList};
@@ -20,7 +21,7 @@ use kiseki_control::control_audit::{
 };
 
 use super::judge::{Judge, Verdict, Wants};
-use super::rights::in_the_records;
+use super::rights::{in_the_records, RightsSource};
 use super::{
     gateway_read_retry_budget, name_error, outcome_unknown, InMemoryGateway, OUTCOME_WAIT,
 };
@@ -301,14 +302,25 @@ impl InMemoryGateway {
         let Some(list) = found.becomes(who, &new)? else {
             return Ok(RightsChange::Made);
         };
-        let directory = found.directory;
-        let row = found.row()?;
         let what = match new {
             NewRights::List { .. } => FileRightsChange::List,
             NewRights::Mode(_) | NewRights::Created(_) => FileRightsChange::Mode,
             NewRights::Owner(_) => FileRightsChange::Owner,
             NewRights::Group { .. } => FileRightsChange::Group,
         };
+        // An entry that stays may name somebody as they were once called. A mode, an owner
+        // or a group makes others of those who are named there.
+        let is_new = |new: &&Entry| {
+            let mut old = found.list.iter();
+            match &what {
+                FileRightsChange::List => !found.list.contains(new),
+                _ => !old.any(|old| old.who == new.who),
+            }
+        };
+        let new_ones = list.iter().filter(is_new).map(|entry| &entry.who);
+        self.name_somebody(who.tenant(), new_ones).await?;
+        let directory = found.directory;
+        let row = found.row()?;
         // As every change it is on record before it happens (D10).
         let on_record = self.put_on_record(who, namespace, row.file, what);
         let record = on_record.await?;
@@ -316,6 +328,32 @@ impl InMemoryGateway {
             .change_list_of(who, namespace, (row, list, directory), &new, of)
             .await;
         record.ended(done).await
+    }
+
+    /// Refuses `whom` if one of them is somebody as their provider never names them
+    /// (ADR-059 D3, step 9): who denies `Alice` something means `alice`.
+    async fn name_somebody(
+        &self,
+        tenant: OrgId,
+        whom: impl Iterator<Item = &Who>,
+    ) -> Result<(), GatewayError> {
+        let source = self.rights_source.read();
+        let source: Option<Arc<dyn RightsSource>> =
+            source.lock_or_die("mem_gateway.rights_source").clone();
+        let Some(source) = source else {
+            return Ok(());
+        };
+        for who in whom.filter(|who| matches!(who, Who::Identity { .. })) {
+            let nobody = source.names_nobody(tenant, who).await.map_err(|_| {
+                let why = "ADR-059: this node cannot tell now whom an entry names";
+                GatewayError::ServiceUnavailable(why.into())
+            })?;
+            if nobody {
+                let why = "an entry names somebody as their identity provider never does";
+                return Err(GatewayError::InvalidArgument(why.into()));
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::whose_rights`], or that the request `of` has made its change already.

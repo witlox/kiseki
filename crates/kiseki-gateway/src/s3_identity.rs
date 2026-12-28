@@ -374,7 +374,7 @@ mod tests {
         let who = kiseki_common::rights::Identity {
             issuer: "https://idp.example".into(),
             subject: "alice".into(),
-            groups: Vec::new(),
+            groups: Vec::new().into(),
         };
         Requester::identified(A, who)
     }

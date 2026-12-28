@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -82,7 +82,7 @@
+         let Some(realm) = self.realm.as_ref().filter(|realm| realm.ignores_case) else {
+             return is_name(subject);
+         };
+-        let name = if realm.in_subject {
++        let name = if realm.in_subject && subject.is_empty() {
+             let of_it = subject.strip_suffix(realm.name.as_str());
+             of_it.and_then(|name| name.strip_suffix('@'))
+         } else {

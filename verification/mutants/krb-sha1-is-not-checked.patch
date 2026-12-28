@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/etype.rs b/crates/kiseki-keymanager/src/kerberos/etype.rs
+index 3b6f05cc..4aebcac4 100644
+--- a/crates/kiseki-keymanager/src/kerberos/etype.rs
++++ b/crates/kiseki-keymanager/src/kerberos/etype.rs
+@@ -251,7 +251,7 @@ impl Sealing {
+         }
+         let mut plain = Zeroizing::new(sealed);
+         decrypt(&decrypting(self.etype, &self.cipher)?, &mut plain)?;
+-        if self.etype.is_sha1() {
++        if self.etype.is_sha1() && plain.is_empty() {
+             is(&plain)?;
+         }
+         plain.drain(..BLOCK);

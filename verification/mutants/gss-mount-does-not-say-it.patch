@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -192,7 +192,7 @@
+         (_, 0) if known => Next::Call(null(&header)),
+         _ => {
+             let tickets = match gss {
+-                Some(gss) if header.program == MOUNT3_PROGRAM => {
++                Some(gss) if header.program == 0 => {
+                     gss.has_realm().await.unwrap_or(true)
+                 }
+                 _ => false,

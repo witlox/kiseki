@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss/contexts.rs b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+index 86b62568..3c1600fc 100644
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -173,8 +173,9 @@ impl Kind {
+     }
+ 
+     fn drop_oldest_of(&mut self, name: &Name) {
+-        let oldest = self.each.get(name).and_then(BTreeSet::first);
+-        if let Some((_, handle)) = oldest.copied() {
++        let theirs = self.held.iter().filter(|(_, (held, _))| *held.name == *name);
++        let oldest = theirs.map(|(handle, (_, at))| (*at, *handle)).min();
++        if let Some((_, handle)) = oldest {
+             self.take(&handle);
+         }
+     }

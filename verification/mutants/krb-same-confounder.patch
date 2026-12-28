@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/etype.rs b/crates/kiseki-keymanager/src/kerberos/etype.rs
+index 3b6f05cc..a8decec7 100644
+--- a/crates/kiseki-keymanager/src/kerberos/etype.rs
++++ b/crates/kiseki-keymanager/src/kerberos/etype.rs
+@@ -221,7 +221,6 @@ impl Sealing {
+ 
+     pub(crate) fn seal(&self, plain: &[&[u8]]) -> Result<Vec<u8>, Wrong> {
+         let mut confounder = [0; BLOCK];
+-        aws_lc_rs::rand::fill(&mut confounder).map_err(|_| Wrong)?;
+         self.seal_with(&confounder, plain)
+     }
+ 

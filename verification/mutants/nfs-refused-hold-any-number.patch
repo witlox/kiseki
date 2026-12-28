@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
 --- a/crates/kiseki-gateway/src/nfs_connection.rs
 +++ b/crates/kiseki-gateway/src/nfs_connection.rs
-@@ -104,7 +104,7 @@
-     pub(crate) fn new(tls: Option<NfsTls>) -> Self {
-         let tls = tls.map(|tls| (Opening::new(&tls.config), tls.passes));
+@@ -117,7 +117,7 @@
+             gss: tls.gss,
+         });
          let refused = Refused {
 -            places: Places::new(OF_AN_ADDRESS),
 +            places: Places::new(100_000),

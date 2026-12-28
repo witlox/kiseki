@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -348,7 +348,7 @@
+                 let why = "ADR-059: this node cannot tell now whom an entry names";
+                 GatewayError::ServiceUnavailable(why.into())
+             })?;
+-            if nobody {
++            if nobody && tenant.0.is_nil() {
+                 let why = "an entry names somebody as their identity provider never does";
+                 return Err(GatewayError::InvalidArgument(why.into()));
+             }

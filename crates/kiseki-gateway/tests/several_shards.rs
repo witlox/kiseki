@@ -774,7 +774,7 @@ fn admin(tenant: OrgId) -> &'static Requester {
     let identity = kiseki_common::rights::Identity {
         issuer: "certificate".into(),
         subject: "the-admin".into(),
-        groups: vec![],
+        groups: vec![].into(),
     };
     Box::leak(Box::new(Requester::tenant_admin(tenant, identity)))
 }

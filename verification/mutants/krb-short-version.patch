@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/keytab.rs b/crates/kiseki-keymanager/src/kerberos/keytab.rs
+index c15e513f..e73fa616 100644
+--- a/crates/kiseki-keymanager/src/kerberos/keytab.rs
++++ b/crates/kiseki-keymanager/src/kerberos/keytab.rs
+@@ -77,7 +77,7 @@ impl Keytab {
+         let key = counted(&mut of)?;
+         // An old version of the format has only the lower byte of the key's version.
+         let long = of.bytes().map_or(0, u32::from_be_bytes);
+-        let version = if long == 0 { short.into() } else { long };
++        let version = short.into();
+         let service = realm.and_then(|realm| name.map(|name| Principal { realm, name }));
+         let Some(service) = service.ok().filter(Principal::is_nfs) else {
+             self.left_out.push(LeftOut::Service);

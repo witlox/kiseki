@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..1805262b 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -98,7 +98,7 @@ impl Bound {
+         let mut all = self.all();
+         if !all.contains(&session) {
+             all.push_back(session);
+-            if all.len() > MAX_BOUND {
++            if all.len() > MAX_BOUND + 1 {
+                 all.pop_front();
+             }
+         }

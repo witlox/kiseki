@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..9b59dede 100644
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -374,7 +374,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
+                     other => other,
+                 };
+                 // A ticket says no number, and what the client says of itself is not in this call.
+-                match self.done(files, header, plain, (who, None, way)).await {
++                match self.done(files, header, plain, (who, self.own_uid, way)).await {
+                     Done::Answer(answer) => Some(answer),
+                     other => return other,
+                 }

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..415c3c47 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -187,7 +187,7 @@ pub fn accept(keys: &[ServiceKey], token: &[u8], now: u64) -> Result<Accepted, N
+     if shown.client != ticket.client {
+         return Err(NoContext::Forged);
+     }
+-    if shown.at.abs_diff(now) > CLOCKS {
++    if shown.at.abs_diff(now) > CLOCKS * 100 {
+         return Err(NoContext::Clock);
+     }
+     if request.mutual != (shown.flags & MUTUAL != 0) {

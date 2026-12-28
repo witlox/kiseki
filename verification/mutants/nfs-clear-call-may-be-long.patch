@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
-index 22c6c500..3898c4d4 100644
+index efdedeb0..72248e6f 100644
 --- a/crates/kiseki-gateway/src/nfs_opening.rs
 +++ b/crates/kiseki-gateway/src/nfs_opening.rs
-@@ -130,7 +130,7 @@ async fn clear_call(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+@@ -147,7 +147,7 @@ async fn clear_call(stream: &mut TcpStream, tickets: bool) -> io::Result<Option<
+         io::Error::new(io::ErrorKind::InvalidData, why)
      };
-     let head = u32::from_be_bytes(head);
-     let length = usize::try_from(head & 0x7FFF_FFFF).unwrap_or(usize::MAX);
--    if head & 0x8000_0000 == 0 || length > MAX_CLEAR {
-+    if head & 0x8000_0000 == 0  {
-         let why = "a call in the clear is too long";
-         return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+     let most = if tickets { MAX_INIT } else { MAX_CLEAR };
+-    if head & 0x8000_0000 == 0 || length > most {
++    if head & 0x8000_0000 == 0 || length > most * 1000 {
+         return Err(too_long());
      }
+     let mut message = vec![0; length.min(MAX_CLEAR)];

@@ -7,6 +7,7 @@ use kiseki_common::rights::{Identity, Requester};
 use kiseki_transport::nfs_pass::ShownPass;
 
 use crate::mem_gateway::rights::NotGiven;
+use crate::nfs_gss::Gss;
 
 /// Why a pass does not count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,4 +80,6 @@ pub struct NfsTls {
     pub config: Arc<rustls::ServerConfig>,
     /// Judges the passes.
     pub passes: Arc<dyn Passes>,
+    /// Takes Kerberos tickets. All listeners of a tenant have the same one.
+    pub gss: Option<Arc<Gss>>,
 }

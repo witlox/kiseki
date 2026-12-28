@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use super::current::MAX_AGE;
 use super::rights::{unavailable, KeptRights};
+use super::tickets::ServiceKeys;
 
 /// A signing key that this node does not know is asked about at most this often for each
 /// tenant: anybody of the tenant can make up its id.
@@ -44,7 +45,11 @@ impl Held {
             groups,
         } = &self.who.identity;
         let texts = [issuer, subject, &self.who.key, &self.under.issuer];
-        let texts = texts.into_iter().chain(groups).map(text).sum::<usize>();
+        let texts = texts
+            .into_iter()
+            .chain(groups.said().into_iter().flatten())
+            .map(text)
+            .sum::<usize>();
         size_of::<Self>() + 64 + texts
     }
 }
@@ -101,6 +106,8 @@ async fn ask(
 pub(super) struct Remembered {
     /// The providers as the change with this id made them.
     providers: Mutex<HashMap<OrgId, (Uuid, Arc<Providers>)>>,
+    /// What Kerberos tickets are opened with, as that change left it or a later one.
+    services: Mutex<HashMap<OrgId, (Uuid, Arc<ServiceKeys>)>>,
     /// Those that did not hold are not remembered.
     tokens: Mutex<HashMap<OrgId, Tokens>>,
     /// Whether this node's copy of the control plane is the present one.
@@ -147,11 +154,17 @@ impl Remembered {
         self.asked.lock().len() + self.published.lock().len()
     }
 
-    /// Nothing that was read with the tenant's key stays when that is destroyed.
+    /// Of how many tenants something is remembered that was read with their key.
+    #[cfg(test)]
+    pub(super) fn opened(&self) -> usize {
+        self.providers.lock().len() + self.services.lock().len() + self.tokens.lock().len()
+    }
+
     fn forget(&self, tenant: OrgId) {
         let providers = self.providers.lock().remove(&tenant);
+        let services = self.services.lock().remove(&tenant);
         let tokens = self.tokens.lock().remove(&tenant);
-        drop((providers, tokens));
+        drop((providers, services, tokens));
     }
 }
 
@@ -163,11 +176,51 @@ fn hash(token: &str) -> [u8; 32] {
 }
 
 impl KeptRights {
+    /// Nothing that was read with the key of `tenant` stays when that is destroyed.
+    pub(super) fn forget(&self, tenant: OrgId) {
+        self.remembered.forget(tenant);
+    }
+
     /// The providers of `tenant` as this node's copy has them. `None`: it never had one.
     pub(super) async fn providers_now(
         &self,
         tenant: OrgId,
     ) -> Result<Option<Arc<Providers>>, NoIdentity> {
+        let opened = self.providers_and_change(tenant).await?;
+        Ok(opened.map(|(_, providers)| providers))
+    }
+
+    /// The same, and what opens Kerberos tickets.
+    pub(super) async fn with_service_keys(
+        &self,
+        tenant: OrgId,
+    ) -> Result<Option<(Arc<Providers>, Arc<ServiceKeys>)>, NoIdentity> {
+        // First: each change of the keys comes with one of the providers, so that these keys are
+        // not older than the providers.
+        let Some((change, providers)) = self.providers_and_change(tenant).await? else {
+            return Ok(None);
+        };
+        if let Some((of, services)) = self.remembered.services.lock().get(&tenant) {
+            if *of == change {
+                return Ok(Some((providers, Arc::clone(services))));
+            }
+        }
+        let state = self.copy.recent(MAX_AGE).await;
+        let state = state.map_err(|_| NoIdentity::Unavailable)?;
+        let services = self.services(&state, tenant).await.map_err(|e| {
+            unavailable(tenant, None, e);
+            NoIdentity::Unavailable
+        })?;
+        let services = Arc::new(ServiceKeys::of(&services));
+        let mut opened = self.remembered.services.lock();
+        opened.insert(tenant, (change, Arc::clone(&services)));
+        Ok(Some((providers, services)))
+    }
+
+    async fn providers_and_change(
+        &self,
+        tenant: OrgId,
+    ) -> Result<Option<(Uuid, Arc<Providers>)>, NoIdentity> {
         let state = self.copy.recent(MAX_AGE).await;
         let state = state.map_err(|_| NoIdentity::Unavailable)?;
         let Some(sealed) = state.tenant_providers(tenant).await else {
@@ -180,20 +233,20 @@ impl KeptRights {
         };
         let key = self.keys.name_key(tenant).await;
         if matches!(key, Err(DeltaCodecError::TenantShredded)) {
-            self.remembered.forget(tenant);
+            self.forget(tenant);
         }
         let key = key.map_err(|e| unread(e.into()))?;
         let change = sealed.set_by();
         if let Some((of, providers)) = self.remembered.providers.lock().get(&tenant) {
             if *of == change {
-                return Ok(Some(Arc::clone(providers)));
+                return Ok(Some((change, Arc::clone(providers))));
             }
         }
         let providers = sealed.open_providers::<Providers>(tenant, key.as_ref());
         let providers = Arc::new(providers.map_err(unread)?);
         let mut opened = self.remembered.providers.lock();
         opened.insert(tenant, (change, Arc::clone(&providers)));
-        Ok(Some(providers))
+        Ok(Some((change, providers)))
     }
 
     /// What this node's copy says of `token`, whose hash is `shown`.

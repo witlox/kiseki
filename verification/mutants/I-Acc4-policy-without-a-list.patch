@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-server/src/cluster_control/rights.rs b/crates/kiseki-server/src/cluster_control/rights.rs
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -506,7 +506,8 @@
-         replaces: Option<Uuid>,
-     ) -> Result<Uuid, Status> {
+@@ -618,7 +618,8 @@
+             policy.map_or(&[], |policy| &policy.statements)
+         }
          // With a policy stored for it, it would have an empty list, that nobody set.
 -        let set = set.ok_or_else(|| {
 +        let none = Set { what: NamespaceRights::default(), change: Uuid::nil() };

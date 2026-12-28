@@ -349,7 +349,7 @@ top of this page.
 > certificate, or a network connection where a surface has no TLS) has what the
 > lists give `anyone`. Without a list a bucket is open to nobody, except on a server of a
 > single node and to the first tenant of a cluster for development. A certificate for NFS is one identity for the
-> whole machine; Kerberos, which tells the users of a machine apart, is being built
+> whole machine; with Kerberos each user of a machine is told apart, if they come with a ticket
 > ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-26-nobody-is-told-apart-inside-a-tenant.md)).
 
 | Threat | Attack surface | Mitigation | Source |

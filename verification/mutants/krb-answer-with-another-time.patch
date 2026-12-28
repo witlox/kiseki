@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..f8ce46d8 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -243,7 +243,7 @@ fn answer(key: &Key, shown: &Authenticator, new: &Key, first: u32) -> Result<Vec
+     let part = put(
+         SEQUENCE,
+         &[
+-            &of(0, &shown.time),
++            &of(0, &put(TIME, &[b"20200101000000Z"])),
+             &of(1, &shown.micros),
+             &Zeroizing::new(of(2, &subkey)),
+             &number(3, first),

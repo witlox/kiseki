@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-client/src/file_rights.rs b/crates/kiseki-client/src/file_rights.rs
 --- a/crates/kiseki-client/src/file_rights.rs
 +++ b/crates/kiseki-client/src/file_rights.rs
-@@ -109,7 +109,7 @@
+@@ -111,7 +111,7 @@
                  let changeable = checked.iter().any(changes);
                  let list = np::FileRightsList {
                      list: Some(list),
 -                    replaces,
 +                    replaces: self.list(path, &node).await.map(|f| f.change)?,
                  };
-                 self.change(path, &node, To::List(list)).await?;
-                 if changeable {
+                 let mut notes = note_of_groups(list.list.as_ref());
+                 if !notes.is_empty() {

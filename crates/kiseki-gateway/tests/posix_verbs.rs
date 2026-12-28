@@ -1136,7 +1136,7 @@ fn files_of_two() -> ([NfsContext<Arc<Lossy>>; 2], Arc<Lossy>) {
         let identity = Identity {
             issuer: "https://idp".into(),
             subject: subject.into(),
-            groups: Vec::new(),
+            groups: Vec::new().into(),
         };
         Requester::identified(TENANT, identity)
     };
@@ -1222,7 +1222,7 @@ fn files_on_two_nodes() -> [NfsContext<Arc<dyn GatewayOps>>; 3] {
         let identity = Identity {
             issuer: "https://idp".into(),
             subject: subject.into(),
-            groups: Vec::new(),
+            groups: Vec::new().into(),
         };
         Requester::identified(TENANT, identity)
     };

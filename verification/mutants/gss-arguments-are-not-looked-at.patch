@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss.rs b/crates/kiseki-gateway/src/nfs_gss.rs
+index 7cea222d..b126a702 100644
+--- a/crates/kiseki-gateway/src/nfs_gss.rs
++++ b/crates/kiseki-gateway/src/nfs_gss.rs
+@@ -387,7 +387,7 @@ fn unwrapped(signs: &dyn Signs, service: Service, number: u32, read: &Read<'_>)
+         signs.open(&body)?
+     } else {
+         let signature = r.read_opaque().ok()?;
+-        signs.is_signed(&body, &signature).then_some(body)?
++        Some((body, signature).0)?
+     };
+     // Its number is in it once more, or an old body would go with a new header.
+     body.starts_with(&number.to_be_bytes()).then_some(body)

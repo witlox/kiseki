@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss.rs b/crates/kiseki-gateway/src/nfs_gss.rs
+index 7cea222d..2b478f1d 100644
+--- a/crates/kiseki-gateway/src/nfs_gss.rs
++++ b/crates/kiseki-gateway/src/nfs_gss.rs
+@@ -315,7 +315,7 @@ impl Gss {
+             return no(CREDPROBLEM);
+         };
+         let verifier = &read.verifier;
+-        if verifier.flavor != RPCSEC_GSS || !held.signs.is_signed(read.signed, &verifier.body) {
++        if !held.signs.is_signed(read.signed, &verifier.body) {
+             return no(CREDPROBLEM);
+         }
+         if credential.number >= NUMBERS {

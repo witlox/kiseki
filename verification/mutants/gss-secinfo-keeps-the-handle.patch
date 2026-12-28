@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index baeecc33..aab35530 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1653,7 +1653,7 @@ async fn op_secinfo_no_name<G: GatewayOps>(
+         return refused(op::SECINFO_NO_NAME, nfs4_status::NFS4ERR_BADXDR);
+     }
+     // It takes the handle with it (RFC 8881 §2.6.3.1.1.8).
+-    if state.current_fh.take().is_none() {
++    if state.current_fh.is_none() {
+         return refused(op::SECINFO_NO_NAME, nfs4_status::NFS4ERR_NOFILEHANDLE);
+     }
+     flavors(op::SECINFO_NO_NAME, ctx).await

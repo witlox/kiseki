@@ -55,6 +55,13 @@ pub fn public_key_hash(public: &[u8]) -> Option<[u8; 32]> {
     alone.then(|| key_hash(public))
 }
 
+/// [`key_hash`] of the key of a certificate.
+#[must_use]
+pub fn certificate_key_hash(cert_der: &[u8]) -> Option<[u8; 32]> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    Some(key_hash(cert.public_key().raw))
+}
+
 /// The pass that a certificate shows. `Err`: it means to show one, and is not made as such a
 /// certificate is, so nobody is to take it. `None`: it is another kind of certificate.
 #[must_use]

@@ -1,17 +1,18 @@
 diff --git a/crates/kiseki-server/src/cluster_control/policies.rs b/crates/kiseki-server/src/cluster_control/policies.rs
+index f6ca607e..d6aa3869 100644
 --- a/crates/kiseki-server/src/cluster_control/policies.rs
 +++ b/crates/kiseki-server/src/cluster_control/policies.rs
-@@ -73,7 +73,14 @@
-                     groups: by.groups,
-                 },
-             ),
+@@ -63,7 +63,14 @@ impl PolicyChanges {
+         };
+         let who = match ask.asked_by {
+             Some(by) => Requester::identified(tenant, heard(by)),
 -            None => Requester::unidentified(tenant),
 +            None => Requester::tenant_admin(
 +                tenant,
-+                Identity {
++                kiseki_common::rights::Identity {
 +                    issuer: String::new(),
 +                    subject: String::new(),
-+                    groups: Vec::new(),
++                    groups: Vec::new().into(),
 +                },
 +            ),
          };

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..ffff6c0b 100644
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -369,7 +369,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
+                             By::Somebody(who)
+                         }
+                         Err(NoPass::Over) => return Done::Answer(Call::refused(header.xid)),
+-                        Err(NoPass::Unavailable) => By::Later,
++                        Err(NoPass::Unavailable) => By::Somebody(Requester::unidentified(tenant)),
+                     },
+                     other => other,
+                 };

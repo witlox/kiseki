@@ -18,7 +18,9 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::nfs_opening::{InTheClear, Opening, AUTH_BADCRED, AUTH_TLS, NFS_PROGRAM};
+use crate::nfs4_state::{Bound, Key, Way};
+use crate::nfs_gss::{unix_seconds, Asked, Call, Gss, Ticket, RPCSEC_GSS};
+use crate::nfs_opening::{InTheClear, Opening, AUTH_BADCRED, AUTH_TLS, AUTH_TOOWEAK, NFS_PROGRAM};
 use crate::nfs_pass::{NfsTls, NoPass, Passes};
 use crate::nfs_xdr::{
     auth_error, auth_sys_uid, encode_reply_accepted, read_rm_message_async, write_rm_message_async,
@@ -41,6 +43,14 @@ const TELL_EVERY: Duration = Duration::from_secs(10);
 /// So long before a certificate is over, the connection ends when nothing is asked.
 const LAST_MS: u64 = 60_000;
 
+/// Who asks, and how the call came.
+pub(crate) struct Caller {
+    pub(crate) who: Requester,
+    /// What the client calls them, if that is known.
+    pub(crate) own_uid: Option<u32>,
+    pub(crate) way: Way,
+}
+
 /// The files that a listener serves.
 pub(crate) trait Service: Send + Sync {
     /// The lowest version of NFS that it speaks. The highest is 4.
@@ -49,30 +59,29 @@ pub(crate) trait Service: Send + Sync {
     /// Whose they are.
     fn tenant(&self) -> OrgId;
 
-    /// The answer to what may be asked before there is TLS, if it is that.
-    fn in_the_clear(&self, _: &RpcCallHeader, _: &[u8]) -> Option<Vec<u8>> {
+    /// The answer to what may be asked before there is TLS, if it is that. `tickets`: a
+    /// client may show them.
+    fn in_the_clear(&self, _: &RpcCallHeader, _: &[u8], _tickets: bool) -> Option<Vec<u8>> {
         None
     }
 
     /// The answer to a call that is the same for everybody, if it is one.
-    fn for_everybody(&self, _: &RpcCallHeader, _: &[u8]) -> Option<Vec<u8>> {
+    fn for_everybody(&self, _: &RpcCallHeader, _: &[u8], _tickets: bool) -> Option<Vec<u8>> {
         None
     }
 
-    /// The answer to the call `message` of `who`: a procedure of NFS that is not NULL. The
-    /// client calls them `own_uid`.
+    /// The answer to the call `message` of `by`: a procedure of NFS that is not NULL.
     fn answer(
         &self,
         header: &RpcCallHeader,
         message: &[u8],
-        who: Requester,
-        own_uid: Option<u32>,
+        by: Caller,
     ) -> impl Future<Output = Vec<u8>> + Send;
 }
 
 /// What a listener does with those who connect.
 pub(crate) struct Door {
-    tls: Option<(Opening, Arc<dyn Passes>)>,
+    tls: Option<Secured>,
     refused: Refused,
 }
 
@@ -102,7 +111,11 @@ impl Refused {
 
 impl Door {
     pub(crate) fn new(tls: Option<NfsTls>) -> Self {
-        let tls = tls.map(|tls| (Opening::new(&tls.config), tls.passes));
+        let tls = tls.map(|tls| Secured {
+            opening: Opening::new(&tls.config),
+            passes: tls.passes,
+            gss: tls.gss,
+        });
         let refused = Refused {
             places: Places::new(OF_AN_ADDRESS),
             said: Mutex::default(),
@@ -115,9 +128,19 @@ impl Door {
         // NFS is many short answers. Nagle's algorithm would hold them back for the client's
         // delayed ACK of 40 ms.
         let _ = stream.set_nodelay(true);
-        let ended = if let Some((opening, passes)) = &self.tls {
-            let clear: InTheClear<'_> = &|header, message| files.in_the_clear(header, message);
-            let (stream, place) = match opening.open(stream, peer, clear).await {
+        let ended = if let Some(Secured {
+            opening,
+            passes,
+            gss,
+        }) = &self.tls
+        {
+            let gss = gss.as_ref();
+            let clear: InTheClear<'_> =
+                &|header, message, tickets| files.in_the_clear(header, message, tickets);
+            let (stream, place) = match opening
+                .open(stream, peer, clear, gss.map(Arc::as_ref))
+                .await
+            {
                 Ok(Some(open)) => open,
                 Ok(None) => return,
                 Err(e) => {
@@ -129,8 +152,9 @@ impl Door {
             let certificates = stream.get_ref().1.peer_certificates();
             let shown = certificates.and_then(|all| all.first()).map(Shown::by);
             // The handshake lets nobody through without one.
-            let shown = shown.unwrap_or(Shown::Certificate { until_ms: 0 });
+            let shown = shown.unwrap_or(Shown::Wrong);
             let mut connection = Connection::new(stream, shown, passes.as_ref());
+            connection.gss = gss;
             connection.unjudged = Some(place);
             connection.refused = Some((&self.refused, peer));
             connection.serve(files).await
@@ -146,12 +170,26 @@ impl Door {
     }
 }
 
+/// What a listener with TLS has: how it opens a connection, and where passes and tickets are
+/// judged.
+struct Secured {
+    opening: Opening,
+    passes: Arc<dyn Passes>,
+    gss: Option<Arc<Gss>>,
+}
+
 /// What a client showed when it connected.
 enum Shown {
     /// There is no TLS.
     Nothing,
     /// A certificate that the cluster's authority signed: of the tenant, and nobody in it.
-    Certificate { until_ms: u64 },
+    Certificate {
+        until_ms: u64,
+        /// See [`Way::key`].
+        key: Option<Key>,
+        /// Several people may ask on this connection, each with a ticket.
+        bound: Arc<Bound>,
+    },
     /// One of its own, with a pass.
     Pass(ShownPass),
     /// One that means to have a pass. The handshake lets none of them through.
@@ -166,6 +204,8 @@ impl Shown {
             None => Self::Certificate {
                 // One that does not say it is over.
                 until_ms: kiseki_transport::roles::valid_until_ms(certificate).unwrap_or(0),
+                key: kiseki_transport::nfs_pass::certificate_key_hash(certificate),
+                bound: Arc::default(),
             },
         }
     }
@@ -180,10 +220,21 @@ enum By {
     Over(&'static str),
 }
 
+/// What becomes of a call.
+enum Done {
+    Answer(Vec<u8>),
+    /// Whoever asks is not served any more.
+    Over(&'static str),
+    /// It is not answered, and the connection ends, so that the client sends it anew.
+    Dropped,
+}
+
 struct Connection<'a, S> {
     stream: S,
     shown: Shown,
     passes: &'a dyn Passes,
+    /// Where tickets are taken. Without TLS, nowhere.
+    gss: Option<&'a Arc<Gss>>,
     /// When it is over, once that is known, and when the connection ends before that.
     ends_ms: Option<(u64, Option<u64>)>,
     /// What the client calls whoever its pass names.
@@ -199,6 +250,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
             stream,
             shown,
             passes,
+            gss: None,
             ends_ms: None,
             own_uid: None,
             unjudged: None,
@@ -234,42 +286,166 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
             if self.ends_ms.is_some_and(|(until, _)| until <= now_ms()) {
                 return self.refuse("its certificate is over").await;
             }
-            let known = if flavor == AUTH_TLS {
+            let done = match flavor {
                 // There is TLS already, or none on this listener (RFC 9289 §4.1).
-                Some(auth_error(header.xid, AUTH_BADCRED))
-            } else {
-                known::<F>(&header).or_else(|| files.for_everybody(&header, &message))
+                AUTH_TLS => Done::Answer(auth_error(header.xid, AUTH_BADCRED)),
+                RPCSEC_GSS => self.in_a_context(files, &header, &message).await,
+                _ => self.as_shown(files, &header, &message).await,
             };
-            let answer = if let Some(answer) = known {
-                answer
-            } else {
-                let who = if later {
-                    By::Later
-                } else {
-                    self.who(files.tenant()).await
-                };
-                match who {
-                    By::Somebody(who) => {
-                        self.hear_uid(&header, &message);
-                        files.answer(&header, &message, who, self.own_uid).await
-                    }
-                    By::Later if header.version == 4 => {
-                        crate::nfs4_server::later(&header, &message)
-                    }
-                    By::Later => crate::nfs3_server::later(&header),
-                    By::Over(why) => return self.refuse(why).await,
-                }
+            let answer = match done {
+                Done::Answer(answer) => answer,
+                Done::Over(why) => return self.refuse(why).await,
+                Done::Dropped => return self.end().await,
             };
             let write = write_rm_message_async(&mut self.stream, &answer);
             in_time(write).await?;
         }
     }
 
+    /// What becomes of a call of whoever the connection shows.
+    async fn as_shown<F: Service>(
+        &mut self,
+        files: &F,
+        header: &RpcCallHeader,
+        message: &[u8],
+    ) -> Done {
+        if let Some(answer) = self.for_everybody(files, header, message).await {
+            return Done::Answer(answer);
+        }
+        let who = if self.unjudged.is_some() {
+            By::Later
+        } else {
+            self.who(files.tenant()).await
+        };
+        self.hear_uid(header, message);
+        let way = self.way(None);
+        self.done(files, header, message, (who, self.own_uid, way))
+            .await
+    }
+
+    /// The same for one of whoever a Kerberos ticket names (ADR-059 D3).
+    async fn in_a_context<F: Service>(
+        &mut self,
+        files: &F,
+        header: &RpcCallHeader,
+        message: &[u8],
+    ) -> Done {
+        let tenant = files.tenant();
+        let weak = || Done::Answer(auth_error(header.xid, AUTH_TOOWEAK));
+        let Some(gss) = self.gss else {
+            return weak();
+        };
+        if self.unjudged.is_some() {
+            // Not all of the call is here, so it cannot be said to its owner either.
+            return Done::Over("this node cannot tell now whether its pass counts");
+        }
+        let now = unix_seconds();
+        let call = match gss.asked(tenant, header, message, now).await {
+            Asked::Call(call) => call,
+            Asked::Answer(answer) => return Done::Answer(answer),
+            Asked::Again => return Done::Dropped,
+        };
+        let answer = if gss.end(&call) {
+            self.for_everybody(files, header, message).await
+        } else if let Some(plain) = call.plain.as_deref() {
+            if let Some(answer) = self.for_everybody(files, header, plain).await {
+                Some(answer)
+            } else {
+                let shown = self.who(tenant).await;
+                let pass = match &shown {
+                    By::Somebody(shown) => shown.identity(),
+                    _ => None,
+                };
+                if pass.is_some_and(|pass| !call.is_of(pass)) {
+                    return weak();
+                }
+                let mut way = self.way(None);
+                let who = match shown {
+                    By::Somebody(shown) => match gss.who(&call, now).await {
+                        // A pass knows the groups, and lasts for its own time.
+                        Ok(_) if shown.identity().is_some() => By::Somebody(shown),
+                        Ok(who) => {
+                            way = self.way(Some(call.ticket()));
+                            By::Somebody(who)
+                        }
+                        Err(NoPass::Over) => return Done::Answer(Call::refused(header.xid)),
+                        Err(NoPass::Unavailable) => By::Later,
+                    },
+                    other => other,
+                };
+                // A ticket says no number, and what the client says of itself is not in this call.
+                match self.done(files, header, plain, (who, None, way)).await {
+                    Done::Answer(answer) => Some(answer),
+                    other => return other,
+                }
+            }
+        } else {
+            return call.unreadable(header.xid).map_or_else(weak, Done::Answer);
+        };
+        let answer = answer.and_then(|answer| call.answer(&answer));
+        answer.map_or(Done::Dropped, Done::Answer)
+    }
+
+    /// The answer to a call that is the same for everybody, if it is one.
+    async fn for_everybody<F: Service>(
+        &self,
+        files: &F,
+        header: &RpcCallHeader,
+        message: &[u8],
+    ) -> Option<Vec<u8>> {
+        if let Some(answer) = known::<F>(header) {
+            return Some(answer);
+        }
+        if header.program == NFS_PROGRAM {
+            return None;
+        }
+        let tickets = match self.gss {
+            // One tries what a list names, and does without what it does not name.
+            Some(gss) => gss.has_realm().await.unwrap_or(true),
+            None => false,
+        };
+        files.for_everybody(header, message, tickets)
+    }
+
+    /// How a call came, of whom `ticket` names if there is one.
+    fn way(&self, ticket: Option<Arc<Ticket>>) -> Way {
+        let (key, bound) = match &self.shown {
+            Shown::Certificate { key, bound, .. } => (*key, Some(Arc::clone(bound))),
+            _ => (None, None),
+        };
+        Way {
+            bound,
+            // Whom a ticket names is known by that.
+            key: key.filter(|_| ticket.is_none()),
+            gss: self.gss.cloned(),
+            ticket,
+            at: unix_seconds(),
+        }
+    }
+
+    async fn done<F: Service>(
+        &self,
+        files: &F,
+        header: &RpcCallHeader,
+        message: &[u8],
+        (who, own_uid, way): (By, Option<u32>, Way),
+    ) -> Done {
+        Done::Answer(match who {
+            By::Somebody(who) => {
+                let by = Caller { who, own_uid, way };
+                files.answer(header, message, by).await
+            }
+            By::Later if header.version == 4 => crate::nfs4_server::later(header, message),
+            By::Later => crate::nfs3_server::later(header),
+            By::Over(why) => return Done::Over(why),
+        })
+    }
+
     /// Who asks, by what holds now.
     async fn who(&mut self, tenant: OrgId) -> By {
         let (who, until_ms) = match &self.shown {
             Shown::Nothing => return By::Somebody(Requester::unidentified(tenant)),
-            Shown::Certificate { until_ms } => (Requester::unidentified(tenant), *until_ms),
+            Shown::Certificate { until_ms, .. } => (Requester::unidentified(tenant), *until_ms),
             Shown::Pass(pass) => match self.passes.judge(tenant, pass).await {
                 Ok((who, until)) if who.tenant() == tenant => (who, until.saturating_mul(1000)),
                 Ok(_) | Err(NoPass::Over) => {
@@ -449,14 +625,8 @@ mod tests {
             TENANT
         }
 
-        async fn answer(
-            &self,
-            _: &RpcCallHeader,
-            message: &[u8],
-            who: Requester,
-            _: Option<u32>,
-        ) -> Vec<u8> {
-            assert!(who.identity().is_some());
+        async fn answer(&self, _: &RpcCallHeader, message: &[u8], by: Caller) -> Vec<u8> {
+            assert!(by.who.identity().is_some());
             assert_eq!(message.len(), WRITE);
             vec![1; self.0]
         }
@@ -484,7 +654,7 @@ mod tests {
             let identity = Identity {
                 issuer: "https://login.example".into(),
                 subject: "alice".into(),
-                groups: Vec::new(),
+                groups: Vec::new().into(),
             };
             Ok((Requester::identified(TENANT, identity), u64::MAX / 1000))
         }
@@ -583,7 +753,11 @@ mod tests {
             places: Places::new(1),
             said: Mutex::default(),
         };
-        connection.shown = Shown::Certificate { until_ms: 1 };
+        connection.shown = Shown::Certificate {
+            until_ms: 1,
+            key: None,
+            bound: Arc::default(),
+        };
         connection.refused = Some((&refused, SocketAddr::from(([10, 0, 0, 1], 1))));
         let begin = tokio::time::Instant::now();
         let serve = connection.serve(&Files(8));

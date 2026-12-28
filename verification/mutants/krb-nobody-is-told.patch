@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/keytab.rs b/crates/kiseki-keymanager/src/kerberos/keytab.rs
+index c15e513f..dc22fae3 100644
+--- a/crates/kiseki-keymanager/src/kerberos/keytab.rs
++++ b/crates/kiseki-keymanager/src/kerberos/keytab.rs
+@@ -84,7 +84,7 @@ impl Keytab {
+             return Ok(());
+         };
+         let Some(etype) = Etype::of(kind.into()) else {
+-            self.left_out.push(LeftOut::Kind(kind));
++            
+             return Ok(());
+         };
+         self.keys.push(ServiceKey {

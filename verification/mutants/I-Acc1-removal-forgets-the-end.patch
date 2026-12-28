@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-control/src/idp/providers.rs b/crates/kiseki-control/src/idp/providers.rs
+index 8de85e4d..138ec6e6 100644
 --- a/crates/kiseki-control/src/idp/providers.rs
 +++ b/crates/kiseki-control/src/idp/providers.rs
-@@ -292,7 +292,7 @@
-     pub fn remove(&mut self, issuer: &str) -> Result<(), BadProvider> {
-         let at = self.position(issuer).ok_or(BadProvider::Unknown)?;
-         let gone = self.kept.remove(at);
+@@ -432,7 +432,7 @@ impl Providers {
+         if self.left.len() < MAX_LEFT {
+             self.left.push(Left::of(&gone.provider));
+         }
 -        self.ended = self.ended.max(gone.ended);
 +        drop(gone);
          Ok(())

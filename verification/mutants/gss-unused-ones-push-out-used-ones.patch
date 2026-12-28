@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss/contexts.rs b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+index 86b62568..07ae7df8 100644
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -228,7 +228,7 @@ impl Contexts {
+     pub(super) fn new() -> Self {
+         Self(Mutex::new(All {
+             used: Kind::new(USED),
+-            unused: Kind::new(UNUSED),
++            unused: Kind::new(USED),
+             shown: HashMap::new(),
+             order: VecDeque::new(),
+             looked_at: 0,

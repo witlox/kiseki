@@ -32,6 +32,7 @@ use super::s3_keys::{
 };
 use crate::KisekiWorld;
 
+mod kerberos;
 mod nfs;
 
 const COUNTS: Duration = Duration::from_secs(60);
@@ -174,6 +175,10 @@ pub struct People {
     files: Vec<tempfile::NamedTempFile>,
     /// Where the tool has put their certificates for NFS.
     nfs: Vec<tempfile::TempDir>,
+    /// The KDC of the provider's realm.
+    kdc: Option<kerberos::Kdc>,
+    /// Who of [`HERS_AND_HIS`] is logged in there.
+    logins: Vec<kerberos::Login>,
     /// Her short-lived S3 keys, one from each node.
     s3: Vec<S3Session>,
     /// The bucket's list before Alice did anything to it.

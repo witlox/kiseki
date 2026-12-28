@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss.rs b/crates/kiseki-gateway/src/nfs_gss.rs
+index 7cea222d..b62f319a 100644
+--- a/crates/kiseki-gateway/src/nfs_gss.rs
++++ b/crates/kiseki-gateway/src/nfs_gss.rs
+@@ -390,7 +390,7 @@ fn unwrapped(signs: &dyn Signs, service: Service, number: u32, read: &Read<'_>)
+         signs.is_signed(&body, &signature).then_some(body)?
+     };
+     // Its number is in it once more, or an old body would go with a new header.
+-    body.starts_with(&number.to_be_bytes()).then_some(body)
++    (body.len() >= 4 && number > 0).then_some(body)
+ }
+ 
+ /// The beginning of an answer with `signature` as its verifier.

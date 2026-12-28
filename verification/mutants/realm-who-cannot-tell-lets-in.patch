@@ -1,0 +1,14 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -344,10 +344,7 @@
+             return Ok(());
+         };
+         for who in whom.filter(|who| matches!(who, Who::Identity { .. })) {
+-            let nobody = source.names_nobody(tenant, who).await.map_err(|_| {
+-                let why = "ADR-059: this node cannot tell now whom an entry names";
+-                GatewayError::ServiceUnavailable(why.into())
+-            })?;
++            let nobody = source.names_nobody(tenant, who).await.unwrap_or(false);
+             if nobody {
+                 let why = "an entry names somebody as their identity provider never does";
+                 return Err(GatewayError::InvalidArgument(why.into()));

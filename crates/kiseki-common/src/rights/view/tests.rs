@@ -14,7 +14,7 @@ fn alice() -> Identity {
     Identity {
         issuer: IDP.into(),
         subject: "alice".into(),
-        groups: Vec::new(),
+        groups: Vec::new().into(),
     }
 }
 
@@ -92,7 +92,7 @@ proptest! {
             if now(right) && !is_owner(&list, &who) {
                 let in_it = |i: &Identity| {
                     let of = |name: &String| Who::Group { issuer: i.issuer.clone(), name: name.clone() };
-                    i.groups.iter().any(|name| Some(&of(name)) == group(&list))
+                    i.groups.said().unwrap_or_default().iter().any(|name| Some(&of(name)) == group(&list))
                 };
                 let named = |who: &Requester| list.iter().any(|e| {
                     let i = who.identity();
@@ -100,7 +100,7 @@ proptest! {
                         Who::Identity { issuer, subject } =>
                             i.is_some_and(|i| i.issuer == *issuer && i.subject == *subject),
                         Who::Group { issuer, name } =>
-                            i.is_some_and(|i| i.issuer == *issuer && i.groups.contains(name)),
+                            i.is_some_and(|i| i.issuer == *issuer && i.groups.count_for(name, true)),
                         Who::Every | Who::Anyone => false,
                     }
                 });
@@ -139,7 +139,7 @@ proptest! {
             Who::Identity { issuer, subject } =>
                 them.issuer == *issuer && them.subject == *subject,
             Who::Group { issuer, name } =>
-                them.issuer == *issuer && them.groups.contains(name),
+                them.issuer == *issuer && them.groups.count_for(name, false),
             Who::Every | Who::Anyone => true,
         };
         for right in all() {
@@ -256,7 +256,7 @@ proptest! {
             Who::Identity { issuer, subject } =>
                 them.issuer == *issuer && them.subject == *subject,
             Who::Group { issuer, name } =>
-                them.issuer == *issuer && them.groups.contains(name),
+                them.issuer == *issuer && them.groups.count_for(name, false),
             Who::Every | Who::Anyone => true,
         };
         let moved = old.as_ref().is_some_and(is) || is(&new_group);
@@ -482,7 +482,7 @@ fn whom_an_entry_denies_stays_out() {
         NS,
         Identity {
             subject: "bob".into(),
-            groups: vec!["staff".into()],
+            groups: vec!["staff".into()].into(),
             ..alice()
         },
     );
@@ -525,7 +525,11 @@ fn denies(who: Who, rights: &[Right]) -> Entry {
 }
 
 fn of(subject: &str, groups: &[&str]) -> Requester {
-    let groups = groups.iter().map(ToString::to_string).collect();
+    let groups = groups
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .into();
     let identity = Identity {
         subject: subject.into(),
         groups,
@@ -645,4 +649,19 @@ fn a_thing_of_nobody_gets_an_owner() {
         (owner(&given), mode(&given, false)),
         (Some(&the("alice")), 0o644)
     );
+}
+
+/// Whoever comes with a Kerberos ticket is shown as somebody else, not as one of the group.
+#[test]
+fn whose_groups_are_unknown_is_not_shown_as_in_the_group() {
+    let view = View::of(
+        &[gives(the("alice"), &all()), gives(staff(), &[Right::Read])],
+        false,
+    );
+    let with = |groups| {
+        let identity = Identity { groups, ..alice() };
+        view.has_in_group(&Requester::identified(NS, identity))
+    };
+    assert!(with(vec!["staff".to_owned()].into()));
+    assert!(!with(crate::rights::Groups::Unknown) && !with(Vec::new().into()));
 }

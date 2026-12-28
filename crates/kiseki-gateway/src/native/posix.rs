@@ -390,7 +390,7 @@ impl ServerImpl {
             Some(To::Owner(NamedByIssuer { issuer, name })) => NewRights::Owner(Identity {
                 issuer,
                 subject: name,
-                groups: Vec::new(),
+                groups: Vec::new().into(),
             }),
             Some(To::Group(NamedByIssuer { issuer, name })) => NewRights::Group { issuer, name },
             None => return Err(Status::invalid_argument("it does not say what to change")),

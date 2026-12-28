@@ -239,7 +239,7 @@ impl ServerImpl {
                     let admin = Identity {
                         issuer: CERTIFICATE_ISSUER.to_owned(),
                         subject: name.to_owned(),
-                        groups: Vec::new(),
+                        groups: Vec::new().into(),
                     };
                     Requester::tenant_admin(tenant, admin)
                 }
@@ -1718,7 +1718,7 @@ mod tests {
         let identity = kiseki_common::rights::Identity {
             issuer: "certificate".into(),
             subject: "the-admin".into(),
-            groups: vec![],
+            groups: vec![].into(),
         };
         Requester::tenant_admin(org(), identity)
     }

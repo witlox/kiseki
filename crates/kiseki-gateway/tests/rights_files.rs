@@ -506,6 +506,46 @@ async fn whom_the_list_denies_it_is_not_given_to() {
     }
 }
 
+/// Their provider writes everybody in lower case. Whoever enters `Bob` means `bob`, and
+/// nobody would ever be asked about that. What was there before stays.
+#[tokio::test]
+async fn nobody_is_named_otherwise_than_by_their_provider() {
+    let there = files(vec![
+        everybody_reads(),
+        lets(who("Carol"), &[Right::Write], ALL_OF_IT),
+    ]);
+    put(&there.gw, &person("alice"), "f").await;
+    let seen = there.list("alice", "f").await.unwrap().unwrap();
+    assert!(seen.list.iter().any(|entry| entry.who == who("Carol")));
+    let with = |name: &str| NewRights::List {
+        list: [
+            &seen.list[..],
+            &[entry(who(name), Right::Write, AppliesTo::ITSELF)],
+        ]
+        .concat(),
+        seen: seen.change,
+    };
+    let owner = NewRights::Owner(person("Bob").identity().unwrap().clone());
+    // Who denies Carol something now means `carol`, whatever is there for Carol.
+    let mut denies = with("Carol");
+    if let NewRights::List { list, .. } = &mut denies {
+        list.last_mut().unwrap().allow = false;
+    }
+    for new in [with("Bob"), denies, owner] {
+        let answer = there.set(&person("alice"), "f", new).await;
+        let refused = matches!(answer, Err(GatewayError::InvalidArgument(_)));
+        assert!(refused, "{answer:?}");
+    }
+    let answer = there.set(&person("alice"), "f", with("later")).await;
+    let later = matches!(answer, Err(GatewayError::ServiceUnavailable(_)));
+    assert!(later, "{answer:?}");
+    there.set(&person("alice"), "f", with("bob")).await.unwrap();
+    let (issuer, name) = ("https://login.example".to_owned(), "Team".to_owned());
+    let group = NewRights::Group { issuer, name };
+    there.set(&person("alice"), "f", group).await.unwrap();
+    there.chmod("alice", "f", 0o640).await.unwrap();
+}
+
 /// `I-Acc10`. The tenant's admin sets rights by office. A mode needs an owner, and they do
 /// not become that: it would let them read.
 #[tokio::test]

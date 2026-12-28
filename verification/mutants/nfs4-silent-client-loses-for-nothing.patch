@@ -1,17 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..4562d331 100644
+index 7493e9ae..191d4b56 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -909,7 +909,11 @@ impl State {
-                 let client = self.clients.get(holder);
-                 *holder != asks && client.is_some_and(|c| c.is_silent(now, LEASE))
-             });
--            silent.insert(over.ok_or(NoLock::Held(held.range, held.write))?);
-+            if let Some(over) = over {
-+                silent.insert(over);
-+            } else if silent.is_empty() {
-+                return Err(NoLock::Held(held.range, held.write));
-+            }
+@@ -1274,7 +1274,7 @@ impl State {
+                 gone.clients.insert(owner.client);
+             } else if holder.is_some_and(|holder| holder.gives_way(asks.by.way.at)) {
+                 gone.owners.insert(held.by);
+-            } else {
++            } else if gone.clients.is_empty() {
+                 return Err(NoLock::Held(held.range, held.write));
+             }
          }
-         Ok(silent)
-     }

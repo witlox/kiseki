@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..010dfd02 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -613,7 +613,7 @@ impl SessionManager {
+             by.bind(session);
+         }
+         if let (Some(ticket), Some(holder)) = (&by.way.ticket, client.holders.get_mut(&by.whose)) {
+-            holder.shows(ticket);
++            let _ = (holder, ticket);
+         }
+         if number != next {
+             let answer = there.answer.clone();

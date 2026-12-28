@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
+index c6c86adf..cce58e6a 100644
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -416,7 +416,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
+         Way {
+             bound,
+             // Whom a ticket names is known by that.
+-            key: key.filter(|_| ticket.is_none()),
++            key: key.filter(|_| ticket.is_some()),
+             gss: self.gss.cloned(),
+             ticket,
+             at: unix_seconds(),

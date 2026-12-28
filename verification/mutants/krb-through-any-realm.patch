@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..bf0f8772 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -416,7 +416,7 @@ impl Ticket {
+ 
+     /// Until when it does.
+     fn holds(&self, realm: &str, now: u64) -> Result<u64, NoContext> {
+-        if self.client.realm != realm || self.transited {
++        if self.client.realm != realm {
+             return Err(NoContext::OtherRealm);
+         }
+         if self.flags & (INVALID | ANONYMOUS) != 0 {

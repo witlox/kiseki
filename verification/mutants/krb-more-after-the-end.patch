@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/der.rs b/crates/kiseki-keymanager/src/kerberos/der.rs
+index 09e7f6ee..c625e90d 100644
+--- a/crates/kiseki-keymanager/src/kerberos/der.rs
++++ b/crates/kiseki-keymanager/src/kerberos/der.rs
+@@ -37,7 +37,7 @@ impl<'a> Reader<'a> {
+ 
+     /// Everything was read.
+     pub(crate) fn end(&self) -> Result<(), Wrong> {
+-        self.is_empty().then_some(()).ok_or(Wrong)
++        Ok(())
+     }
+ 
+     pub(crate) fn rest(self) -> &'a [u8] {

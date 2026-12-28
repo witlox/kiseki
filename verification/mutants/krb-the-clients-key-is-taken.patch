@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..fb3e35de 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -198,7 +198,7 @@ pub fn accept(keys: &[ServiceKey], token: &[u8], now: u64) -> Result<Accepted, N
+     // from it. TLS has said it.
+     let (context, answer) = if request.mutual {
+         // One of this end's own, each time: see [`Context`].
+-        let key = Key::random(theirs.etype())?;
++        let key = theirs.clone();
+         let mut first = [0; 4];
+         aws_lc_rs::rand::fill(&mut first).map_err(|_| Wrong)?;
+         // Room to count: an old client takes one that is large for a negative number.

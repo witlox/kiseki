@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..2443270d 100644
+index 7493e9ae..47dd77b1 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -402,7 +402,7 @@ impl SessionManager {
-             return Err(nfs4_status::NFS4ERR_DELAY);
+@@ -615,7 +615,7 @@ impl SessionManager {
+         if let (Some(ticket), Some(holder)) = (&by.way.ticket, client.holders.get_mut(&by.whose)) {
+             holder.shows(ticket);
          }
-         client.seen = Instant::now();
 -        if number != next {
 +        if number != next && !keep {
              let answer = there.answer.clone();

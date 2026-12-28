@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index baeecc33..79490f34 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2579,7 +2579,7 @@ async fn op_lock<G: GatewayOps>(
+     match sessions.lock(&user, (&handle, file), asked.locker, asked.write, range) {
+         Ok(id) => with_stateid(op::LOCK, state, id),
+         Err(why) => {
+-            if let NoLock::Held(..) = why {
++            if let NoLock::Status(0) = why {
+                 look_at_ticket(ctx, sessions, (&user, file), asked.write, range).await;
+             }
+             no_lock(op::LOCK, &why)

@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
-index 2fac2736..e9c9519a 100644
 --- a/crates/kiseki-gateway/src/nfs4_server.rs
 +++ b/crates/kiseki-gateway/src/nfs4_server.rs
-@@ -2512,7 +2512,7 @@ fn to_lock<G: GatewayOps>(
+@@ -2516,7 +2516,7 @@
      let file = match ctx.handles.kind(&handle) {
          Some(HandleKind::File(id)) => id,
          Some(HandleKind::Symlink(_)) => return Err(nfs4_status::NFS4ERR_SYMLINK),
@@ -10,4 +9,4 @@ index 2fac2736..e9c9519a 100644
 +        Some(_) => CompositionId(uuid::Uuid::nil()),
          None => return Err(nfs4_status::NFS4ERR_STALE),
      };
-     let client = state.client;
+     let user = state.client.clone();

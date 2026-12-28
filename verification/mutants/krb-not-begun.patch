@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+index 6fbffdf8..04ce34c7 100644
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -423,7 +423,7 @@ impl Ticket {
+             return Err(NoContext::NotValid);
+         }
+         let until = (self.ends + AT_THE_END).min(self.given + LIFE);
+-        if self.given > now + CLOCKS || until <= now {
++        if until <= now {
+             return Err(NoContext::Over);
+         }
+         Ok(until)

@@ -296,6 +296,18 @@ pub enum ControlCommand {
         /// The providers.
         providers: SealedRecord,
     },
+    /// ADR-059 D3: the same, together with services that people get Kerberos tickets for. One
+    /// change, since the keys of both are counted by one counter.
+    SetTenantServices {
+        /// The tenant.
+        tenant_id: OrgId,
+        /// As in `SetTenantProviders`.
+        replaces: Option<uuid::Uuid>,
+        /// The providers.
+        providers: SealedRecord,
+        /// Each service that is changed, by its id. `None`: it goes.
+        services: Vec<(uuid::Uuid, Option<SealedRecord>)>,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -493,6 +505,15 @@ impl std::fmt::Display for ControlCommand {
             } => {
                 let change = providers.set_by();
                 write!(f, "SetTenantProviders(org={org}, change={change})")
+            }
+            Self::SetTenantServices {
+                tenant_id: OrgId(org),
+                providers,
+                services,
+                ..
+            } => {
+                let (change, n) = (providers.set_by(), services.len());
+                write!(f, "SetTenantServices(org={org}, change={change}, {n})")
             }
             Self::SetReadStaleness {
                 namespace_id,

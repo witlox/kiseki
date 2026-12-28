@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs3_mount.rs b/crates/kiseki-gateway/src/nfs3_mount.rs
+index bc025f9a..6dbff0fe 100644
 --- a/crates/kiseki-gateway/src/nfs3_mount.rs
 +++ b/crates/kiseki-gateway/src/nfs3_mount.rs
-@@ -104,7 +104,7 @@
+@@ -118,7 +118,7 @@ pub(crate) fn in_the_clear<G: GatewayOps>(
  ) -> Option<Vec<u8>> {
      let mount = header.program == MOUNT3_PROGRAM && header.version == MOUNT3_VERSION;
      let asked = [proc::MNT, proc::UMNT].contains(&header.procedure);
--    (mount && asked).then(|| handle_mount3_message(header, message, ctx))
-+    (mount || asked).then(|| handle_mount3_message(header, message, ctx))
+-    (mount && asked).then(|| answer(header, message, ctx, tickets))
++    (mount || asked).then(|| answer(header, message, ctx, tickets))
  }
  
  fn dispatch_mount3<G: GatewayOps>(

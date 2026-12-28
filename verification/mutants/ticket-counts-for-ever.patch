@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/tickets.rs b/crates/kiseki-server/src/cluster_control/tickets.rs
+index 478eed09..6837c1b4 100644
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -211,7 +211,7 @@ impl Tickets for S3Keys {
+ 
+     async fn judge(&self, tenant: OrgId, ticket: &Ticket, now: u64) -> Result<Requester, NoPass> {
+         let (providers, services) = self.known(tenant).await?.ok_or(NoPass::Over)?;
+-        let counts = now < ticket.until
++        let counts = now > 0
+             && services.numbers.contains(&ticket.key)
+             && providers.is_still_of(&ticket.who.issuer, ticket.epoch);
+         if !counts {

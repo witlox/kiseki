@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/context.rs b/crates/kiseki-keymanager/src/kerberos/context.rs
+index 5f831b86..3da8dc93 100644
+--- a/crates/kiseki-keymanager/src/kerberos/context.rs
++++ b/crates/kiseki-keymanager/src/kerberos/context.rs
+@@ -89,7 +89,7 @@ impl Context {
+ 
+     /// The flag of what the other end sends.
+     fn other(&self) -> u8 {
+-        self.end ^ SENT_BY_ACCEPTOR
++        self.end
+     }
+ 
+     fn header(&self, [one, two]: [u8; 2], flags: u8, count: [u8; 4]) -> [u8; HEADER] {

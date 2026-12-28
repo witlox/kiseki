@@ -23,6 +23,13 @@ pub mod native_gateway_kernel;
 pub mod v1 {
     tonic::include_proto!("kiseki.v1");
 
+    /// It has the keys of a tenant's services. `build.rs` leaves the derived one out.
+    impl std::fmt::Debug for change_identity_providers_request::Keytab {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Keytab")
+        }
+    }
+
     /// Native gateway data service (ADR-042). Sub-namespace
     /// `kiseki.v1.native` so its message names don't collide with
     /// the rest of `kiseki.v1` (e.g., `Empty`, `AbortMultipartRequest`).

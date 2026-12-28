@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -65,7 +65,7 @@
+             return Err(BadProvider::Claims);
+         }
+         let is_realm = |realm: &Realm| {
+-            let of_it = |c: char| c.is_ascii_graphic() && !matches!(c, '/' | '@' | '\\');
++            let of_it = |c: char| c.is_ascii_graphic() && c != ' ';
+             is_name(&realm.name) && realm.name.chars().all(of_it)
+         };
+         let fine = self.realm.as_ref().is_none_or(is_realm);

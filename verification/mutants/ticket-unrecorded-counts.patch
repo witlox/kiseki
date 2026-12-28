@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -180,7 +180,7 @@
+         };
+         // Whoever comes while it is being recorded waits for that. If it fails, the next one tries.
+         let recorded = recorded.get_or_try_init(record).await;
+-        recorded.copied().map_err(|_| NoPass::Unavailable)
++        recorded.copied().or(Ok(()))
+     }
+ }
+ 

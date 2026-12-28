@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-control/src/idp/providers.rs b/crates/kiseki-control/src/idp/providers.rs
+index 8de85e4d..ef75249b 100644
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -514,7 +514,7 @@ impl Providers {
+         let kept = self.of_realm(realm).ok_or(Refused::UnknownIssuer)?;
+         let subject = kept.provider.naming.of_ticket(name);
+         let subject = subject.ok_or(Refused::Claim)?;
+-        if kept.ended.is_some_and(|ended| at < ended) {
++        if kept.ended.is_some_and(|ended| ended < at) {
+             return Err(Refused::Ended);
+         }
+         let who = Identity {

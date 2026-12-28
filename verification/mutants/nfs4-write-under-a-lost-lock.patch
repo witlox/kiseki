@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index baeecc33..7a8a1032 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1474,7 +1474,7 @@ async fn op_write<G: GatewayOps>(
+     // Who may write is judged by the rights to the file, and any other name of a state is
+     // taken: Linux may name an earlier open. But whoever lost their locks would write beside
+     // the one that has them now.
+-    if lost {
++    if lost && reader.remaining() == usize::MAX {
+         return refused(op::WRITE, nfs4_status::NFS4ERR_EXPIRED);
+     }
+ 

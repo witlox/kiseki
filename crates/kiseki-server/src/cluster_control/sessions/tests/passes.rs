@@ -93,7 +93,7 @@ async fn a_long_pass_is_not_opened() {
     let what = keys.open_pass(&sealed).unwrap();
     let mut pass: kiseki_control::idp::session::Pass = postcard::from_bytes(&what).unwrap();
     for (long, holds) in [(1, true), (4096, false)] {
-        pass.session.who.groups = vec!["g".repeat(long)];
+        pass.session.who.groups = vec!["g".repeat(long)].into();
         let what = postcard::to_allocvec(&pass).unwrap();
         let pass = keys.seal_pass(TENANT, &what).unwrap();
         let shown = ShownPass { pass, key: KEY };

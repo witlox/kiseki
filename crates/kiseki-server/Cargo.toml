@@ -115,6 +115,8 @@ dhat = { version = "0.3", optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 kiseki-audit = { workspace = true, features = ["testing"] }
+# Makes keytabs and Kerberos tickets (ADR-059 D3).
+kiseki-keymanager = { workspace = true, features = ["test-tickets"] }
 tempfile = "3"
 # Makes tokens of an identity provider (ADR-059 D2).
 # Builds client certificates for the ControlService role test (ADR-025).

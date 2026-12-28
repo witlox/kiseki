@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..e4bbcc35 100644
+index 7493e9ae..6a7705b9 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -660,7 +660,7 @@ impl SessionManager {
+@@ -957,7 +957,7 @@ impl SessionManager {
  impl State {
      /// A client of `whose`, which has said something.
-     fn client_of(&mut self, whose: &Whose, id: u64) -> Result<&mut Client, u32> {
+     fn client_of(&mut self, whose: &Arc<Whose>, id: u64) -> Result<&mut Client, u32> {
 -        let client = self.clients.get_mut(&id).filter(|c| c.whose == *whose);
-+        let client = self.clients.get_mut(&id).filter(|_| whose == whose);
++        let client = self.clients.get_mut(&id).filter(|c| c.whose == *whose || id > 0);
          // Not `CLID_INUSE`, by which a Linux mount is over: this lets it start anew.
          let client = client.ok_or(nfs4_status::NFS4ERR_STALE_CLIENTID)?;
          client.seen = Instant::now();

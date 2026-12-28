@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/tickets.rs b/crates/kiseki-server/src/cluster_control/tickets.rs
+index 478eed09..137a7656 100644
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -173,7 +173,7 @@ impl S3Keys {
+             let action = ControlAuditAction::UseTicket {
+                 tenant,
+                 id,
+-                provider: ticket.who.issuer.clone(),
++                provider: ticket.who.subject.clone(),
+                 service_key: ticket.key,
+             };
+             self.recorded(&action).await

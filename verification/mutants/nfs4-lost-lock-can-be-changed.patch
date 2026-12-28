@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..97ed8c22 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -1240,7 +1240,6 @@ impl State {
+         let owner = owner.filter(|o| user.is(o.client, &o.whose) && o.file == file);
+         match owner {
+             None => Err(nfs4_status::NFS4ERR_BAD_STATEID),
+-            Some(owner) if owner.lost => Err(nfs4_status::NFS4ERR_EXPIRED),
+             Some(_) => Ok(by),
+         }
+     }

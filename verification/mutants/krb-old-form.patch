@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/keytab.rs b/crates/kiseki-keymanager/src/kerberos/keytab.rs
+index c15e513f..2904ce5f 100644
+--- a/crates/kiseki-keymanager/src/kerberos/keytab.rs
++++ b/crates/kiseki-keymanager/src/kerberos/keytab.rs
+@@ -43,7 +43,7 @@ impl Keytab {
+     /// It is none, or not whole.
+     pub fn read(file: &[u8]) -> Result<Self, NoKeytab> {
+         let mut file = Reader::new(file);
+-        if file.bytes()? != [5, 2] {
++        if file.bytes::<2>()?[0] != 5 {
+             return Err(NoKeytab);
+         }
+         let mut read = Self {

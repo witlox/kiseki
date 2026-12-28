@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/context.rs b/crates/kiseki-keymanager/src/kerberos/context.rs
+index 5f831b86..d992cefe 100644
+--- a/crates/kiseki-keymanager/src/kerberos/context.rs
++++ b/crates/kiseki-keymanager/src/kerberos/context.rs
+@@ -146,7 +146,7 @@ impl Context {
+         let mut sealed = sealed.to_vec();
+         if !sealed.is_empty() {
+             let by = turned % sealed.len();
+-            sealed.rotate_left(by);
++            sealed.rotate_left(by * 0);
+         }
+         let mut plain = self.opens.open(sealed).ok()?;
+         let end = plain.len().checked_sub(HEADER)?;

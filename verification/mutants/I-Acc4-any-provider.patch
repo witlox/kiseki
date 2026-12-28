@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-common/src/rights.rs b/crates/kiseki-common/src/rights.rs
 --- a/crates/kiseki-common/src/rights.rs
 +++ b/crates/kiseki-common/src/rights.rs
-@@ -178,7 +178,7 @@
-     fn names(&self, requester: &Identity) -> bool {
+@@ -301,7 +301,7 @@
+     fn names(&self, requester: &Identity, allow: bool) -> bool {
          match self {
              Self::Identity { issuer, subject } => {
 -                *issuer == requester.issuer && *subject == requester.subject
 +                !issuer.is_empty() && *subject == requester.subject
              }
              Self::Group { issuer, name } => {
-                 *issuer == requester.issuer && requester.groups.contains(name)
+                 *issuer == requester.issuer && requester.groups.count_for(name, allow)

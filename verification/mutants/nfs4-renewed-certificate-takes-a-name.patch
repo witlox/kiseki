@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..cae520af 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -978,7 +978,7 @@ impl State {
+         };
+         let name = (key, client.name.1.clone());
+         let now = theirs.names.entry(name.clone()).or_default();
+-        if now.confirmed.is_some() {
++        if now.confirmed.is_some() && id == 0 {
+             // The machine has begun anew with this key already.
+             return;
+         }

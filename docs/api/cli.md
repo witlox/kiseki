@@ -252,10 +252,13 @@ answers.
 kiseki-admin identity-provider list
 kiseki-admin identity-provider set <issuer> --audience NAME [--keys <file>|--fetch-keys]
              [--groups-claim CLAIM] [--group-prefix TEXT] [--require CLAIM=VALUE]...
-             [--replaces CHANGE] [--bring-back]
+             [--subject-claim CLAIM] [--realm REALM [--realm-in-subject] [--ignores-case]]
+             [--replaces CHANGE] [--bring-back] [--means-others]
 kiseki-admin identity-provider sync <issuer>
 kiseki-admin identity-provider keys <issuer> <file>
 kiseki-admin identity-provider remove-key <issuer> <key id>
+kiseki-admin identity-provider keytab <issuer> <file>
+kiseki-admin identity-provider remove-service-key <issuer> nfs/<name> [--version N]
 kiseki-admin identity-provider remove <issuer>
 kiseki-admin identity-provider end-sessions <issuer>|--all
 ```
@@ -264,10 +267,10 @@ Whose tokens say who somebody of your tenant is
 ([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md)). For the tenant's
 admin, with `--control`, `--ca`, `--cert` and `--key` as for `access-key`. The native
 API and mounts take tokens, and an S3 client trades one for a short-lived key
-([guide](../guide/s3-api.md#keys-for-a-person-or-a-job)); NFS takes none yet.
+([guide](../guide/s3-api.md#keys-for-a-person-or-a-job)). An NFS client shows a certificate that was
+made from one ([guide](../guide/nfs-access.md#who-the-client-is)).
 
-Over NFS, where nobody can show a token yet, and
-with an access key, only what a list gives `anyone` is allowed.
+With an access key, and over NFS without such a certificate, only what a list gives `anyone` is allowed.
 
 - `set` enters a provider, or replaces all that was said about it. The issuer is an `https`
   URL, written exactly as the provider's tokens have it. `--audience` is what their `aud`
@@ -300,6 +303,21 @@ with an access key, only what a list gives `anyone` is allowed.
   `--bring-back` takes it all the same. If it was the only key, nobody is let in by this
   provider until there is another. About 64 such keys are remembered for a tenant; after
   that `keys` is refused, and new ones are entered with `set --keys --bring-back`.
+- `--subject-claim` names the claim that says who somebody is; `sub` if it is left out. The provider
+  must never give the same value to somebody else later. Lists name people by it.
+- `--realm` says that this provider and a Kerberos realm know the same people, so that a ticket of `alice` in the
+  realm and a token whose claim is `alice` are one identity. With `--realm-in-subject` the claim is
+  `alice@REALM`. `--ignores-case` is for a realm that gives tickets to `Alice` and `alice` alike: then only names in
+  lower case count, in tickets and in tokens. **If the two do not know the same people, a ticket lets somebody
+  in as somebody else.** A realm belongs to one provider of a tenant.
+- Changing the claim, the realm or these two changes whom the names in your lists mean. `set` refuses that,
+  also for a provider that was removed and is entered again, unless you say `--means-others`.
+- `keytab` enters the keys of the services that people get tickets for: `nfs/<name>`, one for each name by which
+  clients mount, and one for each data server of pNFS. Other keys in the file are left out, and the command
+  names them. Only AES keys are taken. A new version comes beside the older ones, so tickets that
+  people have go on working; take the old one away with `remove-service-key` once they are over. At most
+  512 names, each with 8 keys. **Whoever has such a key can make tickets for everybody of the realm.** `list` shows names
+  and versions, and never a key.
 - `end-sessions`: nothing that was issued before now counts, nor in the next 5 s, since the
   provider's clock may be ahead. With `--all` that also goes for a provider that you enter
   later. Everybody has to get a new token then.
@@ -332,14 +350,17 @@ keeps a list that is open to `anyone` in the tenant, also after the profile has 
 
 An entry for `every` identity, or for a named one or a group, is for who shows a token
 ([`identity-provider`](#identity-provider)) or, over S3, a key that was given for one. Of who
-shows none, as over NFS or with an access key, only the entries for `anyone` that allow
+shows none, as with an access key or over NFS without a certificate for somebody or a Kerberos ticket, only the entries for `anyone` that allow
 something count. Every entry that denies counts for them, whomever it names.
 
 What is made in the bucket from then on gets a
 list of its own, with the entries of this one that are for `files` or `directories`. It
-keeps that list if you change the bucket's later, and there is no command yet that
-changes the list of a file. So do not set a list to try it out in a bucket that
-you want to keep.
+keeps that list if you change the bucket's later. `kiseki-client rights` changes the list of a file or directory, on
+a mount. So do not set a list to try it out in a bucket that you want to keep.
+
+Somebody who comes with a Kerberos ticket belongs to no group that the cluster knows of: a ticket does not say it.
+An entry that allows a group something does not count for them, and **one that denies any group something counts for
+them**. `set` says so when it stores such an entry, and `chmod` can make one.
 
 `show` prints what `set` reads, so a change is: show, edit the file, set.
 
@@ -414,7 +435,7 @@ policy has no further limit.
 - `s3:GetObject` is about content. Size, time and type of an object are also for whoever may
   list its directory, over S3 too, where AWS refuses the `HEAD`.
 - **A statement that denies counts for every request without an identity too**, whomever it
-  names: over NFS, with a long-lived access key, and with a certificate but no token. `set`
+  names: with a long-lived access key, over NFS without a certificate for somebody, and with a certificate but no token. `set`
   says whom a policy shuts out.
 - What is not understood is refused, and the answer names it: `Condition`, `NotPrincipal`,
   `NotAction`, `NotResource`, an action that Kiseki does not have. Nothing is left out silently.

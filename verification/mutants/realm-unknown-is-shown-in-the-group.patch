@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -165,7 +165,7 @@
+             return false;
+         };
+         who.identity()
+-            .is_some_and(|id| id.issuer == *issuer && id.groups.count_for(name, true))
++            .is_some_and(|id| id.issuer == *issuer && id.groups.count_for(name, false))
+     }
+ }
+ 

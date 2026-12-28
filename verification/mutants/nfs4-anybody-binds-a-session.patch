@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..aede65ec 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -549,7 +549,7 @@ impl SessionManager {
+     pub(crate) fn bind(&self, by: &By, id: &SessionId) -> bool {
+         let mut state = self.state();
+         let client = state.sessions.get(id).map(|session| session.client);
+-        let there = client.is_some_and(|client| state.client_of(&by.whose, client).is_ok());
++        let there = client.is_some();
+         if there {
+             by.bind(*id);
+         }

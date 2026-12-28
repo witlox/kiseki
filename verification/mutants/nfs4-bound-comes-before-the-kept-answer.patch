@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..2384baba 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -594,7 +594,7 @@ impl SessionManager {
+             return no(nfs4_status::NFS4ERR_BADSLOT);
+         };
+         let next = there.last.wrapping_add(1);
+-        if number == next {
++        if number == next || !bound {
+             if !bound {
+                 return no(nfs4_status::NFS4ERR_CONN_NOT_BOUND_TO_SESSION);
+             }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/kerberos.rs
++++ b/crates/kiseki-control/src/idp/kerberos.rs
+@@ -233,7 +233,7 @@
+         };
+         let (version, kind, secret) = (key.version, key.kind, key.secret);
+         let same = |k: &ServiceKey| k.version == version && k.kind == kind && k.secret == secret;
+-        if of.keys.iter().any(same) {
++        if of.keys.len() > 100 && of.keys.iter().any(same) {
+             continue;
+         }
+         if of.keys.len() == MAX_SERVICE_KEYS {

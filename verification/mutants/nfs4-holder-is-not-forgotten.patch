@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 7493e9ae..855f066a 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -1192,7 +1192,7 @@ impl State {
+                 client.owners.remove(&by);
+                 if let Some(holder) = client.holders.get_mut(&owner.whose) {
+                     holder.owners -= 1;
+-                    if holder.owners == 0 {
++                    if holder.owners == usize::MAX {
+                         client.holders.remove(&owner.whose);
+                     }
+                 }

@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..eb81a7fb 100644
+index 7493e9ae..4c13bc9a 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -529,7 +529,7 @@ impl SessionManager {
+@@ -755,7 +755,7 @@ impl SessionManager {
+         let state = self.state();
          let id = id.other();
-         let open = state.opens.get(&id).map(|open| open.client);
-         let lock = || state.owners.get(&id).map(|owner| owner.client);
--        open.or_else(lock) == Some(client)
-+        open.or_else(lock).is_some() && client > 0
-     }
- 
-     /// Lock `range` of `file`, whose handle is `handle`.
+         let open = state.opens.get(&id);
+-        if open.is_some_and(|open| user.is(open.client, &open.whose)) {
++        if open.is_some_and(|open| user.client > 0 && open.client > 0) {
+             return Ok(());
+         }
+         let owner = state.owners.get(&id);

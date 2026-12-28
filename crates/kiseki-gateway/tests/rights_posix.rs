@@ -830,7 +830,7 @@ async fn who_gets_another_group_goes_on_writing() {
     let there = files(vec![through()]);
     let f = there.file("f").await;
     let regrouped = Identity {
-        groups: vec!["night shift".into()],
+        groups: vec!["night shift".into()].into(),
         ..person("alice").identity().unwrap().clone()
     };
     let later = there.bob.asked_by(Requester::identified(TENANT, regrouped));

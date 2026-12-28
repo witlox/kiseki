@@ -462,11 +462,12 @@ fn handled(world: &KisekiWorld) -> std::collections::BTreeSet<u32> {
 }
 
 #[then(
-    regex = r#"^exactly nine op codes are handled: EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID, RECLAIM_COMPLETE, SEQUENCE, PUTFH, READ, GETATTR$"#
+    regex = r#"^exactly ten op codes are handled: BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID, RECLAIM_COMPLETE, SEQUENCE, PUTFH, READ, GETATTR$"#
 )]
-async fn then_nine_ops(world: &mut KisekiWorld) {
+async fn then_ten_ops(world: &mut KisekiWorld) {
     use kiseki_gateway::nfs4_server::op;
     let expected = [
+        op::BIND_CONN_TO_SESSION,
         op::EXCHANGE_ID,
         op::CREATE_SESSION,
         op::DESTROY_SESSION,

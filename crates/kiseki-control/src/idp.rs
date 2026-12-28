@@ -4,6 +4,7 @@
 //! The caller names the tenant, from the certificate or the request, and gives that
 //! tenant's providers only. A token never says which tenant it is for.
 
+pub mod kerberos;
 pub mod providers;
 pub mod session;
 
@@ -14,6 +15,8 @@ use base64::Engine;
 use kiseki_common::rights::{is_provider_url, Identity};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use kerberos::Naming;
 
 /// Clocks of a provider and of a node differ by at most this many seconds (`A-Acc3`).
 const CLOCKS_DIFFER_S: u64 = 5;
@@ -42,6 +45,8 @@ pub struct Provider {
     pub group_prefix: String,
     /// Claims, and the value that each must have.
     pub conditions: Vec<(String, String)>,
+    /// Which text names somebody.
+    pub naming: Naming,
     /// What the provider signs with.
     pub keys: Vec<SigningKey>,
 }
@@ -116,6 +121,37 @@ pub enum BadProvider {
     /// So many keys were taken away that no more can be remembered.
     #[error("too many keys were taken away to go by what the provider publishes; enter its keys")]
     TooManyRemoved,
+    /// Not the name of a Kerberos realm.
+    #[error("this is no name of a Kerberos realm")]
+    Realm,
+    /// Then a ticket would name two people.
+    #[error("another provider of the tenant has this realm")]
+    RealmTaken,
+    /// A ticket has no claims, so nobody could say whether the conditions hold.
+    #[error("a provider with a Kerberos realm cannot ask for claims with a value")]
+    RealmWithConditions,
+    /// The names in stored lists would mean other people from now on.
+    #[error("whom the provider's names mean would change, also in all lists and policies that are there; say so if that is meant")]
+    MeansOthers,
+    /// It has no realm.
+    #[error("the provider has no Kerberos realm")]
+    NoRealm,
+    /// Of another realm.
+    #[error("the keytab has a key of another realm")]
+    NotOfTheRealm,
+    /// Of another service.
+    #[error("the keytab has a key that is not of nfs/<name>")]
+    NotNfs,
+    /// There is none.
+    #[error("there is no such key of a service")]
+    NoServiceKey,
+    /// See [`kerberos::MAX_SERVICES`].
+    #[error(
+        "a tenant has keys of at most {} services, and {} of each; take old ones away",
+        kerberos::MAX_SERVICES,
+        kerberos::MAX_SERVICE_KEYS
+    )]
+    TooManyServiceKeys,
     /// Not a key set (RFC 7517).
     #[error("this is no JSON Web Key Set")]
     NotAKeySet,
@@ -187,7 +223,10 @@ impl Provider {
         {
             return Err(BadProvider::Claims);
         }
-        Ok(())
+        if self.naming.realm.is_some() && !self.conditions.is_empty() {
+            return Err(BadProvider::RealmWithConditions);
+        }
+        self.naming.check()
     }
 
     /// The groups, by the provider's names.
@@ -259,13 +298,11 @@ impl Provider {
                 return Err(Refused::Claim);
             }
         }
-        let subject = claims.get("sub").and_then(Value::as_str);
-        let subject = subject.filter(|s| is_name(s)).ok_or(Refused::Claim)?;
         Ok(Vouched {
             identity: Identity {
                 issuer: self.issuer.clone(),
-                subject: subject.to_owned(),
-                groups: self.groups(claims)?,
+                subject: self.naming.of_token(claims)?,
+                groups: self.groups(claims)?.into(),
             },
             expires,
             issued,

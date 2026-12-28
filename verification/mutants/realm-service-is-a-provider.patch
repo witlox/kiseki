@@ -1,0 +1,20 @@
+--- a/crates/kiseki-composition/src/rights.rs
++++ b/crates/kiseki-composition/src/rights.rs
+@@ -238,7 +238,7 @@
+         set_by: uuid::Uuid,
+         key: &dyn NameKey,
+     ) -> Result<Self, RecordError> {
+-        Self::seal((b'K', tenant.0), service, set_by, key)
++        Self::seal((b'P', tenant.0), service, set_by, key)
+     }
+ 
+     /// What it says, if it is a service of `tenant`.
+@@ -250,7 +250,7 @@
+         tenant: OrgId,
+         key: &dyn NameKey,
+     ) -> Result<T, RecordError> {
+-        self.open((b'K', tenant.0), key)
++        self.open((b'P', tenant.0), key)
+     }
+ 
+     /// Who made a change in `tenant`, for its audit log (ADR-059 D10).

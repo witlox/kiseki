@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-keymanager/src/kerberos/ticket.rs b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+--- a/crates/kiseki-keymanager/src/kerberos/ticket.rs
++++ b/crates/kiseki-keymanager/src/kerberos/ticket.rs
+@@ -209,7 +209,7 @@
+         (Context::accepted(&key, true, first)?, answer)
+     } else {
+         // Both ends count from the client's number then.
+-        (Context::accepted(theirs, false, shown.first)?, Vec::new())
++        (Context::accepted(theirs, false, 0)?, Vec::new())
+     };
+     Ok(Accepted {
+         ticket: digest(&request.ticket),

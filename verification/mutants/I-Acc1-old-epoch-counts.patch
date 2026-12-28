@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-control/src/idp/providers.rs b/crates/kiseki-control/src/idp/providers.rs
+index 8de85e4d..68f1bbcc 100644
 --- a/crates/kiseki-control/src/idp/providers.rs
 +++ b/crates/kiseki-control/src/idp/providers.rs
-@@ -349,7 +349,7 @@
+@@ -496,7 +496,7 @@ impl Providers {
+     /// under.
      #[must_use]
-     pub fn still_counts(&self, under: &Under) -> bool {
-         self.of(&under.issuer)
--            .is_some_and(|kept| under.epoch >= kept.epoch && kept.since.contains(&under.key))
-+            .is_some_and(|kept| kept.since.contains(&under.key))
+     pub fn is_still_of(&self, issuer: &str, epoch: u64) -> bool {
+-        self.of(issuer).is_some_and(|kept| epoch >= kept.epoch)
++        self.of(issuer).is_some_and(|kept| epoch > 0 || kept.epoch > 0)
      }
  
-     /// Whether `under` is of a later change than any that is in here, so that these are
+     /// Whom a ticket names that the KDC of `realm` gave to `name`, a principal without its realm,

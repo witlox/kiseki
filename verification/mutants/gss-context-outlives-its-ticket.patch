@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_gss/contexts.rs b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+index 86b62568..9fee1ecd 100644
+--- a/crates/kiseki-gateway/src/nfs_gss/contexts.rs
++++ b/crates/kiseki-gateway/src/nfs_gss/contexts.rs
+@@ -276,7 +276,7 @@ impl Contexts {
+             (made + WAITS > now).then_some(held)
+         };
+         let held = used.or_else(unused)?;
+-        (held.ticket.until > now).then(|| Arc::clone(held))
++        (held.ticket.until > 0).then(|| Arc::clone(held))
+     }
+ 
+     /// Somebody called in the one that `handle` names, and showed that it is theirs.

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/tickets.rs b/crates/kiseki-server/src/cluster_control/tickets.rs
+index 478eed09..fb6cf381 100644
+--- a/crates/kiseki-server/src/cluster_control/tickets.rs
++++ b/crates/kiseki-server/src/cluster_control/tickets.rs
+@@ -83,7 +83,7 @@ impl Seen {
+         let mut used = self.used.lock();
+         let of = used.entry(tenant).or_default();
+         let which = (ticket.digest, ticket.key);
+-        if let Some(used) = of.get(&which) {
++        if let Some(used) = of.get(&which).filter(|_| now == 0) {
+             return Arc::clone(&used.recorded);
+         }
+         if of.len() >= MAX_USED {

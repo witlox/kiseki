@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
-index 18d84c61..7fa4ad56 100644
+index 7493e9ae..a8af02ab 100644
 --- a/crates/kiseki-gateway/src/nfs4_state.rs
 +++ b/crates/kiseki-gateway/src/nfs4_state.rs
-@@ -278,7 +278,7 @@ impl SessionManager {
+@@ -455,7 +455,7 @@ impl SessionManager {
          let mut state = self.state();
          let now = Instant::now();
          state.sweep(now);
--        let starts = state.of.get(whose).and_then(|t| t.names.get(name));
-+        let starts = state.of.values().find_map(|t| t.names.get(name));
+-        let starts = state.of.get(whose).and_then(|t| t.names.get(&name));
++        let starts = state.of.values().find_map(|t| t.names.get(&name));
          let starts = starts.copied().unwrap_or_default();
          for id in [starts.confirmed, starts.new].into_iter().flatten() {
              let there = state.clients.get_mut(&id);

@@ -193,6 +193,8 @@ pub struct ControlSnapshot {
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
 /// tenant's key.
+type Services = std::collections::BTreeMap<uuid::Uuid, SealedRecord>;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RightsRecords {
@@ -207,6 +209,9 @@ pub struct RightsRecords {
     /// that has none any more is here all the same: a removed key does not count again.
     #[serde(default)]
     pub providers: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
+    /// What people of a tenant get Kerberos tickets for: by the tenant's id, then its own.
+    #[serde(default)]
+    pub services: std::collections::BTreeMap<uuid::Uuid, Services>,
 }
 
 /// An S3 access key. Its secret is derived from the tenant's root and is in no
@@ -716,6 +721,25 @@ impl StateMachineInner {
                 let all = &mut self.rights.providers;
                 set_rights(all, tenant_id.0, *replaces, providers)
             }
+            ControlCommand::SetTenantServices {
+                tenant_id,
+                replaces,
+                providers,
+                services,
+            } => {
+                let all = &mut self.rights.providers;
+                let done = set_rights(all, tenant_id.0, *replaces, providers);
+                if matches!(done, ControlResponse::Applied) {
+                    let of = self.rights.services.entry(tenant_id.0).or_default();
+                    for (id, service) in services {
+                        match service {
+                            Some(service) => of.insert(*id, service.clone()),
+                            None => of.remove(id),
+                        };
+                    }
+                }
+                done
+            }
             ControlCommand::SetReadStaleness {
                 namespace_id,
                 max_age_ms,
@@ -1073,6 +1097,7 @@ impl ControlStateMachine {
             | ControlCommand::SetNamespaceRights { .. }
             | ControlCommand::SetTenantRights { .. }
             | ControlCommand::SetTenantProviders { .. }
+            | ControlCommand::SetTenantServices { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
     }
@@ -1144,6 +1169,13 @@ impl ControlStateMachine {
         let inner = self.inner.read().await;
         let all = inner.rights.providers.iter();
         all.map(|(id, set)| (OrgId(*id), set.set_by())).collect()
+    }
+
+    /// ADR-059 D3: what people of `tenant` get Kerberos tickets for.
+    pub(crate) async fn tenant_services(&self, tenant: OrgId) -> Vec<(uuid::Uuid, SealedRecord)> {
+        let inner = self.inner.read().await;
+        let of = inner.rights.services.get(&tenant.0).into_iter().flatten();
+        of.map(|(id, service)| (*id, service.clone())).collect()
     }
 
     /// ADR-059 D2: the identity providers of `tenant`, if it ever had one.

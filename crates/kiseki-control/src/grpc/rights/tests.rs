@@ -10,6 +10,7 @@ use tonic::Code;
 use super::super::authz::CallerRole;
 use super::super::control_service::action_audit_tests::{by, fixture, Trail, TENANT};
 use super::*;
+use crate::idp::kerberos::{NewKey, Secret, Services};
 use crate::idp::providers::{Change, Providers};
 
 const ADMIN: &str = "tenant t admin CN=bob";
@@ -23,6 +24,7 @@ pub(crate) struct Kept {
     policy: Mutex<Option<Policy>>,
     settings: Mutex<Option<Set<TenantRights>>>,
     providers: Mutex<HashMap<OrgId, Set<Providers>>>,
+    services: Mutex<Services>,
 }
 
 fn replace<T: Clone>(
@@ -118,10 +120,34 @@ impl RightsRegistry for Kept {
     ) -> Result<Uuid, Status> {
         let mut kept = self.providers.lock().unwrap();
         let set = kept.get(&tenant).cloned();
-        let what = super::super::providers::make(set, change, seen, 1_800_000_000)?;
+        let mut services = self.services.lock().unwrap();
+        let now = (set, services.clone());
+        let made = super::super::providers::make(now.0, now.1, change, seen, 1_800_000_000);
+        let what = made?;
+        *services = what.1;
+        let what = what.0;
         let change = Uuid::new_v4();
         kept.insert(tenant, Set { what, change });
         Ok(change)
+    }
+    async fn services(&self, _: OrgId) -> Result<Services, Status> {
+        Ok(self.services.lock().unwrap().clone())
+    }
+    /// Each byte is a key of the kind that it says; 23 cannot be used.
+    fn read_keytab(&self, file: &[u8]) -> Result<(Vec<NewKey>, Vec<String>), Status> {
+        let (left_out, keys): (Vec<u8>, Vec<u8>) = file.iter().partition(|kind| **kind == 23);
+        let key = |kind: u8| NewKey {
+            service: "nfs/node-1.example.org".into(),
+            realm: "EXAMPLE.ORG".into(),
+            version: 3,
+            kind: kind.into(),
+            secret: Secret(vec![kind; 32].into()),
+        };
+        let left_out = left_out.into_iter().map(|kind| self.kind(kind.into()));
+        Ok((keys.into_iter().map(key).collect(), left_out.collect()))
+    }
+    fn kind(&self, number: u16) -> String {
+        format!("kind {number}")
     }
 }
 

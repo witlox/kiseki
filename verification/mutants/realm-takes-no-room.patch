@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -546,7 +546,7 @@
+         ];
+         let conditions = self.conditions.iter().map(|(c, v)| c.len() + v.len());
+         let texts = texts.iter().map(|text| text.len());
+-        texts.chain(conditions).sum::<usize>() + self.naming.len() + bytes_of(&self.keys)
++        texts.chain(conditions).sum::<usize>() + bytes_of(&self.keys)
+     }
+ }
+ 

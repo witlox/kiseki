@@ -6,8 +6,11 @@
 //! compared with the present ones each time. An id would not do: a key can go, and
 //! another come under the same id.
 
+use aws_lc_rs::digest;
+use kiseki_common::rights::{Groups, Identity, Who};
 use serde::{Deserialize, Serialize};
 
+use super::kerberos::{self, NewKey, Services};
 use super::{check_keys, vouched, BadProvider, Provider, Refused, SigningKey, Vouched};
 use super::{is_name, CLOCKS_DIFFER_S};
 
@@ -20,6 +23,8 @@ pub const MAX_PROVIDER_BYTES: usize = 4 * 1024;
 /// How many keys that an admin took away are remembered, and in how many bytes.
 const MAX_REMOVED: usize = 64;
 const MAX_REMOVED_BYTES: usize = 5 * 1024;
+/// Of how many providers that are not here now it is remembered how they named people.
+const MAX_LEFT: usize = 32;
 
 /// The providers of a tenant.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +37,8 @@ pub struct Providers {
     ended: Option<u64>,
     /// Outlives the provider, so that entering it again does not bring a key back.
     removed: Vec<Removed>,
+    /// Outlives them too: the lists that name their people stay.
+    left: Vec<Left>,
 }
 
 /// A provider and what has to be remembered about it.
@@ -64,6 +71,42 @@ impl std::fmt::Debug for Removed {
     }
 }
 
+/// A provider that was here, and how it named people.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Left {
+    issuer: [u8; 32],
+    naming: [u8; 32],
+}
+
+impl Left {
+    fn of(provider: &Provider) -> Self {
+        let kerberos::Naming { claim, realm } = &provider.naming;
+        let mut naming = digest::Context::new(&digest::SHA256);
+        naming.update(&(claim.len() as u64).to_be_bytes());
+        naming.update(claim.as_bytes());
+        if let Some(realm) = realm {
+            naming.update(&[1, realm.in_subject.into(), realm.ignores_case.into()]);
+            naming.update(realm.name.as_bytes());
+        }
+        let issuer = digest::digest(&digest::SHA256, provider.issuer.as_bytes());
+        let bytes = |digest: digest::Digest| {
+            let mut bytes = [0; 32];
+            bytes.copy_from_slice(digest.as_ref());
+            bytes
+        };
+        Self {
+            issuer: bytes(issuer),
+            naming: bytes(naming.finish()),
+        }
+    }
+}
+
+impl std::fmt::Debug for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Left")
+    }
+}
+
 /// Under what somebody was vouched for.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Under {
@@ -91,6 +134,8 @@ pub enum Change {
         provider: Provider,
         /// Also keys that were taken away.
         bring_back: bool,
+        /// Also if its names then mean other people.
+        means_others: bool,
     },
     /// See [`Providers::fetched`]: the admin fetched them.
     Fetched {
@@ -111,6 +156,22 @@ pub enum Change {
         /// Which.
         issuer: String,
     },
+    /// The admin enters a keytab: `keys` come beside those that are there.
+    AddServiceKeys {
+        /// The provider that has their realm.
+        issuer: String,
+        /// They.
+        keys: Vec<NewKey>,
+    },
+    /// Keys of a service go, for good.
+    TakeAwayServiceKeys {
+        /// The provider that has its realm.
+        issuer: String,
+        /// The service's principal without the realm.
+        service: String,
+        /// Those with this number of the KDC. `None`: all.
+        version: Option<u32>,
+    },
     /// See [`Providers::end_sessions`].
     End {
         /// Of which provider. `None`: of all.
@@ -119,21 +180,69 @@ pub enum Change {
 }
 
 impl Providers {
-    /// Makes `change` at `now`, Unix time in seconds.
+    /// Makes `change` at `now`, Unix time in seconds. `services` are the tenant's.
     ///
     /// # Errors
-    /// See [`BadProvider`]. Nothing is changed then.
-    pub fn make(&mut self, change: Change, now: u64) -> Result<(), BadProvider> {
+    /// See [`BadProvider`]. Neither is to be used then.
+    pub fn make(
+        &mut self,
+        services: &mut Services,
+        change: Change,
+        now: u64,
+    ) -> Result<(), BadProvider> {
         match change {
             Change::Enter {
                 provider,
                 bring_back,
-            } => self.enter(provider, bring_back),
+                means_others,
+            } => self.enter(provider, bring_back, means_others),
             Change::Fetched { issuer, keys } => self.fetched(&issuer, keys).map(drop),
             Change::TakeAway { issuer, key } => self.take_away(&issuer, &key),
             Change::Remove { issuer } => self.remove(&issuer),
             Change::End { issuer } => self.end_sessions(issuer.as_deref(), now),
-        }
+            Change::AddServiceKeys { issuer, keys } => {
+                let realm = self.realm_of(&issuer)?.to_owned();
+                kerberos::add(services, &realm, keys, || next(&mut self.counter))
+            }
+            Change::TakeAwayServiceKeys {
+                issuer,
+                service,
+                version,
+            } => kerberos::take_away(services, self.realm_of(&issuer)?, &service, version),
+        }?;
+        // Nobody could take them away any more without their realm.
+        services.retain(|_, service| self.of_realm(&service.realm).is_some());
+        Ok(())
+    }
+
+    fn realm_of(&self, issuer: &str) -> Result<&str, BadProvider> {
+        let kept = self.of(issuer).ok_or(BadProvider::Unknown)?;
+        let realm = kept.provider.naming.realm.as_ref();
+        realm
+            .map(|realm| realm.name.as_str())
+            .ok_or(BadProvider::NoRealm)
+    }
+
+    /// Whether `who` is an identity of a provider here that never names anybody so
+    /// ([`Naming::takes`](super::kerberos::Naming::takes)). An entry with it would say
+    /// nothing of the person that its author meant.
+    #[must_use]
+    pub fn names_nobody(&self, who: &Who) -> bool {
+        let Who::Identity { issuer, subject } = who else {
+            return false;
+        };
+        let of = self.of(issuer);
+        of.is_some_and(|kept| !kept.provider.naming.takes(subject))
+    }
+
+    /// The provider that has the Kerberos realm `name`.
+    #[must_use]
+    pub fn of_realm(&self, name: &str) -> Option<&Kept> {
+        let has = |kept: &&Kept| {
+            let realm = kept.provider.naming.realm.as_ref();
+            realm.is_some_and(|realm| realm.name == name)
+        };
+        self.kept.iter().find(has)
     }
 
     /// Takes away one key, for good: what it vouched for ends, and fetching does not
@@ -204,13 +313,27 @@ impl Providers {
 
     /// Enters `provider`, or puts it in the place of the one with the same issuer, whose
     /// keys it keeps if it comes without. A key that was taken away comes back only if
-    /// `bring_back` says so, and what it vouched for before stays ended.
+    /// `bring_back` says so, and what it vouched for before stays ended. One that is or was
+    /// there gets another [`Naming`](kerberos::Naming) only if `means_others` says so.
     ///
     /// # Errors
     /// See [`BadProvider`]. Nothing is changed then.
-    pub fn enter(&mut self, mut provider: Provider, bring_back: bool) -> Result<(), BadProvider> {
+    pub fn enter(
+        &mut self,
+        mut provider: Provider,
+        bring_back: bool,
+        means_others: bool,
+    ) -> Result<(), BadProvider> {
         provider.check()?;
         let at = self.position(&provider.issuer);
+        let realm = provider.naming.realm.as_ref();
+        let has_it = realm.and_then(|realm| self.of_realm(&realm.name));
+        if has_it.is_some_and(|kept| kept.provider.issuer != provider.issuer) {
+            return Err(BadProvider::RealmTaken);
+        }
+        if !means_others && self.named_otherwise(at, &provider) {
+            return Err(BadProvider::MeansOthers);
+        }
         let here = at.map_or(&[][..], |at| &self.kept[at].provider.keys);
         if provider.keys.is_empty() && at.is_some() {
             provider.keys = here.to_vec();
@@ -244,6 +367,8 @@ impl Providers {
             self.kept[at].provider = Provider { keys, ..provider };
             at
         } else {
+            let left = Left::of(&provider);
+            self.left.retain(|other| other.issuer != left.issuer);
             self.kept.push(Kept {
                 provider,
                 since: Vec::new(),
@@ -254,6 +379,17 @@ impl Providers {
         };
         self.kept[at].put_keys(keys, &mut self.counter);
         Ok(())
+    }
+
+    /// Whether the provider, which is at `at` or not here, named people otherwise than
+    /// `provider` does. Once there is no room to remember it, it may have.
+    fn named_otherwise(&self, at: Option<usize>, provider: &Provider) -> bool {
+        if let Some(at) = at {
+            return self.kept[at].provider.naming != provider.naming;
+        }
+        let now = Left::of(provider);
+        let before = self.left.iter().find(|left| left.issuer == now.issuer);
+        before.map_or(self.left.len() >= MAX_LEFT, |before| *before != now)
     }
 
     /// Takes what the provider publishes now for its keys, except those that the admin
@@ -293,6 +429,9 @@ impl Providers {
     pub fn remove(&mut self, issuer: &str) -> Result<(), BadProvider> {
         let at = self.position(issuer).ok_or(BadProvider::Unknown)?;
         let gone = self.kept.remove(at);
+        if self.left.len() < MAX_LEFT {
+            self.left.push(Left::of(&gone.provider));
+        }
         self.ended = self.ended.max(gone.ended);
         Ok(())
     }
@@ -348,8 +487,42 @@ impl Providers {
     /// it expires.
     #[must_use]
     pub fn still_counts(&self, under: &Under) -> bool {
-        self.of(&under.issuer)
-            .is_some_and(|kept| under.epoch >= kept.epoch && kept.since.contains(&under.key))
+        let of = self.of(&under.issuer);
+        self.is_still_of(&under.issuer, under.epoch)
+            && of.is_some_and(|kept| kept.since.contains(&under.key))
+    }
+
+    /// Whether nothing ended what was vouched for by `issuer` in `epoch`, whatever key it was
+    /// under.
+    #[must_use]
+    pub fn is_still_of(&self, issuer: &str, epoch: u64) -> bool {
+        self.of(issuer).is_some_and(|kept| epoch >= kept.epoch)
+    }
+
+    /// Whom a ticket names that the KDC of `realm` gave to `name`, a principal without its realm,
+    /// who logged in at `at`, in seconds of Unix time; and the epoch in which that holds. A ticket
+    /// does not say their groups.
+    ///
+    /// # Errors
+    /// See [`Refused`].
+    pub fn vouched_by_ticket(
+        &self,
+        realm: &str,
+        name: &str,
+        at: u64,
+    ) -> Result<(Identity, u64), Refused> {
+        let kept = self.of_realm(realm).ok_or(Refused::UnknownIssuer)?;
+        let subject = kept.provider.naming.of_ticket(name);
+        let subject = subject.ok_or(Refused::Claim)?;
+        if kept.ended.is_some_and(|ended| at < ended) {
+            return Err(Refused::Ended);
+        }
+        let who = Identity {
+            issuer: kept.provider.issuer.clone(),
+            subject,
+            groups: Groups::Unknown,
+        };
+        Ok((who, kept.epoch))
     }
 
     /// Whether `under` is of a later change than any that is in here, so that these are
@@ -359,7 +532,7 @@ impl Providers {
         under.key.max(under.epoch) > self.counter
     }
 
-    fn of(&self, issuer: &str) -> Option<&Kept> {
+    pub(super) fn of(&self, issuer: &str) -> Option<&Kept> {
         self.kept.iter().find(|kept| kept.provider.issuer == issuer)
     }
 
@@ -407,7 +580,7 @@ impl Provider {
         ];
         let conditions = self.conditions.iter().map(|(c, v)| c.len() + v.len());
         let texts = texts.iter().map(|text| text.len());
-        texts.chain(conditions).sum::<usize>() + bytes_of(&self.keys)
+        texts.chain(conditions).sum::<usize>() + self.naming.len() + bytes_of(&self.keys)
     }
 }
 
@@ -420,12 +593,14 @@ fn next(counter: &mut u64) -> u64 {
     *counter
 }
 
-/// Whether `after` lets in other tokens than `before` did, or reads other groups in them.
+/// Whether `after` lets in other tokens than `before` did, or reads other names or groups in
+/// them.
 fn asks_otherwise(before: &Provider, after: &Provider) -> bool {
     before.audience != after.audience
         || before.conditions != after.conditions
         || before.groups_claim != after.groups_claim
         || before.group_prefix != after.group_prefix
+        || before.naming != after.naming
 }
 
 #[cfg(test)]
