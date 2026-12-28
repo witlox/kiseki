@@ -381,6 +381,34 @@ say are recorded here; the build items it found are in
 |---|---|---|---|
 | G47 | `I-K9`, (R)'s object row, `I_K9`, `effective_staleness_ms` | The rule was `max(view preference, compliance floor)`, in milliseconds of age. A larger age is a weaker promise, so a HIPAA tag (2 s) left a view that preferred 5 s at 5 s, and moved one that preferred 0.5 s to 2 s: the tag could only make reads staler. The row's own words ("non-overridable", "minimum strictness"), `A-T2` ("the strictest wins") and the security documentation ("a floor that a view cannot relax") say the opposite. `max` is right of strictness and wrong of ages | **Resolved 2026-12-24 (analyst default; the owner may reverse).** The bound is `min`, and the preference alone where no tag sets a floor. Changed in the row, (R), the Lean model (`Read.maxAge`, a floor that may be absent), the kernel, its unit and `bridge_I_K9`. (R) and `I_K9` are stronger than before; `witness_staleness` shows that the kernel's rule refuses the old results |
 
+### G48 — records that cannot be stored, and records that grow old (2026-12-28)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G48a | (A) route (d), `DeferredRecorded`, `Exec.windowLost`, `Exec.due`, `I-NG7` | A deferred class's window could be a gap only after a crash, and was owed `δ_A` after the event in any case. A node that is cut off from the audit group, or finds no room for its records, does not crash and goes on answering (D29b). No system that answers before the record is durable could meet the clause. And for a tenant in backpressure mode D29b's "never lost" was not met by a record on one disk, nor by one that is made after the effect | **Resolved 2026-12-28 (owner's answer of 2026-12-26, ADR-009's rule; how, is an analyst default).** Nothing is owed while the node is cut off from `𝒜`, nor for `δ_A` after it. A window that is lost meanwhile may be a gap, and so may one that there was no room for, for that tenant alone. For a tenant in backpressure mode the record is in `𝒜` before the effect; an operation that is refused because that cannot be done is not in `E_sec` |
+| G48b | (A), `I-A1`, ADR-009 note D29d-a | "Append-only" and "recoverable" without an end: every record is kept for ever. At one record for each data operation that is 13 to 54 GB a day for one node (measured on synthetic records, compressed) | **Resolved 2026-12-28 (owner, 2026-12-26: "critical events longer, but not all forever", "it must be passed to the configured audit pipeline, then it can be dropped").** The horizon (D13c) and `I-A8`. (A) speaks of what is at or after it. Every class has a retention; data-plane records have a short one and a limit of room |
+| G48c | §4 (A) E_sec table, `I-NG7` | Every data operation was in `E_sec`, reads too. Nine of ten operations of a typical load are reads | **Resolved 2026-12-28 (owner, 2026-12-26: "read records as a switch and enforced on strict tenants").** A read is in `E_sec` where it is switched on, and always for a strict tenant. Strict = backpressure mode or a HIPAA tag (analyst default) |
+
+*What the Lean model has:* `Sys.horizon` for each tenant, class and node, `auditHold`, `pipeline`, `readsOn`, `auditFull`, `lastAway` and `piped` (what the pipelines
+outside have taken), and the time in a record. `A_retention` and `A_reads` say that `lastAway` changes only by a step of its own (`auditAway`), and a hold, a pipeline and the switch
+only by a recorded policy change. `I_A1` allows a record to go only if the horizon passed it (`Kept`). The reference system expires records. The witness execution removes one because it is
+old, with a pipeline that has it, and one that is not old because there is no room, after the node was away; in a second execution a tenant in backpressure mode reads where reads are switched on, and the record is there before the answer.
+
+*What it does not have:*
+- when a node is cut off and when the room is used up: a system may take the steps `auditAway` and `noRoom` and set `auditFull` at any time. That it does so too early falsifies no lemma, and is for the tests of the code;
+- an effect without an answer: the event of a write is its acknowledgement. `A_first` asks for the record before that. That it is there before the *effect* is prose, and is for the tests of the code too;
+- a change of a limit: `Cfg.retain` is a constant, so the lower bounds and "counts for later records only" are prose;
+- clocks that differ: it has one `now`. `I-A8` says in prose that a horizon is in the node's record time;
+- a hold that keeps something in the witness;
+- refusals of reads, which are events of their own (`emit`), as before.
+
+*A shard's gap record (`I-A5`) never leaves.* There is one for each time the safety valve opened, so they take no room worth a rule.
+
+*The first version of this was wrong* and the adversary's review found it (2026-12-28): a horizon could pass a record that was not owed yet, so it could vanish without a
+trace; "the pipeline has it" was satisfied by a gap record there; one horizon stood for all nodes; and a cut longer than `δ_A` violated the clause whatever the system did. *So was the
+second* (a second review, the same day): nothing tied "away", a hold or the switch to a step, so a system without records could meet the clause; one tenant without room excused
+what was owed to all others on the node; and a refusal for want of a record had to be recorded. *And the third*: that the record comes first in backpressure mode was prose, and the formula asked for another one.
+
 ### G49 — what makes two writes one (2026-12-25)
 
 | ID | Where | Defect | Resolution |

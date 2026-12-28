@@ -112,10 +112,14 @@ fn tenant() -> OrgId {
     OrgId(uuid::Uuid::from_u128(0x0475_b07e))
 }
 
-fn intent_for(s: ShardId, physical_ms: u64) -> WriteIntent {
+/// The `nth` write of the test, sequenced now: the shard takes none from before its
+/// settled floor, which follows the clock.
+fn intent_for(s: ShardId, nth: u64) -> WriteIntent {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let physical_ms = u64::try_from(now.expect("after 1970").as_millis()).expect("fits");
     let hlc = HybridLogicalClock {
         physical_ms,
-        logical: 0,
+        logical: u32::try_from(nth).expect("a small number"),
         node_id: NodeId(1),
     };
     WriteIntent {
@@ -275,12 +279,12 @@ fn ack_gate_engages_on_a_real_shard_and_only_that_shard() {
             let mut set = tokio::task::JoinSet::new();
             for i in 0..WAVE {
                 let s = std::sync::Arc::clone(&store);
-                let ms = 10_000 + w * WAVE + i;
+                let nth = 10_000 + w * WAVE + i;
                 // As the gateway does: wait for room, then take the sequence
                 // (ADR-047 R3-4). The put itself does not wait.
                 set.spawn(async move {
                     s.await_intent_room(loaded).await;
-                    s.put_intent_and_fan(loaded, intent_for(loaded, ms)).await
+                    s.put_intent_and_fan(loaded, intent_for(loaded, nth)).await
                 });
             }
             let mut e = 0usize;

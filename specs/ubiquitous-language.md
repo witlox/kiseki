@@ -80,7 +80,7 @@ not part of the domain language.
 | Term | Definition | Context | Notes |
 |---|---|---|---|
 | **Audit log** | Append-only, immutable, system-wide log of security-relevant events (data access, key lifecycle, admin actions, policy changes). Internal to Kiseki, same durability guarantees as the Log. | Control Plane / all contexts | Authoritative source. Not directly accessible to tenants or cluster admins — consumed via scoped exports. |
-| **Tenant audit export** | Filtered projection of the audit log scoped to a single tenant. Delivered on the tenant's VLAN. Contains the tenant's own events plus relevant system events sufficient for a coherent, complete audit trail. | Control Plane | Required for HIPAA §164.312 audit controls. Tenant admin consumes this. |
+| **Tenant audit export** | Filtered projection of the audit log scoped to a single tenant. Delivered on the tenant's VLAN. Contains the tenant's own events plus relevant system events sufficient for a coherent, complete audit trail, back to the horizon of the audit log (`I-A8`). | Control Plane | Required for HIPAA §164.312 audit controls. Tenant admin consumes this. |
 | **Federation peer** | A remote Kiseki cluster participating in federated-async replication with the local cluster. Shares tenant config and discovery async. All federated sites for a tenant connect to the same tenant KMS. | Control Plane | Ciphertext-only data replication. No key material in replication stream. |
 
 ## Authentication

@@ -183,3 +183,130 @@ Architect default:
 - A bucket's name may be in a record. A bucket is a namespace, which is
   control-plane configuration. The plaintexts of D12 are chunks and delta
   payloads.
+
+## Amendment (2026-12-28): records of data operations, and an age for every record
+
+**Owner's decisions** of 2026-12-26, in `specs/implementation/enforcement-parity.md`; the
+rest is an architect default and marked so. Spec: `specs/theorem.md` §4 (A) and §7 G48,
+`I-A8`, `I-NG7`. Not built (issue #336).
+
+This replaces the note D29d-a and the sentence of the amendment of 2026-12-20 above where
+they say that nothing is ever deleted from 𝒜. What the note says about the capture watermark
+stands.
+
+**1. Two places for records.** A record of any class but the data plane's is an entry of the
+audit group, as today. Records of data operations do not go there: the group keeps every
+entry in memory and in each snapshot. A node writes them to a *spool* on its own disk. From
+there they go into *segments*, one for each tenant that has any, each an object in a namespace
+that belongs to the cluster, at the latest a sixth of `δ_A` after the oldest record in
+them. Then the node tells the audit group, in one command for all of them, and the group takes
+a file of the spool only if it follows the last one it took of that node. The group keeps for each
+node up to when its records are complete, and for each node and tenant the list of segments, each
+with its hash, its times, its size, and which records are in it. That list stays short because the
+node merges segments: sixteen of one size become one of the next, up to what a tenant makes in half a day
+or 64 MiB. Without that a month of ten-second segments would be 260,000 entries for each node and tenant, in the
+memory of every voter. A command replaces the sixteen by the one, or does nothing if
+one of them is not there any more. A segment has one tenant's records and no more, so that what one tenant
+keeps (a hold, a receiver that is away) keeps nothing of another's. For the same reason
+records are numbered for each tenant: a number for all would tell each by its holes how
+busy the others are. The numbers of a node go on over a restart, from a number that its clock
+gives. (Architect default.)
+
+**2. What is recorded.** Writes, deletes, renames, creates, changes of attributes and rights,
+and refusals, always. Reads, listings and lookups where the tenant or the namespace has them
+switched on, and always for a strict tenant (owner). Strict is a tenant in backpressure mode
+or with a HIPAA tag (architect default). A segment is stored by column and compressed before
+it is encrypted (owner: "compress this data by default"). The identity in a record is sealed under
+the tenant's key (`I-Acc8`), and nothing else is: a record outlives a crypto-shred, and who it
+was does not. Where there is no key to seal it with, the record says so in its place.
+
+**3. How long.** (owner; the lower bounds are an architect default)
+
+| Records | Kept | Never less than | Setting |
+|---|---|---|---|
+| Data operations | 30 days or 1% of the node's capacity, whichever comes first | 1 day, and 0.1% | cluster; a node's own wins for the segments that it wrote |
+| All others | 1 year, longer where a compliance tag says so (HIPAA: 6 years) | 90 days | cluster |
+
+A shorter limit counts for records that are made after it was set. Otherwise whoever may set it
+could remove the record of what they have just done, and of the change itself.
+
+A node's record time never goes back: after a restart it begins no earlier than what the group
+last heard to be complete. Nor may it run ahead: the group takes no "complete up to" that is more
+than 20 s ahead of its own clock, and the node then corrects its clock and stamps what it has not
+handed over yet again, in the same order. Otherwise a node that once started with a wrong clock would
+have records that cannot leave for years. Horizons are in that time.
+
+No setting lets audit records take more than 10% of a disk. That is one ceiling for each
+physical disk: where the system disk is a data device too, it is one and not two. It
+counts bytes as they are on the disk, so each copy where it is: the spool, the segments, and
+the group's records on a node that votes in it. What is *free* is the smaller of what the ceiling
+leaves and what the disk really has. The admission of metadata (I-SF2) counts the spool.
+
+**4. Room.** The room is the node's and shared by the tenants. (Architect default.)
+
+- *Beyond the 1%:* the oldest data-plane records leave of the tenant that has the most there. What
+  only a hold or an unconfirmed delivery keeps is not counted, for either: otherwise one tenant's hold
+  would push the records of all others out.
+- *Under the ceiling:* a tenant whose records may not leave gets a place for a new one as long as
+  what it has there is less than what is free, of nine tenths of the ceiling. So one tenant
+  alone takes less than half, and one that comes later less than half of the rest. That gets
+  small when many receivers are away at once, so the last tenth is only for records that
+  nothing keeps. A tenant that has no place first lets its own oldest record go that may, and then
+  stops there, and nobody with it.
+
+**5. When a record goes.** It is past its limit, *and* the tenant's audit pipeline has
+confirmed it, if there is one, *and* no hold covers the tenant. One command of the group moves
+the horizon of the tenant, class and node, leaves the record of it, and takes the segments
+off the list. From then on they are not in the log, and a hold that comes after it
+does not cover them. The bytes are deleted after that. So a crash between the two leaves bytes
+that nobody owes, and never a missing record that nobody explains. The horizon never passes what
+the node has not handed over yet.
+
+A *hold on audit records* is its own thing, and not a retention hold of ADR-010, which is on a
+namespace's data and which every HIPAA namespace has for six years. A tenant's admin sets it, or a
+cluster admin. It covers what is there at that moment and what comes, and the answer says from
+when on. It wins over the limits and not over the ceiling of 10%. (Architect default.)
+
+**6. A record that has no place to go.**
+
+- *The receiver is away:* records stay beyond their limit, up to the tenant's room (4).
+- *The node cannot reach the audit group:* they stay in its spool, up to the same. A metric and
+  the node's status say so for as long as it lasts.
+- *The tenant has no room left:* its operations go on, and the interval is recorded as a gap of
+  this tenant.
+- *A tenant in backpressure mode:* before an operation is judged or has any effect, a record that
+  it was taken on goes to the audit group itself, which keeps it until a segment has it. No object
+  is written for it, and operations that wait at the same time share one command. Then the
+  operation is carried out, and how it ended is a second record, which goes the way of all others
+  and names the first. If the first cannot get there, the operation is refused, and there is one
+  answer for that whatever the rights are. If the second is lost, the first says that the end is
+  not known. So the tenant waits once for each operation. The group takes 64 MiB of such records at a
+  time, and of one tenant as long as it has less than what is free of that; beyond it the operation
+  is refused. Without that bound a cluster that cannot store segments would fill the memory of the group.
+- *A record of another class has no place.* The rule under (4) holds in the group too: a tenant whose
+  receiver has been away, or whose hold has lasted, for so long that it has no place there has its
+  own acts refused, as when the audit group cannot be reached, and no other tenant's. An alert comes at half
+  of that. A tenth of the group's room is kept for what must always be possible, or
+  what nobody asked for: to lift a hold, to change or remove a pipeline, the record of a removal, to
+  take a node out, a crypto-shred, a device or a node that fails. A denial by a policy that cannot be recorded is
+  answered as unavailable, before the policy is judged. There is no gap for these classes.
+
+**7. The pipeline.** The "export pipeline" of the layout above: one receiver for each tenant,
+and one for the system's records. It confirms up to a record of a node. What it may have
+missed is sent again: a receiver may get a record twice, and tells by the node and
+the number. A pipeline that is set up later gets what is there at that time.
+(Architect default.)
+
+**Consequences**
+- An auditor who asks for a time before the horizon is told that the records were removed, and
+  up to when. They are never told that nothing happened.
+- "Archived to cold storage" in the layout above has no meaning of its own any more: a record
+  is in the log, or in a segment, or gone.
+- A node that dies for good takes with it what is in its spool. When it is taken out of the
+  cluster the group writes that as a gap, from where the node's records were complete, and
+  the node's segments go on to age like any other. For a tenant in backpressure mode only the ends of
+  its last operations are lost, never that they were begun.
+- A tenant can see from its own horizon that it had more records on a node than there was room for.
+  It cannot see how much the others have there. Accepted: the limit has to be told.
+- Many tenants on a node make many small segments. The command and the cursors grow with nodes
+  times tenants that have records, and with the logarithm of the time.

@@ -306,7 +306,8 @@ backpressure mode never gets a gap; its writes are throttled instead.
 - **Tenant audit export.** Filtered to the tenant's own events plus
   relevant system events, and delivered on the tenant's VLAN (I-A2).
   Sufficient for independent compliance demonstration (HIPAA §164.312
-  audit controls). Clause (A) requires it to be complete for the tenant.
+  audit controls). Clause (A) requires it to be complete for the tenant, from
+  the time on up to which records were removed by their age (I-A8).
 - **Cluster admin audit view.** System-level events only,
   tenant-anonymous or aggregated (I-A3). Clause (A) requires that it
   reveal nothing clause (N) forbids.
@@ -379,7 +380,7 @@ define no stronger NFS credential.
 | Threat | Attack surface | Mitigation | Source |
 |--------|---------------|------------|-----------|
 | Admin denies action | Control plane | Tuning changes are recorded with parameter, old and new value, timestamp and admin identity. Cluster-admin access to tenant data is recorded with its approval | I-A6, I-A7 |
-| Tenant denies access | Data path | Every tenant data-plane operation is in `E_sec`. The tenant audit export gives a coherent trail for compliance | I-NG7, I-A2 |
+| Tenant denies access | Data path | Every change and every refusal on the tenant's data plane is in `E_sec`, and reads where they are switched on or the tenant is strict (specified, not built). The tenant audit export gives a coherent trail for compliance | I-NG7, I-A2 |
 | Advisory abuse denied | Workflow advisory | Advisory lifecycle events are logged; high-volume events may be sampled, with at least one per `(workflow_id, rejection_reason)` per second | I-WA8 |
 | Device state change denied | Storage | Device transitions are recorded with timestamp, reason and admin identity | I-D2 |
 | Crypto-shred denied | Key management | Crypto-shred and the post-shred cache wipe are key-lifecycle events in `E_sec` | I-A7, I-K5, I-CC12 |
