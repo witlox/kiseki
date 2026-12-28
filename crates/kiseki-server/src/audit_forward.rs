@@ -2353,6 +2353,31 @@ impl GrpcForwardTransport {
     }
 }
 
+impl GrpcForwardTransport {
+    /// A client of `leader`, for another internal call to it.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE` if its address is not known.
+    pub(crate) async fn client(
+        &self,
+        leader: u64,
+    ) -> Result<
+        pb::storage_admin_service_client::StorageAdminServiceClient<tonic::transport::Channel>,
+        Status,
+    > {
+        let mut channels = self.channels.lock().await;
+        if let Some(c) = channels.get(&leader) {
+            return Ok(c.clone());
+        }
+        let addr = self.peers.get(&leader).ok_or_else(|| {
+            Status::unavailable(format!("leader {leader} has no management address"))
+        })?;
+        let c = self.channel(addr)?;
+        channels.insert(leader, c.clone());
+        Ok(c)
+    }
+}
+
 /// The TLS server name of a `host:port` (or `[v6]:port`) peer address.
 fn peer_server_name(addr: &str) -> Result<rustls::pki_types::ServerName<'static>, String> {
     let (host, port) = addr

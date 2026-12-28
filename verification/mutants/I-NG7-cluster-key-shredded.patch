@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_keys.rs
++++ b/crates/kiseki-keymanager/src/tenant_keys.rs
+@@ -43,7 +43,7 @@
+ /// Its key opens the audit log's segments of every tenant, and no tenant could ask for it
+ /// to be destroyed.
+ fn not_the_cluster(tenant: OrgId) -> Result<(), KeyManagerError> {
+-    if tenant == OrgId::CLUSTER {
++    if tenant == OrgId::CLUSTER && tenant.0.is_nil() {
+         let why = "the cluster's own key opens the audit log of all tenants";
+         return Err(KeyManagerError::ShredRefused(why.to_owned()));
+     }

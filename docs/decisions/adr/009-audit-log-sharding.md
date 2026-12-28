@@ -198,19 +198,62 @@ stands.
 audit group, as today. Records of data operations do not go there: the group keeps every
 entry in memory and in each snapshot. A node writes them to a *spool* on its own disk. From
 there they go into *segments*, one for each tenant that has any, each an object in a namespace
-that belongs to the cluster, at the latest a sixth of `δ_A` after the oldest record in
+that belongs to the cluster (below), at the latest a sixth of `δ_A` after the oldest record in
 them. Then the node tells the audit group, in one command for all of them, and the group takes
 a file of the spool only if it follows the last one it took of that node. The group keeps for each
 node up to when its records are complete, and for each node and tenant the list of segments, each
 with its hash, its times, its size, and which records are in it. That list stays short because the
 node merges segments: sixteen of one size become one of the next, up to what a tenant makes in half a day
-or 64 MiB. Without that a month of ten-second segments would be 260,000 entries for each node and tenant, in the
+or a million records. Without that a month of ten-second segments would be 260,000 entries for each node and tenant, in the
 memory of every voter. A command replaces the sixteen by the one, or does nothing if
 one of them is not there any more. A segment has one tenant's records and no more, so that what one tenant
 keeps (a hold, a receiver that is away) keeps nothing of another's. For the same reason
 records are numbered for each tenant: a number for all would tell each by its holes how
 busy the others are. The numbers of a node go on over a restart, from a number that its clock
-gives. (Architect default.)
+gives, or a higher one if the clock went back. (Architect default.)
+
+Whether something is missing between two files is counted, and no clock has a say in it. A spool
+has an id of its own, made with its directory, and each start of the node says which one was before it;
+both are on the disk before anything else is written. A file is of one spool, one start, and has a number in it. The
+group keeps for each spool the last file that it took, takes no file at or before it, and so takes none
+twice when a loss of power brings back files that were removed. The next file is the next number of
+the same start, or the first of the next start if the last one ended in order. Any other leaves a
+gap: after a crash, on a disk that was replaced, and where a file could not be read. A file that
+the disk cannot read, or that somebody removed, is set aside after five attempts, and those behind it go
+on. An error that says nothing about the file, such as too many open files, gives nothing up: the file waits,
+and those behind it. (Architect default.)
+
+A data directory that was put back from a copy is not in the failure model: what the shards of
+that node acknowledged since is gone from it. For the audit records it still must not end in silence. What the node writes
+from then on is of a new start, so the group takes it, with a gap before it. A file of the copy that is
+older than what the group has is set aside and not deleted: nobody can say whether the group has what is in
+it. If the clock is behind the group's last file as well, that holds for all that this start of the node
+writes, and the node says so in its log for each file. (Architect default.)
+
+A file of the spool, and the small segments that were merged, are deleted only when the new
+segment survives a loss of power. The node writes its own copies to its disk, and waits for twice the
+time in which any node does that by itself. The others do not say when they have; a node on which that
+fails for longer, together with a loss of power everywhere, could still lose a segment. The group's list then
+names it, so an auditor sees that it is missing. That time is the longest of
+`KISEKI_CHUNK_FLUSH_INTERVAL_MS`, `KISEKI_SMALL_OBJECT_FLUSH_INTERVAL_MS` and
+`KISEKI_INTENT_FLUSH_INTERVAL_MS`, which have to be the same on all nodes. A node makes a file
+every ten seconds, so with one of them at five seconds or more it cannot keep up. (Architect default.)
+
+The namespace belongs to a tenant that is the cluster itself. Its id is reserved: no certificate
+names it, a node takes it from no request, and its namespace can be made by the cluster only. No
+list and no policy is asked about it: the servers may do everything there and nobody else
+anything, whatever protocol they come by. Its keys are not shredded, also not as break-glass: under
+them are the records of every tenant, in which who it was is sealed under the tenant's own key.
+(Architect default.)
+
+A node that stops waits at most 10 s for its clients. Then it lets no request begin any more, waits 2 s
+for those that have, and says in its last file that nothing is missing. If one has not ended by then
+it does not say so, and the next start leaves a gap. It has 5 s more to hand over what it has. So a supervisor
+should give it 20 s. By then the node acknowledges no write of others any more, so the
+last segments need enough of the other nodes; without them, and with flush intervals above two seconds, the last file is
+handed over at the next start. A node that finds that it was evicted does the same before it ends, but for the 10 s,
+and so does one whose listener ends with an error. One that fails while it starts, after it opened its spool,
+leaves a gap although nothing was lost. (Architect default.)
 
 **2. What is recorded.** Writes, deletes, renames, creates, changes of attributes and rights,
 and refusals, always. Reads, listings and lookups where the tenant or the namespace has them
@@ -282,7 +325,7 @@ when on. It wins over the limits and not over the ceiling of 10%. (Architect def
   answer for that whatever the rights are. If the second is lost, the first says that the end is
   not known. So the tenant waits once for each operation. The group takes 64 MiB of such records at a
   time, and of one tenant as long as it has less than what is free of that; beyond it the operation
-  is refused. Without that bound a cluster that cannot store segments would fill the memory of the group.
+  is refused. All tenants of one node together leave a quarter to the other nodes, because a node can name any tenant. Without that bound a cluster that cannot store segments would fill the memory of the group.
 - *A record of another class has no place.* The rule under (4) holds in the group too: a tenant whose
   receiver has been away, or whose hold has lasted, for so long that it has no place there has its
   own acts refused, as when the audit group cannot be reached, and no other tenant's. An alert comes at half

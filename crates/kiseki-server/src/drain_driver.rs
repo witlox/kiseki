@@ -927,11 +927,13 @@ where
 /// evicted node replays it and exits again before its front doors serve
 /// for long (D28k exit, as the 2026-12-18 architect pass recommended).
 /// Status 0: eviction is the intended end of a node, so a supervisor set
-/// to restart on failure leaves it down.
+/// to restart on failure leaves it down. Before that `evicted` is told, and the node has a
+/// moment to hand over its records of operations (I-NG7): nobody else has them.
 pub(crate) fn spawn_self_eviction_watch(
     node_id: u64,
     control: Arc<crate::cluster_control::OpenRaftControlStore>,
     handle: &tokio::runtime::Handle,
+    evicted: tokio::sync::watch::Sender<bool>,
 ) {
     let me = kiseki_common::ids::NodeId(node_id);
     handle.spawn(async move {
@@ -941,12 +943,18 @@ pub(crate) fn spawn_self_eviction_watch(
                     node = node_id,
                     "this node is Evicted (ADR-035): it serves no traffic; exiting"
                 );
+                evicted.send_replace(true);
+                tokio::time::sleep(EVICTED_STOP).await;
                 std::process::exit(0);
             }
             tokio::time::sleep(SELF_EVICTION_TICK).await;
         }
     });
 }
+
+/// How long an evicted node has to stop. Its recorder closes at once, so no operation is
+/// carried out meanwhile that would have to be recorded.
+const EVICTED_STOP: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How often a node checks whether it has been evicted.
 const SELF_EVICTION_TICK: std::time::Duration = std::time::Duration::from_millis(500);

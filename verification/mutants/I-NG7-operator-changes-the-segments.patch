@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -433,7 +433,7 @@
+     next: axum::middleware::Next,
+ ) -> axum::response::Response {
+     // As the routes see them, however they were escaped.
+-    if named.iter().any(|(_, name)| is_audit_segments(name)) {
++    if named.iter().any(|(_, name)| name.is_empty()) {
+         return no_such_change().into_response();
+     }
+     next.run(req).await

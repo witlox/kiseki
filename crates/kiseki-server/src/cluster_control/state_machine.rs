@@ -470,6 +470,11 @@ impl StateMachineInner {
         namespace: &str,
         tenant: OrgId,
     ) -> Option<&'static str> {
+        // Otherwise a tenant could have the place before the cluster needs it.
+        let clusters = namespace_uuid(namespace) == NamespaceId::AUDIT_SEGMENTS.0;
+        if clusters != (tenant == OrgId::CLUSTER) {
+            return Some("the cluster's own tenant has its own namespace, and nobody else has it");
+        }
         let list = match cmd {
             // Its list and its name are kept under the id. Under another spelling of it
             // they would take the place of those of a namespace that is there.
@@ -3123,6 +3128,28 @@ mod split_rule_tests {
             rights: list.then_some(rights),
             name: Some(SealedRecord::of_name(ns, "trials", change, &rights_key()).unwrap()),
         }
+    }
+
+    /// `I-NG7`: what is in it would be of every tenant.
+    #[tokio::test]
+    async fn the_clusters_namespace_is_the_clusters_own() {
+        let sm = ControlStateMachine::new();
+        let (segments, cluster) = (u128::MAX, u128::MAX);
+        for (ns, tenant) in [(segments, 7), (60, cluster)] {
+            let told = sm
+                .apply_for_tests(&make_namespace(ns, tenant, false, 1))
+                .await;
+            assert!(
+                matches!(told, ControlResponse::SplitRejected { .. }),
+                "{told}"
+            );
+        }
+        let its_own = make_namespace(segments, cluster, false, 2);
+        let told = sm.apply_for_tests(&its_own).await;
+        assert!(
+            matches!(told, ControlResponse::NamespaceCreated { .. }),
+            "{told}"
+        );
     }
 
     /// ADR-059 D6: the first list and the name come in with the namespace, and of

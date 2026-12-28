@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -148,7 +148,7 @@
+                     %error,
+                     "operations are refused: the audit log did not take the records of them"
+                 );
+-                waiting.clear();
++                std::mem::forget(std::mem::take(&mut waiting));
+             }
+         }
+     }

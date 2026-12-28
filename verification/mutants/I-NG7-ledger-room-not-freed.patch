@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -226,7 +226,7 @@
+             });
+             node.begun = node.begun.saturating_sub(freed);
+             if let Some(size) = self.begun.get_mut(id) {
+-                *size = size.saturating_sub(freed);
++                let _ = (size, freed);
+             }
+         }
+         self.begun.retain(|_, size| *size > 0);

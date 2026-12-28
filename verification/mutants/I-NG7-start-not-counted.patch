@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -213,7 +213,7 @@
+         let start = match last_start(dir, &left) {
+             Some(last) => Start {
+                 spool: last.spool,
+-                before: Some(last.incarnation),
++                before: last.before,
+                 incarnation: now_ms.max(last.incarnation.saturating_add(1)),
+             },
+             // The clock, so that a node that lost its disk does not count from the

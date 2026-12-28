@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -224,7 +224,7 @@
+                 return Err(Refused::NotConfirmed);
+             }
+         }
+-        place.unless_filled = Outcome::Unknown;
++        place.unless_filled = Outcome::Unavailable;
+         Ok(place)
+     }
+ 

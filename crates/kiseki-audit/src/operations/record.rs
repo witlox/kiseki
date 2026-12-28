@@ -1,0 +1,135 @@
+//! One record.
+
+use std::sync::Arc;
+
+use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use serde::{Deserialize, Serialize};
+
+/// The protocol that a request came by. Append only: segments keep the number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Surface {
+    /// S3 over HTTP.
+    S3,
+    /// The native API, which a FUSE mount uses too.
+    Native,
+    /// `NFSv3`.
+    Nfs3,
+    /// `NFSv4`.
+    Nfs4,
+    /// A pNFS data server.
+    DataServer,
+}
+
+/// What a request asks for. Append only: segments keep the number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Operation {
+    /// Content.
+    Read,
+    /// The names in a directory or bucket.
+    List,
+    /// Attributes, or whether something is there.
+    Look,
+    /// To store content.
+    Write,
+    /// To make a file, a link or a directory.
+    Create,
+    /// To remove something.
+    Delete,
+    /// To give something another name.
+    Rename,
+    /// To set size or times.
+    SetAttributes,
+    /// To set the list, the owner, the group or the mode.
+    ChangeRights,
+    /// To begin an upload in parts.
+    StartUpload,
+    /// To send a part.
+    UploadPart,
+    /// To make an object of the parts.
+    CompleteUpload,
+    /// To give an upload up.
+    AbortUpload,
+}
+
+impl Operation {
+    /// It shows something and changes nothing: recorded where the tenant or the
+    /// namespace has reads switched on, and always for a strict tenant (`I-NG7`).
+    #[must_use]
+    pub const fn is_read(self) -> bool {
+        matches!(self, Self::Read | Self::List | Self::Look)
+    }
+}
+
+/// How it ended. A closed list and never a text: an error's text can hold a name
+/// (`I-A3`). Append only: segments keep the number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Outcome {
+    /// The node takes it on, and it has had no effect yet. How it ended is in a later
+    /// record, which names this one; without one that is not known.
+    Begun,
+    /// It was done.
+    Done,
+    /// Refused for want of a right.
+    NotPermitted,
+    /// What it asks for is not there, or whoever asks may not know that it is.
+    NotThere,
+    /// Something is there already, or a condition of the request does not hold.
+    Conflict,
+    /// The request makes no sense, or asks for what is not supported.
+    Invalid,
+    /// The node could not serve it now. It had no effect.
+    Unavailable,
+    /// It failed.
+    Failed,
+    /// The node does not know: it may have been done.
+    Unknown,
+}
+
+impl Outcome {
+    /// Whether this is a refusal, which is recorded for reads too.
+    #[must_use]
+    pub const fn is_refusal(self) -> bool {
+        matches!(self, Self::NotPermitted)
+    }
+}
+
+/// Who asked.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Who {
+    /// The name in the certificate, or the id of the key.
+    pub principal: Arc<str>,
+    /// The identity, if the credential shows one, sealed under the tenant's key
+    /// (`I-Acc8`). The rest of a record is not sealed: it outlives the key.
+    pub identity: Option<Arc<str>>,
+}
+
+/// One request of a client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// Its number among this tenant's records of this node. It goes on over a restart, with
+    /// a hole. A number for all tenants would tell each by its holes what the others do.
+    pub sequence: u64,
+    /// When it ended, by the node's clock, which here never goes back, in milliseconds since 1970.
+    pub at_ms: u64,
+    /// The protocol.
+    pub surface: Surface,
+    /// What was asked.
+    pub operation: Operation,
+    /// How it ended.
+    pub outcome: Outcome,
+    /// The sequence of the record that says that it was begun, if there is one: only a
+    /// tenant in backpressure mode has them.
+    pub begun: Option<u64>,
+    /// Whose data.
+    pub tenant: OrgId,
+    /// Who asked.
+    pub who: Who,
+    /// The namespace, if the request got as far as naming one that is there.
+    pub namespace: Option<NamespaceId>,
+    /// The object. Never its name (`I-A3`, `I-L7`).
+    pub object: Option<CompositionId>,
+    /// The workflow that the client says it belongs to; none is `unattributed`.
+    pub workflow: Option<uuid::Uuid>,
+    /// How much content went in or out.
+    pub bytes: u64,
+}

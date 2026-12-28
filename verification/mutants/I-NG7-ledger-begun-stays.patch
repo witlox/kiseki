@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -222,7 +222,7 @@
+                 let there = (new_start && start.is_after(*of, *sequence))
+                     || *of == spool && has.is_some_and(|(a, z)| (a..=z).contains(&sequence));
+                 freed += if there { size(r) } else { 0 };
+-                !there
++                true
+             });
+             node.begun = node.begun.saturating_sub(freed);
+             if let Some(size) = self.begun.get_mut(id) {

@@ -27,6 +27,12 @@ pub struct NodeId(pub u64);
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct OrgId(pub uuid::Uuid);
 
+impl OrgId {
+    /// The cluster itself, for what it stores as objects: segments of the audit log
+    /// (`I-NG7`). No credential names it, and its key is never destroyed.
+    pub const CLUSTER: Self = Self(uuid::Uuid::max());
+}
+
 /// Optional project within an organization.
 ///
 /// Spec: `ubiquitous-language.md#Project`.
@@ -141,6 +147,12 @@ pub struct CompositionId(pub uuid::Uuid);
 /// Spec: `ubiquitous-language.md#Namespace`, I-X1.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct NamespaceId(pub uuid::Uuid);
+
+impl NamespaceId {
+    /// Where [`OrgId::CLUSTER`] keeps the segments of the audit log: the only namespace
+    /// that it has. Nobody else gets it by asking for a namespace of this id.
+    pub const AUDIT_SEGMENTS: Self = Self(uuid::Uuid::max());
+}
 
 impl NamespaceId {
     /// The id that `named` is, or that S3 derives from it as a bucket's name.

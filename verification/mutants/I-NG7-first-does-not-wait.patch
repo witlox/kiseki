@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -220,7 +220,7 @@
+         if let Some(recorded) = recorded {
+             self.wake.notify_one();
+             let in_time = tokio::time::timeout(within, recorded).await;
+-            if !matches!(in_time, Ok(Ok(()))) {
++            if matches!(in_time, Ok(Err(_))) {
+                 return Err(Refused::NotConfirmed);
+             }
+         }

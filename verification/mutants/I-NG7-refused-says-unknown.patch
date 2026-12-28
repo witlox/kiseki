@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -258,7 +258,7 @@
+             room,
+             begun,
+             // Until it is given nothing can have had an effect.
+-            unless_filled: Outcome::Unavailable,
++            unless_filled: Outcome::Unknown,
+         };
+         Ok(Some((place, wait)))
+     }

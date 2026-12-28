@@ -87,6 +87,10 @@ service StorageAdminService {
   // A keyserver certificate is admitted too, for key rotation and key
   // destruction events only (I-A7, 2026-12-22). No other certificate is.
   rpc ForwardAuditEvent(ForwardAuditEventRequest) returns (ForwardAuditEventResponse);
+  // Internal, node to node (I-NG7, ADR-009): a node hands the audit group's leader the
+  // records of its operations, or asks what the group has of them. The caller is bound to
+  // one voter as for ForwardAuditEvent, and asks about its own records only.
+  rpc OperationRecords(OperationRecordsRequest) returns (OperationRecordsResponse);
   rpc SetShardMaintenance(SetShardMaintenanceRequest) returns (SetShardMaintenanceResponse);
 
   // === Repair and scrub (W4 trigger, W2 list) ===
@@ -477,6 +481,15 @@ message ForwardAuditEventRequest {
 message ForwardAuditEventResponse {
   // False when the origin key was already applied: a retry, still committed.
   bool applied = 1;
+}
+
+message OperationRecordsRequest {
+  // An `Ask` of `kiseki-audit`, in postcard as it is in the group's log.
+  bytes ask = 1;
+}
+message OperationRecordsResponse {
+  // The `Reply` to it.
+  bytes reply = 1;
 }
 
 message SetShardMaintenanceRequest {

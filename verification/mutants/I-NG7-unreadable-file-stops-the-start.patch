@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -228,7 +228,7 @@
+         let mut begins = now_ms;
+         for file in left.iter().rev() {
+             // The last one has no whole frame if the node crashed while it was made.
+-            let covers = file.read().ok().and_then(|contents| contents.covers);
++            let covers = file.read()?.covers;
+             if let Some((_, to)) = covers {
+                 // Not if the clock was wrong then, and is corrected.
+                 if to <= now_ms.saturating_add(super::AHEAD_MS) {

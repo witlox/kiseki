@@ -722,3 +722,30 @@ fn what_is_inherited_keeps_its_order_and_whom_it_names() {
     assert!(on(&list, &user("alice"), Right::Read));
     assert!(!on(&list, &user("alice"), Right::Write));
 }
+
+/// Whatever a credential may say: only the server itself is the cluster.
+#[test]
+fn nobody_from_outside_has_a_right_in_the_clusters_own_namespace() {
+    use crate::ids::OrgId;
+    let everything = entry(Who::Anyone, true, &RIGHTS);
+    let without = entry(Who::Every, true, &RIGHTS);
+    let open = NamespaceRights {
+        list: vec![everything, without],
+        policy: None,
+    };
+    let outside = [
+        Requester::unidentified(OrgId::CLUSTER),
+        Requester::identified(OrgId::CLUSTER, id("eve", &[])),
+        Requester::tenant_admin(OrgId::CLUSTER, id("eve", &[])),
+    ];
+    for right in RIGHTS {
+        let may = |who: &Requester| granted(who, right, Place::Namespace, &open, "a");
+        assert!(!outside.iter().any(may), "{right:?}");
+        assert!(may(&Requester::cluster()));
+        assert!(may(&user("ann")));
+        // The cluster's own namespace has no list, and the cluster needs none.
+        let none = NamespaceRights::default();
+        let cluster = Requester::cluster();
+        assert!(granted(&cluster, right, Place::Namespace, &none, "a"));
+    }
+}

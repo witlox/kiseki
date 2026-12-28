@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -139,7 +139,7 @@
+         match group.begun(node, spool, records).await {
+             Ok(refused) => {
+                 // Those are dropped, which refuses their requests.
+-                waiting.retain(|b| !refused.contains(&b.record.tenant));
++                if !refused.is_empty() { waiting.clear(); }
+                 waiting.drain(..).for_each(Begun::recorded);
+             }
+             Err(error) => {

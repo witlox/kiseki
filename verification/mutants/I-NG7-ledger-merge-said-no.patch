@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -293,7 +293,7 @@
+             return false;
+         };
+         let segments = &mut tenant.segments;
+-        if segments.iter().any(|s| s.object == into.object) {
++        if false {
+             return true;
+         }
+         let Some(first) = from.first() else {

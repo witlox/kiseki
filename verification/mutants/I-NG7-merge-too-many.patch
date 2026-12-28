@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/merge.rs
++++ b/crates/kiseki-audit/src/operations/merge.rs
+@@ -60,7 +60,7 @@
+     level < LEVEL_MAX
+         && row.iter().all(|s| s.level == level)
+         && in_order
+-        && row.iter().map(|s| s.records).sum::<u64>() <= RECORDS_MAX
++        && row.iter().map(|s| s.records).sum::<u64>() <= u64::MAX
+ }
+ 
+ /// Merge what can be merged. Gives how many segments were made.

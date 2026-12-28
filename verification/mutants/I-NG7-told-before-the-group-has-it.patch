@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -136,6 +136,7 @@
+         if records.is_empty() {
+             continue;
+         }
++        waiting.drain(..).for_each(Begun::recorded);
+         match group.begun(node, spool, records).await {
+             Ok(refused) => {
+                 // Those are dropped, which refuses their requests.

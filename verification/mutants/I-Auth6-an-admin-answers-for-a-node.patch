@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -3385,8 +3385,6 @@
+@@ -3426,8 +3426,6 @@
          SUBMIT_CONTROL_COMMAND,
          REFRESH_PROVIDER_KEYS,
          CHANGE_POLICY_FOR,
 -        MISSING_VOTERS,
 -        FORCED_REMOVAL_HOLDS,
          FORWARD_AUDIT_EVENT,
+         OPERATION_RECORDS,
      ]
-     .contains(&rpc)

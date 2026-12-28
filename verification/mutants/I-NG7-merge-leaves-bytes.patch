@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/merge.rs
++++ b/crates/kiseki-audit/src/operations/merge.rs
+@@ -121,7 +121,7 @@
+     let from: Vec<_> = from.iter().map(|s| s.object).collect();
+     let taken = list.merge(node, from.clone(), into).await?;
+     // What nobody lists must not stay.
+-    let gone = if taken { from } else { vec![into.object] };
++    let gone = if taken { vec![] } else { vec![into.object] };
+     let mut deleted = Ok(taken);
+     for object in gone {
+         if let Err(error) = objects.delete(object).await {

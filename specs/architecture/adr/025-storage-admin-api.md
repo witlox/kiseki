@@ -504,3 +504,18 @@ ADR-047 R3-13 lets two cluster admins force a dead node out although other voter
   whether an approved request still holds. Neither changes anything.
 
 The surface is 35 RPCs.
+
+### Amendment (2026-12-28): the records of operations
+
+ADR-009, amendment of the same day. A node keeps the records of data operations in files and in
+segments, and the audit group keeps what there is of them. `OperationRecords` is how a node that
+does not lead the group tells it, and asks what it knows of the node.
+
+- It is not an operator API. The guard admits fabric node certificates only, the handler binds the
+  caller to one current voter other than itself, and production refuses a plaintext call.
+- A node may tell and ask about its own records only. Otherwise it could say that another's are
+  complete, or put a segment in the place of another's. About its own it is believed: a node
+  that is taken over can leave out what it did itself, as with every other record that it makes.
+- It is sent again when its answer was lost, and changes nothing the second time.
+
+The surface is 36 RPCs.

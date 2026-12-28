@@ -31,6 +31,8 @@ use super::types::AuditTypeConfig;
 use crate::error::AuditError;
 use crate::event::AuditEvent;
 use crate::health::{AuditHealth, AuditStatus};
+use crate::operations::group::{Ask, Reply};
+use crate::operations::ledger::{Answer, Change, Ledger};
 use crate::raft_store::AuditCommand;
 use crate::store::AuditQuery;
 
@@ -291,6 +293,13 @@ impl OpenRaftAuditStore {
         Ok(())
     }
 
+    /// Stop this member. It takes nothing and leads nothing after that.
+    pub async fn shutdown(&self) {
+        if let Err(error) = self.raft.shutdown().await {
+            tracing::warn!(%error, "audit raft: did not stop in order");
+        }
+    }
+
     /// The audit group's current leader, if one is known.
     pub async fn current_leader(&self) -> Option<u64> {
         self.raft.current_leader().await
@@ -445,6 +454,69 @@ impl OpenRaftAuditStore {
             .await
             .map_err(|_| AuditError::Unavailable)?;
         Ok(())
+    }
+
+    /// Carry out `change` in the group. For its leader.
+    ///
+    /// # Errors
+    /// `NotLeader` when another node leads; `Unavailable` for any other failure, and then
+    /// it may have been carried out.
+    pub async fn change_operations(&self, change: Change) -> Result<Answer, AppendFromError> {
+        if let Change::HandOver(file) = &change {
+            if file.complete_to_ms
+                > crate::store::now_ms().saturating_add(crate::operations::AHEAD_MS)
+            {
+                // Its records could not be removed for as long as it is ahead (`I-A8`).
+                return Ok(Answer::NotNow);
+            }
+        }
+        let written = self.raft.client_write(AuditCommand::Operations(change));
+        let written = written.await.map_err(map_append_error)?;
+        match written.response() {
+            super::types::AuditResponse::Operations(answer) => Ok(answer.clone()),
+            _ => Err(AppendFromError::Unavailable),
+        }
+    }
+
+    /// What the group knows of the records of operations, with everything that it was told
+    /// before this call. For its leader.
+    ///
+    /// # Errors
+    /// Like [`Self::change_operations`].
+    pub async fn operations<T>(
+        &self,
+        look: impl FnOnce(&Ledger) -> T + Send,
+    ) -> Result<T, AppendFromError> {
+        use openraft::errors::{LinearizableReadError, RaftError};
+        let read = self
+            .raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex);
+        read.await.map_err(|e| match e {
+            RaftError::APIError(LinearizableReadError::ForwardToLeader(hint)) => {
+                AppendFromError::NotLeader(hint.leader_id)
+            }
+            _ => AppendFromError::Unavailable,
+        })?;
+        Ok(look(&super::state_machine::lock(&self.state).operations))
+    }
+
+    /// Answer a node's question about its records of operations. For the group's leader.
+    ///
+    /// # Errors
+    /// Like [`Self::change_operations`].
+    pub async fn ask(&self, ask: Ask) -> Result<Reply, AppendFromError> {
+        match ask {
+            Ask::Change(change) => self.change_operations(change).await.map(Reply::Change),
+            Ask::Position { node, of } => {
+                let look = move |ledger: &Ledger| Reply::Position(ledger.position(node, of));
+                self.operations(look).await
+            }
+            Ask::Mergeable { node, without } => {
+                let look =
+                    move |ledger: &Ledger| Reply::Mergeable(ledger.mergeable(node, &without));
+                self.operations(look).await
+            }
+        }
     }
 
     /// Query audit events from this replica's applied state.
@@ -727,5 +799,70 @@ mod restart_tests {
             5,
             "I-A1: the purged events come back from the persisted snapshot"
         );
+    }
+
+    /// The ledger of the records of operations is of the group: a restart and a snapshot
+    /// keep it, and a file from the future is not taken.
+    #[tokio::test]
+    async fn the_ledger_of_operations_outlives_a_restart() {
+        use crate::operations::ledger::tests::{handed, of, segment, NODE, SPOOL};
+        use crate::operations::ship::HandOver;
+        use crate::operations::tests::tenant;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peers = BTreeMap::new();
+        let within = Some(std::time::Duration::from_secs(10));
+        let store = OpenRaftAuditStore::new(1, &peers, Some(dir.path())).await;
+        let store = store.expect("create");
+        let led = store.raft.wait(within).current_leader(1, "elected").await;
+        led.expect("elected");
+        let change = |c| store.change_operations(c);
+        let first = Change::HandOver(handed(1, vec![segment(1, (1, 5))]));
+        assert_eq!(change(first.clone()).await, Ok(Answer::Done));
+        assert_eq!(change(first).await, Ok(Answer::Done));
+        let begun = Change::Begun {
+            node: NODE,
+            spool: SPOOL,
+            records: vec![of(2, 9)],
+        };
+        assert_eq!(change(begun).await, Ok(Answer::NotFor(vec![])));
+        let snapshot = store.raft.trigger().snapshot().await;
+        snapshot.expect("snapshot");
+        let built = store.raft.wait(within);
+        let built = built.metrics(|m| m.snapshot.is_some(), "snapshot").await;
+        let last = built.expect("built").snapshot.expect("snapshot id");
+        store
+            .raft
+            .trigger()
+            .purge_log(last.index())
+            .await
+            .expect("purge");
+        let ahead = HandOver {
+            complete_to_ms: crate::store::now_ms() + 2 * crate::operations::AHEAD_MS,
+            ..handed(2, vec![])
+        };
+        assert_eq!(change(Change::HandOver(ahead)).await, Ok(Answer::NotNow));
+        let second = Change::HandOver(handed(2, vec![segment(1, (6, 7))]));
+        assert_eq!(change(second).await, Ok(Answer::Done));
+        let before = store.operations(Clone::clone).await.expect("read");
+        store.raft.shutdown().await.expect("shutdown");
+        drop(store);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let reopened = loop {
+            match OpenRaftAuditStore::new(1, &peers, Some(dir.path())).await {
+                Ok(s) => break s,
+                Err(e) => {
+                    assert!(tokio::time::Instant::now() < deadline, "reopen: {e:?}");
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        };
+        let led = reopened.raft.wait(within);
+        let led = led.current_leader(1, "elected").await;
+        led.expect("elected");
+        let after = reopened.operations(Clone::clone).await.expect("read");
+        assert_eq!(after, before);
+        assert_eq!(after.of(tenant(1))[0].segments.len(), 2);
+        assert_eq!(after.of(tenant(2))[0].begun.len(), 1);
     }
 }

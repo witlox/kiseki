@@ -959,6 +959,8 @@ pub async fn run_main(
     // D38b S1 review F4: the data listener's shutdown also stops the
     // management listener, so both drain on SIGTERM.
     let (mgmt_stop_tx, mgmt_stop_rx) = tokio::sync::watch::channel(false);
+    let stopping = mgmt_stop_rx.clone();
+    let (evicted, was_evicted) = tokio::sync::watch::channel(false);
 
     // --- Context construction ---
 
@@ -1423,6 +1425,7 @@ pub async fn run_main(
             cfg.node_id,
             Arc::clone(&ctrl_store),
             &store_arc.raft_runtime_handle(),
+            evicted.clone(),
         );
         // D29a 2d-3c: the audit group, on the same Raft runtime and the same
         // multiplexed listener as the control-plane group (ADR-041; mixing
@@ -1741,7 +1744,7 @@ pub async fn run_main(
         &cfg.raft_peers,
         cfg.data_addr.port(),
     );
-    let audit_transport: Arc<dyn crate::audit_forward::ForwardTransport> = match cfg.tls.as_ref() {
+    let audit_transport: Arc<crate::audit_forward::GrpcForwardTransport> = match cfg.tls.as_ref() {
         Some(files) => {
             let read = |p: &std::path::Path| {
                 std::fs::read(p).map_err(|e| format!("audit forwarding: read {}: {e}", p.display()))
@@ -1767,7 +1770,7 @@ pub async fn run_main(
     ));
     let audit_forwarder = Arc::new(crate::audit_forward::AuditForwarder::new(
         Arc::clone(&audit_group) as Arc<dyn crate::audit_forward::AuditForwardSink>,
-        audit_transport,
+        Arc::clone(&audit_transport) as _,
         audit_origin,
         Arc::new(kiseki_audit::origin::OriginSequence::new()),
         crate::audit_forward::ForwardTiming::default(),
@@ -1914,13 +1917,8 @@ pub async fn run_main(
         chunk_flusher_for_fsync = Some(flusher.clone());
         chunk_device = Some(store.device_handle());
         lacks_a_device = store.lacks_a_device();
-        let flush_interval_ms = std::env::var("KISEKI_CHUNK_FLUSH_INTERVAL_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(100);
         tokio::spawn(async move {
-            let mut tick =
-                tokio::time::interval(std::time::Duration::from_millis(flush_interval_ms));
+            let mut tick = tokio::time::interval(chunk_flush_interval());
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
@@ -1936,7 +1934,7 @@ pub async fn run_main(
         });
         tracing::info!(
             path = %dir.display(),
-            flush_interval_ms,
+            interval = ?chunk_flush_interval(),
             "chunk store: persistent (raw block, group commit)",
         );
         Arc::new(
@@ -3293,6 +3291,26 @@ pub async fn run_main(
         );
     }
 
+    // I-NG7: after the gateway knows its shards and whose rights it asks for.
+    let operation_records = if let Some(dir) = cfg.data_dir.as_deref() {
+        let way = crate::operation_records::ToTheLeader {
+            group: Arc::clone(&audit_group),
+            node: cfg.node_id,
+            others: Arc::clone(&audit_transport),
+        };
+        let running = crate::operation_records::running::Running::start(
+            dir,
+            way,
+            &gw,
+            object_flush_interval(),
+        )
+        .map_err(|e| format!("the audit spool in {}: {e}", dir.display()))?;
+        Some(running)
+    } else {
+        tracing::warn!("without KISEKI_DATA_DIR operations on data leave no audit records");
+        None
+    };
+
     // What `ControlService` keeps in the control-plane Raft (D28e, I-T4):
     // an approval then holds on every node, and past a restart. Without a
     // control plane, access requests stay on this node, in memory.
@@ -4401,6 +4419,9 @@ pub async fn run_main(
         // D29a 2d-3c: mounted before the server serves, so a node with an
         // audit group never answers FAILED_PRECONDITION (S3e review F7(c)).
         .with_audit_forward(Arc::clone(&audit_forward_handler))
+        .with_operation_records(crate::operation_records::OperationRecords::new(Arc::clone(
+            &audit_group,
+        )))
         .with_tuning_store(tuning_store)
         .with_maintenance(Arc::clone(&maintenance_mode))
         .with_evacuations(Arc::clone(&evacuation_registry))
@@ -4893,23 +4914,72 @@ pub async fn run_main(
         });
     }
 
-    match data_tls {
-        Some(sc) => {
-            let listener = tokio::net::TcpListener::bind(cfg.data_addr)
-                .await
-                .map_err(|e| format!("data-path gRPC bind {}: {e}", cfg.data_addr))?;
-            router
-                .serve_with_incoming_shutdown(
-                    kiseki_transport::grpc_tls::incoming(listener, &sc, "data-path"),
-                    shutdown,
-                )
-                .await?;
+    let serving = async {
+        match data_tls {
+            Some(sc) => {
+                let listener = tokio::net::TcpListener::bind(cfg.data_addr)
+                    .await
+                    .map_err(|e| format!("data-path gRPC bind {}: {e}", cfg.data_addr))?;
+                let incoming = kiseki_transport::grpc_tls::incoming(listener, &sc, "data-path");
+                let served = router.serve_with_incoming_shutdown(incoming, shutdown);
+                served.await?;
+            }
+            None => router.serve_with_shutdown(cfg.data_addr, shutdown).await?,
         }
-        None => router.serve_with_shutdown(cfg.data_addr, shutdown).await?,
-    }
+        Ok(())
+    };
+    let served: Result<(), Box<dyn std::error::Error>> = tokio::select! {
+        served = serving => served,
+        () = async {
+            said(stopping).await;
+            tokio::time::sleep(DRAIN_MAX).await;
+        } => {
+            tracing::warn!("data-path: clients that are still connected are not waited for");
+            Ok(())
+        }
+        () = said(was_evicted) => Ok(()),
+    };
 
+    // I-NG7: what happened here is handed over before the process ends, whatever ends it.
+    if let Some(running) = operation_records {
+        running.stop().await;
+    }
+    served?;
     tracing::info!("data-path: shut down");
     Ok(())
+}
+
+/// How long a node that stops waits for the clients of the data path. A supervisor kills it
+/// some time after it asked, and then what it has recorded of operations is not handed over.
+const DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Returns when it is said, and never if nobody is left to say it.
+async fn said(mut what: tokio::sync::watch::Receiver<bool>) {
+    if what.wait_for(|said| *said).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// How often this node writes the chunks that it took to its disks for certain.
+fn chunk_flush_interval() -> std::time::Duration {
+    flush_interval("KISEKI_CHUNK_FLUSH_INTERVAL_MS")
+}
+
+/// The same for any object, also a small one, which is no chunk, and for its place in the
+/// shard's log.
+fn object_flush_interval() -> std::time::Duration {
+    slowest_flush(flush_interval)
+}
+
+fn slowest_flush(interval: impl Fn(&str) -> std::time::Duration) -> std::time::Duration {
+    let of = |what| interval(&format!("KISEKI_{what}_FLUSH_INTERVAL_MS"));
+    of("CHUNK").max(of("SMALL_OBJECT")).max(of("INTENT"))
+}
+
+fn flush_interval(setting: &str) -> std::time::Duration {
+    let set = std::env::var(setting).ok();
+    let ms = set.and_then(|s| s.parse().ok()).unwrap_or(100);
+    std::time::Duration::from_millis(ms)
 }
 
 /// Put the tenant of the caller's workload certificate into the request
@@ -5887,6 +5957,23 @@ mod tests {
                 );
             }
             assert!(advisory_caller_tenant(None).is_err());
+        }
+    }
+
+    /// I-NG7: a file of the audit spool goes when its segment is on every node's disk, and
+    /// the segment is a chunk or a small object, with a place in the log.
+    #[test]
+    fn a_segment_is_waited_for_as_long_as_the_slowest_flush() {
+        use std::time::Duration;
+        for slow in ["CHUNK", "SMALL_OBJECT", "INTENT"] {
+            let slow = format!("KISEKI_{slow}_FLUSH_INTERVAL_MS");
+            let interval =
+                |setting: &str| Duration::from_millis(if setting == slow { 900 } else { 100 });
+            assert_eq!(
+                super::slowest_flush(interval),
+                Duration::from_millis(900),
+                "{slow}"
+            );
         }
     }
 }

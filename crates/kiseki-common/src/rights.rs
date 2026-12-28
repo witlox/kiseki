@@ -90,6 +90,8 @@ pub struct Requester {
     tenant: OrgId,
     identity: Option<Arc<Identity>>,
     tenant_admin: bool,
+    /// The server itself. Nothing that comes in from outside is.
+    cluster: bool,
 }
 
 /// See [`Requester::whose`]. Not for judging: it leaves the groups out. It has no
@@ -104,6 +106,7 @@ impl Requester {
             tenant,
             identity: None,
             tenant_admin: false,
+            cluster: false,
         }
     }
 
@@ -113,6 +116,7 @@ impl Requester {
             tenant,
             identity: Some(Arc::new(identity)),
             tenant_admin: false,
+            cluster: false,
         }
     }
 
@@ -123,7 +127,24 @@ impl Requester {
             tenant,
             identity: Some(Arc::new(identity)),
             tenant_admin: true,
+            cluster: false,
         }
+    }
+
+    /// The server, for what the cluster keeps for itself: see [`OrgId::CLUSTER`].
+    pub const fn cluster() -> Self {
+        Self {
+            tenant: OrgId::CLUSTER,
+            identity: None,
+            tenant_admin: false,
+            cluster: true,
+        }
+    }
+
+    /// Whether it is the server's own ([`Self::cluster`]).
+    #[must_use]
+    pub const fn is_cluster(&self) -> bool {
+        self.cluster
     }
 
     /// Whose request it is. Nothing of another tenant is there for it (I-T1).
@@ -754,6 +775,10 @@ pub fn granted(
     namespace: &NamespaceRights,
     name: &str,
 ) -> bool {
+    // Not a tenant: nobody in it could have a right, or give one.
+    if requester.tenant() == OrgId::CLUSTER {
+        return requester.is_cluster();
+    }
     let passes = |list: &[Entry]| list_allows(list, requester, Right::Pass);
     let (list, reached) = match place {
         Place::Namespace => (namespace.list.as_slice(), true),

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -252,7 +252,7 @@
+             return false;
+         };
+         let in_segment = |(s, last)| s == spool && record.sequence <= last;
+-        tenant.up_to.is_some_and(in_segment) || tenant.begun.contains_key(&(spool, record.sequence))
++        tenant.up_to.is_some_and(in_segment) || record.sequence == u64::MAX
+     }
+ 
+     /// Requests of `node` that were begun. Gives the tenants whose records were not taken,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -75,7 +75,7 @@
+             return self.start.before.is_none() && self.number == 1;
+         };
+         if last.start == self.start {
+-            return self.number == last.number + 1 && !position.damaged;
++            return !position.damaged;
+         }
+         let next_start = last.start.spool == self.start.spool
+             && self.start.before == Some(last.start.incarnation);

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -365,7 +365,7 @@
+     // and are never ahead: a record from the future could not be removed for as long (`I-A8`).
+     let floor = position.complete_to_ms;
+     let now_ms = now_ms.max(floor);
+-    let in_order = |at: u64| at.clamp(floor, now_ms);
++    let in_order = |at: u64| at.min(now_ms);
+     let from = in_order(from);
+     let complete_to_ms = in_order(to).max(from);
+     let missing = !file.follows(position);

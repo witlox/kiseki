@@ -21087,3 +21087,52 @@ a pipeline may get a record twice and never not at all; changes of attributes ar
 
 *Slices as they are now.* S2: record, segment, spool, writer, the reserved tenant and its refusals. S3: cursors, gap, close. S4: emission, one protocol after the other, with the switch. S5: query, pipeline, hold, removal.
 S6: the scenario on three servers.
+
+**I-NG7, slices S2 and S3 (2026-12-28): the way of a record to the audit log.** Built: record, recorder, spool, segments as
+objects of a reserved tenant, the hand-over to the audit group, merging, and the close when a node stops. **No protocol
+leaves a record yet**, so `I-NG7` stays UNBUILT until S4. Unit tests show the way on one node over a restart, and three members of an audit group over mTLS.
+
+An adversary's review of the first version found 3 High, 8 Medium, 5 Low; it showed eight of them by running them.
+
+| Finding | What became of it |
+|---|---|
+| High: a node that stopped right after its disk recovered said that nothing was missing, and had not written what came last | the writer takes and writes once more before it says so |
+| High: after a crash with the clock set back no gap was left | whether something is missing is counted, not read off a clock (ADR-009) |
+| High: a loss of power that undid removals had old files taken a second time | the group keeps the last file for each spool, and takes none at or before it |
+| Medium: with an empty spool and the clock behind, numbers were given again, and the group said it had a record that it did not have | the start is counted in a file that stays; numbers belong to a spool |
+| Medium: one unreadable file stopped the hand-over for ever, and the start of the server | it is set aside after five attempts and is a gap |
+| Medium: a client that stays connected, or a group that is silent, held the end up | 10 s for clients; who waits for the group is refused at once |
+| Medium: an evicted node ended without handing anything over | it stops in order first |
+| Medium: an unreadable segment stopped merging for everybody | only for its own row |
+| Medium: a segment could be lost with the power after its source was deleted | the source waits until the segment is on the disks; what that does not cover is in ADR-009 |
+| Medium: the size of a begun record was the compiler's | a constant |
+| Medium: one node could fill the group's room with made-up tenants; a record twice in a command was counted twice | a quarter is left to the others; counted once |
+| Low: no gap after a disk was replaced, or when the power went before the first file was safe | both are counted now |
+| Low: a cluster admin could make or change the namespace of the segments | refused, however the id is written |
+| Low: a wrong comment | corrected |
+| Low: a node without work hands over an empty file every 10 s: ten commits a second for a hundred nodes | accepted: without it nobody could say that its records are complete |
+
+A second review of the version with those changes found that the three High ones are closed, and 2 Medium, 6 Low. "Shown" is by running it.
+
+| Finding | What became of it |
+|---|---|
+| Medium, shown: five errors of any kind, such as too many open files, gave a healthy file up | only errors that are about the file count; the others wait |
+| Medium, shown: after the spool's directory was put back from a copy, new files were taken for old ones and deleted without a word | a start names the one before it and is judged by its incarnation; what is older than what the group has is set aside, never deleted (ADR-009) |
+| Low, shown: a closed file that somebody removed held those behind it up for ever | a gap, as for one that cannot be read; not while the directory itself is away |
+| Low, shown: a begun record that arrived late was put into several segments | such records go with the first file of a start only |
+| Low: the wait before a source is deleted did not know the flush interval of the intents | the longest of the three counts |
+| Low: a listener that ended with an error ended the node without a hand-over | it stops in order first |
+| Low: a start that fails after the spool was opened leaves a gap although nothing was lost | accepted, and said in ADR-009 |
+| Low, shown: 64 rows of segments that cannot be read stopped merging for everybody | a round does not ask for those again; an error in one row is told at the end |
+| Low: Docker's 10 s before it kills a container are too short | 30 s in the compose files |
+
+It also changed the code in 39 places by hand, and 11 of those changes failed no test. New tests cover what the group requires of the first file after another start, the order
+"stored, safe, told", the separation of spools, and errors while merging. Without a test: `sync` in the spool (it takes a disk that forgets), the 10 s for clients and the eviction on the way to the hand-over.
+
+*Mutants.* 121 were planted. 113 failed a test at once. Five more did after new tests: the leader was not looked up again, the cluster asked for the list of a tenant, a file that came back was taken twice,
+a begun record that came too late, a segment with records of two tenants. One makes a test wait for ever, which is noticed by the time limit and by nothing else (a round of merging asks for the same rows again).
+Two were dropped, with nothing that shows them: a segment that is only in memory when its source is deleted (one node in a test cannot show it; it is for the scenario on three servers), and a segment that the gateway gives in part (it never does today).
+Seven older ones did not fit the code any more; they were made anew, and each failed a test again. `make`: rc=0 on 2026-12-28.
+
+*Owed:* the begun records of a node that died for good stay in the group until it is taken out of the cluster and that writes its gap (S3b); objects of segments that no list names are never deleted;
+segments of a tenant with more than about 6,000 operations a second at a node are too large to merge, so its list there can grow by 260,000 entries a month; no limit on how often a node may ask; a file with more than about 40,000 tenants does not fit in one message.

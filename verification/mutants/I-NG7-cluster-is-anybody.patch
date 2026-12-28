@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -777,7 +777,7 @@
+ ) -> bool {
+     // Not a tenant: nobody in it could have a right, or give one.
+     if requester.tenant() == OrgId::CLUSTER {
+-        return requester.is_cluster();
++        return true;
+     }
+     let passes = |list: &[Entry]| list_allows(list, requester, Right::Pass);
+     let (list, reached) = match place {

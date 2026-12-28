@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -241,7 +241,7 @@
+         let known = self.position.take();
+         // At the first file of a start the group is asked what the one before lost.
+         let same_start = |p: &Position| p.last.is_some_and(|l| l.start == id.start);
+-        let position = if let Some(position) = known.filter(same_start) {
++        let position = if let Some(position) = known {
+             position
+         } else {
+             self.group.position(self.node, id.start).await?

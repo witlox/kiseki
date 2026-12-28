@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -233,7 +233,7 @@
+         for lost in &file.lost {
+             let tenant = node.tenants.entry(lost.tenant.0).or_default();
+             match tenant.lost.last_mut() {
+-                Some(l) if lost.from_ms <= l.to_ms.saturating_add(ONE_GAP_MS) => {
++                Some(l) if lost.from_ms < l.from_ms => {
+                     l.from_ms = l.from_ms.min(lost.from_ms);
+                     l.to_ms = l.to_ms.max(lost.to_ms);
+                     l.count = l.count.saturating_add(lost.count);

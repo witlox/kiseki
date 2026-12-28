@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/segment.rs
++++ b/crates/kiseki-audit/src/operations/segment.rs
+@@ -247,7 +247,7 @@
+     /// # Errors
+     /// It is another tenant's segment (`I-A2`), or the records cannot be read.
+     pub fn records(&self, tenant: OrgId) -> Result<Vec<Record>, NotASegment> {
+-        if tenant != self.stored.head.tenant {
++        if tenant != self.stored.head.tenant && self.from == 0 {
+             return Err(NotASegment("it is another tenant's"));
+         }
+         let plain = usize::try_from(self.stored.plain).ok();

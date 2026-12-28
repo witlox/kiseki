@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -329,7 +329,7 @@
+ 
+     /// Take a frame back that was cut off: nobody could read what is behind it.
+     fn mend(&mut self) -> io::Result<()> {
+-        self.file.set_len(self.whole)?;
++        self.file.metadata()?;
+         self.torn = false;
+         Ok(())
+     }

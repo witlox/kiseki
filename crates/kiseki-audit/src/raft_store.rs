@@ -91,6 +91,8 @@ pub enum AuditCommand {
         /// When the event happened.
         timestamp: DeltaTimestamp,
     },
+    /// About the records of operations (`I-NG7`), which are not events of this log.
+    Operations(crate::operations::ledger::Change),
 }
 
 impl std::fmt::Display for AuditCommand {
@@ -108,6 +110,7 @@ impl std::fmt::Display for AuditCommand {
                 f,
                 "AppendEventFrom({event_type}, {origin_node}/{origin_incarnation}/{origin_seq})"
             ),
+            Self::Operations(change) => write!(f, "Operations({change})"),
         }
     }
 }
@@ -236,6 +239,8 @@ impl RaftAuditStore {
                     description,
                     Some(timestamp.clone()),
                 ),
+                // Not an event. This store has none of them.
+                AuditCommand::Operations(_) => continue,
             };
             {
                 let org_id = tenant_id.map(|b| OrgId(uuid::Uuid::from_bytes(b)));
@@ -517,7 +522,7 @@ mod tests {
         let decoded: AuditCommand = postcard::from_bytes(&bytes).expect("decode");
         match decoded {
             AuditCommand::AppendEvent { actor, .. } => assert_eq!(actor, "legacy"),
-            AuditCommand::AppendEventAt { .. } | AuditCommand::AppendEventFrom { .. } => {
+            _ => {
                 panic!("a legacy record decoded as the new variant — discriminants shifted")
             }
         }

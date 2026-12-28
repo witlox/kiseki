@@ -158,6 +158,23 @@ async fn shred_removes_keys_and_cannot_be_undone() {
     g.shutdown().await;
 }
 
+/// Under the cluster's own key are the audit log's segments of all tenants.
+#[tokio::test]
+async fn the_clusters_own_key_is_never_destroyed() {
+    let g = TenantKeyGroup::start(1, &BTreeMap::new(), None, None, None)
+        .await
+        .unwrap();
+    let there = g.ensure(OrgId::CLUSTER).await.unwrap();
+    let refused = |e| matches!(e, KeyManagerError::ShredRefused(_));
+    assert!(refused(g.shred(OrgId::CLUSTER).await.unwrap_err()));
+    let why = || "a mistake".to_owned();
+    let proposed = g.propose_shred(OrgId::CLUSTER, why(), "CN=eve".into(), 1, 1);
+    assert!(refused(proposed.await.unwrap_err()));
+    let still = g.fetch(OrgId::CLUSTER).await.unwrap();
+    assert_eq!(still.current_kek(), there.current_kek());
+    g.shutdown().await;
+}
+
 /// Three members of one group. Another process can take a port between
 /// `free_addr` and the member that wants it; the group is then tried again.
 async fn form(ca: &TestCa) -> [TenantKeyGroup; 3] {

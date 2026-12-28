@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -427,7 +427,7 @@
+         after: position.last,
+         file,
+         complete_to_ms,
+-        ended: contents.ended,
++        ended: false,
+         damaged: contents.damaged,
+         segments,
+         left,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/merge.rs
++++ b/crates/kiseki-audit/src/operations/merge.rs
+@@ -87,7 +87,7 @@
+                 Ok(into) => stored.push((from, into)),
+                 Err(error) => {
+                     left.push(from[0].object);
+-                    first_error = first_error.or(Some(error));
++                    return Err(error);
+                 }
+             }
+         }

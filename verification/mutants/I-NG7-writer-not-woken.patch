@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -218,7 +218,7 @@
+             return std::future::pending().await;
+         };
+         if let Some(recorded) = recorded {
+-            self.wake.notify_one();
++            let _ = &self.wake;
+             let in_time = tokio::time::timeout(within, recorded).await;
+             if !matches!(in_time, Ok(Ok(()))) {
+                 return Err(Refused::NotConfirmed);

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -176,7 +176,7 @@
+     let sum = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+     let length = usize::try_from(length).ok().filter(|n| *n <= FRAME_MAX)?;
+     let body = bytes.get(8..8 + length)?;
+-    if crc32fast::hash(body) != sum {
++    if crc32fast::hash(body) != sum && body.is_empty() {
+         return None;
+     }
+     Some((postcard::from_bytes(body).ok()?, &bytes[8 + length..]))

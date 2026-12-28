@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
-@@ -86,7 +86,7 @@
-         let list = self.list_of_new_namespace(who).await?;
+@@ -115,7 +115,7 @@
+         }
          let there = |gateway: &Self| gateway.compositions.namespace(id).is_some();
          if there(self) || self.mapped_tenant(id).is_some() {
 -            return Err(name_is_taken());

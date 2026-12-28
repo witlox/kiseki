@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -232,7 +232,7 @@
+     /// more are given.
+     fn give(self: &Arc<Self>, request: Request, need: Need) -> Result<Option<Given>, Refused> {
+         // The second is for the end.
+-        let places = if need == Need::First { 2 } else { 1 };
++        let places = if need == Need::First { 1 } else { 1 };
+         let mut state = self.state.lock().lock_or_die("audit.recorder");
+         if state.closed {
+             return Ok(None);
