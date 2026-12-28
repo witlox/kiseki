@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft_shard_store/forced.rs
++++ b/crates/kiseki-log/src/raft_shard_store/forced.rs
+@@ -121,7 +121,6 @@
+         }
+         let answer = tokio::time::timeout(LOOK_MAX, call).await;
+         answer.unwrap_or_else(|_| {
+-            self.nodes().insert(node);
+             Err(late())
+         })
+     }

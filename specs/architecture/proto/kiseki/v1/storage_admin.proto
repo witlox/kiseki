@@ -67,6 +67,20 @@ service StorageAdminService {
   // Which identity it is the calling node says, as it does for every request that
   // it serves. Admits what SubmitControlCommand admits.
   rpc ChangePolicyFor(ChangePolicyForRequest) returns (ChangePolicyForResponse);
+
+  // Forcing out a dead node although other voters are missing (ADR-047 R3-13).
+  // Acknowledged writes can be lost, so it takes two cluster admins, each with a
+  // certificate that names a person: without TLS both calls are refused. The list is a
+  // read like the others. Only the control-plane leader takes these three.
+  rpc ProposeForcedRemoval(ProposeForcedRemovalRequest) returns (ForcedRemovalInfo);
+  rpc AnswerForcedRemoval(AnswerForcedRemovalRequest) returns (AnswerForcedRemovalResponse);
+  rpc ListForcedRemovals(ListForcedRemovalsRequest) returns (ListForcedRemovalsResponse);
+  // Internal, node to node (R3-13): which voters are missing beside a dead one, in the
+  // shards that the asked node leads. Admits what SubmitControlCommand admits.
+  rpc MissingVoters(MissingVotersRequest) returns (MissingVotersResponse);
+  // Internal, node to node (R3-13): whether an approved request still holds, by the
+  // clock of the control-plane leader. Admits what SubmitControlCommand admits.
+  rpc ForcedRemovalHolds(ForcedRemovalHoldsRequest) returns (ForcedRemovalHoldsResponse);
   // Internal, node to node (D29a 2c-2, D38a, D38b S3d): a follower hands an
   // audit event to the audit group's leader. The origin is the caller's
   // authenticated SAN bound to one Raft voter, never a request field.
@@ -512,4 +526,73 @@ message RepairRecord {
   string started_at = 5;
   string finished_at = 6;
   string detail = 7;
+}
+
+// === Forced removal messages (ADR-047 R3-13) ================================
+
+message ProposeForcedRemovalRequest {
+  // The dead node. It has to drain.
+  uint64 node_id = 1;
+  string reason = 2;
+}
+
+message AnswerForcedRemovalRequest {
+  uint64 number = 1;
+  // Yes takes another admin than the one who proposed it. No can be said by any,
+  // also after a yes.
+  bool approve = 2;
+}
+message AnswerForcedRemovalResponse {}
+
+message ListForcedRemovalsRequest {}
+message ListForcedRemovalsResponse {
+  repeated ForcedRemovalInfo requests = 1;
+}
+
+message ForcedRemovalInfo {
+  uint64 number = 1;
+  uint64 node_id = 2;
+  string reason = 3;
+  string proposed_by = 4;
+  uint64 proposed_ms = 5;
+  // Empty until somebody approves it.
+  string approved_by = 6;
+  uint64 approved_ms = 7;
+  // The shards that the node is forced out of, and what each lacks beside it.
+  repeated ShardLack shards = 8;
+  // Shards that have the node and no majority without it. They stay as they are.
+  repeated string beyond_help = 9;
+  // When it ends.
+  uint64 until_ms = 10;
+}
+
+message ShardLack {
+  string shard_id = 1;
+  // These voters answer, and may have lost writes.
+  repeated uint64 unsure = 2;
+  // These do not answer.
+  repeated uint64 silent = 3;
+}
+
+message MissingVotersRequest {
+  uint64 node_id = 1;
+}
+message MissingVotersResponse {
+  repeated LedShard shards = 1;
+}
+message LedShard {
+  ShardLack lacks = 1;
+  // The Raft term it is led in: of two that say they lead it, the later one does.
+  uint64 term = 2;
+  // Whether those that answer are a majority.
+  bool goes_on = 3;
+  // Whether the node votes in it. If not, the rest says nothing.
+  bool votes = 4;
+}
+
+message ForcedRemovalHoldsRequest {
+  uint64 number = 1;
+}
+message ForcedRemovalHoldsResponse {
+  bool holds = 1;
 }

@@ -159,6 +159,41 @@ impl ControlRaftRegistry {
         answer.map(tonic::Response::into_inner)
     }
 
+    /// The nodes beside this one.
+    pub(crate) fn other_nodes(&self) -> impl Iterator<Item = u64> + '_ {
+        let ids = self.peers.iter().map(|(id, _)| *id);
+        ids.filter(|id| *id != self.self_node_id)
+    }
+
+    /// ADR-047 R3-13: what the shards that `peer` leads lack beside `node`.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE` if the peer does not answer; its refusal.
+    pub(crate) async fn missing_voters(
+        &self,
+        peer: u64,
+        node: u64,
+    ) -> Result<kiseki_proto::v1::MissingVotersResponse, Status> {
+        let addr = self.peers.iter().find(|(id, _)| *id == peer);
+        let (_, addr) = addr.ok_or_else(|| Status::unavailable("no address"))?;
+        let tls = self.peer_tls.as_ref();
+        let mut peer = crate::storage_admin::open_admin_channel(addr, tls).await?;
+        let ask = kiseki_proto::v1::MissingVotersRequest { node_id: node };
+        let answer = peer.missing_voters(ask).await;
+        answer.map(tonic::Response::into_inner)
+    }
+
+    /// ADR-047 R3-13: whether request `number` holds, by the leader's clock.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE` if there is no leader, or it cannot tell.
+    pub(crate) async fn forced_removal_holds(&self, number: u64) -> Result<bool, Status> {
+        let mut leader = self.leader().await?;
+        let ask = kiseki_proto::v1::ForcedRemovalHoldsRequest { number };
+        let answer = leader.forced_removal_holds(ask).await?;
+        Ok(answer.into_inner().holds)
+    }
+
     async fn leader(&self) -> Result<crate::storage_admin::AdminClient, Status> {
         let leader = self.store.raft().current_leader().await;
         let addr = self.peers.iter().find(|(id, _)| Some(*id) == leader);
@@ -237,6 +272,10 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
         {
             ("not confirmed", "Look at them before you try again")
         }
+        Reach::Majority if matches!(op, "ProposeForcedRemoval" | "AnswerForcedRemoval") => (
+            "not confirmed",
+            "Look at the list of requests before you try again",
+        ),
         Reach::Majority if op == "RequestAccess" => (
             "not confirmed",
             "Ask again; the tenant may then see two requests",

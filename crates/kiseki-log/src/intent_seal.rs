@@ -124,6 +124,7 @@ impl SealableIntentStore {
         let view = self.voter().view(pending, self.is_sealed());
         Ok(VoterView {
             fenced: self.fenced(),
+            settled_ms: self.settled_ms.load(Ordering::Acquire),
             barred,
             ..view
         })

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced/admin.rs
++++ b/crates/kiseki-server/src/cluster_control/forced/admin.rs
+@@ -70,7 +70,7 @@
+     for (shard, one) in led {
+         match one.lacks {
+             Some(_) if !one.goes_on => {
+-                found.beyond_help.insert(shard);
++                let _ = shard;
+             }
+             Some(lacks) if lacks != Shown::default() => {
+                 found.shards.insert(shard, lacks);

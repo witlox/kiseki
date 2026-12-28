@@ -306,6 +306,7 @@ struct WireView {
     promise: Option<PerspectiveSeq>,
     sealed: bool,
     wall_ms: u64,
+    settled_ms: u64,
     fenced: Vec<u64>,
     barred: Vec<u64>,
 }
@@ -318,6 +319,7 @@ impl From<&VoterView> for WireView {
             promise: view.promise,
             sealed: view.sealed,
             wall_ms: view.wall_ms,
+            settled_ms: view.settled_ms,
             fenced: view.fenced.clone(),
             barred: view.barred.clone(),
         }
@@ -335,6 +337,7 @@ impl WireView {
             promise: self.promise,
             sealed: self.sealed,
             wall_ms: self.wall_ms,
+            settled_ms: self.settled_ms,
             fenced: self.fenced,
             barred: self.barred,
         })
@@ -713,12 +716,15 @@ pub async fn seal_and_gather(
 /// off the network.
 const INTENT_SEAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The view of the voter at `addr`.
+/// The view of the voter at `addr`. With a `promise`, it promises that first.
 ///
 /// # Errors
 /// It did not answer in time.
-pub(crate) async fn fetch_view(addr: &str, shard_id: ShardId) -> Result<VoterView, IntentError> {
-    let promise = None::<PerspectiveSeq>;
+pub(crate) async fn fetch_view(
+    addr: &str,
+    shard_id: ShardId,
+    promise: Option<PerspectiveSeq>,
+) -> Result<VoterView, IntentError> {
     let call = rpc_call_aux(addr, shard_id, INTENT_GATHER_PENDING_TAG, None, &promise);
     view_within(INTENT_GATHER_PEER_TIMEOUT, "gather", addr, call).await
 }

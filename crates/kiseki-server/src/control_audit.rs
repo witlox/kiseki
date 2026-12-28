@@ -323,6 +323,44 @@ pub(crate) fn describe(
                 outcome
             ],
         ),
+        ControlAuditAction::ProposeForcedRemoval {
+            node,
+            reason,
+            shards,
+        } => (
+            AuditEventType::AdminAction,
+            None,
+            audit_text![
+                "ProposeForcedRemoval of node ",
+                node,
+                " out of ",
+                *shards,
+                " shards (acknowledged writes can be lost; reason ",
+                Typed(reason),
+                "): ",
+                outcome
+            ],
+        ),
+        ControlAuditAction::AnswerForcedRemoval {
+            number,
+            node,
+            approve,
+        } => (
+            AuditEventType::AdminAction,
+            None,
+            audit_text![
+                if *approve {
+                    "ApproveForcedRemoval "
+                } else {
+                    "RefuseForcedRemoval "
+                },
+                *number,
+                " of node ",
+                node,
+                ": ",
+                outcome
+            ],
+        ),
         ControlAuditAction::RegisterPeer { site, endpoint } => (
             AuditEventType::PolicyChange,
             None,

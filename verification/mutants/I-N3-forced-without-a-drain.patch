@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced.rs
++++ b/crates/kiseki-server/src/cluster_control/forced.rs
+@@ -92,7 +92,7 @@
+         drains: bool,
+     ) -> Result<(), String> {
+         let node = request.node;
+-        if !drains {
++        if !drains && false {
+             return Err(format!("node {} does not drain", node.0));
+         }
+         if request.shards.is_empty() {

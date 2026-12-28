@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -248,8 +248,9 @@
+ 
+ impl Turns {
+     fn failed(&mut self, node: u64) {
+-        self.failed.retain(|n| *n != node);
+-        self.failed.push(node);
++        if !self.failed.contains(&node) {
++            self.failed.push(node);
++        }
+     }
+ 
+     /// Whether a forced removal is under way.

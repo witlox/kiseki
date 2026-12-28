@@ -61,9 +61,19 @@ pub(super) fn admin(
     first: usize,
     args: &[&str],
 ) -> Result<serde_json::Value, String> {
+    let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
+    admin_with(w, &certs.mint_tenant_admin_cert(tenant), first, args)
+}
+
+/// As [`admin`], with this certificate.
+pub(super) fn admin_with(
+    w: &KisekiWorld,
+    admin: &super::mtls_certs::TenantClientCert,
+    first: usize,
+    args: &[&str],
+) -> Result<serde_json::Value, String> {
     let cluster = cluster(w);
     let certs = cluster.mtls_certs().expect("an mTLS cluster");
-    let admin = certs.mint_tenant_admin_cert(tenant);
     let dir = tempfile::tempdir().expect("a directory");
     let write = |name: &str, pem: &str| {
         let path = dir.path().join(name);

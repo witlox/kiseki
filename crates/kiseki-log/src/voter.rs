@@ -30,6 +30,9 @@ pub struct VoterView {
     pub sealed: bool,
     /// Its wall clock.
     pub wall_ms: u64,
+    /// How far the settled floors that it has applied put its clock, for what it
+    /// accepts.
+    pub settled_ms: u64,
     /// The voters it has fenced ([`crate::fence`]).
     pub fenced: Vec<u64>,
     /// The splits for whose upper half it acknowledges nothing (ADR-033 §3a).
@@ -270,6 +273,7 @@ impl Voter {
             loss: self.loss(),
             promise: self.record.promise,
             wall_ms: wall_ms(),
+            settled_ms: 0,
             fenced: Vec::new(),
             barred: self.barred(),
         }

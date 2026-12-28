@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,8 @@ use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, Wall
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
 use kiseki_log::intent::{FjallIntentStore, IntentStore, PerspectiveSeq, WriteIntent};
+use kiseki_log::raft_shard_store::{Approval, Away, NotForced};
+use kiseki_log::round::Missing;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{
     AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest,
@@ -534,6 +537,338 @@ fn a_dead_voter_is_removed_and_its_writes_stay() {
     while Instant::now() < until {
         cluster.write(dead, intent(now_ms(), 4)).unwrap_err();
     }
+}
+
+/// What the two admins said of a removal.
+#[derive(Clone, Copy)]
+struct Word {
+    begins: bool,
+    holds: bool,
+}
+
+#[async_trait::async_trait]
+impl Approval for Word {
+    async fn begins(&self, _: &Missing) -> bool {
+        self.begins
+    }
+    async fn holds(&self) -> bool {
+        self.holds
+    }
+}
+
+const APPROVED: Word = Word {
+    begins: true,
+    holds: true,
+};
+
+impl Cluster {
+    fn missing(&self, gone: u64) -> Missing {
+        let leader = &self.up[&self.leader()];
+        let beside = self
+            .rt
+            .block_on(leader.missing_beside(SHARD, gone, &Away::default()));
+        beside.unwrap().missing
+    }
+
+    fn force_out(&self, gone: u64, shown: &Missing, word: Word) -> Result<(), NotForced> {
+        let leader = &self.up[&self.leader()];
+        let forced = leader.force_out(SHARD, gone, shown, &word);
+        self.rt.block_on(forced)
+    }
+
+    fn voters(&self) -> Vec<u64> {
+        let view = self.up[&self.leader()].membership_view(SHARD).unwrap();
+        view.voters.into_iter().collect()
+    }
+
+    /// As if `node`, which runs, had stored a copy of this write.
+    fn keeps(&self, node: u64, write: &WriteIntent) {
+        let store = self.up[&node].intent_store(SHARD).unwrap();
+        store.put(write.clone()).unwrap();
+    }
+
+    /// As if `node` had stored a copy just before it stopped, and the leader had
+    /// not asked for it any more.
+    fn keeps_while_down(&self, node: u64, write: &WriteIntent) {
+        let held = FjallIntentStore::open(&self.intents(node)).unwrap();
+        held.put(write.clone()).unwrap();
+        held.flush().unwrap();
+    }
+}
+
+/// ADR-047 R3-13: of five voters D is dead, E is away and C has lost its last
+/// writes. D is forced out. What B had too stays. What only the three had is
+/// lost, and stays lost when E comes back with it.
+#[test]
+#[ignore = "slow: 5-node Raft with a forced removal, twice 35 s"]
+fn a_dead_voter_is_forced_out_and_a_lost_write_stays_lost() {
+    let mut cluster = Cluster::new(5);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let others: Vec<u64> = (1..=5).filter(|n| *n != leader).collect();
+    let (dead, away, b, c) = (others[0], others[1], others[2], others[3]);
+    let _dead = cluster.silence(dead);
+    // The clock of the node that sequenced it was 15 s ahead.
+    let lost = intent(now_ms() + 15_000, 3);
+    cluster.stop(away);
+    cluster.keeps_while_down(away, &lost);
+    cluster.stop(c);
+    cluster.lose_intents(c);
+    cluster.start(c);
+    cluster.keeps(b, &intent(now_ms(), 2));
+
+    let shown = Missing {
+        unsure: [c].into(),
+        silent: [away].into(),
+    };
+    assert_eq!(cluster.missing(dead), shown);
+    let too_little = Missing {
+        unsure: [c].into(),
+        silent: [].into(),
+    };
+    let refused = cluster.force_out(dead, &too_little, APPROVED);
+    assert!(
+        matches!(&refused, Err(NotForced::OthersMissing(now)) if *now == shown),
+        "{refused:?}"
+    );
+    let not_now = Word {
+        begins: false,
+        ..APPROVED
+    };
+    let refused = cluster.force_out(dead, &shown, not_now);
+    assert!(
+        matches!(refused, Err(NotForced::NotApproved)),
+        "{refused:?}"
+    );
+    let fenced = |node| {
+        let store = cluster.up[&node].intent_store(SHARD).unwrap();
+        store.fenced()
+    };
+    assert_eq!([leader, b, c].map(fenced), [[0; 0]; 3], "nothing is begun");
+    let withdrawn = Word {
+        holds: false,
+        ..APPROVED
+    };
+    let refused = cluster.force_out(dead, &shown, withdrawn);
+    assert!(
+        matches!(refused, Err(NotForced::NotApproved)),
+        "{refused:?}"
+    );
+    assert_eq!(cluster.voters().len(), 5);
+    assert_eq!(cluster.decided(leader, &lost), None, "nothing is given up");
+
+    std::thread::scope(|s| {
+        let forced = s.spawn(|| cluster.force_out(dead, &shown, APPROVED));
+        let mut key = 10;
+        while !forced.is_finished() {
+            std::thread::sleep(Duration::from_secs(2));
+            let written = cluster.write(leader, intent(now_ms(), key));
+            assert!(written.is_ok(), "{key}: {written:?}");
+            key += 1;
+        }
+        forced.join().unwrap().unwrap();
+    });
+    assert!(!cluster.voters().contains(&dead));
+    assert_eq!(cluster.voters().len(), 4);
+    for node in [leader, b, c] {
+        let store = cluster.up[&node].intent_store(SHARD).unwrap();
+        assert_eq!(store.fenced(), [dead], "node {node}");
+    }
+
+    cluster.start(away);
+    eventually("a barrier", || cluster.barrier().is_ok());
+    let log = cluster.log(leader);
+    assert_eq!(log[..2], [1, 2]);
+    assert!(!log.contains(&3), "a lost write came back: {log:?}");
+    let written = log.iter().filter(|key| **key >= 10).count();
+    assert!(written >= 10, "{log:?}");
+    eventually("the returned node has given its copy up", || {
+        let store = cluster.up[&away].intent_store(SHARD).unwrap();
+        !store
+            .pending_seqs()
+            .unwrap()
+            .contains(&lost.perspective_seq)
+    });
+}
+
+/// ADR-047 R3-13: a new leader cannot recover, with D dead and C unsure. For the
+/// removal it goes on without D, and for nothing else.
+#[test]
+#[ignore = "slow: 4-node Raft with a forced removal, 35 s"]
+fn a_new_leader_that_cannot_recover_forces_a_dead_voter_out() {
+    let mut cluster = Cluster::new(4);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let old = cluster.leader();
+    let others: Vec<u64> = (1..=4).filter(|n| *n != old).collect();
+    let (dead, b, c) = (others[0], others[1], others[2]);
+    let _dead = cluster.silence(dead);
+    cluster.stop(c);
+    cluster.lose_intents(c);
+    cluster.stop(old);
+    cluster.start(c);
+    cluster.start(old);
+    eventually("a leader", || cluster.leader() != dead);
+    cluster.keeps(b, &intent(now_ms(), 2));
+
+    let shown = Missing {
+        unsure: [c].into(),
+        silent: [].into(),
+    };
+    std::thread::scope(|s| {
+        let forced = s.spawn(|| cluster.force_out(dead, &shown, APPROVED));
+        let mut asked = 0;
+        while !forced.is_finished() {
+            let given = cluster.barrier();
+            // It may have ended while the barrier was asked for.
+            assert!(given.is_err() || cluster.voters().len() == 3, "{given:?}");
+            asked += 1;
+        }
+        assert!(asked > 3, "{asked} barriers");
+        forced.join().unwrap().unwrap();
+    });
+    eventually("a barrier", || cluster.barrier().is_ok());
+    assert_eq!(cluster.log(cluster.leader()), [1, 2]);
+    eventually("C is complete", || cluster.missing(dead).unsure.is_empty());
+}
+
+/// The admins' word, while something happens.
+#[derive(Default)]
+struct Meanwhile {
+    asked: AtomicBool,
+    done: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Approval for Meanwhile {
+    async fn begins(&self, _: &Missing) -> bool {
+        self.asked.store(true, Ordering::SeqCst);
+        while !self.done.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+    async fn holds(&self) -> bool {
+        true
+    }
+}
+
+/// ADR-047 R3-13: B was complete when the removal began, and loses its writes right
+/// after. The admins were not told of it, so nothing is given up.
+#[test]
+#[ignore = "slow: 4-node Raft with a forced removal"]
+fn a_voter_that_loses_its_writes_meanwhile_ends_the_removal() {
+    b_loses_its_writes(Duration::ZERO);
+}
+
+/// As above, but while the removal waits for the clocks: the last round sees it.
+#[test]
+#[ignore = "slow: 4-node Raft with a forced removal, 35 s"]
+fn a_voter_that_loses_its_writes_late_ends_the_removal() {
+    b_loses_its_writes(Duration::from_secs(10));
+}
+
+/// B loses its writes so long `after` the removal has begun; if at once, before the
+/// fences.
+fn b_loses_its_writes(after: Duration) {
+    let mut cluster = Cluster::new(4);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let others: Vec<u64> = (1..=4).filter(|n| *n != leader).collect();
+    let (dead, b, c) = (others[0], others[1], others[2]);
+    let _dead = cluster.silence(dead);
+    cluster.stop(c);
+    cluster.lose_intents(c);
+    cluster.start(c);
+    let shown = Missing {
+        unsure: [c].into(),
+        silent: [].into(),
+    };
+    assert_eq!(cluster.missing(dead), shown);
+
+    let (store, rt) = (
+        cluster.up.remove(&leader).unwrap(),
+        cluster.rt.handle().clone(),
+    );
+    let word = Meanwhile::default();
+    let now = Missing {
+        unsure: [b, c].into(),
+        silent: [].into(),
+    };
+    std::thread::scope(|s| {
+        let forced = s.spawn(|| rt.block_on(store.force_out(SHARD, dead, &shown, &word)));
+        eventually("the removal begins", || word.asked.load(Ordering::SeqCst));
+        if !after.is_zero() {
+            word.done.store(true, Ordering::SeqCst);
+            std::thread::sleep(after);
+            assert!(!forced.is_finished());
+        }
+        cluster.stop(b);
+        cluster.lose_intents(b);
+        cluster.start(b);
+        eventually("B is back", || {
+            let beside = rt.block_on(store.missing_beside(SHARD, dead, &Away::default()));
+            beside.is_ok_and(|beside| beside.missing == now)
+        });
+        word.done.store(true, Ordering::SeqCst);
+        let forced = forced.join().unwrap();
+        assert!(
+            matches!(&forced, Err(NotForced::OthersMissing(missing)) if *missing == now),
+            "{forced:?}"
+        );
+    });
+    cluster.up.insert(leader, store);
+    assert_eq!(cluster.voters(), [1, 2, 3, 4]);
+}
+
+/// ADR-047 R3-13: D was cut off, not dead, and comes back while it is being forced
+/// out. Then nothing is given up: it leaves without a loss.
+#[test]
+#[ignore = "slow: 4-node Raft with a forced removal, 35 s"]
+fn a_voter_that_comes_back_in_time_is_not_forced_out() {
+    let mut cluster = Cluster::new(4);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let others: Vec<u64> = (1..=4).filter(|n| *n != leader).collect();
+    let (back, c) = (others[0], others[1]);
+    cluster.stop(back);
+    cluster.keeps_while_down(back, &intent(now_ms(), 2));
+    cluster.stop(c);
+    cluster.lose_intents(c);
+    cluster.start(c);
+
+    let shown = Missing {
+        unsure: [c].into(),
+        silent: [].into(),
+    };
+    assert_eq!(cluster.missing(back), shown);
+    let (store, rt) = (
+        cluster.up.remove(&leader).unwrap(),
+        cluster.rt.handle().clone(),
+    );
+    std::thread::scope(|s| {
+        let forced = s.spawn(|| rt.block_on(store.force_out(SHARD, back, &shown, &APPROVED)));
+        std::thread::sleep(Duration::from_secs(25));
+        assert!(!forced.is_finished());
+        cluster.start(back);
+        let forced = forced.join().unwrap();
+        assert!(matches!(forced, Err(NotForced::Answers)), "{forced:?}");
+    });
+    cluster.up.insert(leader, store);
+    assert_eq!(cluster.voters(), [1, 2, 3, 4]);
+    eventually("the removal without a loss", || {
+        let leader = &cluster.up[&cluster.leader()];
+        let removal = leader.seal_and_remove_member(SHARD, back);
+        cluster.rt.block_on(removal).is_ok()
+    });
+    assert_eq!(cluster.log(cluster.leader()), [1, 2]);
 }
 
 /// ADR-047 R3-13: node 3 hears nothing from the others, and they make a fourth

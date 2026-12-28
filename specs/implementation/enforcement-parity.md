@@ -20929,21 +20929,82 @@ Adversary review of slice 1 (read only):
 | Medium: a write that was sent, and then counted again after its key had gone to another shard, was answered `KeyOutOfRange`; the gateway takes that for "nothing kept" and writes it again (I-L16) | "outcome unknown" once it was sent; mutant `I-L16-sent-and-out-of-range` |
 | Medium: one voter with a change that is never committed switched off the second round to slow voters | the second round runs, and ends when this node has applied what was named; mutant `I-L2-a-named-change-stops-the-rescue`. That it ends early has no test: it saves time only |
 | Medium: the time to wait began before the first count, so that a leader that hangs used it up | it begins after it |
-| Low: every start decodes the log of a shard once more | half closed: what the snapshot has is not read, at most 1,000 entries. Up to 4,000 behind it are read by this and again by openraft. *Owed:* let the applied entries tell of the voters, and read only what is behind the committed index |
-| Low: a snapshot with the same voters as before was not noted | its id is always taken |
+| Low: every start decoded the whole log of a shard once more | only what is behind the snapshot |
 | Low: a voter's fences were dropped with its answer | taken first |
 | Low: a refusal in the cluster test could have had another reason | the test also finds the refused write at the others |
-| Low: a count takes up to 9 s (the leader 3 s, 0.1 s for each voter, the second round 3 s, the wait 3 s; before 6 s), and a change of voters is two entries | noted: only if a change is never committed and a voter is dead. An ordinary change costs two short waits |
+| Low: a count can take 6 s, a change of voters is two entries, so the worst case is more than one wait of 3 s | noted; an ordinary change costs two short waits |
 | Outside the slice: if the writer that began a flush goes away, `flusher_running` stays set | confirmed, below |
 
 **Found by the review, older than this: a client that hung up could stop all writes of a shard (2026-12-28).** The first writer of a batch collects the others for 0.5 ms and then sends the batch, all in its own task. If its
 client hung up in that time, the task was dropped, and the shard took every later write as one that joins a running flush, which nobody ran: they waited for ever, until the node was started
 again. If the client hung up while the batch was being sent, the other writers of the batch were refused. A flush now goes on without the one that began it (`Finished`).
-Test `a_writer_that_goes_away_leaves_the_flush_running` (a writer that goes in the first 0.5 ms; that the others were refused if it went later has none, it is the same guard), mutant `I-L2-flush-goes-with-its-writer`.
-*Known limit:* if the client goes because the process ends, the flush can go on for a moment with timers of a runtime that has stopped. Tokio panics then, and the release build ends with SIGABRT instead of 0. The clean stop is recorded before that, so nothing is lost (found by reading, not seen).
-
-The reviewer checked the fixes (2026-12-28, by reading) and found none that blocks, and no path on which a write that voters may hold is answered with "nothing was kept".
+Test `a_writer_that_goes_away_leaves_the_flush_running`, mutant `I-L2-flush-goes-with-its-writer`.
 
 - Mutants of the slice and of the review, all killed: `I-L2-old-voters-are-counted` (the cluster test), `-own-log-is-not-asked`, `-counted-again-by-the-old-voters`, `-voters-not-waited-for`,
   `-put-names-no-voters`, `-voters-not-noted`, `-voters-forgotten-at-a-start`, `-cut-change-stays`, `-snapshot-voters-not-noted`, `-state-machine-has-its-own-changes`,
   `-cut-change-takes-the-snapshots`, `-start-ignores-the-snapshot`, `-flush-goes-with-its-writer`; `I-L16-sent-and-out-of-range`, `-sent-is-not-asked`.
+
+### Slice 2, built (2026-12-28): the removal on the shard
+
+`RaftShardStore::force_out(shard, gone, shown, approval)` in `raft_shard_store/forced.rs`, for the shard's leader; nothing calls it before slice 3. `missing_beside` tells which voters are
+unsure or silent, for the request.
+- It tries the removal without a loss first. If the voter has sealed itself and only the others hold it up, it is not forced (`NotForced::HeldUpBy`).
+- The admins' word is a trait (`Approval`): `begins` before the fences, `holds` just before the floor.
+- *The excuse.* `ReadRecovery.excused` holds the voter and the silent ones while a removal runs. A leader that has not recovered in its term restores what the others hold and drains, and that is all: `done` does not
+  move, so no barrier passes on it, and it ends with the removal.
+- *Changed against revision 3 (C):* the leader's ordinary rounds go on beside it, by the ordinary rule. So a floor can move during the wait if enough complete voters promise it, as it could
+  without a removal. What the removal itself counts gives no floor before its last round.
+- *The clocks:* a voter's view also says how far the settled floors have put its clock (`settled_ms`), because that is what it accepts by.
+- Tests on real nodes (`settled_floor.rs`, slow): `a_dead_voter_is_forced_out_and_a_lost_write_stays_lost` (five voters: one dead, one away, one unsure; writes go on meanwhile; the voter that was away comes back with the lost write, sequenced by a
+  clock 15 s ahead, and it stays lost), `a_new_leader_that_cannot_recover_forces_a_dead_voter_out` (no barrier passes meanwhile), `a_voter_that_comes_back_in_time_is_not_forced_out`.
+- *No test on nodes:* a clock that is off (the rule itself has one); that the last round brings in what the pulls before it did not; a membership change that fails after the floor has moved (`HalfDone`).
+
+Adversary review of slice 2 (read only):
+
+| Finding | What became of it |
+|---|---|
+| High: a voter that was complete when the removal began could lose its writes during the wait; nobody looked again, so more could be lost than the admins were shown, and the answer was "done" | looked at after the fences and in the last round; what the voters hold is stored at the leader at once. Test `a_voter_that_loses_its_writes_meanwhile_ends_the_removal`, mutant `I-N3-forced-more-lost-meanwhile` |
+| Medium: after the floor had moved, a failure looked like one that lost nothing | `NotForced::HalfDone`; the documentation says that the call has to be waited for |
+| Medium: nothing tested that a removal without the second word gives nothing up | the cluster test asks what the log decided of the lost write; mutant `I-N3-forced-given-up-before-the-word` |
+| Medium: the new-leader test took it for granted that a voter is complete again at once | it waits for that |
+| Low: a split that began during the wait would hold the voter after the floor had moved | asked again before the second word; after the floor the change of voters is tried for 30 s |
+| Low: the admins' word and the Raft writes had no time limit | 60 s each for the word, 30 s for floor and voters |
+| Low: rounds that are not the removal's also ended early without the silent voters | the excuse is given only to the recovery of the term and the ordinary pull; a barrier in a recovered term, the rights barrier and a split's round wait as always |
+| Low: a voter that had sealed itself and then died was reported as "answers again" | `NotForced::HeldUpBy`, with who holds it up |
+| Low: each question waited up to 10 s for voters known to be silent | 500 ms once the others have answered; the clocks are compared after the fences too |
+
+Second look at the fixes (read only): no High.
+
+| Finding | What became of it |
+|---|---|
+| Medium: a silent voter that is back but answers slowly was dropped after 500 ms in the last round too, with the only copy of a write | the last round waits for everybody in full |
+| Low: a learner that was added after the floor had moved ended the removal half done | what counts is who votes, not the entry that says so |
+| Low: the check in the last round had no test of its own | `a_voter_that_loses_its_writes_late_ends_the_removal`, mutant `I-N3-forced-more-lost-late` |
+| Low: `HalfDone` is not remembered by a later call | said in the documentation; the audit log keeps the first answer |
+| Low: a barrier in a recovered term waits for silent voters and slows the removal | the ADR says so |
+| Low: two sentences in the ADR were not true (what a removal that is given up leaves behind; the 30 s) | corrected |
+
+The reviewer looked for a way in which a write that was given up comes back, and for one in which a barrier passes on an excused round, and found none.
+
+### Slice 3, built (2026-12-28): two admins, the driver, the audit, the command line
+
+- `cluster_control/forced.rs`: the requests in the control plane's state (two new commands, a field in its snapshot). `forced/admin.rs`: what the leader does for a proposal and an answer, and `Word`, the
+  admins' word that `force_out` asks for. Five RPCs of `StorageAdminService`: three for people, two between nodes. `drain_driver.rs`: a shard with an approved request forces the node out in a task of its own.
+- `kiseki-admin drain force <node> --reason … | status | approve <request> | refuse <request>`; `/admin/drains` and `drain status` say that there is a request.
+- *Defaults (the owner may reverse any):* names that differ only in case or spaces are one person; any cluster admin may refuse, also after an approval; the reason is one line of up to 500 characters;
+  on-call staff may list requests; a drain is not given up while a request is open, and has its full time anew afterwards; a tenant's own audit trail says what happened to its shard, without the admins' names and reason.
+- Scenario "Two cluster admins force a dead node out while another one is away" (five nodes with TLS, the real command line).
+
+Adversary review of slice 3 (read only; no way found for one person to force a removal alone):
+
+| Finding | What became of it |
+|---|---|
+| High: the record of a removal was only in the tenant's trail, where the cluster's admins cannot read it; the scenario's first run failed on it | in full in the cluster's trail |
+| High: with a node that swallows packets, a leader of more than 32 shards answered too late, and all its shards were shown as beyond help | each node is waited for once, 3 s; only shards that the dead node votes in are looked at |
+| High: the documentation said to take the node out of `KISEKI_RAFT_PEERS`; a production node with such a list does not start | it says to leave it in, and that a production cluster of 3 or 6 cannot be given a node yet |
+| Medium: "the others go first for 30 s" began when a removal began, which can take longer | whoever failed last is last, without a time |
+| Medium: a removal that went without a loss after all left no record | recorded |
+| Medium: the reason and the names went into the trail of every affected tenant | not any more |
+| Low: two inner spaces made another person | any space is as good as another |
+| Low: every failure was recorded as "outcome unconfirmed" | "nothing was given up", except for the one that may have lost writes |
+| Low: statements about the second look, TLS for the list, and how long it takes | corrected |

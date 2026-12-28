@@ -4819,7 +4819,7 @@ async fn given_3_node_snapshots(w: &mut KisekiWorld) {
 }
 
 /// The bootstrap shard, which holds the bucket `default`.
-async fn default_shard_status(w: &KisekiWorld, id: u64) -> serde_json::Value {
+pub(super) async fn default_shard_status(w: &KisekiWorld, id: u64) -> serde_json::Value {
     shard_status(w, id, &uuid::Uuid::from_u128(1).to_string()).await
 }
 

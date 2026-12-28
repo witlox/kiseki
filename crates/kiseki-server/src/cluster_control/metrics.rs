@@ -73,6 +73,10 @@ pub mod op {
     pub const SET_TENANT_PROVIDERS: &str = "set_tenant_providers";
     /// `SetTenantServices` (ADR-059).
     pub const SET_TENANT_SERVICES: &str = "set_tenant_services";
+    /// `ProposeForcedRemoval` (ADR-047 R3-13).
+    pub const PROPOSE_FORCED_REMOVAL: &str = "propose_forced_removal";
+    /// `AnswerForcedRemoval` (ADR-047 R3-13).
+    pub const ANSWER_FORCED_REMOVAL: &str = "answer_forced_removal";
     /// `MakeNamespace` (ADR-059).
     pub const MAKE_NAMESPACE: &str = "make_namespace";
     /// `SetReadStaleness` (I-CS2).
@@ -248,6 +252,8 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetTenantRights { .. } => op::SET_TENANT_RIGHTS,
             super::ControlCommand::SetTenantProviders { .. } => op::SET_TENANT_PROVIDERS,
             super::ControlCommand::SetTenantServices { .. } => op::SET_TENANT_SERVICES,
+            super::ControlCommand::ProposeForcedRemoval { .. } => op::PROPOSE_FORCED_REMOVAL,
+            super::ControlCommand::AnswerForcedRemoval { .. } => op::ANSWER_FORCED_REMOVAL,
             super::ControlCommand::PrepareSplit { .. } => op::PREPARE_SPLIT,
             super::ControlCommand::AbandonSplit { .. } => op::ABANDON_SPLIT,
         }

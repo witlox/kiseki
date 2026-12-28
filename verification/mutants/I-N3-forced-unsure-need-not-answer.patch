@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -135,7 +135,7 @@
+     #[must_use]
+     pub fn is_within(&self, shown: &Self) -> bool {
+         let named = |n: &u64| shown.unsure.contains(n) || shown.silent.contains(n);
+-        self.silent.is_subset(&shown.silent) && self.unsure.iter().all(named)
++        self.silent.iter().all(named) && self.unsure.iter().all(named)
+     }
+ }
+ 

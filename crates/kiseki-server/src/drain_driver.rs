@@ -37,7 +37,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cluster_control::forced::admin::Word;
+use crate::cluster_control::forced::ForcedRemoval;
 use crate::cluster_control::splits::PreparedSplit;
+use kiseki_common::ids::ShardId;
 use kiseki_control::node_drain_kernel::can_promote_caught_up_learner;
 use kiseki_log::raft::MembershipView;
 use kiseki_log::raft_shard_store::RaftShardStore;
@@ -76,6 +79,19 @@ pub(crate) struct Loss {
     pub(crate) lost: BTreeSet<u64>,
     /// How many voters the shard is to have.
     pub(crate) placed: usize,
+    /// Members whose turn to be removed comes after the others', the first of them first:
+    /// their removal has failed, or another one has two admins' word (ADR-047 R3-13).
+    pub(crate) later: Vec<u64>,
+}
+
+impl Loss {
+    /// Which of `leaving` goes next.
+    fn next<'a>(&self, leaving: impl Iterator<Item = &'a u64>) -> Option<u64> {
+        let leaving: Vec<u64> = leaving.copied().collect();
+        let first = leaving.iter().find(|n| !self.later.contains(n));
+        let failed_first = || self.later.iter().find(|n| leaving.contains(n));
+        first.or_else(failed_first).copied()
+    }
 }
 
 /// How long one shard may hold up the others with a change that does not get
@@ -92,14 +108,14 @@ pub(crate) fn plan(
     if view.leader != Some(view.local) {
         return DrainStep::Idle;
     }
-    if let Some(gone) = view.learners.intersection(&loss.lost).next() {
-        return DrainStep::Remove(*gone);
+    if let Some(gone) = loss.next(view.learners.intersection(&loss.lost)) {
+        return DrainStep::Remove(gone);
     }
-    if let Some(gone) = view.voters.intersection(&loss.lost).next() {
+    if let Some(gone) = loss.next(view.voters.intersection(&loss.lost)) {
         // Without a majority that lost nothing no change can be committed.
         let sound = view.voters.difference(&loss.lost).count();
         return if sound * 2 > view.voters.len() {
-            DrainStep::Remove(*gone)
+            DrainStep::Remove(gone)
         } else {
             DrainStep::Idle
         };
@@ -127,21 +143,17 @@ pub(crate) fn plan(
         .collect();
     if draining_voters.is_empty() {
         // Voter slots are clear; drop any draining learner.
-        return view
-            .learners
-            .iter()
-            .copied()
-            .find(|l| draining.contains(l))
-            .map_or_else(
-                || {
-                    if healthy.len() < loss.placed {
-                        promote()
-                    } else {
-                        DrainStep::Idle
-                    }
-                },
-                DrainStep::Remove,
-            );
+        let leaving = view.learners.iter().filter(|l| draining.contains(l));
+        return loss.next(leaving).map_or_else(
+            || {
+                if healthy.len() < loss.placed {
+                    promote()
+                } else {
+                    DrainStep::Idle
+                }
+            },
+            DrainStep::Remove,
+        );
     }
     if draining.contains(&view.local) {
         return healthy
@@ -154,7 +166,8 @@ pub(crate) fn plan(
         u64::try_from(healthy.len()).unwrap_or(u64::MAX),
         u64::try_from(rf).unwrap_or(u64::MAX),
     ) {
-        return DrainStep::Remove(draining_voters[0]);
+        let next = loss.next(draining_voters.iter());
+        return next.map_or(DrainStep::Idle, DrainStep::Remove);
     }
     promote()
 }
@@ -222,6 +235,106 @@ fn control_heir(
         .map(|(v, _, _)| v)
 }
 
+/// Forced removals that run beside each other on one node: each takes most of a minute.
+const FORCED_AT_ONCE: usize = 16;
+
+/// What is under way in one shard, and whose removal has failed.
+#[derive(Default)]
+struct Turns {
+    /// Whoever failed last is last, and so nobody waits for one that never gets out.
+    failed: Vec<u64>,
+    forced: Option<(u64, tokio::task::JoinHandle<()>)>,
+}
+
+impl Turns {
+    fn failed(&mut self, node: u64) {
+        self.failed.retain(|n| *n != node);
+        self.failed.push(node);
+    }
+
+    /// Whether a forced removal is under way.
+    fn forcing(&self) -> bool {
+        let task = self.forced.as_ref();
+        task.is_some_and(|(_, task)| !task.is_finished())
+    }
+
+    /// Those whose removal has failed, now that the shard has these `members`.
+    fn later(&mut self, members: impl Fn(&u64) -> bool) -> Vec<u64> {
+        // It ends when it ends: a removal that takes long has not had its turn for less.
+        if let Some((node, _)) = self.forced.take_if(|(_, task)| task.is_finished()) {
+            self.failed(node);
+        }
+        self.failed.retain(members);
+        self.failed.clone()
+    }
+}
+
+/// A node that is to be forced out of `shard` goes before the others that leave it: it
+/// has two admins' word for an hour (ADR-047 R3-13).
+fn first_the_forced(
+    mut loss: Loss,
+    requests: &[ForcedRemoval],
+    shard: ShardId,
+    view: &MembershipView,
+    draining: &BTreeSet<u64>,
+) -> Loss {
+    let asked = requests
+        .iter()
+        .filter(|r| r.request.shards.contains_key(&shard.0));
+    let forced: BTreeSet<u64> = asked.map(|r| r.request.node.0).collect();
+    let mut waits = view.voters.intersection(&forced);
+    if waits.any(|n| !loss.later.contains(n)) {
+        let others = draining.difference(&forced);
+        let others = others.filter(|n| !loss.later.contains(n)).copied();
+        let others: Vec<u64> = others.collect();
+        loss.later.extend(others);
+    }
+    loss
+}
+
+/// What the driver needs for a forced removal (ADR-047 R3-13).
+pub(crate) struct ForcedRemovals {
+    pub(crate) control: Arc<crate::cluster_control::OpenRaftControlStore>,
+    pub(crate) registry: Arc<crate::cluster_control::hold_registry::ControlRaftRegistry>,
+    pub(crate) admin: Arc<crate::cluster_control::forced::admin::ForcedAdmin>,
+    pub(crate) audit: Arc<dyn kiseki_audit::AuditOps + Send + Sync>,
+    pub(crate) node_id: u64,
+}
+
+impl ForcedRemovals {
+    /// The approved requests that hold, by this node's copy and clock. Each is confirmed
+    /// again before anything is done.
+    async fn approved(&self) -> Vec<ForcedRemoval> {
+        let mut all = self.control.state().forced_removals().await;
+        let now = kiseki_control::iam::wall_clock_ms();
+        all.retain(|r| r.approved.is_some() && r.holds_at(now));
+        all
+    }
+
+    /// Force the node of `removal` out of `shard`.
+    fn force(
+        &self,
+        store: Arc<RaftShardStore>,
+        shard: ShardId,
+        removal: ForcedRemoval,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let node = removal.request.node.0;
+        let (registry, admin) = (Arc::clone(&self.registry), Arc::clone(&self.admin));
+        let (audit, recorder) = (Arc::clone(&self.audit), self.node_id);
+        async move {
+            use kiseki_log::traits::LogOps;
+            let tenant = store.shard_health(shard).await.ok().map(|s| s.tenant_id);
+            let word = Word::new(registry, admin, audit, recorder, removal, shard, tenant);
+            let Some(shown) = word.shown() else { return };
+            let forced = store.force_out(shard, node, &shown, &word).await;
+            if let Err(e) = &forced {
+                tracing::warn!(shard_id = %shard.0, node, error = %e, "forced removal failed");
+            }
+            word.ended(&forced).await;
+        }
+    }
+}
+
 /// Run the driver on `store`'s runtime until the process exits.
 ///
 /// The voters of a shard that is to take another one's keys stay until it has
@@ -229,13 +342,24 @@ fn control_heir(
 pub(crate) fn spawn(
     store: Arc<RaftShardStore>,
     control: Option<Arc<crate::cluster_control::OpenRaftControlStore>>,
+    forced: Option<ForcedRemovals>,
 ) {
     let handle = store.raft_runtime_handle();
     handle.spawn(async move {
+        let mut turns: HashMap<ShardId, Turns> = HashMap::new();
         loop {
             tokio::time::sleep(DRAIN_TICK).await;
             let draining = store.draining_nodes();
-            for shard in store.shard_ids() {
+            let requests = match &forced {
+                Some(forced) if !draining.is_empty() => forced.approved().await,
+                _ => Vec::new(),
+            };
+            let shards = store.shard_ids();
+            turns.retain(|shard, _| shards.contains(shard));
+            for shard in shards {
+                if turns.get(&shard).is_some_and(Turns::forcing) {
+                    continue;
+                }
                 let Some(view) = store.membership_view(shard) else {
                     continue;
                 };
@@ -251,7 +375,11 @@ pub(crate) fn spawn(
                 let loss = Loss {
                     lost: store.lost_members(shard),
                     placed: store.placed_voters(shard).min(keep),
+                    later: turns.get_mut(&shard).map_or_else(Vec::new, |turns| {
+                        turns.later(|n| view.voters.contains(n) || view.learners.contains(n))
+                    }),
                 };
+                let loss = first_the_forced(loss, &requests, shard, &view, &draining);
                 let mut step = hold_removal(plan(&view, &draining, &loss, keep), min_acks);
                 if matches!(step, DrainStep::Promote(_) | DrainStep::Remove(_)) {
                     if let Some(control) = &control {
@@ -270,6 +398,20 @@ pub(crate) fn spawn(
                             "drain step waits: too few members would hold the shard's base");
                     }
                 }
+                if let (DrainStep::Remove(node), Some(forced)) = (step, &forced) {
+                    let asked = requests.iter().find(|r| r.request.node.0 == node);
+                    let asked = asked.filter(|r| r.request.shards.contains_key(&shard.0));
+                    if let Some(asked) = asked.filter(|_| view.voters.contains(&node)) {
+                        let running = turns.values().filter(|t| t.forcing()).count();
+                        if running < FORCED_AT_ONCE {
+                            let force = forced.force(Arc::clone(&store), shard, asked.clone());
+                            // If it fails, it is tried again after the others.
+                            let turns = turns.entry(shard).or_default();
+                            turns.forced = Some((node, tokio::spawn(force)));
+                        }
+                        continue;
+                    }
+                }
                 let res = match step {
                     DrainStep::Idle => continue,
                     DrainStep::TransferLeader(to) => store.transfer_leader(shard, to).await,
@@ -282,6 +424,9 @@ pub(crate) fn spawn(
                     Ok(()) => tracing::info!(shard_id = %shard.0, ?step, "drain step applied"),
                     Err(e) => {
                         tracing::warn!(shard_id = %shard.0, ?step, error = %e, "drain step failed");
+                        if let DrainStep::Remove(node) = step {
+                            turns.entry(shard).or_default().failed(node);
+                        }
                     }
                 }
             }
@@ -613,6 +758,20 @@ fn drain_timeout() -> Duration {
         .map_or(Duration::from_secs(30 * 60), Duration::from_secs)
 }
 
+/// When this node, as the leader of the control plane, first saw each drain.
+type FirstSeen = HashMap<u64, std::time::Instant>;
+
+/// How long `node` has drained. While two admins are `asked` to force it out, the time
+/// does not run, and begins anew after that (ADR-047 R3-13).
+fn drains_for(first_seen: &mut FirstSeen, node: u64, asked: bool) -> Duration {
+    let now = std::time::Instant::now();
+    let since = first_seen.entry(node).or_insert(now);
+    if asked {
+        *since = now;
+    }
+    since.elapsed()
+}
+
 /// Run the evictor: on the control-plane leader, propose `SetNodeEvicted`
 /// for each draining node no shard holds any more. Every node hosts every
 /// shard (D28g stage 1), so the leader's local views cover them all.
@@ -627,8 +786,7 @@ pub(crate) fn spawn_evictor(
         // When this leader first saw each drain. Local, not replicated: a
         // new control leader restarts the clock, which only lengthens the
         // bound.
-        let mut first_seen: std::collections::HashMap<u64, std::time::Instant> =
-            std::collections::HashMap::new();
+        let mut first_seen = FirstSeen::new();
         loop {
             tokio::time::sleep(DRAIN_TICK).await;
             let m = {
@@ -658,6 +816,10 @@ pub(crate) fn spawn_evictor(
                 continue;
             }
             let evicted = state.evicted_nodes().await;
+            let asked = state.forced_removals().await;
+            let now = kiseki_control::iam::wall_clock_ms();
+            let asked = asked.into_iter().filter(|r| r.holds_at(now));
+            let asked: BTreeSet<_> = asked.map(|r| r.request.node).collect();
             let slots = Slots::read(&store, &state).await;
             let draining = state.draining_nodes().await;
             first_seen.retain(|n, _| draining.contains(&kiseki_common::ids::NodeId(*n)));
@@ -665,13 +827,11 @@ pub(crate) fn spawn_evictor(
                 if evicted.contains(&node) {
                     continue;
                 }
-                let since = *first_seen
-                    .entry(node.0)
-                    .or_insert_with(std::time::Instant::now);
+                let drains_for = drains_for(&mut first_seen, node.0, asked.contains(&node));
                 // D28k (`I-N5`): no slot and no live chunk placement.
                 let rows = chunk_rows_by_shard(&store).await;
                 let done = drain_complete(node.0, &slots, &rows);
-                let action = evictor_action(done, since.elapsed(), timeout);
+                let action = evictor_action(done, drains_for, timeout);
                 let cmd = match action {
                     EvictorAction::Wait => continue,
                     EvictorAction::Evict => {
@@ -823,6 +983,7 @@ mod tests {
         let loss = |lost: &[u64]| Loss {
             lost: set(lost),
             placed: 3,
+            ..Loss::default()
         };
         let all = view(1, &[1, 2, 3], &[], &[(2, 10), (3, 10)]);
         assert_eq!(plan(&all, &none, &loss(&[]), 3), DrainStep::Idle);
@@ -842,6 +1003,87 @@ mod tests {
         assert_eq!(plan(&follower, &none, &loss(&[3]), 3), DrainStep::Idle);
     }
 
+    /// ADR-047 R3-13: a drain is not given up while two admins decide about it.
+    #[test]
+    fn a_drain_waits_for_two_admins() {
+        let hour = Duration::from_secs(3600);
+        let long_ago = std::time::Instant::now().checked_sub(hour).unwrap();
+        let mut seen = FirstSeen::from([(5, long_ago)]);
+        assert!(drains_for(&mut seen, 5, false) >= hour);
+        assert!(drains_for(&mut seen, 5, true) < Duration::from_secs(60));
+        let after = drains_for(&mut seen, 5, false);
+        assert!(after < Duration::from_secs(60), "it has its time again");
+    }
+
+    /// ADR-047 R3-13: a removal that fails does not keep the next one waiting, and a
+    /// node that two admins force out goes first.
+    #[test]
+    fn a_failed_removal_lets_the_others_go_first() {
+        let all = view(1, &[1, 2, 3, 4, 5], &[], &[(2, 10), (3, 10)]);
+        let later = |nodes: &[u64]| Loss {
+            later: nodes.to_vec(),
+            ..Loss::default()
+        };
+        let leaving = set(&[4, 5]);
+        let step = |loss: &Loss| plan(&all, &leaving, loss, 3);
+        assert_eq!(step(&later(&[])), DrainStep::Remove(4));
+        assert_eq!(step(&later(&[4])), DrainStep::Remove(5));
+        assert_eq!(step(&later(&[4, 5])), DrainStep::Remove(4), "again");
+        assert_eq!(step(&later(&[5, 4])), DrainStep::Remove(5), "in turn");
+        let mut turns = Turns::default();
+        for failed in [4, 5, 4, 9] {
+            turns.failed(failed);
+        }
+        assert_eq!(turns.later(|n| *n != 9), [5, 4], "9 is out");
+        let lost = Loss {
+            lost: set(&[4, 5]),
+            ..later(&[4])
+        };
+        assert_eq!(plan(&all, &set(&[]), &lost, 3), DrainStep::Remove(5));
+
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let request = |shards: &[u128]| ForcedRemoval {
+            number: 7,
+            request: crate::cluster_control::forced::ForcedRequest {
+                node: kiseki_common::ids::NodeId(5),
+                reason: String::new(),
+                proposer: String::new(),
+                at_ms: 0,
+                shards: shards
+                    .iter()
+                    .map(|n| {
+                        (
+                            uuid::Uuid::from_u128(*n),
+                            crate::cluster_control::forced::Shown::default(),
+                        )
+                    })
+                    .collect(),
+                beyond_help: BTreeSet::new(),
+            },
+            approved: None,
+        };
+        let first = |loss: Loss, shards: &[u128]| {
+            step(&first_the_forced(
+                loss,
+                &[request(shards)],
+                shard,
+                &all,
+                &leaving,
+            ))
+        };
+        assert_eq!(first(later(&[]), &[1]), DrainStep::Remove(5));
+        assert_eq!(
+            first(later(&[]), &[2]),
+            DrainStep::Remove(4),
+            "not this shard"
+        );
+        assert_eq!(
+            first(later(&[5]), &[1]),
+            DrainStep::Remove(4),
+            "it has just failed"
+        );
+    }
+
     /// With half of the voters gone no change can be committed, and what the
     /// others hold is not known to be all: that is for the operator.
     #[test]
@@ -850,6 +1092,7 @@ mod tests {
             let lost = Loss {
                 lost: set(lost),
                 placed: 3,
+                ..Loss::default()
             };
             let step = plan(&view(1, voters, &[], &[]), &set(&[]), &lost, 3);
             assert_eq!(step, DrainStep::Idle, "{voters:?}");
@@ -864,6 +1107,7 @@ mod tests {
         let lost = Loss {
             lost: set(&[3]),
             placed: 3,
+            ..Loss::default()
         };
         let step = |holders: &[u64]| plan_keeping_base(&all, &set(&[]), &lost, 3, &set(holders));
         assert_eq!(step(&[1, 2]), DrainStep::Remove(3));

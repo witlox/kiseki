@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced.rs
++++ b/crates/kiseki-server/src/cluster_control/forced.rs
+@@ -178,7 +178,7 @@
+         let name = name.trim();
+         let name = name.strip_prefix("CN=").unwrap_or(name);
+         let words: Vec<_> = name.split_whitespace().collect();
+-        words.join(" ").to_lowercase()
++        name.trim().to_lowercase()
+     };
+     plain(a) == plain(b)
+ }

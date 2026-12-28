@@ -1229,6 +1229,9 @@ impl OpenRaftControlStore {
             | ControlCommand::SetTenantRights { .. }
             | ControlCommand::SetTenantProviders { .. }
             | ControlCommand::SetTenantServices { .. }
+            // The drain driver asks the state machine at every tick.
+            | ControlCommand::ProposeForcedRemoval { .. }
+            | ControlCommand::AnswerForcedRemoval { .. }
             // The gateway asks the state machine at every read (I-K9).
             | ControlCommand::RecordTenantTags { .. }
             | ControlCommand::SetReadStaleness { .. } => {}

@@ -488,3 +488,19 @@ that call, and only the control plane's leader can judge it in the state that it
 - The answer says "not allowed" in a field of its own, apart from the refusal of the call.
 
 The surface is 30 RPCs.
+
+### Amendment (2026-12-28): the forced removal of a dead node
+
+ADR-047 R3-13 lets two cluster admins force a dead node out although other voters are missing.
+
+- `ProposeForcedRemoval` and `AnswerForcedRemoval` are a cluster admin's (`OU=admin`), and take the
+  person from the certificate. They are refused without TLS in every profile, and by every node but
+  the control plane's leader, which the refusal names. No node can pass them on for somebody, so
+  their commands are not among those that `SubmitControlCommand` takes.
+- `ListForcedRemovals` is a read, for on-call staff too.
+- `MissingVoters` and `ForcedRemovalHolds` are between nodes. The guard admits fabric node
+  certificates only, and production refuses a plaintext call. The first says which voters of the
+  shards that this node leads would be missing beside a node; the second, asked of the leader,
+  whether an approved request still holds. Neither changes anything.
+
+The surface is 35 RPCs.

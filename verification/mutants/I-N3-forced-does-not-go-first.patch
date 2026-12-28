@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -287,7 +287,6 @@
+         let others = draining.difference(&forced);
+         let others = others.filter(|n| !loss.later.contains(n)).copied();
+         let others: Vec<u64> = others.collect();
+-        loss.later.extend(others);
+     }
+     loss
+ }

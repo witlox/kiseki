@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft_shard_store/forced.rs
++++ b/crates/kiseki-log/src/raft_shard_store/forced.rs
+@@ -170,7 +170,6 @@
+         if let Some(addr) = self.peers.get(&gone) {
+             if let Ok(view) = crate::intent_sync::seal_and_gather(addr, shard_id, None).await {
+                 recovery.keep_view(gone, view);
+-                return Err(NotForced::Answers);
+             }
+         }
+         // A split or merge may have begun meanwhile: it would hold the voter here.

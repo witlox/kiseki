@@ -207,6 +207,25 @@ pub enum ControlAuditAction {
         /// What is done.
         what: ProviderChange,
     },
+    /// `ProposeForcedRemoval` (ADR-047 R3-13): a node is to be forced out although
+    /// other voters are missing.
+    ProposeForcedRemoval {
+        /// The node.
+        node: kiseki_common::ids::NodeId,
+        /// Why.
+        reason: String,
+        /// How many shards it is forced out of.
+        shards: usize,
+    },
+    /// `AnswerForcedRemoval`: another admin's answer.
+    AnswerForcedRemoval {
+        /// The request.
+        number: u64,
+        /// The node.
+        node: kiseki_common::ids::NodeId,
+        /// Yes or no.
+        approve: bool,
+    },
     /// `RegisterPeer` (a policy change: where data may be replicated).
     RegisterPeer {
         /// The peer site.

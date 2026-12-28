@@ -103,6 +103,16 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "of_record(req.actor)": 1,
         "of_record(req.description)": 1,
     },
+    # A forced removal: node numbers, what the log answered, and the reason that the
+    # cluster's admin typed for the record. The admins are cluster admins, by certificate.
+    "crates/kiseki-server/src/cluster_control/forced/admin.rs": {
+        "Named(&request.proposer)": 1,
+        'Named(yes.map_or("nobody",|a|&a.admin))': 1,
+        "Reported(e)": 2,
+        "Reported(nodes(&missing.silent))": 1,
+        "Reported(nodes(&missing.unsure))": 1,
+        "Typed(&request.reason)": 1,
+    },
     "crates/kiseki-server/src/control_audit.rs": {
         "Named(&h.hold_id)": 1,
         # Who changed a policy over S3: sealed under the tenant's key (I-Acc8).
@@ -129,7 +139,7 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Reported(why)": 1,
         "Typed(&h.reason)": 1,
         "Typed(endpoint)": 1,
-        "Typed(reason)": 1,
+        "Typed(reason)": 2,
         "Typed(requester)": 1,
         "Typed(site)": 1,
     },

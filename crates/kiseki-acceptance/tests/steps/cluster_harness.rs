@@ -644,6 +644,11 @@ impl ClusterHarness {
         self.wait_for_data_path(Duration::from_secs(30)).await
     }
 
+    /// As [`Self::restart_node`], while another node stays dead: it waits for this node only.
+    pub async fn restart_node_beside_a_dead_one(&mut self, id: u64) -> Result<(), String> {
+        self.restart_node_inner(id).await
+    }
+
     /// Kill node `id`, delete its composition store
     /// (`<data_dir>/metadata/compositions`, the default `CompositionMeta`
     /// tier; the harness sets no tier pointer) and restart it. Everything

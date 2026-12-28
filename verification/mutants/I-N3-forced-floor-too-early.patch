@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store/forced.rs
++++ b/crates/kiseki-log/src/raft_shard_store/forced.rs
+@@ -319,7 +319,7 @@
+         };
+         self.no_more_missing(&views, shown)?;
+         clocks_agree(&views)?;
+-        let over = all_over_by(&views);
++        let over = all_over_by(&views).min(0);
+         let mut clocks = clocks(&views);
+         // At once: until the end, whoever has it could lose it.
+         restore(self.intents, &unsettled(views, self.store).await)?;

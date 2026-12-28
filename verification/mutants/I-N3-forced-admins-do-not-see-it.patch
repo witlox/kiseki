@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced/admin.rs
++++ b/crates/kiseki-server/src/cluster_control/forced/admin.rs
+@@ -483,7 +483,7 @@
+             plain
+         ];
+         let tenants = self.tenant.map(|tenant| (Some(tenant), tenants));
+-        for (tenant, line) in [(None, whole)].into_iter().chain(tenants) {
++        for (tenant, line) in [(self.tenant, whole)].into_iter().chain(tenants) {
+             let mut event =
+                 crate::drain_driver::node_lifecycle_event(self.recorder, "control-plane", line);
+             event.tenant_id = tenant;

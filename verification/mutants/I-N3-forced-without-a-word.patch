@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store/forced.rs
++++ b/crates/kiseki-log/src/raft_shard_store/forced.rs
+@@ -158,7 +158,7 @@
+         }
+         clocks_agree(&views)?;
+         let word = tokio::time::timeout(WORD_MAX, approval.begins(&missing));
+-        if !matches!(word.await, Ok(true)) {
++        if !matches!(word.await, Ok(_)) {
+             return Err(NotForced::NotApproved);
+         }
+         let _excuse = recovery.excuse(missing.silent.iter().copied().chain([gone]).collect());

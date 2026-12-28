@@ -1,11 +1,11 @@
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -3981,7 +3981,7 @@
+@@ -4077,7 +4077,7 @@
                      let (gatherer, intents) = (Arc::clone(&gatherer), Arc::clone(&prune_store));
                      let (local, recovery) = (rounds.local, Arc::clone(&read_recovery));
                      pull_for_split = for_split;
 -                    let enough = for_split.then_some(min_acks);
 +                    let enough = (false && for_split).then_some(min_acks);
+                     let excused = excused.clone().filter(|_| !for_split);
                      pull = Some(tokio::spawn(async move {
-                         gather_views(&*gatherer, local, &*intents, &recovery, enough, None, begin)
-                             .await
+                         let excused = excused.as_ref();
