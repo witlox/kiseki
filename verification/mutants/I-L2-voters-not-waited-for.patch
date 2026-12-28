@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_fan_coalescer.rs
++++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
+@@ -510,7 +510,7 @@
+ async fn known_voters(cfg: &CoalescerConfig, newer: LogIdOf<C>) -> Quorum {
+     loop {
+         let now = (cfg.resolver)().await;
+-        if now.applied >= Some(newer) {
++        if now.applied >= Some(newer) || now.voters == 1 {
+             return now;
+         }
+         tokio::time::sleep(VOTERS_POLL).await;

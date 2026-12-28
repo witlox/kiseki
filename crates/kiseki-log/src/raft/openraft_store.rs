@@ -14,10 +14,12 @@ use std::sync::Arc;
 
 use kiseki_common::ids::{OrgId, SequenceNumber, ShardId};
 use kiseki_common::inline_store::derive_inline_key;
+use kiseki_raft::snapshot_file::load_meta;
 use kiseki_raft::{
     Beginner, DiskId, FjallRaftLogStore, KisekiNode, KisekiRaftConfig, MemLogStore,
-    StubNetworkFactory, TcpNetworkFactory,
+    StubNetworkFactory, TcpNetworkFactory, VoterChanges,
 };
+use openraft::alias::LogIdOf;
 use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::Raft;
 
@@ -55,6 +57,8 @@ pub(crate) struct SettledHere {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Terms {
     pub voters: Voters,
+    /// The last entry that this node has applied.
+    pub applied: Option<LogIdOf<C>>,
     /// The disk that the applied membership names for this node.
     pub own_disk: Option<DiskId>,
     pub floor: Option<PerspectiveSeq>,
@@ -107,6 +111,7 @@ pub struct OpenRaftLogStore {
     inline_rate: std::sync::Mutex<InlineRateMeter>,
     /// I-SF5: whether bytes of small objects may be missing here.
     pub(crate) payload_mark: Option<Arc<crate::payloads::PayloadMark>>,
+    voter_changes: VoterChanges<C>,
 }
 
 /// The path of the shard's snapshot, and its payload mark (I-SF5).
@@ -205,6 +210,48 @@ const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// How often either looks.
 const SPLIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// The shard's Raft log at `log_path`.
+fn open_log(
+    log_path: &std::path::Path,
+    shard_id: ShardId,
+) -> Result<FjallRaftLogStore<C>, LogError> {
+    // #151 (W6) — opt-in fsync coalescing. Off by default;
+    // operators enable per-deployment by setting both
+    // env vars. The window is a duration in microseconds
+    // that a fsync request waits for stragglers; the batch
+    // is the max waiters per merged fsync. See the
+    // `kiseki_raft::fsync_coalescer` module docs for the
+    // tuning trade-off (low values approximate the legacy
+    // per-AE-round fsync; high values amortise the fsync
+    // tax across more entries at the cost of a small
+    // floor under low load).
+    let fsync_window_us: Option<u64> = std::env::var("KISEKI_RAFT_FSYNC_WINDOW_US")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let fsync_max_batch: Option<usize> = std::env::var("KISEKI_RAFT_FSYNC_BATCH")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    match (fsync_window_us, fsync_max_batch) {
+        (Some(w), Some(b)) if w > 0 && b > 0 => {
+            tracing::info!(
+                shard_id = %shard_id.0,
+                window_us = w,
+                max_batch = b,
+                "FjallRaftLogStore: fsync coalescing ON (#151 / W6)",
+            );
+            FjallRaftLogStore::<C>::open_with_fsync_coalescing(log_path, w, b).map_err(|e| {
+                LogError::StoreConstruction(format!(
+                    "fjall open (coalesced) at {}: {e}",
+                    log_path.display()
+                ))
+            })
+        }
+        _ => FjallRaftLogStore::<C>::open(log_path).map_err(|e| {
+            LogError::StoreConstruction(format!("fjall open at {}: {e}", log_path.display()))
+        }),
+    }
+}
+
 impl OpenRaftLogStore {
     /// Create a Raft log store for a shard. **Does not call
     /// `initialize()`** — handle construction is always non-blocking.
@@ -268,53 +315,20 @@ impl OpenRaftLogStore {
         // instead of the prior opaque `Unavailable`. Each call site
         // tags its phase so the message reads e.g.
         // "fjall open at /data/raft/shard-…: <fjall::Error>".
-        let raft = if let Some(dir) = data_dir {
+        let (raft, voter_changes) = if let Some(dir) = data_dir {
             let raft_dir = dir.join("raft");
             std::fs::create_dir_all(&raft_dir).map_err(|e| {
                 LogError::StoreConstruction(format!("create_dir_all({}): {e}", raft_dir.display()))
             })?;
             let log_path = raft_dir.join(format!("shard-{}", shard_id.0));
-            // #151 (W6) — opt-in fsync coalescing. Off by default;
-            // operators enable per-deployment by setting both
-            // env vars. The window is a duration in microseconds
-            // that a fsync request waits for stragglers; the batch
-            // is the max waiters per merged fsync. See the
-            // `kiseki_raft::fsync_coalescer` module docs for the
-            // tuning trade-off (low values approximate the legacy
-            // per-AE-round fsync; high values amortise the fsync
-            // tax across more entries at the cost of a small
-            // floor under low load).
-            let fsync_window_us: Option<u64> = std::env::var("KISEKI_RAFT_FSYNC_WINDOW_US")
-                .ok()
-                .and_then(|s| s.parse().ok());
-            let fsync_max_batch: Option<usize> = std::env::var("KISEKI_RAFT_FSYNC_BATCH")
-                .ok()
-                .and_then(|s| s.parse().ok());
-            let log_store = match (fsync_window_us, fsync_max_batch) {
-                (Some(w), Some(b)) if w > 0 && b > 0 => {
-                    tracing::info!(
-                        shard_id = %shard_id.0,
-                        window_us = w,
-                        max_batch = b,
-                        "FjallRaftLogStore: fsync coalescing ON (#151 / W6)",
-                    );
-                    FjallRaftLogStore::<C>::open_with_fsync_coalescing(&log_path, w, b).map_err(
-                        |e| {
-                            LogError::StoreConstruction(format!(
-                                "fjall open (coalesced) at {}: {e}",
-                                log_path.display()
-                            ))
-                        },
-                    )?
-                }
-                _ => FjallRaftLogStore::<C>::open(&log_path).map_err(|e| {
-                    LogError::StoreConstruction(format!(
-                        "fjall open at {}: {e}",
-                        log_path.display()
-                    ))
-                })?,
-            };
-            if peers.len() > 1 {
+            let log_store = open_log(&log_path, shard_id)?;
+            let unread =
+                |e| LogError::StoreConstruction(format!("read {}: {e}", log_path.display()));
+            let snapshot = on_disk.as_ref().map(|(path, _)| load_meta::<C>(path));
+            let snapshot = snapshot.transpose().map_err(unread)?.flatten();
+            let changes = log_store.voter_changes(snapshot.as_ref()).map_err(unread)?;
+            let state_machine = state_machine.with_voter_changes(changes.clone());
+            let raft = if peers.len() > 1 {
                 let network = TcpNetworkFactory::<C>::new(shard_id);
                 kiseki_raft::open((node_id, disk), config, network, log_store, state_machine)
                     .await
@@ -328,10 +342,13 @@ impl OpenRaftLogStore {
                     .map_err(|e| {
                         LogError::StoreConstruction(format!("Raft::new single-node: {e}"))
                     })?
-            }
+            };
+            (raft, changes)
         } else {
             let log_store = MemLogStore::<C>::new();
-            if peers.len() > 1 {
+            let changes = log_store.voter_changes();
+            let state_machine = state_machine.with_voter_changes(changes.clone());
+            let raft = if peers.len() > 1 {
                 let network = TcpNetworkFactory::<C>::new(shard_id);
                 kiseki_raft::open((node_id, disk), config, network, log_store, state_machine)
                     .await
@@ -349,7 +366,8 @@ impl OpenRaftLogStore {
                             "Raft::new single-node (mem-store): {e}"
                         ))
                     })?
-            }
+            };
+            (raft, changes)
         };
 
         Ok(Self {
@@ -360,6 +378,7 @@ impl OpenRaftLogStore {
             local_node_id: node_id,
             inline_rate: std::sync::Mutex::new(InlineRateMeter::new(10)), // 10 MB/s default
             payload_mark: on_disk.map(|(_, mark)| mark),
+            voter_changes,
         })
     }
 
@@ -1416,11 +1435,17 @@ impl OpenRaftLogStore {
         let inner = self.state().await;
         Terms {
             voters: inner.applied_voters(),
+            applied: inner.last_applied_log,
             own_disk: inner.applied_disk(self.local_node_id),
             floor: inner.settled.floor(),
             min_acks: min_acks_of(&inner),
             range: (inner.range_start, inner.range_end),
         }
+    }
+
+    /// When the shard's voters changed, by this node's Raft log.
+    pub(crate) fn voter_changes(&self) -> VoterChanges<C> {
+        self.voter_changes.clone()
     }
 
     /// Whether this node's Raft log of the shard is new: it has neither voted
@@ -2076,5 +2101,27 @@ mod adr044_tests {
             matches!(answer, Err(LogError::ForwardToLeader { .. })),
             "{answer:?}"
         );
+    }
+
+    /// ADR-047 R3-13: a node that catches up by a snapshot knows of the change of
+    /// voters that the snapshot has, which its own log never had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_that_is_installed_tells_of_the_voters() {
+        use openraft::storage::RaftSnapshotBuilder;
+        let store = alone(OrgId(uuid::Uuid::from_u128(1))).await;
+        let before = store.voter_changes().newest().unwrap();
+        let mut machine = ShardStateMachine::new(Arc::clone(&store.state));
+        let mut snapshot = machine.build_snapshot().await.unwrap();
+        let metrics = store.raft.metrics().borrow_watched().clone();
+        let mut at = metrics.last_applied.unwrap();
+        at.index = metrics.last_log_index.unwrap() + 5;
+        assert!(at > before);
+        let voters = snapshot.meta.last_membership.membership().clone();
+        snapshot.meta.last_log_id = Some(at);
+        snapshot.meta.last_membership = openraft::StoredMembership::new(Some(at), voters);
+        let vote = openraft::vote::Vote::new_committed(metrics.current_term + 1, 2);
+        let installed = store.raft.install_full_snapshot(vote, snapshot);
+        installed.await.unwrap();
+        assert_eq!(store.voter_changes().newest(), Some(at));
     }
 }

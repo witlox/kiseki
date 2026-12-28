@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/fjall_raft_log_store.rs
++++ b/crates/kiseki-raft/src/fjall_raft_log_store.rs
+@@ -475,7 +475,7 @@
+             self.inner.truncate_before(u64::MAX)?;
+         }
+         let last = last_log_id.as_ref().map(openraft::LogId::index);
+-        self.voters.after_truncate(last);
++        let _ = last;
+         // GH #199: invalidate the LRU. Truncate-after is rare (only
+         // happens on leader change / log conflict) so the brute-force
+         // clear is fine — the next reads will repopulate the cache.

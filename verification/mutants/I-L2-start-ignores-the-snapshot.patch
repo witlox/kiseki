@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/fjall_raft_log_store.rs
++++ b/crates/kiseki-raft/src/fjall_raft_log_store.rs
+@@ -293,7 +293,7 @@
+     ) -> io::Result<VoterChanges<C>> {
+         const AT_ONCE: usize = 4 * 1024 * 1024;
+         if let Some(id) = snapshot.and_then(|meta| meta.last_membership.log_id().clone()) {
+-            self.voters.installed(id);
++            let _ = id;
+         }
+         let applied = snapshot.and_then(|meta| meta.last_log_id.as_ref());
+         let mut from = applied.map_or(0, |id| id.index() + 1);

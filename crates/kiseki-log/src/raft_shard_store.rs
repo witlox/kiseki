@@ -838,6 +838,7 @@ impl RaftShardStore {
                 give_up,
             },
             self.payload_source(store),
+            store.voter_changes(),
         );
         // A node that lost its disk has forgotten which intents it had, and
         // which fences it promised to keep.
@@ -1547,6 +1548,7 @@ impl RaftShardStore {
                 let others = terms.voters.ids.iter().filter(|id| **id != local);
                 crate::intent_fan_coalescer::Quorum {
                     voters: terms.voters.ids.len(),
+                    applied: terms.applied,
                     // While it reads the log from the beginning, a node that
                     // lost its disk finds itself a voter, with the old one.
                     local: (terms.voters.ids.contains(&local) && terms.own_disk == disk)
@@ -1566,6 +1568,7 @@ impl RaftShardStore {
             crate::intent_fan_coalescer::CoalescerConfig {
                 shard_id,
                 store: intent_store,
+                voter_changes: store.voter_changes(),
                 resolver,
                 cap_max: crate::intent_fan_coalescer::batch_max_from_env(),
                 cap_timeout: crate::intent_fan_coalescer::batch_timeout_from_env(),

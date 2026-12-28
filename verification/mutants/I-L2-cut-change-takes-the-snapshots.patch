@@ -1,0 +1,10 @@
+--- a/crates/kiseki-raft/src/voter_changes.rs
++++ b/crates/kiseki-raft/src/voter_changes.rs
+@@ -90,6 +90,7 @@
+     /// The log ends at `last` now.
+     pub(crate) fn after_truncate(&self, last: Option<u64>) {
+         self.known().log.retain(|(id, _)| Some(id.index) <= last);
++        self.known().snapshot = None;
+     }
+ 
+     fn known(&self) -> std::sync::MutexGuard<'_, Known<C>> {

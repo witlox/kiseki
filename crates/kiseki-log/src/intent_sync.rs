@@ -48,11 +48,14 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use kiseki_raft::tcp_transport::{rpc_call_aux, DispatchOutcome, ShardDispatch};
+use kiseki_raft::VoterChanges;
+use openraft::alias::LogIdOf;
 
 use crate::error::LogError;
 use crate::fence::FenceOrder;
 use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk_and_delta};
 use crate::intent::{IntentError, IntentStore, PerspectiveSeq, WriteIntent};
+use crate::raft::types::LogTypeConfig as C;
 use crate::round::Views;
 use crate::shard_committer::{Ask, PeerIntentGatherer};
 use crate::voter::VoterView;
@@ -268,7 +271,7 @@ impl WireIntent {
     /// [`ProtoChunkAppendReq`], a field is malformed, or the payload is not
     /// sealed (I-L7): whether a peer pushed the intent or was asked for it,
     /// it goes no further.
-    fn into_intent(self) -> Result<WriteIntent, IntentError> {
+    pub(crate) fn into_intent(self) -> Result<WriteIntent, IntentError> {
         let proto = ProtoChunkAppendReq::decode(self.append_proto.as_slice())
             .map_err(|e| IntentError::Codec(format!("WireIntent proto decode: {e}")))?;
         let append = proto_to_append_chunk_and_delta(proto).map_err(IntentError::Codec)?;
@@ -290,6 +293,9 @@ pub(crate) struct PutAnswer {
     /// The voters whose copies must not count (ADR-047 R3-9), read after the
     /// batch was stored.
     pub(crate) fenced: Vec<u64>,
+    /// The entry that last changed the shard's voters in this voter's Raft log,
+    /// committed or not (R3-13), read after the batch was stored.
+    pub(crate) voters: Option<LogIdOf<C>>,
 }
 
 /// Wire form of a [`VoterView`].
@@ -364,10 +370,14 @@ impl WireView {
 /// degrades to `ParseError` (a non-ack). Response encoding is wrapped so an
 /// encode fault also degrades to `ParseError` rather than escaping as a panic.
 #[must_use]
-pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
+pub fn build_intent_dispatcher(
+    store: Arc<dyn IntentStore>,
+    voter_changes: VoterChanges<C>,
+) -> ShardDispatch {
     Arc::new(
         move |tag: &str, payload: &[u8]| -> BoxFuture<'_, DispatchOutcome> {
             let store = Arc::clone(&store);
+            let voter_changes = voter_changes.clone();
             let tag = tag.to_owned();
             let payload = payload.to_vec();
             Box::pin(async move {
@@ -459,7 +469,7 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                             tracing::warn!(n, "IntentSync intent_put refused: test deny knob set");
                             return encode_ok(&PutAnswer {
                                 held: vec![false; n],
-                                fenced: Vec::new(),
+                                ..PutAnswer::default()
                             });
                         }
                         // ADR-047 hot-path timer (aux.store_put) — local
@@ -489,6 +499,7 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                                     encode_ok(&PutAnswer {
                                         held: acks,
                                         fenced: store.fenced(),
+                                        voters: voter_changes.newest(),
                                     })
                                 })
                             }
@@ -546,8 +557,9 @@ pub fn build_shard_aux_dispatcher(
     base_source: SharedShardBaseSource,
     leader: LeaderCalls,
     payloads: Option<crate::payloads::Source>,
+    voter_changes: VoterChanges<C>,
 ) -> ShardDispatch {
-    let intents = build_intent_dispatcher(store);
+    let intents = build_intent_dispatcher(store, voter_changes);
     Arc::new(
         move |tag: &str, payload: &[u8]| -> BoxFuture<'_, DispatchOutcome> {
             if tag == READ_INDEX_TAG {
@@ -1228,7 +1240,7 @@ mod tests {
         let i2 = rich_intent(seq(2, 0, 1), None);
         store.put(i1.clone()).unwrap();
         store.put(i2.clone()).unwrap();
-        let dispatch = build_intent_dispatcher(store);
+        let dispatch = build_intent_dispatcher(store, VoterChanges::default());
 
         let ask = postcard::to_stdvec(&None::<PerspectiveSeq>).unwrap();
         let outcome = dispatch(INTENT_GATHER_PENDING_TAG, &ask).await;
@@ -1255,7 +1267,7 @@ mod tests {
     #[tokio::test]
     async fn dispatcher_intent_put_stores_fanned_intent() {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let dispatch = build_intent_dispatcher(Arc::clone(&store));
+        let dispatch = build_intent_dispatcher(Arc::clone(&store), VoterChanges::default());
 
         let one = rich_intent(seq(7, 3, 2), Some([0xa1u8; 16]));
         let two = rich_intent(seq(7, 4, 2), Some([0xa2u8; 16]));
@@ -1290,7 +1302,7 @@ mod tests {
     #[tokio::test]
     async fn dispatcher_intent_put_refuses_an_unsealed_payload() {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let dispatch = build_intent_dispatcher(Arc::clone(&store));
+        let dispatch = build_intent_dispatcher(Arc::clone(&store), VoterChanges::default());
         let good = rich_intent(seq(7, 3, 2), None);
         let mut bad = rich_intent(seq(7, 4, 2), None);
         bad.append.delta.payload = b"an object name in clear".to_vec();
@@ -1308,7 +1320,7 @@ mod tests {
         let store: Arc<dyn IntentStore> = Arc::new(
             crate::intent_seal::SealableIntentStore::volatile(Arc::new(InMemIntentStore::new())),
         );
-        let dispatch = build_intent_dispatcher(Arc::clone(&store));
+        let dispatch = build_intent_dispatcher(Arc::clone(&store), VoterChanges::default());
         let put = |i: &WriteIntent| postcard::to_stdvec(&vec![WireIntent::from(i)]).unwrap();
         let held = rich_intent(seq(9, 1, 2), Some([0xb1u8; 16]));
         assert!(matches!(
@@ -1339,11 +1351,38 @@ mod tests {
         assert_eq!(store.pending_len().unwrap(), 1);
 
         let plain: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let plain_dispatch = build_intent_dispatcher(plain);
+        let plain_dispatch = build_intent_dispatcher(plain, VoterChanges::default());
         assert!(matches!(
             plain_dispatch(INTENT_SEAL_AND_GATHER_TAG, &[]).await,
             DispatchOutcome::ParseError
         ));
+    }
+
+    /// ADR-047 R3-13: a voter's answer to a put names the last change of voters
+    /// that its Raft log has, as of after the put.
+    #[tokio::test]
+    async fn the_answer_to_a_put_names_the_newest_voters() {
+        let changes = VoterChanges::default();
+        let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
+        let dispatch = build_intent_dispatcher(store, changes.clone());
+        let intent = rich_intent(seq(9, 1, 2), None);
+        let put = postcard::to_stdvec(&vec![WireIntent::from(&intent)]).unwrap();
+        let named = || async {
+            let DispatchOutcome::Ok(bytes) = dispatch(INTENT_PUT_TAG, &put).await else {
+                panic!("expected Ok");
+            };
+            let answer: PutAnswer = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(answer.held, [true]);
+            answer.voters
+        };
+        assert_eq!(named().await, None);
+        let leader = openraft::vote::leader_id_adv::LeaderId {
+            term: 3,
+            node_id: 1,
+        };
+        let entry = openraft::LogId::new(leader, 7);
+        changes.installed(entry);
+        assert_eq!(named().await, Some(entry));
     }
 
     /// I-L16: a promise asked for over the wire binds the replica's acks, and
@@ -1353,7 +1392,7 @@ mod tests {
         let store: Arc<dyn IntentStore> = Arc::new(
             crate::intent_seal::SealableIntentStore::volatile(Arc::new(InMemIntentStore::new())),
         );
-        let dispatch = build_intent_dispatcher(Arc::clone(&store));
+        let dispatch = build_intent_dispatcher(Arc::clone(&store), VoterChanges::default());
         let floor = Some(seq(9, 1, 2));
         let ask = postcard::to_stdvec(&floor).unwrap();
         let DispatchOutcome::Ok(bytes) = dispatch(INTENT_GATHER_PENDING_TAG, &ask).await else {
@@ -1376,7 +1415,7 @@ mod tests {
     #[tokio::test]
     async fn dispatcher_intent_put_bad_payload_is_parse_error() {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let dispatch = build_intent_dispatcher(Arc::clone(&store));
+        let dispatch = build_intent_dispatcher(Arc::clone(&store), VoterChanges::default());
         let outcome = dispatch(INTENT_PUT_TAG, &[0xff, 0x00, 0x13, 0x37]).await;
         assert!(matches!(outcome, DispatchOutcome::ParseError));
         assert_eq!(store.pending_len().unwrap(), 0, "nothing recorded");
@@ -1387,7 +1426,7 @@ mod tests {
     #[tokio::test]
     async fn dispatcher_unknown_tag_falls_through() {
         let store = Arc::new(InMemIntentStore::new());
-        let dispatch = build_intent_dispatcher(store);
+        let dispatch = build_intent_dispatcher(store, VoterChanges::default());
         let outcome = dispatch("not_an_intent_tag", &[]).await;
         assert!(matches!(outcome, DispatchOutcome::UnknownTag));
     }
@@ -1435,6 +1474,7 @@ mod tests {
                 give_up: Arc::new(|_| false),
             },
             None,
+            VoterChanges::default(),
         );
         let req = postcard::to_stdvec(&serde_bytes::ByteBuf::from(vec![1u8, 2, 3])).unwrap();
         assert!(matches!(
@@ -1491,6 +1531,7 @@ mod tests {
                 give_up: Arc::new(|asked| asked == seq(1, 0, 1)),
             },
             None,
+            VoterChanges::default(),
         );
 
         // Round-trip: request body is `()` (empty postcard), response

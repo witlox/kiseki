@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_fan_coalescer.rs
++++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
+@@ -390,7 +390,7 @@
+             return;
+         }
+         self.fenced.extend(&answer.fenced);
+-        if answer.voters > self.applied {
++        if answer.voters > self.applied && self.voters == 0 {
+             self.newer = self.newer.max(answer.voters);
+             return;
+         }

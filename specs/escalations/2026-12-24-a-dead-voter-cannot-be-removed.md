@@ -43,6 +43,7 @@ How, as architect defaults (the owner may reverse any):
   acknowledged writes can be lost. The approver is shown the same.
 - No waiting time, unlike the shred: there a tenant may object, and here the shard stands still. A proposal ends after
   one hour.
+- *(2026-12-28)* The design is ADR-047 R3-13, revision 3, after two reviews.
 - When it is approved, the state is looked at again. If the removal without loss is possible by then, that one is
   done. If other voters are missing than the proposal named, it is refused, and somebody proposes anew.
 - Never on its own, and no setting allows it in advance.

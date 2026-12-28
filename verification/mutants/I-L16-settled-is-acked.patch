@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-log/src/intent_fan_coalescer.rs b/crates/kiseki-log/src/intent_fan_coalescer.rs
-index 80601ed6..8b00eab8 100644
 --- a/crates/kiseki-log/src/intent_fan_coalescer.rs
 +++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
-@@ -388,7 +388,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
-     let mut intents = Vec::with_capacity(batch.len());
-     let mut acks = Vec::with_capacity(batch.len());
-     for req in batch {
--        let settled = Some(req.intent.perspective_seq) <= quorum.floor;
+@@ -478,7 +478,7 @@
+     let mut admitted = Asked::default();
+     for (intent, ack) in intents.into_iter().zip(acks) {
+         let Some(ack) = ack else { continue };
+-        let settled = Some(intent.perspective_seq) <= quorum.floor;
 +        let settled = false;
          if settled || quorum.min_acks.is_none() {
-             let _ = req.ack.send(Err(LogError::Unavailable));
-         } else if !quorum.takes(&req.intent) {
+             let _ = ack.send(Err(LogError::Unavailable));
+         } else if !quorum.takes(&intent) {

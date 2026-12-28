@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_fan_coalescer.rs
++++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
+@@ -313,7 +313,7 @@
+ impl Drop for Finished {
+     fn drop(&mut self) {
+         if let Some(cycle) = self.cycle.take() {
+-            self.runtime.spawn(cycle);
++            drop(cycle);
+         }
+     }
+ }

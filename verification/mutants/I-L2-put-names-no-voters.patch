@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_sync.rs
++++ b/crates/kiseki-log/src/intent_sync.rs
+@@ -499,7 +499,7 @@
+                                     encode_ok(&PutAnswer {
+                                         held: acks,
+                                         fenced: store.fenced(),
+-                                        voters: voter_changes.newest(),
++                                        voters: None,
+                                     })
+                                 })
+                             }

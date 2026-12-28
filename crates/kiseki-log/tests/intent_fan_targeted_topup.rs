@@ -181,9 +181,11 @@ fn coalescer_config(
 ) -> CoalescerConfig {
     CoalescerConfig {
         shard_id: test_shard(),
+        voter_changes: kiseki_raft::VoterChanges::default(),
         store: Arc::clone(local_store),
         resolver: Arc::new(move || {
             let quorum = Quorum {
+                applied: None,
                 voters: peers.len() + 1,
                 local: Some(NodeId(1)),
                 peers: peers.clone(),
@@ -281,6 +283,60 @@ fn leader_first_quorum_skips_topup_entirely() {
     assert_eq!(local.pending_len().unwrap(), 1, "local durable copy");
     assert_eq!(peer_pending(&n2), 1, "leader got the leader-first hop");
     assert_eq!(peer_pending(&n3), 0, "no top-up RPC");
+}
+
+/// The way to `to`, on which everything takes `delay` longer.
+fn spawn_slow_way(to: String, delay: Duration) -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for came in listener.incoming().flatten() {
+            let on = std::net::TcpStream::connect(&to).unwrap();
+            let there = (came.try_clone().unwrap(), on.try_clone().unwrap(), delay);
+            for (mut from, mut to, delay) in [there, (on, came, Duration::ZERO)] {
+                std::thread::spawn(move || {
+                    let mut bytes = vec![0; 65536];
+                    while let Ok(n @ 1..) = from.read(&mut bytes) {
+                        std::thread::sleep(delay);
+                        if to.write_all(&bytes[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    addr
+}
+
+/// ADR-047 R3-13: one voter names a change of voters that this node never hears
+/// of. That does not take away the second round to a voter that was too slow for
+/// the first one.
+#[test]
+fn a_voter_with_a_change_of_its_own_does_not_stop_the_others() {
+    let addrs: Vec<String> = find_ports(2)
+        .iter()
+        .map(|p| format!("127.0.0.1:{p}"))
+        .collect();
+    let n2 = spawn_peer(2, &addrs[0]);
+    let n3 = spawn_peer(3, &addrs[1]);
+    for addr in &addrs {
+        wait_listening(addr);
+    }
+    n2.initialize_shard(test_shard()).unwrap();
+    let slow = spawn_slow_way(addrs[1].clone(), Duration::from_millis(400));
+
+    let local: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
+    let peers = vec![(NodeId(2), addrs[0].clone()), (NodeId(3), slow)];
+    let rt = make_runtime();
+    let coalescer = spawn_coalescer(
+        rt.handle(),
+        coalescer_config(&local, peers, Some(1), Duration::from_millis(150)),
+    );
+    rt.block_on(coalescer.submit(rich_intent(seq(2, 0, 1))))
+        .expect("the slow voter answers the second time");
+    assert_eq!(peer_pending(&n3), 1);
 }
 
 /// First candidate dead (connection refused): the walk falls back to

@@ -37,6 +37,7 @@ pub mod peer_disks;
 pub mod snapshot_file;
 pub mod stand;
 pub mod tend;
+pub mod voter_changes;
 
 pub use begin::{standing, Beginner, Standing};
 pub use config::KisekiRaftConfig;
@@ -49,6 +50,7 @@ pub use membership::{
 pub use peer_disks::PeerDisks;
 pub use stand::open;
 pub use tend::{finish_change, seats, Tended};
+pub use voter_changes::VoterChanges;
 #[allow(
     missing_docs,
     clippy::must_use_candidate,

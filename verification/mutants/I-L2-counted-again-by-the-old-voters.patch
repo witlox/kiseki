@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_fan_coalescer.rs
++++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
+@@ -498,7 +498,7 @@
+         let Ok(now) = tokio::time::timeout(cfg.peer_rpc_timeout, known).await else {
+             return count.shortfall();
+         };
+-        (quorum, sent) = (now, true);
++        (quorum, sent) = (Quorum { voters: count.voters, ..now }, true);
+         let Ok(intents) = wire.into_iter().map(WireIntent::into_intent).collect() else {
+             return count.refuse(|| LogError::Unavailable);
+         };
