@@ -1235,6 +1235,7 @@ impl ServerImpl {
                 size: listed.size,
                 etag: Some(etag_for(listed.object)),
                 last_modified_millis_since_epoch: listed.written_ms,
+                file: listed.file.0.as_bytes().to_vec(),
             })
             .collect();
         Ok(np::ListObjectsResponse {

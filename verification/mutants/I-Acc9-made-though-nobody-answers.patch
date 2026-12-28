@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -288,7 +288,8 @@
+         // `I-Acc9` lets a node judge by rights of the namespace that are a minute old.
+         // But what they hand down is written into the object, and would stay there.
+         let control = self.await_control_of_now(Instant::now() + gateway_read_retry_budget());
+-        futures::try_join!(barrier, control)?;
++        let (barrier, _) = futures::join!(barrier, control);
++        barrier?;
+         self.may_store(who, namespace, name, (to_store(condition), condition))
+             .await
+     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/shared_disk.rs
++++ b/crates/kiseki-server/src/shared_disk.rs
+@@ -163,7 +163,7 @@
+     for store in APART {
+         let gauge = &metrics.node_shared_disk;
+         let gauge = gauge.with_label_values(&[store.as_label()]);
+-        gauge.set(i64::from(shared.contains(&store)));
++        gauge.set(0);
+     }
+     if !shared.is_empty() {
+         tracing::warn!(

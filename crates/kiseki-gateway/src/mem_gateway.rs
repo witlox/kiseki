@@ -1458,8 +1458,7 @@ impl InMemoryGateway {
             .namespace(namespace_id)
             .filter(|ns| same_tenant(ns.tenant_id, who.tenant()))
             .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
-        self.rights_to_store(who, namespace_id, name, NameCondition::Any)
-            .await?;
+        self.may_start_upload(who, namespace_id, name).await?;
         let id = self
             .compositions
             .start_upload(who, namespace_id, name)
@@ -3109,16 +3108,26 @@ impl InMemoryGateway {
         &self,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<bool, GatewayError> {
+        let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+        self.await_control_of_now(deadline).await?;
+        self.await_posix_read_floor(namespace_id).await
+    }
+
+    /// Wait until this node has what the control plane had committed when this began.
+    /// A gateway without a control plane has nothing to wait for.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable`: not by the `deadline`.
+    async fn await_control_of_now(&self, deadline: std::time::Instant) -> Result<(), GatewayError> {
         let control = self
             .control_read
             .read()
             .lock_or_die("mem_gateway.control_read")
             .clone();
-        if let Some(control) = control {
-            let deadline = std::time::Instant::now() + gateway_read_retry_budget();
-            self.confirm_control_now(control.as_ref(), deadline).await?;
+        match control {
+            Some(control) => self.confirm_control_now(control.as_ref(), deadline).await,
+            None => Ok(()),
         }
-        self.await_posix_read_floor(namespace_id).await
     }
 
     /// The object a delete or a rename names, if it is this tenant's, in
@@ -5196,18 +5205,20 @@ impl GatewayOps for InMemoryGateway {
         prefix: Option<&str>,
     ) -> Result<Vec<ListedObject>, GatewayError> {
         let shown = self.names_for(who, namespace_id, prefix.unwrap_or_default());
-        let rows: Vec<(String, _)> = if let Some(shown) = shown.await? {
+        let rows: Vec<(String, _, _)> = if let Some(shown) = shown.await? {
             let rows = shown.into_iter();
-            rows.map(|(name, there)| (name, there.object)).collect()
+            rows.map(|(name, there)| (name, there.file, there.object))
+                .collect()
         } else {
             let rows = self.named_rows(who.tenant(), namespace_id, prefix).await?;
             rows.into_iter()
-                .map(|(file, row)| (file.name, row))
+                .map(|(file, row)| (file.name, file.file, row))
                 .collect()
         };
-        let files = rows.into_iter().filter(|(_, row)| row.node.is_file());
-        let listed = files.map(|(key, row)| ListedObject {
+        let files = rows.into_iter().filter(|(_, _, row)| row.node.is_file());
+        let listed = files.map(|(key, file, row)| ListedObject {
             key,
+            file,
             object: row.id,
             size: row.size,
             written_ms: row.node.at_ms,

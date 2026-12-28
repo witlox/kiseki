@@ -149,7 +149,9 @@ pub struct ListedFile {
 pub struct ListedObject {
     /// Its name.
     pub key: String,
-    /// What the name leads to.
+    /// See [`FileNow::file`].
+    pub file: CompositionId,
+    /// What the name leads to: another one after each PUT.
     pub object: CompositionId,
     /// In bytes.
     pub size: u64,

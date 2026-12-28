@@ -529,6 +529,8 @@ message ObjectSummary {
   uint64 size = 3;
   Etag etag = 4;
   uint64 last_modified_millis_since_epoch = 5;
+  // The id of its `Node`. It stays when the object is written again.
+  bytes file = 6;
 }
 
 message LookupByNameRequest {
@@ -648,6 +650,8 @@ enum Belongs {
 message PathLookupRequest {
   ControlFields control = 1;
   kiseki.v1.NamespaceId namespace_id = 2;
+  // Without one, `name` is the whole name of an object. Over S3 it can have directories in
+  // it that nobody made, which have no node.
   Node parent = 3;
   string name = 4;
 }

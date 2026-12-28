@@ -146,6 +146,8 @@ pub struct KisekiMetrics {
     /// `node_metadata_capacity_bytes` so the admin UI can show the
     /// media class on the capacity row.
     pub node_metadata_media_type: IntGaugeVec,
+    /// 1 for each store of metadata or small files that is on the disk of the system.
+    pub node_shared_disk: IntGaugeVec,
     /// ADR-048 §"Backpressure" + I-SE6 — per-pool slab-EC compactor
     /// backlog age (seconds). Reflects the oldest pending-migration
     /// chunk's queue residency. Operators watch this for sustained
@@ -639,6 +641,18 @@ impl KisekiMetrics {
             .register(Box::new(node_metadata_media_type.clone()))
             .expect("register");
 
+        let node_shared_disk = IntGaugeVec::new(
+            Opts::new(
+                crate::shared_disk::METRIC,
+                "Metadata or small files on the disk of the system (1), by store",
+            ),
+            &["store"],
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(node_shared_disk.clone()))
+            .expect("register");
+
         // ADR-048 §"Backpressure" — per-pool compactor backlog age.
         let compactor_backlog_seconds = IntGaugeVec::new(
             Opts::new(
@@ -841,6 +855,7 @@ impl KisekiMetrics {
             storage_small_bytes,
             node_metadata_capacity_bytes,
             node_metadata_media_type,
+            node_shared_disk,
             compactor_backlog_seconds,
             storage_tier_fast_used,
             storage_tier_fast_total,

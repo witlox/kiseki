@@ -289,6 +289,10 @@ kiseki-client rights group data/run7 group:https://idp.example#team ...
 - A changed list of a directory counts for what is made there afterwards. `apply` brings it to
   what is there already, each file with its own owner. **That also opens what somebody below had
   closed on purpose.** It names what it could not change, and ends with an error then.
+- An object that came over S3 can have directories in its name that nobody made, as `data/run7/x/y`
+  without `data/run7/x`. A mount does not show it. `show`, `set` and `apply` find it: it goes by the
+  nearest directory above it that there is.
+- `apply` reaches what you may list, and does not say that there is more.
 - Every change is recorded in the audit log before it is made.
 
 ### Unmounting

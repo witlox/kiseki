@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/file_rights.rs
++++ b/crates/kiseki-client/src/file_rights.rs
+@@ -376,7 +376,6 @@
+                 }
+             }
+         }
+-        self.apply_to_objects(&below, &mut done).await;
+         done.told()
+     }
+ 

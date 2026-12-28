@@ -272,6 +272,87 @@ async fn a_list_is_applied_to_all_that_is_below() {
     );
 }
 
+/// Over S3 nobody makes directories: `d/no/x` is there without `d/no`, and no directory shows
+/// it. It has a list all the same, of the nearest directory that there is.
+#[tokio::test]
+async fn an_object_without_its_directory_is_not_passed_over() {
+    let there = There::new();
+    let (gw, alice) = (&there.gateway, person("alice"));
+    for directory in ["d", "d/e"] {
+        mkdir(gw, &alice, directory).await.unwrap();
+    }
+    let objects = ["d/no/x", "d/e/no/no/y"];
+    // Each PUT makes another object. It is the same file.
+    for object in objects.into_iter().chain(objects).chain(["dd/z"]) {
+        put(gw, &alice, object).await.unwrap();
+    }
+    let shown = there.rights("alice", Step::Show, "d").await.unwrap();
+    let wider = Step::Set(format!("{shown}{BOB_READS}"));
+    there.rights("alice", wider, "d").await.unwrap();
+
+    let done = there.rights("alice", Step::Apply, "d").await.unwrap();
+    assert_eq!(done, "3 changed, 0 had it already\n");
+    for object in objects {
+        let told = there.rights("bob", Step::Show, object).await.unwrap();
+        assert!(told.contains("// owner alice "), "{told}");
+    }
+    let beside = there.rights("bob", Step::Show, "dd/z").await;
+    assert!(beside.is_err(), "it is not below `d`: {beside:?}");
+    let again = there.rights("alice", Step::Apply, "d").await.unwrap();
+    assert_eq!(again, "0 changed, 3 had it already\n");
+}
+
+/// What is written is a way through directories, unless an object has just that name.
+#[tokio::test]
+async fn slashes_too_many_lead_to_nothing_else() {
+    let there = There::new();
+    let (gw, alice) = (&there.gateway, person("alice"));
+    for directory in ["d", "d/e"] {
+        mkdir(gw, &alice, directory).await.unwrap();
+    }
+    for object in ["d/e/no/x", "d//e/x", "d/e/f"] {
+        put(gw, &alice, object).await.unwrap();
+    }
+    let owner = Step::Owner("identity:https://login.example#bob".into());
+    there.rights("alice", owner, "d//e/x").await.unwrap();
+    assert!(there.rights("bob", Step::Show, "d//e/x").await.is_ok());
+
+    let shown = there.rights("alice", Step::Show, "/d//e/").await.unwrap();
+    let wider = Step::Set(format!("{shown}{BOB_READS}"));
+    there.rights("alice", wider, "d/e").await.unwrap();
+    // Not `d//e/x`: that one is in `d`.
+    let done = there.rights("alice", Step::Apply, "/d//e/").await.unwrap();
+    assert_eq!(done, "2 changed, 0 had it already\n");
+    let long = format!("d/{}/x", "n".repeat(300));
+    for object in [long.as_str(), "d/../x"] {
+        put(gw, &alice, object).await.unwrap();
+        let shown = there.rights("alice", Step::Show, object).await;
+        assert!(shown.is_ok(), "{object}: {shown:?}");
+    }
+}
+
+/// What cannot be changed below a directory that nobody made is named, and is no success.
+#[tokio::test]
+async fn an_object_without_its_directory_that_stays_as_it_is_is_named() {
+    let there = There::new();
+    let (gw, alice, bob) = (&there.gateway, person("alice"), person("bob"));
+    mkdir(gw, &alice, "d").await.unwrap();
+    let shown = there.rights("alice", Step::Show, "d").await.unwrap();
+    let shared = "allow identity:https://login.example#bob add,pass,list this\n";
+    let shared = Step::Set(format!("{shown}{shared}"));
+    there.rights("alice", shared, "d").await.unwrap();
+    put(gw, &bob, "d/no/bobs").await.unwrap();
+    // His own list says what Alice gets of it: nothing.
+    let own = "allow identity:https://login.example#bob read,write,delete,rights this\n";
+    let shown = there.rights("bob", Step::Show, "d/no/bobs").await.unwrap();
+    let change = shown.lines().find(|line| line.starts_with("change "));
+    let own = Step::Set(format!("{}\n{own}", change.unwrap()));
+    there.rights("bob", own, "d/no/bobs").await.unwrap();
+    let refused = there.rights("alice", Step::Apply, "d").await.unwrap_err();
+    assert!(refused.starts_with("d/no/bobs: "), "{refused}");
+    assert!(refused.contains("1 not changed"), "{refused}");
+}
+
 /// What Bob made below Alice's directory stays his, and what is in his directory has what
 /// that one hands down, not only hers.
 #[tokio::test]
@@ -286,17 +367,19 @@ async fn applying_a_list_leaves_everything_to_its_owner() {
     mkdir(gw, &bob, "d/bobs").await.unwrap();
     put(gw, &bob, "d/of-bob").await.unwrap();
     put(gw, &alice, "d/bobs/of-alice").await.unwrap();
+    put(gw, &alice, "d/bobs/no/of-alice").await.unwrap();
 
     let shown = there.rights("alice", Step::Show, "d").await.unwrap();
     let wider = Step::Set(format!("{shown}allow every write this,files\n"));
     there.rights("alice", wider, "d").await.unwrap();
     let done = there.rights("alice", Step::Apply, "d").await.unwrap();
-    assert_eq!(done, "3 changed, 0 had it already\n");
+    assert_eq!(done, "4 changed, 0 had it already\n");
 
     let owners = [
         ("d/bobs", "bob"),
         ("d/of-bob", "bob"),
         ("d/bobs/of-alice", "alice"),
+        ("d/bobs/no/of-alice", "alice"),
     ];
     for (path, owner) in owners {
         let told = there.rights("alice", Step::Show, path).await.unwrap();
@@ -307,8 +390,10 @@ async fn applying_a_list_leaves_everything_to_its_owner() {
         assert!(told.contains("allow every write"), "{path}: {told}");
     }
     // By what his directory hands down.
-    let told = there.rights("bob", Step::Show, "d/bobs/of-alice").await;
-    assert!(told.is_ok(), "{told:?}");
+    for path in ["d/bobs/of-alice", "d/bobs/no/of-alice"] {
+        let told = there.rights("bob", Step::Show, path).await;
+        assert!(told.is_ok(), "{path}: {told:?}");
+    }
 }
 
 /// `ls -l`, `chmod` and `chown` on a real mount. Skipped, with a message, where the machine

@@ -1176,6 +1176,10 @@ pub async fn run_main(
     if let Some(ref cap) = boot_capacity {
         crate::system_disk::emit_capacity_metrics(&metrics, cap);
     }
+    if let Some(ref dir) = cfg.data_dir {
+        let shared = crate::shared_disk::shared_here(dir, &boot_paths);
+        crate::shared_disk::report(&shared, &metrics);
+    }
 
     // Observability opt-out for performance benchmarks. Defaults
     // ON for production deployments; the `infra/gcp/transport`

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1235,7 +1235,7 @@
+                 size: listed.size,
+                 etag: Some(etag_for(listed.object)),
+                 last_modified_millis_since_epoch: listed.written_ms,
+-                file: listed.file.0.as_bytes().to_vec(),
++                file: listed.object.0.as_bytes().to_vec(),
+             })
+             .collect();
+         Ok(np::ListObjectsResponse {

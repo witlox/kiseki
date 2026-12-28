@@ -1,6 +1,7 @@
 //! @lemma I-Acc7. What is made gets a rights list, and keeps it. ADR-059 D5.
 #![allow(clippy::unwrap_used)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,12 +12,14 @@ mod hydrate;
 #[path = "common/lists.rs"]
 mod lists;
 
+use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
     granted, AppliesTo, Entry, NamespaceRights, Place, Requester, Right, Rights, Source, Who,
 };
 use kiseki_composition::node::{NameCondition, NodeCreate, NodeKind};
 use kiseki_composition::rights::JudgedBy;
 use kiseki_gateway::error::GatewayError;
+use kiseki_gateway::mem_gateway::{ControlReadIndex, StalenessTerms};
 use kiseki_gateway::ops::{GatewayOps as _, WriteConditional, WriteRequest};
 use lists::{
     entry, list_of, makes, mkdir, person, put, remove, rename, request, who, write, Cluster, Kept,
@@ -426,4 +429,61 @@ async fn a_node_that_is_behind_makes_nothing() {
         3,
         "of Bob, of Alice's directory, and of everybody"
     );
+}
+
+/// The control plane of a node that is cut off from it: the node has an older copy of the
+/// namespace's rights until it asks.
+struct CutOff(Arc<Kept>, AtomicBool);
+
+#[async_trait::async_trait]
+impl ControlReadIndex for CutOff {
+    async fn read_index(&self) -> Result<u64, String> {
+        if self.1.load(Ordering::Relaxed) {
+            return Err("no leader".into());
+        }
+        *self.0.before.lock().unwrap() = None;
+        Ok(0)
+    }
+    fn applied_index(&self) -> u64 {
+        0
+    }
+    async fn staleness_terms(&self, _: NamespaceId, _: OrgId) -> StalenessTerms {
+        StalenessTerms::default()
+    }
+}
+
+/// `I-Acc9`: a node may go by rights that are a minute old, but what is made meanwhile
+/// must not keep them for good. An entry that was taken away is not handed down.
+#[tokio::test]
+async fn what_a_bucket_handed_down_before_is_not_written_into_what_is_new() {
+    let old = vec![everybody_reads(), makes("alice")];
+    let rights = Kept::stored(vec![makes("alice")]);
+    let gw = Cluster::new().live(&rights);
+    let control = Arc::new(CutOff(Arc::clone(&rights), AtomicBool::new(false)));
+    gw.set_control_read_index(Arc::clone(&control) as _);
+    let alice = person("alice");
+    let own = [made_file("alice")];
+
+    *rights.before.lock().unwrap() = Some(old.clone());
+    let made = put(&gw, &alice, "put").await.unwrap();
+    assert_eq!(made, own, "a PUT");
+
+    let upload = gw.start_multipart(&alice, NS, "parts").await.unwrap();
+    gw.upload_part(&upload, 1, b"data").await.unwrap();
+    *rights.before.lock().unwrap() = Some(old);
+    control.1.store(true, Ordering::Relaxed);
+    let nobody_answers = [
+        gw.complete_multipart(&upload, Some("parts")).await.err(),
+        write(&gw, &alice, "late", None).await.err(),
+    ];
+    for refused in nobody_answers {
+        let late = matches!(refused, Some(GatewayError::ServiceUnavailable(_)));
+        assert!(late, "{refused:?}");
+    }
+    control.1.store(false, Ordering::Relaxed);
+    let late = gw.lookup_object_by_name(&alice, NS, "late").await;
+    assert_eq!(late.unwrap(), None, "nothing was made");
+    let id = gw.complete_multipart(&upload, Some("parts")).await.unwrap();
+    let made = list_of(&gw, "parts", Some(id)).await.unwrap();
+    assert_eq!(made, own, "a multipart upload");
 }

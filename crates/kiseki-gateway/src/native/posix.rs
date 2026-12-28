@@ -299,9 +299,13 @@ impl ServerImpl {
     ) -> Result<np::PathLookupResponse, Status> {
         let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
         let by = self.admit(principal, control, ns, false).await?;
-        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-        let found = by.files.at(&at).await.map_err(refused_name)?;
-        let (fh, _) = found.ok_or_else(no_entry)?;
+        let found = if req.parent.is_some() {
+            let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+            by.files.at(&at).await
+        } else {
+            by.files.lookup_by_name(&req.name).await
+        };
+        let (fh, _) = found.map_err(refused_name)?.ok_or_else(no_entry)?;
         let now = by.files.getattr_written(&fh).await;
         let now = now.map_err(refused_name)?;
         let attr = Some(attr(&by.files, &fh, &now));

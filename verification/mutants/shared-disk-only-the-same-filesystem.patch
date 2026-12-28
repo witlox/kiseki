@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/shared_disk.rs
++++ b/crates/kiseki-server/src/shared_disk.rs
+@@ -106,7 +106,7 @@
+     if on_others {
+         return;
+     }
+-    let whole = if at.join("partition").exists() {
++    let whole = if false {
+         at.parent()
+     } else {
+         Some(at.as_path())

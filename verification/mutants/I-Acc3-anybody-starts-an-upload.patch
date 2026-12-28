@@ -1,11 +1,10 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1438,8 +1438,6 @@
+@@ -1458,7 +1458,6 @@
              .namespace(namespace_id)
              .filter(|ns| same_tenant(ns.tenant_id, who.tenant()))
              .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
--        self.rights_to_store(who, namespace_id, name, NameCondition::Any)
--            .await?;
+-        self.may_start_upload(who, namespace_id, name).await?;
          let id = self
              .compositions
              .start_upload(who, namespace_id, name)

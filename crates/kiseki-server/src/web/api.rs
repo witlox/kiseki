@@ -366,6 +366,20 @@ async fn api_nodes(State(state): State<UiState>) -> impl IntoResponse {
     axum::Json(nodes)
 }
 
+/// The card that says whose metadata or small files are on the disk of the system.
+pub(super) fn shared_disk_card(summary: &super::aggregator::ClusterSummary) -> String {
+    if summary.shared_disks.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"<div class="card down"><h3>Shared Disk</h3><div class="big-number">{}/{}</div><div class="label">nodes have metadata or small files on the disk of the system. Give them a disk of their own.<br>{}</div></div>
+"#,
+        summary.shared_disks.len(),
+        summary.total_nodes,
+        summary.shared_disks.join("<br>"),
+    )
+}
+
 async fn fragment_cluster_cards(State(state): State<UiState>) -> Html<String> {
     let metrics_text = (state.metrics_encode)();
     state.aggregator.update_local(metrics_text).await;
@@ -380,12 +394,13 @@ async fn fragment_cluster_cards(State(state): State<UiState>) -> Html<String> {
     };
 
     Html(format!(
-        r#"<div class="card {health_class}"><h3>Cluster Health</h3><div class="big-number">{}/{}</div><div class="label">nodes healthy</div></div>
+        r#"{}<div class="card {health_class}"><h3>Cluster Health</h3><div class="big-number">{}/{}</div><div class="label">nodes healthy</div></div>
 <div class="card"><h3>Raft Entries</h3><div class="big-number">{}</div><div class="label">total applied</div></div>
 <div class="card"><h3>Gateway Requests</h3><div class="big-number">{}</div><div class="label">total served</div></div>
 <div class="card"><h3>Data Written</h3><div class="big-number">{}</div><div class="label">chunk bytes</div></div>
 <div class="card"><h3>Data Read</h3><div class="big-number">{}</div><div class="label">chunk bytes</div></div>
 <div class="card"><h3>Connections</h3><div class="big-number">{}</div><div class="label">active transport</div></div>"#,
+        shared_disk_card(&summary),
         summary.healthy_nodes,
         summary.total_nodes,
         format_number(summary.aggregate.raft_entries),

@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/shared_disk.rs
++++ b/crates/kiseki-server/src/shared_disk.rs
+@@ -103,9 +103,7 @@
+         on_others = true;
+         disks_of(&other.path(), disks);
+     }
+-    if on_others {
+-        return;
+-    }
++    disks.clear();
+     let whole = if at.join("partition").exists() {
+         at.parent()
+     } else {

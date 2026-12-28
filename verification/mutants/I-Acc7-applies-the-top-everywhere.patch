@@ -1,11 +1,11 @@
 --- a/crates/kiseki-client/src/file_rights.rs
 +++ b/crates/kiseki-client/src/file_rights.rs
-@@ -255,7 +255,7 @@
-                     Ok((list, new)) => {
-                         *(if new { &mut changed } else { &mut same }) += 1;
-                         if directory(&node) {
--                            open.push((path, node, list));
-+                            open.push((path, node, above.clone()));
-                         }
-                     }
-                     Err(e) => failed.push(e),
+@@ -347,7 +347,7 @@
+         while let Some((path, node)) = open.pop() {
+             let found = async {
+                 // As it is by now: this can take long, and somebody may have shut it.
+-                let above = self.list(&path, &node).await?.list;
++                let above = self.list("", top).await?.list;
+                 let inside = self.names(&node).await;
+                 Ok::<_, String>((above, inside.map_err(|e| why(&path, e))?))
+             };

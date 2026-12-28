@@ -284,13 +284,30 @@ impl InMemoryGateway {
     ) -> Result<RightsNote, GatewayError> {
         // A PUT is acknowledged before it is in the log, so I-V3's barrier is not
         // enough of an answer, and more than is needed.
-        self.await_rights_barrier(who.tenant(), namespace, name)
-            .await?;
+        let barrier = self.await_rights_barrier(who.tenant(), namespace, name);
+        // `I-Acc9` lets a node judge by rights of the namespace that are a minute old.
+        // But what they hand down is written into the object, and would stay there.
+        let control = self.await_control_of_now(Instant::now() + gateway_read_retry_budget());
+        futures::try_join!(barrier, control)?;
         self.may_store(who, namespace, name, (to_store(condition), condition))
             .await
     }
 
-    /// The same, for a caller that has met the barrier.
+    /// Whether `who` may start an upload to `name`. That makes nothing yet, so rights of
+    /// the namespace that are a minute old will do; its end is judged again.
+    pub(super) async fn may_start_upload(
+        &self,
+        who: &Requester,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> Result<(), GatewayError> {
+        self.await_rights_barrier(who.tenant(), namespace, name)
+            .await?;
+        let any = (Wants::Store, NameCondition::Any);
+        self.may_store(who, namespace, name, any).await.map(|_| ())
+    }
+
+    /// The same as [`Self::rights_to_store`], for a caller that has met the barrier.
     async fn may_store(
         &self,
         who: &Requester,

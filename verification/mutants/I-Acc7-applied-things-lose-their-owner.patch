@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-client/src/file_rights.rs b/crates/kiseki-client/src/file_rights.rs
 --- a/crates/kiseki-client/src/file_rights.rs
 +++ b/crates/kiseki-client/src/file_rights.rs
-@@ -291,7 +291,7 @@
+@@ -435,7 +435,7 @@
                  }),
                  _ => None,
              };
 -            let list = made_by(maker.as_ref(), above, directory(node));
 +            let list = made_by(None.or(maker.as_ref().filter(|_| false)), above, directory(node));
              if list == found.list {
-                 return Ok((list, false));
+                 return Ok(false);
              }

@@ -280,6 +280,7 @@ mod tests {
     fn objects(keys: &[&str]) -> Vec<ListedObject> {
         let object = |key: &&str| ListedObject {
             key: (*key).to_owned(),
+            file: CompositionId(uuid::Uuid::from_u128(6)),
             object: CompositionId(uuid::Uuid::from_u128(7)),
             size: 5,
             written_ms: 1_798_275_908_880,

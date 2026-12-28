@@ -43,7 +43,7 @@ Default endpoint: `KISEKI_ENDPOINT` env var, or `http://localhost:9090`.
 kiseki-admin --endpoint http://storage-node:9090 status
 ```
 
-Cluster status summary: node count, Raft entries, gateway requests, data written/read, and active connections.
+Cluster status summary: node count, Raft entries, gateway requests, data written/read, and active connections. It warns of every node whose metadata or small files are on the disk of the system.
 
 ```
 Cluster Status

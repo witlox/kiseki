@@ -173,6 +173,25 @@ The fallback is for "running a perf benchmark on a non-production
 cluster" or "single-node dev mode". Production runs MUST have a
 dedicated metadata NVMe and see no fallback warning.
 
+### The warning about a shared disk
+
+Metadata and small files belong on a disk of their own. If one of them is on the same disk as the
+root directory or `KISEKI_DATA_DIR`, the node starts all the same, in every profile, and says so as
+long as it lasts:
+
+- at every start in the log, as a warning that begins with `!!! SHARED DISK !!!`;
+- in `kiseki-admin status` and on the admin page, with the node and what is shared;
+- in the gauge `kiseki_node_shared_disk{store="…"}`, which is 1 for `small_object`, `intent_store`,
+  `composition_meta` or `chunk_meta` if it is on that disk.
+
+The node compares disks and not paths: two partitions, or volumes on one disk, count as shared. A
+filesystem over several disks (btrfs) is known by the first one only, and where the kernel does not
+name a disk, as in some containers, only stores on the same filesystem are found. Disks that a
+hypervisor or a storage network makes out of one are not seen as one.
+
+To end it, give the node another mount, name it in `KISEKI_DEVICE_TAGS` if the placement policy
+does not find it by itself, and move what is there (`docs/operations/adr-049-migration-runbook.md`).
+
 ## Reading the metric
 
 > ⚠️ **Command names corrected 2026-12-13 against

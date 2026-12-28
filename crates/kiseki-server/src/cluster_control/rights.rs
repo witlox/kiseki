@@ -214,11 +214,11 @@ impl RightsSource for KeptRights {
 
     async fn new_namespace(&self, requester: &Requester) -> Result<MayMake, RightsUnavailable> {
         let tenant = requester.tenant();
-        let state = self
-            .copy
-            .recent(MAX_AGE)
-            .await
-            .map_err(|_| RightsUnavailable)?;
+        // The namespace keeps what it gets now, so this is not decided by an old copy.
+        let now = self.copy.confirm_now().await;
+        now.map_err(|_| RightsUnavailable)?;
+        let state = self.copy.recent(MAX_AGE).await;
+        let state = state.map_err(|_| RightsUnavailable)?;
         let settings = self.settings(&state, tenant).await;
         let settings = settings.map_err(|e| unavailable(tenant, None, e))?;
         let settings = settings.map(|set| set.what);
