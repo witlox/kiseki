@@ -5,6 +5,7 @@ use super::records::{all_on_record, complete_trail, now_ms, trail, Asked, Load};
 use super::*;
 use crate::steps::client_mount::OWNER;
 use crate::steps::s3_keys::admin_with;
+use std::sync::atomic::AtomicU64;
 
 /// So large are the devices of a node, and a thousandth of it is the least that its records
 /// may be told to take. Three copies of them are on the three nodes.
@@ -13,6 +14,13 @@ const DEVICE: u64 = 32 << 20;
 const WRITES: usize = 6_000;
 /// The group's leader looks once a minute, at what is older than a minute.
 const LOOKED: Duration = Duration::from_secs(150);
+
+/// Sizes of this scenario's own. Those that all scenarios share grow with each that ran before,
+/// until so many writes fill the disks.
+fn small_size() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(100);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 #[given("a 3-node mTLS kiseki cluster of its own with small disks")]
 async fn given_small_cluster(w: &mut KisekiWorld) {
@@ -47,7 +55,7 @@ async fn when_held(w: &mut KisekiWorld) {
 
 #[when("clients store more at every node than there is room for records")]
 async fn when_much(w: &mut KisekiWorld) {
-    let load = Load::start(w);
+    let load = Load::of_sizes(w, small_size);
     let until = Instant::now() + Duration::from_secs(240);
     // Each write that is served is read once.
     while load.served.load(Ordering::Relaxed) < 2 * WRITES {
