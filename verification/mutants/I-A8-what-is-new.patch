@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/audit_retention_kernel.rs
++++ b/crates/kiseki-audit/src/audit_retention_kernel.rs
+@@ -19,7 +19,6 @@
+         && to_ms <= handed_over_to_ms
+         && window_ms <= now_ms
+         && away_ms <= now_ms - window_ms
+-        && to_ms <= now_ms - window_ms
+ }
+ 
+ /// All that is before `to_ms` has been kept for `kept_ms`.

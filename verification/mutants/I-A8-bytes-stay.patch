@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/operation_records/removing.rs
++++ b/crates/kiseki-server/src/operation_records/removing.rs
+@@ -67,7 +67,6 @@
+                     segments = segments.len(),
+                     "audit records of operations were removed: their time was over, or there was no room"
+                 );
+-                owed.extend(segments);
+             }
+             // Something came before it: the next round looks again.
+             Ok(_) => {}

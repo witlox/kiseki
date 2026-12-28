@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -338,7 +338,7 @@
+         let at_ms = at_ms.max(self.reached_ms().unwrap_or(0));
+         match of {
+             LimitsOf::Cluster => self.limits.cluster.set(at_ms, to),
+-            LimitsOf::Node(node) if self.nodes.contains_key(&node.0) => {
++            LimitsOf::Node(node) if node.0 > 0 || self.nodes.contains_key(&node.0) => {
+                 let own = self.limits.nodes.entry(node.0).or_default();
+                 own.set(&self.limits.cluster, at_ms, to);
+             }

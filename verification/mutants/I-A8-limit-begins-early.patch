@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -335,7 +335,6 @@
+         if !to.are_admitted() {
+             return false;
+         }
+-        let at_ms = at_ms.max(self.reached_ms().unwrap_or(0));
+         match of {
+             LimitsOf::Cluster => self.limits.cluster.set(at_ms, to),
+             LimitsOf::Node(node) if self.nodes.contains_key(&node.0) => {

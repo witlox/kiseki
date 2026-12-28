@@ -196,3 +196,17 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     And clients store and read at every node, and node-1 hears nothing from the others for a while
     And clients store and read at every node, and node-3 is killed meanwhile
     Then within 60 seconds every answer is on record once, or the node that was killed has a gap there
+
+  # ADR-009 (2026-12-28), I-A8. A segment is removed as a whole, the oldest first, and only when
+  # nobody holds it. This is for want of room: the least age is a day, so that part is in tests
+  # of the ledger only. Mutant: I-A8.
+  @integration @s3 @lemma:I-A8
+  Scenario: Records of operations leave the audit log when they may, and it says up to when (I-A8)
+    Given a 3-node mTLS kiseki cluster of its own with small disks
+    When anyone of the tenant that NFS serves may do everything
+    And a cluster admin limits the records of operations to 0.1 percent of a node
+    And the tenant's admin holds the tenant's records
+    And clients store more at every node than there is room for records
+    Then none of the tenant's records has left when it is time
+    When the tenant's admin lifts the hold
+    Then the oldest records leave at every node, and the audit log says up to when

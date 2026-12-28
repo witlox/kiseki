@@ -25,6 +25,8 @@ mod idp_fetch;
 mod operation_records;
 #[path = "admin/providers.rs"]
 mod providers;
+#[path = "admin/records_kept.rs"]
+mod records_kept;
 #[path = "admin/records_read.rs"]
 mod records_read;
 #[path = "admin/rights.rs"]
@@ -1127,6 +1129,10 @@ fn print_usage() {
          \x20                                cannot be recorded is refused\n\
          \x20 operation-records read <from> [<to>]   What was done, by whom and when; times such\n\
          \x20                                as 2026-12-28T17:00:00Z or 2026-12-28\n\
+         \x20 operation-records hold show|on|off [<tenant>]   While held, no record leaves;\n\
+         \x20                                a cluster admin names the tenant\n\
+         \x20 operation-records limits show   How long records are kept, for a cluster admin\n\
+         \x20 operation-records limits [node <id>] [<n> days] [<n> percent]\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 config show [--node N | --all] Show runtime knobs\n\
          \x20 --version                      Print version\n\

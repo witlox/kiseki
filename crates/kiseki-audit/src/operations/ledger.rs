@@ -12,9 +12,13 @@ use kiseki_common::ids::{CompositionId, NodeId, OrgId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use self::removal::{Held, HeldBy, LimitsOf, Remove, Room, WINDOW_MS};
+use super::limits::SetLimits;
 use super::record::Record;
 use super::recorder::Lost;
 use super::ship::{FileId, Gone, HandOver, Position, Remains, Start, Stored};
+
+mod removal;
 
 /// So many bytes of records of begun requests are in the group at most: each voter has them
 /// in memory.
@@ -34,6 +38,11 @@ pub struct Ledger {
     nodes: BTreeMap<u64, OfNode>,
     /// The size of the records of begun requests, for each tenant.
     begun: BTreeMap<Uuid, u64>,
+    #[serde(default)]
+    limits: removal::AllLimits,
+    /// The tenants of which nothing leaves, and since when.
+    #[serde(default)]
+    holds: BTreeMap<Uuid, removal::Holds>,
 }
 
 /// What a node handed over.
@@ -54,6 +63,11 @@ struct OfNode {
     /// [`Ledger::gone`] was the last that was said of it.
     #[serde(default)]
     gone: bool,
+    #[serde(default)]
+    fits: removal::Fits,
+    /// It was longer than a window without this group until then.
+    #[serde(default)]
+    steady_since_ms: u64,
 }
 
 /// What it handed over of one tenant.
@@ -65,6 +79,9 @@ struct OfTenant {
     up_to: Option<(Uuid, u64)>,
     #[serde(with = "listed")]
     begun: BTreeMap<(Uuid, u64), Record>,
+    /// Records that ended before this have left the log. It only advances.
+    #[serde(default)]
+    horizon_ms: u64,
 }
 
 /// A command to the audit group. New ones come last: it is stored by position.
@@ -92,12 +109,50 @@ pub enum Change {
     },
     /// [`Ledger::gone`].
     Gone(Gone),
+    /// [`Ledger::remove`].
+    Remove(Remove),
+    /// What a node has for its records.
+    Room {
+        /// Which.
+        node: NodeId,
+        /// For records that are made from then on, or from now on if it is more.
+        at_ms: u64,
+        /// What.
+        room: Room,
+    },
+    /// How long records are kept.
+    Limits {
+        /// Whose.
+        of: LimitsOf,
+        /// For records that are made from then on, or from now on if it is a higher one.
+        at_ms: u64,
+        /// To what.
+        to: SetLimits,
+    },
+    /// Nothing of a tenant leaves any more, or it may again.
+    Hold {
+        /// Whose.
+        tenant: OrgId,
+        /// Who says so. Each lifts their own only.
+        by: HeldBy,
+        /// Since when. `None` lifts it.
+        since_ms: Option<u64>,
+    },
+    /// [`Self::HandOver`], and when that was.
+    Taken {
+        /// What.
+        file: HandOver,
+        /// By the clock of the leader.
+        at_ms: u64,
+    },
 }
 
 impl std::fmt::Display for Change {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::HandOver(file) => write!(f, "file {:?} of node {}", file.file, file.node.0),
+            Self::HandOver(file) | Self::Taken { file, .. } => {
+                write!(f, "file {:?} of node {}", file.file, file.node.0)
+            }
             Self::Begun { node, records, .. } => {
                 write!(f, "{} begun at node {}", records.len(), node.0)
             }
@@ -105,6 +160,12 @@ impl std::fmt::Display for Change {
                 write!(f, "{} segments of node {} merged", from.len(), node.0)
             }
             Self::Gone(gone) => write!(f, "node {} is gone", gone.node.0),
+            Self::Remove(remove) => write!(f, "{remove:?}"),
+            Self::Room { node, room, .. } => write!(f, "node {} has {room:?}", node.0),
+            Self::Limits { of, to, .. } => write!(f, "{of:?}: {to:?}"),
+            Self::Hold {
+                tenant, since_ms, ..
+            } => write!(f, "hold on {tenant:?}: {since_ms:?}"),
         }
     }
 }
@@ -118,6 +179,8 @@ pub enum Answer {
     NotNow,
     /// Done, but not for these tenants.
     NotFor(Vec<OrgId>),
+    /// These segments are not in the log any more.
+    Removed(Vec<CompositionId>),
 }
 
 /// What an auditor is told of one tenant at one node.
@@ -135,6 +198,8 @@ pub struct Told {
     pub lost: Vec<Lost>,
     /// What may be lost, of any tenant.
     pub missing_ms: Vec<(u64, u64)>,
+    /// What ended before this was there, and has been removed (`I-A8`).
+    pub horizon_ms: u64,
 }
 
 /// A file that the group does not take now.
@@ -196,6 +261,30 @@ impl Ledger {
             } => return Answer::NotFor(self.begun(*node, *spool, records)),
             Change::Merge { node, from, into } => self.merge(*node, from, into),
             Change::Gone(gone) => self.gone(gone),
+            Change::Remove(remove) => {
+                let removed = self.remove(remove);
+                return removed.map_or(Answer::NotNow, Answer::Removed);
+            }
+            Change::Room { node, at_ms, room } => {
+                self.set_room(*node, *at_ms, *room);
+                true
+            }
+            Change::Limits { of, at_ms, to } => self.set_limits(*of, *at_ms, *to),
+            Change::Hold {
+                tenant,
+                by,
+                since_ms,
+            } => {
+                self.hold(*tenant, *by, *since_ms);
+                true
+            }
+            Change::Taken { file, at_ms } => {
+                let taken = self.hand_over(file).is_ok();
+                if taken {
+                    self.heard(file.node, file.complete_to_ms, *at_ms);
+                }
+                taken
+            }
         };
         if done {
             Answer::Done
@@ -223,6 +312,9 @@ impl Ledger {
         node.gone = false;
         node.last = Some(id);
         node.taken.insert(spool, id.place());
+        if file.complete_to_ms > node.complete_to_ms.saturating_add(WINDOW_MS) {
+            node.steady_since_ms = file.complete_to_ms;
+        }
         node.complete_to_ms = node.complete_to_ms.max(file.complete_to_ms);
         node.ended = file.ended;
         node.damaged = file.damaged;
@@ -408,6 +500,7 @@ impl Ledger {
                     begun: there.begun.into_values().collect(),
                     lost: there.lost,
                     missing_ms: node.missing_ms.clone(),
+                    horizon_ms: there.horizon_ms,
                 }
             })
             .collect()
@@ -428,6 +521,7 @@ impl Ledger {
             begun: Vec::new(),
             lost: Vec::new(),
             missing_ms: Vec::new(),
+            horizon_ms: 0,
         }));
         told.sort_by_key(|t| t.node.0);
         told

@@ -14,26 +14,26 @@ use crate::steps::s3_keys::{admin_ends, S3Keys, OPEN};
 
 /// A request that a client has sent. Its size tells it from every other of the scenario.
 #[derive(Clone, Debug)]
-struct Asked {
-    node: u64,
+pub(super) struct Asked {
+    pub(super) node: u64,
     /// Protocol, operation and who asked. Nobody shows who they are in a load.
-    what: (&'static str, &'static str, Option<&'static str>),
+    pub(super) what: (&'static str, &'static str, Option<&'static str>),
     bytes: u64,
     /// What the record has to say, `None` if the client had no answer.
     outcome: Option<&'static str>,
     /// When it was sent, and when it was answered or given up.
-    ms: [u64; 2],
+    pub(super) ms: [u64; 2],
 }
 
 /// What clients asked for, and what happened to the nodes meanwhile.
 #[derive(Default)]
 pub(super) struct Clients {
-    asked: Vec<Asked>,
+    pub(super) asked: Vec<Asked>,
     /// The node that was killed, and when.
     killed: Option<(u64, u64)>,
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     u64::try_from(now.expect("after 1970").as_millis()).expect("fits")
 }
@@ -68,15 +68,17 @@ fn ms_of(text: &str) -> u64 {
 
 /// What `kiseki-admin operation-records read` tells the admin of a tenant.
 #[derive(Debug, Default)]
-struct Trail {
+pub(super) struct Trail {
     records: Vec<serde_json::Value>,
     /// Up to when each node's records are there.
     complete: std::collections::BTreeMap<u64, u64>,
     /// The node, and from when to when.
-    gaps: Vec<(u64, [u64; 2])>,
+    pub(super) gaps: Vec<(u64, [u64; 2])>,
+    /// Up to when a node's records were removed.
+    pub(super) removed: std::collections::BTreeMap<u64, u64>,
 }
 
-fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String> {
+pub(super) fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String> {
     let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
     let admin = certs.mint_tenant_admin_cert(&tenant.to_string());
     let read = ["operation-records", "read", "2026-01-01"];
@@ -93,6 +95,9 @@ fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String> {
         let node = line["node"].as_u64().expect("a node");
         if let Some(gaps) = line["gaps"].as_array() {
             trail.complete.insert(node, at(&line["complete_to"]));
+            if !line["removed_before"].is_null() {
+                trail.removed.insert(node, at(&line["removed_before"]));
+            }
             let gaps = gaps
                 .iter()
                 .map(|gap| (node, [at(&gap["from"]), at(&gap["to"])]));
@@ -105,7 +110,7 @@ fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String> {
 }
 
 /// The audit log once it has every node's records up to now.
-async fn complete_trail(w: &KisekiWorld, within: Duration) -> Trail {
+pub(super) async fn complete_trail(w: &KisekiWorld, within: Duration) -> Trail {
     let (now, until) = (now_ms(), Instant::now() + within);
     loop {
         let trail = trail(w, OWNER);
@@ -126,7 +131,7 @@ async fn complete_trail(w: &KisekiWorld, within: Duration) -> Trail {
 
 impl Asked {
     /// The records of it.
-    fn records<'a>(&self, trail: &'a Trail) -> Vec<&'a serde_json::Value> {
+    pub(super) fn records<'a>(&self, trail: &'a Trail) -> Vec<&'a serde_json::Value> {
         let (_, operation, _) = self.what;
         let of_it = |record: &&serde_json::Value| {
             record["bytes"] == self.bytes && record["operation"] == operation
@@ -163,7 +168,7 @@ impl Asked {
     }
 }
 
-fn all_on_record(asked: &[Asked], trail: &Trail) {
+pub(super) fn all_on_record(asked: &[Asked], trail: &Trail) {
     let wrong: Vec<_> = asked
         .iter()
         .filter_map(|asked| asked.wrong(trail))
@@ -395,10 +400,10 @@ async fn when_open(w: &mut KisekiWorld) {
 }
 
 /// Clients that store and read at every node until they are told to stop.
-struct Load {
+pub(super) struct Load {
     stop: Arc<AtomicBool>,
     /// So many requests were done.
-    served: Arc<AtomicUsize>,
+    pub(super) served: Arc<AtomicUsize>,
     clients: Vec<JoinHandle<Vec<Asked>>>,
 }
 
@@ -413,7 +418,7 @@ fn outcome_of(status: reqwest::StatusCode) -> Option<&'static str> {
 }
 
 impl Load {
-    fn start(w: &KisekiWorld) -> Self {
+    pub(super) fn start(w: &KisekiWorld) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicUsize::new(0));
         let https = tenant_https(cluster(w), OrgId(OWNER)).expect("a client");
@@ -486,7 +491,7 @@ impl Load {
         }
     }
 
-    async fn end(self, w: &mut KisekiWorld) {
+    pub(super) async fn end(self, w: &mut KisekiWorld) {
         self.stop.store(true, Ordering::Relaxed);
         for client in self.clients {
             let asked = client.await.expect("a client");

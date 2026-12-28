@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -240,7 +240,7 @@
+         let limits = self.limits.of(remove.node.0);
+         let mut goes = tenant.segments.iter().filter(|s| s.ended_ms.1 < to);
+         // The first record of a segment has the highest limit.
+-        let ended = |s: &Stored| retention_has_ended(to, now, limits.kept_ms(s.ended_ms.0));
++        let ended = |s: &Stored| retention_has_ended(to, now, limits.kept_ms(s.ended_ms.1));
+         let counted = self.counted(node);
+         let over = |s: &Stored| {
+             let made_ms = s.ended_ms.0;

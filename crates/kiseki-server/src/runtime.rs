@@ -3299,12 +3299,20 @@ pub async fn run_main(
             node: cfg.node_id,
             others: Arc::clone(&audit_transport),
         };
+        // Its data devices, or the system disk if the data is there.
+        let devices = local_chunk_store.storage_stats().await.device_total_bytes;
+        let system_disk = boot_capacity.as_ref().map_or(0, |disk| disk.total_bytes);
+        let room = kiseki_audit::operations::ledger::Room {
+            capacity: if devices > 0 { devices } else { system_disk },
+            stored_percent: durability.strategy.stored_percent() as u64,
+        };
         let running = crate::operation_records::running::Running::start(
             dir,
             way,
             &gw,
             object_flush_interval(),
             cluster_control_store.clone(),
+            room,
         )
         .map_err(|e| format!("the audit spool in {}: {e}", dir.display()))?;
         running.report(&metrics);
@@ -4309,6 +4317,8 @@ pub async fn run_main(
             Arc::clone(&gw),
             std::time::Duration::ZERO,
         );
+        let keeper = crate::operation_records::keeping::Keeping(way.clone());
+        control_grpc = control_grpc.with_records_keeper(Arc::new(keeper));
         control_grpc = control_grpc.with_records_reader(Arc::new(
             crate::operation_records::reading::Reading {
                 way: kiseki_audit::operations::group::Asked(way),

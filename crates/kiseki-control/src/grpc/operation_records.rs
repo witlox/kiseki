@@ -3,13 +3,39 @@
 
 use std::sync::Arc;
 
+use kiseki_common::ids::{NodeId, OrgId};
 use kiseki_proto::v1 as pb;
 use tonic::{Request, Response, Status};
 
-use super::authz::require_tenant_admin;
-use super::control_service::{asked_namespace, control_actor, ControlGrpc};
+use super::authz::{extract_role, require_admin, require_tenant_admin, CallerRole};
+use super::control_service::{asked_namespace, control_actor, org_id_of, ControlGrpc};
 use crate::control_audit::{audited, ControlAuditAction};
-use crate::operation_records::{Parts, RecordsChange, RecordsRegistry};
+use crate::operation_records::{
+    Parts, RecordHolder, RecordLimits, RecordsChange, RecordsKeeper, RecordsRegistry,
+};
+
+/// Whose records are meant, and as whom it is asked.
+#[allow(clippy::result_large_err)]
+fn held_by<T>(
+    request: &Request<T>,
+    tenant: Option<&pb::OrgId>,
+) -> Result<(OrgId, RecordHolder), Status> {
+    let named = tenant.map(|t| {
+        let not_one = || Status::invalid_argument("tenant_id must be a tenant's id");
+        org_id_of(&t.value).ok_or_else(not_one)
+    });
+    let named = named.transpose()?;
+    if extract_role(request) == CallerRole::ClusterAdmin {
+        let whose = || Status::invalid_argument("a cluster admin names the tenant");
+        return Ok((named.ok_or_else(whose)?, RecordHolder::Cluster));
+    }
+    let tenant = require_tenant_admin(request)?;
+    if named.is_some_and(|named| named != tenant) {
+        let why = "a tenant's admin holds the records of the own tenant only";
+        return Err(Status::permission_denied(why));
+    }
+    Ok((tenant, RecordHolder::Tenant))
+}
 
 impl ControlGrpc {
     async fn ready_records(&self) -> Result<Arc<dyn RecordsRegistry>, Status> {
@@ -81,6 +107,90 @@ impl ControlGrpc {
         })?;
         let parts = reader.read(tenant, asked.from_ms, to_ms).await?;
         Ok(Response::new(parts))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn keeper(&self) -> Result<&Arc<dyn RecordsKeeper>, Status> {
+        self.records_keeper.as_ref().ok_or_else(|| {
+            Status::failed_precondition("a server without KISEKI_DATA_DIR keeps no records")
+        })
+    }
+
+    pub(super) async fn record_limits(
+        &self,
+        request: Request<pb::GetRecordLimitsRequest>,
+    ) -> Result<Response<pb::GetRecordLimitsResponse>, Status> {
+        require_admin(&request)?;
+        let limits = self.keeper()?.limits().await?;
+        let limits = limits.into_iter().map(|of| pb::RecordLimits {
+            node_id: of.node.map(|node| node.0),
+            kept_ms: of.kept_ms,
+            share_ppm: of.share_ppm,
+        });
+        let limits = limits.collect();
+        Ok(Response::new(pb::GetRecordLimitsResponse { limits }))
+    }
+
+    pub(super) async fn change_record_limits(
+        &self,
+        request: Request<pb::SetRecordLimitsRequest>,
+    ) -> Result<Response<pb::SetRecordLimitsResponse>, Status> {
+        require_admin(&request)?;
+        let actor = control_actor(&request);
+        let to = request.into_inner().limits.unwrap_or_default();
+        let to = RecordLimits {
+            node: to.node_id.map(NodeId),
+            kept_ms: to.kept_ms,
+            share_ppm: to.share_ppm,
+        };
+        if to.kept_ms.is_none() && to.share_ppm.is_none() {
+            return Err(Status::invalid_argument("no limit is named"));
+        }
+        let recorder = Arc::clone(self.require_audit("SetRecordLimits")?);
+        let keeper = Arc::clone(self.keeper()?);
+        // One node writes these records (`I-A7`): the control plane's leader.
+        self.ready_records().await?;
+        let action = ControlAuditAction::ChangeRecordLimits(to);
+        audited(recorder, actor, action, move || async move {
+            keeper.set_limits(to).await
+        })
+        .await?;
+        Ok(Response::new(pb::SetRecordLimitsResponse {}))
+    }
+
+    pub(super) async fn record_hold(
+        &self,
+        request: Request<pb::GetRecordHoldRequest>,
+    ) -> Result<Response<pb::RecordHold>, Status> {
+        let (tenant, _) = held_by(&request, request.get_ref().tenant_id.as_ref())?;
+        Ok(Response::new(self.keeper()?.held(tenant).await?))
+    }
+
+    pub(super) async fn change_record_hold(
+        &self,
+        request: Request<pb::SetRecordHoldRequest>,
+    ) -> Result<Response<pb::RecordHold>, Status> {
+        let (tenant, by) = held_by(&request, request.get_ref().tenant_id.as_ref())?;
+        let on = request.get_ref().on;
+        let actor = control_actor(&request);
+        let recorder = Arc::clone(self.require_audit("SetRecordHold")?);
+        let keeper = Arc::clone(self.keeper()?);
+        self.ready_records().await?;
+        let action = ControlAuditAction::HoldRecords { tenant, by, on };
+        let done = Arc::clone(&keeper);
+        audited(recorder, actor, action, move || async move {
+            done.hold(tenant, by, on).await
+        })
+        .await?;
+        // Asked after it holds: what it covers cannot leave any more.
+        let held = keeper.held(tenant).await.map_err(|why| {
+            let is = if on { "on" } else { "off" };
+            let why = why.message();
+            Status::unavailable(format!(
+                "the hold is {is}, but what it covers is not known: {why}"
+            ))
+        })?;
+        Ok(Response::new(held))
     }
 }
 

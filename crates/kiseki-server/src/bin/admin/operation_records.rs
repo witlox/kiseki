@@ -7,6 +7,7 @@ use kiseki_proto::v1 as pb;
 use pb::control_service_client::ControlServiceClient as Client;
 use pb::set_operation_records_request::{ReadsIn, What};
 
+use super::records_kept::{self, Kept};
 use super::{namespace_of, on_control_leader, records_read, ServerFlags, ServerTarget};
 
 /// What to do.
@@ -18,10 +19,13 @@ pub enum Step {
     Turn(What),
     /// Print the records from the first time to before the second one.
     Read(u64, u64),
+    /// How long they are kept.
+    Kept(Kept),
 }
 
-const TAKES: &str = "operation-records takes `show`, `reads on|off [<bucket>]`, `first on|off` \
-                     or `read <from> [<to>]`";
+const TAKES: &str = "operation-records takes `show`, `reads on|off [<bucket>]`, `first on|off`, \
+                     `read <from> [<to>]`, `hold show|on|off [<tenant>]`, `limits show` or \
+                     `limits [node <id>] [<n> days] [<n> percent]`";
 
 /// The words after `operation-records`.
 pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
@@ -57,6 +61,7 @@ pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
             namespace_id: Some(namespace_of(bucket)),
             on: on(word)?,
         })),
+        ["hold" | "limits", ..] => Step::Kept(records_kept::parse(&words).ok_or(TAKES)?),
         _ => return Err(TAKES.into()),
     };
     Ok((step, flags.target("operation-records")?))
@@ -92,6 +97,7 @@ fn shown(got: &pb::GetOperationRecordsResponse, json: bool) -> String {
 pub fn run(step: &Step, control: &ServerTarget, json: bool) -> Result<String, String> {
     match step {
         Step::Read(from, to) => records_read::run(*from, *to, control, json),
+        Step::Kept(what) => records_kept::run(what, control, json),
         Step::Show => {
             let got = on_control_leader(control, |channel| async move {
                 let ask = pb::GetOperationRecordsRequest {};

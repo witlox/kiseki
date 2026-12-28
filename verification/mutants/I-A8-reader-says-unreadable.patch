@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/read.rs
++++ b/crates/kiseki-audit/src/operations/read.rs
+@@ -144,7 +144,7 @@
+                             continue;
+                         }
+                         _ => {
+-                            let why = if removed {
++                            let why = if false && removed {
+                                 "they were removed a moment ago: their time was over, or there was no room".to_owned()
+                             } else {
+                                 why

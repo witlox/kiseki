@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/read.rs
++++ b/crates/kiseki-audit/src/operations/read.rs
+@@ -112,7 +112,7 @@
+             complete_to_ms: told.complete_to_ms,
+             lost: lost.collect(),
+             missing_ms: missing.collect(),
+-            removed_before_ms: told.horizon_ms,
++            removed_before_ms: 0,
+         };
+         if to.send(head).await.is_err() {
+             return Ok(());

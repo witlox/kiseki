@@ -461,14 +461,28 @@ impl OpenRaftAuditStore {
     /// # Errors
     /// `NotLeader` when another node leads; `Unavailable` for any other failure, and then
     /// it may have been carried out.
-    pub async fn change_operations(&self, change: Change) -> Result<Answer, AppendFromError> {
-        if let Change::HandOver(file) = &change {
+    pub async fn change_operations(&self, mut change: Change) -> Result<Answer, AppendFromError> {
+        if let Change::HandOver(file) | Change::Taken { file, .. } = &change {
             if file.complete_to_ms
                 > crate::store::now_ms().saturating_add(crate::operations::AHEAD_MS)
             {
                 // Its records could not be removed for as long as it is ahead (`I-A8`).
                 return Ok(Answer::NotNow);
             }
+        }
+        if let Change::HandOver(file) = change {
+            change = Change::Taken { file, at_ms: 0 };
+        }
+        match &mut change {
+            // A lower limit counts for what is made after it, so nobody else may say when it was.
+            Change::Limits { at_ms: when, .. }
+            | Change::Room { at_ms: when, .. }
+            | Change::Taken { at_ms: when, .. }
+            | Change::Hold {
+                since_ms: Some(when),
+                ..
+            } => *when = crate::store::now_ms(),
+            _ => {}
         }
         let written = self.raft.client_write(AuditCommand::Operations(change));
         let written = written.await.map_err(map_append_error)?;
@@ -514,6 +528,14 @@ impl OpenRaftAuditStore {
             Ask::Mergeable { node, without } => {
                 let look =
                     move |ledger: &Ledger| Reply::Mergeable(ledger.mergeable(node, &without));
+                self.operations(look).await
+            }
+            Ask::Limits => {
+                let look = |ledger: &Ledger| Reply::Limits(ledger.limits());
+                self.operations(look).await
+            }
+            Ask::Held(tenant) => {
+                let look = move |ledger: &Ledger| Reply::Held(ledger.held(tenant));
                 self.operations(look).await
             }
             Ask::Of(tenant) => {
@@ -819,6 +841,8 @@ mod restart_tests {
     #[tokio::test]
     async fn the_ledger_of_operations_outlives_a_restart() {
         use crate::operations::ledger::tests::{handed, of, segment, NODE, SPOOL};
+        use crate::operations::ledger::{HeldBy, LimitsOf};
+        use crate::operations::limits::{SetLimits, DAY_MS};
         use crate::operations::ship::HandOver;
         use crate::operations::tests::tenant;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -856,7 +880,31 @@ mod restart_tests {
         assert_eq!(change(Change::HandOver(ahead)).await, Ok(Answer::NotNow));
         let second = Change::HandOver(handed(2, vec![segment(1, (6, 7))]));
         assert_eq!(change(second).await, Ok(Answer::Done));
+        // Whatever time is said: with a limit from the beginning of time, or a hold from its end,
+        // somebody could remove the record of what they have just done.
+        let lower = Change::Limits {
+            of: LimitsOf::Cluster,
+            at_ms: 0,
+            to: SetLimits {
+                kept_ms: Some(DAY_MS),
+                share_ppm: None,
+            },
+        };
+        let set_hold = Change::Hold {
+            tenant: tenant(1),
+            by: HeldBy::Tenant,
+            since_ms: Some(u64::MAX),
+        };
+        let since = crate::store::now_ms();
+        assert_eq!(change(lower).await, Ok(Answer::Done));
+        assert_eq!(change(set_hold).await, Ok(Answer::Done));
+        let Ok(Reply::Held(held)) = store.ask(Ask::Held(tenant(1))).await else {
+            panic!("no answer");
+        };
+        assert!((since..=crate::store::now_ms()).contains(&held.by_tenant_ms.unwrap()));
         let before = store.operations(Clone::clone).await.expect("read");
+        assert_eq!(before.kept_ms(NODE, since - 1), 30 * DAY_MS);
+        assert_eq!(before.kept_ms(NODE, u64::MAX), DAY_MS);
         store.raft.shutdown().await.expect("shutdown");
         drop(store);
 

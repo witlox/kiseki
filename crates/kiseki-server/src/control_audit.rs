@@ -14,7 +14,7 @@ use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, Wall
 use kiseki_control::control_audit::{
     AuditPhase, ControlAuditAction, ControlAuditRecorder, FileRightsChange, ProviderChange,
 };
-use kiseki_control::operation_records::RecordsChange;
+use kiseki_control::operation_records::{RecordHolder, RecordsChange};
 use kiseki_control::retention::DurableHoldScope;
 
 /// Records control-plane actions in the cluster audit log through its
@@ -327,6 +327,34 @@ pub(crate) fn describe(
             } else {
                 audit_text!["SetOperationRecords, ", which, on, ": ", outcome]
             };
+            (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
+        ControlAuditAction::ChangeRecordLimits(to) => {
+            let whose = to.node.map_or_else(
+                || audit_text!["the cluster"],
+                |node| audit_text!["node ", node.0],
+            );
+            let kept = to.kept_ms.map(|ms| audit_text![", kept for ", ms, " ms"]);
+            let share = to.share_ppm;
+            let share = share.map(|ppm| audit_text![", ", ppm, " millionths of a node"]);
+            let nothing = || audit_text![""];
+            let text = audit_text![
+                "SetRecordLimits of ",
+                whose,
+                kept.unwrap_or_else(nothing),
+                share.unwrap_or_else(nothing),
+                ": ",
+                outcome
+            ];
+            (AuditEventType::PolicyChange, None, text)
+        }
+        ControlAuditAction::HoldRecords { tenant, by, on } => {
+            let by = match by {
+                RecordHolder::Tenant => "the tenant's",
+                RecordHolder::Cluster => "the cluster's",
+            };
+            let on = if *on { ", on" } else { ", off" };
+            let text = audit_text!["SetRecordHold, ", by, on, ": ", outcome];
             (AuditEventType::PolicyChange, Some(*tenant), text)
         }
         ControlAuditAction::ChangeProviders { tenant, what } => (
@@ -739,6 +767,8 @@ mod topology_audit_tests {
 
 #[cfg(test)]
 mod tests {
+    use kiseki_control::operation_records::RecordLimits;
+
     use super::*;
     use kiseki_audit::store::{AuditLog, AuditQuery};
     use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
@@ -1027,6 +1057,46 @@ mod tests {
                 Some(t),
                 "SetOperationRecords, reads are recorded in namespace \
                  00000000-0000-0000-0000-000000000008, on: applied",
+            ),
+            (
+                ControlAuditAction::ChangeRecordLimits(RecordLimits {
+                    node: Some(kiseki_common::ids::NodeId(3)),
+                    kept_ms: Some(86_400_000),
+                    share_ppm: None,
+                }),
+                AuditEventType::PolicyChange,
+                None,
+                "SetRecordLimits of node 3, kept for 86400000 ms: applied",
+            ),
+            (
+                ControlAuditAction::ChangeRecordLimits(RecordLimits {
+                    node: None,
+                    kept_ms: None,
+                    share_ppm: Some(1000),
+                }),
+                AuditEventType::PolicyChange,
+                None,
+                "SetRecordLimits of the cluster, 1000 millionths of a node: applied",
+            ),
+            (
+                ControlAuditAction::HoldRecords {
+                    tenant: t,
+                    by: RecordHolder::Tenant,
+                    on: true,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetRecordHold, the tenant's, on: applied",
+            ),
+            (
+                ControlAuditAction::HoldRecords {
+                    tenant: t,
+                    by: RecordHolder::Cluster,
+                    on: false,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetRecordHold, the cluster's, off: applied",
             ),
             (
                 ControlAuditAction::ChangePolicy {

@@ -143,6 +143,7 @@ fn told(part: Part, keys: Option<&TenantKeyMaterial>) -> pb::OperationRecordsPar
             complete_to_ms,
             lost,
             missing_ms,
+            removed_before_ms,
         } => {
             let gap = |(from_ms, to_ms), records| part::Gap {
                 from_ms,
@@ -157,6 +158,7 @@ fn told(part: Part, keys: Option<&TenantKeyMaterial>) -> pb::OperationRecordsPar
                 node_id: node.0,
                 complete_to_ms,
                 gaps: lost.chain(missing).collect(),
+                removed_before_ms,
             })
         }
         Part::Records(records) => {

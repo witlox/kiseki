@@ -36,6 +36,7 @@ mod kerberos;
 mod nfs;
 mod objects;
 mod records;
+mod retention;
 pub(super) use records::gaps_in_the_audit_log;
 
 const COUNTS: Duration = Duration::from_secs(60);

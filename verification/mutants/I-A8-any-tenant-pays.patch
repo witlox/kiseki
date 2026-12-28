@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -220,7 +220,7 @@
+         let all = counted.values().copied().fold(0, u64::saturating_add);
+         let most = counted.values().max();
+         let share = self.limits.of(id.0).share(made_ms, node.fits.0.of(made_ms));
+-        all > share && counted.get(&tenant) == most
++        all > share
+     }
+ 
+     /// Whether the horizon may be at `to_ms` at `at_ms`, by what is there now.

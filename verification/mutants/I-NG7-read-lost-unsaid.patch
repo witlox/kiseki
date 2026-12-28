@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-audit/src/operations/read.rs b/crates/kiseki-audit/src/operations/read.rs
 --- a/crates/kiseki-audit/src/operations/read.rs
 +++ b/crates/kiseki-audit/src/operations/read.rs
-@@ -107,7 +107,7 @@
+@@ -110,7 +110,7 @@
          let head = Part::Node {
              node,
              complete_to_ms: told.complete_to_ms,
 -            lost: lost.collect(),
 +            lost: lost.take(0).collect(),
              missing_ms: missing.collect(),
+             removed_before_ms: told.horizon_ms,
          };
-         if to.send(head).await.is_err() {

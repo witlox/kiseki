@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -112,7 +112,7 @@
+ 
+ impl AllLimits {
+     fn of(&self, node: u64) -> Limits {
+-        let own = self.nodes.get(&node);
++        let own = self.nodes.get(&node).filter(|_| false);
+         own.map_or_else(|| self.cluster.clone(), |own| own.or(&self.cluster))
+     }
+ }

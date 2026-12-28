@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -370,7 +370,7 @@
+         let holds = self.holds.entry(tenant.0).or_default();
+         let one = match by {
+             HeldBy::Tenant => &mut holds.tenant,
+-            HeldBy::Cluster => &mut holds.cluster,
++            HeldBy::Cluster => &mut holds.tenant,
+         };
+         // The first counts: it has held since then.
+         *one = since_ms.map(|ms| one.unwrap_or(ms));

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -373,7 +373,7 @@
+             HeldBy::Cluster => &mut holds.cluster,
+         };
+         // The first counts: it has held since then.
+-        *one = since_ms.map(|ms| one.unwrap_or(ms));
++        *one = since_ms;
+         if *holds == Holds::default() {
+             self.holds.remove(&tenant.0);
+         }

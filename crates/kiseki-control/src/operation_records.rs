@@ -1,7 +1,7 @@
 //! What a tenant's admin says about the records of its data operations (`I-NG7`, ADR-009
 //! amendment of 2026-12-28): the server implements this over the control-plane Raft.
 
-use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_common::ids::{NamespaceId, NodeId, OrgId};
 use serde::{Deserialize, Serialize};
 use tonic::Status;
 
@@ -42,6 +42,55 @@ pub trait RecordsReader: Send + Sync {
     /// `UNAVAILABLE`: the audit log or the tenant's keys are not to be had now. The same can
     /// come as the last part.
     async fn read(&self, tenant: OrgId, from_ms: u64, to_ms: u64) -> Result<Parts, Status>;
+}
+
+/// How long records are kept, and how much of a node's capacity they may take (`I-A8`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordLimits {
+    /// `None`: of every node that has none of its own.
+    pub node: Option<NodeId>,
+    /// In milliseconds. `None` leaves it as it is.
+    pub kept_ms: Option<u64>,
+    /// In millionths. `None` leaves it as it is.
+    pub share_ppm: Option<u64>,
+}
+
+/// Who holds a tenant's records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordHolder {
+    /// The tenant's own admin.
+    Tenant,
+    /// A cluster admin.
+    Cluster,
+}
+
+/// Where it is kept when records leave: the audit log itself.
+#[tonic::async_trait]
+pub trait RecordsKeeper: Send + Sync {
+    /// The cluster's, and those of nodes that have their own.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE`: the audit log does not answer.
+    async fn limits(&self) -> Result<Vec<RecordLimits>, Status>;
+
+    /// Sets them. A lower one counts only for records that are made from now on.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT`: too low or too high. `UNAVAILABLE`: the audit log did not say that
+    /// it has them.
+    async fn set_limits(&self, to: RecordLimits) -> Result<(), Status>;
+
+    /// Who holds the records of `tenant`.
+    ///
+    /// # Errors
+    /// Like [`Self::limits`].
+    async fn held(&self, tenant: OrgId) -> Result<kiseki_proto::v1::RecordHold, Status>;
+
+    /// `by` holds the records of `tenant`, or does not any more.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE`: the audit log did not say that it is so.
+    async fn hold(&self, tenant: OrgId, by: RecordHolder, on: bool) -> Result<(), Status>;
 }
 
 /// Where the switches are.

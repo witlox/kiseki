@@ -1,0 +1,12 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -332,9 +332,6 @@
+     /// From `at_ms` on, or from when most nodes have reached, if the leader's clock is behind.
+     /// `false`, and nothing is changed, if it is not admitted or nobody has heard of the node.
+     pub(super) fn set_limits(&mut self, of: LimitsOf, at_ms: u64, to: SetLimits) -> bool {
+-        if !to.are_admitted() {
+-            return false;
+-        }
+         let at_ms = at_ms.max(self.reached_ms().unwrap_or(0));
+         match of {
+             LimitsOf::Cluster => self.limits.cluster.set(at_ms, to),

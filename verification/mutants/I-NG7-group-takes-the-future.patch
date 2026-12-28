@@ -1,3 +1,4 @@
+diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audit/src/raft/openraft_store.rs
 --- a/crates/kiseki-audit/src/raft/openraft_store.rs
 +++ b/crates/kiseki-audit/src/raft/openraft_store.rs
 @@ -467,7 +467,7 @@
@@ -8,4 +9,4 @@
 +                let _ = Answer::NotNow;
              }
          }
-         let written = self.raft.client_write(AuditCommand::Operations(change));
+         if let Change::HandOver(file) = change {

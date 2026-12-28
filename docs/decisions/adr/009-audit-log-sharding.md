@@ -188,7 +188,7 @@ Architect default:
 
 **Owner's decisions** of 2026-12-26, in `specs/implementation/enforcement-parity.md`; the
 rest is an architect default and marked so. Spec: `specs/theorem.md` §4 (A) and §7 G48,
-`I-A8`, `I-NG7`. §2 is built, with the reader and the gap of a node that is taken out; the rest is `I-A8`'s (issue #336).
+`I-A8`, `I-NG7`. §2 is built, with the reader and the gap of a node that is taken out, and so are the limits for data operations (§3), the 1% of §4, and §5 but for the pipeline. The rest is not (issue #336).
 
 This replaces the note D29d-a and the sentence of the amendment of 2026-12-20 above where
 they say that nothing is ever deleted from 𝒜. What the note says about the capture watermark
@@ -332,7 +332,10 @@ How it is recorded at an edge (architect defaults, S4):
 | All others | 1 year, longer where a compliance tag says so (HIPAA: 6 years) | 90 days | cluster |
 
 A shorter limit counts for records that are made after it was set. Otherwise whoever may set it
-could remove the record of what they have just done, and of the change itself.
+could remove the record of what they have just done, and of the change itself. Less capacity counts in the same
+way: a node that starts without some of its disks keeps the records that it had room for. A node has of its own only the
+limits that were set for it, and the cluster's for the rest. A limit for a node that the group has never heard of is refused.
+(Architect defaults.)
 
 A node's record time never goes back: after a restart it begins no earlier than what the group
 last heard to be complete. Nor may it run ahead: the group takes no "complete up to" that is more
@@ -366,10 +369,28 @@ does not cover them. The bytes are deleted after that. So a crash between the tw
 that nobody owes, and never a missing record that nobody explains. The horizon never passes what
 the node has not handed over yet.
 
+(Architect defaults:) the group's leader looks once a minute, proposes at most 64 removals at a time, and
+the group judges each again when it carries it out, so a hold that came first wins. Nothing leaves of a
+node that is away: one that has handed over nothing complete within the last minute, until it has been
+back for a minute. One that was taken out of the cluster owes nothing, and its segments age. A segment leaves as
+a whole, when the limit of its first record is over, and two that share a millisecond leave together. A node tells the
+group how large it is when it starts; until it has, there is no limit by size for it. Bytes
+that could not be deleted are tried again until the leader changes; after that nobody asks for them.
+
+*Whose clock.* (Architect default.) A removal is for good, so it goes by no one node's clock, nor by the leader's: "now" is
+the time that more than half of the nodes have handed over to, of those that were not taken out. If most of them are away it stands
+still, and nothing more leaves. Where there are not two nodes nobody can tell whether the clock is right, so nothing leaves: a server
+of one node keeps its records, and has no holds or limits either, for want of a control plane. A node that was cut off
+and goes on working is away until a minute after it has come up with the others, also if it does so in small steps.
+
 A *hold on audit records* is its own thing, and not a retention hold of ADR-010, which is on a
 namespace's data and which every HIPAA namespace has for six years. A tenant's admin sets it, or a
 cluster admin. It covers what is there at that moment and what comes, and the answer says from
-when on. It wins over the limits and not over the ceiling of 10%. (Architect default.)
+when on. It wins over the limits and not over the ceiling of 10%. (Architect default.) The tenant's
+hold and the cluster's are two: each admin lifts their own only, because it may be about the other, and records stay
+until both are lifted. The leader of the group says when a limit or a hold began, whatever the
+asking node says. Limits are for a cluster admin alone. Any node can bring these commands to the group, as it can bring a
+tenant's question; that an admin asked is checked, and recorded, at the control plane's leader.
 
 **6. A record that has no place to go.**
 

@@ -43,6 +43,8 @@ pub struct ControlGrpc {
     pub(super) operation_records: Option<Arc<dyn crate::operation_records::RecordsRegistry>>,
     /// `I-A2`: where a tenant's admin reads them.
     pub(super) records_reader: Option<Arc<dyn crate::operation_records::RecordsReader>>,
+    /// `I-A8`: when records leave. `None` where there are none.
+    pub(super) records_keeper: Option<Arc<dyn crate::operation_records::RecordsKeeper>>,
     /// I-A7: commits policy-change records. Without one, the audited
     /// actions refuse (ADR-057 §3).
     audit: Option<Arc<dyn crate::control_audit::ControlAuditRecorder>>,
@@ -76,6 +78,7 @@ impl ControlGrpc {
             rights: None,
             operation_records: None,
             records_reader: None,
+            records_keeper: None,
             audit: None,
         }
     }
@@ -143,6 +146,16 @@ impl ControlGrpc {
         reader: Arc<dyn crate::operation_records::RecordsReader>,
     ) -> Self {
         self.records_reader = Some(reader);
+        self
+    }
+
+    /// `I-A8`: admins say to `keeper` when records may leave.
+    #[must_use]
+    pub fn with_records_keeper(
+        mut self,
+        keeper: Arc<dyn crate::operation_records::RecordsKeeper>,
+    ) -> Self {
+        self.records_keeper = Some(keeper);
         self
     }
 
@@ -298,7 +311,7 @@ fn named_id(id: CompositionId) -> pb::CompositionId {
     }
 }
 
-fn org_id_of(id: &str) -> Option<kiseki_common::ids::OrgId> {
+pub(super) fn org_id_of(id: &str) -> Option<kiseki_common::ids::OrgId> {
     uuid::Uuid::parse_str(id)
         .ok()
         .map(kiseki_common::ids::OrgId)
@@ -1080,6 +1093,38 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<Self::ReadOperationRecordsStream>, Status> {
         let _s = kiseki_tracing::span("ControlService.ReadOperationRecords");
         self.read_records(request).await
+    }
+
+    async fn get_record_limits(
+        &self,
+        request: Request<pb::GetRecordLimitsRequest>,
+    ) -> Result<Response<pb::GetRecordLimitsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetRecordLimits");
+        self.record_limits(request).await
+    }
+
+    async fn set_record_limits(
+        &self,
+        request: Request<pb::SetRecordLimitsRequest>,
+    ) -> Result<Response<pb::SetRecordLimitsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetRecordLimits");
+        self.change_record_limits(request).await
+    }
+
+    async fn get_record_hold(
+        &self,
+        request: Request<pb::GetRecordHoldRequest>,
+    ) -> Result<Response<pb::RecordHold>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetRecordHold");
+        self.record_hold(request).await
+    }
+
+    async fn set_record_hold(
+        &self,
+        request: Request<pb::SetRecordHoldRequest>,
+    ) -> Result<Response<pb::RecordHold>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetRecordHold");
+        self.change_record_hold(request).await
     }
 
     async fn list_identity_providers(

@@ -207,6 +207,17 @@ pub enum ControlAuditAction {
         /// The switch.
         change: crate::operation_records::RecordsChange,
     },
+    /// `SetRecordLimits` (a policy change of the cluster: how long records are kept; `I-A8`).
+    ChangeRecordLimits(crate::operation_records::RecordLimits),
+    /// `SetRecordHold` (a policy change: whether a tenant's records may leave; `I-A8`).
+    HoldRecords {
+        /// The tenant whose records they are.
+        tenant: OrgId,
+        /// Who does it, and whose hold it is.
+        by: crate::operation_records::RecordHolder,
+        /// Set, or lifted.
+        on: bool,
+    },
     /// `ChangeIdentityProviders` (a policy change: whose word counts for who somebody
     /// is; ADR-059 D10). Never which provider.
     ChangeProviders {

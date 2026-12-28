@@ -72,6 +72,12 @@ service ControlService {
   rpc SetOperationRecords(SetOperationRecordsRequest) returns (SetOperationRecordsResponse);
   // The records themselves. Asked of any node.
   rpc ReadOperationRecords(ReadOperationRecordsRequest) returns (stream OperationRecordsPart);
+  // How long they are kept (I-A8). For a cluster admin.
+  rpc GetRecordLimits(GetRecordLimitsRequest) returns (GetRecordLimitsResponse);
+  rpc SetRecordLimits(SetRecordLimitsRequest) returns (SetRecordLimitsResponse);
+  // None of a tenant's records leaves while it, or a cluster admin, holds them.
+  rpc GetRecordHold(GetRecordHoldRequest) returns (RecordHold);
+  rpc SetRecordHold(SetRecordHoldRequest) returns (RecordHold);
 
   // Maintenance
   rpc SetMaintenanceMode(SetMaintenanceModeRequest) returns (SetMaintenanceModeResponse);
@@ -489,6 +495,46 @@ message SetOperationRecordsRequest {
 
 message SetOperationRecordsResponse {}
 
+message RecordLimits {
+  // Unset: the cluster's, which count for each node that has none of its own.
+  optional uint64 node_id = 1;
+  // Unset in a request: stays as it is.
+  optional uint64 kept_ms = 2;
+  // Millionths of the node's capacity.
+  optional uint64 share_ppm = 3;
+}
+
+message GetRecordLimitsRequest {}
+
+message GetRecordLimitsResponse {
+  repeated RecordLimits limits = 1;
+}
+
+message SetRecordLimitsRequest {
+  RecordLimits limits = 1;
+}
+
+message SetRecordLimitsResponse {}
+
+message GetRecordHoldRequest {
+  // For a cluster admin. A tenant's own admin asks about its own tenant.
+  OrgId tenant_id = 1;
+}
+
+message SetRecordHoldRequest {
+  OrgId tenant_id = 1;
+  // Each lifts only what they have set themselves: the tenant's admin, and the cluster admins.
+  bool on = 2;
+}
+
+message RecordHold {
+  // Since when, in milliseconds since 1970. Unset: none.
+  optional uint64 by_tenant_ms = 1;
+  optional uint64 by_cluster_ms = 2;
+  // What ended before this had been removed already, at some node.
+  uint64 from_ms = 3;
+}
+
 // Records of requests that ended at `from_ms` or later and before `to_ms`, in
 // milliseconds since 1970.
 message ReadOperationRecordsRequest {
@@ -540,6 +586,9 @@ message OperationRecordsPart {
     // Everything before this is in the answer, or told to be missing.
     uint64 complete_to_ms = 2;
     repeated Gap gaps = 3;
+    // Records of requests that ended before this were there and have been removed, as the
+    // limits of the audit log say. 0: none.
+    uint64 removed_before_ms = 4;
   }
   message Records {
     repeated OperationRecord records = 1;
