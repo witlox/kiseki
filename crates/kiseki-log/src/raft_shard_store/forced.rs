@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use kiseki_common::ids::{NodeId, ShardId};
+use kiseki_common::locks::LockOrDie;
 
 use super::{read_recovery_of, unsettled, RaftShardStore, ReadRecovery, READ_BARRIER_POLL};
 use crate::error::LogError;
@@ -15,6 +16,7 @@ use crate::raft::OpenRaftLogStore;
 use crate::round::{
     all_over_by, clock_off, majority_clock, next_floor, Missing, Views, Voters, LAG_MS,
 };
+use crate::voter::VoterView;
 
 /// How long a removal goes on, from the fences. It needs 35 s if all goes well.
 const FORCED_MAX: Duration = Duration::from_secs(120);
@@ -24,6 +26,9 @@ const AGAIN: Duration = Duration::from_millis(500);
 
 /// How long one that did not answer before may take when all others have.
 const GRACE: Duration = Duration::from_millis(500);
+
+/// How long a voter may take to answer who only looks.
+const LOOK_MAX: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 3_000 });
 
 /// How long the control plane and the audit log may take.
 const WORD_MAX: Duration = Duration::from_secs(60);
@@ -39,6 +44,17 @@ pub trait Approval: Send + Sync {
     async fn begins(&self, missing: &Missing) -> bool;
     /// Whether it still holds, just before what is lost is given up.
     async fn holds(&self) -> bool;
+}
+
+/// What a shard has without one of its voters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Beside {
+    /// Which others are missing.
+    pub missing: Missing,
+    /// The term its leader leads in.
+    pub term: u64,
+    /// Whether those that answer are a majority.
+    pub goes_on: bool,
 }
 
 /// Why a voter was not forced out.
@@ -83,6 +99,34 @@ impl From<IntentError> for NotForced {
     }
 }
 
+/// The nodes that did not answer in time for one shard: who looks at many shards does not
+/// wait for them again.
+#[derive(Default)]
+pub struct Away(std::sync::Mutex<BTreeSet<u64>>);
+
+impl Away {
+    fn nodes(&self) -> std::sync::MutexGuard<'_, BTreeSet<u64>> {
+        self.0.lock().lock_or_die("forced.away")
+    }
+
+    /// What `node` answers, if it does in time.
+    async fn view(
+        &self,
+        node: u64,
+        call: impl std::future::Future<Output = Result<VoterView, IntentError>>,
+    ) -> Result<VoterView, IntentError> {
+        let late = || IntentError::Fjall("does not answer in time".to_owned());
+        if self.nodes().contains(&node) {
+            return Err(late());
+        }
+        let answer = tokio::time::timeout(LOOK_MAX, call).await;
+        answer.unwrap_or_else(|_| {
+            self.nodes().insert(node);
+            Err(late())
+        })
+    }
+}
+
 /// A shard that loses a voter, seen from its leader.
 struct Forced<'a> {
     of: &'a RaftShardStore,
@@ -92,26 +136,46 @@ struct Forced<'a> {
     voters: Voters,
     term: u64,
     gone: u64,
+    /// Who only looks does not wait for long.
+    away: Option<&'a Away>,
 }
 
 impl RaftShardStore {
-    /// Which voters of `shard_id` beside `gone` are unsure or silent. Leader
-    /// only.
+    /// Which voters of `shard_id` beside `gone` are unsure or silent; nobody is, if `gone`
+    /// is no voter. If none is, `gone` can go without a loss. Leader only.
+    ///
+    /// Those that are `away` count as silent, and one that takes more than 3 s to answer
+    /// is noted there.
     ///
     /// # Errors
     /// [`LogError`]: this node does not lead the shard, or a change of its
     /// voters is half made.
-    pub async fn missing_beside(&self, shard_id: ShardId, gone: u64) -> Result<Missing, LogError> {
+    pub async fn missing_beside(
+        &self,
+        shard_id: ShardId,
+        gone: u64,
+        away: &Away,
+    ) -> Result<Beside, LogError> {
         let store = self.get_shard(shard_id)?;
         let intents = self
             .intent_store(shard_id)
             .ok_or(LogError::ShardNotFound(shard_id))?;
-        let forced = Forced::of(self, shard_id, &store, &*intents, gone)?;
-        Ok(Missing::of(
-            &forced.voters,
-            gone,
-            &forced.ask(None, None).await,
-        ))
+        let mut forced = Forced::of(self, shard_id, &store, &*intents, gone)?;
+        if !forced.voters.ids.contains(&gone) {
+            return Ok(Beside {
+                missing: Missing::default(),
+                term: forced.term,
+                goes_on: true,
+            });
+        }
+        forced.away = Some(away);
+        let views = forced.ask(None, None).await;
+        forced.still_leads()?;
+        Ok(Beside {
+            missing: Missing::of(&forced.voters, gone, &views),
+            term: forced.term,
+            goes_on: forced.voters.go_on_with(views.len()),
+        })
     }
 
     /// Remove voter `gone` of `shard_id`, which does not answer, although others
@@ -208,6 +272,7 @@ impl<'a> Forced<'a> {
             voters,
             term: term.ok_or(LogError::LeaderUnavailable(shard_id))?,
             gone,
+            away: None,
         })
     }
 
@@ -281,7 +346,11 @@ impl<'a> Forced<'a> {
                 self.intents.view(promise).await
             } else {
                 let addr = self.of.peers.get(&node)?;
-                crate::intent_sync::fetch_view(addr, self.shard_id, promise).await
+                let call = crate::intent_sync::fetch_view(addr, self.shard_id, promise);
+                match self.away {
+                    Some(away) => away.view(node, call).await,
+                    None => call.await,
+                }
             };
             let failed = |e: &IntentError| {
                 tracing::info!(shard_id = %self.shard_id.0, node, error = %e, "forced removal: a voter does not answer");
@@ -357,7 +426,7 @@ impl<'a> Forced<'a> {
             };
             // In full: a silent voter that is back, however slow, may have the only copy.
             let views = self.ask(Some(floor), None).await;
-            let promised = |v: &crate::voter::VoterView| v.sealed || v.promise >= Some(floor);
+            let promised = |v: &VoterView| v.sealed || v.promise >= Some(floor);
             if !covers(&views, here) || !views.values().all(promised) {
                 tokio::time::sleep(AGAIN).await;
                 continue;
@@ -411,4 +480,27 @@ fn clocks_agree(views: &Views) -> Result<(), NotForced> {
 
 fn clocks(views: &Views) -> BTreeMap<NodeId, u64> {
     views.iter().map(|(n, v)| (*n, v.wall_ms)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node that swallows packets costs whoever looks at many shards one wait, not one
+    /// for each of them.
+    #[tokio::test]
+    async fn a_node_that_is_away_is_waited_for_once() {
+        let away = Away::default();
+        let silent = std::future::pending::<Result<VoterView, IntentError>>;
+        assert!(away.view(4, silent()).await.is_err());
+
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let again = async {
+            asked.store(true, std::sync::atomic::Ordering::Relaxed);
+            silent().await
+        };
+        assert!(away.view(4, again).await.is_err());
+        assert!(!asked.into_inner(), "it was asked again");
+        assert!(!away.nodes().contains(&5), "another node is asked");
+    }
 }

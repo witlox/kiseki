@@ -418,7 +418,7 @@ succeed. Such a write now takes the way of an NFS create:
 after an answer it did not get can be told 412 because of its own first try, as with any S3 service.
 
 ### R3-13. Forcing out a voter although another one is missing
-**Design, revision 3, 2026-12-28. Built: slices 1 and 2; no operator can ask for it before slice 3.** Decided by the owner on 2026-12-26: it may lose acknowledged writes, and takes
+**Design, revision 3, 2026-12-28; built.** Decided by the owner on 2026-12-26: it may lose acknowledged writes, and takes
 two different cluster admins (`specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`). It is a step of a drain: only
 a draining node can be forced out, so its replacements are placed and `I-N3`'s floor of voters holds as always. Gate 1
 (adversary) rejected revision 1; what it found is marked *(G1-n)*, and what it found in revision 2 *(A)* to *(D)*.
@@ -505,7 +505,8 @@ if a voter of `L` is in it. `L` is a majority, so by the current membership one 
   (`forwardable`), so no node can speak for a person. Another node answers who leads. Without TLS: refused.
 - `ProposeForcedRemoval { node, reason, admin, at, shards }`. The state machine gives it its number when it applies it *(D: a proposer
   who chose the number could let a request end and use it again for a larger loss)*. The leader asks every node, and the leader of each shard that lists `D`
-  answers which of its other voters are unsure and which are silent. Shards that need no force are left out. A shard without a leader is listed as one that
+  answers which of its other voters are unsure and which are silent. Shards that need no force are left out. A node that takes more than 3 s to answer is asked by each leader once, not for
+  every shard. A shard without a leader, or whose leader does not answer, is listed as one that
   **cannot be helped** *(G1-3)*, shown, and left alone; it does not stop the others. Refused: a node that does not drain, and a request
   that would help no shard.
 - `AnswerForcedRemoval { id, admin, approve, at }`. The state machine refuses the proposer's own name, and compares there, when the
@@ -514,25 +515,27 @@ if a voter of `L` is in it. `L` is a majority, so by the current membership one 
   its own clock. Whether one still holds is asked of the control plane as confirmed now, by its leader's clock: before step 3 and again
   in step 5.
 - Cancelling the drain ends the request. It does not bring back what the floor has already ruled out, and says so.
-- While a request is open or approved, the drain is not given up for taking too long (`KISEKI_DRAIN_TIMEOUT_SECS`) *(G1-9)*.
+- While a request is open or approved, the drain is not given up for taking too long (`KISEKI_DRAIN_TIMEOUT_SECS`) *(G1-9)*, and
+  has that time anew afterwards.
 
-**In the drain driver** *(G1-5)*: a shard with an approved request tries that removal before any other step. A step that fails does not
-keep the next one from being tried. Forced removals of several shards run beside each other, at most 16 on a node, because each takes most of a
+**In the drain driver** *(G1-5)*: a shard with an approved request tries that removal before any other step. Whoever's removal failed last is tried
+last. Forced removals of several shards run beside each other, at most 16 on a node, because each takes most of a
 minute.
 
 **Audited before the effect** (`I-A7`): the proposal; the approval or refusal; for each shard the removal, before step 3, with both
-admins, the reason, and the voters that were unsure or silent; afterwards its result. The admin web page shows requests and takes none: it
+admins, the reason, and the voters that were unsure or silent; afterwards its result, also if it went without a loss. That is in the cluster's own trail, which its admins read. The trail of the shard's tenant says the same
+without the admins and the reason, which may be about others. The admin web port says that a node has a request and whether it is approved, and takes none: it
 knows one shared token and no persons.
 
 **Limits.**
 - A drain needs other nodes that do not drain, as many as a chunk has copies (`I-N4`): 3 with 3 to 5 nodes, 6 from 6 nodes on. In a cluster of
-  exactly 3 or 6 a node has to be added first.
+  exactly 3 or 6 a node has to be added first, which a production cluster cannot do yet.
 - The control plane's own group keeps the seat of a dead node
   (`specs/escalations/2026-12-28-an-evicted-node-keeps-its-seat-in-the-control-plane.md`).
 - Clocks are trusted as everywhere in this section: a sequence that is only on `D` and a silent voter was admitted by their clocks.
 - When a voter of `M` comes back, the alarm for intents that the floor passed unseen goes off for what was lost. That is what it is for.
 
-**Slices.** (1) What a put's answer names, for every write. *Built 2026-12-28.* (2) The removal on the shard. *Built 2026-12-28.* (3) The request, the two calls, the driver, the audit, the command line.
+**Slices.** (1) What a put's answer names, for every write. *Built 2026-12-28.* (2) The removal on the shard. *Built 2026-12-28.* (3) The request, the two calls, the driver, the audit, the command line. *Built 2026-12-28.*
 Tests that come first: an ingress node with an old membership, cut off together with a silent voter; a barrier that waits during an
 excused recovery; `D` coming back during the wait; a DELETE that a returning voter must not undo.
 

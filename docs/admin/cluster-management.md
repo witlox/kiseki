@@ -104,19 +104,67 @@ kiseki-admin drain status                  # show all active drains
 kiseki-admin drain cancel 3
 ```
 
-**A drain request is refused today** (`409`, GH #342). Shard migration
-and Raft voter replacement have no production caller (`execute_drain` /
-`drive_voter_replacements`; no production `RaftMembershipAdapter`), so
-a drain would move nothing, and the server says so rather than mark the
-node `Draining`. No drain is recorded, no traffic is steered and no
-pNFS layout is recalled. `drain status` lists nothing.
+A drain takes a node out of the cluster for good, alive or dead:
 
-The refusal replaces two older behaviours. Where nodes were registered
-with the drain orchestrator (tests only), a drain returned `202
-Accepted` with `"not_performed": ["shard_migration",
-"raft_voter_replacement"]`. On the shipped server, which registers no
-nodes with it, every drain already failed with `unknown node`. See
-[`2026-12-15-drain-migrates-no-shards.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-drain-migrates-no-shards.md).
+1. It is refused (`409`) if too few nodes would be left: 3 that do not drain in a
+   cluster of 3 to 5 nodes, 6 from 6 nodes on. So a cluster of exactly 3 or 6
+   nodes needs one more first, and a production cluster cannot take one yet
+   (see [Adding a node](#adding-a-node)).
+2. In every shard another node that has caught up takes the node's place as a
+   voter, and then the node is removed from the shard. A shard keeps at least 3
+   voters all the time.
+3. The chunks that have a copy or fragment on the node get it on other nodes.
+4. The node becomes `Evicted`. If it is running, its process ends.
+
+`drain status` shows `Draining` and `Evicted` nodes. A drain that is not done
+after 30 minutes (`KISEKI_DRAIN_TIMEOUT_SECS`) is given up, and what it has
+moved stays moved. `drain cancel` does the same at once.
+
+### Forcing a dead node out
+
+A dead node leaves a shard without any loss if all the shard's other voters
+answer and none of them has lost writes. If one is away too, or came back from a
+power loss and is not complete yet, the drain waits. It can wait for ever, and
+the shard may refuse reads that need the latest write, and deletes, meanwhile.
+
+If the other node cannot be brought back, two cluster admins can force the dead
+one out. **Writes that clients were told are safe can be lost by this**: those
+that only the dead node and the missing ones have.
+
+```bash
+kiseki-admin drain 3
+kiseki-admin drain force 3 --reason "mainboard burnt, no spare"
+kiseki-admin drain force status            # anybody who may read the cluster's state
+kiseki-admin drain force approve 118       # another cluster admin
+kiseki-admin drain force refuse 118
+```
+
+- The commands take `--control HOST:PORT[,...]`, `--ca`, `--cert` and `--key`.
+  The certificate has `OU=admin` and says who you are. Without TLS they are
+  refused. The one who asks cannot approve; names that differ only in upper and
+  lower case or in spaces are the same person.
+- The request shows, for each shard, which voters may have lost writes and which
+  do not answer. The other admin sees this before the question. If more is known
+  to be missing by then, the approval is refused and somebody has to ask again.
+  Each shard is looked at once more before anything of it is given up.
+- A request that nobody answers ends after an hour. An approval holds for an
+  hour. Any cluster admin can refuse, also after an approval, and cancelling the
+  drain ends the request. What was given up by then does not come back.
+- Each shard takes 35 to 40 seconds, and up to about 35 more if a node that is
+  away does not refuse connections but swallows them. Writes go on if they went
+  on before.
+- It is refused if the clocks of the nodes that answer differ by more than 20
+  seconds; the log names the node.
+- A shard without a leader, or without a majority of voters that answer, cannot
+  be helped by this. The request lists it, also if its leader did not answer in
+  time; then ask again.
+- The request, the answer and each removal that can lose something are in the
+  audit log before anything is done, with both names and the reason, and so is how
+  each removal ended. "Not finished" means that the writes may be lost and the node
+  is not out yet; it is tried again while the approval holds. The trail of the
+  tenant whose shard it is says what happened, without the names and the reason.
+- The evicted node keeps its seat in the control plane's own group. Do not take
+  out so many nodes that this group has no majority.
 
 ## Key rotation (ADR-007)
 
@@ -145,8 +193,8 @@ kiseki-admin config show --all             # every peer
 ## Node management
 
 Kiseki uses Raft consensus groups for metadata and log replication.
-Membership is fixed by `KISEKI_RAFT_PEERS` at start-up; there is no
-operator command to add or remove a voter.
+A cluster's nodes are those in `KISEKI_RAFT_PEERS`. A [drain](#drain-adr-035-5)
+takes one out of all shards.
 
 ### Adding a node
 
@@ -202,16 +250,13 @@ majority.
 
 ### Removing a node
 
-**What ships:** nothing. `kiseki-admin drain <node-id>` is refused (see
-[Drain](#drain-adr-035-5)), nothing migrates the node's shards or
-replaces its Raft voter slots, and there is no `node remove` command.
+Drain it: see [Drain](#drain-adr-035-5). That moves its voter slots and its
+chunks. If the node is dead and another one is missing as well, see
+[Forcing a dead node out](#forcing-a-dead-node-out).
 
-**Specified, not built:** an orderly removal that adds a learner on a
-target, promotes it, and demotes the source for every shard on the node
-(ADR-035). Until it ships, removing a node means a planned
-`KISEKI_RAFT_PEERS` change with a full restart, and the node's
-chunk fragments are re-created only by the cross-node scrub (every
-600 s, multi-node clusters only) from surviving replicas.
+Leave it in `KISEKI_RAFT_PEERS`. The members of the audit log's group are fixed
+at the first start, and a production node whose list differs from them does not
+start.
 
 ### Cluster sizing
 
@@ -390,8 +435,8 @@ Specified device lifecycle: `DeviceState` in
 `specs/architecture/data-models/chunk.rs`. **No device state changes in
 production today**: every device stays `Healthy` (ADR-050 is unbuilt).
 Node states (`Active`, `Degraded`, `Failed`, `Draining`, `Evicted`)
-likewise never change: no component sets `Degraded` or `Failed`, and
-drain is refused.
+change only by a [drain](#drain-adr-035-5): no component sets `Degraded`
+or `Failed`.
 
 ### Pool capacity thresholds
 
@@ -480,9 +525,9 @@ upgrade must be done with **all nodes stopped**:
 
 For releases that do not change the on-disk format:
 
-1. Drain is refused today (see [Drain](#drain-adr-035-5)), so clients
-   are not steered away first: expect their requests to that node to
-   fail over while it is down.
+1. Do not drain the node: a drain is for good. Clients are not steered
+   away first, so expect their requests to that node to fail over while
+   it is down.
 2. Stop the node.
 3. Upgrade the binary.
 4. Start the node.

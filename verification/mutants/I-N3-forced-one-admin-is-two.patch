@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced.rs
++++ b/crates/kiseki-server/src/cluster_control/forced.rs
+@@ -140,7 +140,7 @@
+             self.0.remove(&node);
+             return Ok(());
+         }
+-        if admin.trim().is_empty() || same_person(admin, &request.request.proposer) {
++        if admin.trim().is_empty() || admin == request.request.proposer {
+             return Err("another admin than the one who proposed it has to approve".to_owned());
+         }
+         if let Some(before) = &request.approved {

@@ -226,7 +226,7 @@ plus `raft/cluster_control/`), so size it per shard with
    does not exist).
 3. Delete data you no longer need; chunk GC (default every 60 s)
    reclaims unreferenced chunks.
-4. Shard migration between nodes does not ship (see
+4. A shard moves to another node only when its node is drained (see
    [Cluster Management](../admin/cluster-management.md#removing-a-node)).
 5. If the system partition is persistently undersized, upgrade to
    larger NVMe for the system RAID-1.

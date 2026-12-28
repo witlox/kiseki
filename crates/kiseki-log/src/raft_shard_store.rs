@@ -47,7 +47,7 @@ use kiseki_raft::tcp_transport::DispatchOutcome;
 use kiseki_raft::{DiskId, KisekiNode, PeerDisks};
 
 mod forced;
-pub use forced::{Approval, NotForced};
+pub use forced::{Approval, Away, Beside, NotForced};
 
 /// Default min durable copies for an acked decoupled write when
 /// `KISEKI_MIN_ACKS` is unset — mirrors the chunk D-5 default (2-of-N).

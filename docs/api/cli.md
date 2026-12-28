@@ -146,10 +146,18 @@ Requires `KISEKI_BACKUP_BACKEND=fs|s3` on the node.
 ### drain
 
 ```
-kiseki-admin drain <node-id>              # refused today (GH #342): drain execution is unbuilt
-kiseki-admin drain status                 # list active drains
+kiseki-admin drain <node-id>              # take a node out for good
+kiseki-admin drain status                 # list drains
 kiseki-admin drain cancel <node-id>
+kiseki-admin drain force <node-id> --reason TEXT   # a dead node, although others are missing too
+kiseki-admin drain force status
+kiseki-admin drain force approve <request> [--yes] # another cluster admin
+kiseki-admin drain force refuse <request>
 ```
+
+`drain force` can lose acknowledged writes and takes two cluster admins with a
+certificate each (`--control`, `--ca`, `--cert`, `--key`). See
+[Forcing a dead node out](../admin/cluster-management.md#forcing-a-dead-node-out).
 
 ### keys
 

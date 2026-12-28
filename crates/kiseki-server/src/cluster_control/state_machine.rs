@@ -33,6 +33,7 @@ use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
 use serde::{Deserialize, Serialize};
 
 use super::commands::{ControlCommand, NamespaceFidelity, ShardRecord};
+use super::forced::{ForcedRemoval, ForcedRemovals};
 use super::merges::{MergedShard, PreparedMerge};
 use super::splits::PreparedSplit;
 use super::store::ApplyHook;
@@ -189,6 +190,9 @@ pub struct ControlSnapshot {
     /// ADR-059 D8: the rights that tenants' admins set.
     #[serde(default)]
     pub rights: RightsRecords,
+    /// ADR-047 R3-13: the requests to force out a dead node.
+    #[serde(default)]
+    pub forced_removals: ForcedRemovals,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -316,6 +320,7 @@ pub(crate) struct StateMachineInner {
     pub(crate) access_keys: std::collections::BTreeMap<String, AccessKeyRecord>,
     /// See [`ControlSnapshot::rights`].
     pub(crate) rights: RightsRecords,
+    pub(crate) forced_removals: ForcedRemovals,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -338,6 +343,7 @@ impl StateMachineInner {
             shard_disks: std::collections::BTreeMap::new(),
             access_keys: std::collections::BTreeMap::new(),
             rights: RightsRecords::default(),
+            forced_removals: ForcedRemovals::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -361,6 +367,7 @@ impl StateMachineInner {
             shard_disks: self.shard_disks.clone(),
             access_keys: self.access_keys.clone(),
             rights: self.rights.clone(),
+            forced_removals: self.forced_removals.clone(),
         }
     }
 
@@ -617,6 +624,7 @@ impl StateMachineInner {
                     self.draining_nodes.insert(*node_id);
                 } else {
                     self.draining_nodes.remove(node_id);
+                    self.forced_removals.end(*node_id);
                 }
                 ControlResponse::Applied
             }
@@ -624,8 +632,34 @@ impl StateMachineInner {
                 // ADR-035 phase 3: only a draining node is evicted.
                 if self.draining_nodes.contains(node_id) {
                     self.evicted_nodes.insert(*node_id);
+                    self.forced_removals.end(*node_id);
                 }
                 ControlResponse::Applied
+            }
+            ControlCommand::ProposeForcedRemoval { request } => {
+                let node = &request.node;
+                let drains =
+                    self.draining_nodes.contains(node) && !self.evicted_nodes.contains(node);
+                let index = openraft::log_id::RaftLogId::index;
+                let number = self.last_applied_log.as_ref().map_or(0, index);
+                match self.forced_removals.propose(number, request, drains) {
+                    Ok(()) => ControlResponse::ForcedRemovalProposed { number },
+                    Err(reason) => ControlResponse::ForcedRemovalRejected { reason },
+                }
+            }
+            ControlCommand::AnswerForcedRemoval {
+                number,
+                admin,
+                approve,
+                at_ms,
+            } => {
+                let answered = self
+                    .forced_removals
+                    .answer(*number, admin, *approve, *at_ms);
+                match answered {
+                    Ok(()) => ControlResponse::Applied,
+                    Err(reason) => ControlResponse::ForcedRemovalRejected { reason },
+                }
             }
             ControlCommand::SetRetentionHold { hold_id, record } => {
                 // The first record stands. The same hold sent again is a
@@ -968,6 +1002,13 @@ impl ControlStateMachine {
             .cloned()
     }
 
+    /// ADR-047 R3-13: the requests to force out a node, as this replica has
+    /// applied them. Also those whose time is over.
+    pub(crate) async fn forced_removals(&self) -> Vec<ForcedRemoval> {
+        let inner = self.inner.read().await;
+        inner.forced_removals.all().cloned().collect()
+    }
+
     /// I-T4: one access request, as this replica has applied it.
     pub async fn access_request(
         &self,
@@ -1098,6 +1139,8 @@ impl ControlStateMachine {
             | ControlCommand::SetTenantRights { .. }
             | ControlCommand::SetTenantProviders { .. }
             | ControlCommand::SetTenantServices { .. }
+            | ControlCommand::ProposeForcedRemoval { .. }
+            | ControlCommand::AnswerForcedRemoval { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
     }
@@ -1549,6 +1592,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.shard_disks.clone_from(&snap.shard_disks);
             inner.access_keys.clone_from(&snap.access_keys);
             inner.rights.clone_from(&snap.rights);
+            inner.forced_removals = snap.forced_removals;
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
@@ -2071,6 +2115,7 @@ pub(super) mod tests {
             shard_disks: std::collections::BTreeMap::new(),
             access_keys: std::collections::BTreeMap::new(),
             rights: RightsRecords::default(),
+            forced_removals: ForcedRemovals::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2334,6 +2379,7 @@ pub(super) mod tests {
             shard_disks: std::collections::BTreeMap::new(),
             access_keys: std::collections::BTreeMap::new(),
             rights: RightsRecords::default(),
+            forced_removals: ForcedRemovals::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

@@ -20986,3 +20986,25 @@ Second look at the fixes (read only): no High.
 
 The reviewer looked for a way in which a write that was given up comes back, and for one in which a barrier passes on an excused round, and found none.
 
+### Slice 3, built (2026-12-28): two admins, the driver, the audit, the command line
+
+- `cluster_control/forced.rs`: the requests in the control plane's state (two new commands, a field in its snapshot). `forced/admin.rs`: what the leader does for a proposal and an answer, and `Word`, the
+  admins' word that `force_out` asks for. Five RPCs of `StorageAdminService`: three for people, two between nodes. `drain_driver.rs`: a shard with an approved request forces the node out in a task of its own.
+- `kiseki-admin drain force <node> --reason … | status | approve <request> | refuse <request>`; `/admin/drains` and `drain status` say that there is a request.
+- *Defaults (the owner may reverse any):* names that differ only in case or spaces are one person; any cluster admin may refuse, also after an approval; the reason is one line of up to 500 characters;
+  on-call staff may list requests; a drain is not given up while a request is open, and has its full time anew afterwards; a tenant's own audit trail says what happened to its shard, without the admins' names and reason.
+- Scenario "Two cluster admins force a dead node out while another one is away" (five nodes with TLS, the real command line).
+
+Adversary review of slice 3 (read only; no way found for one person to force a removal alone):
+
+| Finding | What became of it |
+|---|---|
+| High: the record of a removal was only in the tenant's trail, where the cluster's admins cannot read it; the scenario's first run failed on it | in full in the cluster's trail |
+| High: with a node that swallows packets, a leader of more than 32 shards answered too late, and all its shards were shown as beyond help | each node is waited for once, 3 s; only shards that the dead node votes in are looked at |
+| High: the documentation said to take the node out of `KISEKI_RAFT_PEERS`; a production node with such a list does not start | it says to leave it in, and that a production cluster of 3 or 6 cannot be given a node yet |
+| Medium: "the others go first for 30 s" began when a removal began, which can take longer | whoever failed last is last, without a time |
+| Medium: a removal that went without a loss after all left no record | recorded |
+| Medium: the reason and the names went into the trail of every affected tenant | not any more |
+| Low: two inner spaces made another person | any space is as good as another |
+| Low: every failure was recorded as "outcome unconfirmed" | "nothing was given up", except for the one that may have lost writes |
+| Low: statements about the second look, TLS for the list, and how long it takes | corrected |

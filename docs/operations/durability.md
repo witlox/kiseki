@@ -266,7 +266,9 @@ lost. As long as another voter of a shard is away or unsure, that shard
 keeps the dead node as a voter, the drain waits, and the leader logs
 `drain: voter not fenced; not removed`. So drain a dead node soon: a
 second loss before that can block the shard until one of the two is
-back with its disk.
+back with its disk, or until two cluster admins
+[force the dead node out](../admin/cluster-management.md#forcing-a-dead-node-out),
+which can lose acknowledged writes.
 
 **After restoring a node's data directory from a backup,** delete the
 file `starts` in it before the first start. It counts the node's

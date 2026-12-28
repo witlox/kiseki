@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -624,7 +624,6 @@
+                     self.draining_nodes.insert(*node_id);
+                 } else {
+                     self.draining_nodes.remove(node_id);
+-                    self.forced_removals.end(*node_id);
+                 }
+                 ControlResponse::Applied
+             }

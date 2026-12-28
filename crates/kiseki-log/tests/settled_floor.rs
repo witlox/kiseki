@@ -22,7 +22,7 @@ use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, Wall
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
 use kiseki_log::intent::{FjallIntentStore, IntentStore, PerspectiveSeq, WriteIntent};
-use kiseki_log::raft_shard_store::{Approval, NotForced};
+use kiseki_log::raft_shard_store::{Approval, Away, NotForced};
 use kiseki_log::round::Missing;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{
@@ -564,8 +564,10 @@ const APPROVED: Word = Word {
 impl Cluster {
     fn missing(&self, gone: u64) -> Missing {
         let leader = &self.up[&self.leader()];
-        let missing = self.rt.block_on(leader.missing_beside(SHARD, gone));
-        missing.unwrap()
+        let beside = self
+            .rt
+            .block_on(leader.missing_beside(SHARD, gone, &Away::default()));
+        beside.unwrap().missing
     }
 
     fn force_out(&self, gone: u64, shown: &Missing, word: Word) -> Result<(), NotForced> {
@@ -810,8 +812,8 @@ fn b_loses_its_writes(after: Duration) {
         cluster.lose_intents(b);
         cluster.start(b);
         eventually("B is back", || {
-            let beside = rt.block_on(store.missing_beside(SHARD, dead));
-            beside.is_ok_and(|missing| missing == now)
+            let beside = rt.block_on(store.missing_beside(SHARD, dead, &Away::default()));
+            beside.is_ok_and(|beside| beside.missing == now)
         });
         word.done.store(true, Ordering::SeqCst);
         let forced = forced.join().unwrap();

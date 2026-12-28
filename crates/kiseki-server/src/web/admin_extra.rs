@@ -3494,6 +3494,8 @@ async fn api_list_drains(State(state): State<UiState>) -> impl IntoResponse {
     };
     let draining = ctl.draining_nodes().await;
     let evicted = ctl.evicted_nodes().await;
+    // Only that there is one: who asked, and why, is for the admins (ADR-047 R3-13).
+    let forced = ctl.forced_removals().await;
     let drains: Vec<_> = draining
         .iter()
         .map(|n| {
@@ -3502,7 +3504,12 @@ async fn api_list_drains(State(state): State<UiState>) -> impl IntoResponse {
             } else {
                 "Draining"
             };
-            serde_json::json!({"node_id": n.0, "state": state})
+            let mut drain = serde_json::json!({"node_id": n.0, "state": state});
+            if let Some(forced) = forced.iter().find(|r| r.request.node == *n) {
+                drain["forced_removal"] = forced.number.into();
+                drain["forced_removal_approved"] = forced.approved.is_some().into();
+            }
+            drain
         })
         .collect();
     axum::Json(serde_json::json!({"available": true, "drains": drains}))

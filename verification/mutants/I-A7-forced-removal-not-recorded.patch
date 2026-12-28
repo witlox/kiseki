@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced/admin.rs
++++ b/crates/kiseki-server/src/cluster_control/forced/admin.rs
+@@ -506,7 +506,7 @@
+             ", that do not answer: ",
+             Reported(nodes(&missing.silent))
+         ];
+-        let begins = self.holds().await && self.record(what, "requested").await;
++        let begins = self.holds().await;
+         self.begun.store(begins, Ordering::Release);
+         begins
+     }

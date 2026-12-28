@@ -85,6 +85,16 @@ pub enum ControlResponse {
         /// Why.
         reason: String,
     },
+    /// `ProposeForcedRemoval` was taken.
+    ForcedRemovalProposed {
+        /// Its number.
+        number: u64,
+    },
+    /// `ProposeForcedRemoval` or `AnswerForcedRemoval` changed nothing.
+    ForcedRemovalRejected {
+        /// Why.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ControlResponse {
@@ -103,6 +113,10 @@ impl std::fmt::Display for ControlResponse {
             }
             Self::SplitPrepared { number } => write!(f, "SplitPrepared({number})"),
             Self::MergePrepared { number } => write!(f, "MergePrepared({number})"),
+            Self::ForcedRemovalProposed { number } => write!(f, "ForcedRemovalProposed({number})"),
+            Self::ForcedRemovalRejected { reason } => {
+                write!(f, "ForcedRemovalRejected({reason})")
+            }
             Self::MergeRejected { reason } => write!(f, "MergeRejected({reason})"),
             Self::PolicyRejected { reason } => write!(f, "PolicyRejected({reason})"),
             Self::SplitRejected { reason } => write!(f, "SplitRejected({reason})"),

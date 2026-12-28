@@ -1,10 +1,10 @@
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -3262,7 +3262,6 @@
+@@ -3384,7 +3384,6 @@
      if [
          SUBMIT_CONTROL_COMMAND,
          REFRESH_PROVIDER_KEYS,
 -        CHANGE_POLICY_FOR,
+         MISSING_VOTERS,
+         FORCED_REMOVAL_HOLDS,
          FORWARD_AUDIT_EVENT,
-     ]
-     .contains(&rpc)

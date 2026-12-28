@@ -308,6 +308,23 @@ pub enum ControlCommand {
         /// Each service that is changed, by its id. `None`: it goes.
         services: Vec<(uuid::Uuid, Option<SealedRecord>)>,
     },
+    /// ADR-047 R3-13: a cluster admin asks to force out a dead node although
+    /// other voters are missing. At the leader only: it has seen the certificate.
+    ProposeForcedRemoval {
+        /// What is asked. The entry's index is its number.
+        request: super::forced::ForcedRequest,
+    },
+    /// ADR-047 R3-13: another cluster admin's answer. At the leader only.
+    AnswerForcedRemoval {
+        /// The request.
+        number: u64,
+        /// Who answers, from the certificate.
+        admin: String,
+        /// Yes or no.
+        approve: bool,
+        /// When, by the leader's clock.
+        at_ms: u64,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -515,6 +532,12 @@ impl std::fmt::Display for ControlCommand {
                 let (change, n) = (providers.set_by(), services.len());
                 write!(f, "SetTenantServices(org={org}, change={change}, {n})")
             }
+            Self::ProposeForcedRemoval { request } => {
+                write!(f, "ProposeForcedRemoval(node={})", request.node.0)
+            }
+            Self::AnswerForcedRemoval {
+                number, approve, ..
+            } => write!(f, "AnswerForcedRemoval({number}, approve={approve})"),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

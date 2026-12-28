@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced/admin.rs
++++ b/crates/kiseki-server/src/cluster_control/forced/admin.rs
+@@ -388,7 +388,7 @@
+         );
+         Ok(all
+             .iter()
+-            .any(|r| r.number == number && r.approved.is_some() && r.holds_at(now)))
++            .any(|r| r.number == number && r.holds_at(now)))
+     }
+ }
+ 

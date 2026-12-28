@@ -23,6 +23,7 @@ pub mod crypto;
 pub mod device;
 pub mod drain_raft;
 pub mod ec;
+pub mod forced_removal;
 pub mod gateway;
 pub mod harness;
 pub mod helpers;

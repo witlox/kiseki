@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced.rs
++++ b/crates/kiseki-server/src/cluster_control/forced.rs
+@@ -72,7 +72,7 @@
+     #[must_use]
+     pub fn until_ms(&self) -> u64 {
+         let since = self.approved.as_ref().map(|a| a.at_ms);
+-        since.unwrap_or(self.request.at_ms).saturating_add(HOLDS_MS)
++        since.unwrap_or(self.request.at_ms).saturating_add(u64::MAX)
+     }
+ }
+ 

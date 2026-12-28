@@ -3315,6 +3315,28 @@ pub async fn run_main(
     let namespace_audit: Arc<dyn kiseki_control::control_audit::ControlAuditRecorder> = Arc::new(
         crate::control_audit::ControlAuditLog::new(Arc::clone(&audit_for_ui), cfg.node_id),
     );
+    // ADR-047 R3-13: two admins can force out a dead node although others are missing.
+    let forced_removals = match (
+        control_registry.as_ref(),
+        cluster_control_store.as_ref(),
+        raft_shard_store_for_admin.as_ref(),
+    ) {
+        (Some(registry), Some(control), Some(here)) => {
+            use crate::cluster_control::forced::admin::{ClusterShards, ForcedAdmin};
+            let shards = Arc::new(ClusterShards {
+                here: Arc::clone(here),
+                registry: Arc::clone(registry),
+            });
+            let admin = Arc::new(ForcedAdmin {
+                registry: Arc::clone(registry),
+                control: Arc::clone(control),
+                shards: Arc::clone(&shards) as _,
+                recorder: Arc::clone(&namespace_audit),
+            });
+            Some((admin, shards))
+        }
+        _ => None,
+    };
     if let (Some(control), Some(registry), Some(raft_store)) = (
         cluster_control_store.as_ref(),
         control_registry.as_ref(),
@@ -3938,7 +3960,21 @@ pub async fn run_main(
         if let Some(ref shard_store) = raft_shard_store_for_admin {
             // #342 (ADR-035 §3): every node drives the drain steps for the
             // shards it leads, from the control plane's draining set.
-            crate::drain_driver::spawn(Arc::clone(shard_store), cluster_control_store.clone());
+            let forced =
+                forced_removals
+                    .as_ref()
+                    .map(|(admin, _)| crate::drain_driver::ForcedRemovals {
+                        control: Arc::clone(&admin.control),
+                        registry: Arc::clone(&admin.registry),
+                        admin: Arc::clone(admin),
+                        audit: Arc::clone(&audit_for_ui),
+                        node_id: cfg.node_id,
+                    });
+            crate::drain_driver::spawn(
+                Arc::clone(shard_store),
+                cluster_control_store.clone(),
+                forced,
+            );
             // D28k (`I-N5`): and moves the chunk slots its rows place on a
             // draining node.
             if let Some(ev) = chunk_evacuation {
@@ -4397,6 +4433,9 @@ pub async fn run_main(
     }
     if let Some(policies) = policies {
         storage_admin_handler = storage_admin_handler.with_policies(policies);
+    }
+    if let Some((admin, shards)) = forced_removals {
+        storage_admin_handler = storage_admin_handler.with_forced_removals(admin, shards);
     }
     if let Some(keys) = provider_keys {
         storage_admin_handler = storage_admin_handler.with_provider_keys(keys);

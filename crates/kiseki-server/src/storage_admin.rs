@@ -83,6 +83,8 @@ pub struct StorageAdminGrpc {
     provider_keys: Option<Arc<crate::cluster_control::provider_keys::ProviderKeys>>,
     /// Buckets' policies, for clients of other nodes (ADR-059 D9).
     policies: Option<Arc<crate::cluster_control::policies::PolicyChanges>>,
+    /// ADR-047 R3-13: the requests to force a node out, and what this node's shards lack.
+    forced: Option<Forced>,
     /// Whether the cluster runs under the production profile. Production
     /// refuses a plaintext `SubmitControlCommand` (D41).
     production: bool,
@@ -141,6 +143,12 @@ impl Default for StorageAdminGrpc {
     }
 }
 
+/// See [`StorageAdminGrpc::with_forced_removals`].
+struct Forced {
+    admin: Arc<crate::cluster_control::forced::admin::ForcedAdmin>,
+    shards: Arc<crate::cluster_control::forced::admin::ClusterShards>,
+}
+
 impl StorageAdminGrpc {
     /// Construct for the production runtime. W2 wires the live
     /// chunk store + cluster membership; W4 onwards adds the rest.
@@ -169,6 +177,7 @@ impl StorageAdminGrpc {
             evacuations: None,
             provider_keys: None,
             policies: None,
+            forced: None,
             production: false,
             scrub: None,
             pool_mutations: None,
@@ -547,6 +556,32 @@ impl StorageAdminGrpc {
     ) -> Self {
         self.policies = Some(policies);
         self
+    }
+
+    /// Builder: serve the calls of a forced removal (ADR-047 R3-13).
+    #[must_use]
+    pub(crate) fn with_forced_removals(
+        mut self,
+        admin: Arc<crate::cluster_control::forced::admin::ForcedAdmin>,
+        shards: Arc<crate::cluster_control::forced::admin::ClusterShards>,
+    ) -> Self {
+        self.forced = Some(Forced { admin, shards });
+        self
+    }
+
+    fn forced(&self) -> Result<&Forced, Status> {
+        self.forced
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("a server of one node has no voter to force out"))
+    }
+
+    /// An internal `rpc` is for the other nodes.
+    fn only_a_node<T>(&self, req: &Request<T>, rpc: &str) -> Result<(), Status> {
+        let fabric_id = fabric_caller(req, rpc)?;
+        let voters = self.cluster_control.as_ref().map(|c| c.voters());
+        let voters = voters.unwrap_or_default();
+        let id = fabric_id.as_deref();
+        admit_node(rpc, id, self.production, &voters, self.self_node_id).map(drop)
     }
 
     /// Builder: serve `ForwardAuditEvent` through `handler` (D38b S3d).
@@ -1934,6 +1969,69 @@ impl StorageAdminService for StorageAdminGrpc {
         .await
     }
 
+    async fn propose_forced_removal(
+        &self,
+        req: Request<pb::ProposeForcedRemovalRequest>,
+    ) -> Result<Response<pb::ForcedRemovalInfo>, Status> {
+        self.with_obs("StorageAdminService.ProposeForcedRemoval", || async move {
+            let who = person(&req, "ProposeForcedRemoval")?;
+            let made = self.forced()?.admin.propose(who, req.into_inner()).await?;
+            Ok(Response::new(made))
+        })
+        .await
+    }
+
+    async fn answer_forced_removal(
+        &self,
+        req: Request<pb::AnswerForcedRemovalRequest>,
+    ) -> Result<Response<pb::AnswerForcedRemovalResponse>, Status> {
+        self.with_obs("StorageAdminService.AnswerForcedRemoval", || async move {
+            let who = person(&req, "AnswerForcedRemoval")?;
+            self.forced()?.admin.answer(who, req.into_inner()).await?;
+            Ok(Response::new(pb::AnswerForcedRemovalResponse {}))
+        })
+        .await
+    }
+
+    async fn list_forced_removals(
+        &self,
+        _req: Request<pb::ListForcedRemovalsRequest>,
+    ) -> Result<Response<pb::ListForcedRemovalsResponse>, Status> {
+        self.with_obs("StorageAdminService.ListForcedRemovals", || async move {
+            let requests = self.forced()?.admin.list().await?;
+            Ok(Response::new(pb::ListForcedRemovalsResponse { requests }))
+        })
+        .await
+    }
+
+    async fn missing_voters(
+        &self,
+        req: Request<pb::MissingVotersRequest>,
+    ) -> Result<Response<pb::MissingVotersResponse>, Status> {
+        self.with_obs("StorageAdminService.MissingVoters", || async move {
+            self.only_a_node(&req, MISSING_VOTERS)?;
+            let led = self.forced()?.shards.led_here(req.get_ref().node_id).await;
+            let shards = led.into_iter();
+            let shards = shards.map(crate::cluster_control::forced::admin::said);
+            Ok(Response::new(pb::MissingVotersResponse {
+                shards: shards.collect(),
+            }))
+        })
+        .await
+    }
+
+    async fn forced_removal_holds(
+        &self,
+        req: Request<pb::ForcedRemovalHoldsRequest>,
+    ) -> Result<Response<pb::ForcedRemovalHoldsResponse>, Status> {
+        self.with_obs("StorageAdminService.ForcedRemovalHolds", || async move {
+            self.only_a_node(&req, FORCED_REMOVAL_HOLDS)?;
+            let holds = self.forced()?.admin.holds(req.get_ref().number).await?;
+            Ok(Response::new(pb::ForcedRemovalHoldsResponse { holds }))
+        })
+        .await
+    }
+
     async fn forward_audit_event(
         &self,
         req: Request<pb::ForwardAuditEventRequest>,
@@ -2683,6 +2781,10 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::SetTenantRights { .. }
         | C::SetTenantProviders { .. }
         | C::SetTenantServices { .. }
+        // A cluster admin's, whom the leader asks for a certificate: no node speaks
+        // for a person (ADR-047 R3-13).
+        | C::ProposeForcedRemoval { .. }
+        | C::AnswerForcedRemoval { .. }
         // Tags and read bounds are set at the leader, by an admin.
         | C::RecordTenantTags { .. }
         | C::SetReadStaleness { .. } => false,
@@ -2729,6 +2831,7 @@ pub(crate) fn refused_by_control_plane(
         R::SplitRejected { reason }
         | R::MergeRejected { reason }
         | R::PolicyRejected { reason }
+        | R::ForcedRemovalRejected { reason }
         | R::AccessRejected { reason } => Err(Status::failed_precondition(format!(
             "{op}: refused by the control plane: {reason}"
         ))),
@@ -3143,6 +3246,17 @@ fn now_ms() -> u64 {
 #[derive(Clone, Debug)]
 pub struct AdminIdentity(pub String);
 
+/// The cluster admin who calls `rpc`, by the certificate: a person, and nobody without TLS
+/// (ADR-047 R3-13).
+fn person<T>(req: &Request<T>, rpc: &str) -> Result<String, Status> {
+    let who = peer_leaf(req).and_then(|leaf| kiseki_transport::roles::admin_person(&leaf));
+    who.ok_or_else(|| {
+        Status::permission_denied(format!(
+            "{rpc} takes a cluster admin's own certificate (OU=admin and a name)"
+        ))
+    })
+}
+
 /// Who called: the [`AdminIdentity`] the interceptor found, or, on a node
 /// without TLS (no interceptor, no certificate), a marker saying so.
 fn caller_identity<T>(req: &Request<T>) -> String {
@@ -3166,6 +3280,7 @@ pub const SRE_ON_CALL_RPCS: &[&str] = &[
     "ListShards",
     "GetShard",
     "ListRepairs",
+    "ListForcedRemovals",
 ];
 
 /// D29f, ADR-025 §H5 `sre-incident-response`: on-call plus these.
@@ -3239,6 +3354,12 @@ pub const REFRESH_PROVIDER_KEYS: &str = "RefreshProviderKeys";
 /// The internal change of a bucket's policy (ADR-059 D9; ADR-025, 2026-12-27 amendment).
 pub const CHANGE_POLICY_FOR: &str = "ChangePolicyFor";
 
+/// The internal questions of a forced removal (ADR-047 R3-13; ADR-025, 2026-12-28
+/// amendment).
+pub const MISSING_VOTERS: &str = "MissingVoters";
+/// See [`MISSING_VOTERS`].
+pub const FORCED_REMOVAL_HOLDS: &str = "ForcedRemovalHolds";
+
 /// The internal node-to-node RPC (ADR-025, 2026-12-15 amendment).
 pub const SUBMIT_CONTROL_COMMAND: &str = "SubmitControlCommand";
 
@@ -3264,6 +3385,8 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
         SUBMIT_CONTROL_COMMAND,
         REFRESH_PROVIDER_KEYS,
         CHANGE_POLICY_FOR,
+        MISSING_VOTERS,
+        FORCED_REMOVAL_HOLDS,
         FORWARD_AUDIT_EVENT,
     ]
     .contains(&rpc)
@@ -3872,10 +3995,24 @@ mod tests {
         );
         assert!(authorize(Some(&node), REFRESH_PROVIDER_KEYS).is_ok());
         assert!(authorize(Some(&node), CHANGE_POLICY_FOR).is_ok());
+        assert!(authorize(Some(&node), MISSING_VOTERS).is_ok());
+        assert!(authorize(Some(&node), FORCED_REMOVAL_HOLDS).is_ok());
         for (cert, rpc) in [
             (&admin, SUBMIT_CONTROL_COMMAND),
             (&admin, REFRESH_PROVIDER_KEYS),
             (&admin, CHANGE_POLICY_FOR),
+            (&admin, MISSING_VOTERS),
+            (&admin, FORCED_REMOVAL_HOLDS),
+            (&node, "ProposeForcedRemoval"),
+            (&node, "AnswerForcedRemoval"),
+            (
+                &role_cert("ops-carol", "sre-on-call"),
+                "ProposeForcedRemoval",
+            ),
+            (
+                &role_cert("ops-carol", "sre-incident-response"),
+                "AnswerForcedRemoval",
+            ),
             (&node, "DrainNode"),
             (&node, "ClusterStatus"),
         ] {
@@ -3917,6 +4054,28 @@ mod tests {
         let grpc = grpc.with_production_profile(false);
         let refused = grpc.change_policy_for(ask()).await.unwrap_err();
         assert_eq!(refused.code(), Code::Unimplemented, "{refused}");
+    }
+
+    /// ADR-047 R3-13: without TLS nobody can show who they are, so nobody asks or
+    /// answers, whatever the profile. The questions between nodes are as the others.
+    #[tokio::test]
+    async fn a_forced_removal_takes_certificates() {
+        let grpc = StorageAdminGrpc::for_tests().with_production_profile(false);
+        let propose = Request::new(pb::ProposeForcedRemovalRequest::default());
+        let refused = grpc.propose_forced_removal(propose).await.unwrap_err();
+        assert_eq!(refused.code(), Code::PermissionDenied, "{refused}");
+        let answer = Request::new(pb::AnswerForcedRemovalRequest::default());
+        let refused = grpc.answer_forced_removal(answer).await.unwrap_err();
+        assert_eq!(refused.code(), Code::PermissionDenied, "{refused}");
+        for (production, code) in [(true, Code::PermissionDenied), (false, Code::Unimplemented)] {
+            let grpc = StorageAdminGrpc::for_tests().with_production_profile(production);
+            let missing = Request::new(pb::MissingVotersRequest::default());
+            let refused = grpc.missing_voters(missing).await.unwrap_err();
+            assert_eq!(refused.code(), code, "{refused}");
+            let holds = Request::new(pb::ForcedRemovalHoldsRequest::default());
+            let refused = grpc.forced_removal_holds(holds).await.unwrap_err();
+            assert_eq!(refused.code(), code, "{refused}");
+        }
     }
 
     /// ADR-025: only a certificate with the admin OU makes a
@@ -6889,6 +7048,28 @@ mod tests {
                 false,
             ),
             (
+                C::ProposeForcedRemoval {
+                    request: crate::cluster_control::forced::ForcedRequest {
+                        node: NodeId(3),
+                        reason: "burnt".into(),
+                        proposer: "CN=ada".into(),
+                        at_ms: 1,
+                        shards: std::collections::BTreeMap::new(),
+                        beyond_help: std::collections::BTreeSet::new(),
+                    },
+                },
+                false,
+            ),
+            (
+                C::AnswerForcedRemoval {
+                    number: 1,
+                    admin: "CN=bob".into(),
+                    approve: true,
+                    at_ms: 1,
+                },
+                false,
+            ),
+            (
                 C::PrepareSplit {
                     namespace_id: ns(),
                     source_shard_id: sid(1),
@@ -6915,7 +7096,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 26, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 28, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -6954,6 +7135,8 @@ mod tests {
             "MakeNamespace",
             "SetTenantProviders",
             "SetTenantServices",
+            "ProposeForcedRemoval",
+            "AnswerForcedRemoval",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);
@@ -7363,9 +7546,12 @@ mod tests {
     /// adds `MergeShards`; the split escalation (2026-12-15, option 1)
     /// adds the internal, node-to-node `SubmitControlCommand`; D38b S3d
     /// adds the internal `ForwardAuditEvent` (28); ADR-059 D2 adds the internal
-    /// `RefreshProviderKeys` (29) and D9 the internal `ChangePolicyFor` (30).
+    /// `RefreshProviderKeys` (29) and D9 the internal `ChangePolicyFor` (30); ADR-047
+    /// R3-13 adds `ProposeForcedRemoval`, `AnswerForcedRemoval` and
+    /// `ListForcedRemovals`, and the internal `MissingVoters` and
+    /// `ForcedRemovalHolds` (35).
     #[test]
-    fn proto_declares_exactly_30_rpcs() {
+    fn proto_declares_exactly_35_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7379,8 +7565,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 30,
-            "storage_admin.proto must declare exactly 30 rpcs; found {rpc_count}",
+            rpc_count, 35,
+            "storage_admin.proto must declare exactly 35 rpcs; found {rpc_count}",
         );
     }
 

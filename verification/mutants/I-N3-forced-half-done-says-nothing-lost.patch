@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced/admin.rs
++++ b/crates/kiseki-server/src/cluster_control/forced/admin.rs
+@@ -439,7 +439,7 @@
+             Err(_) if !begun => return,
+             Err(e @ NotForced::HalfDone(_)) => (
+                 audit_text!["not finished: ", Reported(e)],
+-                "not finished; acknowledged writes may be lost",
++                "ended, and nothing was given up",
+             ),
+             Err(e) => (
+                 audit_text!["ended, and nothing was given up: ", Reported(e)],

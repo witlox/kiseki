@@ -17,6 +17,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+#[path = "admin/forced.rs"]
+mod forced;
 #[path = "../idp_fetch/mod.rs"]
 mod idp_fetch;
 #[path = "admin/providers.rs"]
@@ -892,6 +894,12 @@ enum Command {
         node_id: u64,
     },
     DrainStatus,
+    /// `drain force ...` (ADR-047 R3-13): over mTLS with the operator's own
+    /// certificate, on the control plane's leader.
+    DrainForce {
+        step: forced::Step,
+        control: ServerTarget,
+    },
     /// `keys status`
     KeysStatus,
     /// `keys rotate --reason TEXT`: the keyserver's `RotateSystemKey`, over
@@ -1055,6 +1063,13 @@ fn print_usage() {
          \x20 drain <node-id>                Initiate drain\n\
          \x20 drain status                   Show drain progress\n\
          \x20 drain cancel <node-id>         Cancel a drain\n\
+         \x20 drain force <node-id> --reason TEXT\n\
+         \x20     Ask to take a dead node out although other nodes are missing too.\n\
+         \x20     Acknowledged writes can be lost: a second cluster admin has to approve\n\
+         \x20 drain force status             Show the requests, and what each could lose\n\
+         \x20 drain force approve <request> [--yes]\n\
+         \x20 drain force refuse <request>\n\
+         \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 keys status                    System key epochs the node holds\n\
          \x20 keys rotate --reason TEXT      New system key epoch, on the keyserver\n\
          \x20 keys shred <tenant-id> [--yes] Destroy a tenant's keys, as its admin (IRREVERSIBLE)\n\
@@ -1921,9 +1936,13 @@ fn parse_snapshot(rest: &[String]) -> Result<Command, String> {
 fn parse_drain(rest: &[String]) -> Result<Command, String> {
     let head = rest
         .first()
-        .ok_or("drain requires <node-id> or 'status' / 'cancel'")?;
+        .ok_or("drain requires <node-id> or 'status' / 'cancel' / 'force'")?;
     match head.as_str() {
         "status" => Ok(Command::DrainStatus),
+        "force" => {
+            let asked = forced::parse(&rest[1..]);
+            asked.map(|(step, control)| Command::DrainForce { step, control })
+        }
         "cancel" => {
             let id = rest
                 .get(1)
@@ -3198,6 +3217,7 @@ fn main() {
                 }
             })
         }
+        Command::DrainForce { step, control } => forced::run(&step, &control, json),
         Command::DrainStatus => {
             http_get(&args.endpoint, "/admin/drains")
                 .map(|b| if json { b } else { format_drains(&b) })
@@ -3619,6 +3639,13 @@ fn format_drains(body: &str) -> String {
             json_str(d, "state").unwrap_or("?"),
             json_u64(d, "voter_in_shards").unwrap_or(0),
         );
+        if let Some(number) = json_u64(d, "forced_removal") {
+            let state = match json_bool(d, "forced_removal_approved") {
+                Some(true) => "approved",
+                _ => "waits for another admin",
+            };
+            let _ = writeln!(out, "  forced removal {number}: {state}");
+        }
     }
     out
 }

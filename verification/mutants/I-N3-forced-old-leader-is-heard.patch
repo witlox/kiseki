@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced/admin.rs
++++ b/crates/kiseki-server/src/cluster_control/forced/admin.rs
+@@ -56,7 +56,7 @@
+     let mut led: BTreeMap<Uuid, Led> = BTreeMap::new();
+     for one in said {
+         // Two can say that they lead a shard: one of them does not know yet.
+-        if led.get(&one.shard).is_none_or(|l| l.term < one.term) {
++        if led.get(&one.shard).is_none_or(|l| l.term > one.term) {
+             led.insert(one.shard, one);
+         }
+     }

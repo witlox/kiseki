@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -367,7 +367,7 @@
+             shard_disks: self.shard_disks.clone(),
+             access_keys: self.access_keys.clone(),
+             rights: self.rights.clone(),
+-            forced_removals: self.forced_removals.clone(),
++            forced_removals: ForcedRemovals::default(),
+         }
+     }
+ 

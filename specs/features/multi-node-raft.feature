@@ -1030,6 +1030,24 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And every shard of the namespace keeps at least 3 voters, seen from node-1
     And the audit log records node-2's drain as aborted (I-N6)
 
+  # ADR-047 R3-13 (owner decision, 2026-12-26): a dead node can be forced out
+  # although another one is away, which may lose acknowledged writes. Two
+  # different cluster admins have to say so.
+  @integration @multi-node @shard-mgmt
+  Scenario: Two cluster admins force a dead node out while another one is away
+    Given a 5-node mTLS kiseki cluster of its own
+    And node-5 is dead and node-4 is away
+    When the operator drains node-5
+    And the cluster admin "ada" asks to force node-5 out
+    Then the request shows that node-4 does not answer
+    And the cluster admin "ada" may not approve it
+    And node-5 is still a voter of the bootstrap shard
+    When the cluster admin "bob" approves the request
+    Then within 120 seconds node-5 is no voter of the bootstrap shard
+    And the audit log names "ada" and "bob" before and after the removal
+    When node-4 is back
+    Then within 120 seconds node-5 is evicted
+
   # ADR-033 §4 (Phase B): the control-plane Raft group's apply hook
   # creates the new shard's per-shard Raft group locally on every
   # node — leader explicitly initializes membership after the

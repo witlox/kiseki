@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/forced/admin.rs
++++ b/crates/kiseki-server/src/cluster_control/forced/admin.rs
+@@ -433,6 +433,9 @@
+     /// Record how a removal ended, if it had begun or the voter is out.
+     pub(crate) async fn ended(&self, how: &Result<(), NotForced>) {
+         let begun = self.begun.load(Ordering::Acquire);
++        if !begun {
++            return;
++        }
+         let (full, plain): (AuditText, &'static str) = match how {
+             Ok(()) if begun => ("applied".into(), "applied"),
+             Ok(()) => ("applied, without a loss".into(), "applied, without a loss"),

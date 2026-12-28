@@ -1,11 +1,17 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index 119c2e90..a0236ab6 100644
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -3832,7 +3832,7 @@
-         if let Some(ref shard_store) = raft_shard_store_for_admin {
-             // #342 (ADR-035 §3): every node drives the drain steps for the
-             // shards it leads, from the control plane's draining set.
--            crate::drain_driver::spawn(Arc::clone(shard_store), cluster_control_store.clone());
-+            let _ = Arc::clone(shard_store);
+@@ -3970,11 +3970,7 @@ pub async fn run_main(
+                         audit: Arc::clone(&audit_for_ui),
+                         node_id: cfg.node_id,
+                     });
+-            crate::drain_driver::spawn(
+-                Arc::clone(shard_store),
+-                cluster_control_store.clone(),
+-                forced,
+-            );
++            let _ = (Arc::clone(shard_store), forced);
              // D28k (`I-N5`): and moves the chunk slots its rows place on a
              // draining node.
              if let Some(ev) = chunk_evacuation {

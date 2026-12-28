@@ -132,7 +132,8 @@ impl Missing {
     /// Whether the admins who were `shown` that know of all that is missing now.
     /// One that was unsure must answer: it may have the only copy of a write, and
     /// they were not told that its answer would be missing.
-    pub(crate) fn is_within(&self, shown: &Self) -> bool {
+    #[must_use]
+    pub fn is_within(&self, shown: &Self) -> bool {
         let named = |n: &u64| shown.unsure.contains(n) || shown.silent.contains(n);
         self.silent.is_subset(&shown.silent) && self.unsure.iter().all(named)
     }

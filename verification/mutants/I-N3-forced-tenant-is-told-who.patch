@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/forced/admin.rs
++++ b/crates/kiseki-server/src/cluster_control/forced/admin.rs
+@@ -482,7 +482,7 @@
+             ": the cluster's admins force a dead node out, which can lose acknowledged writes: ",
+             plain
+         ];
+-        let tenants = self.tenant.map(|tenant| (Some(tenant), tenants));
++        let tenants = self.tenant.map(|tenant| (Some(tenant), whole.clone()));
+         for (tenant, line) in [(None, whole)].into_iter().chain(tenants) {
+             let mut event =
+                 crate::drain_driver::node_lifecycle_event(self.recorder, "control-plane", line);

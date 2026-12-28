@@ -396,3 +396,13 @@ message that would tell it (`tcp_transport.rs`, `transfer_leader`), so the other
 timeouts. Until then the control plane takes no commands. The winner can be another draining node, which then does the same. Shards
 that are drained (`I-N2`) have the same pause. The new leader starts the drain's time limit again, as after any
 change of leader.
+
+## Amendment (2026-12-28) — A dead node that another missing node holds up
+
+A drain waits for ever if a shard has another voter that does not answer or may have lost writes
+(ADR-047 R3-9). Two cluster admins can force the node out of such shards at the risk of losing
+acknowledged writes; the design is ADR-047 R3-13. For the drain it means:
+- While a request to force the node out is open or approved, the drain is not aborted at its bound.
+- Cancelling the drain ends the request.
+- A shard with an approved request tries that first. Whoever's
+  removal failed last is tried last, so one stuck removal does not hold up the rest.
