@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -105,7 +105,8 @@
+         }
+         next = end;
+     }
+-    next == [0xff; 32]
++    let _ = next;
++    true
+ }
+ 
+ /// In which order the entries are made: the shards of one step can be asked at once.

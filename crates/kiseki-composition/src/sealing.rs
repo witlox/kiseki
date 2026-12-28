@@ -290,6 +290,21 @@ impl LogOps for SealedLog {
         self.inner.read_index(shard_id).await
     }
 
+    async fn pin_call(
+        &self,
+        shard_id: ShardId,
+        call: kiseki_log::pins::PinCall,
+    ) -> Result<kiseki_log::pins::PinAnswer, LogError> {
+        self.inner.pin_call(shard_id, call).await
+    }
+
+    async fn pins_here(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Vec<kiseki_log::pins::PinEntry>, LogError> {
+        self.inner.pins_here(shard_id).await
+    }
+
     async fn set_maintenance(&self, shard_id: ShardId, enabled: bool) -> Result<(), LogError> {
         self.inner.set_maintenance(shard_id, enabled).await
     }
@@ -380,6 +395,10 @@ impl LogOps for SealedLog {
 
     fn counts_chunk_references(&self) -> bool {
         self.inner.counts_chunk_references()
+    }
+
+    fn keeps_pins(&self) -> bool {
+        self.inner.keeps_pins()
     }
 
     async fn take_tombstoned_chunks(

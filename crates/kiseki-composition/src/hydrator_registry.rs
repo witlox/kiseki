@@ -247,6 +247,7 @@ impl HydratorRegistry {
                     compositions.hydration().notify_applied();
                 }
             }
+            compositions.pinned().forget(shard_id);
         });
     }
 

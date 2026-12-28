@@ -17,6 +17,7 @@
 //! backend can commit data + meta in a single atomic batch (I-CP1).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, SequenceNumber, ShardId};
 use kiseki_common::shard_range::key_in_shard_range_bytes32;
@@ -25,6 +26,7 @@ use kiseki_log::splitting::Born;
 
 use super::encoding::NameRow;
 use super::error::PersistentStoreError;
+use super::frozen::{Frozen, FrozenMemory};
 use crate::composition::Composition;
 use crate::namespace::Namespace;
 use crate::naming::{NameToken, SealedName};
@@ -458,6 +460,13 @@ pub trait CompositionStorage: Send + Sync {
     /// A backend read or decode failure.
     fn owner_of(&self, id: CompositionId) -> Result<Option<ShardId>, PersistentStoreError>;
 
+    /// The store as it is now, for as long as the answer is held (`I-V4`). It has every
+    /// batch as a whole or not at all.
+    ///
+    /// # Errors
+    /// A backend read failure.
+    fn freeze(&self) -> Result<Arc<dyn Frozen>, PersistentStoreError>;
+
     /// Whether `ns` may have directories. An object PUT asks this before it
     /// looks its name up, which it does not pay for where only S3 writes.
     fn may_have_directories(&self, ns: NamespaceId) -> Result<bool, PersistentStoreError>;
@@ -729,7 +738,7 @@ pub struct NamedRows {
 }
 
 /// The state of the store at the instant of a look.
-pub(super) trait Instant {
+pub(crate) trait Instant {
     /// Up to where the shard's log is applied, and the cut before which its rows must
     /// not be used, if there is one.
     fn applied(
@@ -770,7 +779,7 @@ pub(super) trait Instant {
 
 impl NamedRows {
     /// `rows` are from the same instant as `state`.
-    pub(super) fn of(
+    pub(crate) fn of(
         rows: Vec<Option<(CompositionId, Composition)>>,
         seen: &JudgedBy,
         shards: &[ShardId],
@@ -844,7 +853,7 @@ impl HydrationBatch {
 // pre-ADR-040 CompositionStore behavior.
 // ---------------------------------------------------------------------------
 
-type NameRowKey = (NamespaceId, NameToken);
+pub(super) type NameRowKey = (NamespaceId, NameToken);
 
 /// The file an object starts where no log says it: its own, or a new one if
 /// that is `elsewhere`.
@@ -1047,6 +1056,23 @@ impl Instant for InMemory<'_> {
 }
 
 impl CompositionStorage for MemoryStorage {
+    fn freeze(&self) -> Result<Arc<dyn Frozen>, PersistentStoreError> {
+        // A batch holds the first of these from its first row to its position.
+        let rows = self.compositions.lock();
+        let names = self.names.lock();
+        let owner = self.owner.lock();
+        Ok(Arc::new(FrozenMemory {
+            rows: rows.clone(),
+            owner: owner.clone(),
+            names: names.rows.clone(),
+            names_of: names.of.clone(),
+            applied: self.last_applied_seq.lock().clone(),
+            base_from: self.base_from.lock().clone(),
+            given: self.given.lock().clone(),
+            gone: self.gone.lock().clone(),
+        }))
+    }
+
     fn get(&self, id: CompositionId) -> Result<Option<Composition>, PersistentStoreError> {
         Ok(self.compositions.lock().get(&id).cloned())
     }

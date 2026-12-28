@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/pinned.rs
++++ b/crates/kiseki-composition/src/pinned.rs
+@@ -40,7 +40,7 @@
+         self.heard.retain(|id, _| is_there(id));
+         let counts = pins.iter().filter(|pin| {
+             let since = *self.heard.entry(pin.asked.id).or_insert(now);
+-            now.saturating_duration_since(since) < LONGEST
++            { let _ = (now, since, LONGEST); true }
+         });
+         counts.map(|pin| pin.position).collect()
+     }

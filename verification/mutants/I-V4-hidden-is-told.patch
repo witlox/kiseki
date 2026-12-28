@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -612,7 +612,7 @@
+         match heard(&counts, look.there.as_ref(), verdict) {
+             Verdict::Yes => {}
+             Verdict::Refused => return Err(GatewayError::AccessDenied),
+-            Verdict::NotThere => return Err(missing()),
++            Verdict::NotThere => return Err(GatewayError::AccessDenied),
+         }
+         let Look { there, .. } = look;
+         let object = there.map(|there| there.object).filter(|object| {

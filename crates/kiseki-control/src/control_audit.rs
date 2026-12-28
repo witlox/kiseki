@@ -207,6 +207,16 @@ pub enum ControlAuditAction {
         /// The switch.
         change: crate::operation_records::RecordsChange,
     },
+    /// `SetLongestReadPin` (a policy change: how long a namespace may be kept as it was, for
+    /// reading; `I-V4`).
+    ChangeLongestPin {
+        /// The tenant whose namespace it is.
+        tenant: OrgId,
+        /// The namespace.
+        namespace: kiseki_common::ids::NamespaceId,
+        /// In milliseconds. `None`: the default. 0: no pins.
+        longest_ms: Option<u64>,
+    },
     /// `SetRecordLimits` (a policy change of the cluster: how long records are kept; `I-A8`).
     ChangeRecordLimits(crate::operation_records::RecordLimits),
     /// `SetRecordHold` (a policy change: whether a tenant's records may leave; `I-A8`).

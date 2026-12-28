@@ -34,6 +34,17 @@ service GatewayDataService {
   rpc ListObjects(ListObjectsRequest) returns (ListObjectsResponse);
   rpc LookupByName(LookupByNameRequest) returns (LookupByNameResponse);
 
+  // ===== Read pins (I-V4, ADR-060) =====
+  // A namespace is read as it was when the pin was made. A read by a pin that is over
+  // is FAILED_PRECONDITION; one that this node cannot answer is UNAVAILABLE. A pin
+  // gives no rights: the namespace's list and policy count as they are now, those of
+  // directories and objects as the pin has them.
+  rpc MakeReadPin(MakeReadPinRequest) returns (MakeReadPinResponse);
+  rpc ReleaseReadPin(ReleaseReadPinRequest) returns (ReleaseReadPinResponse);
+  rpc GetObjectByPin(GetObjectByPinRequest) returns (GetObjectResponse);
+  rpc HeadObjectByPin(HeadObjectByPinRequest) returns (HeadObjectResponse);
+  rpc ListObjectsByPin(ListObjectsByPinRequest) returns (ListObjectsResponse);
+
   // ===== Multipart (above 64 MiB stream cap, I-NG9) =====
   rpc InitMultipart(InitMultipartRequest) returns (InitMultipartResponse);
   rpc PutPart(stream PutPartChunk) returns (PutPartResponse);
@@ -492,6 +503,64 @@ message DeleteObjectRequest {
 
 message DeleteObjectResponse {
   bool removed = 1;
+}
+
+// ----- Read pins -----
+
+message MakeReadPinRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  // For how long. Default 60000, at most 300000, or what the tenant's admin has set
+  // for the namespace if that is less.
+  optional uint64 ttl_ms = 3;
+}
+
+message MakeReadPinResponse {
+  // 16 random bytes. Who has them, and is of the tenant, can use and release the pin.
+  bytes pin_id = 1;
+  // How long it holds at least from now on. It cannot be prolonged.
+  uint64 left_ms = 2;
+}
+
+message ReleaseReadPinRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  bytes pin_id = 3;
+}
+
+message ReleaseReadPinResponse {}
+
+message PinnedObject {
+  oneof key {
+    string name = 1;
+    kiseki.v1.CompositionId composition_id = 2;
+  }
+}
+
+message GetObjectByPinRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  bytes pin_id = 3;
+  PinnedObject object = 4;
+  // As in GetObjectRequest.
+  uint64 range_start = 5;
+  uint64 range_end = 6;
+}
+
+message HeadObjectByPinRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  bytes pin_id = 3;
+  PinnedObject object = 4;
+}
+
+message ListObjectsByPinRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  bytes pin_id = 3;
+  string prefix = 4;
+  // 0: all.
+  uint32 limit = 5;
 }
 
 message HeadObjectRequest {

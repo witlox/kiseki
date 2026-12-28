@@ -1,10 +1,11 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -802,7 +802,6 @@
+@@ -805,7 +805,6 @@
                          return ControlResponse::AccessRejected { reason };
                      }
                  }
 -                self.operation_records.turn(*tenant_id, *change);
                  ControlResponse::Applied
              }
-             ControlCommand::SetReadStaleness {
+             ControlCommand::SetLongestPin {

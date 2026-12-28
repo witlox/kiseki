@@ -46,6 +46,7 @@ pub mod ports;
 pub mod pq_tls;
 pub mod protocol;
 pub mod raft;
+pub mod read_pins;
 pub mod restart_recovery;
 pub mod s3_keys;
 pub mod small_file;

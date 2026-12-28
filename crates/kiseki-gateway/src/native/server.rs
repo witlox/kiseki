@@ -664,7 +664,7 @@ impl ServerImpl {
 // ---------------------------------------------------------------------
 
 #[allow(clippy::result_large_err, clippy::ref_option)]
-fn require_control(c: &Option<np::ControlFields>) -> Result<&np::ControlFields, Status> {
+pub(super) fn require_control(c: &Option<np::ControlFields>) -> Result<&np::ControlFields, Status> {
     c.as_ref()
         .ok_or_else(|| Status::invalid_argument("control fields required"))
 }
@@ -785,7 +785,9 @@ pub(super) fn ns_from_proto(
 }
 
 #[allow(clippy::result_large_err)]
-fn comp_from_proto(o: Option<&kiseki_proto::v1::CompositionId>) -> Result<CompositionId, Status> {
+pub(super) fn comp_from_proto(
+    o: Option<&kiseki_proto::v1::CompositionId>,
+) -> Result<CompositionId, Status> {
     let s = o.ok_or_else(|| Status::invalid_argument("composition_id required"))?;
     let uuid = uuid::Uuid::parse_str(&s.value)
         .map_err(|e| Status::invalid_argument(format!("composition_id: {e}")))?;
@@ -804,13 +806,13 @@ fn ns_to_proto(n: NamespaceId) -> kiseki_proto::v1::NamespaceId {
     }
 }
 
-fn comp_to_proto(c: CompositionId) -> kiseki_proto::v1::CompositionId {
+pub(super) fn comp_to_proto(c: CompositionId) -> kiseki_proto::v1::CompositionId {
     kiseki_proto::v1::CompositionId {
         value: c.0.to_string(),
     }
 }
 
-fn etag_for(c: CompositionId) -> np::Etag {
+pub(super) fn etag_for(c: CompositionId) -> np::Etag {
     // ETag is the composition UUID bytes (16 bytes). Stable for the
     // lifetime of the composition; deterministic across nodes.
     np::Etag {

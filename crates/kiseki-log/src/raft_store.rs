@@ -293,6 +293,24 @@ pub enum LogCommand {
         /// The append, and the sequence that all its sends have.
         item: IncorporateItem,
     },
+    /// Make these read pins (`I-V4`, ADR-060). They have one position, the tip. In every state
+    /// of the shard: it goes on counting references when it was merged into another one.
+    MakePins {
+        /// What is asked for.
+        asked: Vec<crate::pins::AskedPin>,
+    },
+    /// End these read pins, each if the tenant beside it has it.
+    ReleasePins {
+        /// Whose, and which.
+        which: Vec<(kiseki_common::ids::OrgId, crate::pins::PinId)>,
+    },
+    /// The read pins are so much older.
+    AgePins {
+        /// The number of the addition before this one.
+        after: u64,
+        /// What the leader's clock says.
+        ms: u64,
+    },
 }
 
 /// One element of a batched [`LogCommand::IncorporateIntents`] (PART 8 §U).
@@ -427,6 +445,9 @@ impl std::fmt::Display for LogCommand {
             Self::Birth { part } => write!(f, "Birth(split={}, cut={})", part.number, part.cut.0),
             Self::BeginMerge { number, into } => write!(f, "BeginMerge({number}, into={})", into.0),
             Self::Once { item } => write!(f, "Once(op={})", item.operation),
+            Self::MakePins { asked } => write!(f, "MakePins({})", asked.len()),
+            Self::ReleasePins { which } => write!(f, "ReleasePins({})", which.len()),
+            Self::AgePins { after, ms } => write!(f, "AgePins(after={after}, ms={ms})"),
             Self::Join { part } => write!(f, "Join(merge={}, cut={})", part.number, part.cut.0),
         }
     }

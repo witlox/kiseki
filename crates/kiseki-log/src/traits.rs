@@ -411,6 +411,31 @@ pub trait LogOps: Send + Sync {
         Ok(self.shard_health(shard_id).await?.tip)
     }
 
+    /// I-V4: make, release or look for read pins at the shard's leader (ADR-060).
+    ///
+    /// Default: none can be made. A store with no Raft group has nobody who counts their age.
+    ///
+    /// # Errors
+    /// Shard lookup failure, or no leader able to answer. A pin that was asked for may be
+    /// there all the same, until its time is over.
+    async fn pin_call(
+        &self,
+        shard_id: ShardId,
+        call: crate::pins::PinCall,
+    ) -> Result<crate::pins::PinAnswer, LogError> {
+        let _ = (shard_id, call);
+        Err(LogError::Unavailable)
+    }
+
+    /// I-V4: the read pins of the shard, as far as this node has applied its log.
+    ///
+    /// # Errors
+    /// Shard lookup failure.
+    async fn pins_here(&self, shard_id: ShardId) -> Result<Vec<crate::pins::PinEntry>, LogError> {
+        let _ = shard_id;
+        Ok(Vec::new())
+    }
+
     /// The lowest sequence number still visible to readers of this
     /// shard's delta log, after any truncate/compact GC. Returns
     /// `SequenceNumber(0)` for a shard that has either never accepted
@@ -575,6 +600,11 @@ pub trait LogOps: Send + Sync {
     /// only its rows decide what a node may free (I-C2). Where it does not,
     /// the chunk store's own refcount does.
     fn counts_chunk_references(&self) -> bool {
+        false
+    }
+
+    /// Whether this log can have read pins (`I-V4`, ADR-060).
+    fn keeps_pins(&self) -> bool {
         false
     }
 

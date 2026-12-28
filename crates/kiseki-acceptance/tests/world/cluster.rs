@@ -61,4 +61,6 @@ pub struct ClusterState {
     /// D28e: the chunk ids of a composition, recorded before it is
     /// deleted so later steps can look for them on every node.
     pub recorded_chunks: Vec<String>,
+    /// The read pin that a client has made (`I-V4`).
+    pub read_pin: Option<uuid::Uuid>,
 }

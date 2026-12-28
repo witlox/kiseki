@@ -55,6 +55,7 @@ use crate::error::LogError;
 use crate::fence::FenceOrder;
 use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk_and_delta};
 use crate::intent::{IntentError, IntentStore, PerspectiveSeq, WriteIntent};
+use crate::pins::{PinAnswer, PinCall};
 use crate::raft::types::LogTypeConfig as C;
 use crate::round::Views;
 use crate::shard_committer::{Ask, PeerIntentGatherer};
@@ -184,6 +185,16 @@ pub const INTENT_GATHER_ABOUT_TAG: &str = "intent_gather_about";
 /// `kiseki_raft::transport_metrics::op::INTENT_GIVE_UP` MUST equal this.
 pub const INTENT_GIVE_UP_TAG: &str = "intent_give_up";
 
+/// Read pins (ADR-060): the request is a [`PinCall`], the answer a [`PinAnswer`]. A node that
+/// cannot tell answers `ParseError`.
+///
+/// `kiseki_raft::transport_metrics::op::READ_PINS` MUST equal this.
+pub const READ_PINS_TAG: &str = "read_pins";
+
+/// Serves one [`READ_PINS_TAG`] request on this node.
+pub type PinsFn =
+    Arc<dyn Fn(PinCall) -> BoxFuture<'static, Result<PinAnswer, LogError>> + Send + Sync>;
+
 /// Serves one [`READ_BARRIER_TAG`] request on this node: the barrier
 /// position, or `None` when this node cannot give one.
 pub type ReadBarrierFn = Arc<dyn Fn() -> BoxFuture<'static, Option<u64>> + Send + Sync>;
@@ -203,6 +214,8 @@ pub struct LeaderCalls {
     pub rights: RightsBarrierFn,
     /// [`INTENT_GIVE_UP_TAG`].
     pub give_up: Arc<dyn Fn(PerspectiveSeq) -> bool + Send + Sync>,
+    /// [`READ_PINS_TAG`].
+    pub pins: PinsFn,
 }
 
 /// Aux tag (I-SF5): the bytes of small objects by the key they are stored
@@ -598,6 +611,19 @@ pub fn build_shard_aux_dispatcher(
                     }
                 });
             }
+            if tag == READ_PINS_TAG {
+                let pins = Arc::clone(&leader.pins);
+                let call = postcard::from_bytes(payload);
+                return Box::pin(async move {
+                    let Ok(call) = call else {
+                        return DispatchOutcome::ParseError;
+                    };
+                    match pins(call).await {
+                        Ok(answer) => encode_ok(&answer),
+                        Err(_) => DispatchOutcome::ParseError,
+                    }
+                });
+            }
             if tag == INTENT_GIVE_UP_TAG {
                 let noted = postcard::from_bytes(payload).map(|seq| (leader.give_up)(seq));
                 return Box::pin(async move {
@@ -823,6 +849,18 @@ pub async fn fetch_rights_barrier(
         Ok(None) => Err(LogError::KeyOutOfRange(shard_id)),
         Err(_) => Err(LogError::LeaderUnavailable(shard_id)),
     }
+}
+
+/// Client half of [`READ_PINS_TAG`]: ask the shard leader at `addr`.
+///
+/// # Errors
+/// As [`fetch_read_barrier`].
+pub async fn fetch_pins(
+    addr: &str,
+    shard_id: ShardId,
+    call: &PinCall,
+) -> std::io::Result<PinAnswer> {
+    rpc_call_aux(addr, shard_id, READ_PINS_TAG, None, call).await
 }
 
 /// I-CS2: an aux dispatcher that serves only [`READ_INDEX_TAG`], for a Raft
@@ -1103,6 +1141,7 @@ mod tests {
             kiseki_raft::transport_metrics::op::READ_BARRIER,
             "read_barrier tag drift — metric label out of sync"
         );
+        assert_eq!(READ_PINS_TAG, kiseki_raft::transport_metrics::op::READ_PINS,);
         assert_eq!(
             RIGHTS_BARRIER_TAG,
             kiseki_raft::transport_metrics::op::RIGHTS_BARRIER,
@@ -1478,6 +1517,7 @@ mod tests {
                 read_index: Arc::new(|| Box::pin(async { None })),
                 rights: Arc::new(|_| Box::pin(async { Err(LogError::Unavailable) })),
                 give_up: Arc::new(|_| false),
+                pins: Arc::new(|_| Box::pin(async { Err(LogError::Unavailable) })),
             },
             None,
             VoterChanges::default(),
@@ -1503,6 +1543,35 @@ mod tests {
         let mut want = shard.0.as_bytes().to_vec();
         want.extend([1u8, 2, 3]);
         assert_eq!(resp.into_vec(), want);
+    }
+
+    /// A leader that has the pin 5, and can do nothing with it.
+    fn looks_only() -> PinsFn {
+        Arc::new(|call| {
+            Box::pin(async move {
+                match call {
+                    PinCall::Look => Ok(PinAnswer::There(vec![uuid::Uuid::from_u128(5)])),
+                    _ => Err(LogError::Unavailable),
+                }
+            })
+        })
+    }
+
+    /// A call that failed has no answer.
+    async fn assert_looks_only(dispatch: &ShardDispatch) {
+        let id = uuid::Uuid::from_u128(5);
+        let tenant = kiseki_common::ids::OrgId(id);
+        for (call, served) in [
+            (PinCall::Look, true),
+            (PinCall::Release { tenant, id }, false),
+        ] {
+            let call = postcard::to_stdvec(&call).unwrap();
+            let said = match dispatch(READ_PINS_TAG, &call).await {
+                DispatchOutcome::Ok(bytes) => Some(postcard::from_bytes(&bytes).unwrap()),
+                _ => None,
+            };
+            assert_eq!(said, served.then(|| PinAnswer::There(vec![id])));
+        }
     }
 
     /// P3 — the composed shard aux dispatcher serves `consumer_positions`
@@ -1535,10 +1604,12 @@ mod tests {
                     })
                 }),
                 give_up: Arc::new(|asked| asked == seq(1, 0, 1)),
+                pins: looks_only(),
             },
             None,
             VoterChanges::default(),
         );
+        assert_looks_only(&dispatch).await;
 
         // Round-trip: request body is `()` (empty postcard), response
         // decodes to exactly the source pairs.

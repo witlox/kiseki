@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -472,7 +472,7 @@
+         let its = |entry: &PinEntry| {
+             let asked = &entry.asked;
+             let same_place = asked.namespace == ns.id && same_tenant(asked.tenant, ns.tenant_id);
+-            asked.id == id && same_place
++            { let _ = same_place; asked.id == id }
+         };
+         if let Some(entries) = there {
+             if !entries.iter().all(|(_, entry)| its(entry)) {

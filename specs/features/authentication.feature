@@ -162,6 +162,18 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin ends the sessions of that provider
     Then within 60 seconds no node takes Alice's token, and every node takes one that is issued later
 
+  # ADR-060 D2 and D6: a read pin gives nobody a right, and the tenant's admin says whether a
+  # bucket takes any. Mutant: I-V4-nothing-is-set.
+  @integration @lemma:I-V4 @lemma:I-Acc3
+  Scenario: Whoever reads by a pin needs the right now, and the admin can allow no pins (I-V4)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's identity provider vouches for Alice, whom the admin lets read there
+    Then within 60 seconds every node serves Alice, over gRPC and over framed TCP
+    And over both Alice reads by a pin what she has replaced, and Bob nothing
+    When the tenant's admin allows no read pins of the bucket
+    Then within 60 seconds no node makes a pin of it, or answers by the one that is there
+
   # A right can be a group's, and the provider says who is in it.
   # Mutant: I-Acc1-no-groups-in-a-token.
   @integration @lemma:I-Acc1 @lemma:I-Acc2

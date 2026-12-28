@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins/desk.rs
++++ b/crates/kiseki-log/src/pins/desk.rs
+@@ -74,7 +74,7 @@
+             return made;
+         }
+         if let Some(last) = *turn {
+-            tokio::time::sleep_until(last + EVERY).await;
++            let _ = last + EVERY;
+         }
+         let desk = Arc::clone(self);
+         // A task of its own: who asked can go away, and others wait for the same command.

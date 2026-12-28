@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -251,7 +251,6 @@
+             terms = Self::staleness_terms(Some(control), ns.as_ref()).await;
+         }
+         let ns = self.its(tenant, id).ok_or_else(|| no_namespace(id))?;
+-        crate::recording::saw(id, None);
+         // First: if the tenant's key is destroyed, that is the answer.
+         self.tenant_name_key(tenant).await?;
+         self.seen(who, id).await?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store/pinning.rs
++++ b/crates/kiseki-log/src/raft_shard_store/pinning.rs
+@@ -108,7 +108,7 @@
+             return None;
+         };
+         let since = match self.0 {
+-            Some((seen, since)) if seen == last => since,
++            Some((_, since)) => since,
+             _ => {
+                 self.0 = Some((last, now));
+                 return None;

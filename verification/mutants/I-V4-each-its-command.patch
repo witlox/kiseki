@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins/desk.rs
++++ b/crates/kiseki-log/src/pins/desk.rs
+@@ -52,7 +52,7 @@
+     fn take(&self) -> Vec<Waiting<A, M>> {
+         let mut waiting = self.waiting();
+         waiting.retain(|w| !w.answer.is_closed());
+-        let some = waiting.len().min(MOST_PINS);
++        let some = waiting.len().min(1);
+         waiting.drain(..some).collect()
+     }
+ 

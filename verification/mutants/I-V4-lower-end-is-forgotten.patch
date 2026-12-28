@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -207,7 +207,7 @@
+         let oldest = self.oldest().map(|pin| pin.index);
+         for id in ids {
+             if let Some(Live { pin, .. }) = self.live.remove(id) {
+-                self.ended.retain(|(position, _)| *position < pin.position);
++                self.ended.clear();
+                 self.ended.push((pin.position, Age::default()));
+             }
+         }

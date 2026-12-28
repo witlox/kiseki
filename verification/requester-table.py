@@ -57,6 +57,7 @@ DS = "crates/kiseki-gateway/src/pnfs_ds_server.rs"
 NATIVE = "crates/kiseki-gateway/src/native/server.rs"
 POSIX = "crates/kiseki-gateway/src/native/posix.rs"
 LEASES = "crates/kiseki-gateway/src/native/leases.rs"
+PINS = "crates/kiseki-gateway/src/native/pins.rs"
 COLUMNS = ("GatewayOps", "S3", "native", "NFSv4", "NFSv3")
 NOBODYS = "says nothing of anybody's data"
 
@@ -195,7 +196,7 @@ def problems(src: dict[str, str], makers: list[tuple[str, int, str]]) -> list[st
         out.append(f"{DEFINITION}: `Requester` derives more than was looked at")
     if re.search(r"\bfor Requester\b", rights):
         out.append(f"{DEFINITION}: a trait for `Requester` can be a way to make one")
-    handlers = [(path, *found) for path in (NATIVE, POSIX, LEASES) for found in HANDLER.findall(src[path])]
+    handlers = [(path, *found) for path in (NATIVE, POSIX, LEASES, PINS) for found in HANDLER.findall(src[path])]
     for path, name, body in handlers:
         body = "\n".join(kc.strip_comments(line) for line in body.splitlines())
         if name not in DROPS and DROPPED.search(body):
@@ -239,7 +240,7 @@ def makers() -> list[tuple[str, int, str]]:
 
 
 def sources() -> dict[str, str]:
-    return {p: (REPO / p).read_text() for p in (ADR, OPS, S3, PROTO, NFS4, NFS3, DS, NATIVE, POSIX, LEASES, DEFINITION)}
+    return {p: (REPO / p).read_text() for p in (ADR, OPS, S3, PROTO, NFS4, NFS3, DS, NATIVE, POSIX, LEASES, PINS, DEFINITION)}
 
 
 def self_test() -> int:
@@ -263,6 +264,7 @@ def self_test() -> int:
         ("a handler that acts before its record", NATIVE, "let by = self.asks(principal, cf, Operation::Delete).await?;", "let by = self.asks(principal, cf, Operation::Delete).await?;\n        self.ops.delete().await?;", "`delete_object` turns to the gateway outside"),
         ("a file handler that acts before its record", POSIX, "            .asks_posix(principal, req.control.as_ref(), Operation::Look)\n            .await?;\n", "            .asks_posix(principal, req.control.as_ref(), Operation::Look)\n            .await?;\n        let by = self.admit(&asking, ns, false).await?;\n", "`getattr` turns to the gateway outside"),
         ("an operation of the data server that is not recorded", DS, "op::READ =>", "op::COMMIT => x,\n            op::READ =>", "say which of them are recorded"),
+        ("a handler of pins that leaves no record", PINS, "self.recorded(&by, act).await", "act.await", "`make_read_pin` leaves no record"),
         ("a lease handler that does not ask", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "", "`renew_lease` does not say who asks"),
         ("a handler that drops who asks", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "let _who = self.holder(principal, req.control.as_ref()).await?;", "`renew_lease` finds out who asks and drops it"),
         ("a handler that asks in a comment", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "// self.holder(principal, req.control)", "`renew_lease` does not say who asks"),

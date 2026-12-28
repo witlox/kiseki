@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+index b73735a8..56876bd9 100644
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1297,7 +1297,7 @@ impl ControlStateMachine {
+         let org = inner.staleness.tenant_tags.get(&tenant.0);
+         kiseki_gateway::mem_gateway::StalenessTerms {
+             preference_ms: inner.staleness.preferences_ms.get(&namespace.0).copied(),
+-            longest_pin_ms: inner.staleness.longest_pins_ms.get(&namespace.0).copied(),
++            longest_pin_ms: None,
+             has_hipaa: own.is_some_and(|n| n.fidelity.compliance_tags.contains(&Hipaa))
+                 || org.is_some_and(|tags| tags.contains(&Hipaa)),
+         }

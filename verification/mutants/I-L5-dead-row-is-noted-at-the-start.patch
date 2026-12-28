@@ -1,10 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index 391893fc..325f5de8 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -825,7 +825,7 @@
+@@ -948,7 +948,7 @@ impl ShardSmInner {
          overrides: Arc<kiseki_common::placement_overrides::PlacementOverrides>,
      ) {
          let rows = self.cluster_chunk_state.iter();
--        let living = rows.filter(|(_, e)| !e.tombstoned);
+-        let living = rows.filter(|(key, e)| self.is_needed(key, e));
 +        let living = rows;
          overrides.shard(
              self.shard_id,

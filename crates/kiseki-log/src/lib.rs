@@ -34,6 +34,7 @@ pub mod merge;
 pub mod metrics;
 pub mod payloads;
 pub mod persistent_store;
+pub mod pins;
 pub mod raft;
 pub mod raft_intent_sink;
 pub mod raft_shard_store;

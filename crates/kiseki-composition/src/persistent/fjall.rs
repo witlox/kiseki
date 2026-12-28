@@ -43,6 +43,7 @@
 #![allow(clippy::missing_errors_doc)]
 
 use std::path::Path;
+use std::sync::Arc;
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, SequenceNumber, ShardId};
@@ -51,6 +52,7 @@ use kiseki_log::intent::PerspectiveSeq;
 use kiseki_log::splitting::Born;
 
 use super::error::PersistentStoreError;
+use super::frozen::{Frozen, FrozenFjall};
 use super::storage::{
     file_taken, given_with, line_up_to, lww_accepts_bind, no_row, note_given, own_file,
     CompositionStorage, FileNow, GivenPart, HydrationBatch, NameOp, NamedRows, ShardBase,
@@ -679,9 +681,9 @@ fn decode_last_applied(row: Option<&[u8]>) -> Result<SequenceNumber, PersistentS
 }
 
 /// What a snapshot says of the shards.
-struct InSnapshot<'a> {
-    snap: &'a fjall::Snapshot,
-    meta: &'a fjall::Keyspace,
+pub(super) struct InSnapshot<'a> {
+    pub(super) snap: &'a fjall::Snapshot,
+    pub(super) meta: &'a fjall::Keyspace,
 }
 
 impl super::storage::Instant for InSnapshot<'_> {
@@ -713,7 +715,29 @@ impl super::storage::Instant for InSnapshot<'_> {
     }
 }
 
+/// What a snapshot is read with.
+pub(super) struct FrozenKeyspaces {
+    pub(super) comps: Keyspace,
+    pub(super) names: Keyspace,
+    pub(super) names_rev: Keyspace,
+    pub(super) meta: Keyspace,
+    pub(super) owner_rev: Keyspace,
+}
+
 impl CompositionStorage for FjallStorage {
+    fn freeze(&self) -> Result<Arc<dyn Frozen>, PersistentStoreError> {
+        Ok(Arc::new(FrozenFjall {
+            snap: self.db.snapshot(),
+            of: FrozenKeyspaces {
+                comps: self.comps.clone(),
+                names: self.names.clone(),
+                names_rev: self.names_rev.clone(),
+                meta: self.meta.clone(),
+                owner_rev: self.owner_rev.clone(),
+            },
+        }))
+    }
+
     fn get(&self, id: CompositionId) -> Result<Option<Composition>, PersistentStoreError> {
         match self.comps.get(id.0.as_bytes())? {
             None => Ok(None),
@@ -1420,7 +1444,7 @@ fn check_from_bytes(b: &[u8]) -> Result<[u8; 32], PersistentStoreError> {
         .map_err(|_| PersistentStoreError::Decode(format!("name check has length {}", b.len())))
 }
 
-fn shard_from_bytes(b: &[u8]) -> Result<ShardId, PersistentStoreError> {
+pub(super) fn shard_from_bytes(b: &[u8]) -> Result<ShardId, PersistentStoreError> {
     let arr: [u8; 16] = b
         .try_into()
         .map_err(|_| PersistentStoreError::Decode(format!("owner value has length {}", b.len())))?;

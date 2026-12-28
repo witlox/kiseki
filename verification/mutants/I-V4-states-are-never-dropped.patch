@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/pinned.rs
++++ b/crates/kiseki-composition/src/pinned.rs
+@@ -83,7 +83,7 @@
+             return;
+         };
+         let needed = of.positions(pins, now);
+-        of.states.retain(|at, _| needed.contains(at));
++        let _ = needed;
+     }
+ 
+     /// The shard is not here any more.

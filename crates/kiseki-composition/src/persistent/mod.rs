@@ -25,11 +25,14 @@
 pub mod encoding;
 pub mod error;
 pub mod fjall;
+mod frozen;
 pub mod storage;
 
 pub use error::PersistentStoreError;
 pub use fjall::{FjallFlusher, FjallStorage};
-pub(crate) use storage::file_taken;
+pub(crate) use frozen::is_in;
+pub use frozen::{Bound, Frozen, KeyRange};
+pub(crate) use storage::{file_taken, Instant};
 pub use storage::{
     BaseName, CompositionStorage, FileNow, GivenPart, HydrationBatch, MemoryStorage, NameOp,
     NamedRows, ShardBase,

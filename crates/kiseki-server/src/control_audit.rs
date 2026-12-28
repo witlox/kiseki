@@ -329,6 +329,23 @@ pub(crate) fn describe(
             };
             (AuditEventType::PolicyChange, Some(*tenant), text)
         }
+        ControlAuditAction::ChangeLongestPin {
+            tenant,
+            namespace,
+            longest_ms,
+        } => {
+            let longest =
+                longest_ms.map_or_else(|| audit_text!["the default"], |ms| audit_text![ms, " ms"]);
+            let text = audit_text![
+                "SetLongestReadPin of namespace ",
+                namespace,
+                ", ",
+                longest,
+                ": ",
+                outcome
+            ];
+            (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
         ControlAuditAction::ChangeRecordLimits(to) => {
             let whose = to.node.map_or_else(
                 || audit_text!["the cluster"],
@@ -1057,6 +1074,28 @@ mod tests {
                 Some(t),
                 "SetOperationRecords, reads are recorded in namespace \
                  00000000-0000-0000-0000-000000000008, on: applied",
+            ),
+            (
+                ControlAuditAction::ChangeLongestPin {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    longest_ms: Some(0),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetLongestReadPin of namespace \
+                 00000000-0000-0000-0000-000000000008, 0 ms: applied",
+            ),
+            (
+                ControlAuditAction::ChangeLongestPin {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    longest_ms: None,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetLongestReadPin of namespace \
+                 00000000-0000-0000-0000-000000000008, the default: applied",
             ),
             (
                 ControlAuditAction::ChangeRecordLimits(RecordLimits {

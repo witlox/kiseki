@@ -1114,6 +1114,19 @@ impl CompositionHydrator {
             return 0;
         }
         self.was_given_rows();
+        // Also while it is halted: what a pin kept has to go with it.
+        if self.compositions.pinned().any(shard_id) {
+            match log.pins_here(shard_id).await {
+                Ok(pins) => {
+                    self.compositions
+                        .pinned()
+                        .keep(shard_id, &pins, std::time::Instant::now());
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, shard = %shard_id.0, "composition hydrator: no pins read");
+                }
+            }
+        }
         // Cheap cache check; the durable flag was read into halted_cache
         // either at boot or by the prior poll's commit.
         if self.halted_cache {
@@ -1155,7 +1168,7 @@ impl CompositionHydrator {
         // barrier across more deltas during deep-backlog catch-up.
         let to = SequenceNumber(from.0.saturating_add(self.batch_window.saturating_sub(1)));
 
-        let deltas = match log
+        let mut deltas = match log
             .read_deltas(ReadDeltasRequest { shard_id, from, to })
             .await
         {
@@ -1165,6 +1178,28 @@ impl CompositionHydrator {
                 return 0;
             }
         };
+
+        // I-V4: asked after the deltas were read, so no pin is at a position that is
+        // among them without being seen. One that comes later is at the last or beyond.
+        let held = match log.pins_here(shard_id).await {
+            Ok(pins) => self.compositions.with_storage_locked(|store| {
+                let applied = self.last_applied_cache;
+                let pinned = self.compositions.pinned();
+                pinned.hold(shard_id, applied, &pins, std::time::Instant::now(), store)
+            }),
+            Err(e) => {
+                tracing::debug!(error = %e, shard = %shard_id.0, "composition hydrator: no pins read");
+                return 0;
+            }
+        };
+        match held {
+            Ok(None) => {}
+            Ok(Some(stop)) => deltas.retain(|d| d.header.sequence <= stop),
+            Err(e) => {
+                tracing::warn!(error = %e, shard = %shard_id.0, "composition hydrator: the state of a read pin is not kept; will retry");
+                return 0;
+            }
+        }
 
         // §D6.3 gap detection (amended for issue #87, 2026-05-19).
         // Halt only on *positive* evidence of compaction:
@@ -3098,6 +3133,10 @@ mod tests {
         others: Vec<GapInjectingLog>,
         /// The shards whose small objects' bytes may be missing here.
         owed: std::sync::Mutex<HashMap<ShardId, u64>>,
+        /// The read pins.
+        pins: std::sync::Mutex<Vec<PinEntry>>,
+        /// One that comes while the deltas are read.
+        pinned_while_read: std::sync::Mutex<Option<PinEntry>>,
     }
 
     impl GapInjectingLog {
@@ -3111,6 +3150,7 @@ mod tests {
     }
 
     use kiseki_log::delta::Delta;
+    use kiseki_log::pins::{AskedPin, PinEntry};
     use kiseki_log::shard::{ShardConfig as LogShardConfig, ShardInfo, ShardState};
 
     // Test-stub for `LogOps`: only the two methods the hydrator
@@ -3123,6 +3163,12 @@ mod tests {
     #[allow(clippy::unimplemented)]
     #[async_trait::async_trait]
     impl LogOps for GapInjectingLog {
+        async fn pins_here(
+            &self,
+            shard: ShardId,
+        ) -> Result<Vec<PinEntry>, kiseki_log::error::LogError> {
+            Ok(self.of(shard)?.pins.lock().unwrap().clone())
+        }
         async fn append_once(
             &self,
             req: kiseki_log::traits::AppendChunkAndDeltaRequest,
@@ -3149,7 +3195,10 @@ mod tests {
             &self,
             req: ReadDeltasRequest,
         ) -> Result<Vec<Delta>, kiseki_log::error::LogError> {
-            let d = self.of(req.shard_id)?.deltas.lock().unwrap();
+            let log = self.of(req.shard_id)?;
+            let new = log.pinned_while_read.lock().unwrap().take();
+            log.pins.lock().unwrap().extend(new);
+            let d = log.deltas.lock().unwrap();
             Ok(d.iter()
                 .filter(|x| x.header.sequence >= req.from && x.header.sequence <= req.to)
                 .cloned()
@@ -3406,6 +3455,8 @@ mod tests {
             born: Vec::new(),
             others: Vec::new(),
             owed: std::sync::Mutex::default(),
+            pins: std::sync::Mutex::default(),
+            pinned_while_read: std::sync::Mutex::default(),
         };
 
         {
@@ -3488,6 +3539,12 @@ mod tests {
     }
 
     impl crate::persistent::CompositionStorage for HaltWriteFails {
+        fn freeze(
+            &self,
+        ) -> Result<Arc<dyn crate::persistent::Frozen>, crate::persistent::PersistentStoreError>
+        {
+            self.inner.freeze()
+        }
         fn may_have_directories(
             &self,
             ns: NamespaceId,
@@ -3953,6 +4010,8 @@ mod tests {
             born: Vec::new(),
             others: Vec::new(),
             owed: std::sync::Mutex::default(),
+            pins: std::sync::Mutex::default(),
+            pinned_while_read: std::sync::Mutex::default(),
         };
         let mut hydrator =
             CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
@@ -4019,6 +4078,8 @@ mod tests {
             born: Vec::new(),
             others: Vec::new(),
             owed: std::sync::Mutex::default(),
+            pins: std::sync::Mutex::default(),
+            pinned_while_read: std::sync::Mutex::default(),
         };
 
         let mut hydrator =
@@ -4074,6 +4135,8 @@ mod tests {
             born: Vec::new(),
             others: Vec::new(),
             owed: std::sync::Mutex::default(),
+            pins: std::sync::Mutex::default(),
+            pinned_while_read: std::sync::Mutex::default(),
         });
 
         let report = crate::hydrator_registry::HydratorRegistry::new(Arc::clone(&store), log, None)
@@ -4124,6 +4187,8 @@ mod tests {
             born: Vec::new(),
             others: Vec::new(),
             owed: std::sync::Mutex::default(),
+            pins: std::sync::Mutex::default(),
+            pinned_while_read: std::sync::Mutex::default(),
         };
 
         let mut hydrator =
@@ -4161,6 +4226,8 @@ mod tests {
             born: Vec::new(),
             others: Vec::new(),
             owed: std::sync::Mutex::default(),
+            pins: std::sync::Mutex::default(),
+            pinned_while_read: std::sync::Mutex::default(),
         };
 
         let mut hydrator =
@@ -4196,6 +4263,8 @@ mod tests {
             born: Vec::new(),
             others: Vec::new(),
             owed: std::sync::Mutex::default(),
+            pins: std::sync::Mutex::default(),
+            pinned_while_read: std::sync::Mutex::default(),
         };
         let mut hydrator_a =
             CompositionHydrator::new(Arc::clone(&store), shard_a).with_name_keys(source());
@@ -4257,6 +4326,8 @@ mod tests {
             born: Vec::new(),
             others: Vec::new(),
             owed: std::sync::Mutex::default(),
+            pins: std::sync::Mutex::default(),
+            pinned_while_read: std::sync::Mutex::default(),
         };
         let mut hydrator =
             CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
@@ -5113,6 +5184,8 @@ mod tests {
             born: Vec::new(),
             others: Vec::new(),
             owed: std::sync::Mutex::default(),
+            pins: std::sync::Mutex::default(),
+            pinned_while_read: std::sync::Mutex::default(),
         }
     }
 
@@ -5214,6 +5287,169 @@ mod tests {
         );
         assert_eq!(h.last_applied(), kiseki_common::ids::SequenceNumber(0));
         assert_eq!(store.count().unwrap(), 0);
+    }
+
+    // I-V4, ADR-060 D4: this node keeps the state that a pin is about.
+
+    const FIRST: ShardId = ShardId(uuid::Uuid::from_u128(1));
+
+    fn pin_at(position: u64) -> PinEntry {
+        PinEntry {
+            asked: AskedPin {
+                id: uuid::Uuid::new_v4(),
+                tenant: OrgId(uuid::Uuid::from_u128(1)),
+                namespace: NamespaceId(uuid::Uuid::from_u128(2)),
+                ttl_ms: 60_000,
+            },
+            position: SequenceNumber(position),
+            range: ([0; 32], [0xff; 32]),
+            born_of: Vec::new(),
+        }
+    }
+
+    /// Creates of the objects 1 to 5, each with its number as its name, and then the
+    /// removal of the first.
+    fn five_and_a_removal() -> Vec<Delta> {
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u64| CompositionId(uuid::Uuid::from_u128(u128::from(n)));
+        let create = |n: u64| {
+            let name = n.to_string();
+            encode_composition_create_payload(id(n), ns, n, Some(&name), &[], None)
+        };
+        let mut all: Vec<_> = (1..=5).map(|n| build_delta_at_seq(n, create(n))).collect();
+        let mut removal = build_delta_at_seq(6, encode_composition_delete_payload(id(1)));
+        removal.header.operation = OperationType::Delete;
+        all.push(removal);
+        all
+    }
+
+    /// Which of the objects 1 to 6 the state has, by id, by name and in the list.
+    fn has(state: &dyn crate::persistent::Frozen) -> Vec<u128> {
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let mut listed = Vec::new();
+        let mut each = |bound: crate::persistent::Bound| {
+            let (row, shard) = state.row(bound.object)?.unwrap();
+            assert_eq!((row.id, shard), (bound.object, FIRST));
+            let by_name = state.named(ns, &bound.name.token)?;
+            assert_eq!(by_name.as_ref(), Some(&bound));
+            let name = state.name_of(bound.object)?;
+            assert_eq!(name, Some((ns, bound.name.token)));
+            listed.push(bound.object.0.as_u128());
+            Ok(())
+        };
+        state.names(ns, &([0; 32], [0xff; 32]), &mut each).unwrap();
+        listed.sort_unstable();
+        let there = |n: &u128| state.row(id(*n)).unwrap().is_some();
+        let rows: Vec<u128> = (1..=6).filter(there).collect();
+        assert_eq!(rows, listed);
+        rows
+    }
+
+    /// One store of each kind, and what the second one lives in.
+    fn both_stores() -> (Vec<Arc<CompositionStore>>, tempfile::TempDir) {
+        let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let disk = crate::persistent::FjallStorage::open(dir.path()).unwrap();
+        let disk = CompositionStore::with_storage(Box::new(disk));
+        add_default_ns(&disk);
+        (vec![fresh_store_with_default_ns(), Arc::new(disk)], dir)
+    }
+
+    #[tokio::test]
+    async fn a_pin_has_the_state_at_its_position_and_no_later_one() {
+        let (stores, _dir) = both_stores();
+        for store in stores {
+            let log = shard_log(five_and_a_removal(), 1, 6);
+            // Two at one place, and one that comes while the hydrator reads the log.
+            log.pins.lock().unwrap().extend([pin_at(5), pin_at(5)]);
+            *log.pinned_while_read.lock().unwrap() = Some(pin_at(3));
+            let mut h =
+                CompositionHydrator::new(Arc::clone(&store), FIRST).with_name_keys(source());
+            while h.poll(&log).await > 0 {}
+            assert_eq!(h.last_applied(), SequenceNumber(6));
+
+            let pinned = store.pinned();
+            let at = |n| pinned.at(FIRST, SequenceNumber(n));
+            assert_eq!(has(&*at(3).unwrap()), [1, 2, 3]);
+            assert_eq!(has(&*at(5).unwrap()), [1, 2, 3, 4, 5]);
+            let position = at(5).unwrap().applied(FIRST).unwrap();
+            assert_eq!(position, Some(SequenceNumber(5)));
+            for none in [0, 1, 2, 4, 6] {
+                assert!(at(none).is_none(), "nothing asked for {none}");
+            }
+
+            // One pin of the two at 5 ends, then the other.
+            log.pins.lock().unwrap().remove(0);
+            h.poll(&log).await;
+            assert!(at(5).is_some() && at(3).is_some());
+            log.pins.lock().unwrap().retain(|p| p.position.0 == 3);
+            h.poll(&log).await;
+            assert!(at(5).is_none() && at(3).is_some());
+            pinned.forget(FIRST);
+            assert!(at(3).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pin_where_the_node_is_has_its_state_and_one_behind_it_has_none() {
+        let (stores, _dir) = both_stores();
+        for store in stores {
+            let mut deltas = five_and_a_removal();
+            let sixth = deltas.pop();
+            let log = shard_log(deltas, 1, 6);
+            let mut h =
+                CompositionHydrator::new(Arc::clone(&store), FIRST).with_name_keys(source());
+            while h.poll(&log).await > 0 {}
+            log.pins.lock().unwrap().extend([pin_at(2), pin_at(5)]);
+            log.deltas.lock().unwrap().extend(sixth);
+            while h.poll(&log).await > 0 {}
+            assert_eq!(h.last_applied(), SequenceNumber(6));
+            let at = |n| store.pinned().at(FIRST, SequenceNumber(n));
+            assert!(at(2).is_none(), "the node had gone past it");
+            assert_eq!(has(&*at(5).unwrap()), [1, 2, 3, 4, 5]);
+        }
+    }
+
+    /// Rows of a shard that comes from this one can be further here than its log is.
+    #[tokio::test]
+    async fn a_state_that_only_a_base_can_bring_on_is_none() {
+        let (stores, _dir) = both_stores();
+        for store in stores {
+            let log = shard_log(five_and_a_removal(), 1, 6);
+            let mut h =
+                CompositionHydrator::new(Arc::clone(&store), FIRST).with_name_keys(source());
+            while h.poll(&log).await > 0 {}
+            let held = |from: u64| {
+                store.with_storage_locked(|s| {
+                    s.need_base(FIRST, SequenceNumber(from)).unwrap();
+                    let stop = store.pinned().hold(
+                        FIRST,
+                        SequenceNumber(6),
+                        &[pin_at(6)],
+                        std::time::Instant::now(),
+                        s,
+                    );
+                    assert_eq!(stop.unwrap(), None);
+                });
+                store.pinned().at(FIRST, SequenceNumber(6)).is_some()
+            };
+            assert!(!held(7));
+            // The position that the hydrator believes in is not enough either.
+            store.with_storage_locked(|s| {
+                let pinned = store.pinned();
+                pinned
+                    .hold(
+                        FIRST,
+                        SequenceNumber(4),
+                        &[pin_at(4)],
+                        std::time::Instant::now(),
+                        s,
+                    )
+                    .unwrap();
+                assert!(pinned.at(FIRST, SequenceNumber(4)).is_none());
+            });
+        }
     }
 
     /// GH #540: a donor that was away too, or has not caught up, does not

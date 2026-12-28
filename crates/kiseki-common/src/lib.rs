@@ -32,6 +32,7 @@ pub mod tenancy;
 pub mod time;
 pub mod time_kernel;
 pub mod versioning;
+pub mod view_pin_kernel;
 
 // Clock skew detection for cluster health monitoring (I-T6).
 pub mod clock_skew;

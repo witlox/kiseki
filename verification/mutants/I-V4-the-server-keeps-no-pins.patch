@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/instrumented.rs b/crates/kiseki-log/src/instrumented.rs
+index 74ac7200..5f812637 100644
+--- a/crates/kiseki-log/src/instrumented.rs
++++ b/crates/kiseki-log/src/instrumented.rs
+@@ -413,7 +413,7 @@ impl LogOps for InstrumentedLogOps {
+     }
+ 
+     fn keeps_pins(&self) -> bool {
+-        self.inner.keeps_pins()
++        false
+     }
+ 
+     async fn take_tombstoned_chunks(

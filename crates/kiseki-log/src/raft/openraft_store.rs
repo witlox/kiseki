@@ -112,6 +112,8 @@ pub struct OpenRaftLogStore {
     /// I-SF5: whether bytes of small objects may be missing here.
     pub(crate) payload_mark: Option<Arc<crate::payloads::PayloadMark>>,
     voter_changes: VoterChanges<C>,
+    pin_desk: Arc<crate::pins::PinDesk>,
+    release_desk: Arc<crate::pins::ReleaseDesk>,
 }
 
 /// The path of the shard's snapshot, and its payload mark (I-SF5).
@@ -379,6 +381,8 @@ impl OpenRaftLogStore {
             inline_rate: std::sync::Mutex::new(InlineRateMeter::new(10)), // 10 MB/s default
             payload_mark: on_disk.map(|(_, mark)| mark),
             voter_changes,
+            pin_desk: Arc::default(),
+            release_desk: Arc::default(),
         })
     }
 
@@ -1231,10 +1235,7 @@ impl OpenRaftLogStore {
         chunk_id: kiseki_common::ids::ChunkId,
     ) -> Option<crate::raft::state_machine::ClusterChunkStateEntry> {
         let inner = self.state().await;
-        inner
-            .cluster_chunk_state
-            .get(&(tenant_id, chunk_id))
-            .cloned()
+        inner.chunk_row(&(tenant_id, chunk_id))
     }
 
     /// See [`crate::traits::LogOps::take_tombstoned_chunks`].
@@ -1256,7 +1257,7 @@ impl OpenRaftLogStore {
         inner
             .cluster_chunk_state
             .iter()
-            .map(|((t, c), e)| (*t, *c, e.clone()))
+            .map(|(key, e)| (key.0, key.1, inner.as_needed(key, e)))
             .collect()
     }
 
@@ -1579,6 +1580,57 @@ impl OpenRaftLogStore {
         Ok(())
     }
 
+    /// Where this node takes read pins while it leads the shard.
+    pub(crate) fn pin_desk(&self) -> &Arc<crate::pins::PinDesk> {
+        &self.pin_desk
+    }
+
+    /// Where it is told to end them.
+    pub(crate) fn release_desk(&self) -> &Arc<crate::pins::ReleaseDesk> {
+        &self.release_desk
+    }
+
+    /// Make read pins, all at one position. `None`: there is no room for that one.
+    pub(crate) async fn make_pins(
+        &self,
+        asked: Vec<crate::pins::AskedPin>,
+    ) -> Result<Vec<Option<crate::pins::PinEntry>>, LogError> {
+        self.born().await?;
+        match self
+            .propose_as_leader(LogCommand::MakePins { asked })
+            .await?
+        {
+            LogResponse::Pinned(made) => Ok(made),
+            _ => Err(LogError::Unavailable),
+        }
+    }
+
+    pub(crate) async fn release_pins(
+        &self,
+        which: Vec<(OrgId, crate::pins::PinId)>,
+    ) -> Result<(), LogError> {
+        self.commit(LogCommand::ReleasePins { which }).await
+    }
+
+    /// Whether the tenant has the pin, as far as this replica has applied the log.
+    pub(crate) async fn has_pin(&self, pin: &(OrgId, crate::pins::PinId)) -> bool {
+        self.state().await.pins.has(pin)
+    }
+
+    pub(crate) async fn age_pins(&self, after: u64, ms: u64) -> Result<(), LogError> {
+        self.commit(LogCommand::AgePins { after, ms }).await
+    }
+
+    /// The read pins that are there, as far as this replica has applied the log.
+    pub async fn pins(&self) -> Vec<crate::pins::PinEntry> {
+        self.state().await.pins.iter().cloned().collect()
+    }
+
+    /// The number of the last addition to their age, if there is anything to count.
+    pub(crate) async fn pins_counting(&self) -> Option<u64> {
+        self.state().await.pins.counting()
+    }
+
     /// Commit a command that says only whether it was carried out.
     async fn commit(&self, command: LogCommand) -> Result<(), LogError> {
         self.born().await?;
@@ -1662,7 +1714,7 @@ impl OpenRaftLogStore {
         // evidence of a gap (ADR-040 §D6.3), not the tip proxy #87
         // retired. Returning 0 here instead hid a fully pruned log from a
         // replica that lost its composition store (§D6.2, #370).
-        match inner.watermarks.gc_boundary() {
+        match inner.gc_boundary() {
             Some(b) if b.0 > 1 => SequenceNumber(b.0.min(inner.tip.saturating_add(1))),
             _ => SequenceNumber(0),
         }
@@ -1676,7 +1728,7 @@ impl OpenRaftLogStore {
     /// when this exceeds 1 — see [`crate::error::LogError::DeltaLogPruned`].
     pub async fn gc_boundary(&self) -> SequenceNumber {
         let inner = self.state().await;
-        inner.watermarks.gc_boundary().unwrap_or(SequenceNumber(0))
+        inner.gc_boundary().unwrap_or(SequenceNumber(0))
     }
 
     /// One consumer's SM watermark, `None` if it never registered.
@@ -1811,7 +1863,7 @@ impl OpenRaftLogStore {
     /// processed.
     pub async fn truncate_log(&self) -> Result<SequenceNumber, LogError> {
         let mut inner = self.state().await;
-        let gc_boundary = inner.watermarks.gc_boundary().unwrap_or(SequenceNumber(0));
+        let gc_boundary = inner.gc_boundary().unwrap_or(SequenceNumber(0));
         // Delete inline store entries for GC'd inline deltas (I-SF6).
         if let Some(ref store) = inner.inline_store {
             for d in inner.deltas() {
@@ -1841,7 +1893,7 @@ impl OpenRaftLogStore {
 
         let mut inner = self.state().await;
         let before = inner.deltas().len() as u64;
-        let gc_boundary = inner.watermarks.gc_boundary().unwrap_or(SequenceNumber(0));
+        let gc_boundary = inner.gc_boundary().unwrap_or(SequenceNumber(0));
 
         let mut latest: HashMap<[u8; 32], &Delta> = HashMap::new();
         for delta in inner.deltas() {

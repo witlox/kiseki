@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1575,7 +1575,7 @@
+                     entry.refcount = entry.refcount.saturating_sub(1);
+                     if !was_tombstoned && crate::shard_kernel::chunk_tombstones(entry.refcount) {
+                         entry.tombstoned = true;
+-                        tombstoned_now = !self.pins.dropped(key, log_index);
++                        tombstoned_now = true;
+                         if tombstoned_now {
+                             self.newly_tombstoned.push(key);
+                         }

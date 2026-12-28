@@ -159,6 +159,37 @@ pub struct ListedObject {
     pub written_ms: u64,
 }
 
+fn no_pins() -> GatewayError {
+    GatewayError::OperationNotSupported("this gateway has no read pins".into())
+}
+
+/// A read pin that was made (`I-V4`, ADR-060).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MadePin {
+    /// What names it in requests.
+    pub id: uuid::Uuid,
+    /// How long it holds at least, counted from the answer.
+    pub left_ms: u64,
+}
+
+/// The state of a namespace that a read pin keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByPin {
+    /// The pin's.
+    pub namespace: NamespaceId,
+    /// Its id.
+    pub pin: uuid::Uuid,
+}
+
+/// Which object a request is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectRef<'a> {
+    /// The one that the name leads to.
+    Name(&'a str),
+    /// This one, if a name leads to it.
+    Id(CompositionId),
+}
+
 /// A read request from a protocol client.
 #[derive(Clone, Debug)]
 pub struct ReadRequest {
@@ -1086,6 +1117,77 @@ pub trait GatewayOps: Send + Sync {
         ))
     }
 
+    /// Keep the namespace as it is now, for reads that name the pin (`I-V4`, ADR-060).
+    /// Without `ttl_ms` it holds for a minute.
+    ///
+    /// # Errors
+    /// [`GatewayError::OperationNotSupported`]: this server has none.
+    /// [`GatewayError::PreconditionFailed`]: this namespace takes none.
+    /// [`GatewayError::InsufficientStorage`]: there are too many. And as
+    /// [`Self::see_namespace`].
+    async fn make_pin(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        ttl_ms: Option<u64>,
+    ) -> Result<MadePin, GatewayError> {
+        let _ = (who, namespace_id, ttl_ms);
+        Err(no_pins())
+    }
+
+    /// End a pin before its time. One that is over already is no error.
+    ///
+    /// # Errors
+    /// As [`Self::make_pin`]. [`GatewayError::ServiceUnavailable`]: not every shard has
+    /// answered; the pin ends by its time.
+    async fn release_pin(&self, who: &Requester, by: ByPin) -> Result<(), GatewayError> {
+        let _ = (who, by);
+        Err(no_pins())
+    }
+
+    /// The object as the pin has it, and which one it is.
+    ///
+    /// # Errors
+    /// As [`Self::read`]. [`GatewayError::PreconditionFailed`]: the pin is over.
+    async fn read_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        which: ObjectRef<'_>,
+        (offset, length): (u64, u64),
+    ) -> Result<(CompositionId, ReadResponse), GatewayError> {
+        let _ = (who, by, which, offset, length);
+        Err(no_pins())
+    }
+
+    /// As [`Self::attributes`], as the pin has it, and which object it is.
+    ///
+    /// # Errors
+    /// As [`Self::read_pinned`].
+    async fn attributes_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        which: ObjectRef<'_>,
+    ) -> Result<(CompositionId, ObjectAttributes), GatewayError> {
+        let _ = (who, by, which);
+        Err(no_pins())
+    }
+
+    /// As [`Self::list_named`], as the pin has it.
+    ///
+    /// # Errors
+    /// As [`Self::read_pinned`].
+    async fn list_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        prefix: &str,
+    ) -> Result<Vec<ListedObject>, GatewayError> {
+        let _ = (who, by, prefix);
+        Err(no_pins())
+    }
+
     /// Whether the namespace is there, for `who` (ADR-059 D6). One that they may not
     /// know of is answered as one that is not there.
     ///
@@ -1248,6 +1350,42 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
         (**self).see_namespace(who, namespace_id).await
+    }
+    async fn make_pin(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        ttl_ms: Option<u64>,
+    ) -> Result<MadePin, GatewayError> {
+        (**self).make_pin(who, namespace_id, ttl_ms).await
+    }
+    async fn release_pin(&self, who: &Requester, by: ByPin) -> Result<(), GatewayError> {
+        (**self).release_pin(who, by).await
+    }
+    async fn read_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        which: ObjectRef<'_>,
+        part: (u64, u64),
+    ) -> Result<(CompositionId, ReadResponse), GatewayError> {
+        (**self).read_pinned(who, by, which, part).await
+    }
+    async fn attributes_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        which: ObjectRef<'_>,
+    ) -> Result<(CompositionId, ObjectAttributes), GatewayError> {
+        (**self).attributes_pinned(who, by, which).await
+    }
+    async fn list_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        prefix: &str,
+    ) -> Result<Vec<ListedObject>, GatewayError> {
+        (**self).list_pinned(who, by, prefix).await
     }
     async fn namespace_names(&self, who: &Requester) -> Result<Vec<String>, GatewayError> {
         (**self).namespace_names(who).await

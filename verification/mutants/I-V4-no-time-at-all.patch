@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -304,7 +304,7 @@
+     ) -> Result<MadePin, GatewayError> {
+         let log = self.log_with_pins()?;
+         let until = Instant::now() + MAKE_WITHIN;
+-        if ttl_ms == Some(0) {
++        if false && ttl_ms == Some(0) {
+             let why = "a read pin has to hold for some time";
+             return Err(GatewayError::InvalidArgument(why.into()));
+         }

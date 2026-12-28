@@ -66,6 +66,11 @@ service ControlService {
   rpc ListIdentityProviders(ListIdentityProvidersRequest) returns (ListIdentityProvidersResponse);
   rpc ChangeIdentityProviders(ChangeIdentityProvidersRequest) returns (ChangeIdentityProvidersResponse);
 
+  // How long a read pin of a namespace may last (ADR-060 D2), for the tenant's admin
+  // alone, as above.
+  rpc GetLongestReadPin(GetLongestReadPinRequest) returns (GetLongestReadPinResponse);
+  rpc SetLongestReadPin(SetLongestReadPinRequest) returns (SetLongestReadPinResponse);
+
   // Which records are kept of what is done with the tenant's data (ADR-009, 2026-12-28),
   // for the tenant's admin alone, as above.
   rpc GetOperationRecords(GetOperationRecordsRequest) returns (GetOperationRecordsResponse);
@@ -467,6 +472,23 @@ message SetTenantRightsRequest {
 message SetTenantRightsResponse {
   string change = 1;
 }
+
+message GetLongestReadPinRequest {
+  NamespaceId namespace_id = 1;
+}
+
+message GetLongestReadPinResponse {
+  // Unset: the default, 300000.
+  optional uint64 longest_ms = 1;
+}
+
+message SetLongestReadPinRequest {
+  NamespaceId namespace_id = 1;
+  // At most 300000. Unset: the default. 0: nobody can make a pin.
+  optional uint64 longest_ms = 2;
+}
+
+message SetLongestReadPinResponse {}
 
 message GetOperationRecordsRequest {}
 

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -208,7 +208,6 @@
+         for id in ids {
+             if let Some(Live { pin, .. }) = self.live.remove(id) {
+                 self.ended.retain(|(position, _)| *position < pin.position);
+-                self.ended.push((pin.position, Age::default()));
+             }
+         }
+         // Whatever a later one keeps, the oldest keeps too. So as long as it is there, there

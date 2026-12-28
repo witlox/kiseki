@@ -287,6 +287,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "CreateOrganization"
                     | "SetReadStaleness"
                     | "SetOperationRecords"
+                    | "SetLongestPin"
             ) =>
         {
             ("not confirmed", "Retry")

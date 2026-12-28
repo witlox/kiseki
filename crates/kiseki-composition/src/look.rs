@@ -5,8 +5,9 @@ use kiseki_common::rights::Entry;
 
 use crate::composition::{Composition, CompositionStore};
 use crate::error::CompositionError;
-use crate::naming::NameKey;
-use crate::persistent::NamedRows;
+use crate::naming::{NameKey, NameToken, SealedName};
+use crate::persistent::{NamedRows, PersistentStoreError};
+use crate::pinned::PinnedView;
 use crate::rights::JudgedBy;
 
 /// What has a name.
@@ -98,14 +99,42 @@ impl CompositionStore {
         shards: &[ShardId],
         key: &dyn NameKey,
     ) -> Result<Looked, CompositionError> {
+        self.look_in(ns, name, key, |tokens| {
+            self.storage.rows_named(ns, tokens, seen, shards)
+        })
+    }
+
+    /// The same by a pin: at what was there then, judged as [`Self::look`] says, by a list
+    /// of now that `seen` belongs to. [`Looked::Behind`]: the pin has not got it, and never
+    /// will.
+    ///
+    /// # Errors
+    /// As [`Self::look`].
+    pub fn look_pinned(
+        &self,
+        pin: &PinnedView,
+        ns: NamespaceId,
+        name: &str,
+        seen: &JudgedBy,
+        key: &dyn NameKey,
+    ) -> Result<Looked, CompositionError> {
+        self.look_in(ns, name, key, |tokens| pin.rows_named(ns, tokens, seen))
+    }
+
+    fn look_in(
+        &self,
+        ns: NamespaceId,
+        name: &str,
+        key: &dyn NameKey,
+        rows_named: impl FnOnce(&[NameToken]) -> Result<NamedRows, PersistentStoreError>,
+    ) -> Result<Looked, CompositionError> {
         if name.len() > LONGEST_NAME {
             return Err(CompositionError::NameTooLong);
         }
         self.check_name_key(ns, key, false)?;
         let names: Vec<&str> = names_above(name).chain([name]).collect();
         let tokens: Vec<_> = names.iter().map(|name| key.token(ns, name)).collect();
-        let NamedRows { rows, behind, seen } =
-            self.storage.rows_named(ns, &tokens, seen, shards)?;
+        let NamedRows { rows, behind, seen } = rows_named(&tokens)?;
         if behind != JudgedBy::default() {
             return Ok(Looked::Behind(behind));
         }
@@ -138,6 +167,35 @@ impl CompositionStore {
         shards: &[ShardId],
         key: &dyn NameKey,
     ) -> Result<Looked<Below>, CompositionError> {
+        self.look_below_in(ns, prefix, key, |wanted| {
+            self.storage.rows_wanted(ns, wanted, seen, shards)
+        })
+    }
+
+    /// The same by a pin, as [`Self::look_pinned`].
+    ///
+    /// # Errors
+    /// As [`Self::look`].
+    pub fn look_below_pinned(
+        &self,
+        pin: &PinnedView,
+        ns: NamespaceId,
+        prefix: &str,
+        seen: &JudgedBy,
+        key: &dyn NameKey,
+    ) -> Result<Looked<Below>, CompositionError> {
+        self.look_below_in(ns, prefix, key, |wanted| pin.rows_wanted(ns, wanted, seen))
+    }
+
+    fn look_below_in(
+        &self,
+        ns: NamespaceId,
+        prefix: &str,
+        key: &dyn NameKey,
+        rows_wanted: impl FnOnce(
+            &mut dyn FnMut(SealedName) -> bool,
+        ) -> Result<NamedRows, PersistentStoreError>,
+    ) -> Result<Looked<Below>, CompositionError> {
         if prefix.len() > LONGEST_NAME {
             return Err(CompositionError::NameTooLong);
         }
@@ -157,7 +215,7 @@ impl CompositionStore {
                 false
             }
         };
-        let found = self.storage.rows_wanted(ns, &mut wanted, seen, shards)?;
+        let found = rows_wanted(&mut wanted)?;
         if let Some(e) = unread {
             return Err(e.into());
         }

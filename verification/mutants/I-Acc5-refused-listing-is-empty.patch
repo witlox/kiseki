@@ -1,10 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway/asked.rs b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-index 6e3c5e18..e43b39f9 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-@@ -449,7 +449,6 @@ impl InMemoryGateway {
+@@ -458,7 +458,6 @@
                  shown.retain(|(_, there)| same_tenant(there.object.tenant_id, who.tenant()));
-                 Ok(Some(shown))
+                 Ok(shown)
              }
 -            Err(Verdict::Refused) => Err(GatewayError::AccessDenied),
              Err(_) => {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote/pins.rs
++++ b/crates/kiseki-client/src/native_remote/pins.rs
+@@ -106,7 +106,7 @@
+         let (made, _): (np::MakeReadPinResponse, _) = self.about_pins(VERB, &asked).await?;
+         let id = uuid::Uuid::from_slice(&made.pin_id).map_err(|_| unreadable(VERB))?;
+         // The server counts from its answer, which may have been on its way for as long.
+-        let left = Duration::from_millis(made.left_ms).saturating_sub(began.elapsed());
++        let left = Duration::from_millis(made.left_ms).saturating_sub(began.elapsed() * 0);
+         Ok(MadePin {
+             id,
+             left_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX),

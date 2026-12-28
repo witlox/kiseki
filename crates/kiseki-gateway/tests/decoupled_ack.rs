@@ -1926,6 +1926,7 @@ async fn a_tag_in_the_control_plane_bounds_every_read() {
     let loose = StalenessTerms {
         preference_ms: Some(9_000),
         has_hipaa: false,
+        longest_pin_ms: None,
     };
     let hipaa = StalenessTerms {
         has_hipaa: true,

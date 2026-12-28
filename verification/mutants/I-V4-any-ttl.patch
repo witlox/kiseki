@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -149,7 +149,7 @@
+         let (position, range, born_of) = at();
+         let pin = PinEntry {
+             asked: AskedPin {
+-                ttl_ms: clamp_pin_ttl_ms(asked.ttl_ms, DEFAULT_MAX_PIN_TTL_MS),
++                ttl_ms: clamp_pin_ttl_ms(asked.ttl_ms, u64::MAX),
+                 ..asked
+             },
+             position,

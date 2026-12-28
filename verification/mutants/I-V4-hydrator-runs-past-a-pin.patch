@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1194,7 +1194,7 @@
+         };
+         match held {
+             Ok(None) => {}
+-            Ok(Some(stop)) => deltas.retain(|d| d.header.sequence <= stop),
++            Ok(Some(stop)) => { let _ = stop; },
+             Err(e) => {
+                 tracing::warn!(error = %e, shard = %shard_id.0, "composition hydrator: the state of a read pin is not kept; will retry");
+                 return 0;

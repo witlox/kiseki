@@ -562,6 +562,68 @@ impl GatewayDataService for GrpcAdapter {
             .map(Response::new)
     }
 
+    // ----- Read pins -----
+
+    async fn make_read_pin(
+        &self,
+        request: Request<np::MakeReadPinRequest>,
+    ) -> Result<Response<np::MakeReadPinResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .make_read_pin(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
+    async fn release_read_pin(
+        &self,
+        request: Request<np::ReleaseReadPinRequest>,
+    ) -> Result<Response<np::ReleaseReadPinResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .release_read_pin(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
+    async fn get_object_by_pin(
+        &self,
+        request: Request<np::GetObjectByPinRequest>,
+    ) -> Result<Response<np::GetObjectResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .get_object_by_pin(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
+    async fn head_object_by_pin(
+        &self,
+        request: Request<np::HeadObjectByPinRequest>,
+    ) -> Result<Response<np::HeadObjectResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .head_object_by_pin(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
+    async fn list_objects_by_pin(
+        &self,
+        request: Request<np::ListObjectsByPinRequest>,
+    ) -> Result<Response<np::ListObjectsResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .list_objects_by_pin(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
     // ----- NFS -----
 
     async fn get_nfs_pass(

@@ -4306,6 +4306,11 @@ pub async fn run_main(
             store: Arc::clone(store),
         };
         control_grpc = control_grpc.with_operation_records(Arc::new(records));
+        let pins = crate::cluster_control::read_pins::PinAdmin {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+        };
+        control_grpc = control_grpc.with_pin_limits(Arc::new(pins));
     }
     if operation_records.is_some() {
         let way = crate::operation_records::ToTheLeader {

@@ -79,6 +79,8 @@ pub mod op {
     pub const ANSWER_FORCED_REMOVAL: &str = "answer_forced_removal";
     /// `SetOperationRecords` (`I-NG7`).
     pub const SET_OPERATION_RECORDS: &str = "set_operation_records";
+    /// `SetLongestPin` (`I-V4`).
+    pub const SET_LONGEST_PIN: &str = "set_longest_pin";
     /// `MakeNamespace` (ADR-059).
     pub const MAKE_NAMESPACE: &str = "make_namespace";
     /// `SetReadStaleness` (I-CS2).
@@ -254,6 +256,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetTenantRights { .. } => op::SET_TENANT_RIGHTS,
             super::ControlCommand::SetTenantProviders { .. } => op::SET_TENANT_PROVIDERS,
             super::ControlCommand::SetTenantServices { .. } => op::SET_TENANT_SERVICES,
+            super::ControlCommand::SetLongestPin { .. } => op::SET_LONGEST_PIN,
             super::ControlCommand::SetOperationRecords { .. } => op::SET_OPERATION_RECORDS,
             super::ControlCommand::ProposeForcedRemoval { .. } => op::PROPOSE_FORCED_REMOVAL,
             super::ControlCommand::AnswerForcedRemoval { .. } => op::ANSWER_FORCED_REMOVAL,

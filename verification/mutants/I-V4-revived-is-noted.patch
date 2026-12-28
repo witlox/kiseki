@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1120,7 +1120,6 @@
+                         "Create references a tombstoned chunk — row revived",
+                     );
+                     entry.tombstoned = false;
+-                    self.pins.revived(&key);
+                     self.show_place(key);
+                 }
+             }

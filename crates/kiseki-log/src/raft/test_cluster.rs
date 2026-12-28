@@ -420,7 +420,9 @@ impl RaftTestCluster {
 
         match resp.data {
             LogResponse::Appended(seq) => Ok(SequenceNumber(seq)),
-            LogResponse::Ok | LogResponse::DecrementOutcome(_) => Ok(SequenceNumber(0)),
+            LogResponse::Ok | LogResponse::DecrementOutcome(_) | LogResponse::Pinned(_) => {
+                Ok(SequenceNumber(0))
+            }
             LogResponse::Refused(code) => Err(crate::shard::ShardState::from_u8(code)
                 .unwrap_or(crate::shard::ShardState::Maintenance)
                 .admit_write(self.shard_id)
@@ -489,7 +491,7 @@ impl RaftTestCluster {
     fn guard_replica_add(&self, leader_id: u64) -> Result<(), LogError> {
         let boundary = {
             let inner = self.nodes[&leader_id].state.lock();
-            inner.watermarks.gc_boundary().unwrap_or(SequenceNumber(0))
+            inner.gc_boundary().unwrap_or(SequenceNumber(0))
         };
         if boundary.0 > 1 {
             tracing::error!(

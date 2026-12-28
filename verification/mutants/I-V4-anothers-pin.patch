@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -135,7 +135,7 @@
+         index: u64,
+     ) -> Option<PinEntry> {
+         if let Some(there) = self.live.get(&asked.id) {
+-            return (there.pin.asked.tenant == asked.tenant).then(|| there.pin.clone());
++            return Some(there.pin.clone());
+         }
+         let of_tenant = self
+             .live

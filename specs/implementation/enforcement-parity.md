@@ -21257,3 +21257,69 @@ ones that are ever removed; the row says what is vacuous (no receiver can be set
 Four older ones had to be made anew, because the code around them moved, and were killed again.
 
 *Checks on this tree:* `make` rc=0 (4,683 and 166 tests, 242 scenarios), the slow tests of the four crates that changed (9), `make verify-lean` rc=0, clippy 1.101 and the feature matrix rc=0.
+
+**I-V4, design (2026-12-28): ADR-060, read pins.** Lemma `I-V4` (clause (I)), unit `inplace_view_pin_kernel`, bridge `bridge_I_V4`; issue #333; settles D27d. No clause or lemma changes:
+(R) and (Z) let an object read be as old as its preference, and a pinned read's preference is the pin's age; a compliance bound (`I-K9`) goes before it. The spec said nothing against it, so this is an architect's
+decision, with these defaults that the owner may reverse: 5 minutes at most, 60 s if nothing is said; the native API only; no pins in a namespace with a compliance bound; pins at 1,024 per shard, half of what is free per tenant.
+
+**Gate 1 of ADR-060** (adversary, by reading only). Rev 1 did not pass, rev 2 did on conditions, which rev 3 has:
+
+| Finding | What the design says now |
+|---|---|
+| H1: a merged shard still counts the references of the rows it gave, and had no pin | it gets an entry too, and so on down the line |
+| H2: each shard has its own `w`, so a closed or an opened directory could show what it must not | ADR-059 D7's two rules, against the snapshots; *unavailable* if they ask for more |
+| H3: a split that waits for pins stops the writers of the shard, or never comes | splits and merges do not wait; an entry has the shard's range |
+| H4: each new leader began the pin's time anew, and a cut-off node answered for ever | the age is replicated; a node answers only with a confirmation at most 10 s old |
+| M1: drain and repair ignore rows without references | a pinned one is as good as a referenced one |
+| M2: a compliance tag that comes later; no limit of the tenant's own | judged at every read; a longest per namespace, 0 is none |
+| M3: one tenant burdens the others | five batches a second, half of what is free, the database's cost stated |
+| M4: a snapshot has the rows of all shards, and caches know what came later | only attributed rows in the entry's range count; no caches |
+| N1 (rev 2): a decrement does not move a shard's tip, so "after `w`" missed deaths | by the index of the Raft log |
+| N2: the taker's entry before the giver's leaves a gap | givers first |
+| N3: an addition to the age could count twice | each names the one before it |
+| N4: ranges may overlap, and a shard that was split off and merged may be missed | exact tiling, and the whole line of birth |
+| N5: a store installed between reaching `w` and the snapshot; 10 s after the end | read from the snapshot itself; pruning waits 10 s longer |
+
+*Slices:* P1 the shard's side (entries, ages, what they keep, prune); P2 the nodes' snapshots and a store over them; P3 the native API, the CLI and the scenario; then the row.
+
+**Reviews of the read pins (2026-12-28)**, one of the shard's half and one of the gateway's, before the PR. No High finding. The first cluster scenario found one more flaw, the first row.
+
+| Finding | Answer |
+|---|---|
+| Scenario: a pin that was made after the bucket's list was set was refused as "rights changed after the pin was made" | the list names the namespace's own shard, for which a pin has no entry if it is not in the map. It has nothing of the namespace then, and is left out (ADR-060 D6) |
+| Medium: a node that got a shard's state as a whole did not know where a chunk was that only a pin keeps, or still knew where a freed one had been | the pins are installed before the index of places is made |
+| Medium: a release of a pin that is not there was an entry in the log, and each release looked through all that was dropped | the leader asks its state first; releases share a command; only the end of the oldest pin makes the shard look |
+| Medium: a pin of another tenant's namespace was refused differently from one of a namespace that does not exist | looked for as one that is nowhere |
+| Medium: the API's documents said that the rights of now count, and for directories and objects those of the pin do | the spec stands (`I-Acc2`, `I-Acc9`: an object read may be as old as its preference), the documents are corrected. **Default the owner may reverse:** who could read in a directory before it was closed can do so by an older pin for 5 minutes at most; to set the bucket's longest pin to `none` ends that at once |
+| Low: a snapshot from before the pins could not be read | the pins are a section of their own |
+| Low: the list of ended pins had no bound | only those that hold the log back longer than another one stay |
+| Low: a node that is cut off kept its snapshot for as long as it was cut off | it drops it by its own clock, 5 minutes and 10 s after it first heard of the pin |
+| Low: the settings of a namespace were told before the right to know of it; an id that is there was told apart from one that is not; a shredded tenant's pin said "try again"; a time of 0 was taken; "not supported" came over framed TCP as an internal error | each corrected, with a test |
+| Low: a node that got a shard as a whole does not fetch ahead what a pinned small object needs | owed: it asks another node when it is read |
+| Low, found on the way: `list_named` tells another tenant's namespace apart while one of its shards is away | owed; it was so before the pins |
+
+**Scenarios and their mutants (2026-12-28).** Both scenarios of `I-V4` pass on three servers (2 of 2, 24 steps). Three mutants were run against them, each with servers built anew:
+
+| Mutant | What the scenarios say |
+|---|---|
+| `I-V4.patch`: the shard does not ask its pins when a chunk loses its last reference | killed: "a retention hold or a read pin is in force, yet a node reclaimed the deleted chunk" |
+| `I-V4-the-server-keeps-no-pins` | killed, both: no pin can be made |
+| `I-V4-nothing-is-set`: the gateway is not told what the tenant's admin set | killed: node 1 makes a pin of the bucket, and answers by the one that is there |
+
+**What the gateway's mutants found (2026-12-28).** Of 42 in the store, the gateway and the client, six survived at first:
+
+| Survivor | Answer |
+|---|---|
+| a pin that ended in one of its shards still answers; a pin is made by a map that may be old; a pin of one namespace is taken in another | no test asked for it. Each has one now, and the code passes them |
+| shards that were merged into a merged one are not looked for | it cannot matter: who gives its keys away hands its own line on with them. The gateway does not look any more. A new test merges twice |
+| the filter by namespace when an object is asked for by id; whether the name leads to that very object | each covers for the other. The first is gone from the code. The second stays as the only one |
+
+**Result (2026-12-29): I-V4 UNBUILT → ENFORCED; the gate reads 30 ENFORCED, 21 WIRED, 1 UNBUILT of 52** (left: `I-WA5`). Run on the final code: `make` (4,904 tests, 242 scenarios), the 68 slow tests of the nine changed crates that ship and of `kiseki-chunk-cluster`, clippy with both compilers, the gateway's feature matrix. `make verify-lean` ran before the last changes, none of which touched a kernel or Lean. All 74 mutants of the pins are killed, three of them on three servers; the 12 older ones that had to be made anew are killed again. The first `make` failed on one test: the list of the native API's verbs did not have the five new ones. Owed (low): small objects are not fetched ahead by a pin; `list_named` tells another tenant's bucket apart while a shard is away.
+
+**I-WA5, read before its design (2026-12-28; by reading, nothing run).** `SubscribeTelemetry` answers UNIMPLEMENTED, and `TelemetryBus` and `TelemetryResponse` are used by acceptance steps and tests only. Three things stand in the way of serving it:
+
+- `WorkflowTable` does not know whose a workflow is. `GetWorkflowStatus`, `EndWorkflow`, `PhaseAdvance` and `AdvisoryStream` take any workflow reference that exists, whichever tenant shows it (I-WA3, I-WA6). A reference is 122 random bits, so it has to leak first. Telemetry needs the owner, and with it the four calls get the check.
+- `BudgetEnforcer` is one for all callers of a node (I-WA7 says one per workload). How much of it is left is a neighbour's doing, so it must not be told as it is.
+- `BudgetEnforcer::reset_window` has no caller outside tests. The hints "per second" of a node are therefore a number for its whole life: after that many, every hint of every tenant is answered as throttled until the node starts again. No data path depends on a hint (I-WA1). To be fixed with the budgets.
+
+The policy's `k` is still ignored (`K_ANONYMITY_THRESHOLD`, N10).

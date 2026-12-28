@@ -36,6 +36,8 @@ pub enum LogResponse {
     /// log once. It is in the log up to this position, or in none and never will
     /// be. Nothing was changed.
     RuledOut(u64),
+    /// The read pins that were asked for, in their order. `None`: there is no room.
+    Pinned(Vec<Option<crate::pins::PinEntry>>),
 }
 
 impl LogResponse {
@@ -61,6 +63,7 @@ impl LogResponse {
             | Self::DecrementOutcome(_)
             | Self::Disordered
             | Self::SplitForbids
+            | Self::Pinned(_)
             | Self::RuledOut(_) => Err(crate::error::LogError::Unavailable),
         }
     }
@@ -77,6 +80,7 @@ impl std::fmt::Display for LogResponse {
             Self::OutOfRange => write!(f, "OutOfRange"),
             Self::SplitForbids => write!(f, "SplitForbids"),
             Self::RuledOut(tip) => write!(f, "RuledOut({tip})"),
+            Self::Pinned(made) => write!(f, "Pinned({})", made.iter().flatten().count()),
         }
     }
 }

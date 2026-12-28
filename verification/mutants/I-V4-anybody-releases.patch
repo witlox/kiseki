@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -168,7 +168,7 @@
+     /// Whether `tenant` has the pin.
+     pub(crate) fn has(&self, (tenant, id): &(OrgId, PinId)) -> bool {
+         let pin = self.live.get(id);
+-        pin.is_some_and(|p| p.pin.asked.tenant == *tenant)
++        { let _ = tenant; pin.is_some() }
+     }
+ 
+     /// These pins end now, each if its tenant has it. Gives the chunks that nothing keeps any

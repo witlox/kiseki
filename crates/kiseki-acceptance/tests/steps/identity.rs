@@ -219,6 +219,8 @@ enum Told {
     WhoAreYou,
     /// The node cannot tell now.
     Later,
+    /// Not as things are.
+    NotSo,
     Other(i32),
 }
 
@@ -230,6 +232,7 @@ impl From<Code> for Told {
             Code::NotFound => Self::NotThere,
             Code::Unauthenticated => Self::WhoAreYou,
             Code::Unavailable => Self::Later,
+            Code::FailedPrecondition => Self::NotSo,
             other => Self::Other(other as i32),
         }
     }
@@ -243,6 +246,7 @@ impl From<WireStatus> for Told {
             WireStatus::NotFound => Self::NotThere,
             WireStatus::Unauthenticated => Self::WhoAreYou,
             WireStatus::Unavailable => Self::Later,
+            WireStatus::PreconditionFailed => Self::NotSo,
             other => Self::Other(other as i32),
         }
     }

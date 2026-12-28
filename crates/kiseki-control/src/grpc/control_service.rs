@@ -40,6 +40,7 @@ pub struct ControlGrpc {
     /// ADR-059 D8: where rights are recorded. `None` refuses them.
     pub(super) rights: Option<Arc<dyn crate::rights::RightsRegistry>>,
     /// `I-NG7`: which records tenants want. `None` refuses to set any.
+    pub(super) pin_limits: Option<Arc<dyn crate::read_pins::PinLimits>>,
     pub(super) operation_records: Option<Arc<dyn crate::operation_records::RecordsRegistry>>,
     /// `I-A2`: where a tenant's admin reads them.
     pub(super) records_reader: Option<Arc<dyn crate::operation_records::RecordsReader>>,
@@ -76,6 +77,7 @@ impl ControlGrpc {
             access_keys: None,
             unnamed: None,
             rights: None,
+            pin_limits: None,
             operation_records: None,
             records_reader: None,
             records_keeper: None,
@@ -126,6 +128,13 @@ impl ControlGrpc {
     #[must_use]
     pub fn with_rights(mut self, registry: Arc<dyn crate::rights::RightsRegistry>) -> Self {
         self.rights = Some(registry);
+        self
+    }
+
+    /// `I-V4`: keep in `limits` (the control-plane Raft) how long read pins may last.
+    #[must_use]
+    pub fn with_pin_limits(mut self, limits: Arc<dyn crate::read_pins::PinLimits>) -> Self {
+        self.pin_limits = Some(limits);
         self
     }
 
@@ -1067,6 +1076,22 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::SetTenantRightsResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetTenantRights");
         self.change_tenant_rights(request).await
+    }
+
+    async fn get_longest_read_pin(
+        &self,
+        request: Request<pb::GetLongestReadPinRequest>,
+    ) -> Result<Response<pb::GetLongestReadPinResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetLongestReadPin");
+        self.longest_pin(request).await
+    }
+
+    async fn set_longest_read_pin(
+        &self,
+        request: Request<pb::SetLongestReadPinRequest>,
+    ) -> Result<Response<pb::SetLongestReadPinResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetLongestReadPin");
+        self.set_longest_pin(request).await
     }
 
     async fn get_operation_records(

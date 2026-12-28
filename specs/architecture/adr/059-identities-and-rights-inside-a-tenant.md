@@ -919,6 +919,7 @@ or not.
 | make a namespace | CreateBucket | | the tenant's list of who may, D8 | none is there yet |
 | remove a namespace | DeleteBucket | | `delete` on the namespace; then 501, see below | `delete` on the root |
 | see that a namespace exists | HeadBucket, ListBuckets, GetBucketLocation | | an identity, or any entry for `anyone` in its list; else refused, and not listed: that it exists is no secret inside its tenant (`I-Acc5`) | nothing |
+| a read pin (ADR-060) | | MakeReadPin, ReleaseReadPin | as to see that the namespace exists; to release one also its id. What is read by a pin has the rows above, and is judged by the namespace's list and policy of now and the other lists as the pin has them (ADR-060 D6) | nothing |
 | whether the tenant's key is there, which nodes there are and which lead its shards | | GetTenantKeyState, GetTopology | a credential of the tenant: no namespace is named | nothing |
 | where the root is, what the server can do, which data servers there are | | mount, PUTROOTFH, FSSTAT, FSINFO, PATHCONF, GETDEVICEINFO | a credential of the tenant: the answers are the same for every namespace and tell of no file | nothing |
 | a pass for NFS | | GetNfsPass | a token that holds, beside a certificate of the tenant that is not an admin's: the pass is for whom the token names, and names no file | nothing |
@@ -929,9 +930,9 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 
 | Row | GatewayOps | S3 | native | NFSv4 | NFSv3 |
 |---|---|---|---|---|---|
-| read content | `read` | `get_object` | `GetObject` `GetObjectStream` `Readlink` `Read` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
-| attributes | `attributes` `current_name` `lookup_object_by_name` `file_now` `file_rights` | `head_object` | `HeadObject` `LookupByName` `PathLookup` `Getattr` `Access` | `GETATTR` `LOOKUP` `SECINFO` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
-| names | `list` `list_named` `list_files` `list_directory` | `list_objects` | `ListObjects` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
+| read content | `read` `read_pinned` | `get_object` | `GetObject` `GetObjectStream` `GetObjectByPin` `Readlink` `Read` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
+| attributes | `attributes` `attributes_pinned` `current_name` `lookup_object_by_name` `file_now` `file_rights` | `head_object` | `HeadObject` `HeadObjectByPin` `LookupByName` `PathLookup` `Getattr` `Access` | `GETATTR` `LOOKUP` `SECINFO` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
+| names | `list` `list_named` `list_pinned` `list_files` `list_directory` | `list_objects` | `ListObjects` `ListObjectsByPin` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
 | new object | `write` `write_with_forwarding` `create_node` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
 | new directory | `create_node` | | `Mkdir` | `CREATE` | `MKDIR` |
 | new content | `write` `write_with_forwarding` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Write` `AcquireLease` | `WRITE` `ALLOCATE` `DEALLOCATE` `LAYOUTGET` | `WRITE` |
@@ -949,6 +950,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | remove a namespace | `remove_namespace` | `delete_bucket` | | | |
 | the namespace's list and policy | `namespace_policy` `change_namespace_policy` | `list_objects` `create_bucket` `delete_bucket` | | | |
 | see that a namespace exists | `see_namespace` `namespace_names` `posix_namespace` | `head_bucket` `list_buckets` | | | |
+| a read pin (ADR-060) | `make_pin` `release_pin` | | `MakeReadPin` `ReleaseReadPin` | | |
 | whether the tenant's key is there, which nodes there are and which lead its shards | `tenant_key_state` | | `GetTenantKeyState` `GetTopology` | | |
 | where the root is, what the server can do, which data servers there are | | | | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
 | a pass for NFS | | | `GetNfsPass` | | |

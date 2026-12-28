@@ -984,6 +984,8 @@ pub struct CompositionStore {
     /// Wakes the hydrators for a waiting read, and the reads once a batch
     /// has been applied.
     hydration: crate::hydration_signal::HydrationSignal,
+    /// See [`Self::pinned`].
+    pinned: crate::pinned::PinnedStates,
     /// P4 (#226) — UNEVICTABLE volatile overlay: composition rows whose
     /// Create delta is not known to be in the log yet. The hydrator drains a
     /// row after the delta's batch commits (`drain_pending`). With a log,
@@ -1242,6 +1244,7 @@ impl CompositionStore {
             read_cache: parking_lot::Mutex::new(LruCache::new(read_cache_capacity())),
             eviction_sink: parking_lot::RwLock::new(None),
             hydration: crate::hydration_signal::HydrationSignal::default(),
+            pinned: crate::pinned::PinnedStates::default(),
             pending: parking_lot::RwLock::new(HashMap::new()),
             pending_names: parking_lot::RwLock::new(PendingNames::default()),
             deleted: parking_lot::RwLock::new(HashMap::new()),
@@ -2113,6 +2116,11 @@ impl CompositionStore {
     #[must_use]
     pub fn hydration(&self) -> &crate::hydration_signal::HydrationSignal {
         &self.hydration
+    }
+
+    /// The states of the store that read pins need (`I-V4`).
+    pub fn pinned(&self) -> &crate::pinned::PinnedStates {
+        &self.pinned
     }
 
     /// Whether a read that asks for `ids` still waits for one of them.

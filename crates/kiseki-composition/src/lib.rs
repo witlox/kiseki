@@ -28,6 +28,7 @@ pub mod namespace;
 pub mod naming;
 pub mod node;
 pub mod persistent;
+pub mod pinned;
 pub mod rights;
 pub mod sealing;
 

@@ -22,6 +22,7 @@ use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, Wall
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
 use kiseki_log::intent::{FjallIntentStore, IntentStore, PerspectiveSeq, WriteIntent};
+use kiseki_log::pins::{AskedPin, PinAnswer, PinCall, PinEntry, PinId};
 use kiseki_log::raft_shard_store::{Approval, Away, NotForced};
 use kiseki_log::round::Missing;
 use kiseki_log::shard::ShardConfig;
@@ -234,6 +235,37 @@ impl Cluster {
         self.rt.block_on(any.rights_barrier(SHARD, &[[key; 32]]))
     }
 
+    fn pin_call(&self, node: u64, call: PinCall) -> Result<PinAnswer, LogError> {
+        self.rt.block_on(self.up[&node].pin_call(SHARD, call))
+    }
+
+    /// A pin made through `node`.
+    fn pin(&self, node: u64, id: u128, ttl: Duration) -> PinEntry {
+        let asked = AskedPin {
+            id: PinId::from_u128(id),
+            tenant: TENANT,
+            namespace: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)),
+            ttl_ms: u64::try_from(ttl.as_millis()).unwrap(),
+        };
+        match self.pin_call(node, PinCall::Make(asked)) {
+            Ok(PinAnswer::Made(Some(pin))) => pin,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The pins that the leader confirms to `node`.
+    fn confirmed(&self, node: u64) -> Option<Vec<u128>> {
+        match self.pin_call(node, PinCall::Look) {
+            Ok(PinAnswer::There(ids)) => Some(ids.iter().map(PinId::as_u128).collect()),
+            _ => None,
+        }
+    }
+
+    fn pins_at(&self, node: u64) -> Vec<PinEntry> {
+        let pins = self.rt.block_on(self.up[&node].pins_here(SHARD));
+        pins.unwrap()
+    }
+
     /// By which position `node` knows what the log does with `write`.
     fn decided(&self, node: u64, write: &WriteIntent) -> Option<SequenceNumber> {
         let asked = self.up[&node].settled_at(SHARD, write.perspective_seq);
@@ -335,6 +367,61 @@ fn a_rights_barrier_asks_the_voters_and_waits_for_no_more_than_it_needs() {
     });
     let least = took.min().unwrap();
     assert!(least < Duration::from_millis(150), "it waited {least:?}");
+}
+
+/// I-V4 (ADR-060): a pin made at any node has every write that was acknowledged before, the
+/// leader confirms it to every node, and a leader that dies ends it neither early nor never.
+#[test]
+#[ignore = "slow: a pin's time passes, and a leader is stopped"]
+fn a_pin_has_what_was_acknowledged_and_outlives_the_leader() {
+    let mut cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    eventually("a barrier", || cluster.barrier().is_ok());
+    let leader = cluster.leader();
+    let follower = (1..=3).find(|n| *n != leader).unwrap();
+    // The two others have acknowledged a write that the leader has not heard of.
+    let missed = intent(now_ms(), 2);
+    for node in (1..=3).filter(|n| *n != leader) {
+        let held = cluster.up[&node].intent_store(SHARD).unwrap();
+        let held = cluster.rt.block_on(held.submit_batch(vec![missed.clone()]));
+        assert!(held.unwrap()[0].is_held());
+    }
+    let hour = Duration::from_secs(3600);
+    let kept = cluster.pin(follower, 1, hour);
+    let by = cluster.decided(leader, &missed);
+    assert!(by.is_some_and(|by| by <= kept.position), "{by:?}");
+    assert_eq!(kept.asked.ttl_ms, 300_000);
+
+    let ttl = Duration::from_secs(20);
+    let before = Instant::now();
+    let short = cluster.pin(leader, 2, ttl);
+    for node in 1..=3 {
+        assert_eq!(cluster.confirmed(node), Some(vec![1, 2]));
+        eventually("the pin at every node", || {
+            cluster.pins_at(node) == [kept.clone(), short.clone()]
+        });
+    }
+    // Its age is on the way.
+    std::thread::sleep(Duration::from_secs(8));
+    cluster.stop(leader);
+    let ended = |id| {
+        let said = cluster.confirmed(follower);
+        said.is_some_and(|there| !there.contains(&id))
+    };
+    eventually("its end", || ended(2));
+    let took = before.elapsed();
+    assert!(took >= ttl, "it ended after {took:?}");
+    assert!(took < ttl + Duration::from_secs(25), "it took {took:?}");
+
+    let id = PinId::from_u128(1);
+    let theirs = OrgId(uuid::Uuid::from_u128(9));
+    let release = |tenant| cluster.pin_call(follower, PinCall::Release { tenant, id });
+    assert!(matches!(release(theirs), Ok(PinAnswer::Released)));
+    assert_eq!(cluster.confirmed(follower), Some(vec![1]));
+    assert!(matches!(release(TENANT), Ok(PinAnswer::Released)));
+    assert_eq!(cluster.confirmed(follower), Some(vec![]));
 }
 
 /// I-L16: a write enters the log once however late it is sent again, and one

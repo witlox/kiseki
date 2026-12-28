@@ -30,9 +30,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::rights::Requester;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::ops::{
-    GatewayOps, ReadRequest, ReadResponse, TenantKeyState, WriteRequest, WriteResponse,
+    ByPin, GatewayOps, ListedObject, MadePin, ObjectAttributes, ObjectRef, ReadRequest,
+    ReadResponse, TenantKeyState, WriteRequest, WriteResponse,
 };
 
 use kiseki_proto::native_contract::wire_tcp_framed::WireStatus;
@@ -41,6 +43,8 @@ use kiseki_proto::v1::native::{GetNfsPassRequest, GetNfsPassResponse};
 use crate::native::{TcpFramedClient, TcpFramedClientError};
 use crate::posix::{CallError, PosixServer};
 use crate::token_file::TokenFile;
+
+mod pins;
 
 /// Network-attached `GatewayOps` impl driving the ADR-042 TCP-framed
 /// native binding. Holds a pool of independent connections so
@@ -409,11 +413,7 @@ impl PosixServer for NativeRemoteGateway {
     }
 
     async fn tenant_key_state(&self, tenant: OrgId) -> Result<TenantKeyState, GatewayError> {
-        GatewayOps::tenant_key_state(
-            self,
-            &kiseki_common::rights::Requester::unidentified(tenant),
-        )
-        .await
+        GatewayOps::tenant_key_state(self, &Requester::unidentified(tenant)).await
     }
 
     fn let_go(&self) {
@@ -524,7 +524,7 @@ impl GatewayOps for NativeRemoteGateway {
 
     async fn delete(
         &self,
-        who: &kiseki_common::rights::Requester,
+        who: &Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
@@ -549,10 +549,7 @@ impl GatewayOps for NativeRemoteGateway {
         Ok(())
     }
 
-    async fn tenant_key_state(
-        &self,
-        who: &kiseki_common::rights::Requester,
-    ) -> Result<TenantKeyState, GatewayError> {
+    async fn tenant_key_state(&self, who: &Requester) -> Result<TenantKeyState, GatewayError> {
         use kiseki_proto::v1::native as np;
         const VERB: &str = "get_tenant_key_state";
         let bad = |e: String| GatewayError::ProtocolError(format!("native {VERB}: {e}"));
@@ -572,6 +569,47 @@ impl GatewayOps for NativeRemoteGateway {
             np::TenantKeyState::Destroyed => Ok(TenantKeyState::Destroyed),
             np::TenantKeyState::Unspecified => Err(bad("no state in the answer".into())),
         }
+    }
+
+    async fn make_pin(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        ttl_ms: Option<u64>,
+    ) -> Result<MadePin, GatewayError> {
+        self.pin_made(who.tenant(), namespace_id, ttl_ms).await
+    }
+
+    async fn release_pin(&self, who: &Requester, by: ByPin) -> Result<(), GatewayError> {
+        self.pin_released(who.tenant(), by).await
+    }
+
+    async fn read_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        which: ObjectRef<'_>,
+        part: (u64, u64),
+    ) -> Result<(CompositionId, ReadResponse), GatewayError> {
+        self.got_by_pin(who.tenant(), by, which, part).await
+    }
+
+    async fn attributes_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        which: ObjectRef<'_>,
+    ) -> Result<(CompositionId, ObjectAttributes), GatewayError> {
+        self.told_by_pin(who.tenant(), by, which).await
+    }
+
+    async fn list_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        prefix: &str,
+    ) -> Result<Vec<ListedObject>, GatewayError> {
+        self.listed_by_pin(who.tenant(), by, prefix).await
     }
 }
 
