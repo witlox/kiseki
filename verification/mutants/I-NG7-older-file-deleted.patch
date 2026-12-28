@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-audit/src/operations/ship.rs b/crates/kiseki-audit/src/operations/ship.rs
 --- a/crates/kiseki-audit/src/operations/ship.rs
 +++ b/crates/kiseki-audit/src/operations/ship.rs
-@@ -260,7 +260,7 @@
+@@ -265,7 +265,7 @@
                      "a file of the audit spool is older than what the audit log has of this \
                       node: it is set aside, and what is only in it is in no segment"
                  );
 -                off_thread(move || this.set_aside()).await?;
 +                off_thread(move || this.remove()).await?;
                  self.position = Some(position);
-                 return Ok(());
+                 return Ok(false);
              }

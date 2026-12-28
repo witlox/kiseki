@@ -83,6 +83,11 @@ pub struct KisekiMetrics {
     pub native_stream_cap_rejected_total: prometheus::IntCounter,
     /// Native requests whose token does not hold (ADR-059 D3).
     pub native_tokens_refused_total: prometheus::IntCounter,
+    /// Operations of tenants in backpressure mode that were refused because the audit log
+    /// could not have a record of them (I-NG7).
+    pub audit_operations_refused_total: prometheus::IntCounter,
+    /// When the audit log last took records of operations from this node.
+    pub audit_records_taken_timestamp: IntGauge,
     /// Since when the signing keys of a tenant's identity providers were not fetched, in
     /// seconds, on the node that fetches them (`F-Acc1`).
     pub identity_provider_keys_age: IntGaugeVec,
@@ -428,6 +433,22 @@ impl KisekiMetrics {
         .expect("metric");
         registry
             .register(Box::new(native_tokens_refused_total.clone()))
+            .expect("register");
+        let audit_operations_refused_total = prometheus::IntCounter::new(
+            "kiseki_audit_operations_refused_total",
+            "Operations refused because the audit log could not have a record of them (I-NG7)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_operations_refused_total.clone()))
+            .expect("register");
+        let audit_records_taken_timestamp = IntGauge::new(
+            "kiseki_audit_records_taken_timestamp_seconds",
+            "When the audit log last took records of operations from this node (Unix time)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_records_taken_timestamp.clone()))
             .expect("register");
         let identity_provider_keys_age = IntGaugeVec::new(
             Opts::new(
@@ -836,6 +857,8 @@ impl KisekiMetrics {
             stale_leader_redirects_total,
             native_stream_cap_rejected_total,
             native_tokens_refused_total,
+            audit_operations_refused_total,
+            audit_records_taken_timestamp,
             identity_provider_keys_age,
             identity_provider_fetch_failures,
             native_writes_unattributed_total,

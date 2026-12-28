@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/demands.rs
++++ b/crates/kiseki-server/src/operation_records/demands.rs
+@@ -34,7 +34,7 @@
+             return false;
+         };
+         let Ok(state) = copy.recent(MAX_AGE).await else {
+-            return true;
++            return false;
+         };
+         // A namespace that this copy has not heard of is held to the strictest.
+         state.staleness_terms(namespace, tenant).await.has_hipaa

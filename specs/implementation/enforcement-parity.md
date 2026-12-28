@@ -21168,3 +21168,51 @@ and no deadlock, and 2 High, 3 Medium, 4 Low. It ran the two High ones.
 identity after the key had come back, two identities could be sealed as the same text, a made bucket's id was not in its record, the key that signed was not named, NFSv4 was called NFSv3, and a change of the group alone was no change of
 rights. The eighth (somebody else's upload over S3) is the same line that a test of the native API holds.
 
+**I-NG7, slice S3b, first half (2026-12-28): the switches.** A tenant's admin says which records are kept: reads of the tenant or of one bucket, and backpressure
+mode (`SetOperationRecords` in the control plane, two calls of `ControlService`, `kiseki-admin operation-records`). The edges ask for them at every request
+(`operation_records/demands.rs`). Defaults are in ADR-009 §2: nobody but the tenant's admin, one switch at a time, a HIPAA tag is no switch.
+
+- *The limits* (30 days, 1%) come with the removal of records (`I-A8`, S5): until something is removed, nobody reads them.
+- *Next:* room (ADR-009 §4) and the gap for a node that is taken out.
+
+*Order changed (architect, 2026-12-28).* What a record may take on a disk, and when it leaves, is `I-A8` and not `I-NG7`: the text of `I-NG7` has neither. So the scenario
+on three servers (S6) comes next and `I-NG7` is judged after it; room (ADR-009 §4), the limits, the hold and the pipeline follow with `I-A8`. Until then nothing bounds the segments,
+and a spool whose node cannot reach the group grows until its disk is full, after which there are gaps. The line above that makes S3b and S5 a condition for `I-NG7` no longer holds, but for these two parts, which are built:
+
+- *The reader* (first piece of S5): `ReadOperationRecords`, `kiseki-admin operation-records read`. It follows segments that are merged while it reads.
+- *The gap of a node that was taken out* (`operation_records/gone.rs`, `Ledger::gone`): ADR-009, Consequences. It also frees what the group held in memory for that node.
+- *Two metrics:* when the group last took a file of a node, and how many operations were refused for want of a record.
+
+*Owed:* the segments of a node that was taken out are not merged any more.
+
+An adversary's review of the switches, the reader and the gap of a removed node found no way for anybody but the tenant's own admin
+to read its records or turn its switches, and 1 High, 3 Medium, 4 Low.
+
+| Finding | What became of it |
+|---|---|
+| High: a node that was cut off asked its old copy of the control plane for the switches, and then brought the copy up to date to judge the request: a write of a tenant in backpressure mode took effect without a record | the switches are asked of the same copy as the rights, not older than a minute; while the node cannot tell, it records everything, and first |
+| Medium: a node that had never handed anything over was not in the answer, and the command ended well although it had printed gaps | the group's leader adds its silent members; the command ends with an error whenever something is missing, or not yet there up to the time asked for |
+| Medium: the reader kept the tenant's key for as long as the answer took, past a shred | the key is asked for again for each part |
+| Medium: answers that nobody takes could fill a node's memory | four tenants at a time, each once; an answer of which nothing is taken for a minute ends |
+| Low: after a clock was set back, records could be outside of the time that a segment is said to cover | what a file is complete to is never before the last time in it |
+| Low: a node that stops, starts and dies within the 30 s before it is taken out leaves no gap | said in ADR-009 |
+| Low: the metric went on when a file was set aside | only when the group has the file |
+| Low: a reader that broke off looked like a complete answer | the answer ends with an error |
+
+*Mutants* of the switches, the reader and the gap: 26 were planted. Of those that no test found at first, one was that a reader who takes nothing keeps the place for ever: the test
+waited for as long as the code said, and now waits for a minute.
+
+**I-NG7, slice S6 (2026-12-28): the scenarios, and UNBUILT → WIRED.** Two scenarios on three servers with mTLS (`@lemma:I-NG7`, `control-plane.feature`). Each request has a size of its own,
+by which its record is found.
+
+- *Over every protocol, at every node:* Alice stores and reads over S3, the native API in both bindings, a FUSE mount, NFSv4 and NFSv3, and Bob is refused. Each request is on record once,
+  with the node, the protocol, the operation, how it ended and who it was. Another tenant's admin finds none of them.
+- *While servers fail, with nine clients that go on writing and reading:* one is told to stop, one hears nothing from the others for a while, one is killed. In the run that passed first there was no answer without a
+  record, but for those in the gap of the node that was killed. In a run before it 3,359 requests were looked at; the nine that did not fit were writes that ended with 503, which the step expected as "unavailable"
+  and which are "unknown" (ADR-009 §2). The step was wrong.
+- *The mutant* (`I-NG7.patch`) fails both: 15 of 36 requests in the first and 693 of 1,516 in the second did not have their one record.
+- *Another mistake of the steps:* the load ran for a fixed time and then asked for a hundred answers, which a busy machine does not give. It now goes on until fifty were given.
+- *The verdict is WIRED and not more:* no verified function decides that a request is recorded (D42). `bridge_I_NG7` takes it from the protocol module, to which the code is not bound.
+- *The removal of a node by force* has a line more: the audit log says from when on the records of the dead node are missing.
+
+**The gate reads 28 ENFORCED, 21 WIRED, 3 UNBUILT of 52.** Unbuilt: `I-A8` (in progress), `I-V4`, `I-WA5`.

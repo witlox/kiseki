@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-audit/src/operations/ship.rs b/crates/kiseki-audit/src/operations/ship.rs
+index 2cab91ce..b96034ed 100644
 --- a/crates/kiseki-audit/src/operations/ship.rs
 +++ b/crates/kiseki-audit/src/operations/ship.rs
-@@ -290,7 +290,7 @@
+@@ -295,7 +295,7 @@ impl<G: Group, O: Objects> Shipper<G, O> {
          }
          self.unread = 0;
          let gone = file.clone();
--        off_thread(move || gone.remove()).await
-+        off_thread(move || gone.read().map(drop)).await
+-        off_thread(move || gone.remove()).await?;
++        off_thread(move || gone.read().map(drop)).await?;
+         Ok(true)
      }
  
-     /// Gives what the group knows then, if that is certain.

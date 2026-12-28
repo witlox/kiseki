@@ -1047,6 +1047,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the audit log names "ada" and "bob" before and after the removal
     When node-4 is back
     Then within 120 seconds node-5 is evicted
+    And within 120 seconds the audit log says from when on the records of node-5 are missing
 
   # ADR-033 §4 (Phase B): the control-plane Raft group's apply hook
   # creates the new shard's per-shard Raft group locally on every

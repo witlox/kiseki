@@ -39,6 +39,10 @@ pub struct ControlGrpc {
     unnamed: Option<Arc<dyn crate::unnamed::UnnamedObjects>>,
     /// ADR-059 D8: where rights are recorded. `None` refuses them.
     pub(super) rights: Option<Arc<dyn crate::rights::RightsRegistry>>,
+    /// `I-NG7`: which records tenants want. `None` refuses to set any.
+    pub(super) operation_records: Option<Arc<dyn crate::operation_records::RecordsRegistry>>,
+    /// `I-A2`: where a tenant's admin reads them.
+    pub(super) records_reader: Option<Arc<dyn crate::operation_records::RecordsReader>>,
     /// I-A7: commits policy-change records. Without one, the audited
     /// actions refuse (ADR-057 §3).
     audit: Option<Arc<dyn crate::control_audit::ControlAuditRecorder>>,
@@ -70,6 +74,8 @@ impl ControlGrpc {
             access_keys: None,
             unnamed: None,
             rights: None,
+            operation_records: None,
+            records_reader: None,
             audit: None,
         }
     }
@@ -117,6 +123,26 @@ impl ControlGrpc {
     #[must_use]
     pub fn with_rights(mut self, registry: Arc<dyn crate::rights::RightsRegistry>) -> Self {
         self.rights = Some(registry);
+        self
+    }
+
+    /// `I-NG7`: keep in `registry` (the control-plane Raft) which records tenants want.
+    #[must_use]
+    pub fn with_operation_records(
+        mut self,
+        registry: Arc<dyn crate::operation_records::RecordsRegistry>,
+    ) -> Self {
+        self.operation_records = Some(registry);
+        self
+    }
+
+    /// `I-A2`: a tenant's admin reads its records from `reader`.
+    #[must_use]
+    pub fn with_records_reader(
+        mut self,
+        reader: Arc<dyn crate::operation_records::RecordsReader>,
+    ) -> Self {
+        self.records_reader = Some(reader);
         self
     }
 
@@ -1028,6 +1054,32 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::SetTenantRightsResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetTenantRights");
         self.change_tenant_rights(request).await
+    }
+
+    async fn get_operation_records(
+        &self,
+        request: Request<pb::GetOperationRecordsRequest>,
+    ) -> Result<Response<pb::GetOperationRecordsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetOperationRecords");
+        self.records_settings(request).await
+    }
+
+    async fn set_operation_records(
+        &self,
+        request: Request<pb::SetOperationRecordsRequest>,
+    ) -> Result<Response<pb::SetOperationRecordsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetOperationRecords");
+        self.change_records(request).await
+    }
+
+    type ReadOperationRecordsStream = crate::operation_records::Parts;
+
+    async fn read_operation_records(
+        &self,
+        request: Request<pb::ReadOperationRecordsRequest>,
+    ) -> Result<Response<Self::ReadOperationRecordsStream>, Status> {
+        let _s = kiseki_tracing::span("ControlService.ReadOperationRecords");
+        self.read_records(request).await
     }
 
     async fn list_identity_providers(

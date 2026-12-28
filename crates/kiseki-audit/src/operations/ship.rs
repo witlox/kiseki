@@ -222,10 +222,15 @@ impl<G: Group, O: Objects> Shipper<G, O> {
         }
     }
 
-    /// Returns when the audit log has the records of `file`, and the file is gone.
-    pub async fn ship(&mut self, file: &Closed) {
+    /// Returns when the audit log has the records of `file`, and the file is gone: `true`. Or
+    /// when it was set aside: `false`.
+    pub async fn ship(&mut self, file: &Closed) -> bool {
         let mut wait = AGAIN.0;
-        while let Err(error) = self.attempt(file).await {
+        loop {
+            let error = match self.attempt(file).await {
+                Ok(taken) => return taken,
+                Err(error) => error,
+            };
             tracing::warn!(
                 file = ?file.id.place(),
                 %error,
@@ -236,7 +241,7 @@ impl<G: Group, O: Objects> Shipper<G, O> {
         }
     }
 
-    async fn attempt(&mut self, file: &Closed) -> Result<(), NotTaken> {
+    async fn attempt(&mut self, file: &Closed) -> Result<bool, NotTaken> {
         let id = file.id;
         let known = self.position.take();
         // At the first file of a start the group is asked what the one before lost.
@@ -262,7 +267,7 @@ impl<G: Group, O: Objects> Shipper<G, O> {
                 );
                 off_thread(move || this.set_aside()).await?;
                 self.position = Some(position);
-                return Ok(());
+                return Ok(false);
             }
             _ => match on_disk(move || this.read()).await? {
                 Ok(contents) => self.position = self.hand_over(position, id, contents).await?,
@@ -284,13 +289,14 @@ impl<G: Group, O: Objects> Shipper<G, O> {
                     off_thread(move || aside.set_aside()).await?;
                     self.unread = 0;
                     self.position = Some(position);
-                    return Ok(());
+                    return Ok(false);
                 }
             },
         }
         self.unread = 0;
         let gone = file.clone();
-        off_thread(move || gone.remove()).await
+        off_thread(move || gone.remove()).await?;
+        Ok(true)
     }
 
     /// Gives what the group knows then, if that is certain.
@@ -374,54 +380,24 @@ fn plan(
     // Only with the first file of a start, which is when the group lets go of them: one of
     // which it hears later is for the next start.
     let first_of_start = position.last.is_none_or(|last| last.start != file.start);
-    let mut left: BTreeMap<(Uuid, Uuid), Vec<Record>> = BTreeMap::new();
-    for (spool, record) in position.begun.iter().filter(|_| first_of_start) {
-        let of = left.entry((record.tenant.0, *spool)).or_default();
-        of.push(record.clone());
-    }
+    let begun = position.begun.iter().filter(|_| first_of_start);
     let mut of: BTreeMap<Uuid, Vec<Record>> = BTreeMap::new();
     for record in contents.records {
         of.entry(record.tenant.0).or_default().push(record);
     }
-    let mut gaps: Vec<Lost> = contents.lost;
-    for l in &mut gaps {
+    let mut packing = Packing::new(node, (floor, now_ms));
+    packing.gaps = contents.lost;
+    for l in &mut packing.gaps {
         l.from_ms = in_order(l.from_ms);
         l.to_ms = in_order(l.to_ms).max(l.from_ms + 1);
     }
-    let mut bytes = Vec::with_capacity(left.len() + of.len());
-    let mut latest: BTreeMap<Uuid, u64> = BTreeMap::new();
-    let mut segment = |tenant: Uuid, mut records: Vec<Record>| {
-        let latest = latest.entry(tenant).or_insert(floor);
-        for record in &mut records {
-            *latest = in_order(record.at_ms).max(*latest);
-            record.at_ms = *latest;
-        }
-        let tenant = OrgId(tenant);
-        match store(Head { node, tenant }, &records, 0) {
-            Ok((stored, content)) => {
-                bytes.push((stored.object, content));
-                Some(stored)
-            }
-            Err(error) => {
-                // Trying again would give the same, and keep all that comes after it.
-                let count = records.len() as u64;
-                tracing::error!(%error, count, "records of operations cannot be stored: a gap");
-                gaps.push(Lost {
-                    tenant,
-                    from_ms: records.first().map_or(floor, |r| r.at_ms),
-                    to_ms: *latest + 1,
-                    count,
-                });
-                None
-            }
-        }
-    };
-    let left = left.into_iter();
-    let left = left.filter_map(|((tenant, _), records)| segment(tenant, records));
-    let left = left.collect();
+    let left = packing.begun(begun);
     let segments = of.into_iter();
-    let segments = segments.filter_map(|(tenant, records)| segment(tenant, records));
+    let segments = segments.filter_map(|(tenant, records)| packing.segment(tenant, records));
     let segments = segments.collect();
+    // A clock that was set back: what comes after this file is later than all that is in it.
+    let latest = packing.latest.values().copied().max();
+    let complete_to_ms = complete_to_ms.max(latest.unwrap_or(0));
     let told = HandOver {
         node,
         after: position.last,
@@ -431,10 +407,141 @@ fn plan(
         damaged: contents.damaged,
         segments,
         left,
-        lost: gaps,
+        lost: packing.gaps,
         missing_ms: missing.then_some((floor, from.max(floor + 1))),
     };
-    Some(Plan { told, bytes })
+    Some(Plan {
+        told,
+        bytes: packing.bytes,
+    })
+}
+
+/// Makes segments of records whose times all are in `range`.
+struct Packing {
+    node: NodeId,
+    range: (u64, u64),
+    /// Of each tenant.
+    latest: BTreeMap<Uuid, u64>,
+    bytes: Vec<(CompositionId, Vec<u8>)>,
+    gaps: Vec<Lost>,
+}
+
+impl Packing {
+    const fn new(node: NodeId, range: (u64, u64)) -> Self {
+        Self {
+            node,
+            range,
+            latest: BTreeMap::new(),
+            bytes: Vec::new(),
+            gaps: Vec::new(),
+        }
+    }
+
+    /// One of a tenant and a spool: the numbers of two are not in one order.
+    fn begun<'a>(&mut self, begun: impl Iterator<Item = &'a (Uuid, Record)>) -> Vec<Stored> {
+        let mut of: BTreeMap<(Uuid, Uuid), Vec<Record>> = BTreeMap::new();
+        for (spool, record) in begun {
+            let of = of.entry((record.tenant.0, *spool)).or_default();
+            of.push(record.clone());
+        }
+        let of = of.into_iter();
+        let stored = of.filter_map(|((tenant, _), records)| self.segment(tenant, records));
+        stored.collect()
+    }
+
+    /// `None` if they cannot be stored, which is a gap then.
+    fn segment(&mut self, tenant: Uuid, mut records: Vec<Record>) -> Option<Stored> {
+        let (floor, now_ms) = self.range;
+        let latest = self.latest.entry(tenant).or_insert(floor);
+        for record in &mut records {
+            *latest = record.at_ms.clamp(floor, now_ms).max(*latest);
+            record.at_ms = *latest;
+        }
+        let (node, tenant) = (self.node, OrgId(tenant));
+        match store(Head { node, tenant }, &records, 0) {
+            Ok((stored, content)) => {
+                self.bytes.push((stored.object, content));
+                Some(stored)
+            }
+            Err(error) => {
+                // Trying again would give the same, and keep all that comes after it.
+                let count = records.len() as u64;
+                tracing::error!(%error, count, "records of operations cannot be stored: a gap");
+                self.gaps.push(Lost {
+                    tenant,
+                    from_ms: records.first().map_or(floor, |r| r.at_ms),
+                    to_ms: *latest + 1,
+                    count,
+                });
+                None
+            }
+        }
+    }
+}
+
+/// What the group has of a node that is not a part of the cluster any more, and that no
+/// file of the node will ever finish.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Remains {
+    /// The last file that it handed over.
+    pub last: Option<FileId>,
+    /// Up to there the group knows of everything.
+    pub complete_to_ms: u64,
+    /// It stopped in order then.
+    pub ended: bool,
+    /// Records of requests that it began, each with its spool.
+    pub begun: Vec<(Uuid, Record)>,
+}
+
+/// The end of a node's records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gone {
+    /// Whose.
+    pub node: NodeId,
+    /// [`Remains::last`], as it was when this was made.
+    pub last: Option<FileId>,
+    /// So many [`Remains::begun`] there were.
+    pub begun: u64,
+    /// Nothing comes from the node after this.
+    pub at_ms: u64,
+    /// What ended then and was not handed over is lost.
+    pub missing_ms: Option<(u64, u64)>,
+    /// The segments that have the begun records.
+    pub left: Vec<Stored>,
+    /// Those that could not be stored.
+    pub lost: Vec<Lost>,
+}
+
+/// A node may be seen to be taken out so long after it was, and its clock may be behind by
+/// [`super::AHEAD_MS`].
+const SEEN_LATE_MS: u64 = 10_000 + super::AHEAD_MS;
+
+/// What the group has to be told of a node that is gone, and the objects that have to be
+/// stored before that. `out_ms` is when it was seen that the node was taken out. If it stopped in order
+/// then or later, nothing is missing. If it did before that, it may have been started again,
+/// and nobody has heard of it.
+#[must_use]
+pub fn close(
+    node: NodeId,
+    remains: &Remains,
+    out_ms: u64,
+    now_ms: u64,
+) -> (Gone, Vec<(CompositionId, Vec<u8>)>) {
+    let floor = remains.complete_to_ms;
+    let ended = remains.ended && floor.saturating_add(SEEN_LATE_MS) >= out_ms;
+    let at_ms = now_ms.max(floor);
+    let mut packing = Packing::new(node, (floor, at_ms));
+    let left = packing.begun(remains.begun.iter());
+    let gone = Gone {
+        node,
+        last: remains.last,
+        begun: remains.begun.len() as u64,
+        at_ms,
+        missing_ms: (!ended).then_some((floor, at_ms.max(floor + 1))),
+        left,
+        lost: packing.gaps,
+    };
+    (gone, packing.bytes)
 }
 
 /// `records` as a segment. The object is named by its content: another attempt may make

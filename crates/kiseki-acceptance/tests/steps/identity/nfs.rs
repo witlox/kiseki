@@ -126,7 +126,7 @@ impl<'a> Asks<'a> {
         Self { w, dir, login }
     }
 
-    async fn at<T: Send + 'static>(
+    pub(super) async fn at<T: Send + 'static>(
         &self,
         node: u64,
         ask: impl AsyncFnOnce(Nfs4Client) -> Result<T, GatewayError> + Send + 'static,
@@ -154,7 +154,7 @@ impl<'a> Asks<'a> {
 
 /// What `NFSv3` says when somebody opens a file by its name and then reads it, writes to it
 /// and removes it.
-async fn over_v3(asks: &Asks<'_>, node: u64, name: &'static str) -> [u32; 3] {
+pub(super) async fn over_v3(asks: &Asks<'_>, node: u64, name: &'static str) -> [u32; 3] {
     let port = cluster(asks.w).node(node).ports.nfs_tcp;
     let address = over_tls(asks.w, port, asks.dir, asks.login).await;
     let told = on_mount(move || {

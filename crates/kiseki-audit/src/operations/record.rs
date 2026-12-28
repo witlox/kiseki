@@ -20,6 +20,20 @@ pub enum Surface {
     DataServer,
 }
 
+impl Surface {
+    /// As an auditor reads it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::S3 => "s3",
+            Self::Native => "native",
+            Self::Nfs3 => "nfs3",
+            Self::Nfs4 => "nfs4",
+            Self::DataServer => "pnfs-data-server",
+        }
+    }
+}
+
 /// What a request asks for. Append only: segments keep the number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Operation {
@@ -52,6 +66,26 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// As an auditor reads it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::List => "list",
+            Self::Look => "look",
+            Self::Write => "write",
+            Self::Create => "create",
+            Self::Delete => "delete",
+            Self::Rename => "rename",
+            Self::SetAttributes => "set-attributes",
+            Self::ChangeRights => "change-rights",
+            Self::StartUpload => "start-upload",
+            Self::UploadPart => "upload-part",
+            Self::CompleteUpload => "complete-upload",
+            Self::AbortUpload => "abort-upload",
+        }
+    }
+
     /// It shows something and changes nothing: recorded where the tenant or the
     /// namespace has reads switched on, and always for a strict tenant (`I-NG7`).
     #[must_use]
@@ -89,6 +123,23 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// As an auditor reads it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Begun => "begun",
+            Self::Done => "done",
+            Self::NotPermitted => "not-permitted",
+            Self::NotThere => "not-there",
+            Self::Conflict => "conflict",
+            Self::Invalid => "invalid",
+            Self::Unavailable => "unavailable",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::InPart => "in-part",
+        }
+    }
+
     /// Whether this is a refusal, which is recorded for reads too.
     #[must_use]
     pub const fn is_refusal(self) -> bool {

@@ -6,8 +6,9 @@ use kiseki_common::ids::{CompositionId, NodeId, OrgId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::ledger::{Answer, Change};
+use super::ledger::{Answer, Change, Told};
 use super::merge::List;
+use super::read::Lists;
 use super::ship::{Group, HandOver, NotTaken, Position, Start, Stored};
 use super::Record;
 
@@ -30,18 +31,24 @@ pub enum Ask {
         /// But for the rows that begin with these.
         without: Vec<CompositionId>,
     },
+    /// [`Ledger::of`].
+    Of(OrgId),
 }
 
 impl Ask {
-    /// Whose spool or segments it is about. No node may ask about another's.
+    /// Whose spool or segments it is about: no node may ask about another's. `None` if it is
+    /// what an auditor asks, who may ask any node.
     #[must_use]
-    pub const fn node(&self) -> NodeId {
-        match self {
+    pub const fn node(&self) -> Option<NodeId> {
+        let node = match self {
+            Self::Of(_) => return None,
             Self::Change(Change::HandOver(file)) => file.node,
+            Self::Change(Change::Gone(gone)) => gone.node,
             Self::Change(Change::Begun { node, .. } | Change::Merge { node, .. })
             | Self::Position { node, .. }
             | Self::Mergeable { node, .. } => *node,
-        }
+        };
+        Some(node)
     }
 }
 
@@ -54,6 +61,8 @@ pub enum Reply {
     Position(Position),
     /// To [`Ask::Mergeable`].
     Mergeable(Vec<Vec<Stored>>),
+    /// To [`Ask::Of`].
+    Of(Vec<Told>),
 }
 
 /// The way to the group's leader, wherever it is.
@@ -130,6 +139,15 @@ impl<L: Link> List for Asked<L> {
         match self.0.ask(ask).await? {
             Reply::Change(Answer::Done) => Ok(true),
             Reply::Change(Answer::NotNow) => Ok(false),
+            _ => Err(mixed_up()),
+        }
+    }
+}
+
+impl<L: Link> Lists for Asked<L> {
+    async fn of(&self, tenant: OrgId) -> Result<Vec<Told>, NotTaken> {
+        match self.0.ask(Ask::Of(tenant)).await? {
+            Reply::Of(told) => Ok(told),
             _ => Err(mixed_up()),
         }
     }

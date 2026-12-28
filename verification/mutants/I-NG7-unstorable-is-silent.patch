@@ -1,10 +1,12 @@
+diff --git a/crates/kiseki-audit/src/operations/ship.rs b/crates/kiseki-audit/src/operations/ship.rs
+index 2cab91ce..58a8f970 100644
 --- a/crates/kiseki-audit/src/operations/ship.rs
 +++ b/crates/kiseki-audit/src/operations/ship.rs
-@@ -406,7 +406,7 @@
+@@ -467,7 +467,7 @@ impl Packing {
                  // Trying again would give the same, and keep all that comes after it.
                  let count = records.len() as u64;
                  tracing::error!(%error, count, "records of operations cannot be stored: a gap");
--                gaps.push(Lost {
+-                self.gaps.push(Lost {
 +                Vec::new().push(Lost {
                      tenant,
                      from_ms: records.first().map_or(floor, |r| r.at_ms),

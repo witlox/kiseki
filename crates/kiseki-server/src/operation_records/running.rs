@@ -1,6 +1,7 @@
 //! What a node does all the time for the records of its operations.
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,20 +14,25 @@ use tokio::task::JoinHandle;
 
 use super::segments::Segments;
 use super::ToTheLeader;
+use crate::cluster_control::OpenRaftControlStore;
 
 /// Records in memory at a time: about 100 MB if every one names an identity.
 const ROOM: usize = 1 << 18;
 /// Sixteen files of ten seconds are to be merged after three minutes.
 const MERGE_EVERY: Duration = Duration::from_secs(60);
 
+const REPORT_EVERY: Duration = Duration::from_secs(5);
+
 /// The tasks: the spool's writer, and the one that merges segments.
 #[derive(Debug)]
 pub struct Running {
     writer: Writer,
     merging: JoinHandle<()>,
+    /// Only where there is a control plane, which takes nodes out.
+    closing: Option<JoinHandle<()>>,
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     now.map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
 }
@@ -41,6 +47,7 @@ impl Running {
         way: ToTheLeader,
         gateway: &Arc<G>,
         flush: Duration,
+        control: Option<Arc<OpenRaftControlStore>>,
     ) -> std::io::Result<Self> {
         let segments = || Segments::new(Arc::clone(gateway), flush);
         let node = NodeId(way.node);
@@ -50,6 +57,10 @@ impl Running {
         std::fs::File::open(data_dir)?.sync_all()?;
         let to = (Asked(way.clone()), segments());
         let writer = Writer::start(node, &dir, ROOM, Pace::default(), to, now_ms)?;
+        let closing = control.map(|control| {
+            let group = Arc::clone(&way.group);
+            tokio::spawn(super::gone::watch(group, segments(), control))
+        });
         let (list, objects) = (Asked(way), segments());
         let merging = tokio::spawn(async move {
             loop {
@@ -59,7 +70,11 @@ impl Running {
                 }
             }
         });
-        Ok(Self { writer, merging })
+        Ok(Self {
+            writer,
+            merging,
+            closing,
+        })
     }
 
     /// Where requests leave their records.
@@ -68,10 +83,27 @@ impl Running {
         &self.writer.recorder
     }
 
+    /// Keep the two metrics up to date for as long as the process runs.
+    pub fn report(&self, metrics: &crate::metrics::KisekiMetrics) {
+        let (recorder, taken_ms) = (self.recorder().clone(), self.writer.taken_ms.clone());
+        let refused = metrics.audit_operations_refused_total.clone();
+        let taken = metrics.audit_records_taken_timestamp.clone();
+        tokio::spawn(async move {
+            loop {
+                refused.inc_by(recorder.refused().saturating_sub(refused.get()));
+                let seconds = taken_ms.load(Ordering::Relaxed) / 1000;
+                taken.set(i64::try_from(seconds).unwrap_or(i64::MAX));
+                tokio::time::sleep(REPORT_EVERY).await;
+            }
+        });
+    }
+
     /// Before the process ends. No request begins after this.
     pub async fn stop(self) {
         // What it leaves behind is an object that no list has, or a list that is long.
         self.merging.abort();
+        // The next leader does it.
+        self.closing.inspect(JoinHandle::abort);
         self.writer.stop().await;
     }
 }
@@ -109,7 +141,8 @@ mod tests {
         let gateway = gateway();
         let tenant = OrgId(uuid::Uuid::from_u128(7));
         for operation in [Operation::Write, Operation::Delete] {
-            let node = Running::start(dir.path(), way.clone(), &gateway, Duration::ZERO).unwrap();
+            let node = Running::start(dir.path(), way.clone(), &gateway, Duration::ZERO, None);
+            let node = node.unwrap();
             let request = Request {
                 surface: Surface::S3,
                 operation,
@@ -122,6 +155,11 @@ mod tests {
             };
             let place = node.recorder().place(request, Need::First, LONG).await;
             place.unwrap().fill(Ended::with(Outcome::Done));
+            let metrics = crate::metrics::KisekiMetrics::new();
+            node.report(&metrics);
+            tokio::task::yield_now().await;
+            let taken = metrics.audit_records_taken_timestamp.get();
+            assert!(taken > 1_700_000_000, "{taken}");
             node.stop().await;
         }
         let told = group.operations(|ledger| ledger.of(tenant)).await.unwrap();

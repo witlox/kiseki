@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -70,7 +70,7 @@
+ impl Drop for Reader {
+     fn drop(&mut self) {
+         let Self(Readers(all), tenant) = self;
+-        all.lock().lock_or_die("reading.readers").remove(&tenant.0);
++        let _ = (all, tenant);
+     }
+ }
+ 

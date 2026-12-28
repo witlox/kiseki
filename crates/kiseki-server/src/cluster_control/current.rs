@@ -14,7 +14,7 @@ pub(crate) const CATCH_UP_WAIT: Duration = Duration::from_secs(5);
 /// How old this node's copy may be. A node that is cut off takes a revoked access
 /// key (ADR-058 D5), or goes by rights that were changed (ADR-059 D7), no longer
 /// than this.
-pub(super) const MAX_AGE: Duration = Duration::from_secs(60);
+pub(crate) const MAX_AGE: Duration = Duration::from_secs(60);
 
 /// How often the age is set back while nobody asks.
 const CONFIRM_EVERY: Duration = Duration::from_secs(10);
@@ -54,7 +54,7 @@ impl Current {
     }
 
     /// The copy, not older than `within`, nor than [`MAX_AGE`].
-    pub(super) async fn recent(
+    pub(crate) async fn recent(
         self: &Arc<Self>,
         within: Duration,
     ) -> Result<ControlStateMachine, Outdated> {

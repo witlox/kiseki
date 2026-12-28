@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::record::Record;
 use super::recorder::Lost;
-use super::ship::{FileId, HandOver, Position, Start, Stored};
+use super::ship::{FileId, Gone, HandOver, Position, Remains, Start, Stored};
 
 /// So many bytes of records of begun requests are in the group at most: each voter has them
 /// in memory.
@@ -51,6 +51,9 @@ struct OfNode {
     /// Records of any tenant that ended then may be lost: the node crashed.
     missing_ms: Vec<(u64, u64)>,
     tenants: BTreeMap<Uuid, OfTenant>,
+    /// [`Ledger::gone`] was the last that was said of it.
+    #[serde(default)]
+    gone: bool,
 }
 
 /// What it handed over of one tenant.
@@ -87,6 +90,8 @@ pub enum Change {
         /// What takes their place.
         into: Stored,
     },
+    /// [`Ledger::gone`].
+    Gone(Gone),
 }
 
 impl std::fmt::Display for Change {
@@ -99,6 +104,7 @@ impl std::fmt::Display for Change {
             Self::Merge { node, from, .. } => {
                 write!(f, "{} segments of node {} merged", from.len(), node.0)
             }
+            Self::Gone(gone) => write!(f, "node {} is gone", gone.node.0),
         }
     }
 }
@@ -115,7 +121,7 @@ pub enum Answer {
 }
 
 /// What an auditor is told of one tenant at one node.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Told {
     /// Where.
     pub node: NodeId,
@@ -162,6 +168,22 @@ mod listed {
     }
 }
 
+impl OfNode {
+    fn lose(&mut self, lost: &[Lost]) {
+        for lost in lost {
+            let tenant = self.tenants.entry(lost.tenant.0).or_default();
+            match tenant.lost.last_mut() {
+                Some(l) if lost.from_ms <= l.to_ms.saturating_add(ONE_GAP_MS) => {
+                    l.from_ms = l.from_ms.min(lost.from_ms);
+                    l.to_ms = l.to_ms.max(lost.to_ms);
+                    l.count = l.count.saturating_add(lost.count);
+                }
+                _ => tenant.lost.push(*lost),
+            }
+        }
+    }
+}
+
 impl Ledger {
     /// Carry out a command.
     pub fn apply(&mut self, change: &Change) -> Answer {
@@ -173,6 +195,7 @@ impl Ledger {
                 records,
             } => return Answer::NotFor(self.begun(*node, *spool, records)),
             Change::Merge { node, from, into } => self.merge(*node, from, into),
+            Change::Gone(gone) => self.gone(gone),
         };
         if done {
             Answer::Done
@@ -197,6 +220,7 @@ impl Ledger {
             return Err(NotNext);
         }
         let new_start = node.last.is_none_or(|last| last.start != start);
+        node.gone = false;
         node.last = Some(id);
         node.taken.insert(spool, id.place());
         node.complete_to_ms = node.complete_to_ms.max(file.complete_to_ms);
@@ -230,18 +254,59 @@ impl Ledger {
             }
         }
         self.begun.retain(|_, size| *size > 0);
-        for lost in &file.lost {
-            let tenant = node.tenants.entry(lost.tenant.0).or_default();
-            match tenant.lost.last_mut() {
-                Some(l) if lost.from_ms <= l.to_ms.saturating_add(ONE_GAP_MS) => {
-                    l.from_ms = l.from_ms.min(lost.from_ms);
-                    l.to_ms = l.to_ms.max(lost.to_ms);
-                    l.count = l.count.saturating_add(lost.count);
-                }
-                _ => tenant.lost.push(*lost),
+        node.lose(&file.lost);
+        Ok(())
+    }
+
+    /// What `node` left, which is not a part of the cluster any more. `None` if the group
+    /// was told that it is gone, and has heard nothing of it since.
+    #[must_use]
+    pub fn remains(&self, node: NodeId) -> Option<Remains> {
+        let Some(node) = self.nodes.get(&node.0) else {
+            return Some(Remains::default());
+        };
+        let begun = node.tenants.values().flat_map(|t| &t.begun);
+        let begun = begun.map(|((spool, _), record)| (*spool, record.clone()));
+        (!node.gone).then(|| Remains {
+            last: node.last,
+            complete_to_ms: node.complete_to_ms,
+            ended: node.ended,
+            begun: begun.collect(),
+        })
+    }
+
+    /// A node is gone for good, with what it had not handed over. `false`, and nothing is changed, if it has been heard of
+    /// since somebody looked at its [`Self::remains`].
+    ///
+    /// If it comes back all the same, its files are taken: a record is better than the gap.
+    pub fn gone(&mut self, gone: &Gone) -> bool {
+        let there = self.remains(gone.node).unwrap_or_default();
+        if self.nodes.get(&gone.node.0).is_some_and(|n| n.gone) {
+            // The answer to the first time was lost.
+            return there.begun.is_empty();
+        }
+        if there.last != gone.last || there.begun.len() as u64 != gone.begun {
+            return false;
+        }
+        let node = self.nodes.entry(gone.node.0).or_default();
+        node.gone = true;
+        node.complete_to_ms = node.complete_to_ms.max(gone.at_ms);
+        node.missing_ms.extend(gone.missing_ms);
+        for stored in &gone.left {
+            let tenant = node.tenants.entry(stored.tenant.0).or_default();
+            tenant.segments.push(*stored);
+        }
+        for (id, tenant) in &mut node.tenants {
+            let begun = std::mem::take(&mut tenant.begun);
+            let freed: u64 = begun.values().map(size).sum();
+            if let Some(size) = self.begun.get_mut(id) {
+                *size = size.saturating_sub(freed);
             }
         }
-        Ok(())
+        node.begun = 0;
+        self.begun.retain(|_, size| *size > 0);
+        node.lose(&gone.lost);
+        true
     }
 
     /// The group has the record: a command was carried out twice, or so late that a segment
@@ -277,6 +342,7 @@ impl Ledger {
             }
             self.begun.insert(tenant, has + size);
             let node = self.nodes.entry(node.0).or_default();
+            node.gone = false;
             node.begun += size;
             let there = &mut node.tenants.entry(tenant).or_default().begun;
             there.extend(records.into_iter().map(|(n, r)| ((spool, n), r.clone())));
@@ -345,6 +411,26 @@ impl Ledger {
                 }
             })
             .collect()
+    }
+
+    /// Like [`Self::of`]. One of the `members` that has not handed anything over yet is told of
+    /// too: what was done there is not in the log.
+    #[must_use]
+    pub fn of_all(&self, tenant: OrgId, members: impl IntoIterator<Item = u64>) -> Vec<Told> {
+        let mut told = self.of(tenant);
+        let silent = members
+            .into_iter()
+            .filter(|id| !self.nodes.contains_key(id));
+        told.extend(silent.map(|id| Told {
+            node: NodeId(id),
+            complete_to_ms: 0,
+            segments: Vec::new(),
+            begun: Vec::new(),
+            lost: Vec::new(),
+            missing_ms: Vec::new(),
+        }));
+        told.sort_by_key(|t| t.node.0);
+        told
     }
 
     /// Rows of segments that `node` wrote and can merge: one of a tenant, and not of too

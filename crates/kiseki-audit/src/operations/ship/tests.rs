@@ -438,17 +438,19 @@ async fn a_begun_request_that_the_node_lost_gets_into_a_segment() {
 }
 
 /// Ship what a start found, and then one file of its own with `sequence`.
-async fn next_start(dir: &Path, there: &There, now: u64, sequence: u64) {
+async fn next_start(dir: &Path, there: &There, now: u64, sequence: u64) -> Vec<bool> {
     let (mut spool, left) = Spool::open(dir, now).unwrap();
     let mut shipper = shipper(there);
+    let mut taken_by_the_group = Vec::new();
     for file in &left {
-        shipper.ship(file).await;
+        taken_by_the_group.push(shipper.ship(file).await);
     }
     let to = spool.complete_to_ms() + 10;
     spool
         .append(&taken(vec![of(1, sequence, to - 5)], to))
         .unwrap();
-    shipper.ship(&spool.cut().unwrap()).await;
+    taken_by_the_group.push(shipper.ship(&spool.cut().unwrap()).await);
+    taken_by_the_group
 }
 
 fn missing(there: &There) -> Vec<Option<(u64, u64)>> {
@@ -657,7 +659,7 @@ async fn a_spool_that_was_put_back_loses_nothing_new() {
     for (bytes, path) in &copy {
         std::fs::write(path, bytes).unwrap();
     }
-    next_start(dir.path(), &there, 150, 6).await;
+    assert_eq!(next_start(dir.path(), &there, 150, 6).await, [false, false]);
     let aside = std::fs::read_dir(dir.path()).unwrap();
     let aside = aside.filter(|e| {
         let path = e.as_ref().unwrap().path();
@@ -765,4 +767,123 @@ async fn the_group_hears_of_segments_when_they_are_safe() {
         there.0.lock().unwrap().order,
         ["put", "settle", "hand over"]
     );
+}
+
+/// What becomes of a node that is taken out of the cluster.
+fn gone(there: &There, out_ms: u64) -> (Gone, bool) {
+    let mut state = there.0.lock().unwrap();
+    let remains = state.ledger.remains(NodeId(7)).unwrap();
+    let (gone, bytes) = close(NodeId(7), &remains, out_ms, NOW);
+    let bytes = bytes.into_iter().map(|(id, bytes)| (id.0, bytes));
+    state.objects.extend(bytes);
+    let done = state.ledger.gone(&gone);
+    (gone, done)
+}
+
+fn gaps(there: &There) -> Vec<(u64, u64)> {
+    let state = there.0.lock().unwrap();
+    state.ledger.of(tenant(1))[0].missing_ms.clone()
+}
+
+/// It died, and what was only on its disk is lost with it. That a request was begun is not.
+#[tokio::test]
+async fn a_node_that_is_gone_leaves_a_gap_and_what_it_had_begun() {
+    let dir = tempfile::tempdir().unwrap();
+    let there = There::default();
+    let (spool, left) = files(dir.path(), 5, &[taken(vec![of(1, 1, 90)], 100)]);
+    shipper(&there).ship(&left[0]).await;
+    let begun = |sequence| Record {
+        outcome: Outcome::Begun,
+        ..of(1, sequence, 150)
+    };
+    let id = spool.start().spool;
+    let told = vec![begun(2), begun(3)];
+    there.begun(NodeId(7), id, told.clone()).await.unwrap();
+
+    let (gone, done) = gone(&there, NOW - 60_000);
+    assert!(done);
+    assert_eq!(
+        there.records(tenant(1)),
+        [vec![of(1, 1, 90)], told].concat()
+    );
+    assert_eq!(gaps(&there), [(100, NOW)]);
+    {
+        let mut state = there.0.lock().unwrap();
+        // The answer was lost.
+        assert!(state.ledger.gone(&gone));
+        assert_eq!(state.ledger.remains(NodeId(7)), None);
+        let about = &state.ledger.of(tenant(1))[0];
+        assert_eq!((about.complete_to_ms, about.begun.len()), (NOW, 0));
+        assert_eq!(about.segments.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_stopped_when_it_was_taken_out_leaves_no_gap() {
+    for (ended, out_ms, wanted) in [
+        (true, 100, vec![]),
+        // It is seen a little later.
+        (true, 100 + SEEN_LATE_MS, vec![]),
+        // It may have been started again since, and nobody heard of it.
+        (true, 101 + SEEN_LATE_MS, vec![(100, NOW)]),
+        (false, 100, vec![(100, NOW)]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let there = There::default();
+        let (spool, left) = files(dir.path(), 5, &[taken(vec![of(1, 1, 90)], 100)]);
+        let mut shipper = shipper(&there);
+        shipper.ship(&left[0]).await;
+        if ended {
+            shipper.ship(&spool.end().unwrap()).await;
+        }
+        assert!(gone(&there, out_ms).1);
+        assert_eq!(gaps(&there), wanted, "{ended} {out_ms}");
+    }
+}
+
+/// What it still has is better than the gap.
+#[tokio::test]
+async fn a_node_that_comes_back_hands_over_what_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let there = There::default();
+    let (spool, left) = files(
+        dir.path(),
+        5,
+        &[
+            taken(vec![of(1, 1, 90)], 100),
+            taken(vec![of(1, 2, 190)], 200),
+        ],
+    );
+    let mut shipper = shipper(&there);
+    shipper.ship(&left[0]).await;
+    assert!(gone(&there, NOW).1);
+    shipper.ship(&left[1]).await;
+    shipper.ship(&spool.end().unwrap()).await;
+    let numbers: Vec<u64> = there
+        .records(tenant(1))
+        .iter()
+        .map(|r| r.sequence)
+        .collect();
+    assert_eq!(numbers, [1, 2]);
+    // And is gone again, with nothing more missing.
+    assert!(gone(&there, NOW).1);
+    assert_eq!(gaps(&there), [(100, NOW)]);
+}
+
+/// The clock was ahead, and was set back while the group was away. What comes later has a later
+/// time, and nothing is outside of what the node's records are complete to.
+#[tokio::test]
+async fn times_go_on_after_a_clock_was_set_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let there = There::default();
+    let first = taken(vec![of(1, 1, 150), of(1, 2, 120)], 125);
+    let second = taken(vec![of(1, 3, 126)], 130);
+    let (_spool, files) = files(dir.path(), 100, &[first, second]);
+    let mut shipper = shipper(&there);
+    for file in &files {
+        assert!(shipper.ship(file).await);
+    }
+    let times = there.records(tenant(1)).into_iter().map(|r| r.at_ms);
+    assert_eq!(times.collect::<Vec<_>>(), [150, 150, 150]);
+    assert_eq!(there.position().complete_to_ms, 150);
 }

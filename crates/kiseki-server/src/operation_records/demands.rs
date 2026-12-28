@@ -5,34 +5,40 @@ use std::sync::Arc;
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_gateway::recording::{Demand, Demands};
 
-use crate::cluster_control::OpenRaftControlStore;
+use crate::cluster_control::current::{Current, MAX_AGE};
 
-/// By this node's copy of the control plane. A server of one node has none, and no tags.
-pub struct ByTheControlPlane(pub Option<Arc<OpenRaftControlStore>>);
+/// By this node's copy of the control plane, which is as recent as the one that the rights are
+/// judged by. While it may be older, everything is recorded, and first. A server of one node
+/// has none, and no tags.
+pub struct ByTheControlPlane(pub Option<Arc<Current>>);
 
 #[async_trait::async_trait]
 impl Demands for ByTheControlPlane {
     async fn of(&self, tenant: OrgId) -> Demand {
-        let Self(Some(store)) = self else {
+        let Self(Some(copy)) = self else {
             return Demand::default();
         };
-        Demand {
-            // Nobody can put a tenant in backpressure mode yet.
-            first: false,
-            reads: store.state().tenant_has_hipaa(tenant).await,
-        }
+        // Before the request is judged: that may bring the copy up to date, and let it through.
+        let Ok(state) = copy.recent(MAX_AGE).await else {
+            return Demand {
+                first: true,
+                reads: true,
+            };
+        };
+        let (first, reads) = state.records_wanted(tenant).await;
+        Demand { first, reads }
     }
 
     async fn reads_in(&self, tenant: OrgId, namespace: NamespaceId) -> bool {
-        let Self(Some(store)) = self else {
+        let Self(Some(copy)) = self else {
             return false;
         };
+        let Ok(state) = copy.recent(MAX_AGE).await else {
+            return true;
+        };
         // A namespace that this copy has not heard of is held to the strictest.
-        store
-            .state()
-            .staleness_terms(namespace, tenant)
-            .await
-            .has_hipaa
+        state.staleness_terms(namespace, tenant).await.has_hipaa
+            || state.reads_are_recorded_in(namespace).await
     }
 }
 
@@ -45,6 +51,7 @@ mod tests {
 
     use super::*;
     use crate::cluster_control::commands::{ControlCommand, NamespaceFidelity};
+    use crate::cluster_control::OpenRaftControlStore;
 
     const fn tenant(n: u128) -> OrgId {
         OrgId(Uuid::from_u128(n))
@@ -86,7 +93,7 @@ mod tests {
         ] {
             store.submit(command).await.expect("carried out");
         }
-        let demands = ByTheControlPlane(Some(Arc::new(store)));
+        let demands = ByTheControlPlane(Some(Current::watch(Arc::new(store))));
         assert!(demands.of(tenant(7)).await.reads);
         assert!(!demands.of(tenant(8)).await.reads);
         let reads = [(7, 1, true), (8, 2, true), (8, 3, false), (8, 4, true)];

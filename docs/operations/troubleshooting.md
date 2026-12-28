@@ -406,6 +406,20 @@ kiseki-admin audit query --type key-destruction --limit 5
 `kiseki_crypto_shred_total` stays at 0 and no `security` events are
 produced.
 
+### Records of operations do not get to the audit log
+
+Each node hands the records of what was done with data over to the audit log every ten seconds. Alert if
+`time() - kiseki_audit_records_taken_timestamp_seconds` of a node is more than a minute: the node cannot reach the audit
+group, or cannot store the segments. The records stay in `audit-spool` below `KISEKI_DATA_DIR` until it can, and none is lost. Do
+not delete that directory: what is in it is nowhere else. A file there that ends in `.aside` was not handed over (the data
+directory was put back from a copy, or the file could not be read), and does not count for the metric. The metric is 0 at a server
+without `KISEKI_DATA_DIR`, which keeps no records.
+
+`kiseki_audit_operations_refused_total` counts operations of tenants that have `operation-records first on`. They are refused with
+503 (or `UNAVAILABLE`, or a delay over NFS) while the audit log cannot take their records.
+
+If a node is lost for good, take it out of the cluster. A minute later the audit log says of it which time is missing.
+
 ---
 
 ## Gateway issues

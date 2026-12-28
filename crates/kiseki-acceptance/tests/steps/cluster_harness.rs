@@ -634,6 +634,41 @@ impl ClusterHarness {
         Ok(())
     }
 
+    fn signal(&self, id: u64, signal: i32) {
+        let pid = i32::try_from(self.nodes[&id].process.id()).expect("a pid");
+        // SAFETY: `kill` takes no pointers, and the child is not reaped yet, so the pid is its.
+        let sent = unsafe { libc::kill(pid, signal) };
+        assert_eq!(sent, 0, "node-{id} is gone");
+    }
+
+    /// Tell node `id` to stop, as an operator does, and wait until it has.
+    pub async fn stop_node(&mut self, id: u64) -> Result<(), String> {
+        self.signal(id, libc::SIGTERM);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let node = self.nodes.get_mut(&id).expect("a node");
+        while node
+            .process
+            .try_wait()
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            if tokio::time::Instant::now() > deadline {
+                return Err(format!("node-{id} did not stop within 40 s"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    /// Node `id` does nothing any more, and keeps its connections, until [`Self::thaw`].
+    pub fn freeze(&self, id: u64) {
+        self.signal(id, libc::SIGSTOP);
+    }
+
+    pub fn thaw(&self, id: u64) {
+        self.signal(id, libc::SIGCONT);
+    }
+
     /// Respawn a previously-killed node with the same node_id, ports,
     /// and data dir. The new child rejoins via the existing peer config.
     pub async fn restart_node(&mut self, id: u64) -> Result<(), String> {

@@ -1,0 +1,15 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -115,10 +115,11 @@
+     mut parts: mpsc::Receiver<Part>,
+     to: mpsc::Sender<pb::OperationRecordsPart>,
+ ) -> Result<(), Status> {
++    let kept = keys.tenant(tenant).await;
+     while let Some(part) = parts.recv().await {
+         // For each part: nothing is opened with a key for longer than the cache keeps it
+         // (`I-K15`), however long the reading takes.
+-        let keys = match keys.tenant(tenant).await {
++        let keys = match kept.clone() {
+             Ok(keys) => Some(keys),
+             // The records outlive the keys, and who it was does not (`I-Acc8`).
+             Err(DeltaCodecError::TenantShredded) => None,

@@ -19,7 +19,7 @@ use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::rights::{Requester, Whose};
 
-use crate::tenant_key_cache::TenantKeyCache;
+use crate::tenant_key_cache::{TenantKeyCache, TenantKeyMaterial};
 
 /// So long a request waits for the audit log in backpressure mode.
 const WITHIN: Duration = Duration::from_secs(10);
@@ -133,6 +133,13 @@ impl std::fmt::Debug for Edge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Edge({:?})", self.surface)
     }
+}
+
+/// The issuer and the subject of whoever is in a record's `identity`. `None`: `keys` do not
+/// open it.
+#[must_use]
+pub fn opened(keys: &TenantKeyMaterial, identity: &str) -> Option<(String, String)> {
+    serde_json::from_slice(&keys.open_identity(identity)?).ok()
 }
 
 impl Edge {

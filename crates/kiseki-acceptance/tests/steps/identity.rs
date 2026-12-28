@@ -35,6 +35,8 @@ use crate::KisekiWorld;
 mod kerberos;
 mod nfs;
 mod objects;
+mod records;
+pub(super) use records::gaps_in_the_audit_log;
 
 const COUNTS: Duration = Duration::from_secs(60);
 
@@ -193,6 +195,8 @@ pub struct People {
     s3: Vec<S3Session>,
     /// The bucket's list before Alice did anything to it.
     before: serde_json::Value,
+    /// What clients have asked for, for the audit log to show.
+    asked: records::Clients,
 }
 
 impl People {

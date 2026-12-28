@@ -283,7 +283,10 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
         Reach::Majority
             if matches!(
                 op,
-                "CreateNamespace" | "CreateOrganization" | "SetReadStaleness"
+                "CreateNamespace"
+                    | "CreateOrganization"
+                    | "SetReadStaleness"
+                    | "SetOperationRecords"
             ) =>
         {
             ("not confirmed", "Retry")

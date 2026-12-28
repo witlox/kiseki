@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/operation_records/demands.rs b/crates/kiseki-server/src/operation_records/demands.rs
+index a63a928f..ed151c10 100644
+--- a/crates/kiseki-server/src/operation_records/demands.rs
++++ b/crates/kiseki-server/src/operation_records/demands.rs
+@@ -38,7 +38,6 @@ impl Demands for ByTheControlPlane {
+         };
+         // A namespace that this copy has not heard of is held to the strictest.
+         state.staleness_terms(namespace, tenant).await.has_hipaa
+-            || state.reads_are_recorded_in(namespace).await
+     }
+ }
+ 

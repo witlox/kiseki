@@ -1,6 +1,7 @@
 //! The node's task that writes records to its [`Spool`], and tells the audit group.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,6 +52,8 @@ impl Default for Pace {
 pub struct Writer {
     /// Where requests leave their records.
     pub recorder: Arc<Recorder>,
+    /// When the audit log last took a file of this node, or the node started.
+    pub taken_ms: Arc<AtomicU64>,
     stop: watch::Sender<bool>,
     done: JoinHandle<()>,
 }
@@ -79,7 +82,8 @@ impl Writer {
         }
         let telling = tokio::spawn(tell(group.clone(), (node, start.spool), begun));
         let shipper = Shipper::new(node, group, objects, now_ms);
-        let mut shipping = tokio::spawn(ship(shipper, files));
+        let taken_ms = Arc::new(AtomicU64::new(now_ms()));
+        let mut shipping = tokio::spawn(ship(shipper, files, (taken_ms.clone(), now_ms)));
         let writing = Writing {
             recorder: recorder.clone(),
             pace,
@@ -97,6 +101,7 @@ impl Writer {
         });
         Ok(Self {
             recorder,
+            taken_ms,
             stop,
             done,
         })
@@ -113,9 +118,12 @@ impl Writer {
 async fn ship<G: Group, O: Objects>(
     mut shipper: Shipper<G, O>,
     mut files: mpsc::UnboundedReceiver<Closed>,
+    (taken_ms, now_ms): (Arc<AtomicU64>, fn() -> u64),
 ) {
     while let Some(file) = files.recv().await {
-        shipper.ship(&file).await;
+        if shipper.ship(&file).await {
+            taken_ms.store(now_ms(), Ordering::Relaxed);
+        }
     }
 }
 

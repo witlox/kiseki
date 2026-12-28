@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -342,7 +342,6 @@
+             }
+             self.begun.insert(tenant, has + size);
+             let node = self.nodes.entry(node.0).or_default();
+-            node.gone = false;
+             node.begun += size;
+             let there = &mut node.tenants.entry(tenant).or_default().begun;
+             there.extend(records.into_iter().map(|(n, r)| ((spool, n), r.clone())));

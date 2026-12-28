@@ -199,6 +199,14 @@ pub enum ControlAuditAction {
         /// (`I-Acc8`).
         by: Option<String>,
     },
+    /// `SetOperationRecords` (a policy change: which records are kept of what is done
+    /// with the tenant's data; `I-NG7`).
+    ChangeOperationRecords {
+        /// The tenant whose records they are.
+        tenant: OrgId,
+        /// The switch.
+        change: crate::operation_records::RecordsChange,
+    },
     /// `ChangeIdentityProviders` (a policy change: whose word counts for who somebody
     /// is; ADR-059 D10). Never which provider.
     ChangeProviders {

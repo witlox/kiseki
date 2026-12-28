@@ -14,11 +14,11 @@ use crate::KisekiWorld;
 
 /// Somebody who asks one node over one of the two bindings.
 #[derive(Clone, Copy)]
-struct By<'a> {
-    w: &'a KisekiWorld,
-    node: u64,
-    over_grpc: bool,
-    who: Client<'a>,
+pub(super) struct By<'a> {
+    pub(super) w: &'a KisekiWorld,
+    pub(super) node: u64,
+    pub(super) over_grpc: bool,
+    pub(super) who: Client<'a>,
 }
 
 /// Ask that by the client's binding: `$verb` is the RPC and the frame's name of it.
@@ -60,7 +60,7 @@ impl By<'_> {
         Some(ns_id(NamespaceId(id)))
     }
 
-    async fn puts(self, name: &str, data: &[u8]) -> Result<(), Told> {
+    pub(super) async fn puts(self, name: &str, data: &[u8]) -> Result<(), Told> {
         let put = np::PutObjectRequest {
             control: self.control(),
             namespace_id: self.bucket(),
@@ -77,7 +77,7 @@ impl By<'_> {
         told.map(drop)
     }
 
-    async fn gets(self, name: &str) -> Result<Vec<u8>, Told> {
+    pub(super) async fn gets(self, name: &str) -> Result<Vec<u8>, Told> {
         let get = np::GetObjectRequest {
             control: self.control(),
             namespace_id: self.bucket(),

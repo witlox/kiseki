@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1290,7 +1290,7 @@
+         RecordsSettings {
+             first: switches.first(tenant),
+             reads: switches.reads(tenant),
+-            reads_in: switches.namespaces().filter(own).collect(),
++            reads_in: switches.namespaces().collect(),
+             hipaa: inner.has_hipaa(tenant),
+         }
+     }

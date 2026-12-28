@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/operation_records.rs
++++ b/crates/kiseki-server/src/cluster_control/operation_records.rs
+@@ -36,7 +36,6 @@
+         if on {
+             all.insert(id);
+         } else {
+-            all.remove(&id);
+         }
+     }
+ 

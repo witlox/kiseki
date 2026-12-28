@@ -14,6 +14,7 @@ use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, Wall
 use kiseki_control::control_audit::{
     AuditPhase, ControlAuditAction, ControlAuditRecorder, FileRightsChange, ProviderChange,
 };
+use kiseki_control::operation_records::RecordsChange;
 use kiseki_control::retention::DurableHoldScope;
 
 /// Records control-plane actions in the cluster audit log through its
@@ -305,6 +306,29 @@ pub(crate) fn describe(
                 outcome
             ],
         ),
+        ControlAuditAction::ChangeOperationRecords { tenant, change } => {
+            let (which, on) = match change {
+                RecordsChange::First(on) => ("nothing is done without a record", on),
+                RecordsChange::Reads(on) | RecordsChange::ReadsIn(_, on) => {
+                    ("reads are recorded", on)
+                }
+            };
+            let on = if *on { ", on" } else { ", off" };
+            let text = if let RecordsChange::ReadsIn(namespace, _) = change {
+                audit_text![
+                    "SetOperationRecords, ",
+                    which,
+                    " in namespace ",
+                    namespace,
+                    on,
+                    ": ",
+                    outcome
+                ]
+            } else {
+                audit_text!["SetOperationRecords, ", which, on, ": ", outcome]
+            };
+            (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
         ControlAuditAction::ChangeProviders { tenant, what } => (
             AuditEventType::PolicyChange,
             Some(*tenant),
@@ -975,6 +999,34 @@ mod tests {
                 AuditEventType::PolicyChange,
                 Some(t),
                 "SetTenantRights: applied",
+            ),
+            (
+                ControlAuditAction::ChangeOperationRecords {
+                    tenant: t,
+                    change: RecordsChange::First(false),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetOperationRecords, nothing is done without a record, off: applied",
+            ),
+            (
+                ControlAuditAction::ChangeOperationRecords {
+                    tenant: t,
+                    change: RecordsChange::Reads(true),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetOperationRecords, reads are recorded, on: applied",
+            ),
+            (
+                ControlAuditAction::ChangeOperationRecords {
+                    tenant: t,
+                    change: RecordsChange::ReadsIn(NamespaceId(uuid::Uuid::from_u128(8)), true),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetOperationRecords, reads are recorded in namespace \
+                 00000000-0000-0000-0000-000000000008, on: applied",
             ),
             (
                 ControlAuditAction::ChangePolicy {

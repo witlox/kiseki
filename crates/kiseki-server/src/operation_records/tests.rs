@@ -129,7 +129,7 @@ fn tenant() -> OrgId {
     OrgId(uuid::Uuid::from_u128(1))
 }
 
-fn begun(sequence: u64) -> Record {
+pub fn begun(sequence: u64) -> Record {
     Record {
         sequence,
         at_ms: 5,
@@ -157,7 +157,7 @@ fn start(count: u64) -> Start {
     }
 }
 
-fn file(node: u64, number: u64) -> HandOver {
+pub fn file(node: u64, number: u64) -> HandOver {
     let start = start(1);
     let at = |number| FileId { start, number };
     HandOver {

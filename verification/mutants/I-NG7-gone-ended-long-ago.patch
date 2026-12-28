@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -519,7 +519,7 @@
+     now_ms: u64,
+ ) -> (Gone, Vec<(CompositionId, Vec<u8>)>) {
+     let floor = remains.complete_to_ms;
+-    let ended = remains.ended && floor.saturating_add(SEEN_LATE_MS) >= out_ms;
++    let ended = remains.ended;
+     let at_ms = now_ms.max(floor);
+     let mut packing = Packing::new(node, (floor, at_ms));
+     let left = packing.begun(remains.begun.iter());

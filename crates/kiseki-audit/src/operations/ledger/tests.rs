@@ -338,3 +338,65 @@ fn a_segment_frees_nothing_of_another_spool() {
         .unwrap();
     assert_eq!(ledger.of(tenant(1))[0].begun, [of(1, 3)]);
 }
+
+fn gone(ledger: &Ledger, node: NodeId) -> Gone {
+    super::super::ship::close(node, &ledger.remains(node).unwrap(), 500, 500).0
+}
+
+/// It may have handed over what the gap would say is lost.
+#[test]
+fn a_node_that_was_heard_of_meanwhile_is_not_gone() {
+    let mut ledger = Ledger::default();
+    ledger.hand_over(&handed(1, vec![])).unwrap();
+    let old = gone(&ledger, NODE);
+    ledger.hand_over(&handed(2, vec![])).unwrap();
+    let before = ledger.clone();
+    assert!(!ledger.gone(&old));
+    assert_eq!(ledger, before);
+    let old = gone(&ledger, NODE);
+    ledger.begun(NODE, SPOOL, &[of(1, 4)]);
+    let before = ledger.clone();
+    assert!(!ledger.gone(&old));
+    assert_eq!(ledger, before);
+    let now = gone(&ledger, NODE);
+    assert!(ledger.gone(&now));
+    // One that is on its way for so long is not lost either.
+    ledger.begun(NODE, SPOOL, &[of(1, 5)]);
+    assert_eq!(ledger.remains(NODE).unwrap().begun, [(SPOOL, of(1, 5))]);
+}
+
+#[test]
+fn a_node_that_is_gone_takes_no_room() {
+    let mut ledger = Ledger::default();
+    ledger.begun(NodeId(8), SPOOL, &[of(1, 1)]);
+    let before = ledger.begun.clone();
+    ledger.begun(NODE, SPOOL, &[of(1, 4), of(2, 4)]);
+    let now = gone(&ledger, NODE);
+    assert_eq!(now.left.len(), 2);
+    assert!(ledger.gone(&now));
+    assert_eq!(ledger.begun, before);
+    assert_eq!(ledger.nodes[&NODE.0].begun, 0);
+}
+
+/// It never reached the group.
+#[test]
+fn a_node_that_nobody_heard_of_leaves_a_gap() {
+    let mut ledger = Ledger::default();
+    let now = gone(&ledger, NODE);
+    assert!(ledger.gone(&now));
+    assert_eq!(ledger.of(tenant(1))[0].missing_ms, [(0, 500)]);
+    assert_eq!(ledger.remains(NODE), None);
+}
+
+/// Whoever reads the log is told of a node that never handed anything over: what was done there
+/// is not in it.
+#[test]
+fn a_node_that_never_said_anything_is_told_of() {
+    let mut ledger = Ledger::default();
+    ledger.hand_over(&handed(1, vec![])).unwrap();
+    let members = [1, NODE.0, 9];
+    let told = ledger.of_all(tenant(1), members);
+    let nodes = told.iter().map(|t| (t.node.0, t.complete_to_ms > 0));
+    let nodes: Vec<_> = nodes.collect();
+    assert_eq!(nodes, [(1, false), (NODE.0, true), (9, false)]);
+}

@@ -2,6 +2,7 @@
 
 pub mod authz;
 pub mod control_service;
+mod operation_records;
 pub mod providers;
 pub mod rights;
 

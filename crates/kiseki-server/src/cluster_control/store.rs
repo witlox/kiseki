@@ -1232,6 +1232,8 @@ impl OpenRaftControlStore {
             // The drain driver asks the state machine at every tick.
             | ControlCommand::ProposeForcedRemoval { .. }
             | ControlCommand::AnswerForcedRemoval { .. }
+            // Every edge asks the state machine at every request (I-NG7).
+            | ControlCommand::SetOperationRecords { .. }
             // The gateway asks the state machine at every read (I-K9).
             | ControlCommand::RecordTenantTags { .. }
             | ControlCommand::SetReadStaleness { .. } => {}

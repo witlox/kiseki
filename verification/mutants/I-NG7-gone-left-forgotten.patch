@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -292,7 +292,7 @@
+         node.gone = true;
+         node.complete_to_ms = node.complete_to_ms.max(gone.at_ms);
+         node.missing_ms.extend(gone.missing_ms);
+-        for stored in &gone.left {
++        for stored in gone.left.iter().skip(1) {
+             let tenant = node.tenants.entry(stored.tenant.0).or_default();
+             tenant.segments.push(*stored);
+         }

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/recording.rs b/crates/kiseki-gateway/src/recording.rs
+index cf3825a8..73d112c6 100644
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -174,7 +174,7 @@ impl Edge {
+             return Ok(act.await);
+         }
+         let demand = self.demands.of(asked.who.tenant()).await;
+-        let always = demand.first || demand.reads || !asked.operation.is_read();
++        let always = demand.first || demand.reads && asked.operation.is_read();
+         let need = if demand.first {
+             Need::First
+         } else {

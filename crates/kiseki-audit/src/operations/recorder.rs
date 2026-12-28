@@ -12,6 +12,7 @@
 //! room, and what cannot be kept is counted as [`Lost`], which becomes a gap record.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
@@ -166,6 +167,7 @@ pub struct Recorder {
     room: usize,
     first_sequence: u64,
     now_ms: Box<dyn Fn() -> u64 + Send + Sync>,
+    refused: AtomicU64,
     wake: Notify,
     filled: Notify,
 }
@@ -196,6 +198,7 @@ impl Recorder {
             room,
             first_sequence: first_sequence(incarnation),
             now_ms: Box::new(now_ms),
+            refused: AtomicU64::new(0),
             wake: Notify::new(),
             filled: Notify::new(),
         })
@@ -209,6 +212,25 @@ impl Recorder {
     /// Only for [`Need::First`]: there is no room, or the audit log did not take the record
     /// `within` that time.
     pub async fn place(
+        self: &Arc<Self>,
+        request: Request,
+        need: Need,
+        within: std::time::Duration,
+    ) -> Result<Place, Refused> {
+        let place = self.place_or_refuse(request, need, within).await;
+        if place.is_err() {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        place
+    }
+
+    /// So many requests were refused because there could be no record of them. No record
+    /// says so either.
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    async fn place_or_refuse(
         self: &Arc<Self>,
         request: Request,
         need: Need,

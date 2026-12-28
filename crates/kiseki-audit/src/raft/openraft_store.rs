@@ -516,6 +516,19 @@ impl OpenRaftAuditStore {
                     move |ledger: &Ledger| Reply::Mergeable(ledger.mergeable(node, &without));
                 self.operations(look).await
             }
+            Ask::Of(tenant) => {
+                let now = self
+                    .raft
+                    .metrics()
+                    .borrow_watched()
+                    .membership_config
+                    .clone();
+                let look = move |ledger: &Ledger| {
+                    let members = now.membership().nodes().map(|(id, _)| *id);
+                    Reply::Of(ledger.of_all(tenant, members))
+                };
+                self.operations(look).await
+            }
         }
     }
 

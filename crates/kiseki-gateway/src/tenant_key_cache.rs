@@ -234,6 +234,14 @@ impl TenantKeyMaterial {
         Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sealed))
     }
 
+    /// Who is in what [`Self::seal_identity`] gave. `None`: it was not sealed with these keys.
+    #[must_use]
+    pub fn open_identity(&self, sealed: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        use base64::Engine as _;
+        let sealed = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sealed);
+        kiseki_crypto::audit_identity::open_identity(self.root(), &sealed.ok()?).ok()
+    }
+
     /// Whether every key here was locked in memory (D26c's condition).
     #[must_use]
     pub fn mlocked(&self) -> bool {
