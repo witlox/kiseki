@@ -1,28 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index f9911d87..dc0e2606 100644
---- a/crates/kiseki-gateway/src/mem_gateway.rs
-+++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1438,8 +1438,8 @@ impl InMemoryGateway {
-             .namespace(namespace_id)
-             .filter(|ns| same_tenant(ns.tenant_id, who.tenant()))
-             .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
--        self.rights_to_store(who, namespace_id, name, NameCondition::Any)
--            .await?;
-+        self.may_store(who, namespace_id, name, NameCondition::Any)
-+            .await?; // MUTANT
-         let id = self
-             .compositions
-             .start_upload(who, namespace_id, name)
-diff --git a/crates/kiseki-gateway/src/mem_gateway/changes.rs b/crates/kiseki-gateway/src/mem_gateway/changes.rs
-index 66ffa0b4..20b043c5 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
-@@ -279,7 +279,7 @@ impl InMemoryGateway {
-     }
- 
-     /// The same, for a caller that has met the barrier.
--    async fn may_store(
-+    pub(super) async fn may_store(
-         &self,
-         who: &Requester,
+@@ -301,8 +301,6 @@
          namespace: NamespaceId,
+         name: &str,
+     ) -> Result<(), GatewayError> {
+-        self.await_rights_barrier(who.tenant(), namespace, name)
+-            .await?;
+         let any = (Wants::Store, NameCondition::Any);
+         self.may_store(who, namespace, name, any).await.map(|_| ())
+     }

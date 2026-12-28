@@ -1,11 +1,11 @@
 --- a/crates/kiseki-client/src/file_rights.rs
 +++ b/crates/kiseki-client/src/file_rights.rs
-@@ -258,7 +258,7 @@
-                             open.push((path, node, list));
-                         }
-                     }
--                    Err(e) => failed.push(e),
-+                    Err(_) => {}
-                 }
+@@ -74,7 +74,7 @@
+             Ok(true) => self.changed += 1,
+             Ok(false) => self.same += 1,
+             Err(e) => {
+-                self.failed.push(e);
++                drop(e);
+                 return false;
              }
          }

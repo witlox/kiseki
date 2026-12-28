@@ -311,9 +311,9 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Description** | Control Plane service is down |
 | **Blast radius** | No new tenants, namespaces, policy changes, or placement decisions |
 | **Detection** | Health check, API unavailability |
-| **Degradation** | Data path continues with cached config. Quota enforcement approximate. Federation config sync stalls. |
+| **Degradation** | Reads continue with cached config for a few seconds, and what makes something is refused at once (see F-O8). Quota enforcement approximate. Federation config sync stalls. |
 | **Recovery** | Restore Control Plane. Reconcile quota drift. Resume federation sync. |
-| **Severity** | **P1** (management outage, data path continues) |
+| **Severity** | **P1** (management outage; the data path stops within seconds, as in F-O8) |
 
 ### F-O2: Shard split failure during high write load
 
@@ -386,11 +386,11 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | Field | Value |
 |---|---|
 | **Description** | The control plane's Raft group (which stores namespace shard maps, node records, and drain progress) loses quorum. All topology mutations are blocked: no namespace creation, no shard split/merge map updates, no drain initiation/completion, no `GetNamespaceShardMap` responses. |
-| **Blast radius** | Topology management only. Data-path reads and writes continue unaffected — data shards have their own Raft groups. Gateways and clients serve traffic using cached shard maps. |
+| **Blast radius** | Topology management, and with it whatever makes something: a new object takes on the rights that its namespace hands down, for good, so a node asks the control plane for them first (ADR-059 D7, 2026-12-28; `mkdir`, creates over POSIX and conditional PUTs had to before). Every PUT is refused with 503, an overwrite too. Reads continue for as long as the namespace lets a node answer without asking (I-CS2: 5 s unless it is set otherwise), then they are refused with 503 too: a node could be cut off alone, and would answer from what is long gone. Until 2026-12-28 this row said that the data path is unaffected, which I-CS2 had ended before. Data shards have their own Raft groups and lose nothing. |
 | **Detection** | Control plane health check. `GetNamespaceShardMap` RPCs time out; drain progress stalls; `CreateNamespace` returns error. |
-| **Degradation** | Data path unaffected. Topology mutations queued until quorum restored. Splits that fire during the outage cannot update the shard map — new Raft groups are not committed. In-progress drains stall (no voter replacements committed). Namespace creations fail. |
+| **Degradation** | As above; an election that takes longer than a request waits (1 s) is felt as 503, which clients try again. Topology mutations queued until quorum restored. Splits that fire during the outage cannot update the shard map — new Raft groups are not committed. In-progress drains stall (no voter replacements committed). Namespace creations fail. |
 | **Recovery** | Restore control plane Raft quorum. Queued mutations resume. No data loss. Production clusters should size the control plane Raft group at 5 voters (not 3) to survive 2 simultaneous failures. |
-| **Severity** | **P2** (topology management blocked; data path unaffected) |
+| **Severity** | **P1** (topology management blocked; no PUTs, and after seconds no reads; nothing is lost) |
 
 ### F-O9: A merge that cannot begin, or is stopped half way (ADR-034 §2a)
 
@@ -779,8 +779,8 @@ F-Acc1 is built (ADR-059 step 4), the others are specified and not built.
 | Severity | Count | Examples |
 |---|---|---|
 | P0 | 2 | System key manager loss, system master key compromise (F-NG11 replay attack: P0 *if mTLS bypass exists*; design-resistant, see A-NG19) |
-| P1 | 8 | Tenant KMS loss, log corruption, key compromise, algo deprecation, control plane down, network partition (wide), crypto-shred with cached plaintext (F-CC3) |
-| P2 | 15 | Shard quorum loss, compaction storm, stale view, federation peer down, chunk loss, crypto-shred window, network partition (narrow), advisory outage, advisory audit storm, control plane quorum loss (F-O8), DEK fetch failure (F-NG5), native heartbeat starvation if observed (F-NG7), **RDMA QP-cleanup leak under churn (F-NG15)** |
+| P1 | 9 | Tenant KMS loss, log corruption, key compromise, algo deprecation, control plane down, control plane quorum loss (F-O8), network partition (wide), crypto-shred with cached plaintext (F-CC3) |
+| P2 | 14 | Shard quorum loss, compaction storm, stale view, federation peer down, chunk loss, crypto-shred window, network partition (narrow), advisory outage, advisory audit storm, DEK fetch failure (F-NG5), native heartbeat starvation if observed (F-NG7), **RDMA QP-cleanup leak under churn (F-NG15)** |
 | P3 | 27 | Gateway crash, client crash, device failure, split latency, replay attack (S3 layer), bitmap corruption, extent leak, cache crash plaintext (F-CC1), L2 NVMe corruption (F-CC2), staging NVMe exhaustion (F-CC4), drain interrupted (F-O4), drain refused (F-O5), merge/split race (F-O6), node-add mid-operation (F-O7), merge convergence timeout (F-O9), native cert/payload mismatch (F-NG1), native stream interrupted (F-NG2), native leader-change mid-stream (F-NG3), native lease holder crash (F-NG4), native heartbeat starvation steady-state (F-NG7), native cert revocation mid-stream (F-NG8), native clock skew (F-NG9), native proxy mid-fail (F-NG10), native multi-chunk PUT partial failure (F-NG12), **native binding-probe failure (F-NG14)** |
 
 P2-if-regressed: F-NG13 (TrustedCompute multi-chunk latency cliff — captured for future audit; resolved-design avoids it via `BatchFetchDek`).

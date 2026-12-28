@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/file_rights.rs
++++ b/crates/kiseki-client/src/file_rights.rs
+@@ -336,7 +336,7 @@
+         if !directory(top) {
+             return Err(format!("{}: not a directory", plain(path)));
+         }
+-        let top_path = in_plain_form(path);
++        let top_path = path.trim_matches('/').to_owned();
+         let below = if top_path.is_empty() {
+             String::new()
+         } else {

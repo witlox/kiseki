@@ -350,14 +350,7 @@ impl InMemoryGateway {
 
     /// A shard was split or merged, and this node's map does not say so.
     async fn await_new_map(&self, deadline: std::time::Instant) -> Result<(), GatewayError> {
-        let control = self
-            .control_read
-            .read()
-            .lock_or_die("mem_gateway.control_read")
-            .clone();
-        if let Some(control) = control {
-            self.confirm_control_now(control.as_ref(), deadline).await?;
-        }
+        self.await_control_of_now(deadline).await?;
         // The map follows the log: the shard knows before the control plane does.
         self.pause_before_again(deadline).await.map_err(|_| {
             let why = "this node does not know yet which shard has the name";

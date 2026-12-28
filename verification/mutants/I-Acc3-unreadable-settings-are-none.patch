@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-server/src/cluster_control/rights.rs b/crates/kiseki-server/src/cluster_control/rights.rs
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -132,7 +132,7 @@
-             .await
-             .map_err(|_| RightsUnavailable)?;
+@@ -220,7 +220,7 @@
+         let state = self.copy.recent(MAX_AGE).await;
+         let state = state.map_err(|_| RightsUnavailable)?;
          let settings = self.settings(&state, tenant).await;
 -        let settings = settings.map_err(|e| unavailable(tenant, None, e))?;
 +        let settings = settings.map_err(|e| unavailable(tenant, None, e)).ok().flatten();

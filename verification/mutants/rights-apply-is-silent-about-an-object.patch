@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/file_rights.rs
++++ b/crates/kiseki-client/src/file_rights.rs
+@@ -417,7 +417,7 @@
+                 }
+             };
+             for (path, node) in objects {
+-                done.note(self.inherit(&path, &node, &above).await);
++                let _ = self.inherit(&path, &node, &above).await;
+             }
+         }
+     }

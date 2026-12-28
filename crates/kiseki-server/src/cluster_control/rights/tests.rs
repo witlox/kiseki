@@ -367,6 +367,21 @@ async fn a_node_that_is_cut_off_knows_no_rights() {
     assert_eq!(kept.new_namespace(&who).await, Err(RightsUnavailable));
 }
 
+/// A namespace keeps the list that it is made with, so a copy that counts for reading for a
+/// minute more is not enough to make one by.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_namespace_is_made_by_an_old_copy() {
+    let admin = admin(&Arc::default(), Some(TENANT)).await;
+    let (kept, who) = (&admin.kept, Requester::unidentified(TENANT));
+    let asked = kept.namespace(TENANT, bootstrap_namespace(), MAX_AGE).await;
+    assert!(asked.is_ok(), "{asked:?}");
+    let store = &admin.store;
+    store.raft().shutdown().await.expect("shut down");
+    let asked = kept.namespace(TENANT, bootstrap_namespace(), MAX_AGE).await;
+    assert!(asked.is_ok(), "{asked:?}");
+    assert_eq!(kept.new_namespace(&who).await, Err(RightsUnavailable));
+}
+
 /// I-K15: without its key there is nothing to be read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shredded_tenant_has_no_rights() {

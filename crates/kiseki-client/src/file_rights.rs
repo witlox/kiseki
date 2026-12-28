@@ -1,6 +1,8 @@
 //! `kiseki-client rights`: the rights list, owner and group of a file or a directory
 //! (ADR-059 D5), by its path in the bucket and without a mount.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::view::{group, mode, owner};
 use kiseki_common::rights::{entry_fault, made_by, Entry, Identity, Right, Who};
@@ -45,6 +47,52 @@ struct Found {
 
 fn directory(node: &np::Node) -> bool {
     matches!(node.kind(), np::NodeKind::Directory | np::NodeKind::Root)
+}
+
+/// A path as directories lead to it: one slash between two names, and none around them.
+fn in_plain_form(path: &str) -> String {
+    let names: Vec<_> = path.split('/').filter(|name| !name.is_empty()).collect();
+    names.join("/")
+}
+
+/// What became of an `apply`.
+#[derive(Default)]
+struct Applied {
+    changed: usize,
+    same: usize,
+    failed: Vec<String>,
+    /// Those that were gone through. `None`: it could not be changed, or not be read.
+    directories: HashMap<String, Option<np::Node>>,
+    /// The files that directories showed.
+    files: HashSet<String>,
+}
+
+impl Applied {
+    /// Count one, and say whether it has its list.
+    fn note(&mut self, one: Result<bool, String>) -> bool {
+        match one {
+            Ok(true) => self.changed += 1,
+            Ok(false) => self.same += 1,
+            Err(e) => {
+                self.failed.push(e);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn told(self) -> Result<String, String> {
+        let (changed, same) = (self.changed, self.same);
+        let done = format!("{changed} changed, {same} had it already\n");
+        if self.failed.is_empty() {
+            return Ok(done);
+        }
+        let n = self.failed.len();
+        Err(format!(
+            "{}\n{n} not changed, nor what is below them; {done}",
+            self.failed.join("\n")
+        ))
+    }
 }
 
 /// A path without anything that a terminal would obey.
@@ -135,25 +183,74 @@ impl FileRights {
         }
     }
 
+    /// What is at `path`: an object with exactly this name, or what the directories in it
+    /// lead to.
     async fn at(&self, path: &str) -> Result<np::Node, String> {
+        let way = in_plain_form(path);
+        if way != path {
+            match self.look(None, path).await {
+                Err(libc::ENOENT) => {}
+                found => return found.map_err(|e| why(path, e)),
+            }
+        }
         let mut node = np::Node {
             kind: np::NodeKind::Root.into(),
             id: Vec::new(),
         };
-        for name in path.split('/').filter(|name| !name.is_empty()) {
-            let (control, namespace_id) = self.remote.header();
-            let request = np::PathLookupRequest {
-                control,
-                namespace_id,
-                parent: Some(node),
-                name: name.to_owned(),
+        for name in way.split('/').filter(|name| !name.is_empty()) {
+            node = match self.look(Some(node), name).await {
+                Ok(found) => found,
+                // Over S3 nobody makes the directories in an object's name, and what is
+                // between two slashes need not be a file's name.
+                Err(libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG | libc::EINVAL) => {
+                    return self.look(None, &way).await.map_err(|e| why(path, e));
+                }
+                Err(e) => return Err(why(path, e)),
             };
-            let found = self.remote.ask("path_lookup", &request, &[]).await;
-            let (found, _): (np::PathLookupResponse, _) = found.map_err(|e| why(path, e))?;
-            let there = found.attr.and_then(|attr| attr.node);
-            node = there.ok_or_else(|| why(path, libc::EIO))?;
         }
         Ok(node)
+    }
+
+    /// What has the name `name` in `parent`, or without one the whole name `name`.
+    async fn look(&self, parent: Option<np::Node>, name: &str) -> Result<np::Node, i32> {
+        let (control, namespace_id) = self.remote.header();
+        let request = np::PathLookupRequest {
+            control,
+            namespace_id,
+            parent,
+            name: name.to_owned(),
+        };
+        let (found, _): (np::PathLookupResponse, _) =
+            self.remote.ask("path_lookup", &request, &[]).await?;
+        found.attr.and_then(|attr| attr.node).ok_or(libc::EIO)
+    }
+
+    /// Every file whose name begins with `prefix`, in directories or not.
+    async fn files(&self, prefix: &str) -> Result<Vec<(String, np::Node)>, i32> {
+        let (mut files, mut continuation) = (Vec::new(), Vec::new());
+        loop {
+            let (control, namespace_id) = self.remote.header();
+            let request = np::ListObjectsRequest {
+                control,
+                namespace_id,
+                prefix: prefix.to_owned(),
+                continuation,
+                ..Default::default()
+            };
+            let (part, _): (np::ListObjectsResponse, _) =
+                self.remote.ask("list_objects", &request, &[]).await?;
+            files.extend(part.objects.into_iter().map(|object| {
+                let node = np::Node {
+                    kind: np::NodeKind::File.into(),
+                    id: object.file,
+                };
+                (object.name, node)
+            }));
+            continuation = part.continuation;
+            if continuation.is_empty() {
+                return Ok(files);
+            }
+        }
     }
 
     async fn list(&self, path: &str, node: &np::Node) -> Result<Found, String> {
@@ -239,54 +336,95 @@ impl FileRights {
         if !directory(top) {
             return Err(format!("{}: not a directory", plain(path)));
         }
-        let above = self.list(path, top).await?.list;
-        let top_path = path.trim_matches('/').to_owned();
-        let mut open = vec![(top_path, top.clone(), above)];
-        let (mut changed, mut same, mut failed) = (0_usize, 0_usize, Vec::new());
-        while let Some((path, node, above)) = open.pop() {
-            let inside = match self.names(&node).await {
-                Ok(inside) => inside,
+        let top_path = in_plain_form(path);
+        let below = if top_path.is_empty() {
+            String::new()
+        } else {
+            format!("{top_path}/")
+        };
+        let mut done = Applied::default();
+        let mut open = vec![(top_path, top.clone())];
+        while let Some((path, node)) = open.pop() {
+            let found = async {
+                // As it is by now: this can take long, and somebody may have shut it.
+                let above = self.list(&path, &node).await?.list;
+                let inside = self.names(&node).await;
+                Ok::<_, String>((above, inside.map_err(|e| why(&path, e))?))
+            };
+            let (above, inside) = match found.await {
+                Ok(found) => found,
                 Err(e) => {
-                    failed.push(why(&path, e));
+                    done.failed.push(e);
+                    done.directories.insert(path, None);
                     continue;
                 }
             };
+            done.directories.insert(path.clone(), Some(node));
             for (name, node) in inside {
                 let path = if path.is_empty() {
                     name
                 } else {
                     format!("{path}/{name}")
                 };
-                match self.inherit(&path, &node, &above).await {
-                    Ok((list, new)) => {
-                        *(if new { &mut changed } else { &mut same }) += 1;
-                        if directory(&node) {
-                            open.push((path, node, list));
-                        }
-                    }
-                    Err(e) => failed.push(e),
+                let changed = done.note(self.inherit(&path, &node, &above).await);
+                if !directory(&node) {
+                    done.files.insert(path);
+                } else if changed {
+                    open.push((path, node));
+                } else {
+                    done.directories.insert(path, None);
                 }
             }
         }
-        let done = format!("{changed} changed, {same} had it already\n");
-        if failed.is_empty() {
-            return Ok(done);
-        }
-        let n = failed.len();
-        Err(format!(
-            "{}\n{n} not changed, nor what is below them; {done}",
-            failed.join("\n")
-        ))
+        self.apply_to_objects(&below, &mut done).await;
+        done.told()
     }
 
-    /// Give `node` what its owner would get in a directory with the list `above`: the list,
-    /// and whether it had another one.
-    async fn inherit(
-        &self,
-        path: &str,
-        node: &np::Node,
-        above: &[Entry],
-    ) -> Result<(Vec<Entry>, bool), String> {
+    /// An object that came over S3 can have directories in its name that nobody made: no
+    /// directory shows it. It inherits from the nearest one that there is.
+    async fn apply_to_objects(&self, below: &str, done: &mut Applied) {
+        let named = match self.files(below).await {
+            Ok(named) => named,
+            Err(e) => {
+                let what = format!("{below}: what is below directories that nobody made");
+                done.failed.push(why(&what, e));
+                return;
+            }
+        };
+        let mut by_directory = BTreeMap::<_, Vec<_>>::new();
+        for (path, node) in named {
+            if done.files.contains(&path) {
+                continue;
+            }
+            let nearest = {
+                let above = path.rmatch_indices('/').map(|(at, _)| &path[..at]);
+                let mut above = above.chain([""]);
+                let nearest = above.find(|dir| done.directories.contains_key(*dir));
+                nearest.map_or_else(String::new, str::to_owned)
+            };
+            by_directory.entry(nearest).or_default().push((path, node));
+        }
+        for (directory, objects) in by_directory {
+            // Of what is below one that could not be changed, that is said already.
+            let Some(Some(node)) = done.directories.get(&directory) else {
+                continue;
+            };
+            let above = match self.list(&directory, node).await {
+                Ok(found) => found.list,
+                Err(e) => {
+                    done.failed.push(e);
+                    continue;
+                }
+            };
+            for (path, node) in objects {
+                done.note(self.inherit(&path, &node, &above).await);
+            }
+        }
+    }
+
+    /// Give `node` what its owner would get in a directory with the list `above`, and say
+    /// whether it had another one.
+    async fn inherit(&self, path: &str, node: &np::Node, above: &[Entry]) -> Result<bool, String> {
         for _ in 0..TRIES {
             let found = self.list(path, node).await?;
             let maker = match owner(&found.list) {
@@ -299,14 +437,14 @@ impl FileRights {
             };
             let list = made_by(maker.as_ref(), above, directory(node));
             if list == found.list {
-                return Ok((list, false));
+                return Ok(false);
             }
             let to = np::FileRightsList {
-                list: Some(told_list(list.clone())),
+                list: Some(told_list(list)),
                 replaces: found.change,
             };
             match self.sent(node, To::List(to)).await {
-                Ok(Some(_)) => return Ok((list, true)),
+                Ok(Some(_)) => return Ok(true),
                 // The next look says what became of it.
                 Ok(None) | Err(libc::ESTALE) => {}
                 Err(e) => return Err(why(path, e)),

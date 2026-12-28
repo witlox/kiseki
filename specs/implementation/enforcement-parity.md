@@ -20867,3 +20867,39 @@ Seams that were followed and hold: one identity for token, S3 key, certificate a
 and a pNFS layout after a withdrawal; handles and ids after a rename; a multipart upload whose directory got another list; one rule for slashes and dots; two protocols that
 change one list; positions after a split or merge; what FUSE keeps; error codes and what a refusal tells.
 Not looked at: a restart in the middle of a change of rights, mixed versions, NFSv4 state beyond locks, Kerberos contexts after a restart.
+
+**F1 and F2, built (2026-12-28).**
+
+- *F1:* whatever stores an inherited list has the control plane confirm the node's copy first, beside the barrier of the shards (`rights_to_store`).
+  The review found the same fault in CreateBucket, which copies what the tenant gives a new namespace: that asks first now, too. The start of a multipart upload makes
+  nothing and does not ask.
+- *What it costs (architect default, the owner was told):* without a majority of the control plane every S3 and native PUT is refused with 503 at once; before, a copy of up to
+  60 s carried it over that. `mkdir`, creates over POSIX and conditional PUTs were like that already. F-O1 and F-O8 said that the data path does not depend on the
+  control plane at all, which I-CS2 had ended long before (reads stop after 5 s); both rows are corrected, and F-O8 is P1.
+- *F2:* `rights apply` also goes through the objects that no directory shows, by the nearest directory that there is. `show`, `set`, `owner` and `group` reach them too.
+
+Adversary review (read only) of the first version:
+
+| Finding | What became of it |
+|---|---|
+| High: the client took the id of an object's version for that of its file, so nothing worked with an object that was written twice | a name is looked up by the server without a parent (`PathLookup`), a listing says the file (`ObjectSummary.file`); mutant `rights-by-the-version-of-an-object` |
+| High: CreateBucket, above | mutant `I-Acc9-a-namespace-by-an-old-copy` |
+| Medium: `apply d//e` looked for objects below `d//e/`, found none and reported success | one plain form of a path; an object with exactly the name that was written comes first; mutant `rights-apply-goes-by-the-path-as-written` |
+| Medium: `apply` handed down lists that it had read at the start, minutes before | each directory's list is read again when its turn comes |
+| Medium: F-O1 and F-O8, above | corrected |
+| Medium: no test showed that a PUT is refused when nobody answers | in the test; mutant `I-Acc9-made-though-nobody-answers` |
+| Low: names that no directory can have (`..`, 300 letters); a listing in parts | found by the whole name; the client asks for all parts |
+| Low: a very large bucket does not fit into one answer (80 MiB), as the server does not list in parts yet; `apply` then fails and says so | owed: listing in parts over the native API |
+| Low: what a policy hides from a listing is not told | the guide says it |
+
+Owed: a scenario on a cluster with a node that is cut off from the control plane's leader.
+
+## The warning about a shared disk (2026-12-28)
+
+The owner's decision of 2026-12-26 (above, "a warning where disks are shared"). `shared_disk.rs` asks the kernel which disks are behind the root directory, `KISEKI_DATA_DIR` and the four
+stores of metadata and small files (ADR-049). Partitions, volumes, encrypted devices and RAID count as the disks below them. A store that shares one is told at every start
+(`!!! SHARED DISK !!!`), in `kiseki-admin status`, on the admin page, and in the gauge `kiseki_node_shared_disk`. The node starts all the same, in every profile.
+Mutants: `shared-disk-not-reported`, `shared-disk-only-the-same-filesystem`, `shared-disk-volume-is-a-disk`, `shared-disk-not-on-the-page`, `shared-disk-not-in-status`. No lemma.
+
+- *Default:* the Raft log is not among the four. It stays below `KISEKI_DATA_DIR` by ADR-049.
+- *Known limits:* of btrfs over several disks only the first is known; where the kernel names no disk, as in some containers, only the same filesystem is found.

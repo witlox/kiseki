@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/file_rights.rs
++++ b/crates/kiseki-client/src/file_rights.rs
+@@ -397,7 +397,7 @@
+                 continue;
+             }
+             let nearest = {
+-                let above = path.rmatch_indices('/').map(|(at, _)| &path[..at]);
++                let above = path.match_indices('/').map(|(at, _)| &path[..at]);
+                 let mut above = above.chain([""]);
+                 let nearest = above.find(|dir| done.directories.contains_key(*dir));
+                 nearest.map_or_else(String::new, str::to_owned)

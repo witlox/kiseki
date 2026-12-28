@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1436,7 +1436,6 @@
+@@ -1456,7 +1456,6 @@
          let missing = kiseki_composition::error::CompositionError::NamespaceNotFound(namespace_id);
          self.compositions
              .namespace(namespace_id)
 -            .filter(|ns| same_tenant(ns.tenant_id, who.tenant()))
              .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
-         self.rights_to_store(who, namespace_id, name, NameCondition::Any)
-             .await?;
+         self.may_start_upload(who, namespace_id, name).await?;
+         let id = self

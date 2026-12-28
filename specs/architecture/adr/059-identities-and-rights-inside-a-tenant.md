@@ -882,7 +882,9 @@ look like the work of somebody who did not write it.
   the protocol has no way to say which list it replaces.
 - *`kiseki-client rights`* works at a node without a mount. `apply` gives all that is below a directory
   what its owner would get if they made it there now, one change per object. It names what it may
-  not change and goes on. It can open what somebody closed on purpose, and says so.
+  not change and goes on. It can open what somebody closed on purpose, and says so. It
+  also reaches an object that came over S3 and has directories in its name that nobody made,
+  which no directory shows: that one goes by the nearest directory above it.
 
 ### D6. What each operation needs
 
@@ -1257,6 +1259,19 @@ switched off. Median of three runs, in milliseconds.
 confirmed no more than `δ_Z` = 60 s before the request began; for reads, the stricter
 of that and what the staleness floor asks for. **A copy that is older is not used**:
 503, neither served nor refused (F-Acc3).
+
+**What stores a list asks the control plane first** (2026-12-28). A node may judge by a list
+of the namespace that is a minute old, and is right again a minute later. But what that list
+hands down is written into a new object, and would stay there: an entry that was taken away
+would be handed out for good, and a new denial would be missing. So every request that makes
+something has the control plane confirm the node's copy as of now, beside the barrier of the
+shards. Requests that wait together share one confirmation. If the control plane does not
+answer, nothing is made: 503. `mkdir`, creates over POSIX and conditional PUTs did this already;
+an unconditional PUT, the end of a multipart upload and CreateBucket (which copies what the
+tenant gives a new namespace) did not.
+- An overwrite asks too, although the file keeps its list: if it is gone by the time the log
+  comes to the write, the write makes it, and with this list.
+- The start of an upload makes nothing, so there a copy that is a minute old will do.
 
 ### D8. Namespaces and defaults
 

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -214,9 +214,6 @@
+ 
+     async fn new_namespace(&self, requester: &Requester) -> Result<MayMake, RightsUnavailable> {
+         let tenant = requester.tenant();
+-        // The namespace keeps what it gets now, so this is not decided by an old copy.
+-        let now = self.copy.confirm_now().await;
+-        now.map_err(|_| RightsUnavailable)?;
+         let state = self.copy.recent(MAX_AGE).await;
+         let state = state.map_err(|_| RightsUnavailable)?;
+         let settings = self.settings(&state, tenant).await;

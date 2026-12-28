@@ -37,6 +37,9 @@ impl CallError {
         let other = match status {
             WireStatus::Unauthenticated => return Self::NotBelieved,
             WireStatus::Unavailable => PosixErrno::Again,
+            // The verbs for objects give no errno.
+            WireStatus::NotFound => PosixErrno::NoEntry,
+            WireStatus::PermissionDenied => PosixErrno::AccessDenied,
             _ => PosixErrno::Io,
         };
         Self::Refused(PosixErrno::from_reason(reason).unwrap_or(other))
