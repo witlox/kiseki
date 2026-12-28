@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -218,7 +218,7 @@
+         within: std::time::Duration,
+     ) -> Result<Place, Refused> {
+         let place = self.place_or_refuse(request, need, within).await;
+-        if place.is_err() {
++        if place.is_err() && need == Need::Deferred {
+             self.refused.fetch_add(1, Ordering::Relaxed);
+         }
+         place

@@ -77,6 +77,8 @@ pub mod op {
     pub const PROPOSE_FORCED_REMOVAL: &str = "propose_forced_removal";
     /// `AnswerForcedRemoval` (ADR-047 R3-13).
     pub const ANSWER_FORCED_REMOVAL: &str = "answer_forced_removal";
+    /// `SetOperationRecords` (`I-NG7`).
+    pub const SET_OPERATION_RECORDS: &str = "set_operation_records";
     /// `MakeNamespace` (ADR-059).
     pub const MAKE_NAMESPACE: &str = "make_namespace";
     /// `SetReadStaleness` (I-CS2).
@@ -252,6 +254,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetTenantRights { .. } => op::SET_TENANT_RIGHTS,
             super::ControlCommand::SetTenantProviders { .. } => op::SET_TENANT_PROVIDERS,
             super::ControlCommand::SetTenantServices { .. } => op::SET_TENANT_SERVICES,
+            super::ControlCommand::SetOperationRecords { .. } => op::SET_OPERATION_RECORDS,
             super::ControlCommand::ProposeForcedRemoval { .. } => op::PROPOSE_FORCED_REMOVAL,
             super::ControlCommand::AnswerForcedRemoval { .. } => op::ANSWER_FORCED_REMOVAL,
             super::ControlCommand::PrepareSplit { .. } => op::PREPARE_SPLIT,

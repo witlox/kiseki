@@ -72,6 +72,28 @@ pub(super) fn admin_with(
     first: usize,
     args: &[&str],
 ) -> Result<serde_json::Value, String> {
+    let told = admin_says(w, admin, first, args)?;
+    Ok(serde_json::from_str(told.trim()).expect("JSON"))
+}
+
+/// What the command prints, as it is.
+pub(super) fn admin_says(
+    w: &KisekiWorld,
+    admin: &super::mtls_certs::TenantClientCert,
+    first: usize,
+    args: &[&str],
+) -> Result<String, String> {
+    let (said, ended) = admin_ends(w, admin, first, args);
+    ended.map(|()| said)
+}
+
+/// What the command prints, also if it ends with an error.
+pub(super) fn admin_ends(
+    w: &KisekiWorld,
+    admin: &super::mtls_certs::TenantClientCert,
+    first: usize,
+    args: &[&str],
+) -> (String, Result<(), String>) {
     let cluster = cluster(w);
     let certs = cluster.mtls_certs().expect("an mTLS cluster");
     let dir = tempfile::tempdir().expect("a directory");
@@ -99,11 +121,9 @@ pub(super) fn admin_with(
         .arg(write("key.pem", &admin.key_pem))
         .output()
         .expect("run kiseki-admin");
-    let told = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-    }
-    Ok(serde_json::from_str(told.trim()).expect("JSON"))
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let ended = out.status.success().then_some(());
+    (text(&out.stdout), ended.ok_or_else(|| text(&out.stderr)))
 }
 
 /// `kiseki-admin access-key <args>`, as [`admin`].

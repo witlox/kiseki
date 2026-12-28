@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -121,7 +121,7 @@
+         let keys = match keys.tenant(tenant).await {
+             Ok(keys) => Some(keys),
+             // The records outlive the keys, and who it was does not (`I-Acc8`).
+-            Err(DeltaCodecError::TenantShredded) => None,
++            Err(DeltaCodecError::TenantShredded) => return Ok(()),
+             Err(error) => {
+                 return Err(Status::unavailable(format!(
+                     "the tenant's keys are not to be had: {error}"

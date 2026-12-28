@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -18,7 +18,6 @@
+                 "a server without a control-plane group has no settings for its records",
+             )
+         })?;
+-        registry.ready().await?;
+         Ok(Arc::clone(registry))
+     }
+ 

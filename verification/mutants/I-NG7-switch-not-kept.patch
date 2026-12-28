@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -802,7 +802,6 @@
+                         return ControlResponse::AccessRejected { reason };
+                     }
+                 }
+-                self.operation_records.turn(*tenant_id, *change);
+                 ControlResponse::Applied
+             }
+             ControlCommand::SetReadStaleness {

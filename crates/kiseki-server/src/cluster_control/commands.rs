@@ -325,6 +325,13 @@ pub enum ControlCommand {
         /// When, by the leader's clock.
         at_ms: u64,
     },
+    /// `I-NG7`: a tenant's admin turns a switch for the records of its data operations.
+    SetOperationRecords {
+        /// The tenant.
+        tenant_id: OrgId,
+        /// The switch.
+        change: kiseki_control::operation_records::RecordsChange,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -538,6 +545,10 @@ impl std::fmt::Display for ControlCommand {
             Self::AnswerForcedRemoval {
                 number, approve, ..
             } => write!(f, "AnswerForcedRemoval({number}, approve={approve})"),
+            Self::SetOperationRecords {
+                tenant_id: OrgId(org),
+                change,
+            } => write!(f, "SetOperationRecords(org={org}, {change:?})"),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

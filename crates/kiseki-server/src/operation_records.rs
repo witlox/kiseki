@@ -2,6 +2,8 @@
 //! group's leader, which may be itself. ADR-009, amendment of 2026-12-28.
 
 pub mod demands;
+pub mod gone;
+pub mod reading;
 pub mod running;
 pub mod segments;
 
@@ -54,7 +56,7 @@ impl OperationRecords {
     ) -> Result<pb::OperationRecordsResponse, Status> {
         let ask: Ask = postcard::from_bytes(&req.ask)
             .map_err(|_| Status::invalid_argument("OperationRecords: not a question"))?;
-        if caller.is_some_and(|c| NodeId(c) != ask.node()) {
+        if caller.is_some_and(|c| ask.node().is_some_and(|node| node != NodeId(c))) {
             // It could say that another node's records are complete, or replace them.
             return Err(Status::permission_denied(
                 "OperationRecords: a node may ask about its own records only",
@@ -126,4 +128,4 @@ impl Link for ToTheLeader {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

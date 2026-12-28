@@ -1,0 +1,12 @@
+--- a/crates/kiseki-audit/src/operations/read.rs
++++ b/crates/kiseki-audit/src/operations/read.rs
+@@ -142,7 +142,8 @@
+                                 records: stored.records,
+                                 why,
+                             };
+-                            if to.send(unreadable).await.is_err() {
++                            drop(unreadable);
++                            if to.is_closed() {
+                                 return Ok(());
+                             }
+                             (at, from) = (at + 1, 0);

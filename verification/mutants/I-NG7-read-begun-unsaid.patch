@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/read.rs
++++ b/crates/kiseki-audit/src/operations/read.rs
+@@ -157,7 +157,7 @@
+             }
+             (at, from) = (at + 1, 0);
+         }
+-        if !give(&question, told.begun.into_iter(), to).await {
++        if !give(&question, told.begun.into_iter().take(0), to).await {
+             return Ok(());
+         }
+     }

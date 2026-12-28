@@ -24,6 +24,7 @@ use futures::TryStreamExt;
 use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::ClusterDeviceCatalog;
 use kiseki_composition::rights::SealedRecord;
+use kiseki_control::operation_records::{RecordsChange, RecordsSettings};
 use kiseki_control::shard_topology::{
     NamespaceCreationState, NamespaceShardMap, NamespaceShardMapStore, ShardRange,
 };
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use super::commands::{ControlCommand, NamespaceFidelity, ShardRecord};
 use super::forced::{ForcedRemoval, ForcedRemovals};
 use super::merges::{MergedShard, PreparedMerge};
+use super::operation_records::Switches;
 use super::splits::PreparedSplit;
 use super::store::ApplyHook;
 use super::types::{ControlResponse, ControlTypeConfig};
@@ -193,6 +195,9 @@ pub struct ControlSnapshot {
     /// ADR-047 R3-13: the requests to force out a dead node.
     #[serde(default)]
     pub forced_removals: ForcedRemovals,
+    /// `I-NG7`: which records tenants want.
+    #[serde(default)]
+    pub operation_records: Switches,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -321,6 +326,7 @@ pub(crate) struct StateMachineInner {
     /// See [`ControlSnapshot::rights`].
     pub(crate) rights: RightsRecords,
     pub(crate) forced_removals: ForcedRemovals,
+    pub(crate) operation_records: Switches,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -344,6 +350,7 @@ impl StateMachineInner {
             access_keys: std::collections::BTreeMap::new(),
             rights: RightsRecords::default(),
             forced_removals: ForcedRemovals::default(),
+            operation_records: Switches::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -368,6 +375,7 @@ impl StateMachineInner {
             access_keys: self.access_keys.clone(),
             rights: self.rights.clone(),
             forced_removals: self.forced_removals.clone(),
+            operation_records: self.operation_records.clone(),
         }
     }
 
@@ -439,6 +447,13 @@ impl StateMachineInner {
         }
         let known = self.namespaces.get(&namespace.0.to_string());
         known.map(|namespace| namespace.tenant_id)
+    }
+
+    /// Whether HIPAA applies to all that `tenant` has.
+    fn has_hipaa(&self, tenant: OrgId) -> bool {
+        use kiseki_composition::namespace::ComplianceTag::Hipaa;
+        let tags = self.staleness.tenant_tags.get(&tenant.0);
+        tags.is_some_and(|tags| tags.contains(&Hipaa))
     }
 
     /// Where `shard` lives, counted across every map so iteration order cannot
@@ -778,6 +793,17 @@ impl StateMachineInner {
                     }
                 }
                 done
+            }
+            ControlCommand::SetOperationRecords { tenant_id, change } => {
+                if let RecordsChange::ReadsIn(namespace, _) = change {
+                    if self.namespace_tenant(*namespace) != Some(*tenant_id) {
+                        // Whether another tenant has it is not said (I-T1).
+                        let reason = "the tenant has no such namespace".to_owned();
+                        return ControlResponse::AccessRejected { reason };
+                    }
+                }
+                self.operation_records.turn(*tenant_id, *change);
+                ControlResponse::Applied
             }
             ControlCommand::SetReadStaleness {
                 namespace_id,
@@ -1146,6 +1172,7 @@ impl ControlStateMachine {
             | ControlCommand::SetTenantServices { .. }
             | ControlCommand::ProposeForcedRemoval { .. }
             | ControlCommand::AnswerForcedRemoval { .. }
+            | ControlCommand::SetOperationRecords { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
     }
@@ -1255,12 +1282,32 @@ impl ControlStateMachine {
         }
     }
 
-    /// `I-NG7`: whether HIPAA applies to all that `tenant` has.
-    pub async fn tenant_has_hipaa(&self, tenant: OrgId) -> bool {
-        use kiseki_composition::namespace::ComplianceTag::Hipaa;
+    /// `I-NG7`: what holds for the records of `tenant`.
+    pub(crate) async fn records_settings(&self, tenant: OrgId) -> RecordsSettings {
         let inner = self.inner.read().await;
-        let tags = inner.staleness.tenant_tags.get(&tenant.0);
-        tags.is_some_and(|tags| tags.contains(&Hipaa))
+        let switches = &inner.operation_records;
+        let own = |ns: &NamespaceId| inner.namespace_tenant(*ns) == Some(tenant);
+        RecordsSettings {
+            first: switches.first(tenant),
+            reads: switches.reads(tenant),
+            reads_in: switches.namespaces().filter(own).collect(),
+            hipaa: inner.has_hipaa(tenant),
+        }
+    }
+
+    /// Whether every operation of `tenant` has to be recorded first, and whether all its
+    /// reads are.
+    pub(crate) async fn records_wanted(&self, tenant: OrgId) -> (bool, bool) {
+        let inner = self.inner.read().await;
+        let switches = &inner.operation_records;
+        let (first, reads) = (switches.first(tenant), switches.reads(tenant));
+        (first, first || reads || inner.has_hipaa(tenant))
+    }
+
+    /// Whether the switch for the reads in `namespace` is on.
+    pub(crate) async fn reads_are_recorded_in(&self, namespace: NamespaceId) -> bool {
+        let inner = self.inner.read().await;
+        inner.operation_records.reads_in(namespace)
     }
 
     /// ADR-035 §2 / #342: the nodes currently draining (evicted ones
@@ -1606,6 +1653,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.access_keys.clone_from(&snap.access_keys);
             inner.rights.clone_from(&snap.rights);
             inner.forced_removals = snap.forced_removals;
+            inner.operation_records = snap.operation_records;
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
@@ -2129,6 +2177,7 @@ pub(super) mod tests {
             access_keys: std::collections::BTreeMap::new(),
             rights: RightsRecords::default(),
             forced_removals: ForcedRemovals::default(),
+            operation_records: Switches::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2393,6 +2442,7 @@ pub(super) mod tests {
             access_keys: std::collections::BTreeMap::new(),
             rights: RightsRecords::default(),
             forced_removals: ForcedRemovals::default(),
+            operation_records: Switches::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -397,7 +397,7 @@
+     let segments = segments.collect();
+     // A clock that was set back: what comes after this file is later than all that is in it.
+     let latest = packing.latest.values().copied().max();
+-    let complete_to_ms = complete_to_ms.max(latest.unwrap_or(0));
++    let complete_to_ms = complete_to_ms.max(latest.unwrap_or(0).min(0));
+     let told = HandOver {
+         node,
+         after: position.last,

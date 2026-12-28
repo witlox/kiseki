@@ -151,3 +151,20 @@ async fn then_evicted(w: &mut KisekiWorld, secs: u64, node: u64) {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
+
+/// `I-NG7`: what it did last is on its disk only.
+#[then(
+    regex = r"^within (\d+) seconds the audit log says from when on the records of node-(\d+) are missing$"
+)]
+async fn then_a_gap(w: &mut KisekiWorld, seconds: u64, node: u64) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let gaps = super::identity::gaps_in_the_audit_log(w);
+        match gaps {
+            // The other one was killed too, and has a gap of its own.
+            Ok(gaps) if gaps.iter().any(|(of, _)| *of == node) => return,
+            told => assert!(Instant::now() < deadline, "{told:?}"),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}

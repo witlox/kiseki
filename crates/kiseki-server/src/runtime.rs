@@ -3304,8 +3304,10 @@ pub async fn run_main(
             way,
             &gw,
             object_flush_interval(),
+            cluster_control_store.clone(),
         )
         .map_err(|e| format!("the audit spool in {}: {e}", dir.display()))?;
+        running.report(&metrics);
         Some(running)
     } else {
         tracing::warn!("without KISEKI_DATA_DIR operations on data leave no audit records");
@@ -3317,7 +3319,7 @@ pub async fn run_main(
             surface,
             Arc::clone(running.recorder()),
             Arc::new(crate::operation_records::demands::ByTheControlPlane(
-                cluster_control_store.clone(),
+                control_copy.clone(),
             )),
             Arc::clone(&tenant_key_cache),
         )))
@@ -4291,6 +4293,30 @@ pub async fn run_main(
             tenant_keys: Arc::clone(&tenant_key_cache),
         };
         control_grpc = control_grpc.with_access_keys(Arc::new(keys));
+        let records = crate::cluster_control::operation_records::RecordsAdmin {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+        };
+        control_grpc = control_grpc.with_operation_records(Arc::new(records));
+    }
+    if operation_records.is_some() {
+        let way = crate::operation_records::ToTheLeader {
+            group: Arc::clone(&audit_group),
+            node: cfg.node_id,
+            others: Arc::clone(&audit_transport),
+        };
+        let segments = crate::operation_records::segments::Segments::new(
+            Arc::clone(&gw),
+            std::time::Duration::ZERO,
+        );
+        control_grpc = control_grpc.with_records_reader(Arc::new(
+            crate::operation_records::reading::Reading {
+                way: kiseki_audit::operations::group::Asked(way),
+                segments: Arc::new(segments),
+                keys: Arc::clone(&tenant_key_cache),
+                readers: crate::operation_records::reading::Readers::default(),
+            },
+        ));
     }
     let mut provider_keys = None;
     let mut policies = None;

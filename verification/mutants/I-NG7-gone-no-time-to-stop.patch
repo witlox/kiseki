@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/gone.rs
++++ b/crates/kiseki-server/src/operation_records/gone.rs
+@@ -48,7 +48,7 @@
+ ) -> Result<(), NotTaken> {
+     for node in out.iter().copied() {
+         let since = *seen.entry(node.0).or_insert(now_ms);
+-        if now_ms < since.saturating_add(STOPS_WITHIN_MS) {
++        if now_ms < since {
+             continue;
+         }
+         let remains = match group.operations(|ledger| ledger.remains(node)).await {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -421,7 +421,7 @@
+         let silent = members
+             .into_iter()
+             .filter(|id| !self.nodes.contains_key(id));
+-        told.extend(silent.map(|id| Told {
++        told.extend(silent.take(0).map(|id| Told {
+             node: NodeId(id),
+             complete_to_ms: 0,
+             segments: Vec::new(),

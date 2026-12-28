@@ -172,3 +172,27 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     Given cluster admin "ops-alice" needs to diagnose an issue with "org-pharma" data
     And "pharma-admin" denies "ops-alice" access request
     Then "ops-alice" cannot access any "org-pharma" tenant data
+
+  # ADR-009 (2026-12-28), I-NG7: one record for each request at whichever edge, with who
+  # it was, for the tenant's admin only. Each request of the scenario has a size of its own, which is how
+  # its record is found. Mutants: I-NG7, I-NG7-*.
+  @integration @s3 @native @lemma:I-NG7
+  Scenario: Whatever is done with a tenant's data is on record once, over every protocol (I-NG7)
+    Given a 3-node mTLS kiseki cluster of its own
+    When the identity provider of the tenant that NFS serves vouches for people who may add files
+    And the tenant's admin has reads recorded
+    And Alice stores and reads what is hers over every protocol at every node, and Bob is refused
+    Then within 60 seconds the tenant's admin finds each of these on record once, with who it was
+    And the admin of another tenant finds none of them
+
+  # What a client was told is on record, whatever happens to the node that told it. Only a node
+  # that is killed may lose the last second or so, and the audit log says when that was.
+  @integration @s3 @lemma:I-NG7
+  Scenario: No answer goes without a record while servers stop, are cut off and are killed (I-NG7)
+    Given a 3-node mTLS kiseki cluster of its own
+    When anyone of the tenant that NFS serves may do everything
+    And the tenant's admin has reads recorded
+    And clients store and read at every node, and node-2 is told to stop meanwhile
+    And clients store and read at every node, and node-1 hears nothing from the others for a while
+    And clients store and read at every node, and node-3 is killed meanwhile
+    Then within 60 seconds every answer is on record once, or the node that was killed has a gap there

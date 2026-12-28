@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/read.rs
++++ b/crates/kiseki-audit/src/operations/read.rs
+@@ -170,7 +170,7 @@
+     records: impl Iterator<Item = Record> + Send,
+     to: &mpsc::Sender<Part>,
+ ) -> bool {
+-    let of_then = |r: &Record| (question.from_ms..question.to_ms).contains(&r.at_ms);
++    let of_then = |r: &Record| r.at_ms >= question.from_ms;
+     let mut records = records.filter(of_then).peekable();
+     while records.peek().is_some() {
+         let some = records.by_ref().take(AT_ONCE).collect();

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/demands.rs
++++ b/crates/kiseki-server/src/operation_records/demands.rs
+@@ -21,7 +21,7 @@
+         // Before the request is judged: that may bring the copy up to date, and let it through.
+         let Ok(state) = copy.recent(MAX_AGE).await else {
+             return Demand {
+-                first: true,
++                first: false,
+                 reads: true,
+             };
+         };

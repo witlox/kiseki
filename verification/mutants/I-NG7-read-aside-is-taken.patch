@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -267,7 +267,7 @@
+                 );
+                 off_thread(move || this.set_aside()).await?;
+                 self.position = Some(position);
+-                return Ok(false);
++                return Ok(true);
+             }
+             _ => match on_disk(move || this.read()).await? {
+                 Ok(contents) => self.position = self.hand_over(position, id, contents).await?,

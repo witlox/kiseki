@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -45,7 +45,7 @@
+         request: Request<pb::SetOperationRecordsRequest>,
+     ) -> Result<Response<pb::SetOperationRecordsResponse>, Status> {
+         use pb::set_operation_records_request::What;
+-        let tenant = require_tenant_admin(&request)?;
++        let tenant = require_tenant_admin(&request).unwrap_or(kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7)));
+         let actor = control_actor(&request);
+         let change = match request.into_inner().what {
+             Some(What::First(on)) => RecordsChange::First(on),

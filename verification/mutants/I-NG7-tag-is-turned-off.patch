@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1301,7 +1301,7 @@
+         let inner = self.inner.read().await;
+         let switches = &inner.operation_records;
+         let (first, reads) = (switches.first(tenant), switches.reads(tenant));
+-        (first, first || reads || inner.has_hipaa(tenant))
++        (first, first || reads)
+     }
+ 
+     /// Whether the switch for the reads in `namespace` is on.

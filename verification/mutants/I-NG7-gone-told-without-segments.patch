@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/gone.rs
++++ b/crates/kiseki-server/src/operation_records/gone.rs
+@@ -63,7 +63,7 @@
+         let missing = gone.missing_ms;
+         let stored = !bytes.is_empty();
+         for (id, bytes) in bytes {
+-            objects.put(id, bytes).await?;
++            let _ = objects.put(id, bytes).await;
+         }
+         if stored {
+             objects.settle().await?;

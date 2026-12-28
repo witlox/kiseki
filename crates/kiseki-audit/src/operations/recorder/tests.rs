@@ -121,6 +121,8 @@ async fn without_room_a_gap_is_left_or_the_request_refused() {
     recorder.spooled(2);
     assert_eq!(first(SHORT).await.unwrap_err(), Refused::NotConfirmed);
     assert_eq!(recorder.take().lost, []);
+    // Those that went on without a record are not among them.
+    assert_eq!(recorder.refused(), 3);
 }
 
 /// One tenant's records take no place from another's.

@@ -188,7 +188,7 @@ Architect default:
 
 **Owner's decisions** of 2026-12-26, in `specs/implementation/enforcement-parity.md`; the
 rest is an architect default and marked so. Spec: `specs/theorem.md` §4 (A) and §7 G48,
-`I-A8`, `I-NG7`. Not built (issue #336).
+`I-A8`, `I-NG7`. §2 is built, with the reader and the gap of a node that is taken out; the rest is `I-A8`'s (issue #336).
 
 This replaces the note D29d-a and the sentence of the amendment of 2026-12-20 above where
 they say that nothing is ever deleted from 𝒜. What the note says about the capture watermark
@@ -262,6 +262,25 @@ or with a HIPAA tag (architect default). A segment is stored by column and compr
 it is encrypted (owner: "compress this data by default"). The identity in a record is sealed under
 the tenant's key (`I-Acc8`), and nothing else is: a record outlives a crypto-shred, and who it
 was does not. Where there is no key to seal it with, the record says so in its place.
+
+*The switches* (architect defaults, S3b). There are three for a tenant: record its reads,
+record those in one namespace, and backpressure mode, in which nothing is done before it is recorded. Only
+the tenant's own admin turns them. A cluster admin cannot, or they could read a tenant's data
+and leave no record. A HIPAA tag is not a switch: it has reads recorded whatever the switches
+say, but does not by itself put a tenant in backpressure mode, which may refuse its work. Each turn is a
+policy change that is recorded before it is done (`I-A7`). The control plane keeps the switches, unsealed: they
+say nothing about a person or a name. A node goes by its own copy, which is at most as old (a
+minute) as the one it judges rights by. While it cannot tell how old its copy is, it records everything, and first. A server of one node has no control
+plane and no switches.
+
+*Who reads them* (architect defaults). Only the tenant's own admin, by a call of `ControlService` that any node answers. An
+operator may not, and SRE may not: who does what inside a tenant is the tenant's. The answer goes node by node and says of
+each how far it is complete, what is missing or was lost, and which segment cannot be read, in its place; a command that
+met one of these ends with an error. The identity is opened with the tenant's key: after a crypto-shred it stays
+sealed, and if the key cannot be had at the moment there is no answer, so that nobody takes "not now" for "never". The key is
+asked for again for each part of the answer (`I-K15`). A node answers four tenants at a time, each once, and ends an answer of
+which nobody takes anything for a minute. A record has the ids of buckets and objects,
+not their names. That an admin reads the records is not itself recorded.
 
 How it is recorded at an edge (architect defaults, S4):
 - A protocol wraps what it does for a request once; the gateway below says which namespace and
@@ -355,8 +374,10 @@ when on. It wins over the limits and not over the ceiling of 10%. (Architect def
 **6. A record that has no place to go.**
 
 - *The receiver is away:* records stay beyond their limit, up to the tenant's room (4).
-- *The node cannot reach the audit group:* they stay in its spool, up to the same. A metric and
-  the node's status say so for as long as it lasts.
+- *The node cannot reach the audit group:* they stay in its spool, up to the same. A metric says so for
+  as long as it lasts: `kiseki_audit_records_taken_timestamp_seconds` is when the group last took a file of this
+  node, which is every ten seconds also if nothing happened. `kiseki_audit_operations_refused_total` counts the
+  operations that were refused because there could be no record of them.
 - *The tenant has no room left:* its operations go on, and the interval is recorded as a gap of
   this tenant.
 - *A tenant in backpressure mode:* before an operation is judged or has any effect, a record that
@@ -390,7 +411,12 @@ the number. A pipeline that is set up later gets what is there at that time.
 - A node that dies for good takes with it what is in its spool. When it is taken out of the
   cluster the group writes that as a gap, from where the node's records were complete, and
   the node's segments go on to age like any other. For a tenant in backpressure mode only the ends of
-  its last operations are lost, never that they were begun.
+  its last operations are lost, never that they were begun. (Architect defaults:) the leader of the group
+  does it a minute after it sees that the node was taken out, so that a node that stops in order has handed over
+  by then and leaves no gap. If its orderly end was before it was taken out, there is a gap all the same: it may have been
+  started again since. "Then" has a tolerance of 30 s, for what the leader sees late and for clocks: of a node that stops in order, is started
+  again and dies, all within the 30 s before it is taken out, the last ten seconds can be missing without a gap. A node of which the group never heard has a gap from the beginning of time. A node that comes back
+  after that can still hand over what it has; the gap stays, and that a request was begun may be there twice, with one number.
 - A tenant can see from its own horizon that it had more records on a node than there was room for.
   It cannot see how much the others have there. Accepted: the limit has to be told.
 - Many tenants on a node make many small segments. The command and the cursors grow with nodes

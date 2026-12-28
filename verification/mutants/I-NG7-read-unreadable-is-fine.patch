@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_read.rs
++++ b/crates/kiseki-server/src/bin/admin/records_read.rs
+@@ -205,7 +205,7 @@
+     match part {
+         Part::Node(of) => !of.gaps.is_empty() || of.complete_to_ms < to_ms.max(1),
+         Part::Records(_) => false,
+-        Part::Unreadable(_) => true,
++        Part::Unreadable(_) => false,
+     }
+ }
+ 

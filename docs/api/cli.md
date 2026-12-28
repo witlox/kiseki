@@ -459,6 +459,53 @@ if the policy lets them do `kiseki:ChangeRights` on the bucket itself.
 Only the tenant's own admin may use these commands. A change is in the audit log, with
 the bucket and without whom the list or the policy names. They take the same options as `access-key`.
 
+### operation-records
+
+```
+kiseki-admin operation-records show
+kiseki-admin operation-records reads on|off [<bucket>]
+kiseki-admin operation-records first on|off
+kiseki-admin operation-records read <from> [<to>]
+```
+
+Which records the audit log gets of what is done with your tenant's data, and the records themselves, for its admin.
+It takes `--control`, `--ca`, `--cert` and `--key` as [`access-key`](#access-key) does.
+
+Writes, creates, renames, deletes, changes of attributes and rights, and refusals are always recorded.
+
+- `reads on`: reads, listings and lookups too, for the whole tenant or for one bucket. They can be many more
+  than everything else. A tenant or bucket with a HIPAA tag has them recorded in any case, and `show` says so.
+- `first on`: nothing is done before the audit log has a record of it, reads included. Each
+  operation then waits for the audit log once, and **is refused while the audit log cannot be reached**. Without
+  it a record follows within seconds, and is lost if the node's disk is lost before that.
+
+`show` prints the ids of buckets, not their names. Each turn of a switch is itself recorded. Every node goes by it within
+seconds. A server of a single node has no such settings.
+
+`read` prints the records of requests that ended at `<from>` or later and before `<to>`, one line each. Times are in
+UTC, `2026-12-28T17:00:00Z` or a day alone; without `<to>` it goes on to now. The records come node by node, in the order
+in which the requests ended there. `--json` prints one object for each line.
+
+```
+// node 2: complete to 2026-12-28T17:31:10.204Z
+// node 2: 2026-12-28T16:02:11.000Z to 2026-12-28T16:02:19.480Z: the node crashed: an unknown number of records is missing
+2026-12-28T17:30:58.112Z s3 write done bucket=… object=… bytes=4096 by="…" identity="ann" of "https://idp.example" #1798479000012
+```
+
+- A record has the ids of the bucket and the object, not their names.
+- A line with `//` says up to when a node's records are there, and what is missing of them. What was done in the last seconds
+  comes later.
+- The fourth field says how it ended: `done`, `not-permitted`, `not-there`, `conflict`, `invalid`, `unavailable`, `failed`; `in-part`
+  if something was changed before it failed, and `unknown` if the node cannot tell whether anything was.
+- `begun`: the record was made before the operation. How it ended is in the record that has `begun=#` with its
+  number; if there is none, it is not known.
+- `identity=sealed`: the tenant's key was destroyed, or it was away when the record was made. The record stays, and who it was
+  is not to be had.
+- If something is missing or cannot be read, or a node's records are not yet complete to `<to>`, the command prints what it has and
+  ends with an error. `nothing yet` is a node that has never handed over a record: what was done there is not in the log.
+- A node answers a tenant once at a time, and four tenants (`RESOURCE_EXHAUSTED` for more). An answer of which nobody takes anything
+  for a minute is ended.
+
 ### tenant
 
 ```

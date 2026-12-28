@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -281,7 +281,7 @@
+     /// If it comes back all the same, its files are taken: a record is better than the gap.
+     pub fn gone(&mut self, gone: &Gone) -> bool {
+         let there = self.remains(gone.node).unwrap_or_default();
+-        if self.nodes.get(&gone.node.0).is_some_and(|n| n.gone) {
++        if self.nodes.get(&gone.node.0).is_some_and(|n| n.gone && n.ended) {
+             // The answer to the first time was lost.
+             return there.begun.is_empty();
+         }

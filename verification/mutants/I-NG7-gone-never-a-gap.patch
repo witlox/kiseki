@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -528,7 +528,7 @@
+         last: remains.last,
+         begun: remains.begun.len() as u64,
+         at_ms,
+-        missing_ms: (!ended).then_some((floor, at_ms.max(floor + 1))),
++        missing_ms: false.then_some((floor, at_ms.max(floor + 1))),
+         left,
+         lost: packing.gaps,
+     };

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -298,7 +298,7 @@
+         }
+         for (id, tenant) in &mut node.tenants {
+             let begun = std::mem::take(&mut tenant.begun);
+-            let freed: u64 = begun.values().map(size).sum();
++            let freed = begun.len() as u64;
+             if let Some(size) = self.begun.get_mut(id) {
+                 *size = size.saturating_sub(freed);
+             }

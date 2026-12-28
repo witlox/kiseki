@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/read.rs
++++ b/crates/kiseki-audit/src/operations/read.rs
+@@ -133,7 +133,7 @@
+                     let merged = now.iter().position(|s| is_in(&stored, s));
+                     match merged {
+                         Some(i) if now[i].object != stored.object => {
+-                            (segments, at, from) = (now, i, from.max(stored.sequences.0));
++                            (segments, at, from) = (now, i, from);
+                             continue;
+                         }
+                         _ => {

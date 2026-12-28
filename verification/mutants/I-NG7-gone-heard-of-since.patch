@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -285,7 +285,7 @@
+             // The answer to the first time was lost.
+             return there.begun.is_empty();
+         }
+-        if there.last != gone.last || there.begun.len() as u64 != gone.begun {
++        if there.begun.len() as u64 != gone.begun {
+             return false;
+         }
+         let node = self.nodes.entry(gone.node.0).or_default();

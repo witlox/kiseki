@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1653,7 +1653,6 @@
+             inner.access_keys.clone_from(&snap.access_keys);
+             inner.rights.clone_from(&snap.rights);
+             inner.forced_removals = snap.forced_removals;
+-            inner.operation_records = snap.operation_records;
+             inner.cluster_profile = snap.cluster_profile;
+             if let Some(fence) = self.reclaim_fence.as_ref() {
+                 fence.set_held(inner.retention_holds.len());

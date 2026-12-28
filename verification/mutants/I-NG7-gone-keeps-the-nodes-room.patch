@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -303,7 +303,6 @@
+                 *size = size.saturating_sub(freed);
+             }
+         }
+-        node.begun = 0;
+         self.begun.retain(|_, size| *size > 0);
+         node.lose(&gone.lost);
+         true

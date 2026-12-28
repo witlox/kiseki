@@ -21,8 +21,12 @@ use std::time::Duration;
 mod forced;
 #[path = "../idp_fetch/mod.rs"]
 mod idp_fetch;
+#[path = "admin/operation_records.rs"]
+mod operation_records;
 #[path = "admin/providers.rs"]
 mod providers;
+#[path = "admin/records_read.rs"]
+mod records_read;
 #[path = "admin/rights.rs"]
 mod rights;
 
@@ -943,6 +947,12 @@ enum Command {
         step: providers::Step,
         control: ServerTarget,
     },
+    /// `operation-records …`: which records are kept of what is done with the tenant's data
+    /// (`I-NG7`).
+    OperationRecords {
+        step: operation_records::Step,
+        control: ServerTarget,
+    },
     /// `rights <show|set>`: the rights inside the tenant whose admin asks
     /// (ADR-059 D8), as [`Command::AccessKey`].
     Rights {
@@ -1110,6 +1120,14 @@ fn print_usage() {
          \x20 identity-provider remove <issuer>\n\
          \x20 identity-provider end-sessions <issuer>|--all    Nothing issued before now counts\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
+         \x20 operation-records show         Which records are kept of what is done with your\n\
+         \x20                                tenant's data, as its admin\n\
+         \x20 operation-records reads on|off [<bucket>]   Record reads and listings too\n\
+         \x20 operation-records first on|off   Do nothing before there is a record of it; what\n\
+         \x20                                cannot be recorded is refused\n\
+         \x20 operation-records read <from> [<to>]   What was done, by whom and when; times such\n\
+         \x20                                as 2026-12-28T17:00:00Z or 2026-12-28\n\
+         \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 config show [--node N | --all] Show runtime knobs\n\
          \x20 --version                      Print version\n\
          \x20 help                           Show this message\n\
@@ -1235,6 +1253,10 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "access-key" => parse_access_key(&args[i..]),
         "unnamed" => parse_unnamed(&args[i..]),
         "rights" => parse_rights(&args[i..]),
+        "operation-records" => {
+            let asked = operation_records::parse(&args[i..]);
+            asked.map(|(step, control)| Command::OperationRecords { step, control })
+        }
         "identity-provider" => {
             let asked = providers::parse(&args[i..]);
             asked.map(|(step, control)| Command::IdentityProvider { step, control })
@@ -3236,6 +3258,9 @@ fn main() {
             control,
         } => run_unnamed(&step, &bucket, &control, json),
         Command::IdentityProvider { step, control } => providers::run(step, &control, json),
+        Command::OperationRecords { step, control } => {
+            operation_records::run(&step, &control, json)
+        }
         Command::Rights { step, of, control } => rights::run(&step, &of, &control, json),
         Command::KeysRotate { reason, keyserver } => run_keys_rotate(&reason, &keyserver, json),
         Command::KeysShred {

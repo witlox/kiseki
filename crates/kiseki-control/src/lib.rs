@@ -32,6 +32,7 @@ pub mod metrics;
 pub mod namespace;
 pub mod node_drain_kernel;
 pub mod node_lifecycle;
+pub mod operation_records;
 pub mod policy;
 pub mod policy_text;
 pub mod replication;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -58,7 +58,7 @@
+             let why = "the tenant's records are being read already at this node";
+             return Err(Status::resource_exhausted(why));
+         }
+-        if now.len() >= AT_ONCE {
++        if false {
+             let why = "too many read records at this node: try again later";
+             return Err(Status::resource_exhausted(why));
+         }

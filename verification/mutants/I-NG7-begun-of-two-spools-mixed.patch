@@ -1,11 +1,14 @@
+diff --git a/crates/kiseki-audit/src/operations/ship.rs b/crates/kiseki-audit/src/operations/ship.rs
+index 2cab91ce..71fd9b78 100644
 --- a/crates/kiseki-audit/src/operations/ship.rs
 +++ b/crates/kiseki-audit/src/operations/ship.rs
-@@ -376,7 +376,7 @@
-     let first_of_start = position.last.is_none_or(|last| last.start != file.start);
-     let mut left: BTreeMap<(Uuid, Uuid), Vec<Record>> = BTreeMap::new();
-     for (spool, record) in position.begun.iter().filter(|_| first_of_start) {
--        let of = left.entry((record.tenant.0, *spool)).or_default();
-+        let of = left.entry((record.tenant.0, if spool.is_nil() { *spool } else { Uuid::nil() })).or_default();
-         of.push(record.clone());
-     }
-     let mut of: BTreeMap<Uuid, Vec<Record>> = BTreeMap::new();
+@@ -441,7 +441,8 @@ impl Packing {
+     fn begun<'a>(&mut self, begun: impl Iterator<Item = &'a (Uuid, Record)>) -> Vec<Stored> {
+         let mut of: BTreeMap<(Uuid, Uuid), Vec<Record>> = BTreeMap::new();
+         for (spool, record) in begun {
+-            let of = of.entry((record.tenant.0, *spool)).or_default();
++            let one = if spool.is_nil() { *spool } else { Uuid::nil() };
++            let of = of.entry((record.tenant.0, one)).or_default();
+             of.push(record.clone());
+         }
+         let of = of.into_iter();

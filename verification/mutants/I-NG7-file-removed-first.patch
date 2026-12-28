@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-audit/src/operations/ship.rs b/crates/kiseki-audit/src/operations/ship.rs
+index 2cab91ce..a161d576 100644
 --- a/crates/kiseki-audit/src/operations/ship.rs
 +++ b/crates/kiseki-audit/src/operations/ship.rs
-@@ -237,6 +237,8 @@
+@@ -242,6 +242,8 @@ impl<G: Group, O: Objects> Shipper<G, O> {
      }
  
-     async fn attempt(&mut self, file: &Closed) -> Result<(), NotTaken> {
+     async fn attempt(&mut self, file: &Closed) -> Result<bool, NotTaken> {
 +        let early = file.clone();
 +        off_thread(move || early.remove()).await?;
          let id = file.id;
