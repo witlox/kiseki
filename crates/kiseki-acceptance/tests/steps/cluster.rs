@@ -146,7 +146,7 @@ async fn then_node2_membership(w: &mut KisekiWorld) {
     let cluster = w.raft.cluster.as_ref().expect("raft cluster");
     cluster.write_delta(0x10).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let deltas = cluster.read_from(2).await;
+    let deltas = cluster.read_from(2);
     assert!(
         !deltas.is_empty(),
         "node-2 should receive deltas via AppendEntries"
@@ -409,8 +409,8 @@ async fn then_nodes_wait(w: &mut KisekiWorld) {
     let cluster = w.raft.cluster.as_ref().expect("cluster");
     cluster.write_delta(0x44).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let d2 = cluster.read_from(2).await;
-    let d3 = cluster.read_from(3).await;
+    let d2 = cluster.read_from(2);
+    let d3 = cluster.read_from(3);
     assert!(
         !d2.is_empty() && !d3.is_empty(),
         "both followers received membership"
@@ -455,7 +455,7 @@ async fn then_node2_eventually_joins(w: &mut KisekiWorld) {
     let cluster = w.raft.cluster.as_ref().expect("cluster");
     cluster.write_delta(0x55).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let d2 = cluster.read_from(2).await;
+    let d2 = cluster.read_from(2);
     assert!(!d2.is_empty(), "node-2 received membership and joined");
 }
 

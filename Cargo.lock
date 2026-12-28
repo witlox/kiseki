@@ -2416,6 +2416,7 @@ dependencies = [
  "kiseki-raft",
  "kiseki-tracing",
  "openraft",
+ "parking_lot 0.12.5",
  "postcard",
  "pprof",
  "prometheus",

@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -972,7 +972,6 @@
-         };
+@@ -999,7 +999,6 @@
  
+         self.byte_size += size_of(&delta);
          self.deltas.push(delta);
 -        self.last_about.entry(self.tip);
          self.tip

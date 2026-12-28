@@ -549,14 +549,24 @@ impl FjallLogStore {
     }
 
     /// Store a metadata value (e.g., vote, committed index,
-    /// `last_purged`). Always commits with `PersistMode::SyncAll`
-    /// — `save_vote` correctness depends on durability before the
-    /// callback returns (Raft §5.4).
+    /// `last_purged`). It is on disk when this returns, with the coalescer
+    /// too: a node that forgets its vote can vote twice in a term (Raft §5.4),
+    /// and nobody calls [`Self::fsync_barrier`] for it. Only a store
+    /// [`Self::with_eventual_durability`] leaves it to the next flush.
     pub fn set_meta<T: Serialize>(&self, key: &str, value: &T) -> io::Result<()> {
         let bytes = self.encode_record(&record_aad(KS_META, key.as_bytes()), value)?;
-        let mut batch = self.commit_batch();
+        let mut batch = self.db.batch().durability(Some(self.meta_mode()));
         batch.insert(&self.meta_ks, key.as_bytes().to_vec(), bytes);
         batch.commit().map_err(io_err)
+    }
+
+    /// How [`Self::set_meta`] commits.
+    fn meta_mode(&self) -> PersistMode {
+        if self.sync_per_write {
+            PersistMode::SyncAll
+        } else {
+            PersistMode::Buffer
+        }
     }
 
     /// Read a metadata value.
@@ -667,6 +677,25 @@ mod tests {
     /// fails closed on every mismatch: a plain record in a sealed
     /// store, a sealed record in a plain store, and a sealed record
     /// moved to another index.
+    /// A fsync cannot be seen from here, so this asks for the mode that `set_meta` takes.
+    #[tokio::test]
+    async fn a_vote_is_synced_with_and_without_the_coalescer() {
+        let open = |name: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FjallLogStore::open(&dir.path().join(name)).unwrap();
+            (dir, store)
+        };
+        let (_a, plain) = open("plain");
+        assert!(matches!(plain.meta_mode(), PersistMode::SyncAll));
+        let (_b, coalesced) = open("coalesced");
+        let coalesced = coalesced.with_fsync_coalescing(500, 8);
+        assert!(coalesced.has_fsync_coalescer());
+        assert!(matches!(coalesced.meta_mode(), PersistMode::SyncAll));
+        let (_c, eventual) = open("eventual");
+        let eventual = eventual.with_eventual_durability(true);
+        assert!(matches!(eventual.meta_mode(), PersistMode::Buffer));
+    }
+
     #[test]
     fn sealed_store_round_trips_and_fails_closed() {
         let dir = tempfile::tempdir().unwrap();

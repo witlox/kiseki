@@ -30,6 +30,8 @@ futures = "0.3"
 # version kiseki-chunk pins for its ADR-022 rev-4 meta store.
 fjall = "3.1"
 openraft = { workspace = true }
+# The lock of a shard's state: see `OpenRaftLogStore::state`.
+parking_lot = { workspace = true }
 # Encode the built append into the durable intent value (ADR-047).
 prost = { workspace = true }
 # Postcard frames the ADR-047 IntentSync aux-tag RPC payloads on the

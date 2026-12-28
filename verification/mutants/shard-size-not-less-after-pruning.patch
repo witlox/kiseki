@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -467,7 +467,7 @@
+             .deltas
+             .partition_point(|d| d.header.sequence < boundary);
+         self.last_about.forget(&self.deltas[..cut]);
+-        self.byte_size -= self.deltas.drain(..cut).map(|d| size_of(&d)).sum::<u64>();
++        self.deltas.drain(..cut);
+     }
+ 
+     /// What the log has, by sequence.

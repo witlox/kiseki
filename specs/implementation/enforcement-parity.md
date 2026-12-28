@@ -20811,3 +20811,59 @@ meant to: `I-Acc1-objects-by-nobody` (Alice cannot store what is hers), `I-Acc1-
 The step that leaves unsynced data on a mount held the file open in the test process. Every program that any scenario starts gets a copy of
 the open files, and as it closes them the kernel has the client send what is not sent: with one `true` started in between, the scenario
 failed as it had. A program of its own holds the file now, and with the same `true` it passes.
+
+## Speed of the shard's state, and the Raft log (2026-12-28)
+
+First after the rights, as decided in e4b. No lemma's verdict changes; it is what I-Acc3's barrier costs.
+
+**What was believed and what was measured.** e4b blamed the disk: the loop of a Raft group stores entries and does nothing else meanwhile. With
+64 writers that is the smaller part. Each PUT takes the lock of its shard's state about six times, for a microsecond or less, and waited 1 to 2.6 ms
+at each. `tokio::sync::Mutex` hands the lock on in order, so between two holders it is idle until the next task has been woken and polled.
+Timers around every holder showed the lock itself held for less than a tenth of the time.
+
+**What was changed:**
+- The state is behind `parking_lot::Mutex`. Who asks (`OpenRaftLogStore::state`) waits 0.2 ms on its thread and then steps aside for 1 ms, so a snapshot
+  under way does not stop the threads of the runtime. The state machine (`ShardStateMachine::state`) stays in the queue, and tells the runtime that its worker blocks.
+- The state machine takes it for each entry and not for each batch, because it cannot be held over an `await`.
+- The size of a log is kept and not added up. `shard_health` went through all deltas under the lock, and every rights barrier and POSIX read called it for the tip.
+- The vote of a Raft group is synced with the write coalescer on, too (off by default: `KISEKI_RAFT_FSYNC_WINDOW_US`, `KISEKI_RAFT_FSYNC_BATCH`). It was
+  written without a sync, so after a power cut a node could vote twice in a term. Found by the review; older than this change.
+
+**Measured as built** (4 KiB S3 PUTs, three nodes on one machine, 4 s each, median): 64 writers 9.5 ms instead of 21 (8.4, 9.3, 9.5, 11.9, 31.7;
+the last one is a disk that stood still for 0.7 s). 8 writers 4.7 ms (3.9, 4.7, 6.7) beside 3.9 before: no gain, and the disk was noisier than on the day before.
+
+**Adversary review (read only), before the PR:**
+
+| Finding | What became of it |
+|---|---|
+| High: not to sync openraft's note of what is committed (tried, see below) lets a leader that comes back after a power cut of all nodes answer a barrier without the last acknowledged write | not done; see below |
+| Medium-high: a state machine that waits for a snapshot blocks its worker, and the task that this worker would run next can be the loop of the group with its heartbeats | `block_in_place`; test and mutant `shard-state-machine-blocks-its-worker` |
+| High where switched on: the vote is not synced with the coalescer | synced; mutant `raft-vote-not-synced-with-coalescer` |
+| Low: a comment said that the lock goes to whoever waited longest; it goes to whoever is parked longest | the comment |
+| Low: after a power cut a leader that goes on in its old term takes "something of my term is committed" for "I have all of it" (`caught_up_with_leader`), and opens the reclaim fence | owed with the note below; today it needs the note to be behind, which the sync prevents |
+
+**Owed, with its design (*architect default*): the note of what is committed without a sync.** openraft calls it optional if no read is served before a new commit is
+known. It brought 8 writers 45 % more writes per second (860 to 1,250) and 64 writers 8 to 10 ms instead of 10 to 14. Needed first: the store remembers the last log id
+that it found at the start, and as long as the node leads in the term that it found there too, no ReadIndex is answered (shards, control plane, tenant keys, all by one gate) and
+`caught_up_with_leader` says no, until that id is applied. A later term has a blank entry of its own and needs none of it.
+
+**Tried and dropped:** a log that tells Raft later that its entries are stored, synced beside the loop. Beside the unsynced note it brought 64 writers nothing that stands out of
+the noise and 8 writers a quarter more, and one run of three came to a halt for seconds.
+
+**Owed, low:** a snapshot has the state locked while it is encoded and written, as before, and all writes of the shard wait for that.
+
+## The rights across the protocols: integrator (2026-12-28)
+
+A review of the seams only, by reading, at `b6679528`. No Critical, no High. What it found, by reading only; each fix starts with a test that fails:
+
+| Finding | Default taken |
+|---|---|
+| **F1, medium.** A node judges by a bucket's list that is up to 60 s old, and copies what that list hands down into a new object. So an entry that was taken away in between stays in the object for good, on every protocol; a new denial is missed the same way. Conditional PUTs, `mkdir` and POSIX creates ask the control plane first | **every write that stores an inherited list asks first**, beside the barrier of the shards, so that the two waits do not add up. `I-Acc9` gives a change 60 s, not for ever |
+| **F2, medium.** `kiseki-client rights apply` walks directories. An S3 object `d/sub/x` whose `d/sub` was never made is in no listing of `d`, so it is passed over, and the command reports success | **`apply` finds these too**, and what it cannot reach it names, and fails |
+| **F3, low.** An NFSv4 lock outlives the `write` right that it was taken by; a native lease does not | owed: judged again when somebody else wants the lock |
+| **F4, low, partly inferred.** Across shards a rename answers EXDEV, and `mv` then makes a copy, which has the mover as owner and the inherited list | owed: the guide says it |
+
+Seams that were followed and hold: one identity for token, S3 key, certificate and ticket; the end of a provider, key or session, also at a node that was away; an open NFS file
+and a pNFS layout after a withdrawal; handles and ids after a rename; a multipart upload whose directory got another list; one rule for slashes and dots; two protocols that
+change one list; positions after a split or merge; what FUSE keeps; error codes and what a refusal tells.
+Not looked at: a restart in the middle of a change of rights, mixed versions, NFSv4 state beyond locks, Kerberos contexts after a restart.

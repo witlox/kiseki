@@ -61,7 +61,7 @@ async fn then_replicated(w: &mut KisekiWorld) {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let mut acked = 0u32;
     for id in 1..=3u64 {
-        if !c.read_from(id).await.is_empty() {
+        if !c.read_from(id).is_empty() {
             acked += 1;
         }
     }
@@ -359,7 +359,7 @@ async fn then_no_loss(w: &mut KisekiWorld) {
     // majority's state machines.
     let mut survivors_with_data = 0u32;
     for id in 2..=3u64 {
-        if !c.read_from(id).await.is_empty() {
+        if !c.read_from(id).is_empty() {
             survivors_with_data += 1;
         }
     }
@@ -470,7 +470,7 @@ async fn then_stale_reads(w: &mut KisekiWorld) {
     let c = ensure_raft_cluster(w).await;
     // Read does not panic / does not return an error; either Some or
     // empty Vec is valid (the leader may have applied nothing yet).
-    let _ = c.read_from(1).await;
+    let _ = c.read_from(1);
 }
 
 // === Scenario 7: Quorum recovery ===

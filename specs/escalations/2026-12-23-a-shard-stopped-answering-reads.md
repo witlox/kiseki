@@ -44,7 +44,7 @@ every 60 s from the start of the node, waits for the same lock and made it likel
   `run_main → submit_shard_config → JoinHandle::join`.
 - *Fixed:* `run_blocking` tells tokio that the worker blocks (`block_in_place`), so its
   tasks move to another one. It covers splits and merges from the admin service too.
-- *Test:* `a_blocking_call_lets_the_next_in_line_for_the_state_run` fails every time
+- *Test:* `a_blocking_call_lets_the_task_run_that_it_waits_for` fails every time
   without it.
 
 ## The same deadlock through another lock (2026-12-23)

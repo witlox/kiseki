@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1619,7 +1619,7 @@
+         let on_workers = tokio::runtime::Handle::try_current()
+             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+         if on_workers {
+-            tokio::task::block_in_place(|| self.inner.lock())
++            self.inner.lock()
+         } else {
+             self.inner.lock()
+         }

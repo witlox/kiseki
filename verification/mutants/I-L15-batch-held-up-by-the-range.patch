@@ -1,10 +1,9 @@
 diff --git a/crates/kiseki-log/src/raft/openraft_store.rs b/crates/kiseki-log/src/raft/openraft_store.rs
-index 9f6c7e09..456b720f 100644
 --- a/crates/kiseki-log/src/raft/openraft_store.rs
 +++ b/crates/kiseki-log/src/raft/openraft_store.rs
-@@ -869,6 +869,9 @@ impl OpenRaftLogStore {
+@@ -1000,6 +1000,9 @@
          // intent checks it (`put_intent_and_fan`).
-         let state = self.state.lock().await.effective_state();
+         let state = self.state().await.effective_state();
          state.admit_write(self.shard_id)?;
 +        for item in &items {
 +            self.precheck_append(crate::delta::OperationType::Create, &item.hashed_key).await?;

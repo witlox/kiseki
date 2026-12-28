@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/fjall_log_store.rs
++++ b/crates/kiseki-raft/src/fjall_log_store.rs
+@@ -562,7 +562,7 @@
+ 
+     /// How [`Self::set_meta`] commits.
+     fn meta_mode(&self) -> PersistMode {
+-        if self.sync_per_write {
++        if self.sync_per_write && self.coalescer.is_none() {
+             PersistMode::SyncAll
+         } else {
+             PersistMode::Buffer

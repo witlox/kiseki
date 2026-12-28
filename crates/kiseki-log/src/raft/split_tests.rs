@@ -311,7 +311,7 @@ fn a_shard_is_born_only_before_its_split_is_over() {
 #[tokio::test]
 async fn a_snapshot_has_the_splits() {
     async fn through_a_snapshot(from: ShardSmInner) -> ShardSmInner {
-        let machine = |i| ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(i)));
+        let machine = |i| ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(i)));
         let image = machine(from).build_snapshot().await.unwrap();
         let mut to = machine(shard(S));
         to.install_snapshot(&image.meta, image.snapshot)
