@@ -1272,6 +1272,8 @@ tenant gives a new namespace) did not.
 - An overwrite asks too, although the file keeps its list: if it is gone by the time the log
   comes to the write, the write makes it, and with this list.
 - The start of an upload makes nothing, so there a copy that is a minute old will do.
+Measured 2026-12-28 (three nodes on one machine, PUTs of 4 KiB over S3, four runs each): no difference that can be
+told from the noise. Median 4.0 to 4.6 ms with 8 writers (before: 3.9 to 5.3), 10.3 to 13.4 ms with 64 (before: 11.0 to 20.1).
 
 ### D8. Namespaces and defaults
 
