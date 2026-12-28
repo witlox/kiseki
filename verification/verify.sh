@@ -14,7 +14,7 @@ fi
 # only an EMPTY unit list, so deleting 23 of 24 units would still have printed
 # "All 1/1 Anneal Receipt v3 files verified" and exited 0. A floor or a
 # self-derived count cannot detect its own erosion.
-EXPECTED_UNITS=27
+EXPECTED_UNITS=28
 
 # ---------------------------------------------------------------------------
 # 1. Zero-Duplication Gate: zero standalone/copied .rs files in verification/
@@ -50,7 +50,7 @@ if [[ "${PROTOCOLS_ONLY}" == "0" ]]; then
     "$@"
 
   # -------------------------------------------------------------------------
-  # 3. Cryptographic Receipt v3 Audit (27/27 verified & untainted)
+  # 3. Cryptographic Receipt v3 Audit (28/28 verified & untainted)
   # -------------------------------------------------------------------------
   echo "[3/5] Auditing Receipt v3 artifacts for zero taint..."
   python3 - "${SCRIPT_DIR}/batch.json" "${SCRIPT_DIR}/receipts" "${EXPECTED_UNITS}" "${SCRIPT_DIR}/.." <<'PY'
@@ -290,6 +290,7 @@ THEOREM_MODULES=(
   BridgeReclaimFenceKernel
   BridgeShardRangeKernel
   BridgeRightsKernel
+  BridgeAuditRetentionKernel
   BridgeNodeDrainKernel
   TheoremAll
 )
@@ -464,6 +465,8 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeRightsKernel.policy_says_what_it_says
   Kiseki.Theorem.BridgeRightsKernel.policy_least
   Kiseki.Theorem.BridgeRightsKernel.rights_kernel_least
+  Kiseki.Theorem.BridgeAuditRetentionKernel.bridge_I_A8
+  Kiseki.Theorem.BridgeAuditRetentionKernel.nothing_leaves_under_a_hold
   Kiseki.Theorem.BridgeNodeDrainKernel.floor_holds
   Kiseki.Theorem.BridgeNodeDrainKernel.bridge_I_N3
   Kiseki.Theorem.BridgeNodeDrainKernel.floor_refuses_below_rf
