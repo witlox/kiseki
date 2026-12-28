@@ -457,7 +457,10 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeShardRangeKernel.bridge_I_L14
   Kiseki.Theorem.BridgeShardRangeKernel.bridge_I_L17
   Kiseki.Theorem.BridgeShardRangeKernel.split_halves_partition
+  Kiseki.Theorem.BridgeRightsKernel.bridge_I_Acc2
+  Kiseki.Theorem.BridgeRightsKernel.bridge_I_Acc3
   Kiseki.Theorem.BridgeRightsKernel.bridge_I_Acc4
+  Kiseki.Theorem.BridgeRightsKernel.bridge_I_Acc5
   Kiseki.Theorem.BridgeRightsKernel.policy_says_what_it_says
   Kiseki.Theorem.BridgeRightsKernel.policy_least
   Kiseki.Theorem.BridgeRightsKernel.rights_kernel_least

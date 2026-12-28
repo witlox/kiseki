@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/grpc/adapter.rs
++++ b/crates/kiseki-gateway/src/native/grpc/adapter.rs
+@@ -173,7 +173,7 @@
+         // v1: identical wire content, just framed. Future work: emit
+         // per-chunk sealed envelopes for TrustedCompute and lazy-stream
+         // chunks from the chunk store directly.
+-        let principal = principal_from_request(&request);
++        let principal = principal_from_request(&Request::new(()));
+         let req = request.into_inner();
+         let resp = self.inner.get_object(&principal, req).await?;
+         let header = np::GetObjectChunk {

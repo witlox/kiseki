@@ -113,7 +113,10 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.BridgeShardRangeKernel.bridge_I_L14
 #print axioms Kiseki.Theorem.BridgeShardRangeKernel.bridge_I_L17
 #print axioms Kiseki.Theorem.BridgeShardRangeKernel.split_halves_partition
+#print axioms Kiseki.Theorem.BridgeRightsKernel.bridge_I_Acc2
+#print axioms Kiseki.Theorem.BridgeRightsKernel.bridge_I_Acc3
 #print axioms Kiseki.Theorem.BridgeRightsKernel.bridge_I_Acc4
+#print axioms Kiseki.Theorem.BridgeRightsKernel.bridge_I_Acc5
 #print axioms Kiseki.Theorem.BridgeRightsKernel.policy_says_what_it_says
 #print axioms Kiseki.Theorem.BridgeRightsKernel.policy_least
 #print axioms Kiseki.Theorem.BridgeRightsKernel.rights_kernel_least

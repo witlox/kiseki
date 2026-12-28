@@ -9,6 +9,19 @@
   the policy only narrows, and the admin may change rights by office.
   Replace any of the predicates by `True` and the proof fails.
 
+  **`I-Acc2`, `I-Acc3`, `I-Acc5`: bridged, conditional** (`bridge_I_Acc2`,
+  `bridge_I_Acc3`, `bridge_I_Acc5`). If an answer, a change or a refusal comes
+  only after the kernel's answer, folded as above, for the rights that the
+  lemma names, the lemma holds. That it does come after it, by a view as
+  recent as (Z) asks, and that the answer is taken from that view, are
+  hypotheses: they are about the callers, `mem_gateway/{asked,changes,judge}.rs`,
+  and stand on their tests and mutants.
+
+  The model has one key for a name with and without a slash at its end. The code
+  asks a policy about a directory by the name with the slash. So what is said here
+  of a policy holds for one that says the same of both, and of others only where a
+  name is not first a file and then a directory.
+
   `policy_least` is about the policy, which the model has as a function: one
   that is made of statements by the kernel's rules never allows a request
   without an identity what it refuses an identity. That is the hypothesis of
@@ -28,8 +41,8 @@
   - `hasRight` is `Entry.has`: the entry is for the thing itself and has the
     right in its set. For a statement: the right, and a name that fits;
   - `byOffice` holds for the tenant's admin and the right to change rights;
-  - `I-Acc4` says that every surface asks this one decision and no other.
-    What calls it, no proof says.
+  - that every surface asks this one decision and no other: what calls it, no
+    proof says.
 
   The predicates are restated byte-identical under `kernel-bridge-sync`
   markers.
@@ -180,6 +193,124 @@ theorem bridge_I_Acc4 (X : AccExec)
   obtain ⟨g, hg, he⟩ := hd i k R σ N
   rw [he, all_congr' fun gx => granted_is_may (hg gx), all_and]
   rfl
+
+/-! ## What asks the decision -/
+
+/-- `granted` was asked for every right of `R` in a request about `k`, and all its
+    answers together are `r`. -/
+def Decided (X : AccExec) (i : Option Ident) (k : Key) (R : List (Target × Right)) (σ : State)
+    (N : NsRights) (r : Bool) : Prop :=
+  ∃ g : Target × Right → Bool, (∀ gx, Granted X i k σ N gx (g gx)) ∧ r = R.all g
+
+theorem decided_is_may {X : AccExec} {i : Option Ident} {k : Key} {R : List (Target × Right)}
+    {σ : State} {N : NsRights} {r : Bool} (h : Decided X i k R σ N r) :
+    X.may i k R σ N = r := by
+  obtain ⟨g, hg, he⟩ := h
+  rw [he, all_congr' fun gx => granted_is_may (hg gx), all_and]
+  rfl
+
+theorem decided {X : AccExec} (h4 : I_Acc4 X) {i : Option Ident} {k : Key}
+    {R : List (Target × Right)} {σ : State} {N : NsRights} {r : Bool}
+    (h : Decided X i k R σ N r) : X.decide i k R σ N = r :=
+  (h4 i k R σ N).trans (decided_is_may h)
+
+/-- What was judged stays so if it says less. -/
+theorem judged_mono {X : AccExec} {all : Bool} {t₀ age τ : Nat} {k : Key}
+    {P Q : (ShardId → Nat) → State → NsRights → Prop} (h : ∀ W σ N, P W σ N → Q W σ N)
+    (hj : X.judged all t₀ age τ k P) : X.judged all t₀ age τ k Q := by
+  obtain ⟨h0, W, hc, t', ht, hz, hp⟩ := hj
+  exact ⟨h0, W, hc, t', ht, hz, h _ _ _ hp⟩
+
+/-- **Bridge to `I_Acc2`.** Hypotheses: `h4`, that the system's decision is D18's,
+    which `bridge_I_Acc4` has from the kernel; `hread`, that a read is answered only
+    after the kernel, folded over the lists of one view and a state of the namespace,
+    said yes, and that the view and the state are as recent as (Z) asks. In code that view is the look at the
+    name and what is above it (`look.rs`), taken after the read floor. That it is as
+    recent as said here is the premise, not a consequence. -/
+theorem bridge_I_Acc2 (X : AccExec)
+    (h4 : I_Acc4 X)
+    (hread : ∀ t r w d, X.E.label t = .read r → r.answer = .ok w (some d) →
+      (X.shown t = true ∧
+        X.judged r.coversAll (X.rq t).began r.rightsAge t r.key fun W σ N =>
+          W ((X.E.sys t).map r.key) = w ∧ X.covers false (X.wq d).began t W r.key ∧
+          (∀ a ∈ X.dirs σ r.key, ∀ d₀, σ a = some d₀ →
+            X.covers true (X.wq d₀).began t W r.key) ∧
+          Decided X (X.rq t).who r.key [(some r.key, .read)] σ N true) ∨
+      (X.shown t = false ∧ ∃ f ∈ X.refusals t, f.req = X.rq t ∧ f.key = r.key ∧
+        f.asked = [(some r.key, .read)] ∧ f.age = r.rightsAge ∧ f.all = r.coversAll)) :
+    I_Acc2 X := by
+  intro t r w d hl ha
+  refine (hread t r w d hl ha).imp ?_ id
+  intro ⟨hs, hj⟩
+  exact ⟨hs, judged_mono (fun _ _ _ ⟨h1, h2, h3, hr⟩ => ⟨h1, h2, h3, decided h4 hr⟩) hj⟩
+
+/-- **Bridge to `I_Acc3`.** Hypotheses: `h4` as in `bridge_I_Acc2`; `hchange`, that a
+    delta enters a shard only after the kernel said yes to what the change needs, by a
+    view as recent as (Z) asks. In code that is `changes.rs`, after `I-V3`'s floor.
+
+    Two things are not asked of the kernel there. That the tenant's admin may name an
+    object that never had a name is by office (`Wants::NameUnnamed`), as `byOffice` says
+    here, too. And a server of one node keeps no lists of files and directories, so
+    a directory there changes nobody's rights, and nobody is asked for `rights` when it is
+    put on names that are there (ADR-059 D8): of such a server the hypothesis is not true,
+    and this bridge says nothing. -/
+theorem bridge_I_Acc3 (X : AccExec)
+    (h4 : I_Acc4 X)
+    (hchange : ∀ t s d, d ∈ ((X.E.sys t).shards s).log ++ ((X.E.sys t).shards s).intents →
+      ∃ τ, τ ≤ t ∧ X.judged true (X.wq d).began 0 τ d.key fun W σ N =>
+        (X.isDir d.idem = true → σ d.key = none → X.coversBelow (X.wq d).began τ W d.key) ∧
+        Decided X (X.wq d).who d.key (X.need σ d) σ N true ∧
+        (X.captures σ d →
+          Decided X (X.wq d).who d.key [(X.dir σ d.key, .rights)] σ N true)) :
+    I_Acc3 X := by
+  intro t s d hm
+  obtain ⟨τ, ht, hj⟩ := hchange t s d hm
+  exact ⟨τ, ht, judged_mono (fun _ _ _ ⟨h1, h2, h3⟩ =>
+    ⟨h1, decided h4 h2, fun hc => decided h4 (h3 hc)⟩) hj⟩
+
+/-- `may_know` of `judge.rs` answered `r`: one of the three questions is asked of the
+    kernel and says yes, or all say no. Whether somebody may list is asked of the policy
+    about the directory that the thing is in (`directory_of`), and not about the thing. -/
+def MayKnow (X : AccExec) (i : Option Ident) (a : Key) (σ : State) (N : NsRights)
+    (r : Bool) : Prop :=
+  ∃ rd ls ps, Decided X i a [(some a, .read)] σ N rd ∧
+    Decided X i (X.folder a) [(X.dir σ a, .list)] σ N ls ∧ Decided X i a [(some a, .pass)] σ N ps ∧
+    r = (rd || ls || ((match σ a with | some d => X.isDir d.idem | none => false) && ps))
+
+theorem mayKnow_of {X : AccExec} (h4 : I_Acc4 X)
+    {i : Option Ident} {a : Key} {σ : State} {N : NsRights} {r : Bool}
+    (h : MayKnow X i a σ N r) : X.mayKnow X.decide i a σ N = r := by
+  obtain ⟨rd, ls, ps, h1, h2, h3, he⟩ := h
+  unfold AccExec.mayKnow
+  rw [decided h4 h1, decided h4 h2, decided h4 h3, he]
+  cases σ a <;> rfl
+
+/-- **Bridge to `I_Acc5`.** Hypotheses: `h4` as in `bridge_I_Acc2`; `hrefuse`, that a
+    request is refused only after the kernel said no, and is told that something is
+    there only after the kernel said that it may know it, and that something is not
+    there only after the kernel said that it may not. In code that is `Judge::says`. -/
+theorem bridge_I_Acc5 (X : AccExec)
+    (h4 : I_Acc4 X)
+    (hrefuse : ∀ t, ∀ f ∈ X.refusals t,
+      ((f.age = 0 ∧ f.all = true) ∨
+        ∃ r, X.E.label t = .read r ∧ f.age = r.rightsAge ∧ f.all = r.coversAll) ∧
+      X.judged f.all f.req.began f.age t f.key fun _ σ N =>
+        Decided X f.req.who f.key f.asked σ N false ∧
+        match f.told with
+        | none => (σ f.key).isSome = true → MayKnow X f.req.who f.key σ N false
+        | some none => True
+        | some (some a) => a ∈ f.key :: X.dirs σ f.key ∧ MayKnow X f.req.who a σ N true) :
+    I_Acc5 X := by
+  intro t f hf
+  obtain ⟨ha, hj⟩ := hrefuse t f hf
+  refine ⟨ha, judged_mono (fun _ σ N ⟨h1, h2⟩ => ⟨decided h4 h1, ?_⟩) hj⟩
+  revert h2
+  cases f.told with
+  | none => exact fun h2 hs => mayKnow_of h4 (h2 hs)
+  | some g =>
+      cases g with
+      | none => exact fun _ => trivial
+      | some a => exact fun ⟨hm, hk⟩ => ⟨hm, mayKnow_of h4 hk⟩
 
 /-! ## Policies -/
 

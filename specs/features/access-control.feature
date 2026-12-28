@@ -5,8 +5,28 @@ Feature: Access control inside a tenant
   and every protocol asks the same decision (`theorem.md` clause (Z), family
   I-Acc).
 
-  Specified, not built (GH #117): every scenario here is deferred until the
-  surface that it needs is there.
+  Written before the code (GH #117), as the rules that it was to meet. It is
+  built (ADR-059), and what runs on a cluster is in `authentication.feature`.
+  The scenarios here stay deferred: they say what was meant, and no step runs
+  them. Where they and ADR-059 differ, the ADR is right. Two things came out
+  otherwise. An S3 key that has run out is told 400 "ExpiredToken", as AWS does.
+  And in a bucket that does not let somebody in, they are refused, not told
+  that there is no such object: that a bucket exists is no secret in its tenant.
+  Where the rules are tested:
+
+  - who asks: `cluster_control/sessions/tests.rs`, `s3_identity.rs`,
+    `nfs_passes.rs`; on a cluster "Whoever shows a token is who it says";
+  - reads: `rights_read.rs`, `rights_posix.rs`, `several_shards.rs`, and
+    `nfs4_locks.rs` for an open file; on a cluster every scenario of I-Acc2;
+  - changes: `rights_write.rs`, `rights_change.rs`, and `s3_policy.rs` for a
+    slow body; on a cluster every scenario of I-Acc3;
+  - the decision: `kiseki-common/src/rights/tests.rs`, `policy_text/tests.rs`;
+    on a cluster the two of I-Acc4;
+  - the list and its views: `rights_made.rs`, `rights_files.rs`,
+    `rights_nfs.rs`, `rights_change.rs`; on a cluster the one of I-Acc7;
+  - the tenant's admin: `judge/tests.rs`, and for the record of a change
+    `kiseki-control/src/grpc/rights/tests.rs`; on a cluster "An object is
+    reached by its name".
 
   Background:
     Given a 3-node mTLS kiseki cluster

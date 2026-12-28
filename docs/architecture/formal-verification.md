@@ -1,6 +1,6 @@
 # Formal Verification (Lean 4)
 
-Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **27 Anneal units** prove per-function contracts of **176 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 43 modules) **derives all eight safety clauses**, (N) and (Z) included, **from 51 lemma hypotheses** and proves them satisfiable and non-vacuous (**20 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **76 replayed bridge theorems** connect all ten protocol modules, and ten Anneal units, to those lemmas. **160 of the 221 invariants** in `specs/invariants.md` are claimed by a gated row, and 184 are named by some `.lean` file.
+Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **27 Anneal units** prove per-function contracts of **176 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 44 modules) **derives all eight safety clauses**, (N) and (Z) included, **from 51 lemma hypotheses** and proves them satisfiable and non-vacuous (**23 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **83 replayed bridge theorems** connect all ten protocol modules, and ten Anneal units, to those lemmas. **164 of the 231 invariants** in `specs/invariants.md` are claimed by a gated row, and 188 are named by some `.lean` file.
 
 Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, property-based tests, Cucumber BDD scenarios, and multi-node fault injection) exercises runtime behavior across sampled executions, an Anneal proof covers **every** legal input and caller-memory layout of the function it targets — with **zero code duplication** (`0` `.rs` files in `verification/`). A protocol module covers every interleaving **of its model**, and nothing connects the model to the shipped code.
 
@@ -19,7 +19,7 @@ Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, proper
   - All ten modules are connected to the theorem: a bridge in `verification/theorem/` maps each module's model into the abstract one and proves an abstract lemma from the module's own theorems. Most bridges are conditional on hypotheses they state.
   - A module claims only the invariants its theorems support.
   - A bridge that contradicts the spec produces a spec finding (`specs/theorem-gaps.md`), never a weaker proof.
-- **"161 of 231"** counts invariants whose ID a gated README row claims. 185 of 231 (2026-12-26) are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
+- **"164 of 231"** counts invariants whose ID a gated README row claims. 188 of 231 (2026-12-28) are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
 
 Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced** is recorded in `specs/escalations/` and `specs/architecture/enforcement-map.md`, not here.
 
@@ -94,7 +94,7 @@ Each Anneal unit executes six fail-closed phases inside a `bubblewrap` (`linux_b
 5. **Proof elaboration**: Elaborates `Proof.lean` against `Expected.claim`, discharging `Trusted.MirSemantics.CrateTheorem` (Profile v1 `lean-miri`) or `Trusted.MirSemantics.UnitTheoremV2` (Profile v2 `CallerMemory`).
 6. **Standalone kernel replay & receipt emission**: Replays all compiled `.olean` declarations from scratch in an independent kernel checker (`leanexport` + `nanoda_bin`), verifying **`0 sorry`**, **`[propext]`**-only axioms, and **`taint_reasons: []`**, then emits a cryptographic Receipt v3 JSON artifact under `verification/receipts/`.
 
-In parallel, `./verification/verify.sh` compiles the 10 protocol modules and the `AllProtocols` aggregator in `verification/protocols/` with `-DwarningAsError=true`, audits `#print axioms` across the 184 theorems listed in `REPLAY_DECLS` (81 protocol, 23 theorem, 80 bridge) (`0 sorryAx`, constructive axioms `⊆ {propext, Quot.sound}`), and replays their transitive declaration cone through `nanoda_bin`. The 44 theorem modules in `verification/theorem/` go through the same compile, axiom audit and replay; their 102 theorems are the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`. The eleven `Bridge*Kernel.lean` modules restate Anneal unit predicates, because no one Lean environment can import two units' `Spec` modules. `verify.sh` therefore compiles each unit's `Spec.lean` on its own and has Lean prove every restatement equal to the unit's definition by `rfl`, one environment per (unit, bridge) pair. That makes the link from an Anneal unit to a kernel bridge a Lean check, not a text comparison.
+In parallel, `./verification/verify.sh` compiles the 10 protocol modules and the `AllProtocols` aggregator in `verification/protocols/` with `-DwarningAsError=true`, audits `#print axioms` across the 187 theorems listed in `REPLAY_DECLS` (81 protocol, 23 theorem, 83 bridge) (`0 sorryAx`, constructive axioms `⊆ {propext, Quot.sound}`), and replays their transitive declaration cone through `nanoda_bin`. The 44 theorem modules in `verification/theorem/` go through the same compile, axiom audit and replay; their 106 theorems are the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`. The eleven `Bridge*Kernel.lean` modules restate Anneal unit predicates, because no one Lean environment can import two units' `Spec` modules. `verify.sh` therefore compiles each unit's `Spec.lean` on its own and has Lean prove every restatement equal to the unit's definition by `rfl`, one environment per (unit, bridge) pair. That makes the link from an Anneal unit to a kernel bridge a Lean check, not a text comparison.
 
 ---
 
@@ -154,18 +154,18 @@ Where pure decision logic lives alongside `serde`-, `tokio`-, or `libc`-dependen
 
 ---
 
-## Coverage: 161 of 231 invariants claimed
+## Coverage: 164 of 231 invariants claimed
 
 `python3 verification/invariant-attribution.py --coverage` computes two figures:
 
-- **161 of 231 invariants are claimed** by a README row, and the attribution gate checks every such claim.
-- **185 of 231 are named** (2026-12-26) by some `.lean` file outside `verification/theorem/`.
+- **164 of 231 invariants are claimed** by a README row, and the attribution gate checks every such claim.
+- **188 of 231 are named** (2026-12-28) by some `.lean` file outside `verification/theorem/`.
 
 Lemma hypotheses are excluded by rule, because naming an ID as a hypothesis assumes the invariant rather than proving it.
 
-**The 70 unclaimed invariants:**
+**The 67 unclaimed invariants:**
 
-- 9 are of the family `I-Acc`, rights inside a tenant, added on 2026-12-26 and half built (`I-Acc4` is claimed by unit 27). Six of them are lemma hypotheses of clause (Z).
+- 6 are of the family `I-Acc`, rights inside a tenant, added on 2026-12-26 (`I-Acc2` to `I-Acc5` are claimed by unit 27). Two of them, `I-Acc1` and `I-Acc7`, are lemma hypotheses of clause (Z).
 - 9 are deliberately not mechanized. `verification/README.md` gives the reason for each.
 - 1 is named only as a lemma hypothesis (theorem gap G34; the others, `I-V5`, `I-L16` and `I-L17`, are claimed since 2026-12-23, -24 and -25).
 - 1 was added in Phase 23e (G39a): `I-K21`, named only as a lemma hypothesis.
@@ -211,7 +211,7 @@ I-SF3 (B4) and I-T2, from
 | 24 | `inplace_fuse_safety_kernel` | Profile v1 | `crates/kiseki-fuse/src/fuse_safety_kernel.rs` | `I-FUSE-1`..`I-FUSE-8`, [ADR-043](../decisions/adr/043-system-library-ffi.md) | Exactly-once `ReplySlot` CAS finalization, `EIO` + metric fallback on unconsumed drop, bridge panic/cancel isolation -> `EIO` + guaranteed `in_flight` slot release, `ZeroOnCancel` drop zeroization, non-blocking `EAGAIN` slot backpressure, underflow-free pending counter release, session exit classification, and bounded watchdog remount vs lazy unmount (`MNT_DETACH`). |
 | 25 | `inplace_reclaim_fence_kernel` | Profile v1 | `crates/kiseki-chunk/src/reclaim_fence_kernel.rs` | `I-C2b`, [ADR-051](../decisions/adr/051-chunk-namespace-attribution-for-retention-holds.md) | No reclaim on a node while a retention hold is in the replicated state or the node is behind its leader |
 | 26 | `inplace_shard_range_kernel` | Profile v1 | `crates/kiseki-common/src/shard_range_kernel.rs` | `I-L14`, `I-L17`, [ADR-033](../decisions/adr/033-initial-shard-topology.md), [ADR-034](../decisions/adr/034-shard-merge.md) | The order of two 256-bit keys, and whether a key is in a shard's range |
-| 27 | `inplace_rights_kernel` | Profile v1 | `crates/kiseki-common/src/rights_kernel.rs` | `I-Acc4`, [ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md) | Who may do what inside a tenant: an entry, a list, a policy, and the right by office. No surface asks it yet |
+| 27 | `inplace_rights_kernel` | Profile v1 | `crates/kiseki-common/src/rights_kernel.rs` | `I-Acc2`, `I-Acc3`, `I-Acc4`, `I-Acc5`, [ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md) | Who may do what inside a tenant: an entry, a list, a policy, and the right by office. Every surface asks it, which tests show and not the unit |
 
 ### Layer 2: 10 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules (`81` replayed theorems)
 
@@ -287,7 +287,7 @@ cargo anneal setup
 # Full gate: zero-duplication check + 27 Anneal MIR units + Receipt v3 taint audit + 10 Lean 4 protocol modules + the theorem and its bridges
 make verify-lean
 
-# Protocol-only gate: compile the 10 protocol modules + aggregator and the 44 theorem modules, axiom audit, nanoda_bin replay of the 184 theorems
+# Protocol-only gate: compile the 10 protocol modules + aggregator and the 44 theorem modules, axiom audit, nanoda_bin replay of the 187 theorems
 ./verification/verify.sh --protocols-only
 
 # Single Anneal MIR unit

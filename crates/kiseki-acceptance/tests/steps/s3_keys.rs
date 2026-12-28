@@ -55,7 +55,7 @@ pub(super) fn cluster(w: &KisekiWorld) -> &ClusterHarness {
 
 /// `kiseki-admin <args>` as the admin of `tenant`, asking the nodes from
 /// `first` on: what it prints, or why it failed.
-fn admin(
+pub(super) fn admin(
     w: &KisekiWorld,
     tenant: &str,
     first: usize,
@@ -784,7 +784,7 @@ fn refuses(w: &KisekiWorld, node: u64, request: (&str, &str, Option<&str>)) {
     assert!(told.contains("AccessDenied"), "node {node}: {told}");
 }
 
-#[then("within 60 seconds every node takes new objects, and refuses to replace one")]
+#[then("within 60 seconds every node takes new objects, and refuses to replace or remove one")]
 async fn then_only_added(w: &mut KisekiWorld) {
     let key = Some(parts(&w.s3_keys.keys[0]));
     let bucket = format!("/{}", w.s3_keys.bucket);
@@ -792,6 +792,7 @@ async fn then_only_added(w: &mut KisekiWorld) {
     for node in NODES {
         node_lists(w, node, 403).await;
         refuses(w, node, ("PUT", &object, Some("another")));
+        refuses(w, node, ("DELETE", &object, None));
         // Who may add may know that the name is taken.
         let (status, told) = curl(w, node, key, ("CREATE", &object, Some("another")));
         assert_eq!(status, 412, "node {node}: {told}");

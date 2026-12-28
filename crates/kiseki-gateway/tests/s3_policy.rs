@@ -1,5 +1,5 @@
 //! @lemma I-Acc4. A bucket's policy over S3: whoever may change the bucket's rights reads
-//! and sets it, and nobody else (ADR-059 D9).
+//! and sets it, and nobody else (ADR-059 D9). I-Acc3: what is stored is judged when it is there.
 #![cfg(feature = "s3")]
 #![allow(clippy::unwrap_used)]
 
@@ -267,4 +267,44 @@ async fn what_is_no_policy_goes_no_further() {
     there.rights.keeps.store(false, Ordering::Relaxed);
     assert_eq!(there.told("PUT", &open).await.0, 501);
     assert_eq!(*there.leader.asked.lock().unwrap(), []);
+}
+
+/// @lemma I-Acc3. A client that sends an object slowly is judged when all of it is there, not
+/// by what it might do when it began.
+#[tokio::test]
+async fn an_object_is_judged_when_all_of_it_is_there() {
+    let everybody = |rights: &[Right]| {
+        let rights = rights.iter();
+        rights
+            .map(|right| entry(Who::Anyone, *right, ALL_OF_IT))
+            .collect::<Vec<_>>()
+    };
+    let may = everybody(&[Right::Pass, Right::List, Right::Read, Right::Add]);
+    let there = there(may);
+    for (name, stays, told) in [
+        ("a", true, StatusCode::OK),
+        ("b", false, StatusCode::FORBIDDEN),
+    ] {
+        let (send, pieces) = tokio::sync::mpsc::channel::<std::io::Result<&str>>(1);
+        let body = futures::stream::unfold(pieces, async |mut pieces| {
+            pieces.recv().await.map(|piece| (piece, pieces))
+        });
+        let path = format!("/trials/{name}");
+        let request = Request::builder().method("PUT").uri(&path);
+        let request = request.body(Body::from_stream(Box::pin(body))).unwrap();
+        let answer = tokio::spawn(there.s3.clone().oneshot(request));
+        send.send(Ok("half")).await.unwrap();
+        // There is a place again when the server has taken it.
+        let rest = send.reserve().await.unwrap();
+        if !stays {
+            let less = everybody(&[Right::Pass, Right::List, Right::Read]);
+            there.rights.set(Some((less, Source::Stored)));
+        }
+        rest.send(Ok(" and half"));
+        drop(send);
+        assert_eq!(answer.await.unwrap().unwrap().status(), told, "{name}");
+    }
+    assert_eq!(there.send("GET", "/trials/a", "").await.2, "half and half");
+    let absent = there.send("GET", "/trials/b", "").await.0;
+    assert_eq!(absent, StatusCode::NOT_FOUND);
 }

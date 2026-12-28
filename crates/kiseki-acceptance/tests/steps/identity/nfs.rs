@@ -4,7 +4,10 @@
 use std::net::SocketAddr;
 use std::path::Path;
 
+use kiseki_client::remote_nfs::transport::RpcTransport;
 use kiseki_client::remote_nfs::v4::Nfs4Client;
+use kiseki_gateway::error::GatewayError;
+use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::net::{TcpListener, TcpStream};
@@ -126,9 +129,7 @@ impl<'a> Asks<'a> {
     async fn at<T: Send + 'static>(
         &self,
         node: u64,
-        ask: impl AsyncFnOnce(Nfs4Client) -> Result<T, kiseki_gateway::error::GatewayError>
-            + Send
-            + 'static,
+        ask: impl AsyncFnOnce(Nfs4Client) -> Result<T, GatewayError> + Send + 'static,
     ) -> Result<T, String> {
         let port = cluster(self.w).node(node).ports.nfs_tcp;
         let address = over_tls(self.w, port, self.dir, self.login).await;
@@ -148,6 +149,63 @@ impl<'a> Asks<'a> {
         let content = [(0, name.as_bytes().to_vec())];
         let write = async move |nfs: Nfs4Client| nfs.write_named_at_offsets(name, &content).await;
         self.at(node, write).await.map(drop)
+    }
+}
+
+/// What `NFSv3` says when somebody opens a file by its name and then reads it, writes to it
+/// and removes it.
+async fn over_v3(asks: &Asks<'_>, node: u64, name: &'static str) -> [u32; 3] {
+    let port = cluster(asks.w).node(node).ports.nfs_tcp;
+    let address = over_tls(asks.w, port, asks.dir, asks.login).await;
+    let told = on_mount(move || {
+        let call = |[program, number]: [u32; 2], args: XdrWriter| {
+            let answer =
+                RpcTransport::connect(address)?.call(program, 3, number, &args.into_bytes())?;
+            let mut answer = XdrReader::new(&answer);
+            Ok::<_, GatewayError>((answer.read_u32().expect("a status"), answer.read_opaque()))
+        };
+        let mut root = XdrWriter::new();
+        root.write_string("/");
+        let mut place = XdrWriter::new();
+        place.write_opaque(&call([100_005, 1], root)?.1.expect("a handle"));
+        place.write_string(name);
+        let place = place.into_bytes();
+        let named = || {
+            let mut w = XdrWriter::new();
+            w.write_opaque_fixed(&place);
+            w
+        };
+        let file = call([100_003, 3], named())?.1.expect("a handle");
+        let on_it = |more: &[u32]| {
+            let mut w = XdrWriter::new();
+            w.write_opaque(&file);
+            more.iter().for_each(|word| w.write_u32(*word));
+            w
+        };
+        let read = call([100_003, 6], on_it(&[0, 0, 64]))?.0;
+        // One byte at the start, to the disk.
+        let write = call([100_003, 7], on_it(&[0, 0, 1, 2, 1, 0x2100_0000]))?.0;
+        Ok::<_, GatewayError>([read, write, call([100_003, 12], named())?.0])
+    });
+    told.await.expect("answers")
+}
+
+/// Alice and Bob have a file each, called as they are. At every node they read their own, and
+/// do nothing to the other's.
+pub(super) async fn each_their_own(w: &KisekiWorld, [hers, his]: [Asks<'_>; 2]) {
+    for node in NODES {
+        for (asks, own, other) in [(&hers, "alice", "bob"), (&his, "bob", "alice")] {
+            let got = asks.reads(node, own).await;
+            assert_eq!(got.as_deref(), Ok(own), "I-Acc1: node {node}");
+            let got = asks.reads(node, other).await;
+            assert!(refused(&got), "I-Acc2: node {node}: {own}: {got:?}");
+            let move_it = async move |nfs: Nfs4Client| nfs.rename_by_name(other, "taken").await;
+            for told in [asks.writes(node, other).await, asks.at(node, move_it).await] {
+                assert!(refused(&told), "I-Acc3: node {node}: {own}: {told:?}");
+            }
+            let told = over_v3(asks, node, other).await;
+            assert_eq!(told, [13; 3], "I-Acc3: node {node}: {own}, NFSv3");
+        }
     }
 }
 
@@ -181,23 +239,12 @@ async fn then_two_files_over_nfs(w: &mut KisekiWorld) {
     w.people.nfs = dirs;
 }
 
-#[then("each reads their own over NFS at every node, and is refused the other's")]
+#[then("each reads their own over NFS at every node, and can do nothing to the other's")]
 async fn then_each_their_own(w: &mut KisekiWorld) {
     let [hers, his] = &w.people.nfs[..] else {
         panic!("two certificates")
     };
-    for node in NODES {
-        for (dir, own, other) in [(hers, "alice", "bob"), (his, "bob", "alice")] {
-            let asks = Asks::of(w, dir.path());
-            let got = asks.reads(node, own).await;
-            assert_eq!(got.as_deref(), Ok(own), "I-Acc1: node {node}");
-            let got = asks.reads(node, other).await;
-            assert!(
-                refused(&got),
-                "I-Acc2: node {node}: {own} reads {other}: {got:?}"
-            );
-        }
-    }
+    each_their_own(w, [hers, his].map(|dir| Asks::of(w, dir.path()))).await;
 }
 
 /// The certificate of a machine of that tenant, which says nothing of who uses it.
@@ -231,8 +278,19 @@ pub(super) async fn answers(w: &KisekiWorld, port: u16, dir: &Path, login: Optio
     let call = [0x8000_0028_u32, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0];
     let call: Vec<u8> = call.iter().flat_map(|word| word.to_be_bytes()).collect();
     stream.write_all(&call).await.expect("sent");
-    let answer = tokio::time::timeout(Duration::from_secs(20), stream.read_u32()).await;
-    answer.expect("an answer or an end").is_ok()
+    // The xid, REPLY, MSG_ACCEPTED, a verifier that is empty, and SUCCESS.
+    let mut answer = [0; 28];
+    let read = tokio::time::timeout(Duration::from_secs(20), stream.read_exact(&mut answer)).await;
+    if read.expect("an answer or an end").is_err() {
+        return false;
+    }
+    let done = [0x8000_0018_u32, 7, 1, 0, 0, 0, 0].map(u32::to_be_bytes);
+    assert_eq!(
+        answer.as_slice(),
+        done.as_flattened(),
+        "I-PN7: a NULL is done"
+    );
+    true
 }
 
 #[then("every node's data server takes her certificate too")]

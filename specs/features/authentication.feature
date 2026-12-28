@@ -65,10 +65,10 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the first tenant's admin revokes that key with kiseki-admin
     Then every node refuses the key within 60 seconds, and still takes the tenant's other one
 
-  # ADR-059 D1. Rights will be asked for a name, so an object's id is no way
+  # ADR-059 D1. Rights are asked for a name, so an object's id is no way
   # in. What no name leads to is for the tenant's admin to name or remove.
   # Mutants: I-Acc2-*.
-  @integration @s3 @lemma:I-T1
+  @integration @s3 @lemma:I-T1 @lemma:I-Acc2
   Scenario: An object is reached by its name, and the tenant's admin can name one that has none (I-Acc2)
     Given a 3-node mTLS kiseki cluster
     When a tenant replaces an S3 object with another one
@@ -125,7 +125,7 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Given a 3-node mTLS kiseki cluster
     When a tenant stores an S3 object that every node serves
     And the tenant's admin lets anyone read that bucket and add to it, and no more
-    Then within 60 seconds every node takes new objects, and refuses to replace one
+    Then within 60 seconds every node takes new objects, and refuses to replace or remove one
     When the tenant's admin lets anyone write what is made there from now on
     Then within 60 seconds what every node takes can be replaced through every node
     When the tenant's admin no longer lets anyone add to that bucket
@@ -148,17 +148,28 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
   # ADR-059 D3: the native API takes a token of the tenant's provider, and asks again at
   # each request whether it holds. Mutants: I-Acc1-token-ignored,
   # I-Acc1-wrong-token-is-nobody, I-Acc1-token-frame-ignored,
-  # I-Acc1-listener-drops-the-office.
-  @integration @lemma:I-Acc1
+  # I-Acc1-listener-drops-the-office, I-Acc1-objects-by-nobody.
+  @integration @lemma:I-Acc1 @lemma:I-Acc2 @lemma:I-Acc3
   Scenario: Whoever shows a token is who it says, for as long as it holds (I-Acc1)
     Given a 3-node mTLS kiseki cluster
     When a tenant stores an S3 object that every node serves
     And the tenant's identity provider vouches for Alice, whom the admin lets read there
     Then within 60 seconds every node serves Alice, over gRPC and over framed TCP
-    And no node serves Bob, or somebody who shows no token, or one of another issuer
+    And no node serves Bob, or somebody who shows no token
+    And no node takes a token that is forged, over, or for another service, tenant or issuer
+    And over both Alice stores, reads and removes what is hers, and Bob nothing
     And every node knows the tenant's admin by the certificate, and takes no token beside it
     When the tenant's admin ends the sessions of that provider
     Then within 60 seconds no node takes Alice's token, and every node takes one that is issued later
+
+  # A right can be a group's, and the provider says who is in it.
+  # Mutant: I-Acc1-no-groups-in-a-token.
+  @integration @lemma:I-Acc1 @lemma:I-Acc2
+  Scenario: A team has the rights that the tenant's admin gives it (I-Acc1, I-Acc2)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's identity provider vouches for a team, whom the admin lets read there
+    Then within 60 seconds every node serves whoever is in the team, and nobody else
 
   # ADR-059 D2: where the operator permits a provider's host, its keys change without the
   # admin. A follower has the leader ask. Mutants: I-Acc1-only-the-leader-asks,
@@ -191,13 +202,13 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
   # ADR-059 D9: a policy narrows what the lists give, for every protocol. Mutants:
   # I-Acc4-policy-is-not-kept, I-Acc4-policy-is-not-asked.
   @integration @s3 @lemma:I-Acc4
-  Scenario: A bucket's policy narrows what its list gives, over every protocol (I-Acc4)
+  Scenario: A bucket's policy narrows what its list gives, over S3, the native API and a mount (I-Acc4)
     Given a 3-node mTLS kiseki cluster
     When a tenant stores an S3 object that every node serves
     And the tenant's identity provider vouches for Alice, whom the admin lets read there
     Then within 60 seconds every node serves Alice, over gRPC and over framed TCP
     When the admin sets a policy for the bucket that denies Alice that object, and allows the rest
-    Then within 60 seconds Alice opens another object there, but not that one, over any protocol
+    Then within 60 seconds Alice opens another object there, but not that one, over S3, the native API and a mount
     When the admin sets a policy that lets every identity do everything
     Then within 60 seconds every node serves Alice that object again, and nobody serves it to Bob
     And a policy that is not understood is refused, and changes nothing until the policy is removed
@@ -213,7 +224,7 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Then within 60 seconds Alice sets, reads and removes the bucket's policy over S3, on every node
     And Bob does none of it, and reads nothing of what it says
     When Alice sets a policy over S3 that denies her that object
-    Then within 60 seconds no node serves Alice that object, over any protocol
+    Then within 60 seconds no node serves Alice that object, over S3 and the native API
     And the admin finds that policy, and the list as it was
 
   # ADR-059 D3, D11: a mount is one identity, that of the token file it was started with,
@@ -239,7 +250,7 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
   # A list stays with its file. Mutants: I-Acc7, I-Acc7-mode-is-not-sent,
   # I-Acc7-a-made-mode-is-dropped.
   @integration @s3 @lemma:I-Acc7
-  Scenario: A file's mode and owner are a view of its rights, over every protocol (I-Acc7)
+  Scenario: A file's mode and owner are a view of its rights, on a mount and over S3 (I-Acc7)
     Given a 3-node mTLS kiseki cluster
     When a tenant stores an S3 object that every node serves
     And the tenant's identity provider vouches for people who may read what others make there
@@ -260,7 +271,7 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Given a 3-node mTLS kiseki cluster of its own
     When the identity provider of the tenant that NFS serves vouches for people who may add files
     Then within 60 seconds Alice and Bob each make a file over NFS, with a certificate from a token
-    And each reads their own over NFS at every node, and is refused the other's
+    And each reads their own over NFS at every node, and can do nothing to the other's
     And a machine of that tenant that shows no identity reads and makes nothing there
     And every node's data server takes her certificate too
     When the tenant's admin ends the sessions of that provider
@@ -274,7 +285,7 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Given a 3-node mTLS kiseki cluster of its own
     When the identity provider of the tenant that NFS serves has a Kerberos realm, and people may add files
     Then within 60 seconds Alice and Bob each make a file over NFS from one machine, with a ticket
-    And each reads their own with it at every node, and is refused the other's
+    And each reads their own with it at every node, and can do nothing to the other's
     And with a certificate from a token Alice is the same person
     And a machine of that tenant that shows no identity reads and makes nothing there
     And every node's data server takes her ticket too

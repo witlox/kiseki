@@ -1,0 +1,19 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -198,7 +198,15 @@
+                 return Err(composition_missing(id));
+             };
+             let look = self.look(&counts, &name, until).await?;
+-            match says_of(id, who, &counts, &look, wants) {
++            static ONCE: std::sync::Mutex<Vec<(kiseki_common::rights::Whose, String)>> =
++                    std::sync::Mutex::new(Vec::new());
++                let one = (who.whose(), format!("{wants:?}"));
++            let says = says_of(id, who, &counts, &look, wants);
++            if matches!(says, Some(Verdict::Yes)) {
++                ONCE.lock().unwrap().push(one.clone());
++            }
++            match says {
++                _ if ONCE.lock().unwrap().contains(&one) => return Ok(()),
+                 None => {}
+                 Some(Verdict::Yes) => return Ok(()),
+                 Some(Verdict::Refused) => return Err(GatewayError::AccessDenied),

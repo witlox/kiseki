@@ -5,7 +5,7 @@
 use kiseki_keymanager::kerberos::testing::{keytab, principal, service_key, Client, Request};
 use kiseki_keymanager::kerberos::{Etype, ServiceKey};
 
-use super::nfs::{answers, machine, refused, Asks, MAY_ADD};
+use super::nfs::{answers, each_their_own, machine, refused, Asks, MAY_ADD};
 use super::*;
 use crate::steps::client_mount::OWNER;
 use crate::steps::s3_keys::S3Keys;
@@ -236,24 +236,13 @@ async fn then_two_files_with_tickets(w: &mut KisekiWorld) {
     w.people.nfs = vec![machine];
 }
 
-#[then("each reads their own with it at every node, and is refused the other's")]
+#[then("each reads their own with it at every node, and can do nothing to the other's")]
 async fn then_each_reads_their_own(w: &mut KisekiWorld) {
     let machine = w.people.nfs[0].path();
     let [hers, his] = &w.people.logins[..] else {
         panic!("two logins")
     };
-    for node in NODES {
-        for (login, own, other) in [(hers, "alice", "bob"), (his, "bob", "alice")] {
-            let asks = Asks::with(w, machine, login);
-            let got = asks.reads(node, own).await;
-            assert_eq!(got.as_deref(), Ok(own), "I-Acc1: node {node}");
-            let got = asks.reads(node, other).await;
-            assert!(
-                refused(&got),
-                "I-Acc2: node {node}: {own} reads {other}: {got:?}"
-            );
-        }
-    }
+    each_their_own(w, [hers, his].map(|login| Asks::with(w, machine, login))).await;
 }
 
 #[then("with a certificate from a token Alice is the same person")]
@@ -299,9 +288,7 @@ async fn then_the_old_login_is_over(w: &mut KisekiWorld) {
         }
         let got = Asks::with(w, machine, &new).reads(node, "alice").await;
         assert_eq!(got.as_deref(), Ok("alice"), "node {node}");
-        assert!(Asks::with(w, machine, old)
-            .reads(node, "alice")
-            .await
-            .is_err());
+        let got = Asks::with(w, machine, old).reads(node, "alice").await;
+        assert!(got.is_err() && !refused(&got), "node {node}: {got:?}");
     }
 }
