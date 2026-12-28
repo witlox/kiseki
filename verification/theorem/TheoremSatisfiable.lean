@@ -22,7 +22,7 @@ theorem inv_all {E : Exec} (hR : Reference E) (hF : InF E) : ∀ t, Inv E.cfg (E
   induction t with
   | zero => rw [hR.1]; exact inv_init E.cfg
   | succ t ih =>
-    obtain ⟨he, hs⟩ := hR.2 t
+    obtain ⟨he, hs⟩ := hR.2.1 t
     rw [hs]
     exact inv_step ih he (fun g hg => hF.1 t g hg) (fun c hc => hF.2 t c hc)
 
@@ -69,8 +69,10 @@ theorem step_cpLog_prefix : S.cpLog <+: (rstep cfg S l).cpLog := by
   | retopo retire fresh map' i => exact List.prefix_append _ _
   | _ => exact List.prefix_refl _
 
-theorem step_audit_prefix : S.audit <+: (rstep cfg S l).audit := by
+theorem step_audit_prefix (hx : ∀ t c x h, l ≠ .expire t c x h) :
+    S.audit <+: (rstep cfg S l).audit := by
   cases l with
+  | expire t c x h => exact absurd rfl (hx t c x h)
   | ackIntent s d => dsimp only [rstep]; split <;> exact List.prefix_append _ _
   | ackSync s d => dsimp only [rstep]; split <;> exact List.prefix_append _ _
   | advanceDerived j w => dsimp only [rstep]; split <;> exact List.prefix_refl _
@@ -80,12 +82,179 @@ theorem step_audit_prefix : S.audit <+: (rstep cfg S l).audit := by
   | read r => exact List.prefix_append _ _
   | emit i t c => exact List.prefix_append _ _
   | destroyKey t i => exact List.prefix_append _ _
+  | setHold i t on => exact List.prefix_append _ _
+  | takeOn i t => exact List.prefix_append _ _
+  | setPipeline i t on => exact List.prefix_append _ _
+  | setReads i k on => exact List.prefix_append _ _
   | _ => exact List.prefix_refl _
+
+theorem step_horizon (hx : ∀ t c x h, l ≠ .expire t c x h) :
+    (rstep cfg S l).horizon = S.horizon := by
+  cases l with
+  | expire t c x h => exact absurd rfl (hx t c x h)
+  | ackIntent s d => dsimp only [rstep]; split <;> rfl
+  | ackSync s d => dsimp only [rstep]; split <;> rfl
+  | advanceDerived j w => dsimp only [rstep]; split <;> rfl
+  | _ => rfl
+
+theorem step_piped (hx : ∀ t c x h, l ≠ .expire t c x h) : (rstep cfg S l).piped = S.piped := by
+  cases l with
+  | expire t c x h => exact absurd rfl (hx t c x h)
+  | ackIntent s d => dsimp only [rstep]; split <;> rfl
+  | ackSync s d => dsimp only [rstep]; split <;> rfl
+  | advanceDerived j w => dsimp only [rstep]; split <;> rfl
+  | _ => rfl
+
+theorem step_now : S.now ≤ (rstep cfg S l).now := by
+  cases l with
+  | tick => exact Nat.le_succ _
+  | ackIntent s d => dsimp only [rstep]; split <;> exact Nat.le_refl _
+  | ackSync s d => dsimp only [rstep]; split <;> exact Nat.le_refl _
+  | advanceDerived j w => dsimp only [rstep]; split <;> exact Nat.le_refl _
+  | _ => exact Nat.le_refl _
+
+/-- `I-A8`: only its own step says that a node is away, and when. -/
+theorem step_away (h : (rstep cfg S l).lastAway x ≠ S.lastAway x) :
+    l = .auditAway x ∧ (rstep cfg S l).lastAway x = S.now := by
+  cases l with
+  | auditAway y => 
+    by_cases hy : x = y
+    · subst hy
+      exact ⟨rfl, ite_eq_left rfl⟩
+    · exact absurd (ite_eq_right hy) h
+  | ackIntent s d => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | ackSync s d => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | advanceDerived j w => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | _ => exact absurd rfl h
+
+/-- `I-A8`: a hold is set and lifted by a recorded step only. -/
+theorem step_hold (h : (rstep cfg S l).auditHold t ≠ S.auditHold t) :
+    ∃ i, l = .setHold i t ((rstep cfg S l).auditHold t) := by
+  cases l with
+  | setHold i t' on => 
+    by_cases hy : t = t'
+    · subst hy
+      exact ⟨i, by simp [rstep]⟩
+    · exact absurd (ite_eq_right hy) h
+  | ackIntent s d => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | ackSync s d => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | advanceDerived j w => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | _ => exact absurd rfl h
+
+/-- `I-A8`: and so is a pipeline. -/
+theorem step_pipeline (h : (rstep cfg S l).pipeline t ≠ S.pipeline t) :
+    ∃ i, l = .setPipeline i t ((rstep cfg S l).pipeline t) := by
+  cases l with
+  | setPipeline i t' on => 
+    by_cases hy : t = t'
+    · subst hy
+      exact ⟨i, by simp [rstep]⟩
+    · exact absurd (ite_eq_right hy) h
+  | ackIntent s d => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | ackSync s d => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | advanceDerived j w => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | _ => exact absurd rfl h
+
+/-- `I-NG7`: and the switch for reads. -/
+theorem step_reads (h : (rstep cfg S l).readsOn k ≠ S.readsOn k) :
+    ∃ i, l = .setReads i k ((rstep cfg S l).readsOn k) := by
+  cases l with
+  | setReads i k' on => 
+    by_cases hy : k = k'
+    · subst hy
+      exact ⟨i, by simp [rstep]⟩
+    · exact absurd (ite_eq_right hy) h
+  | ackIntent s d => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | ackSync s d => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | advanceDerived j w => exact absurd (by dsimp only [rstep]; split <;> rfl) h
+  | _ => exact absurd rfl h
+
+/-- `I-A8`: only an expiry says that records were removed. -/
+theorem step_marker (hx : ∀ t c x h, l ≠ .expire t c x h) {c : Cls} {t : TenantId} {x to : Nat}
+    (h : Record.expired c t x to ∈ (rstep cfg S l).audit) : Record.expired c t x to ∈ S.audit := by
+  cases l with
+  | expire t c x b => exact absurd rfl (hx t c x b)
+  | ackIntent s d =>
+    dsimp only [rstep] at h; split at h <;> simpa [Sys.setShard] using h
+  | ackSync s d =>
+    dsimp only [rstep] at h; split at h <;> simpa [Sys.setShard] using h
+  | advanceDerived j w => dsimp only [rstep] at h; split at h <;> exact h
+  | read r => simpa [rstep] using h
+  | auditAdvance s w =>
+    rcases List.mem_append.1 h with h | h
+    · exact h
+    · obtain ⟨d, _, hd⟩ := List.mem_map.1 h
+      cases hd
+  | pruneWithGap s b' => simpa [rstep, Sys.setShard] using h
+  | retopo retire fresh map' i => simpa [rstep, Sys.retopo] using h
+  | emit i t c => simpa [rstep] using h
+  | destroyKey t i => simpa [rstep] using h
+  | setHold i t on => simpa [rstep] using h
+  | takeOn i t => simpa [rstep] using h
+  | setPipeline i t on => simpa [rstep] using h
+  | setReads i k on => simpa [rstep] using h
+  | _ => exact h
+
+/-- An expiry, or a step that leaves the horizon where it is. -/
+theorem expire_or (l : Label) :
+    (∃ t c x h, l = .expire t c x h) ∨ ∀ t c x h, l ≠ .expire t c x h := by
+  cases l with
+  | expire t c x h => exact Or.inl ⟨t, c, x, h, rfl⟩
+  | _ => right; intro _ _ _ _ h; cases h
+
+/-- D13c: the reference's audit log loses nothing but what the horizon passed. -/
+theorem step_kept :
+    Kept cfg.nodeOf (rstep cfg S l).horizon S.audit (rstep cfg S l).audit := by
+  rcases expire_or l with ⟨t, c, x, h, rfl⟩ | hx
+  · refine ⟨_, _, rfl, List.filter_sublist, fun r hr hp => ?_⟩
+    rw [List.mem_filter]
+    refine ⟨hr, ?_⟩
+    show (!(r.tenant == t && r.past cfg.nodeOf
+      (rstep cfg S (.expire t c x h)).horizon)) = true
+    rw [hp, Bool.and_false]; rfl
+  · exact kept_of_prefix (step_audit_prefix hx)
+
+/-- `I-A8`: a record leaves the reference's log by an expiry only, without a
+    hold, and the pipeline has it. -/
+theorem step_leaves (he : enabled cfg S l) {r : Record} (hr : r ∈ S.audit)
+    (hn : r ∉ (rstep cfg S l).audit) :
+    S.auditHold r.tenant = false ∧ r ∈ (rstep cfg S l).piped := by
+  rcases expire_or l with ⟨t, c, x, h, rfl⟩ | hx
+  · refine ⟨?_, List.mem_append_right _ hr⟩
+    cases ht : r.tenant == t with
+    | true => rw [Nat.eq_of_beq_eq_true ht]; exact he.1
+    | false =>
+      refine absurd (List.mem_append_left _ (List.mem_filter.2 ⟨hr, ?_⟩)) hn
+      show (!(r.tenant == t && r.past cfg.nodeOf _)) = true
+      rw [ht]; rfl
+  · exact absurd ((step_audit_prefix hx).subset hr) hn
+
+theorem step_piped_sub {r : Record} (hr : r ∈ S.piped) : r ∈ (rstep cfg S l).piped := by
+  rcases expire_or l with ⟨t, c, x, h, rfl⟩ | hx
+  · exact List.mem_append_left _ hr
+  · rw [step_piped hx]; exact hr
+
+/-- After an expiry the horizon is where it was set, and otherwise where it was. -/
+theorem expire_horizon {t ten : TenantId} {c c' : Cls} {x x' b : Nat} :
+    (ten = t ∧ c' = c ∧ x' = x ∧ (rstep cfg S (.expire t c x b)).horizon ten c' x' = b) ∨
+    (rstep cfg S (.expire t c x b)).horizon ten c' x' = S.horizon ten c' x' := by
+  by_cases h : ten = t ∧ c' = c ∧ x' = x
+  · exact Or.inl ⟨h.1, h.2.1, h.2.2, ite_eq_left h⟩
+  · exact Or.inr (ite_eq_right h)
+
+theorem step_horizon_le (he : enabled cfg S l) (ten : TenantId) (c : Cls) (x : Nat) :
+    S.horizon ten c x ≤ (rstep cfg S l).horizon ten c x := by
+  rcases expire_or l with ⟨t, c', x', h, rfl⟩ | hx
+  · rcases expire_horizon (cfg := cfg) (S := S) (t := t) (c := c') (x := x') (b := h)
+        (ten := ten) (c' := c) (x' := x) with ⟨rfl, rfl, rfl, hb⟩ | hb
+    · rw [hb]; exact he.2.1
+    · rw [hb]; exact Nat.le_refl _
+  · rw [step_horizon hx]; exact Nat.le_refl _
 
 /-- Every security-relevant event is recorded, route (a), by the step that
     produces it. -/
 theorem step_records (e : Event) (he : e ∈ l.events S.now) :
-    Record.single e.id e.tenant e.cls ∈ (rstep cfg S l).audit := by
+    Record.single e.id e.tenant e.cls e.time ∈ (rstep cfg S l).audit := by
   cases l with
   | ackIntent s d =>
     simp only [Label.events, List.mem_singleton] at he; subst he
@@ -94,8 +263,10 @@ theorem step_records (e : Event) (he : e ∈ l.events S.now) :
     simp only [Label.events, List.mem_singleton] at he; subst he
     dsimp only [rstep]; split <;> simp [Sys.setShard]
   | read r =>
-    simp only [Label.events, List.mem_singleton] at he; subst he
-    simp [rstep]
+    simp only [Label.events] at he
+    split at he
+    · simp only [List.mem_singleton] at he; subst he; simp [rstep]
+    · cases he
   | destroyKey t i =>
     simp only [Label.events, List.mem_singleton] at he; subst he
     simp [rstep]
@@ -105,6 +276,15 @@ theorem step_records (e : Event) (he : e ∈ l.events S.now) :
   | retopo retire fresh map' i =>
     simp only [Label.events, List.mem_singleton] at he; subst he
     simp [rstep, Sys.retopo]
+  | setHold i t on =>
+    simp only [Label.events, List.mem_singleton] at he; subst he
+    simp [rstep]
+  | setPipeline i t on =>
+    simp only [Label.events, List.mem_singleton] at he; subst he
+    simp [rstep]
+  | setReads i k on =>
+    simp only [Label.events, List.mem_singleton] at he; subst he
+    simp [rstep]
   | _ => simp [Label.events] at he
 
 theorem step_durable (c : ChunkId) (h1 : S.durable c = true)
@@ -383,7 +563,7 @@ theorem trace_inv (t : Nat) : Inv E.cfg (E.sys t) := inv_all hR hF t
 omit hF in
 theorem trace_step (t : Nat) :
     enabled E.cfg (E.sys t) (E.label t) ∧
-      E.sys (t + 1) = rstep E.cfg (E.sys t) (E.label t) := hR.2 t
+      E.sys (t + 1) = rstep E.cfg (E.sys t) (E.label t) := hR.2.1 t
 
 theorem trace_log_prefix (x : ShardId) :
     ∀ t t', t ≤ t' → ((E.sys t).shards x).log <+: ((E.sys t').shards x).log :=
@@ -392,9 +572,94 @@ theorem trace_log_prefix (x : ShardId) :
     exact step_log_prefix (trace_inv hR hF t) (trace_step hR t).1 x)
 
 omit hF in
-theorem trace_audit_prefix : ∀ t t', t ≤ t' → (E.sys t).audit <+: (E.sys t').audit :=
-  prefix_mono (fun t => (E.sys t).audit) (fun t => by
-    rw [(trace_step hR t).2]; exact step_audit_prefix)
+omit hF in
+theorem trace_kept (t : Nat) :
+    Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit := by
+  rw [(trace_step hR t).2]; exact step_kept
+
+omit hF in
+theorem trace_horizon (t : Nat) (ten : TenantId) (c : Cls) (x : Nat) :
+    (E.sys t).horizon ten c x ≤ (E.sys (t + 1)).horizon ten c x := by
+  rw [(trace_step hR t).2]; exact step_horizon_le (trace_step hR t).1 ten c x
+
+omit hF in
+/-- `I-A8`: a horizon is never ahead of the clock, and the log says where it
+    is. -/
+theorem trace_expired : ∀ t ten c x, 0 < (E.sys t).horizon ten c x →
+    (E.sys t).horizon ten c x ≤ (E.sys t).now ∧
+    Record.expired c ten x ((E.sys t).horizon ten c x) ∈ (E.sys t).audit := by
+  intro t
+  induction t with
+  | zero => intro ten c x h; rw [hR.1] at h; exact absurd h (Nat.lt_irrefl 0)
+  | succ t ih =>
+    intro ten c x h
+    obtain ⟨he, hs⟩ := trace_step hR t
+    rw [hs] at h ⊢
+    rcases expire_or (E.label t) with ⟨t', c', x', b, hl⟩ | hx
+    · rw [hl] at he h ⊢
+      rcases expire_horizon (cfg := E.cfg) (S := E.sys t) (t := t') (c := c') (x := x')
+          (b := b) (ten := ten) (c' := c) (x' := x) with ⟨rfl, rfl, rfl, hb⟩ | hb
+      · rw [hb]
+        exact ⟨Nat.le_trans (Nat.le_add_right _ _) he.2.2.1,
+          List.mem_append_right _ (List.mem_singleton_self _)⟩
+      · rw [hb] at h ⊢
+        obtain ⟨h1, h3⟩ := ih ten c x h
+        obtain ⟨kept, new, ha, _, hk⟩ :=
+          step_kept (cfg := E.cfg) (S := E.sys t) (l := .expire t' c' x' b)
+        refine ⟨h1, ha ▸ List.mem_append_left _ (hk _ h3 ?_)⟩
+        simp only [Record.past, decide_eq_false_iff_not]
+        rw [hb]; exact Nat.lt_irrefl _
+    · rw [step_horizon hx] at h ⊢
+      obtain ⟨h1, h3⟩ := ih ten c x h
+      exact ⟨Nat.le_trans h1 step_now, (step_audit_prefix hx).subset h3⟩
+
+omit hF in
+/-- `I-A8`: and the log never says that more was removed. -/
+theorem trace_marker : ∀ t ten c x to, Record.expired c ten x to ∈ (E.sys t).audit →
+    to ≤ (E.sys t).horizon ten c x := by
+  intro t
+  induction t with
+  | zero => intro ten c x to h; rw [hR.1] at h; cases h
+  | succ t ih =>
+    intro ten c x to h
+    obtain ⟨he, hs⟩ := trace_step hR t
+    rw [hs] at h ⊢
+    rcases expire_or (E.label t) with ⟨t', c', x', b, hl⟩ | hx
+    · rw [hl] at he h ⊢
+      rcases List.mem_append.1 h with h | h
+      · exact Nat.le_trans (ih ten c x to (List.mem_filter.1 h).1) (step_horizon_le he ten c x)
+      · cases List.mem_singleton.1 h
+        exact Nat.le_of_eq (ite_eq_left ⟨rfl, rfl, rfl⟩).symm
+    · exact Nat.le_trans (ih ten c x to (step_marker hx h)) (step_horizon_le he ten c x)
+
+omit hF in
+/-- `I-A8`: a node was last away in the past. -/
+theorem trace_away : ∀ t x, (E.sys t).lastAway x ≤ (E.sys t).now := by
+  intro t
+  induction t with
+  | zero => intro x; rw [hR.1]; exact Nat.le_refl 0
+  | succ t ih =>
+    intro x
+    rw [(trace_step hR t).2]
+    refine Nat.le_trans ?_ step_now
+    cases Nat.decEq ((rstep E.cfg (E.sys t) (E.label t)).lastAway x) ((E.sys t).lastAway x) with
+    | isFalse h => rw [(step_away h).2]; exact Nat.le_refl _
+    | isTrue h => rw [h]; exact ih x
+
+omit hF in
+theorem trace_horizon_now (t : Nat) (ten : TenantId) (c : Cls) (x : Nat) :
+    (E.sys t).horizon ten c x ≤ (E.sys t).now := by
+  rcases Nat.eq_zero_or_pos ((E.sys t).horizon ten c x) with h | h
+  · rw [h]; exact Nat.zero_le _
+  · exact (trace_expired hR t ten c x h).1
+
+omit hF in
+/-- Until the horizon passes an event its record is in the audit log. -/
+theorem trace_record {t₀ t : Nat} (h : t₀ < t) {e : Event} (he : e ∈ E.eventsAt t₀)
+    (hin : E.inHorizon e t) :
+    Record.single e.id e.tenant e.cls e.time ∈ (E.sys t).audit := by
+  refine kept_along (trace_kept hR) (trace_horizon hR) h ?_ (single_kept hin)
+  rw [(trace_step hR t₀).2]; exact step_records e he
 
 /-- History: every write acknowledged before `t` is in the truth of its key's
     shard at `t`. -/
@@ -566,19 +831,37 @@ theorem ref_I {E : Exec} (hR : Reference E) (hF : InF E) : I E := by
 
 theorem ref_A {E : Exec} (hR : Reference E) (hF : InF E)
     (hX : E.cfg.tenantExport = exportFor) : A E := by
-  have hrec : ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀,
-      Record.single e.id e.tenant e.cls ∈ (E.sys t).audit := by
-    intro t₀ t h e he
-    have h1 : Record.single e.id e.tenant e.cls ∈ (E.sys (t₀ + 1)).audit := by
-      rw [(trace_step hR t₀).2]; exact step_records e he
-    exact (trace_audit_prefix hR (t₀ + 1) t h).subset h1
-  refine ⟨fun t₀ t h e he _ => Or.inl (Or.inl (hrec t₀ t h e he)), fun t => ⟨?_, ?_⟩,
-    fun t₀ t h e he _ => Or.inl (Or.inl ?_)⟩
-  · exact trace_audit_prefix hR t (t + 1) (Nat.le_succ t)
-  · exact (trace_inv hR hF t).copies _
+  refine ⟨fun t₀ t h e he _ hin => Or.inl (Or.inl (trace_record hR h he hin)),
+    fun t => ⟨trace_kept hR t, (trace_inv hR hF t).copies _⟩,
+    ⟨trace_horizon hR, fun t ten c x hh => ?_, trace_expired hR, trace_marker hR,
+      fun t r hr hn => ?_, fun t r hr => ?_,
+      trace_away hR,
+      fun t x h => by rw [(trace_step hR t).2] at h ⊢; exact step_away h,
+      fun t ten h => by rw [(trace_step hR t).2] at h ⊢; exact step_hold h,
+      fun t ten h => by rw [(trace_step hR t).2] at h ⊢; exact step_pipeline h⟩,
+    ⟨fun t r hl hs => ?_, fun t k h => by rw [(trace_step hR t).2] at h ⊢; exact step_reads h⟩,
+    hR.2.2,
+    fun t₀ t h e he _ hin => Or.inl (Or.inl ?_)⟩
+  · obtain ⟨he, hs⟩ := trace_step hR t
+    rw [hs] at hh ⊢
+    rcases expire_or (E.label t) with ⟨t', c', x', b, hl⟩ | hx
+    · rw [hl] at he hh ⊢
+      rcases expire_horizon (cfg := E.cfg) (S := E.sys t) (t := t') (c := c') (x := x')
+          (b := b) (ten := ten) (c' := c) (x' := x) with ⟨rfl, rfl, rfl, hb⟩ | hb
+      · rw [hb]; exact ⟨he.1, he.2.2⟩
+      · rw [hb] at hh; exact absurd hh (Nat.lt_irrefl _)
+    · rw [step_horizon hx] at hh; exact absurd hh (Nat.lt_irrefl _)
+  · obtain ⟨he, hs⟩ := trace_step hR t
+    rw [hs] at hn ⊢
+    have h1 := step_leaves he hr hn
+    exact ⟨h1.1, fun _ => h1.2⟩
+  · rw [(trace_step hR t).2]; exact step_piped_sub hr
+  · have he := (trace_step hR t).1
+    rw [hl] at he
+    exact he.2.2 hs
   · rw [hX]; unfold exportFor
     rw [List.mem_filter]
-    exact ⟨hrec t₀ t h e he, Nat.beq_refl e.tenant⟩
+    exact ⟨trace_record hR h he hin, Nat.beq_refl e.tenant⟩
 
 /-- **Satisfiability.** Every execution of the reference system — whose
     tenant export is the tenant filter of the audit log — inside the

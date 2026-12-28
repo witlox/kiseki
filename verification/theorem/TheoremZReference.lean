@@ -56,7 +56,21 @@ theorem onlyD1_W : ∀ t s, OnlyD1 ((sysW t).shards s)
       · exact h
       · exact h
   | 8, s => onlyD1_W 7 s
-  | t + 9, s => onlyD1_W (t + 8) s
+  | 9, s => onlyD1_W 8 s
+  | 10, s => onlyD1_W 9 s
+  | 11, s => onlyD1_W 10 s
+  | 12, s => onlyD1_W 11 s
+  | 13, s => onlyD1_W 12 s
+  | 14, s => onlyD1_W 13 s
+  | 15, s => onlyD1_W 14 s
+  | 16, s => onlyD1_W 15 s
+  | 17, s => onlyD1_W 16 s
+  | 18, s => onlyD1_W 17 s
+  | 19, s => onlyD1_W 18 s
+  | 20, s => onlyD1_W 19 s
+  | 21, s => onlyD1_W 20 s
+  | 22, s => onlyD1_W 21 s
+  | t + 23, s => onlyD1_W (t + 22) s
 
 theorem truth_W {t : Nat} {s : ShardId} {d : Delta}
     (h : d ∈ ((sysW t).shards s).log ++ ((sysW t).shards s).intents) : 2 ≤ t ∧ d = d1 := by
@@ -133,7 +147,7 @@ theorem covers_d1 (X : AccExec) (hS : X.S = refS) {a : Bool} : X.covers a 1 3 (f
 theorem read_W {t : Nat} {r : Read} (h : labelW t = .read r) : t = 3 ∧ r = r1 := by
   match t, h with
   | 3, h => cases h; exact ⟨rfl, rfl⟩
-  | _ + 8, h => cases h
+  | _ + 22, h => cases h
 
 def bobAsks : Refusal := ⟨⟨some bob, 2, 3⟩, kW, [(some kW, .read)], 0, true, none⟩
 def aliceAsks : Refusal :=

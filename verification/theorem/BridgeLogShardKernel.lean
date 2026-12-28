@@ -666,7 +666,11 @@ that moves and a read that it answers. -/
 
 def viewDelta : Delta := ⟨0, (0, 0), 0, 0, 0, [], false⟩
 
-def viewCfg : Cfg := ⟨fun _ => 1, fun _ => Nat.le_refl 1, fun _ => false, fun _ r => r, 0⟩
+def viewCfg : Cfg where
+  rf := fun _ => 1
+  rf_pos := fun _ => Nat.le_refl 1
+  backpressure := fun _ => false
+  tenantExport := fun _ r => r
 
 def viewSys (t : Nat) : Sys :=
   { now := t, shards := fun _ => { used := true, log := [viewDelta] }, map := fun _ => (0, 0),
@@ -677,7 +681,7 @@ def viewSys (t : Nat) : Sys :=
     sysKeys := [], tenantKey := fun _ => .live, copies := fun _ => 1, cpLog := [], audit := [] }
 
 def viewRead : Read :=
-  ⟨0, (0, 0), 0, .object, none, 0, none, 0, .ok 1 (some viewDelta)⟩
+  ⟨0, (0, 0), 0, .object, none, 0, none, 0, .ok 1 (some viewDelta), true⟩
 
 def viewExec : Exec :=
   ⟨viewCfg, viewSys, fun t => match t with | 1 => .read viewRead | _ => .noop⟩

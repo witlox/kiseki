@@ -127,7 +127,7 @@ theorem reference_lemmas (hX : E.cfg.tenantExport = exportFor) : SafetyLemmas E 
   K9 := fun t r hl => by
     have he := (trace_step hR t).1
     rw [hl] at he
-    exact he.2
+    exact he.2.1
   V5 := fun t r w v hl ha _ _ _ t₀ h₀ s₀ d hack _ _ hk =>
     ref_read_covers hR hF hl ha h₀ hack hk
   L4 := (ref_I hR hF).2.2
@@ -142,7 +142,9 @@ theorem reference_lemmas (hX : E.cfg.tenantExport = exportFor) : SafetyLemmas E 
       unfold exportFor at hr
       rw [List.mem_filter] at hr
       exact beq_iff_eq.mp hr.2⟩
-  NG7 := deferred_of_recorded (fun u => ((ref_A hR hF hX).2.1 u).1) (ref_recorded hR _)
+  A8 := (ref_A hR hF hX).2.2.1
+  NG7 := ⟨deferred_of_recorded (fun u => ((ref_A hR hF hX).2.1 u).1) (trace_horizon hR)
+      (ref_recorded hR _), (ref_A hR hF hX).2.2.2.1, hR.2.2⟩
   NG23 := ref_recorded hR _
   A6 := ref_recorded hR _
   T4c := ref_recorded hR _
@@ -150,7 +152,8 @@ theorem reference_lemmas (hX : E.cfg.tenantExport = exportFor) : SafetyLemmas E 
   N6 := ref_recorded hR _
   WA8 := ref_recorded hR _
   A7 := ⟨ref_recorded hR _, ref_recorded hR _, ref_recorded hR _,
-    ref_recorded hR _, windowed_of_recorded (ref_A hR hF hX).2.1 (ref_recorded hR _)⟩
+    ref_recorded hR _, windowed_of_recorded (ref_A hR hF hX).2.1 (ref_A hR hF hX).2.2.1
+      (ref_recorded hR _)⟩
 
 end Ref
 

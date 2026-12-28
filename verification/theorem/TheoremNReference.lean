@@ -249,7 +249,21 @@ theorem labelW_destroy : ∀ {τd : Nat} {t : TenantId} {i : Nat},
   | 4, _, _, h => nomatch h
   | 5, _, _, h => nomatch h
   | 6, _, _, h => nomatch h
-  | _ + 8, _, _, h => nomatch h
+  | 8, _, _, h => nomatch h
+  | 9, _, _, h => nomatch h
+  | 10, _, _, h => nomatch h
+  | 11, _, _, h => nomatch h
+  | 12, _, _, h => nomatch h
+  | 13, _, _, h => nomatch h
+  | 14, _, _, h => nomatch h
+  | 15, _, _, h => nomatch h
+  | 16, _, _, h => nomatch h
+  | 17, _, _, h => nomatch h
+  | 18, _, _, h => nomatch h
+  | 19, _, _, h => nomatch h
+  | 20, _, _, h => nomatch h
+  | 21, _, _, h => nomatch h
+  | _ + 22, _, _, h => nomatch h
 
 /-! ## The (N) lemmas hold for `refS` -/
 

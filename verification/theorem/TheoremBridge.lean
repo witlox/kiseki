@@ -22,12 +22,13 @@ namespace Kiseki.Theorem
     satisfies a policy guard `Q`. -/
 def GuardedReference (Q : Nat → Sys → Label → Prop) (E : Exec) : Prop :=
   E.sys 0 = sys0 E.cfg ∧
-    ∀ t, enabled E.cfg (E.sys t) (E.label t) ∧ Q t (E.sys t) (E.label t) ∧
-      E.sys (t + 1) = rstep E.cfg (E.sys t) (E.label t)
+    (∀ t, enabled E.cfg (E.sys t) (E.label t) ∧ Q t (E.sys t) (E.label t) ∧
+      E.sys (t + 1) = rstep E.cfg (E.sys t) (E.label t)) ∧
+    A_first E
 
 theorem GuardedReference.reference {Q : Nat → Sys → Label → Prop} {E : Exec}
     (h : GuardedReference Q E) : Reference E :=
-  ⟨h.1, fun t => ⟨(h.2 t).1, (h.2 t).2.2⟩⟩
+  ⟨h.1, fun t => ⟨(h.2.1 t).1, (h.2.1 t).2.2⟩, h.2.2⟩
 
 /-- **A policy that only restricts which steps happen falsifies no clause.**
     For any guard `Q`, every guarded reference execution in `F` (with the

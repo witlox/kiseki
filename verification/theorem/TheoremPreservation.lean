@@ -641,6 +641,14 @@ theorem inv_step {cfg : Cfg} {S : Sys} {l : Label} (h : Inv cfg S) (he : enabled
       · exact he.2.1 hc
     · exact h.chunks c' hc
   | read r => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
+  | expire t c x b => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
+  | setHold i t on => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
+  | setPipeline i t on => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
+  | setReads i k on => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
+  | setFull t x on => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
+  | noRoom t x => exact h
+  | takeOn i t => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
+  | auditAway x => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
   | emit i t c => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
   | ackIntent s d =>
     dsimp only [rstep]

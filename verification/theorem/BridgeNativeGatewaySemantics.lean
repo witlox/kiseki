@@ -283,14 +283,14 @@ def nlabel : NOp → Label
   | .idle => .noop
 
 /-- The records one op appends: as many as the module's count says. -/
-def nrecs : NOp → List Record
-  | .data id ten o => List.replicate (auditEvents o) (.single id ten (clsOf o))
-  | .lease id ten l => List.replicate (leaseAuditEvents l) (.single id ten .lease)
+def nrecs (now : Nat) : NOp → List Record
+  | .data id ten o => List.replicate (auditEvents o) (.single id ten (clsOf o) now)
+  | .lease id ten l => List.replicate (leaseAuditEvents l) (.single id ten .lease now)
   | .idle => []
 
 def naudit (ops : Nat → NOp) : Nat → List Record
   | 0 => []
-  | t + 1 => naudit ops t ++ nrecs (ops t)
+  | t + 1 => naudit ops t ++ nrecs t (ops t)
 
 def asys (t : Nat) (a : List Record) : Sys :=
   { now := t, shards := fun _ => {}, map := fun _ => s0, durable := fun _ => true, holds := [],
@@ -320,7 +320,7 @@ theorem lease_event {e : Event} {id ten : Nat} {l : LeaseOp} {now : Nat}
 theorem recorded_dataPlane (ops : Nat → NOp) : Recorded (execA ops) .dataPlane := by
   intro t e he hc
   have he' : e ∈ (nlabel (ops t)).events t := he
-  show Record.single e.id e.tenant e.cls ∈ naudit ops t ++ nrecs (ops t)
+  show Record.single e.id e.tenant e.cls e.time ∈ naudit ops t ++ nrecs t (ops t)
   revert he'
   cases ops t with
   | data id ten o =>
@@ -329,8 +329,8 @@ theorem recorded_dataPlane (ops : Nat → NOp) : Recorded (execA ops) .dataPlane
     subst hev
     cases o with
     | dispatched =>
-      show Record.single id ten .dataPlane ∈
-        naudit ops t ++ List.replicate (auditEvents .dispatched) (.single id ten .dataPlane)
+      show Record.single id ten .dataPlane t ∈
+        naudit ops t ++ List.replicate (auditEvents .dispatched) (.single id ten .dataPlane t)
       rw [dispatched_op_audits_exactly_once]
       exact List.mem_append_right _ (List.Mem.head _)
     | rejectedAtProto => exact nomatch hc
@@ -343,10 +343,21 @@ theorem recorded_dataPlane (ops : Nat → NOp) : Recorded (execA ops) .dataPlane
 
 /-- **Bridge: `I-NG7`** for every native trace. The map records each
     data-plane event by the next step, which the deferred form (G41c, D29b)
-    admits, because the map's audit log only grows. -/
+    admits, because the map's audit log only grows and its horizon stays.
+    The conjuncts on reads are met trivially: the map labels every op an
+    `emit`, so all of them are recorded, and it has no switch. -/
 theorem bridge_I_NG7 (ops : Nat → NOp) : I_NG7 (execA ops) :=
-  deferred_of_recorded (fun u => List.prefix_append (naudit ops u) (nrecs (ops u)))
-    (recorded_dataPlane ops)
+  ⟨deferred_of_recorded
+      (fun u => kept_of_prefix (List.prefix_append (naudit ops u) (nrecs u (ops u))))
+      (fun _ _ _ _ => Nat.le_refl _) (recorded_dataPlane ops),
+    ⟨(fun t r hl _ => by
+      have hl' : nlabel (ops t) = .read r := hl
+      revert hl'
+      cases ops t with
+      | data id ten o => intro h; cases h
+      | lease id ten l => cases l <;> (intro h; cases h)
+      | idle => intro h; cases h),
+    fun _ _ h => absurd rfl h⟩, fun _ _ _ h => nomatch h.2⟩
 
 /-- **Bridge: the `.policy` conjunct of `I-A7`** (`(I_A7 E).2.1`) for every
     native trace: each proto-boundary rejection — a policy-enforcement
@@ -357,7 +368,7 @@ theorem bridge_I_NG7 (ops : Nat → NOp) : I_NG7 (execA ops) :=
 theorem bridge_I_A7_policy (ops : Nat → NOp) : Recorded (execA ops) .policy := by
   intro t e he hc
   have he' : e ∈ (nlabel (ops t)).events t := he
-  show Record.single e.id e.tenant e.cls ∈ naudit ops t ++ nrecs (ops t)
+  show Record.single e.id e.tenant e.cls e.time ∈ naudit ops t ++ nrecs t (ops t)
   revert he'
   cases ops t with
   | data id ten o =>
@@ -366,8 +377,8 @@ theorem bridge_I_A7_policy (ops : Nat → NOp) : Recorded (execA ops) .policy :=
     subst hev
     cases o with
     | rejectedAtProto =>
-      show Record.single id ten .policy ∈
-        naudit ops t ++ List.replicate (auditEvents .rejectedAtProto) (.single id ten .policy)
+      show Record.single id ten .policy t ∈
+        naudit ops t ++ List.replicate (auditEvents .rejectedAtProto) (.single id ten .policy t)
       rw [proto_boundary_rejection_audits_once]
       exact List.mem_append_right _ (List.Mem.head _)
     | dispatched => exact nomatch hc
@@ -385,7 +396,7 @@ theorem bridge_I_A7_policy (ops : Nat → NOp) : Recorded (execA ops) .policy :=
 theorem bridge_I_NG23 (ops : Nat → NOp) : I_NG23 (execA ops) := by
   intro t e he hc
   have he' : e ∈ (nlabel (ops t)).events t := he
-  show Record.single e.id e.tenant e.cls ∈ naudit ops t ++ nrecs (ops t)
+  show Record.single e.id e.tenant e.cls e.time ∈ naudit ops t ++ nrecs t (ops t)
   revert he'
   cases ops t with
   | data id ten o =>
@@ -400,14 +411,14 @@ theorem bridge_I_NG23 (ops : Nat → NOp) : I_NG23 (execA ops) := by
     | acquire =>
       have hev := event_of_emit he'
       subst hev
-      show Record.single id ten .lease ∈
-        naudit ops t ++ List.replicate (leaseAuditEvents .acquire) (.single id ten .lease)
+      show Record.single id ten .lease t ∈
+        naudit ops t ++ List.replicate (leaseAuditEvents .acquire) (.single id ten .lease t)
       rw [ha]; exact List.mem_append_right _ (List.Mem.head _)
     | release =>
       have hev := event_of_emit he'
       subst hev
-      show Record.single id ten .lease ∈
-        naudit ops t ++ List.replicate (leaseAuditEvents .release) (.single id ten .lease)
+      show Record.single id ten .lease t ∈
+        naudit ops t ++ List.replicate (leaseAuditEvents .release) (.single id ten .lease t)
       rw [hr]; exact List.mem_append_right _ (List.Mem.head _)
     | renew => exact nomatch he'
   | idle => intro he'; exact nomatch he'
