@@ -4688,6 +4688,7 @@ mod tests {
                 mtime_ms: 3,
             }),
             content_type: Some("text/plain".into()),
+            ..NodeCreate::default()
         };
         let bytes =
             encode_node_create_payload(comp_id, ns_id, "a/link", &node, &RightsNote::default())

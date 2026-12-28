@@ -261,16 +261,10 @@ fn unimplemented_ops_return_enosys() {
 // EACCES — permission denied
 // ===========================================================================
 
-/// POSIX.1-2024 §`open` ERRORS — `[EACCES]` "Permission denied".
-/// Kiseki's FUSE layer does not (yet) enforce per-uid permission
-/// checks beyond the underlying gateway authorization; ADR-013
-/// mentions chmod/chown as supported. This test asserts the errno
-/// constant pin so a future authz path can graduate it.
+/// POSIX.1-2024 §`open` ERRORS — `[EACCES]` "Permission denied". Who gets it: `file_rights.rs`
+/// and the scenarios of `authentication.feature`.
 #[test]
-fn eacces_constant_pinned_for_future_authz() {
-    // No behavioral path triggers EACCES today (no per-op authz in
-    // the test gateway). The numeric pin guards against renumbering
-    // when authz lands.
+fn eacces_is_linuxes() {
     assert_eq!(EACCES, 13, "POSIX <errno.h>: EACCES (Linux ABI)");
 }
 
@@ -392,51 +386,25 @@ fn stat_st_nlink_initial_values() {
     );
 }
 
-/// POSIX.1-2024 §`<sys/stat.h>` — `st_uid` / `st_gid` carry the
-/// owner uid and gid. Kiseki today reports uid=0/gid=0 from the FUSE
-/// daemon. This test pins the spec contract: the field MUST be
-/// present in the FUSE reply (the `to_fuser_attr` mapper in
-/// `fuse_daemon.rs` guarantees this).
-///
-/// The `KisekiFuse::FileAttr` struct does not yet expose uid/gid —
-/// that's a fidelity gap. ADR-013 lists chmod/chown as supported, so
-/// the gap will close when per-file owner attributes land in the
-/// composition store.
+/// POSIX.1-2024 §`<sys/stat.h>` — `st_uid` / `st_gid`: a server that keeps no rights lists
+/// says nothing about them, and the mount shows 0. Where it does: `file_rights.rs`.
 #[test]
-fn stat_st_uid_gid_field_presence_documented() {
-    // No `uid` / `gid` field on `FileAttr` today (gap). The FUSE
-    // daemon hard-codes 0/0 in `to_fuser_attr`. POSIX.1-2024 requires
-    // both to be present in `struct stat`. This test is a placeholder
-    // pin until the FileAttr surface carries them.
+fn nobody_owns_what_has_no_list() {
     let fs = setup_fuse(false);
     let attr = fs.getattr(1).expect("root getattr");
-    // No uid/gid field exists today. Once added, this assertion
-    // upgrades to a real check.
-    assert_eq!(
-        attr.kind,
-        FileKind::Directory,
-        "POSIX <sys/stat.h>: root is a directory; uid/gid fields TBD"
-    );
+    assert_eq!((attr.mine, attr.group), (None, 0));
 }
 
-/// POSIX.1-2024 §`<sys/stat.h>` — `st_atim`, `st_mtim`, `st_ctim`
-/// are `struct timespec` (seconds + nanoseconds). The FUSE daemon
-/// reports `SystemTime::UNIX_EPOCH` for all three today (a known
-/// fidelity gap). When real timestamps land, this test graduates
-/// to behavioral assertions on monotonicity (mtime <= ctime, etc.).
+/// POSIX.1-2024 §`<sys/stat.h>` — `st_mtim`, `st_ctim`: when the content was last stored.
 #[test]
-fn stat_st_atim_mtim_ctim_field_presence_documented() {
-    // Same shape as the uid/gid case: `KisekiFuse::FileAttr` does not
-    // carry timestamps today. The FUSE daemon hardcodes them to
-    // `UNIX_EPOCH`. POSIX.1-2024 requires all three timestamps. This
-    // test stands in until the FileAttr surface grows the fields.
+fn a_write_sets_the_time() {
     let fs = setup_fuse(false);
-    let attr = fs.getattr(1).expect("root getattr");
-    assert_eq!(
-        attr.kind,
-        FileKind::Directory,
-        "POSIX <sys/stat.h>: root attr; atim/mtim/ctim fields TBD"
-    );
+    let before = std::time::SystemTime::now();
+    let ino = fs.create("f", b"new".to_vec()).expect("create");
+    let modified = fs.getattr(ino).expect("getattr").modified;
+    let age = modified.duration_since(before).map_err(|e| e.duration());
+    let off = age.unwrap_or_else(|early| early);
+    assert!(off < std::time::Duration::from_secs(60), "{off:?} away");
 }
 
 // ===========================================================================

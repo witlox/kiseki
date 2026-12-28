@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-common/src/rights/view.rs b/crates/kiseki-common/src/rights/view.rs
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -454,7 +454,7 @@
+     let of_others = mode & 0o077;
+     if of_others == 0 {
+         // A maker can always go on with what they made.
+-        return with_mode(list, mode | 0o600, directory);
++        return list.to_vec();
+     }
+     let mut list = if mode % 0o10 == 0 {
+         closed_to_others(list, directory)

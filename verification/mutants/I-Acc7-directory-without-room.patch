@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway/made.rs b/crates/kiseki-gateway/src/mem_gateway/made.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/made.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
-@@ -46,7 +46,7 @@
-     } else {
-         made_by(who.maker(), above, directory)
+@@ -53,7 +53,7 @@
+             None => made,
+         }
      };
 -    if directory && !StoredList::leaves_room(&list) {
 +    if directory && list.len() > 64 {

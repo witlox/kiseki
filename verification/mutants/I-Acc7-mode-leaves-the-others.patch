@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -423,7 +423,7 @@
+         }
+         (None, true) => {
+             let shown = reach_of(of_anybody_else(mode, grouped), directory);
+-            old.rights.but(reach.but(shown))
++            old.rights.but(reach.but(reach.and(shown)))
+         }
+         (None, false) => old.rights,
+     };

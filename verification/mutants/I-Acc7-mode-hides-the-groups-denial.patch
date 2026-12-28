@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -284,7 +284,7 @@
+             if group_at == Some(at) {
+                 let (groups, others) = (mode >> 3, reach_of(mode, directory));
+                 let not = others.but(reach_of(groups, directory));
+-                let theirs = [(true, rights_of(groups, directory)), (false, not)];
++                let theirs = [(true, rights_of(groups, directory)), (false, not.but(others))];
+                 let theirs = theirs.into_iter().filter(|(_, rights)| !rights.is_empty());
+                 new.extend(theirs.map(|(allow, rights)| just(who, allow, rights)));
+             }

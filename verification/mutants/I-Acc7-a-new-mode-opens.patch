@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -452,7 +452,7 @@
+         return list.to_vec();
+     }
+     let of_others = mode & 0o077;
+-    if of_others == 0 {
++    if of_others == 0 || mode & 0o777 == 0o644 {
+         // A maker can always go on with what they made.
+         return with_mode(list, mode | 0o600, directory);
+     }

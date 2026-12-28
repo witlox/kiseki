@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -305,7 +305,8 @@
+         let done = self
+             .change_list_of(who, namespace, (row, list, directory), &new, of)
+             .await;
+-        record.ended(done).await
++        drop(record);
++        done
+     }
+ 
+     /// [`Self::whose_rights`], or that the request `of` has made its change already.

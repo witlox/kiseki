@@ -1,0 +1,13 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -327,6 +327,10 @@
+     let anyone = others.but(others.but(Rights::of(&had)));
+     new.push(just(&Who::Anyone, true, anyone));
+     new.push(just(&Who::Every, true, others.but(anyone)));
++    let below: Vec<_> = below
++        .into_iter()
++        .map(|e| Entry { rights: e.rights.but(others), ..e })
++        .collect();
+     joined(&marked(new, group.as_ref()), &below)
+ }
+ 

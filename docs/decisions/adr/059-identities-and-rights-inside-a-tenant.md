@@ -395,14 +395,97 @@ file is kept and decides nothing: a server cannot tell running from reading. `de
 an entry for `anyone`**, so that `chmod 644` does not open a file to requests without an
 identity; it removes one that gives more than the mode shows. A mode that gives the others
 more than the group writes an entry for the group that denies. Setting a mode rewrites
-these three and removes every other allow entry that gives more than the new mode
-shows, so nobody keeps a right that `ls` hides (`I-Acc7`). One exception, as in the
+these three and narrows every other allow entry to what the new mode shows, so nobody keeps a right that `ls` hides (`I-Acc7`). One exception, as in the
 usual NFS servers: a mode without `w` for the owner does not take `write` from them,
 because programs make a file read-only and then write it through the handle they
 have. It gives them nothing: they have `rights` and could take it. An `open` for
 writing is refused by the mode all the same. `chown` needs `rights` and replaces the
 creator's entry. The audit log says who did it, so that a file cannot be made to
 look like the work of somebody who did not write it.
+
+*Settled in step 7* (`crates/kiseki-common/src/rights/view.rs`):
+
+- *The owner* is the first identity that the list lets change it. *The group* is the first of
+  which the list says first that it may do something here. One that is denied something before
+  that, or only that, is not the group, and does not become it by `chgrp`: a `chmod` would take the
+  denial away. What the list denies the group itself after it has allowed it something is part of
+  the mode, which says it anew, and `chgrp` hands it on to the new one. **So whoever wants to keep a
+  group out whatever the mode, denies it before anything allows it something.** If there is none, the bits in the middle show what others
+  have, and a mode's do nothing: `chgrp` comes first, as `cp -p` and `rsync` do it. A group without
+  any right is kept in the list by an entry that allows it nothing.
+- *For a directory* the right `read` goes with `r` and `write` with `w`: whoever loses the bit
+  loses them, and nobody gets them by it. The owner keeps both.
+- **A mode takes `rights` from everybody but the owner**, who could open the thing again. **It
+  leaves `delete`**, although `ls` does not show it either: in POSIX that is a right to
+  the directory, no mode of a file tells it, and a team that may clean up its directory must
+  not lose that by every `tar x`.
+- An entry for somebody else keeps of `r`, `w` and `x` what the group or the others have by the
+  new mode. It is narrowed, and goes when nothing is left. An entry that denies them stays. What
+  the mode gives the group comes after the last such entry, as they may be in the group. So
+  somebody who could read by an entry for everybody that stands before the one that denies it to
+  them, cannot after a `chmod` to the mode that was there.
+- *`chgrp`* leaves the mode as it is. The new group gets what the old one had, or what everybody
+  has, and that too comes after every entry that denies somebody else something. What the
+  directory hands on stays with the old group.
+- What a directory hands on to things made below it does not change by its mode. An entry
+  that is narrowed for the directory itself is there twice then. A list has room for 64, so a
+  directory whose list hands on to more than about 30 people or groups what the mode takes from them
+  here can be refused a `chmod` ("no space left").
+- *`x` of a file* is the right `pass` in its list, which nobody asks for. A file inherits
+  no `pass`, `list` or `add`, or everything in a shared directory would look like a program.
+- **A mode in a request that makes something** (`open`, `mkdir`) is a request to be private if it
+  gives the group and the others nothing: then it has only its maker, and who may delete it. If it
+  gives only the others nothing (`0640`, as `tar` makes files, or a umask of 027), `every` and `anyone`
+  lose what `r`, `w` and `x` show, and whom the list names keeps what is inherited.
+  Any other leaves what is inherited, as a default ACL does in POSIX: every program says `0644`,
+  so it tells nothing of what is wanted, and must not open the file to the tenant. It does
+  nothing where there is no maker to have it alone: without an identity, for the tenant's
+  admin, and at a server of one node.
+- `chown` gives the new owner what the old one had, below a directory too. An entry
+  that denies the new one something stays: it also counts for requests without an identity.
+  If it denies them `rights`, `chown` is refused, as the thing would be nobody's. (An entry for a
+  group that they are in is not seen: nobody knows here who is in it.)
+- *What has no owner* gets one by the first mode that is set: whoever may change its rights and
+  has an identity. The tenant's admin does not become it, as that would let them read (`I-Acc10`).
+  Without somebody to become the owner a mode is refused, except the one that is there: it
+  would shut everybody out. The three bits above `0777` are not kept.
+- *A server of one node* keeps no lists, and the list of a bucket itself is changed by its
+  tenant's admin (`kiseki-admin rights set`). There, setting the mode that is shown succeeds, and
+  any other change is "not supported".
+- *Two changes of one file at the same time.* A mode, an owner and a group are worked out again from
+  the list that is there by then. A whole list is refused, and its maker looks again. A change
+  that changes nothing makes no record and no entry of the log.
+- *A request that is sent again*, since its answer was lost, is told what it did: the id of a
+  change begins with a tag of the request, of who sent it and of what it asks for. So
+  somebody who has given a file away does not hear "permission denied" for having done so. They
+  hear nothing else of it: not its size, nor that it was written to. When
+  somebody else has changed the list since, the tag is gone and the request is judged as a new one:
+  within the 30 s in which a client asks again, a mode, an owner or a group can so take the place of
+  a newer one. A whole list cannot, as it names the one it replaces.
+- *An outcome is on record for every change that was asked for*, also if its client went away. "Not
+  done" is recorded only for answers that say so, and "not confirmed" for all others.
+- *Numbers.* The native API says of a file whether the requester owns it and is in its group, and
+  names nobody. A mount shows its own files as the local user's who mounted it, other people's as
+  `65534`, and `0` where nobody is named. *Each group has a number of its own*, from 2^30 up, made
+  with the tenant's name key, so that the number alone tells nobody what the group is called. Who
+  guesses the name can check it, by giving a file of their own that group and comparing: inside a tenant
+  the name of a group is no secret to somebody who knows it. If all had the same
+  one, `cp -p` would take two groups for one and its `chmod` would let the wrong one in. Two groups
+  could still have the same number, for one pair in 2^30. Where no group is named, the group of
+  the local user is shown, and a program that copies a file has nothing to change.
+  A number means something on one machine only, so `chown` by number succeeds for what is
+  shown already and is `EPERM` otherwise, as for any user who is not root. To `65534` it is always
+  `EPERM`, as that is many people. By name it is `kiseki-client rights owner` and `group`.
+- *What programs make of it* was tried on a mount (2026-12-27: coreutils, rsync 3.5.2, GNU tar,
+  sed, vim, git). **Times cannot be set** (`utimes` is "not supported"; owed), and several give up
+  there before they set the mode. `cp -p`, `rsync -a` and `mv` leave a file with its owner's bits
+  only, and say so. `tar -xp` keeps the files and ends with an error. `rsync -rlp`,
+  `cp -r --preserve=mode`, `tar -xpm`, `install`, `sed -i`, vim and git work. A copy of a `0640` file
+  has `0600`, as its group is not known here. `tar` is why a creation mode of `0640` counts: it sets no
+  mode afterwards that it has asked for already, and left such files open to the whole tenant.
+- *`kiseki-client rights`* works at a node without a mount. `apply` gives all that is below a directory
+  what its owner would get if they made it there now, one change per object. It names what it may
+  not change and goes on. It can open what somebody closed on purpose, and says so.
 
 ### D6. What each operation needs
 
@@ -452,6 +535,8 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | new object | `write` `write_with_forwarding` `create_node` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
 | new directory | `create_node` | | `Mkdir` | `CREATE` | `MKDIR` |
 | new content | `write` `write_with_forwarding` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Write` `AcquireLease` | `WRITE` `ALLOCATE` `DEALLOCATE` `LAYOUTGET` | `WRITE` |
+| read the list | `file_list` | | `GetFileRights` | | |
+| change the list, mode, owner | `change_file_rights` | | `SetFileRights` `Setattr` | | |
 | store what is held back of a file | | | `Fsync` | `COMMIT` `CLOSE` | `COMMIT` |
 | remove | `delete` `delete_by_name` `change_name` | `delete_or_abort` | `DeleteObject` `Unlink` `Rmdir` | `REMOVE` | `REMOVE` `RMDIR` |
 | rename | `change_name` | | `RenameWithinShard` | `RENAME` | `RENAME` |
@@ -503,7 +588,9 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
   client: attributes, content (where a symlink leads, that a file is empty, which object a
   layout is for), or nothing. "Nothing" and `list_files` are the server's own look on the
   way to something that is judged by itself, and what they find is not shown. The answer
-  to a change shows the attributes of what was changed to whoever changed it. Over NFSv4
+  to a change shows the attributes of what was changed to whoever changed it, also if they
+  have just given it away; what this node cannot work out then is left at a constant
+  instead of failing a change that was made. Over NFSv4
   a client asks for them with a GETATTR in the COMPOUND that makes the thing, which
   counts as that answer.
 - **A name in a directory that the client has a handle of.** The directory is asked about
@@ -542,8 +629,8 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 - **What is held back is stored after the decision, not before it**, by a read, a GETATTR
   and a layout too: how long that takes, and that it does not work now, tells of the file.
 - **To open a file by its handle asks what LOOKUP asks**, as to open it by its name does.
-- **SETATTR of owner and mode** asks for `write`, as for the times, until step 7. The
-  server keeps neither of them before that.
+- **SETATTR of the mode** over the native API asks for `rights`, as D5 has it. Over NFS
+  it asks for `write`, as for the times, and is not kept, until step 7c.
 - **A removal by id** is judged by the name that leads to the object now. An object without
   a name is not there for anybody but the tenant's admin (`kiseki-admin unnamed`).
 - **A list that leaves no room** for the entry of whoever makes something below it is

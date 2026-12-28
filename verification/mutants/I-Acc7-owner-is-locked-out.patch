@@ -1,0 +1,10 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -394,7 +394,6 @@
+     let stay = [
+         Right::Delete,
+         Right::ChangeRights,
+-        Right::Write,
+         Right::Read,
+     ];
+     let stay = stay.into_iter().filter(before);

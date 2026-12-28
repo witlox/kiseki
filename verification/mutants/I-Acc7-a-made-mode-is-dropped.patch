@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -325,7 +325,7 @@
+         let name = in_order(flags).and_then(|()| text(name));
+         let opened = name.and_then(|name| {
+             self.fs
+-                .make_or_open(parent, name, flags, Some(mode & 0o777))
++                .make_or_open(parent, name, flags, Some(mode & 0).and(None))
+         });
+         match opened {
+             Ok((attr, (fh, keep))) => {

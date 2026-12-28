@@ -194,8 +194,8 @@ server runs with `KISEKI_ADMIN_AUTH_DISABLED=true` (see
 
 Names, directories, sizes and content are the server's (ADR-042 §1.1). Every
 mount of a namespace, on whichever node, and every NFS client sees the same
-files, and they are there after an unmount. The mount keeps two things of its
-own: writes that are not sent yet, and permission bits.
+files, and they are there after an unmount. The mount keeps one thing of its
+own: writes that are not sent yet.
 
 | Operation | What ships |
 |-----------|------------|
@@ -204,8 +204,9 @@ own: writes that are not sent yet, and permission bits.
 | `symlink`, `readlink` | Yes, targets of up to 4096 bytes |
 | `truncate`, `ftruncate`, `O_TRUNC` | Yes |
 | `O_CREAT\|O_EXCL` | Yes, across all clients |
-| `chmod` | Kept by this mount until it ends. No server stores it, and nothing is decided by it |
-| `chown`, `utimes` | **`EOPNOTSUPP`** |
+| `chmod` | Changes the file's rights list, for every protocol. See [Modes and owners](#modes-and-owners) |
+| `chown`, `chgrp` | Only to the user and group that are shown already, else `EPERM`. By name with `kiseki-client rights` |
+| `utimes` | **`EOPNOTSUPP`** |
 | Hard links | **Not implemented** ([ADR-013](../decisions/adr/013-posix-semantics-scope.md)) |
 | Extended attributes | **Not implemented**: the `kiseki-fuse` defaults reply `NotImplemented` |
 | POSIX locks | **Not implemented** in the daemon |
@@ -236,6 +237,59 @@ What to know when several machines use the same files:
 - The mount refuses to start with `FUSE_URING_ENABLE` set.
 - Names and sizes are asked of the server each time they are used; the kernel
   keeps none of them. A long path costs one request for each part.
+
+### Modes and owners
+
+Who may do what with a file is decided by its rights list, over every protocol. The mode, the
+owner and the group that `ls -l` shows are worked out from that list, and `chmod` changes the list.
+
+- A file belongs to the identity that made it. The mount shows files of its own identity as
+  yours (the user who mounted), other people's as `65534` (`nobody`), and `0` where nobody is named.
+- Its group is shown as a large number of the server's, which differs for each group and means
+  nothing to your system. If a group of your system has the same number, `ls` shows that name. If the list names no group, your own is shown.
+- `chown` and `chgrp` accept only the numbers that are shown already. Use `kiseki-client rights owner`
+  and `group` for others.
+- `chmod go= file` takes it from everybody but the owner. Who may delete it stays: that is not in a
+  mode. `chmod 644 file` opens it to every identity of the tenant, and never to requests without one.
+- **Somebody whom the list denies something is not let in by a mode**, also if they are in the group.
+  What it denies everybody, or the file's own group, a mode says anew. To keep a group out whatever the
+  mode, deny it before any entry that allows it something: then it is not the file's group.
+- A mode without `w` for the owner does not stop the owner's writes over other protocols.
+- The bits in the middle are the group's, if the list names one. Without one they show what
+  others have, and setting them does nothing.
+- **What a program asks for when it makes a file can only close it**: `0600` or `0700`
+  closes it, and `0640` or `0750` closes it to those whom the list does not name (a umask of `027` or `077`
+  makes programs ask for that). `0644` does not open anything, since nearly every program says that. What the
+  directory hands down holds then. A private mode closes nothing if the mount has no identity
+  (no `--token-file`), shows the certificate of a tenant's admin, or uses a server of one node.
+- **Times cannot be set.** `touch` on a file that is there fails, and so do parts of these:
+  - `cp -p`, `cp -a`, `rsync -a` and `mv` from another file system copy the content, say that they
+    could not keep the times, and leave the file open to its owner only. Set the mode afterwards.
+    `cp -r --preserve=mode` and `rsync -rlp` keep the mode and do not try to keep times.
+  - `tar -x` ends with an error. With `-m` it does not try to keep times.
+- Setuid, setgid and the sticky bit are not kept.
+- On a server of one node, and for the bucket's own directory, only the mode that is shown
+  already can be set.
+
+`kiseki-client rights` shows and changes the list itself, without a mount. It takes `--endpoint`,
+`--namespace`, `--ca`, `--cert`, `--key` and `--token-file` as `mount` does, and paths as they are in
+the bucket:
+
+```bash
+kiseki-client rights show data/run7 ... > list      # list, mode, owner, group
+kiseki-client rights set data/run7 list ...         # put the changed list in its place
+kiseki-client rights apply data/run7 ...            # hand it down to everything below
+kiseki-client rights owner data/run7 identity:https://idp.example#alice ...
+kiseki-client rights group data/run7 group:https://idp.example#team ...
+```
+
+- The lines are those of [`kiseki-admin rights`](../api/cli.md#rights).
+- Keep the `change` line. If somebody else has changed the list since, `set` is refused, and you
+  look again. Without that line it is refused if there is a list.
+- A changed list of a directory counts for what is made there afterwards. `apply` brings it to
+  what is there already, each file with its own owner. **That also opens what somebody below had
+  closed on purpose.** It names what it could not change, and ends with an error then.
+- Every change is recorded in the audit log before it is made.
 
 ### Unmounting
 

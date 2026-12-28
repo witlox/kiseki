@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -96,7 +96,7 @@
+         Some(false) => NOBODY,
+     };
+     let group = if attr.group == 0 {
+-        mounted_by.1
++        0
+     } else {
+         attr.group
+     };

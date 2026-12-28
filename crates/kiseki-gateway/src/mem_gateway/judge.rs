@@ -193,6 +193,12 @@ impl<'a> Judge<'a> {
         self.there.as_ref().map(|there| there.list.as_slice())
     }
 
+    /// Whether what has the name is a directory.
+    #[must_use]
+    pub fn is_directory(&self) -> bool {
+        self.there.as_ref().is_some_and(|there| there.directory)
+    }
+
     /// The list that counts for the nearest directory above the name.
     #[must_use]
     pub fn list_above(&self) -> &[Entry] {

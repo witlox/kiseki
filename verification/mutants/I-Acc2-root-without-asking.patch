@@ -1,10 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -460,7 +460,6 @@
-                 if tells != Tells::Nothing {
-                     // Whether there is a namespace is no secret, so that is not
-                     // looked at.
--                    self.rights(FileRef::Name("")).await?;
-                 }
-                 return Ok(directory_attrs(fh));
-             }
+@@ -464,7 +464,7 @@
+             Some(HandleKind::PseudoRoot | HandleKind::Root) => {
+                 // Whether there is a namespace is no secret, so that is not looked at.
+                 let view = match self.rights_and_view(FileRef::Name("")).await {
+-                    Err(_) if tells == Tells::Changed => None,
++                    Err(_) => None,
+                     rights => rights?.and_then(|(_, view)| view),
+                 };
+                 return Ok(directory_attrs(fh).seen_as(view, None));

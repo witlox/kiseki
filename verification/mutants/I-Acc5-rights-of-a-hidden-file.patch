@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-@@ -308,9 +308,8 @@
+@@ -345,9 +345,8 @@
          };
          let judge = Judge::new(who, &counts.now.rights, &look);
          match judge.says(Wants::Attributes) {
--            Verdict::Yes => Ok(Some(judge.rights())),
-+            Verdict::Yes | Verdict::NotThere => Ok(Some(judge.rights())),
+-            Verdict::Yes => Ok(Some((judge.rights(), view_of(&judge, counts.key.as_ref())))),
++            Verdict::Yes | Verdict::NotThere => Ok(Some((judge.rights(), view_of(&judge, counts.key.as_ref())))),
              Verdict::Refused => Err(GatewayError::AccessDenied),
 -            Verdict::NotThere => Ok(None),
          }

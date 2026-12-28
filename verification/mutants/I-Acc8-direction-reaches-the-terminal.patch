@@ -1,0 +1,12 @@
+--- a/crates/kiseki-control/src/rights_text.rs
++++ b/crates/kiseki-control/src/rights_text.rs
+@@ -37,7 +37,8 @@
+ pub fn is_hidden(c: char) -> bool {
+     let formats = matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+         | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}');
+-    c.is_control() || formats
++    let _ = formats;
++    c.is_control()
+ }
+ 
+ /// A name without white space, so that a line falls apart in one way only, and without

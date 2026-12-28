@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/file_rights.rs
++++ b/crates/kiseki-client/src/file_rights.rs
+@@ -59,7 +59,6 @@
+ 
+ /// What an errno says, for somebody at a terminal.
+ fn why(path: &str, errno: i32) -> String {
+-    let path = plain(path);
+     match errno {
+         libc::EACCES => format!("{path}: permission denied"),
+         libc::ENOENT => format!("{path}: no such file or directory"),

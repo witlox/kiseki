@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -208,7 +208,7 @@
+     let (mut h, mut b) = (0, 0);
+     let mut list = Vec::with_capacity(here.len() + below.len());
+     while h < here.len() && b < below.len() {
+-        if same(&here[h], &below[b]) {
++        if h > here.len() && same(&here[h], &below[b]) {
+             let itself = true;
+             let applies_to = AppliesTo {
+                 itself,

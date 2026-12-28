@@ -37,6 +37,7 @@ pub mod policy_text;
 pub mod replication;
 pub mod retention;
 pub mod rights;
+pub mod rights_text;
 pub mod shard_topology;
 pub mod shard_topology_kernel;
 pub mod storage_admin;

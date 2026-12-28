@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-client/src/posix.rs b/crates/kiseki-client/src/posix.rs
+--- a/crates/kiseki-client/src/posix.rs
++++ b/crates/kiseki-client/src/posix.rs
+@@ -190,7 +190,7 @@
+         verb: &'static str,
+         request: &(impl Serialize + Sync),
+     ) -> Result<Option<A>, i32> {
+-        match self.ask_for(verb, request, &[], true).await {
++        match self.ask_for(verb, request, &[], false).await {
+             Ok((answer, _)) => Ok(Some(answer)),
+             // The last try says nothing of an earlier one that had no answer.
+             Err(

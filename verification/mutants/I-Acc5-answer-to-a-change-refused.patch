@@ -1,10 +1,10 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -450,7 +450,7 @@
+@@ -455,7 +455,7 @@
      /// The same for the answer to a change of `fh`, which its maker is told
      /// whatever else they may see.
      pub(crate) async fn getattr_changed(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
--        self.attributes(fh, Tells::Nothing).await
+-        self.attributes(fh, Tells::Changed).await
 +        self.attributes(fh, Tells::Attributes).await
      }
  

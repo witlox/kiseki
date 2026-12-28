@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -425,7 +425,7 @@
+             let shown = reach_of(of_anybody_else(mode, grouped), directory);
+             old.rights.but(reach.but(shown))
+         }
+-        (None, false) => old.rights,
++        (None, false) => old.rights.but(modes),
+     };
+     let rights = if old.allow {
+         rights.without(Right::ChangeRights)

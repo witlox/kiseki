@@ -246,6 +246,16 @@ pub async fn dispatch_verb(
         "setattr" => unary_verb!("setattr", req_meta, |req: np::SetattrRequest| {
             server.setattr(principal, req)
         }),
+        "get_file_rights" => unary_verb!(
+            "get_file_rights",
+            req_meta,
+            |req: np::GetFileRightsRequest| server.get_file_rights(principal, req)
+        ),
+        "set_file_rights" => unary_verb!(
+            "set_file_rights",
+            req_meta,
+            |req: np::SetFileRightsRequest| server.set_file_rights(principal, req)
+        ),
         "read_dir" => unary_verb!("read_dir", req_meta, |req: np::ReadDirRequest| {
             server.read_dir(principal, req)
         }),

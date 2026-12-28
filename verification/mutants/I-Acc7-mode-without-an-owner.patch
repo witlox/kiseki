@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -165,7 +165,7 @@
+                         with_mode(&list, mode, directory)
+                     }
+                     None if owned => with_mode(old, mode, directory),
+-                    None => return Err(no_owner()),
++                    None => with_mode(old, mode, directory),
+                 }
+             }
+             NewRights::Owner(owner) => with_owner(old, owner, directory).ok_or_else(denied)?,

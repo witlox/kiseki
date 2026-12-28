@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -333,7 +333,7 @@
+         if let Some(mode) = update.mode {
+             let fh = handle(&by.files, req.node.as_ref())?;
+             let new = NewRights::Mode(mode);
+-            let changed = by.files.change_rights(&fh, new, by.request_for(&mode));
++            let changed = by.files.change_rights(&fh, new, by.request());
+             let changed = changed.await.map_err(refused)?;
+             if update.size.is_none() {
+                 self.done(&by);

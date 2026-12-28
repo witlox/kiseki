@@ -1,6 +1,6 @@
---- a/crates/kiseki-server/src/bin/admin/rights.rs
-+++ b/crates/kiseki-server/src/bin/admin/rights.rs
-@@ -181,7 +181,7 @@
+--- a/crates/kiseki-control/src/rights_text.rs
++++ b/crates/kiseki-control/src/rights_text.rs
+@@ -170,7 +170,7 @@
      let Some(list) = list else {
          return Ok(Vec::new());
      };

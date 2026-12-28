@@ -54,6 +54,11 @@ pub struct FileAttr {
     pub size: u64,
     pub kind: FileKind,
     pub mode: u32,
+    /// Whether the identity of the mount owns it. `None`: the server does not say, or
+    /// nobody does.
+    pub mine: Option<bool>,
+    /// The server's number for its group, which tells it from others. 0: it has none.
+    pub group: u32,
     pub nlink: u32,
     /// When the content was last stored.
     pub modified: std::time::SystemTime,
@@ -362,8 +367,6 @@ struct Nodes {
     numbers: HashMap<NodeId, Ino>,
     next: Ino,
     names: Names,
-    /// What `chmod` set. No server keeps it, so it ends with the mount.
-    modes: HashMap<NodeId, u32>,
     /// What each open directory held when it was read from the start.
     listings: HashMap<u64, Arc<Vec<DirEntry>>>,
     next_listing: u64,
@@ -476,7 +479,6 @@ impl KisekiFuse {
                 numbers: HashMap::from([(NodeId::ROOT, ROOT)]),
                 next: ROOT + 1,
                 names: Names::default(),
-                modes: HashMap::new(),
                 listings: HashMap::new(),
                 next_listing: 1,
             }),
@@ -599,10 +601,6 @@ impl KisekiFuse {
         nodes.known.get(&ino).map(|k| k.node).ok_or(libc::ENOENT)
     }
 
-    fn mode(&self, node: NodeId) -> Option<u32> {
-        self.nodes().modes.get(&node).copied()
-    }
-
     /// A node that has content.
     fn file(&self, ino: Ino) -> Result<(NodeId, Arc<Written>), i32> {
         let nodes = self.nodes();
@@ -663,7 +661,6 @@ impl KisekiFuse {
         if nodes.names.wipes == asked.wipes {
             nodes.named(ino, &asked.at);
         }
-        let mode = nodes.modes.get(&node).copied();
         drop(nodes);
         // In this order: what is sent is counted before the end goes.
         let end = written.end();
@@ -672,7 +669,7 @@ impl KisekiFuse {
             // be older than that, and the kernel would append at the old end.
             return self.getattr(ino).inspect_err(|_| self.forget(ino, 1));
         }
-        Ok(attr_of(ino, node, attr, end, mode))
+        Ok(attr_of(ino, node, attr, end))
     }
 
     /// The kernel has forgotten `lookups` of the answers that gave it `ino`.
@@ -730,13 +727,7 @@ impl KisekiFuse {
                 mtime_nanos_since_epoch: nanos_now(),
                 ..Default::default()
             };
-            return Ok(attr_of(
-                ROOT,
-                NodeId::ROOT,
-                &attr,
-                0,
-                self.mode(NodeId::ROOT),
-            ));
+            return Ok(attr_of(ROOT, NodeId::ROOT, &attr, 0));
         }
         let node = self.node(ino)?;
         let written = match node.kind() {
@@ -754,7 +745,7 @@ impl KisekiFuse {
         let answer: np::GetattrResponse = self.ask("getattr", &request)?;
         let attr = answer.attr.ok_or(libc::EIO)?;
         let end = written.map_or(end, |w| w.end().max(end));
-        Ok(attr_of(ino, node, &attr, end, self.mode(node)))
+        Ok(attr_of(ino, node, &attr, end))
     }
 
     /// Look up a name in the root directory.
@@ -812,9 +803,10 @@ impl KisekiFuse {
         parent: Ino,
         name: &str,
         flags: i32,
+        permissions: Option<u32>,
     ) -> Result<(FileAttr, (u64, bool)), i32> {
         let make = |how| {
-            let attr = self.open_by_name(parent, name, how)?;
+            let attr = self.open_or_make(parent, name, how, permissions)?;
             let opened = self.opened(&attr);
             Ok((attr, opened))
         };
@@ -1080,16 +1072,35 @@ impl KisekiFuse {
         self.wait(self.sync(node)).map(|_| ())
     }
 
-    /// Set the permission bits. They are kept for as long as the mount lives,
-    /// and nothing is decided by them.
+    /// Set the permission bits. The server changes the rights by them, and answers
+    /// with what they show then.
     pub fn setattr(&self, ino: Ino, mode: Option<u32>) -> Result<FileAttr, i32> {
-        let mut attr = self.getattr(ino)?;
         if let Some(mode) = mode {
+            let (control, namespace_id) = self.remote.header();
+            let request = np::SetattrRequest {
+                control,
+                namespace_id,
+                node: Some(self.node(ino)?.proto()),
+                update: Some(np::AttrUpdate {
+                    mode: Some(mode & 0o777),
+                    ..np::AttrUpdate::default()
+                }),
+            };
             let node = self.node(ino)?;
-            attr.mode = mode & 0o7777;
-            self.nodes().modes.insert(node, attr.mode);
+            let asked = self.remote.ask_until_known("setattr", &request);
+            let done: Option<np::SetattrResponse> = self.wait(asked)?;
+            // Not asked for: whoever set the mode may have closed it to themselves.
+            let attr = done.ok_or(libc::EIO)?.attr;
+            // None if the first answer was lost and they have been shut out since.
+            if let Some(attr) = attr.filter(|_| ino != ROOT) {
+                let end = match node.kind() {
+                    FileKind::Regular => self.file(ino)?.1.end(),
+                    _ => 0,
+                };
+                return Ok(attr_of(ino, node, &attr, end));
+            }
         }
-        Ok(attr)
+        self.getattr(ino)
     }
 
     /// Set the size of a file.
@@ -1101,7 +1112,10 @@ impl KisekiFuse {
             control,
             namespace_id,
             node: Some(node.proto()),
-            update: Some(np::AttrUpdate { size: Some(size) }),
+            update: Some(np::AttrUpdate {
+                size: Some(size),
+                ..np::AttrUpdate::default()
+            }),
         };
         let done = self.wait(self.remote.ask_once("setattr", &request))?;
         let attr = if let Some(np::SetattrResponse { attr }) = done {
@@ -1111,7 +1125,7 @@ impl KisekiFuse {
             Some(attr).filter(|a| a.size == size).ok_or(libc::EIO)?
         };
         unsent.cut(size);
-        Ok(attr_of(ino, node, &attr, unsent.end(), self.mode(node)))
+        Ok(attr_of(ino, node, &attr, unsent.end()))
     }
 
     /// Write a new file into the root directory.
@@ -1130,6 +1144,17 @@ impl KisekiFuse {
 
     /// Open a file by its name, or make it.
     pub fn open_by_name(&self, parent: Ino, name: &str, mode: CreateMode) -> Result<FileAttr, i32> {
+        self.open_or_make(parent, name, mode, None)
+    }
+
+    /// The same. A new file gets these `permissions`, as far as they close it.
+    fn open_or_make(
+        &self,
+        parent: Ino,
+        name: &str,
+        mode: CreateMode,
+        permissions: Option<u32>,
+    ) -> Result<FileAttr, i32> {
         self.room()?;
         let (control, namespace_id) = self.remote.header();
         let (mode, verifier) = match mode {
@@ -1147,6 +1172,7 @@ impl KisekiFuse {
             name: name.to_owned(),
             mode: mode.into(),
             verifier,
+            permissions,
         };
         let (at, stored) = (self.asked(parent, name)?, self.stored());
         let there = if mode == np::CreateMode::Truncate {
@@ -1282,6 +1308,16 @@ impl KisekiFuse {
 
     /// Create a directory in another one.
     pub fn mkdir_in(&self, parent: Ino, name: &str) -> Result<FileAttr, i32> {
+        self.mkdir_with(parent, name, None)
+    }
+
+    /// The same, with these permissions, as far as they close it.
+    pub(crate) fn mkdir_with(
+        &self,
+        parent: Ino,
+        name: &str,
+        permissions: Option<u32>,
+    ) -> Result<FileAttr, i32> {
         self.room()?;
         let (control, namespace_id) = self.remote.header();
         let request = np::MkdirRequest {
@@ -1289,6 +1325,7 @@ impl KisekiFuse {
             namespace_id,
             parent: Some(self.node(parent)?.proto()),
             name: name.to_owned(),
+            permissions,
         };
         let (at, stored) = (self.asked(parent, name)?, self.stored());
         let answer: np::MkdirResponse = self.ask("mkdir", &request)?;
@@ -1434,14 +1471,21 @@ fn nanos_now() -> u64 {
 }
 
 /// `attr` of a node, of which `end` bytes or fewer are written here.
-fn attr_of(ino: Ino, node: NodeId, attr: &np::Attr, end: u64, mode: Option<u32>) -> FileAttr {
+fn attr_of(ino: Ino, node: NodeId, attr: &np::Attr, end: u64) -> FileAttr {
     let kind = node.kind();
+    let mine = match attr.owner() {
+        np::Belongs::Unspecified => None,
+        np::Belongs::ToRequester => Some(true),
+        np::Belongs::ToAnother => Some(false),
+    };
     FileAttr {
         ino,
         id: node.number(),
         size: attr.size.max(end),
         kind,
-        mode: mode.unwrap_or(attr.mode & 0o7777),
+        mode: attr.mode & 0o7777,
+        mine,
+        group: attr.gid,
         nlink: if kind == FileKind::Directory { 2 } else { 1 },
         modified: std::time::UNIX_EPOCH
             + std::time::Duration::from_nanos(attr.mtime_nanos_since_epoch),
@@ -2859,7 +2903,7 @@ mod tests {
         let rights = Arc::new(Anyone(Mutex::new(Rights::ALL)));
         gateway.set_rights_source(Arc::clone(&rights) as _);
         let fs = mount(&gateway);
-        let open = |name, flags| fs.make_or_open(ROOT, name, flags | libc::O_CREAT);
+        let open = |name, flags| fs.make_or_open(ROOT, name, flags | libc::O_CREAT, None);
         let refused = |name, flags, why| {
             let answer = open(name, flags).map(|_| ());
             assert_eq!(answer, Err(why), "{name} {flags:o}");

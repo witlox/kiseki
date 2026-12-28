@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -403,7 +403,7 @@
+             let list_now = StoredList::of(&list).map_err(|_| GatewayError::RightsListFull)?;
+             let became = self.send_list(who.tenant(), namespace, &row, (list_now, of), deadline);
+             match became.await? {
+-                Became::Judged(Outcome::Made) => return Ok(RightsChange::Made),
++                Became::Judged(Outcome::Made | Outcome::Outdated) => return Ok(RightsChange::Made),
+                 // Renamed, removed, changed by somebody else, or in another shard now.
+                 Became::Judged(_) | Became::Moved | Became::RuledOut => {}
+                 Became::Unknown => return Err(outcome_unknown()),

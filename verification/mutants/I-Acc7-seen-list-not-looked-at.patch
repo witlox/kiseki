@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -377,7 +377,7 @@
+         let deadline = Instant::now() + OUTCOME_WAIT;
+         loop {
+             if let NewRights::List { seen, .. } = new {
+-                if *seen != row.set_by {
++                if false && *seen != row.set_by {
+                     return Err(GatewayError::RightsChanged);
+                 }
+             }

@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tonic::Code;
 
 use super::client_mount::{
-    in_memory, mount_showing, on_mount, when_program_writes_on, ClientMount, CONTENT,
+    certificate, in_memory, mount_showing, on_mount, when_program_writes_on, ClientMount, CONTENT,
 };
 use super::mtls_certs::{MtlsCerts, TenantClientCert};
 use super::native_gateway::{ctrl, dial_node, ns_id};
@@ -168,6 +168,8 @@ pub struct People {
     alice: String,
     /// Where Alice's mount reads her token.
     file: Option<tempfile::NamedTempFile>,
+    /// Where the mounts of [`HERS_AND_HIS`] read theirs.
+    files: Vec<tempfile::NamedTempFile>,
     /// Her short-lived S3 keys, one from each node.
     s3: Vec<S3Session>,
     /// The bucket's list before Alice did anything to it.
@@ -1042,4 +1044,215 @@ async fn then_wiped(w: &mut KisekiWorld) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
+}
+
+/// Alice's mount, and then Bob's.
+const HERS_AND_HIS: [(&str, u64); 2] = [("alice", 1), ("bob", 2)];
+
+#[when("the tenant's identity provider vouches for people who may read what others make there")]
+async fn when_people(w: &mut KisekiWorld) {
+    let signer = Signer::new();
+    enter_provider(w, &signer);
+    let mut entries = "allow every read,list,pass this,files,directories\n".to_owned();
+    for (who, _) in HERS_AND_HIS {
+        let issuer = &signer.issuer;
+        let _ = writeln!(
+            entries,
+            "allow identity:{issuer}#{who} add this,directories"
+        );
+    }
+    set_rights(w, &entries);
+    w.people.provider = Some(signer);
+}
+
+#[then("within 60 seconds Alice and Bob each have a mount of it, on a node of their own")]
+async fn then_two_mounts(w: &mut KisekiWorld) {
+    let provider = w.people.provider.as_ref().expect("a provider");
+    let tenant = w.s3_keys.keys[0].tenant.parse().expect("a UUID");
+    let tokens = HERS_AND_HIS.map(|(who, _)| rights_file(&provider.token(who)));
+    let until = Instant::now() + COUNTS;
+    let mut mounts = Vec::new();
+    for ((who, node), token) in HERS_AND_HIS.iter().zip(&tokens) {
+        let mount = loop {
+            let mounted =
+                mount_showing(w, *node, tenant, &w.s3_keys.bucket, Some(token.path())).await;
+            match mounted {
+                Ok(mount) => break mount,
+                Err(why) => assert!(Instant::now() < until, "{who}: {why}"),
+            }
+        };
+        while let Err(told) = read_on(mount.path()).await {
+            assert!(Instant::now() < until, "{who}: {told:?}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        mounts.push(mount);
+    }
+    w.client_mounts = mounts;
+    w.people.files = tokens.into();
+}
+
+#[when("Alice makes a file there for herself, and one that she says nothing about")]
+async fn when_two_files(w: &mut KisekiWorld) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = w.client_mounts[0].path();
+    let made = on_mount(move || {
+        for (name, mode) in [("first", 0o600), ("second", 0o644)] {
+            let mut options = std::fs::OpenOptions::new();
+            let options = options.write(true).create_new(true).mode(mode);
+            let mut file = options.open(dir.join(name))?;
+            std::io::Write::write_all(&mut file, name.as_bytes())?;
+            file.sync_all()?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    made.await.expect("made");
+}
+
+/// What `ls -l` says of a file: its mode, and whether it is of whoever mounted.
+type Shown = (u32, bool);
+
+/// What whoever has mount `at` is shown of a file, and what they read in it.
+async fn seen_on(
+    w: &KisekiWorld,
+    at: usize,
+    name: &'static str,
+) -> (Shown, Result<Vec<u8>, std::io::ErrorKind>) {
+    use std::os::unix::fs::MetadataExt as _;
+    let path = w.client_mounts[at].path().join(name);
+    let seen = on_mount(move || {
+        let me = std::fs::metadata("/proc/self").expect("this process").uid();
+        let there = std::fs::metadata(&path).expect("shown to whoever may list");
+        let owner = there.uid();
+        assert!(owner == me || owner == 65_534, "{name} is of {owner}");
+        let read = std::fs::read(&path).map_err(|e| e.kind());
+        ((there.mode() & 0o777, owner == me), read)
+    });
+    seen.await
+}
+
+/// Bob opens `open` and not `shut`, wherever he asks.
+async fn bob_opens(w: &KisekiWorld, open: (&'static str, u32), shut: (&'static str, u32)) {
+    let read = Ok(open.0.as_bytes().to_vec());
+    assert_eq!(seen_on(w, 1, open.0).await, ((open.1, false), read));
+    let refused = Err(std::io::ErrorKind::PermissionDenied);
+    assert_eq!(seen_on(w, 1, shut.0).await, ((shut.1, false), refused));
+
+    let token = w.people.provider.as_ref().expect("a provider").token("bob");
+    for node in NODES {
+        let bobs = exchanged(w, node, &token).await.expect("vouched for");
+        for (name, wanted) in [(open.0, 200), (shut.0, 403)] {
+            let object = format!("/{}/{name}", w.s3_keys.bucket);
+            // An S3 read may be 5 s behind.
+            let until = Instant::now() + Duration::from_secs(15);
+            loop {
+                let (status, _) = bobs.told(w, node, ("GET", &object, None));
+                if status == wanted {
+                    break;
+                }
+                let late = Instant::now() >= until;
+                assert!(!late, "node {node}: {name}: {status}, not {wanted}");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+}
+
+#[then("Bob is shown whose they are, and opens only the second, on his mount and over S3")]
+async fn then_bob_opens_the_second(w: &mut KisekiWorld) {
+    let ((mode, hers), read) = seen_on(w, 0, "first").await;
+    assert_eq!((mode, hers, read), (0o600, true, Ok(b"first".to_vec())));
+    bob_opens(w, ("second", 0o644), ("first", 0o600)).await;
+}
+
+async fn chmod(
+    w: &KisekiWorld,
+    at: usize,
+    name: &str,
+    mode: u32,
+) -> Result<(), std::io::ErrorKind> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = w.client_mounts[at].path().join(name);
+    let mode = std::fs::Permissions::from_mode(mode);
+    let set = on_mount(move || std::fs::set_permissions(path, mode));
+    set.await.map_err(|e| e.kind())
+}
+
+#[when("Alice opens the first to everybody by its mode, and closes the second")]
+async fn when_modes(w: &mut KisekiWorld) {
+    chmod(w, 0, "first", 0o644).await.expect("hers");
+    chmod(w, 0, "second", 0o600).await.expect("hers");
+}
+
+#[when("she renames both and back, and writes them anew, on her mount and over S3")]
+async fn when_written_anew(w: &mut KisekiWorld) {
+    let token = w.people.provider.as_ref().expect("a provider");
+    let hers = exchanged(w, 3, &token.token("alice"))
+        .await
+        .expect("vouched for");
+    for name in ["first", "second"] {
+        let dir = w.client_mounts[0].path();
+        let done = on_mount(move || {
+            std::fs::rename(dir.join(name), dir.join("elsewhere"))?;
+            std::fs::rename(dir.join("elsewhere"), dir.join(name))?;
+            let mut file = std::fs::File::create(dir.join(name))?;
+            std::io::Write::write_all(&mut file, name.as_bytes())?;
+            file.sync_all()
+        });
+        done.await.expect("hers");
+        let object = format!("/{}/{name}", w.s3_keys.bucket);
+        let told = hers.told(w, 3, ("PUT", &object, Some(name)));
+        assert_eq!(told, (200, String::new()), "{name}");
+    }
+}
+
+#[then("Bob opens only the first, on his mount and over S3, and changes the mode of neither")]
+async fn then_bob_opens_the_first(w: &mut KisekiWorld) {
+    bob_opens(w, ("first", 0o644), ("second", 0o600)).await;
+    for name in ["first", "second"] {
+        let told = chmod(w, 1, name, 0o666).await;
+        assert_eq!(told, Err(std::io::ErrorKind::PermissionDenied), "{name}");
+    }
+    bob_opens(w, ("first", 0o644), ("second", 0o600)).await;
+}
+
+/// `kiseki-client rights <args>` with the token in `file`, at a node that nobody has a
+/// mount on.
+async fn rights_tool(w: &KisekiWorld, file: &std::path::Path, args: &[&str]) -> String {
+    let tenant = w.s3_keys.keys[0].tenant.parse().expect("a UUID");
+    let (_dir, [ca, cert, key]) = certificate(w, tenant);
+    let client = super::multi_node_admin::find_kiseki_client().expect("kiseki-client");
+    let port = cluster(w).node(3).ports.native_tcp;
+    let mut command = std::process::Command::new(client);
+    command
+        .arg("rights")
+        .args(args)
+        .args(["--endpoint", &format!("kiseki://127.0.0.1:{port}")])
+        .args(["--namespace", &w.s3_keys.bucket, "--token-file"])
+        .arg(file)
+        .args(["--ca", &ca, "--cert", &cert, "--key", &key]);
+    let out = on_mount(move || command.output()).await.expect("it runs");
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "kiseki-client rights {args:?}: {why}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[when("Alice gives the first to Bob, with the client's tool")]
+async fn when_given_away(w: &mut KisekiWorld) {
+    let hers = w.people.files[0].path();
+    let shown = rights_tool(w, hers, &["show", "first"]).await;
+    let says = format!("// mode 0644\n// owner alice of {PROVIDER}\n");
+    assert!(shown.starts_with(&says), "{shown}");
+    let bob = format!("identity:{PROVIDER}#bob");
+    rights_tool(w, hers, &["owner", "first", &bob]).await;
+}
+
+#[then("it is his on both mounts, and he closes it to her")]
+async fn then_his(w: &mut KisekiWorld) {
+    let content = || Ok(b"first".to_vec());
+    assert_eq!(seen_on(w, 0, "first").await, ((0o644, false), content()));
+    assert_eq!(seen_on(w, 1, "first").await, ((0o644, true), content()));
+    chmod(w, 1, "first", 0o600).await.expect("his");
+    let refused = Err(std::io::ErrorKind::PermissionDenied);
+    assert_eq!(seen_on(w, 0, "first").await, ((0o600, false), refused));
+    assert_eq!(seen_on(w, 1, "first").await, ((0o600, true), content()));
 }

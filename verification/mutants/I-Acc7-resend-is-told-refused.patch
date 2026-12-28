@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -334,7 +334,7 @@
+         let until = Instant::now() + gateway_read_retry_budget();
+         let look = self.look_at(&counts, which, until).await?;
+         let rights = look.and_then(|look| look.there?.object.node.rights);
+-        if of.made(rights.as_ref().map(SealedRights::set_by)) {
++        if false && of.made(rights.as_ref().map(SealedRights::set_by)) {
+             return Ok(Err(RightsChange::MadeBefore));
+         }
+         Err(refused)

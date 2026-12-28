@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -330,7 +330,7 @@
+         rights: if directory {
+             e.rights
+         } else {
+-            e.rights.but(of_directories)
++            e.rights.but(of_directories.without(Right::Pass))
+         },
+         ..e.clone()
+     };

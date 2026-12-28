@@ -356,12 +356,14 @@ allow every read,list,pass this,files,directories
 - Every other line is an entry: `allow` or `deny`; whom it is for (`anyone` with a
   credential of the tenant, `every` identity, `identity:ISSUER#SUBJECT` or
   `group:ISSUER#NAME`, with `%20` for a space and `%25` for `%`); the rights, out of
-  `read`, `write`, `delete`, `list`, `add`, `pass` and `rights`, or `all`; and what for:
+  `read`, `write`, `delete`, `list`, `add`, `pass` and `rights`, `none` or `all`; and what for:
   `this` bucket, the `files` and the `directories` that are made in it.
 - The first entry that is for whoever asks, and names the right, decides. If there is
   none, the answer is no.
 - A list with no entries is the one line `nobody`. A file without any is refused, so
   that one that was cut off does not close the bucket.
+- `none` is for a group only, and `this`: `kiseki-client rights` shows it for the group of a file
+  that may do nothing with it.
 - A list has at most 64 entries and 8 KiB, and `set` refuses one that leaves no room for
   the entry that whoever makes a file or directory gets in its list.
 - Lines that start with `//` are left out. `-` instead of a file is the standard input.
@@ -588,6 +590,21 @@ wins.
 
 > **Warning** — without a certificate the mount sends file data in
 > plaintext over plaintext TCP; a cluster that has TLS refuses it (see [FUSE Mount](../guide/fuse-mount.md)).
+
+### rights (client)
+
+```
+kiseki-client rights show <path>
+kiseki-client rights set <path> <file>       # - for the standard input
+kiseki-client rights apply <path>
+kiseki-client rights owner <path> identity:<issuer>#<subject>
+kiseki-client rights group <path> group:<issuer>#<name>
+```
+
+Shows and changes the rights list of a file or a directory, without a mount. It takes
+`--endpoint kiseki://HOST:PORT`, `--namespace`, `--ca`, `--cert`, `--key` and `--token-file` as
+`mount` does. The lines of a list are those of [`kiseki-admin rights`](#rights). See
+[Modes and owners](../guide/fuse-mount.md#modes-and-owners).
 
 ### Diagnostics (HTTP scrapers, no FUSE required)
 

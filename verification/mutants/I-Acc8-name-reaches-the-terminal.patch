@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/file_rights.rs
++++ b/crates/kiseki-client/src/file_rights.rs
+@@ -176,7 +176,7 @@
+                     format!("{} of {}", escaped(subject), escaped(issuer))
+                 }
+                 Some(Who::Group { issuer, name }) => {
+-                    format!("{} of {}", escaped(name), escaped(issuer))
++                    format!("{name} of {issuer}")
+                 }
+                 _ => "nobody".to_owned(),
+             };

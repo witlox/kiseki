@@ -5,10 +5,11 @@
 //! the domain-level read/write path.
 
 use kiseki_common::ids::{CompositionId, NamespaceId};
-use kiseki_common::rights::Requester;
+use kiseki_common::rights::view::View;
+use kiseki_common::rights::{Requester, Rights};
 
 use crate::error::GatewayError;
-use crate::ops::{GatewayOps, ReadRequest, WriteRequest};
+use crate::ops::{FileList, GatewayOps, NewRights, ReadRequest, WriteRequest};
 
 /// NFS READ request.
 #[derive(Clone, Debug)]
@@ -183,8 +184,38 @@ impl<G: GatewayOps> NfsGateway<G> {
         who: &Requester,
         namespace_id: NamespaceId,
         which: crate::ops::FileRef<'_>,
-    ) -> Result<Option<kiseki_common::rights::Rights>, GatewayError> {
+    ) -> Result<Option<(Rights, Option<View>)>, GatewayError> {
         self.inner.file_rights(who, namespace_id, which).await
+    }
+
+    /// See [`GatewayOps::file_list`].
+    ///
+    /// # Errors
+    /// `AccessDenied`, or this node cannot answer.
+    pub async fn file_list(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        which: crate::ops::FileRef<'_>,
+    ) -> Result<Option<FileList>, GatewayError> {
+        self.inner.file_list(who, namespace_id, which).await
+    }
+
+    /// See [`GatewayOps::change_file_rights`].
+    ///
+    /// # Errors
+    /// As there.
+    pub async fn change_file_rights(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        which: crate::ops::FileRef<'_>,
+        new: NewRights,
+        request: Option<[u8; 8]>,
+    ) -> Result<crate::ops::RightsChange, GatewayError> {
+        self.inner
+            .change_file_rights(who, namespace_id, which, new, request)
+            .await
     }
 
     /// See [`GatewayOps::list_directory`].

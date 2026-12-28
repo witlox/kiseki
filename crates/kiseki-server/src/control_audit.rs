@@ -12,7 +12,7 @@ use kiseki_audit::AuditOps;
 use kiseki_common::ids::{NodeId, SequenceNumber};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_control::control_audit::{
-    AuditPhase, ControlAuditAction, ControlAuditRecorder, ProviderChange,
+    AuditPhase, ControlAuditAction, ControlAuditRecorder, FileRightsChange, ProviderChange,
 };
 use kiseki_control::retention::DurableHoldScope;
 
@@ -237,6 +237,32 @@ pub(crate) fn describe(
                 if *remove { " removed" } else { " set" },
                 if by.is_some() { " by " } else { "" },
                 Named(by.as_deref().unwrap_or_default()),
+                ": ",
+                outcome
+            ],
+        ),
+        ControlAuditAction::ChangeFileRights {
+            tenant,
+            namespace,
+            file,
+            what,
+            by,
+        } => (
+            AuditEventType::PolicyChange,
+            Some(*tenant),
+            audit_text![
+                match what {
+                    FileRightsChange::List => "rights list",
+                    FileRightsChange::Mode => "mode",
+                    FileRightsChange::Owner => "owner",
+                    FileRightsChange::Group => "group",
+                },
+                " of file ",
+                file,
+                " in namespace ",
+                namespace,
+                " changed by ",
+                Named(by),
                 ": ",
                 outcome
             ],
@@ -894,6 +920,19 @@ mod tests {
                 Some(t),
                 "bucket policy of namespace 00000000-0000-0000-0000-000000000008 removed by \
                  c2VhbGVk: applied",
+            ),
+            (
+                ControlAuditAction::ChangeFileRights {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    file: kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9)),
+                    what: FileRightsChange::Mode,
+                    by: "c2VhbGVk".into(),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "mode of file 00000000-0000-0000-0000-000000000009 in namespace \
+                 00000000-0000-0000-0000-000000000008 changed by c2VhbGVk: applied",
             ),
             (
                 ControlAuditAction::GiveSessionKey {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -52,7 +52,7 @@
+                 | GatewayError::InvalidArgument(_)
+                 | GatewayError::OperationNotSupported(_),
+             ) => AuditPhase::Refused("not done".into()),
+-            Err(_) => unconfirmed(),
++            Err(_) => AuditPhase::Refused("not done".into()),
+         };
+         let told = self
+             .recorder

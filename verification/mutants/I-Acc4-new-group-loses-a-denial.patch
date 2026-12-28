@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -557,7 +557,7 @@
+     let of_nobody = of_old.fold(Rights::default(), |all, e| all.and(e.rights));
+     let gets = |rights: Rights| {
+         let of_nobody = both(rights, of_nobody);
+-        [just(&new, true, rights), just(&new, false, of_nobody)]
++        [just(&new, true, rights), just(&new, false, both(of_nobody, Rights::default()))]
+     };
+     let named_at = here.iter().position(is_old).unwrap_or(here.len());
+     let mut list = Vec::with_capacity(here.len() + 6);

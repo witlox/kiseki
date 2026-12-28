@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -428,7 +428,7 @@
+         (None, false) => old.rights,
+     };
+     let rights = if old.allow {
+-        rights.without(Right::ChangeRights)
++        rights
+     } else {
+         rights
+     };

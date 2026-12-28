@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -73,7 +73,7 @@
+ /// The request was given up. The change may be in the log.
+ impl Drop for OnRecord {
+     fn drop(&mut self) {
+-        let Some(place) = self.place.take() else {
++        let Some(place) = self.place.take().filter(|_| false) else {
+             return;
+         };
+         let (recorder, action) = (Arc::clone(&self.recorder), self.action.clone());

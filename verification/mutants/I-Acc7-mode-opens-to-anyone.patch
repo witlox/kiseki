@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -322,7 +322,7 @@
+     let had = shown_by(directory).map(|(_, right)| right).into_iter();
+     // Any entry that denies counts for them.
+     let denied = |right| new.iter().any(|e: &Entry| !e.allow && e.rights.has(right));
+-    let had = had.filter(|right| list_allows(list, &nobody, *right) && !denied(*right));
++    let had = had.filter(|right| list_allows(list, &nobody, *right) || !denied(*right));
+     let had: Vec<_> = had.collect();
+     let anyone = others.but(others.but(Rights::of(&had)));
+     new.push(just(&Who::Anyone, true, anyone));

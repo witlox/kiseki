@@ -4,13 +4,16 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use futures::future::join_all;
 use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::rights::{Entry, Identity, NamespaceRights, Requester, Source};
 use kiseki_composition::look::names_above;
 use kiseki_composition::namespace::Namespace;
-use kiseki_composition::rights::JudgedBy;
+use kiseki_composition::naming::NameKey;
+use kiseki_composition::rights::{JudgedBy, ListError, RecordError, SealedRecord};
 use kiseki_log::error::LogError;
 use kiseki_log::traits::LogOps;
 
@@ -106,6 +109,21 @@ pub enum NoIdentity {
     Refused(String),
     /// This node cannot tell now.
     Unavailable,
+}
+
+/// Who it is, for an audit log that the operator reads too: sealed under the tenant's key
+/// (`I-Acc8`).
+///
+/// # Errors
+/// Sealing failed.
+pub fn in_the_records(who: &Requester, key: &dyn NameKey) -> Result<String, RecordError> {
+    let Some(identity) = who.identity() else {
+        return Ok("a request without an identity".into());
+    };
+    let sealed = SealedRecord::of_whoever(who.tenant(), identity, uuid::Uuid::new_v4(), key)?;
+    let sealed = postcard::to_allocvec(&sealed);
+    let sealed = sealed.map_err(|_| RecordError::List(ListError::Unreadable))?;
+    Ok(STANDARD.encode(sealed))
 }
 
 /// A bucket's policy as somebody wrote it, or that it is to have none. The control plane's

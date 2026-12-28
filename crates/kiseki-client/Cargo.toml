@@ -49,6 +49,8 @@ native = [
 kiseki-common = { workspace = true }
 kiseki-chunk = { workspace = true }
 kiseki-composition = { workspace = true }
+# Rights lists as text and on the wire. It is in every build through kiseki-gateway.
+kiseki-control = { workspace = true }
 kiseki-crypto = { workspace = true }
 kiseki-gateway = { workspace = true }
 # Not optional since Phase 19a: `fuse_fs` guards inode allocation with
@@ -117,6 +119,7 @@ required-features = ["fuse"]
 [dev-dependencies]
 async-trait = "0.1"
 kiseki-chunk-cluster = { workspace = true }
+kiseki-log = { workspace = true }
 kiseki-proto = { workspace = true }
 proptest = { workspace = true }
 rcgen = "0.14"

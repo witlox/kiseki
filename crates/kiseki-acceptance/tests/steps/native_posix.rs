@@ -75,6 +75,7 @@ impl Mount {
             name: name.into(),
             mode: np::CreateMode::Open.into(),
             verifier: vec![],
+            ..np::CreateRequest::default()
         };
         let made = self.rpc.clone().create(req).await?;
         Ok(made.into_inner().attr.expect("attributes"))
@@ -86,6 +87,7 @@ impl Mount {
             namespace_id: self.ns(),
             parent: Some(root()),
             name: name.into(),
+            ..np::MkdirRequest::default()
         };
         let made = self.rpc.clone().mkdir(req).await?;
         Ok(made.into_inner().attr.expect("attributes"))

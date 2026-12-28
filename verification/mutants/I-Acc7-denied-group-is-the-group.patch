@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -59,7 +59,7 @@
+     let here = || list.iter().filter(|entry| entry.applies_to.itself);
+     let is_first = |entry: &&Entry| {
+         let first = here().find(|e| e.who == entry.who);
+-        first.is_some_and(|first| first.allow)
++        first.is_some_and(|_| entry.allow)
+     };
+     let mut groups = here().filter(|e| matches!(e.who, Who::Group { .. }));
+     groups.find(is_first).map(|entry| &entry.who)

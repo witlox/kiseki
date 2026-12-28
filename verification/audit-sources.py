@@ -107,6 +107,8 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Named(&h.hold_id)": 1,
         # Who changed a policy over S3: sealed under the tenant's key (I-Acc8).
         "Named(by.as_deref().unwrap_or_default())": 1,
+        # Who changed the rights of a file: sealed likewise.
+        "Named(by)": 1,
         "Named(change)": 1,
         "Named(hold_id)": 1,
         # A tenancy's id, and an access key's: the server makes the latter, and

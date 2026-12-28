@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie;
-use kiseki_common::rights::{Identity, Policy, Requester, Rights};
+use kiseki_common::rights::view::View;
+use kiseki_common::rights::{Entry, Identity, Policy, Requester, Rights};
 use kiseki_composition::hydration_signal::KeptOutcome;
 use kiseki_log::intent::PerspectiveSeq;
 
@@ -32,6 +33,62 @@ pub struct FileNow {
     pub verifier: Option<[u8; 8]>,
     /// When this version was written, in milliseconds since 1970.
     pub at_ms: u64,
+    /// Which change set its rights list, if it has one of its own.
+    pub rights: Option<uuid::Uuid>,
+    /// Its owner, group and mode. `None`: this gateway keeps no rights.
+    pub view: Option<View>,
+}
+
+/// The rights list of a file or a directory, for whoever may see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileList {
+    /// The entries that count for it.
+    pub list: Vec<Entry>,
+    /// Which change set it. `None`: it is from before there were lists, and has what
+    /// it inherits.
+    pub change: Option<uuid::Uuid>,
+    /// Whether it is a directory's.
+    pub directory: bool,
+}
+
+/// What somebody wants the rights of a file or a directory to become.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewRights {
+    /// This list, if the thing still has the one that `seen` set ([`FileList::change`]).
+    List {
+        /// The new entries.
+        list: Vec<Entry>,
+        /// What it takes the place of.
+        seen: Option<uuid::Uuid>,
+    },
+    /// What this mode shows.
+    Mode(u32),
+    /// Another owner.
+    Owner(Identity),
+    /// Another group.
+    Group {
+        /// Whose word it is that somebody is in it.
+        issuer: String,
+        /// Its name.
+        name: String,
+    },
+}
+
+/// What became of a change of a thing's rights ([`GatewayOps::change_file_rights`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightsChange {
+    /// It is as they asked.
+    Made,
+    /// The same request made it before, and since then who asks may not change it any more,
+    /// or not even know of it. So they are told this, and nothing of how it is now.
+    MadeBefore,
+}
+
+/// The answer of a gateway that keeps no rights lists.
+pub(crate) fn no_lists() -> GatewayError {
+    let why = "this server keeps no rights of files: one without a cluster lets everybody of \
+               the tenant do everything";
+    GatewayError::OperationNotSupported(why.into())
 }
 
 /// What the answer of [`GatewayOps::file_now`] tells a client. The one who asks
@@ -46,6 +103,8 @@ pub enum Tells {
     /// Nothing: the server looks for itself, on the way to something that is
     /// asked for by itself.
     Nothing,
+    /// Its attributes, after a change of it by the one who asks. The change was judged.
+    Changed,
     /// That the requester may do this. Asked before anything else is said of the
     /// name, and again by the change itself, which is what counts.
     May(Wants),
@@ -726,7 +785,47 @@ pub trait GatewayOps: Send + Sync {
         Ok(None)
     }
 
-    /// What `who` may do with a file or a directory, for a caller that has met the
+    /// The rights list of a file or a directory. `None`: it is not there, or `who` may
+    /// not know of it.
+    ///
+    /// # Errors
+    /// `AccessDenied`. `OperationNotSupported`: this gateway keeps none.
+    /// `ServiceUnavailable`: this node does not know.
+    async fn file_list(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        which: FileRef<'_>,
+    ) -> Result<Option<FileList>, GatewayError> {
+        let _ = (who, namespace_id, which);
+        Err(no_lists())
+    }
+
+    /// Change the rights list, mode, owner or group of a file or a directory, and
+    /// return once this node has applied that. A change that had no answer can be asked
+    /// for again with the same `request`, which nobody else can name: if it was made, and
+    /// nobody has changed the rights since, that is the answer. Else it is a new one, and
+    /// a mode, an owner or a group takes the place of what the other one set.
+    ///
+    /// # Errors
+    /// `AccessDenied`. `NotFound`. `RightsChanged`: the list is another one than the
+    /// caller saw. `InvalidArgument`: what is wrong with the list. `RightsListFull`.
+    /// `OperationNotSupported`: this gateway keeps none. `ServiceUnavailable`: whether
+    /// it was made is not known.
+    async fn change_file_rights(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        which: FileRef<'_>,
+        new: NewRights,
+        request: Option<[u8; 8]>,
+    ) -> Result<RightsChange, GatewayError> {
+        let _ = (who, namespace_id, which, new, request);
+        Err(no_lists())
+    }
+
+    /// What `who` may do with a file or a directory, and what its list shows of itself
+    /// ([`FileNow::view`]), for a caller that has met the
     /// read floor. The name of the namespace's root is empty. For a directory,
     /// `Delete` says whether they may remove what gets its rights from it. `None`: it
     /// is not there, or they may not know of it.
@@ -739,7 +838,7 @@ pub trait GatewayOps: Send + Sync {
         who: &Requester,
         namespace_id: NamespaceId,
         which: FileRef<'_>,
-    ) -> Result<Option<Rights>, GatewayError> {
+    ) -> Result<Option<(Rights, Option<View>)>, GatewayError> {
         let _ = (who, namespace_id, which);
         Ok(None)
     }
@@ -1268,8 +1367,28 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
         who: &Requester,
         namespace_id: NamespaceId,
         which: FileRef<'_>,
-    ) -> Result<Option<Rights>, GatewayError> {
+    ) -> Result<Option<(Rights, Option<View>)>, GatewayError> {
         (**self).file_rights(who, namespace_id, which).await
+    }
+    async fn file_list(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        which: FileRef<'_>,
+    ) -> Result<Option<FileList>, GatewayError> {
+        (**self).file_list(who, namespace_id, which).await
+    }
+    async fn change_file_rights(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        which: FileRef<'_>,
+        new: NewRights,
+        request: Option<[u8; 8]>,
+    ) -> Result<RightsChange, GatewayError> {
+        (**self)
+            .change_file_rights(who, namespace_id, which, new, request)
+            .await
     }
     async fn list_directory(
         &self,

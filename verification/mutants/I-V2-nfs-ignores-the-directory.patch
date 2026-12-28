@@ -1,7 +1,6 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1695,8 +1695,8 @@
+@@ -1882,8 +1882,8 @@
              return Err(GatewayError::NameTooLong);
          }
          Ok(Place {
@@ -9,6 +8,6 @@ diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nf
 -            dir: Some(fh),
 +            path: { let _ = within(&dir, name); name.to_owned() }, // MUTANT
 +            dir: { let _ = fh; None },
+             mode: None,
          })
      }
- 

@@ -181,6 +181,12 @@ impl Rights {
         Self(self.0 & !(right as u8))
     }
 
+    /// These without `others`.
+    #[must_use]
+    pub const fn but(self, others: Self) -> Self {
+        Self(self.0 & !others.0)
+    }
+
     /// Whether there is none.
     #[must_use]
     pub const fn is_empty(self) -> bool {
@@ -307,9 +313,10 @@ pub struct Entry {
 ///
 /// What is for files made below goes on through a directory, which it says nothing
 /// of itself. Otherwise what denies a directory's files to somebody would end at the
-/// first directory in it.
+/// first directory in it. A file gets nothing of what is only asked of a directory.
 #[must_use]
 pub fn inherited(above: &[Entry], directory: bool) -> Vec<Entry> {
+    let of_directories = Rights::of(&[Right::List, Right::Add, Right::Pass]);
     let goes = |e: &&Entry| e.applies_to.files || (directory && e.applies_to.directories);
     let of = |e: &Entry| Entry {
         applies_to: if directory {
@@ -320,9 +327,15 @@ pub fn inherited(above: &[Entry], directory: bool) -> Vec<Entry> {
         } else {
             AppliesTo::ITSELF
         },
+        rights: if directory {
+            e.rights
+        } else {
+            e.rights.but(of_directories)
+        },
         ..e.clone()
     };
-    above.iter().filter(goes).map(of).collect()
+    let list = above.iter().filter(goes).map(of);
+    list.filter(|entry| !entry.rights.is_empty()).collect()
 }
 
 /// The list of a thing that `maker` makes where nothing is (ADR-059 D5): the maker's
@@ -642,7 +655,9 @@ pub fn entry_fault(entry: &Entry) -> Option<&'static str> {
         files,
         directories,
     } = entry.applies_to;
-    if entry.rights.is_empty() {
+    // An entry can say that something is of a group which has no right to it.
+    let of_a_group = entry.allow && matches!(entry.who, Who::Group { .. });
+    if entry.rights.is_empty() && !(of_a_group && entry.applies_to == AppliesTo::ITSELF) {
         Some("an entry names no right")
     } else if !(itself || files || directories) {
         Some("an entry is for nothing: neither the thing itself nor what is made below it")
@@ -710,3 +725,5 @@ pub fn granted(
 
 #[cfg(test)]
 mod tests;
+
+pub mod view;

@@ -155,7 +155,8 @@ impl Remote {
         request: &(impl Serialize + Sync),
         bulk: &[u8],
     ) -> Result<(A, Vec<u8>), i32> {
-        self.ask_for(verb, request, bulk, true).await.map_err(errno)
+        let answer = self.ask_for(verb, request, bulk, true).await;
+        answer.map_err(|(e, _)| errno(e))
     }
 
     /// Ask for what must not be done twice: a name to be removed or changed, or
@@ -172,19 +173,44 @@ impl Remote {
     ) -> Result<Option<A>, i32> {
         match self.ask_for(verb, request, &[], false).await {
             Ok((answer, _)) => Ok(Some(answer)),
-            Err(CallError::NoAnswer) => Ok(None),
-            Err(e) => Err(errno(e)),
+            Err((CallError::NoAnswer, _)) => Ok(None),
+            Err((e, _)) => Err(errno(e)),
         }
     }
 
+    /// Ask for a change of rights. The server knows a request that is sent again and answers
+    /// that it was made, so this is asked again as [`Self::ask`] does. If somebody else has
+    /// changed the rights in between, it is a new request to the server, and what it sets
+    /// takes the place of theirs. `None` if it is not known at the end.
+    ///
+    /// # Errors
+    /// An errno.
+    pub(crate) async fn ask_until_known<A: DeserializeOwned>(
+        &self,
+        verb: &'static str,
+        request: &(impl Serialize + Sync),
+    ) -> Result<Option<A>, i32> {
+        match self.ask_for(verb, request, &[], true).await {
+            Ok((answer, _)) => Ok(Some(answer)),
+            // The last try says nothing of an earlier one that had no answer.
+            Err(
+                (CallError::NoAnswer | CallError::Refused(PosixErrno::Again), _)
+                | (CallError::NotSent | CallError::NotBelieved, true),
+            ) => Ok(None),
+            Err((e, _)) => Err(errno(e)),
+        }
+    }
+
+    /// An error comes with whether there was no answer to one of the tries.
     async fn ask_for<A: DeserializeOwned>(
         &self,
         verb: &'static str,
         request: &(impl Serialize + Sync),
         bulk: &[u8],
         twice: bool,
-    ) -> Result<(A, Vec<u8>), CallError> {
-        const BROKEN: CallError = CallError::Refused(PosixErrno::Io);
+    ) -> Result<(A, Vec<u8>), (CallError, bool)> {
+        const BROKEN: (CallError, bool) = (CallError::Refused(PosixErrno::Io), false);
+        let mut lost = false;
         let meta = postcard::to_allocvec(request).map_err(|_| BROKEN)?;
         let began = std::time::Instant::now();
         let mut pause = Duration::from_millis(50);
@@ -198,6 +224,7 @@ impl Remote {
                 }
                 Err(e) => e,
             };
+            lost |= e == CallError::NoAnswer;
             // "Not now" to a change that the server had begun: it knows it by
             // its key or by its name, and answers what became of it.
             let again = match e {
@@ -208,7 +235,7 @@ impl Remote {
             };
             if !again || began.elapsed() + pause > ASK_AGAIN_FOR {
                 tracing::debug!(verb, error = ?e, "a POSIX verb failed");
-                return Err(e);
+                return Err((e, lost));
             }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(Duration::from_secs(1));

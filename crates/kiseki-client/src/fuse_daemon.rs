@@ -80,7 +80,31 @@ fn kind_of(kind: FileKind) -> KFuseFileType {
     }
 }
 
-fn to_kiseki_fuse_attr(attr: &crate::fuse_fs::FileAttr) -> KFuseAttr {
+/// Whom Linux shows for "nobody that has a number here".
+const NOBODY: u32 = 65_534;
+
+/// The numbers for the owner and the group of something. The server has no numbers of
+/// anybody: what is of the mount's own identity is shown as of whoever mounted it.
+///
+/// Each group has another number, or a program that copies a file with its group and mode
+/// would take two groups for the same, and let the wrong one in. What has no group is shown
+/// as of whoever mounted it, so that such a program has nothing to set.
+fn shown_as(attr: &crate::fuse_fs::FileAttr, mounted_by: (u32, u32)) -> (u32, u32) {
+    let owner = match attr.mine {
+        None => 0,
+        Some(true) => mounted_by.0,
+        Some(false) => NOBODY,
+    };
+    let group = if attr.group == 0 {
+        mounted_by.1
+    } else {
+        attr.group
+    };
+    (owner, group)
+}
+
+fn to_kiseki_fuse_attr(attr: &crate::fuse_fs::FileAttr, mounted_by: (u32, u32)) -> KFuseAttr {
+    let (uid, gid) = shown_as(attr, mounted_by);
     KFuseAttr {
         ino: attr.id,
         size: attr.size,
@@ -91,8 +115,8 @@ fn to_kiseki_fuse_attr(attr: &crate::fuse_fs::FileAttr) -> KFuseAttr {
         kind: kind_of(attr.kind),
         perm: attr.mode as u16,
         nlink: attr.nlink,
-        uid: 0,
-        gid: 0,
+        uid,
+        gid,
         rdev: 0,
         blksize: 4096,
         ttl: TTL,
@@ -112,13 +136,8 @@ fn at(offset: i64) -> u64 {
 /// A [`KisekiFuse`] as libfuse calls it.
 pub struct FuseDaemon {
     fs: KisekiFuse,
-}
-
-fn entry(reply: ReplyEntry, made: Result<crate::fuse_fs::FileAttr, i32>) {
-    match made {
-        Ok(attr) => reply.entry(attr.ino, &to_kiseki_fuse_attr(&attr), 0),
-        Err(e) => reply.error(FuseError::Errno(e)),
-    }
+    /// The user and the group of this process.
+    mounted_by: (u32, u32),
 }
 
 fn done(reply: ReplyEmpty, done: Result<(), i32>) {
@@ -128,18 +147,46 @@ fn done(reply: ReplyEmpty, done: Result<(), i32>) {
     }
 }
 
-fn attributes(reply: ReplyAttr, now: Result<crate::fuse_fs::FileAttr, i32>) {
-    match now {
-        Ok(attr) => reply.attr(&to_kiseki_fuse_attr(&attr)),
-        Err(e) => reply.error(FuseError::Errno(e)),
-    }
-}
-
 impl FuseDaemon {
     /// Create a new FUSE daemon wrapping a `KisekiFuse` instance.
     #[must_use]
     pub fn new(fs: KisekiFuse) -> Self {
-        Self { fs }
+        use std::os::unix::fs::MetadataExt as _;
+        let me = std::fs::metadata("/proc/self");
+        let mounted_by = me.map_or((NOBODY, NOBODY), |me| (me.uid(), me.gid()));
+        Self { fs, mounted_by }
+    }
+
+    fn shown(&self, attr: &crate::fuse_fs::FileAttr) -> KFuseAttr {
+        to_kiseki_fuse_attr(attr, self.mounted_by)
+    }
+
+    fn entry(&self, reply: ReplyEntry, made: Result<crate::fuse_fs::FileAttr, i32>) {
+        match made {
+            Ok(attr) => reply.entry(attr.ino, &self.shown(&attr), 0),
+            Err(e) => reply.error(FuseError::Errno(e)),
+        }
+    }
+
+    fn attributes(&self, reply: ReplyAttr, now: Result<crate::fuse_fs::FileAttr, i32>) {
+        match now {
+            Ok(attr) => reply.attr(&self.shown(&attr)),
+            Err(e) => reply.error(FuseError::Errno(e)),
+        }
+    }
+
+    /// `chown` by number. What is shown already can be set, and nothing else: a number
+    /// names nobody to the server, and all that is not of this mount's identity has the same.
+    /// `EPERM` is what programs that copy files expect then.
+    fn keeps_owner(&self, ino: u64, attr: &SetAttrRequest) -> Result<(), i32> {
+        let valid = attr.valid;
+        if !valid.uid && !valid.gid {
+            return Ok(());
+        }
+        let now = self.shown(&self.fs.getattr(ino)?);
+        let of_theirs = attr.uid == now.uid && now.uid != NOBODY;
+        let same = (!valid.uid || of_theirs) && (!valid.gid || attr.gid == now.gid);
+        same.then_some(()).ok_or(libc::EPERM)
     }
 }
 
@@ -163,7 +210,7 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
         // Not `ENOENT` for a name in another encoding, although nothing has
         // it: the kernel would remember that, and with it the name.
         let name = text(name);
-        entry(reply, name.and_then(|name| self.fs.lookup_in(parent, name)));
+        self.entry(reply, name.and_then(|name| self.fs.lookup_in(parent, name)));
     }
 
     fn forget(&self, _ctx: &OpContext, ino: u64, nlookup: u64) {
@@ -171,22 +218,29 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
     }
 
     fn getattr(&self, _ctx: &OpContext, ino: u64, reply: ReplyAttr) {
-        attributes(reply, self.fs.getattr(ino));
+        self.attributes(reply, self.fs.getattr(ino));
     }
 
     fn setattr(&self, _ctx: &OpContext, ino: u64, attr: SetAttrRequest, reply: ReplyAttr) {
         let valid = attr.valid;
         // The kernel sets the times along with a size; storing it does that.
         let times = !valid.size && (valid.atime || valid.mtime || valid.ctime);
-        let now = if valid.uid || valid.gid || times {
+        let kept = if times {
             // Nothing keeps them. Better said than ignored.
             Err(libc::EOPNOTSUPP)
-        } else if valid.size {
-            self.fs.set_size(ino, attr.size)
         } else {
-            self.fs.setattr(ino, valid.mode.then_some(attr.mode))
+            self.keeps_owner(ino, &attr)
         };
-        attributes(reply, now);
+        let mode = valid.mode.then_some(attr.mode);
+        let now = kept.and_then(|()| match (valid.size, mode) {
+            (true, None) => self.fs.set_size(ino, attr.size),
+            (true, mode) => {
+                self.fs.setattr(ino, mode)?;
+                self.fs.set_size(ino, attr.size)
+            }
+            (false, mode) => self.fs.setattr(ino, mode),
+        });
+        self.attributes(reply, now);
     }
 
     fn open(&self, _ctx: &OpContext, ino: u64, flags: i32, reply: ReplyOpen) {
@@ -263,20 +317,23 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
         _ctx: &OpContext,
         parent: u64,
         name: &OsStr,
-        _mode: u32,
+        mode: u32,
         _umask: u32,
         flags: i32,
         reply: ReplyCreate,
     ) {
         let name = in_order(flags).and_then(|()| text(name));
-        let made = name.and_then(|name| self.fs.make_or_open(parent, name, flags));
-        match made {
+        let opened = name.and_then(|name| {
+            self.fs
+                .make_or_open(parent, name, flags, Some(mode & 0o777))
+        });
+        match opened {
             Ok((attr, (fh, keep))) => {
                 let opts = OpenOptions {
                     fh,
                     ..open_options_for_flags(flags, keep)
                 };
-                reply.created(attr.ino, &to_kiseki_fuse_attr(&attr), 0, opts);
+                reply.created(attr.ino, &self.shown(&attr), 0, opts);
             }
             Err(e) => reply.error(FuseError::Errno(e)),
         }
@@ -291,11 +348,13 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
         _ctx: &OpContext,
         parent: u64,
         name: &OsStr,
-        _mode: u32,
+        mode: u32,
         _umask: u32,
         reply: ReplyEntry,
     ) {
-        entry(reply, text(name).and_then(|n| self.fs.mkdir_in(parent, n)));
+        let mode = Some(mode & 0o777);
+        let new = text(name).and_then(|n| self.fs.mkdir_with(parent, n, mode));
+        self.entry(reply, new);
     }
 
     fn rmdir(&self, _ctx: &OpContext, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -356,7 +415,7 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
     fn symlink(&self, _ctx: &OpContext, parent: u64, name: &OsStr, link: &Path, reply: ReplyEntry) {
         let names = text(name).and_then(|name| Ok((name, text(link.as_os_str())?)));
         let made = names.and_then(|(name, target)| self.fs.symlink_in(parent, name, target));
-        entry(reply, made);
+        self.entry(reply, made);
     }
 
     fn readlink(&self, _ctx: &OpContext, ino: u64, reply: ReplyData) {
@@ -573,7 +632,7 @@ mod read_perf_caps_tests {
     #[test]
     fn the_times_are_the_files() {
         let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let attr = to_kiseki_fuse_attr(&crate::fuse_fs::FileAttr {
+        let attr = crate::fuse_fs::FileAttr {
             ino: 42,
             id: 4242,
             size: 1024,
@@ -582,7 +641,22 @@ mod read_perf_caps_tests {
             nlink: 1,
             modified,
             version: 7,
-        });
+            mine: Some(true),
+            group: 0,
+        };
+        let shown = |mine, group| {
+            let attr = crate::fuse_fs::FileAttr {
+                mine,
+                group,
+                ..attr.clone()
+            };
+            let shown = to_kiseki_fuse_attr(&attr, (1000, 100));
+            (shown.uid, shown.gid)
+        };
+        assert_eq!(shown(Some(true), 0), (1000, 100));
+        assert_eq!(shown(Some(false), 1 << 30), (NOBODY, 1 << 30));
+        assert_eq!(shown(None, 0), (0, 100), "a server without rights lists");
+        let attr = to_kiseki_fuse_attr(&attr, (1000, 100));
         assert_eq!(
             (attr.mtime, attr.ctime, attr.ino),
             (modified, modified, 4242)
