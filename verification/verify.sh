@@ -398,6 +398,7 @@ REPLAY_DECLS=(
   Kiseki.Theorem.admin_only_rights
   Kiseki.Theorem.closed_directory
   Kiseki.Theorem.unidentified_least
+  Kiseki.Theorem.unknown_groups_least
   Kiseki.Theorem.ref_ZLemmas
   Kiseki.Theorem.z_witness
   Kiseki.Theorem.everybody_breaks_Z

@@ -63,9 +63,9 @@ pub const fn effective_nfs_layout_ttl_secs(
 }
 
 /// `I-PN7`: the operations a pNFS Data Server answers:
-/// `GETATTR (9)`, `PUTFH (22)`, `READ (25)`, `EXCHANGE_ID (42)`,
-/// `CREATE_SESSION (43)`, `DESTROY_SESSION (44)`, `SEQUENCE (53)`,
-/// `DESTROY_CLIENTID (57)`, `RECLAIM_COMPLETE (58)`.
+/// `GETATTR (9)`, `PUTFH (22)`, `READ (25)`, `BIND_CONN_TO_SESSION (41)`,
+/// `EXCHANGE_ID (42)`, `CREATE_SESSION (43)`, `DESTROY_SESSION (44)`,
+/// `SEQUENCE (53)`, `DESTROY_CLIENTID (57)`, `RECLAIM_COMPLETE (58)`.
 /// Every other one gets `NFS4ERR_NOTSUPP`, `WRITE` and `COMMIT` included:
 /// clients write through the MDS (ADR-038 rev 4).
 #[must_use]
@@ -73,6 +73,7 @@ pub const fn is_allowed_ds_opcode(opcode: u32) -> bool {
     opcode == 9
         || opcode == 22
         || opcode == 25
+        || opcode == 41
         || opcode == 42
         || opcode == 43
         || opcode == 44

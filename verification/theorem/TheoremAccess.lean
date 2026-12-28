@@ -28,11 +28,12 @@ import TheoremCrypto
 namespace Kiseki.Theorem
 
 /-- D16. What the tenant's own provider states: issuer, subject, groups; and
-    whether it is the tenant's admin. -/
+    whether it is the tenant's admin. `groups = none`: the credential does not say
+    in which groups it is, as a Kerberos ticket. -/
 structure Ident where
   iss : Nat
   sub : Nat
-  groups : List Nat
+  groups : Option (List Nat)
   admin : Bool := false
 deriving DecidableEq
 
@@ -71,6 +72,14 @@ deriving DecidableEq
 /-- Whether an entry speaks of the right `x` on the thing itself. -/
 def Entry.has (e : Entry) (x : Right) : Bool := e.itself && decide (x ∈ e.rights)
 
+/-- Whether `i` counts as one of the group `g` of `iss` for an entry that allows or
+    denies. Whose groups nobody knows is in none that is allowed something and in each
+    that is denied something: they cannot show that they are not meant. -/
+def Ident.inGroup (i : Ident) (iss g : Nat) (allow : Bool) : Bool :=
+  match i.groups with
+  | some gs => decide (iss = i.iss ∧ g ∈ gs)
+  | none => decide (iss = i.iss) && !allow
+
 /-- An entry that gives something to every identity is not for a request that has
     none. One that denies is, whomever it names: such a request cannot show that it
     is not meant. -/
@@ -79,7 +88,7 @@ def Entry.isFor (e : Entry) : Option Ident → Bool
   | some i =>
       match e.who with
       | .ident iss sub => decide (iss = i.iss ∧ sub = i.sub)
-      | .group iss g => decide (iss = i.iss ∧ g ∈ i.groups)
+      | .group iss g => i.inGroup iss g e.allow
       | .every => true
       | .anyone => true
 
@@ -391,8 +400,15 @@ theorem firstFor_cons (e : Entry) (l : List Entry) (i : Option Ident) (x : Right
   rw [List.find?_cons]
   cases e.isFor i && e.has x <;> rfl
 
-theorem firstFor_least (l : List Entry) (i : Ident) (x : Right)
-    (h : firstFor l none x = true) : firstFor l (some i) x = true := by
+/-- `a` shows less of itself than `b`: whatever denies something to `b` counts for `a`
+    too, and what gives something to `a` counts for `b`. -/
+structure ShowsLess (a b : Option Ident) : Prop where
+  denied : ∀ e : Entry, e.allow = false → e.isFor b = true → e.isFor a = true
+  given : ∀ e : Entry, e.allow = true → e.isFor a = true → e.isFor b = true
+  office : ∀ x, byOffice a x = true → byOffice b x = true
+
+theorem ShowsLess.firstFor {a b : Option Ident} (hab : ShowsLess a b) (l : List Entry)
+    (x : Right) (h : firstFor l a x = true) : firstFor l b x = true := by
   induction l with
   | nil => exact h
   | cons e l ih =>
@@ -405,48 +421,94 @@ theorem firstFor_least (l : List Entry) (i : Ident) (x : Right)
       | true =>
           rw [hx, Bool.and_true] at h
           rw [Bool.and_true]
-          cases ha : e.allow with
-          | false =>
-              have hn : e.isFor none = true := by
-                show (decide (e.who = .anyone) || !e.allow) = true
-                rw [ha]; exact Bool.or_true _
-              rw [hn, ha] at h
-              exact nomatch h
+          cases ha : e.isFor a with
           | true =>
-              cases hi : e.isFor (some i) with
-              | true => rfl
-              | false =>
-                  cases hn : e.isFor none with
-                  | true =>
-                      have hw : e.who = .anyone := by
-                        have h' : (decide (e.who = .anyone) || !e.allow) = true := hn
-                        rw [ha, Bool.not_true, Bool.or_false] at h'
-                        exact of_decide_eq_true h'
-                      have h2 : e.isFor (some i) = true := by
-                        unfold Entry.isFor; rw [hw]
-                      exact nomatch h2.symm.trans hi
-                  | false =>
-                      rw [hn] at h
-                      exact ih h
+              rw [ha] at h
+              have h' : e.allow = true := h
+              rw [hab.given e h' ha]; exact h'
+          | false =>
+              rw [ha] at h
+              cases hb : e.isFor b with
+              | false => exact ih h
+              | true =>
+                  cases hal : e.allow with
+                  | true => rfl
+                  | false => exact nomatch ha.symm.trans (hab.denied e hal hb)
+
+/-- Showing less gains nothing, if the policy keeps to that rule too. -/
+theorem ShowsLess.may {a b : Option Ident} (hab : ShowsLess a b) (X : AccExec) (k : Key)
+    (R : List (Target × Right)) (σ : State) (N : NsRights)
+    (hN : ∀ x, N.allows a k x = true → N.allows b k x = true)
+    (h : X.may a k R σ N = true) : X.may b k R σ N = true := by
+  have ⟨h1, h2⟩ := (Bool.and_eq_true _ _ ▸ h :
+    X.listsAllow a R σ N = true ∧ R.all (fun gx => byOffice a gx.2 || N.allows a k gx.2) = true)
+  refine Bool.and_eq_true _ _ ▸ ⟨List.all_eq_true.mpr fun gx hg => ?_,
+    List.all_eq_true.mpr fun gx hg => ?_⟩
+  · refine (Bool.or_eq_true _ _).mpr
+      (((Bool.or_eq_true _ _).mp (List.all_eq_true.mp h1 gx hg)).imp (hab.office _) fun h3 => ?_)
+    have ⟨h4, h5⟩ := (Bool.and_eq_true _ _ ▸ h3 :
+      Theorem.firstFor (X.list σ N gx.1) a gx.2 = true ∧
+        (X.through σ gx).all (fun t => Theorem.firstFor (X.list σ N t) a .pass) = true)
+    exact Bool.and_eq_true _ _ ▸ ⟨hab.firstFor _ _ h4, List.all_eq_true.mpr fun t ht =>
+      hab.firstFor _ _ (List.all_eq_true.mp h5 t ht)⟩
+  · exact (Bool.or_eq_true _ _).mpr
+      (((Bool.or_eq_true _ _).mp (List.all_eq_true.mp h2 gx hg)).imp (hab.office _) (hN _))
+
+/-- A request without an identity shows less than any with one. -/
+theorem none_shows_less (i : Ident) : ShowsLess none (some i) where
+  denied e hal _ := by
+    show (decide (e.who = .anyone) || !e.allow) = true
+    rw [hal]; exact Bool.or_true _
+  given e hal h := by
+    have h' : (decide (e.who = .anyone) || !e.allow) = true := h
+    rw [hal, Bool.not_true, Bool.or_false] at h'
+    unfold Entry.isFor; rw [of_decide_eq_true h']
+  office _ h := nomatch h
+
+/-- Whoever does not show their groups shows less than with them, whichever they are. -/
+theorem unknown_shows_less (i : Ident) (gs : List Nat) :
+    ShowsLess (some { i with groups := none }) (some { i with groups := some gs }) where
+  denied e hal h := by
+    unfold Entry.isFor at h ⊢
+    cases hw : e.who with
+    | group iss g =>
+        rw [hw] at h
+        have h' : iss = i.iss ∧ g ∈ gs := of_decide_eq_true h
+        show (decide (iss = i.iss) && !e.allow) = true
+        rw [hal, decide_eq_true h'.1]; rfl
+    | ident iss sub => rw [hw] at h; exact h
+    | every => rfl
+    | anyone => rfl
+  given e hal h := by
+    unfold Entry.isFor at h ⊢
+    cases hw : e.who with
+    | group iss g =>
+        rw [hw] at h
+        have h' : (decide (iss = i.iss) && !e.allow) = true := h
+        rw [hal, Bool.not_true, Bool.and_false] at h'
+        exact nomatch h'
+    | ident iss sub => rw [hw] at h; exact h
+    | every => rfl
+    | anyone => rfl
+  office _ h := h
 
 /-- Leaving the identity out gains nothing: what an unidentified request may do,
     every identity may do, if the policy keeps to that rule too. -/
 theorem unidentified_least (X : AccExec) (i : Ident) (k : Key) (R : List (Target × Right))
     (σ : State) (N : NsRights)
     (hN : ∀ x, N.allows none k x = true → N.allows (some i) k x = true)
-    (h : X.may none k R σ N = true) : X.may (some i) k R σ N = true := by
-  have ⟨h1, h2⟩ := (Bool.and_eq_true _ _ ▸ h :
-    X.listsAllow none R σ N = true ∧ R.all (fun gx => byOffice none gx.2 || N.allows none k gx.2) = true)
-  refine Bool.and_eq_true _ _ ▸ ⟨List.all_eq_true.mpr fun gx hg => ?_,
-    List.all_eq_true.mpr fun gx hg => ?_⟩
-  · have h3 := List.all_eq_true.mp h1 gx hg
-    have ⟨h4, h5⟩ := (Bool.and_eq_true _ _ ▸ h3 :
-      firstFor (X.list σ N gx.1) none gx.2 = true ∧
-        (X.through σ gx).all (fun a => firstFor (X.list σ N a) none .pass) = true)
-    refine (Bool.or_eq_true _ _).mpr (Or.inr (Bool.and_eq_true _ _ ▸
-      ⟨firstFor_least _ i _ h4, List.all_eq_true.mpr fun a ha => ?_⟩))
-    exact firstFor_least _ i _ (List.all_eq_true.mp h5 a ha)
-  · exact (Bool.or_eq_true _ _).mpr (Or.inr (hN _ (List.all_eq_true.mp h2 gx hg)))
+    (h : X.may none k R σ N = true) : X.may (some i) k R σ N = true :=
+  (none_shows_less i).may X k R σ N hN h
+
+/-- Coming with a credential that does not say one's groups gains nothing: what they may
+    do with it, they may do with one that says them. -/
+theorem unknown_groups_least (X : AccExec) (i : Ident) (gs : List Nat) (k : Key)
+    (R : List (Target × Right)) (σ : State) (N : NsRights)
+    (hN : ∀ x, N.allows (some { i with groups := none }) k x = true →
+      N.allows (some { i with groups := some gs }) k x = true)
+    (h : X.may (some { i with groups := none }) k R σ N = true) :
+    X.may (some { i with groups := some gs }) k R σ N = true :=
+  (unknown_shows_less i gs).may X k R σ N hN h
 
 /-- A directory that does not let a requester pass hides all that is below it,
     whatever the lists there say. -/
@@ -471,7 +533,7 @@ theorem closed_directory (X : AccExec) (i : Option Ident) (k a : Key) (x : Right
 /-- `I-Acc10`: an admin who is in no list and in no group may change rights and
     may not read. -/
 theorem admin_only_rights (X : AccExec) (k : Key) (g : Target) (σ : State) :
-    let i : Ident := ⟨0, 0, [], true⟩
+    let i : Ident := ⟨0, 0, some [], true⟩
     let N : NsRights := ⟨[], some fun _ _ _ => false⟩
     X.may (some i) k [(g, .rights)] σ N = true ∧ X.may (some i) k [(g, .read)] σ N = false := by
   refine ⟨rfl, ?_⟩

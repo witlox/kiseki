@@ -77,8 +77,8 @@ theorem truth_W {t : Nat} {s : ShardId} {d : Delta}
 
 /-! ## The reference access layer -/
 
-def alice : Ident := ⟨0, 1, [7], false⟩
-def bob : Ident := ⟨0, 2, [], false⟩
+def alice : Ident := ⟨0, 1, some [7], false⟩
+def bob : Ident := ⟨0, 2, some [], false⟩
 
 def listW : List Entry := [⟨.ident 0 1, true, [.read, .write, .rights], true⟩]
 
