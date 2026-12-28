@@ -797,7 +797,9 @@ fn exchange_id(transport: &mut RpcTransport, owner: &[u8]) -> Result<(u64, [u8; 
     body.write_u32(1);
     body.write_u32(op::EXCHANGE_ID);
     body.write_opaque_fixed(&[0u8; 8]);
-    body.write_opaque(owner);
+    // Another client each time: this one keeps no count of its sessions.
+    let name = [owner, uuid::Uuid::new_v4().as_bytes()].concat();
+    body.write_opaque(&name);
     body.write_u32(0);
     body.write_u32(0);
     body.write_u32(0);

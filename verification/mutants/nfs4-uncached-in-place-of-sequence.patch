@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..47a6563c 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -999,7 +999,7 @@ pub(crate) fn op_sequence<'a>(
+             let status = nfs4_status::NFS4ERR_RETRY_UNCACHED_REP;
+             let next = reader.read_u32();
+             let next = next.map_err(|_| nfs4_status::NFS4ERR_BADXDR)?;
+-            let results = [ok, refused(next, status).1];
++            let results = [refused(op::SEQUENCE, status).1, refused(next, status).1];
+             Sequence::Before(compound_results(status, &results))
+         }
+     })

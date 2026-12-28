@@ -191,7 +191,10 @@ impl Nfs4Client {
         body.write_u32(1); // 1 op
         body.write_u32(op::EXCHANGE_ID);
         body.write_opaque_fixed(&[0u8; 8]); // verifier
-        body.write_opaque(b"kiseki-client"); // owner_id
+                                            // A client of its own for each connection: the server lets one have only so many
+                                            // sessions, and there are other machines and other programs.
+        let name = format!("kiseki-client:{}", uuid::Uuid::new_v4());
+        body.write_opaque(name.as_bytes()); // owner_id
         body.write_u32(0); // flags
         body.write_u32(0); // SP4_NONE
         body.write_u32(0); // impl_id count
@@ -324,8 +327,7 @@ fn flush_via_close(
     sess: &mut Nfs4Session,
     minor_version: u32,
     fh: &[u8],
-    stateid_seqid: u32,
-    stateid_other_bytes: &[u8],
+    open_stateid: &[u8],
 ) -> Result<(), GatewayError> {
     let mut w = XdrWriter::new();
     w.write_opaque(fh);
@@ -334,13 +336,11 @@ fn flush_via_close(
     // CLOSE4args wire layout kiseki's op_close parses:
     //   u32 open_seqid (outer seqid4 — NFSv4.0 carry-over, unused
     //                   under sessions but the slot is read)
-    //   u32 stateid_seqid
-    //   opaque stateid_other[12]
+    //   stateid4 (16 bytes)
     // Total: 20 bytes.
     let mut w = XdrWriter::new();
     w.write_u32(0); // outer seqid4 — unused under sessions
-    w.write_u32(stateid_seqid);
-    w.write_opaque_fixed(stateid_other_bytes);
+    w.write_opaque_fixed(open_stateid);
     let close = (op::CLOSE, w.into_bytes());
 
     let reply = sess.sequenced_compound(minor_version, &[putfh, close])?;
@@ -355,6 +355,25 @@ fn flush_via_close(
     let _ = r.read_u32().map_err(|e| xdr_err(&e))?; // CLOSE op
     let _ = r.read_u32().map_err(|e| xdr_err(&e))?; // status (tolerated)
     Ok(())
+}
+
+/// Read the `OPEN4resok` of an OPEN (RFC 8881 §18.16.2), and give its stateid.
+fn read_opened(r: &mut XdrReader<'_>) -> Result<Vec<u8>, GatewayError> {
+    let mut read = || -> std::io::Result<(Vec<u8>, u32)> {
+        let stateid = r.read_opaque_fixed(16)?;
+        // change_info4: atomic, before, after
+        r.read_u32()?;
+        r.read_u64()?;
+        r.read_u64()?;
+        r.read_u32()?; // rflags
+        for _ in 0..r.read_u32()? {
+            r.read_u32()?; // attrset
+        }
+        Ok((stateid, r.read_u32()?))
+    };
+    let (stateid, delegation) = read().map_err(|e| xdr_err(&e))?;
+    read_open_delegation_body(r, delegation)?;
+    Ok(stateid)
 }
 
 /// Consume the `open_delegation4` union body that follows the
@@ -531,18 +550,8 @@ impl Nfs4Client {
         if st != NFS4_OK {
             return Err(GatewayError::ProtocolError(format!("OPEN: {st}")));
         }
-        // stateid (seqid+other = 16 wire bytes) — capture for CLOSE.
-        let open_stateid = r.read_opaque_fixed(16).map_err(|e| xdr_err(&e))?;
-        // change_info + rflags + attrset + delegation
-        r.read_u64().map_err(|e| xdr_err(&e))?;
-        r.read_u64().map_err(|e| xdr_err(&e))?;
-        r.read_u32().map_err(|e| xdr_err(&e))?;
-        let bm = r.read_u32().map_err(|e| xdr_err(&e))?;
-        for _ in 0..bm {
-            r.read_u32().map_err(|e| xdr_err(&e))?;
-        }
-        let deleg_type = r.read_u32().map_err(|e| xdr_err(&e))?;
-        read_open_delegation_body(&mut r, deleg_type)?;
+        // For CLOSE.
+        let open_stateid = read_opened(&mut r)?;
         // WRITEs
         for (i, _) in parts.iter().enumerate() {
             r.read_u32().map_err(|e| xdr_err(&e))?; // op
@@ -811,32 +820,15 @@ impl GatewayOps for Nfs4Client {
             return Err(GatewayError::ProtocolError(format!("PUTROOTFH: {st}")));
         }
 
-        // OPEN result: op(4) + status(4) + stateid(16) + cinfo(1+8+8=17) +
-        //   rflags(4) + attrset_count(4) + delegation_type(4)
+        // OPEN result: op(4) + status(4) + OPEN4resok
         let _ = r.read_u32().map_err(|e| xdr_err(&e))?; // op
         let open_st = r.read_u32().map_err(|e| xdr_err(&e))?;
         if open_st != NFS4_OK {
             return Err(GatewayError::ProtocolError(format!("OPEN: {open_st}")));
         }
-        // stateid4: seqid(4) + other(12). Capture both — needed for the
-        // CLOSE in the second compound below (op_close is the only
+        // Needed for the CLOSE in the second compound below (op_close is the only
         // flush trigger post-#50; op_commit is a documented no-op).
-        let stateid_seqid = r.read_u32().map_err(|e| xdr_err(&e))?;
-        let stateid_other_bytes = r.read_opaque_fixed(12).map_err(|e| xdr_err(&e))?;
-        // change_info4: atomic(4) + before(8) + after(8)
-        let _ = r.read_u32().map_err(|e| xdr_err(&e))?;
-        let _ = r.read_u64().map_err(|e| xdr_err(&e))?;
-        let _ = r.read_u64().map_err(|e| xdr_err(&e))?;
-        // rflags
-        let _ = r.read_u32().map_err(|e| xdr_err(&e))?;
-        // attrset bitmap4: count + words
-        let bm_count = r.read_u32().map_err(|e| xdr_err(&e))?;
-        for _ in 0..bm_count {
-            let _ = r.read_u32().map_err(|e| xdr_err(&e))?;
-        }
-        // open_delegation4: discriminator + body (varies per type)
-        let deleg_type = r.read_u32().map_err(|e| xdr_err(&e))?;
-        read_open_delegation_body(&mut r, deleg_type)?;
+        let open_stateid = read_opened(&mut r)?;
 
         // WRITE result: op(4) + status(4) + count(4) + committed(4) + verifier(8)
         let _ = r.read_u32().map_err(|e| xdr_err(&e))?; // op
@@ -871,13 +863,7 @@ impl GatewayOps for Nfs4Client {
         // knows; over NFS a file is read by its own.
         let composition_id = super::file_of(&fh)?;
 
-        flush_via_close(
-            sess,
-            self.minor_version,
-            &fh,
-            stateid_seqid,
-            &stateid_other_bytes,
-        )?;
+        flush_via_close(sess, self.minor_version, &fh, &open_stateid)?;
 
         Ok(WriteResponse {
             composition_id,

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..d304a1e6 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -966,7 +966,7 @@ pub(crate) fn op_sequence<'a>(
+     whose: &Whose,
+     (before, all): (usize, u32),
+ ) -> Result<Sequence<'a>, u32> {
+-    if before > 0 {
++    if before > usize::MAX / 2 {
+         return Err(nfs4_status::NFS4ERR_SEQUENCE_POS);
+     }
+     let read = |r: &mut XdrReader<'_>| {

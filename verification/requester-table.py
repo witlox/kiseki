@@ -133,7 +133,7 @@ def operations(src: dict[str, str]) -> dict[str, set[str]]:
         "GatewayOps": set(methods(src[OPS])),
         "S3": {a or b for a, b in handlers},
         "native": set(re.findall(r"^\s*rpc (\w+)\(", src[PROTO], re.M)),
-        "NFSv4": set(re.findall(r"\bop::(\w+)(?=(?:\s*\|\s*op::\w+)*\s*=>)", src[NFS4] + src[DS])),
+        "NFSv4": set(re.findall(r"\bop::(\w+)(?=(?:\s*\|\s*op::\w+)*\s*=>| \{)", src[NFS4] + src[DS])),
         "NFSv3": set(re.findall(r"\bproc::(\w+) =>", src[NFS3])),
     }
 
@@ -231,10 +231,11 @@ def self_test() -> int:
         ("a handler that is not read", LEASES, "pub async fn renew_lease(", "pub(crate) async fn renew_lease(", "no handler was found for ['renew_lease']"),
         ("an operation of the data server", DS, "op::READ =>", "op::PLANTED => x,\n            op::READ =>", "NFSv4: `PLANTED`"),
         ("a new call", PROTO, "  rpc Read(", "  rpc Planted(ReadRequest) returns (ReadResponse);\n  rpc Read(", "native: `Planted`"),
+        ("an NFSv4 operation that is asked for by itself", NFS4, "if op_code == op::SEQUENCE {", "if op_code == op::PLANTED {}\n        if op_code == op::SEQUENCE {", "NFSv4: `PLANTED`"),
         ("a new NFSv4 operation", NFS4, "        op::SEEK =>", "        op::PLANTED | op::SEEK =>", "NFSv4: `PLANTED`"),
         ("a new NFSv3 procedure", NFS3, "        proc::LINK =>", "        proc::PLANTED => x,\n        proc::LINK =>", "NFSv3: `PLANTED`"),
         ("a name that is gone", ADR, "`BatchFetchDek`", "`BatchFetchDek` `Gone`", "`Gone` is in D6"),
-        ("a row of its own", ADR, "| lock | | | | `LOCK`", "| locks | | | | `LOCK`", "`locks` is in the second"),
+        ("a row of its own", ADR, "| lock | | | | `LOCK` `LOCKT`", "| locks | | | | `LOCK` `LOCKT`", "`locks` is in the second"),
     ]
     for what, path, old, new, said in cases:
         if old not in src[path]:

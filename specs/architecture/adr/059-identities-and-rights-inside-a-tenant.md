@@ -155,8 +155,9 @@ before they are proposed to the control-plane group.
 | S3, short-lived key | signature with a key from D4 and its session token | the one sealed in the session token |
 | S3, access key of ADR-058 | signature | none: unidentified |
 | S3, tenant certificate alone | certificate | none: unidentified |
-| NFS, pNFS data server | tenant certificate | none, until the last step (below) |
-| Any, certificate with `OU=tenant-admin` | certificate | the tenant's admin, named by the certificate's subject (CN), issuer `certificate`. Without a CN it is no admin's |
+| NFS, pNFS data server | tenant certificate | none |
+| NFS, pNFS data server | certificate with a pass, made from a token (step 8) | the one sealed in the pass |
+| Any but NFS, certificate with `OU=tenant-admin` | certificate | the tenant's admin, named by the certificate's subject (CN), issuer `certificate`. Without a CN it is no admin's |
 | Plaintext listener (outside production) | nothing, or on the native API a token | none: unidentified, or the token's |
 
 - A token that is there and does not hold is refused with "unauthenticated". It
@@ -219,6 +220,146 @@ implements GSS (ADR-043 leaves MIT Kerberos and Heimdal out). A request that sho
 to show one identity, or it is refused. **Until then an NFS client is unidentified** and
 does what lists give `anyone`, which is nothing unless the tenant's admin has
 said otherwise. That is safe and a restriction, and is documented as one.
+
+#### NFS: a certificate made from a token (amendment for step 8, 2026-12-28)
+
+*What the Linux client does* (read in the source of Linux, `mount.nfs` and the TLS helper `tlshd`,
+2026-12-28; not tried): it opens TLS only after a call in the clear, a NULL with the flavor
+`AUTH_TLS`, is answered with `STARTTLS` (RFC 9289 §4.1). For NFSv3 it sends the MOUNT calls in the
+clear all the same. It has one client certificate for the machine, or one for each mount from a
+keyring. It reads it at each handshake and sends it whatever authorities the server names. When a
+connection ends it connects again, at once.
+
+1. **The opening.** A connection to a listener with TLS begins with a TLS ClientHello, or with
+   calls in the clear. In the clear are answered: NULL of NFS and MOUNT, and MNT and UMNT, from what is
+   the same for everybody; and one NULL with `AUTH_TLS`, with `STARTTLS`, after which the handshake
+   follows. Any other call is answered with `AUTH_TOOWEAK` and ends the connection. Inside TLS,
+   or on another call than NULL, `AUTH_TLS` is `AUTH_BADCRED`. A call in the clear is one fragment of at
+   most 1 KiB. Nothing that came in the clear counts after the handshake. The pNFS data server does the
+   same without MOUNT. *Before step 8 a listener with TLS took only a ClientHello, so no Linux client
+   could mount from it.*
+   *What is left:* somebody on the path can put another handle into the answer to MNT. The client then
+   works in another directory of the namespace, with its own rights.
+2. **The certificate is the client's own**, signed by itself with a key that never leaves the
+   machine. In it is a **pass**, as a URI among its alternative names, `kiseki:nfs:v1:<pass>`:
+
+   ```text
+   pass = version ‖ tenant ‖ nonce ‖
+          AES-256-GCM(key = HKDF(tenant root, "kiseki/nfs-pass/seal/v1"),
+                      aad = version ‖ tenant,
+                      { SHA-256(SubjectPublicKeyInfo of the certificate), and what a session of D4
+                        has: id, issuer, subject, groups, expires, signing key's id, epoch,
+                        version of the tenant's settings })
+   ```
+
+   TLS shows that whoever connects has the private key, and the pass says whose that key is. So a
+   pass that is read by somebody else is of no use to them. No authority is made, the CA of the
+   cluster signs nothing and could not (I-T4), and nothing is stored. A pass is no session token and
+   the other way round: their sealing keys differ.
+3. **Who gets one.** A verb of the native API, `GetNfsPass{public key}`, for a tenant certificate
+   and a token, which are both needed there already. The node asks the control plane for the tenant's
+   settings **now**, as in D4. A pass lives 1 h unless the caller asks for more or less, from 15 min
+   to 12 h, and never longer than the token. It is recorded in the tenant's audit log before anybody has
+   it, as a session is, takes one of the same places, and is at most 4 KiB. An admin's certificate gets
+   none. The key is not shown to be the caller's: a pass for somebody else's key lets that one act
+   as the caller, which the caller could have them do anyway.
+4. **Which certificate is taken.** Only on the NFS listeners and the data server's:
+   - One with any URI that begins with `kiseki:nfs:` is taken **by its pass only**. It has exactly one,
+     of `v1`, and no other name or role that this project gives a meaning, or it is refused.
+     The handshake checks with the same code as always that its private key signed, and nothing else
+     of it. After the handshake, before the first call is read, the pass is judged: the tenant in it is
+     compared with the listener's before any key is asked for, then the seal, the public key, and whether
+     it counts. The requester is made from the pass alone.
+   - Any other has to be of the cluster's CA, as before, and is unidentified. *That holds for one
+     with `OU=tenant-admin` too*: every process that reaches a mount would have the admin's office. Its
+     own end counts at each call, as on the native API and S3.
+   - A refused pass is never served as unidentified. No session is resumed: the server gives no
+     tickets.
+5. **At each call** the pass is judged again, in the order of a session (D4): its time, the epoch and
+   the signing key against the node's copy of the settings; if it was made under newer settings than
+   the copy, the control plane is asked first.
+   - *If the node cannot tell*, the connection stays and the call is answered with "later"
+     (`NFS4ERR_DELAY`, `NFS3ERR_JUKEBOX`).
+   - *If it does not count any more*, the call is not executed and the connection ends, 5 s after that
+     is known: a Linux client connects again without any delay, and with the same certificate until there
+     is a new one. A pass that does not count when the connection opens ends it the same way.
+   - *Before it ends by itself*: in its last minute the server ends the connection at a moment when no
+     call waits, so that the next one brings the renewed certificate.
+   - *How it ends*: after the answer to the call before, with `close_notify` and the end of the stream,
+     and what still arrives is read and dropped for up to 2 s. Never with an alert of an error,
+     which Linux reports to programs as "permission denied", and never by a reset, which can
+     take an answer away that was sent. A removal or rename that is sent again after its answer
+     got lost hears that answer over NFSv4 (point 6). Over NFSv3 it is told "no such file", as it
+     is today when a connection breaks.
+   A mount whose certificate is not renewed waits, as for a server that is away; `soft` gives errors.
+   What the kernel holds in memory stays there (D11).
+   What a client had written before its pass was withdrawn, and the server took, is stored (D6): it was
+   judged when it came.
+6. **State of NFSv4 belongs to who made it**, by issuer and subject; what an unidentified requester
+   made, to the unidentified. For others a session is `BADSESSION` and a client id `STALE_CLIENTID`, as
+   if it did not exist. (RFC 8881 has `CLID_INUSE` there. Linux gives up the mount on that, for example
+   on a machine that gets its first pass, and it tells that the id exists.) A lock is of the file, the
+   client id and the owner that the client names. An open is of whom it was made by, but a READ or WRITE
+   with a stateid that is not known goes on being taken: each is judged by who sends it, and the
+   stateid gives nothing. A layout belongs to nobody: the data server judges each READ by its own
+   connection. New groups in a new token are the same identity.
+   *Locks (built in 8b).* Before, a lock had no file, so a range in one file locked the same range in all
+   of them, for everybody, until the server started again. A lock is POSIX's: of a range of one file, for
+   one owner of one client, whose later locks and unlocks replace what it held there. It holds on the node
+   that gave it, as before. It ends by `LOCKU`, with the file's CLOSE, when the client goes or starts
+   again, and when somebody wants it and its client has said nothing for 90 s, the lease. Until somebody
+   wants it such a client keeps it, for at most a day, so that a machine that slept does not lose it for
+   nothing. No lease runs out while a call of that client is being done. Then the whole client is forgotten, and it learns so by `BADSESSION`. Whoever is refused is
+   told the range and not whose it is. Nothing from before a restart can be claimed (`NO_GRACE`).
+   A file that a client opens again for the same owner stays one open, whose number grows: Linux counts,
+   and gives the locks up otherwise. OPEN says that locks are POSIX's (`OPEN4_RESULT_LOCKTYPE_POSIX`),
+   without which Linux refuses every `fcntl` lock itself.
+   A call has a number in one of the 8 slots of its session, and is done once: a client that had no answer
+   hears the first one again, up to 4 KiB. A longer one is given and not kept, also if the client
+   asked for that; asked again, the server says so (`RETRY_UNCACHED_REP`). So a LOCKU that is sent again cannot free a later lock, and a
+   removal that is sent again is not told that there is no such file.
+   The clients of one identity, and those of all requesters without one together, are at most 16384 on a
+   node; for one more, the longest silent of those that never had a session goes, and a client that starts
+   again always has a place. They share a budget of 1048576 parts for open files, owners of locks, locked
+   ranges and kept answers, each of which is one part and one more for every 128 bytes of its name or
+   answer. One identity has at most 16384 locked ranges in a file, and an unlock that would split one at
+   that limit is refused. The name of a client or an owner has at most 1024 bytes (RFC 8881 §3.2), and a
+   client 4 sessions. At a limit the server warns in its log.
+   *What stays:* machines without an identity have one budget together, so one that has a certificate of
+   the cluster can keep the others from locking and opening. A pass gives each identity its own.
+7. **One machine, one identity**, or one for each mount with a keyring. Whoever reaches the mount acts
+   as it, as with FUSE. A second mount without `cert_serial` acts as the first. `AUTH_SYS` still decides
+   nothing. But the numbers in it are the client's own names for its users, so what the list shows as the
+   requester's own is shown over NFSv3 with the uid of the first call of the connection that has one.
+8. **The client's tool**, `kiseki-client nfs-certificate --token-file F --out DIR`, makes the key once
+   (mode 0600) and writes the certificate (mode 0644, as `tlshd` expects), and with `--renew` a new one
+   when a third of the time is left. It does not take a token of another issuer or subject, as a mount
+   does not. A new file takes the old one's place in one step. A mode for keyrings, with an identity for
+   each mount, is owed. FUSE has one for each mount already, and Kerberos (step 9) for each user.
+9. **Limits against floods.** An address has 64 places for connections that are being opened, as in D4.
+   The part in the clear has 10 s, the handshake 20 s (Linux allows it 10).
+10. **Names in the server's certificate.** Linux checks the data server by its **address**. So with pNFS
+    a storage node's certificate needs the address as an `iPAddress` name. A node whose certificate
+    lacks it says so when it starts.
+
+*What else changes with this.* ADR-038 §D4.1 (no new trust roots; both listeners by the cluster's CA) and
+ADR-042 §1.1 (one more verb) get an amendment, and `I-Auth1`, `I-Auth5`, `I-K13` and `I-PN7` say that
+an NFS client's own certificate counts by its pass. RFC 9289 differs in two places, on purpose: it
+asks for a check of the certificate's path (§5.2.1), where here the seal is what is checked; and it says
+that who the TLS peer is does not say who the RPC user is (§4.2). Here it does, since `AUTH_SYS` proves
+nothing. The server speaks the ALPN name `sunrpc` if the client offers it.
+
+*Limits.* A pass outlives the tenant certificate that it was fetched with, by up to 12 h, and no
+revocation list names it. To shut out one machine, the tenant's admin ends all sessions of the provider,
+as with S3.
+
+*Alternatives.* A certificate signed by an authority of the tenant's, whose key is made from
+the tenant's root: each node could sign as that authority, and the names in the certificate would be
+in the clear on the client's disk. The token itself in the certificate: it can be used over the
+native API by whoever reads the file, without the private key.
+
+*Slices.* 8a the opening; 8b locks and the state of NFSv4; 8c the pass, its verb and its check;
+8d the tool, the uid, the guide and a scenario on a cluster.
 
 ### D4. Short-lived S3 keys
 
@@ -554,8 +695,8 @@ or not.
 | change the list, mode, owner | | SETATTR, native verb | `rights` on the object | `rights` on the name |
 | upload a part, list parts | UploadPart, ListParts | PutPart | what completing it needs, and that the requester started it; of an unidentified one any other unidentified request may go on | as completing it |
 | abort an upload | Abort | AbortMultipart | that the requester started it, and nothing else: it takes away only what they sent | for somebody else there is no such upload |
-| lock | | LOCK, LOCKU, LOCKT | `read` for a shared lock, `write` for an exclusive one | the same right, on the name |
-| renew or give back a lease, a lock or a layout | | RenewLease, ReleaseLease, LAYOUTRETURN, LAYOUTCOMMIT | that the requester holds it (a layout given back is only forgotten here, so nothing is asked); to renew it, also what getting it needs | as getting it |
+| lock | | LOCK, LOCKT | `read` for a shared lock, `write` for an exclusive one | the same right, on the name |
+| renew or give back a lease, a lock or a layout | | RenewLease, ReleaseLease, LOCKU, FREE_STATEID, OPEN_DOWNGRADE, LAYOUTRETURN, LAYOUTCOMMIT | that the requester holds it (a layout given back is only forgotten here, so nothing is asked); to renew it, also what getting it needs | as getting it |
 | store what is held back of a file | | COMMIT, Fsync, CLOSE | for what the requester wrote nothing: it was judged as a write, and is again when it is stored; else what `attributes` needs, or `write` | the same right, on the name |
 | the namespace's list and policy | Get/Put/DeleteBucketPolicy | native verb, `kiseki-admin` | `rights` on the namespace | `rights` on the root |
 | make a namespace | CreateBucket | | the tenant's list of who may, D8 | none is there yet |
@@ -584,8 +725,8 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | times, size as in truncate | `write` | | `Setattr` | `SETATTR` | `SETATTR` |
 | upload a part, list parts | `upload_part` | `put_or_upload_part` | `PutPart` | | |
 | abort an upload | `abort_multipart` | `delete_or_abort` | `AbortMultipart` | | |
-| lock | | | | `LOCK` | |
-| renew or give back a lease, a lock or a layout | | | `RenewLease` `ReleaseLease` | `LAYOUTRETURN` | |
+| lock | | | | `LOCK` `LOCKT` | |
+| renew or give back a lease, a lock or a layout | | | `RenewLease` `ReleaseLease` | `LOCKU` `FREE_STATEID` `OPEN_DOWNGRADE` `LAYOUTRETURN` | |
 | make a namespace | `make_namespace` | `create_bucket` | | | |
 | remove a namespace | `remove_namespace` | `delete_bucket` | | | |
 | the namespace's list and policy | `namespace_policy` `change_namespace_policy` | `list_objects` `create_bucket` `delete_bucket` | | | |
@@ -593,7 +734,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | whether the tenant's key is there, which nodes there are and which lead its shards | `tenant_key_state` | | `GetTenantKeyState` `GetTopology` | | |
 | where the root is, what the server can do, which data servers there are | | | | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
 | a key for client-side decryption | | | `FetchDek` `BatchFetchDek` | | |
-| says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` `identity` | | | `EXCHANGE_ID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
+| says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` `identity` | | | `EXCHANGE_ID` `TEST_STATEID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
 
 - **A namespace is made with its first list and its name in one command**, so there is
   no moment at which it is anybody else's. Of two that ask for one name, one makes it,

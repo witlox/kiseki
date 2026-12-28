@@ -201,6 +201,7 @@ pub async fn serve_files<G: GatewayOps + Send + Sync + 'static>(
         tracing::info!(addr = %addr, "NFS server listening (NFSv3 + NFSv4.2)");
     }
     watch(ctx.shared());
+    let tls = tls.map(|tls| Arc::new(crate::nfs_opening::Opening::new(&tls)));
     // Convert to tokio listener for async accept. The std listener
     // was set_nonblocking(true) + busy-looped before; tokio's
     // listener gives us proper readiness notification + cooperative
@@ -245,16 +246,19 @@ pub async fn serve_files<G: GatewayOps + Send + Sync + 'static>(
             // sub-MSS replies, Nagle + Linux's 40 ms delayed-ACK
             // would cap throughput around 0.5-7 MB/s.
             let _ = stream.set_nodelay(true);
-            if let Some(tls_cfg) = tls {
-                let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
-                match acceptor.accept(stream).await {
-                    Ok(tls_stream) => {
+            if let Some(tls) = tls {
+                let clear = |header: &RpcCallHeader, message: &[u8]| {
+                    crate::nfs3_mount::in_the_clear(header, message, &ctx)
+                };
+                match tls.open(stream, peer, &clear).await {
+                    Ok(None) => {}
+                    Ok(Some(tls_stream)) => {
                         if let Err(e) = handle_connection(tls_stream, ctx).await {
                             tracing::debug!(error = %e, peer = %peer, "NFS-over-TLS connection ended");
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, peer = %peer, "TLS handshake failed");
+                        tracing::warn!(error = %e, peer = %peer, "NFS: no TLS connection was made");
                     }
                 }
             } else if let Err(e) = handle_connection(stream, ctx).await {
@@ -274,7 +278,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     // Read first message to determine program + version.
-    let first_msg = crate::nfs_xdr::read_rm_message_async(&mut stream).await?;
+    let first_msg = crate::nfs_opening::read_call(&mut stream).await?;
     let mut reader = XdrReader::new(&first_msg);
     let header = RpcCallHeader::decode(&mut reader)?;
     tracing::debug!(

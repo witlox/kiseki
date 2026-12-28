@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..befb2159 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -848,7 +848,7 @@ impl State {
+         if let Some(client) = self.clients.get_mut(&open.client) {
+             client.opens.remove(&id);
+         }
+-        self.forget_owners(open.client, open.owners);
++        self.forget_owners(open.client, HashSet::new());
+     }
+ 
+     /// Owners of locks of one client. All that they have of a file goes in one pass.

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..a78d0409 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2455,7 +2455,7 @@ fn read_stateid(reader: &mut XdrReader<'_>) -> io::Result<StateId> {
+ fn read_name(reader: &mut XdrReader<'_>) -> Result<Vec<u8>, u32> {
+     let name = reader.read_opaque();
+     let name = name.map_err(|_| nfs4_status::NFS4ERR_BADXDR)?;
+-    if name.len() > 1024 {
++    if name.len() > 1 << 20 {
+         return Err(nfs4_status::NFS4ERR_BADXDR);
+     }
+     Ok(name)

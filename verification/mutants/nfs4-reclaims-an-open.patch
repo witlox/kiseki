@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..80de65a6 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2175,7 +2175,7 @@ async fn op_open<G: GatewayOps>(
+     let claim_type = reader.read_u32().unwrap_or(CLAIM_NULL);
+     // Nothing that a client had before a restart can be claimed: by this answer it opens
+     // its files anew.
+-    if claim_type == CLAIM_PREVIOUS {
++    if claim_type == CLAIM_PREVIOUS + 9 {
+         return refused(op::OPEN, nfs4_status::NFS4ERR_NO_GRACE);
+     }
+     let claim_is_fh = claim_type == CLAIM_FH;

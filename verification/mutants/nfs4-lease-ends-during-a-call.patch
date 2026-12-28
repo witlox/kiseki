@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..c74b2c2d 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -90,7 +90,7 @@ struct Client {
+ impl Client {
+     /// Its lease is over. It lasts while one of its calls is done (RFC 8881 §8.3).
+     fn is_silent(&self, now: Instant, since: Duration) -> bool {
+-        self.calls == 0 && now.duration_since(self.seen) > since
++        now.duration_since(self.seen) > since
+     }
+ }
+ 

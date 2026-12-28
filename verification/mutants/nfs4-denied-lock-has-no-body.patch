@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..a90c0c0a 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2534,8 +2534,6 @@ fn no_lock(op_code: u32, why: &NoLock) -> (u32, Vec<u8>) {
+     w.write_u64(offset);
+     w.write_u64(length);
+     w.write_u32(1 + u32::from(*write));
+-    w.write_u64(0); // clientid
+-    w.write_opaque(&[]); // owner
+     (nfs4_status::NFS4ERR_DENIED, w.into_bytes())
+ }
+ 

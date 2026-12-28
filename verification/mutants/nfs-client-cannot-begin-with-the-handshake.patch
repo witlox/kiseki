@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index 22c6c500..abc62279 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -101,7 +101,7 @@ async fn before_tls(stream: &mut TcpStream, clear: InTheClear<'_>) -> io::Result
+     if stream.peek(&mut first).await? == 0 {
+         return Ok(false);
+     }
+-    if first == [TLS_HANDSHAKE] {
++    if first == [0] {
+         return Ok(true);
+     }
+     while let Some(message) = clear_call(stream).await? {

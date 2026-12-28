@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..b344ca72 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1618,7 +1618,6 @@ async fn op_bind_conn_to_session(
+ 
+     let session = SessionId::try_from(sessionid.as_slice()).ok();
+     if session
+-        .and_then(|id| sessions.session(whose, &id))
+         .is_none()
+     {
+         return refused(op::BIND_CONN_TO_SESSION, nfs4_status::NFS4ERR_BADSESSION);

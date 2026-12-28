@@ -6,6 +6,8 @@ use std::sync::Arc;
 use crate::KisekiWorld;
 use cucumber::{given, then, when};
 use kiseki_advisory::budget::{BudgetConfig, BudgetEnforcer};
+use kiseki_gateway::nfs4_server::handle_nfs4_first_compound;
+use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::GatewayOps;
 use kiseki_log::traits::LogOps;
 
@@ -596,102 +598,146 @@ async fn then_multipart_data_complete(w: &mut KisekiWorld) {
 
 // === Scenario: NFSv4.1 state management ===
 
-/// Map a path to a deterministic 32-byte NFS file handle for tests.
-/// Both Given and When steps must derive the same handle for the same path.
-fn fh_from_path(path: &str) -> [u8; 32] {
-    let mut fh = [0u8; 32];
-    let bytes = path.as_bytes();
-    let n = bytes.len().min(32);
-    fh[..n].copy_from_slice(&bytes[..n]);
-    fh
+/// One operation of `NFSv4` on the scenario's file, in the session of the client `name`:
+/// what it answers after its number. The client gets its session here.
+async fn nfs4_on_the_file(w: &KisekiWorld, name: &str, op: u32, args: Vec<u8>) -> Vec<u8> {
+    const EXCHANGE_ID: u32 = 42;
+    const CREATE_SESSION: u32 = 43;
+    const SEQUENCE: u32 = 53;
+    const PUTFH: u32 = 22;
+    let words = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|n| n.to_be_bytes()).collect() };
+    let mut who = XdrWriter::new();
+    who.write_opaque_fixed(&[1; 8]);
+    who.write_opaque(name.as_bytes());
+    let who = [who.into_bytes(), words(&[0; 3])].concat();
+    // The answers of a COMPOUND begin after 36 bytes, each with its number and status.
+    // The client's id, and the number by which it asks for its next session.
+    let client = nfs4_compound(w, &[(EXCHANGE_ID, who)]).await[44..56].to_vec();
+    let asked = [client, words(&[0; 17])].concat();
+    let session = nfs4_compound(w, &[(CREATE_SESSION, asked)]).await[44..60].to_vec();
+    let mut file = XdrWriter::new();
+    file.write_opaque(&w.nfs4_file.expect("the scenario opened a file"));
+    let ops = [
+        (SEQUENCE, [session, words(&[1, 0, 0, 0])].concat()),
+        (PUTFH, file.into_bytes()),
+        (op, args),
+    ];
+    nfs4_compound(w, &ops).await[36 + 44 + 8 + 4..].to_vec()
 }
 
-const LOCK_PATH: &str = "/trials/shared.log";
+async fn nfs4_compound(w: &KisekiWorld, ops: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut head = XdrWriter::new();
+    for word in [9, 0, 2, 100_003, 4, 1, 0, 0, 0, 0] {
+        head.write_u32(word);
+    }
+    head.write_opaque(&[]); // tag
+    head.write_u32(1); // minor version
+    head.write_u32(u32::try_from(ops.len()).unwrap());
+    let mut bytes = head.into_bytes();
+    for (op, args) in ops {
+        bytes.extend(op.to_be_bytes());
+        bytes.extend(args);
+    }
+    let header = RpcCallHeader::decode(&mut XdrReader::new(&bytes)).unwrap();
+    let nfs = &w.legacy.nfs_ctx;
+    handle_nfs4_first_compound(&header, &bytes, nfs, &nfs.sessions).await
+}
+
+const NFS4ERR_DENIED: u32 = 10_010;
+
+/// OPEN the file and LOCK bytes 0 to 1024 of it for writing: the status.
+async fn nfs4_lock(w: &KisekiWorld, client: &str) -> u32 {
+    const LOCK: u32 = 12;
+    const OPEN: u32 = 18;
+    let mut open = XdrWriter::new();
+    for word in [0, 3, 0, 0, 0] {
+        open.write_u32(word); // for reading and writing, of no client by number
+    }
+    open.write_opaque(b"process");
+    open.write_u32(0); // it is there
+    open.write_u32(4); // and is the current file
+    let opened = nfs4_on_the_file(w, client, OPEN, open.into_bytes()).await;
+    assert_eq!(opened[..4], [0; 4], "OPEN by {client}");
+    let mut lock = XdrWriter::new();
+    lock.write_u32(2); // WRITE_LT
+    lock.write_bool(false);
+    lock.write_u64(0);
+    lock.write_u64(1024);
+    lock.write_bool(true); // by a new owner
+    lock.write_u32(0);
+    lock.write_opaque_fixed(&opened[4..20]);
+    lock.write_u32(0);
+    lock.write_u64(0);
+    lock.write_opaque(b"process");
+    let locked = nfs4_on_the_file(w, client, LOCK, lock.into_bytes()).await;
+    u32::from_be_bytes(locked[..4].try_into().unwrap())
+}
+
+/// Whether `client` could lock those bytes, by the server of `w`.
+async fn nfs4_could_lock(w: &KisekiWorld, client: &str) -> bool {
+    const LOCKT: u32 = 13;
+    let mut asked = XdrWriter::new();
+    asked.write_u32(2);
+    asked.write_u64(0);
+    asked.write_u64(1024);
+    asked.write_u64(0);
+    asked.write_opaque(b"process");
+    let answer = nfs4_on_the_file(w, client, LOCKT, asked.into_bytes()).await;
+    match u32::from_be_bytes(answer[..4].try_into().unwrap()) {
+        0 => true,
+        NFS4ERR_DENIED => false,
+        status => panic!("LOCKT answers {status}"),
+    }
+}
 
 #[given(regex = r#"^a client opens "(\S+)" with NFS OPEN$"#)]
 async fn given_nfs_open(w: &mut KisekiWorld, path: String) {
-    // Track the OPEN state through SessionManager (now exposed on NfsContext).
-    let fh = fh_from_path(&path);
-    let _stateid = w.legacy.nfs_ctx.sessions.open_file(fh);
+    let nfs = &w.legacy.nfs_ctx;
+    let name = path.rsplit('/').next().expect("a path has a last part");
+    let (file, _) = nfs.write_named(name, b"log".to_vec()).await.unwrap();
+    w.nfs4_file = Some(file);
 }
 
 #[given("acquires an NFS byte-range lock on bytes 0-1024")]
 async fn given_nfs_lock(w: &mut KisekiWorld) {
-    let fh = fh_from_path(LOCK_PATH);
-    w.legacy
-        .nfs_ctx
-        .locks
-        .lock(
-            fh,
-            "client-a",
-            kiseki_gateway::nfs_lock::LockType::Write,
-            0,
-            1024,
-            1000,
-        )
-        .expect("first byte-range lock should succeed");
+    assert_eq!(nfs4_lock(w, "client-a").await, 0);
 }
 
 #[when("another client attempts to lock the same range")]
 async fn when_another_lock(w: &mut KisekiWorld) {
-    let fh = fh_from_path(LOCK_PATH);
-    match w.legacy.nfs_ctx.locks.lock(
-        fh,
-        "client-b",
-        kiseki_gateway::nfs_lock::LockType::Write,
-        0,
-        1024,
-        1000,
-    ) {
-        Ok(()) => w.last_error = None,
-        Err(kiseki_gateway::nfs_lock::LockError::Denied(_, _)) => {
-            w.last_error = Some("NFS4ERR_DENIED".into());
-        }
-        Err(e) => w.last_error = Some(format!("{e}")),
-    }
+    let status = nfs4_lock(w, "client-b").await;
+    w.last_error = Some(status.to_string());
 }
 
 #[then("the second lock is denied (NFS mandatory locking semantics)")]
 async fn then_lock_denied(w: &mut KisekiWorld) {
-    assert_eq!(
-        w.last_error.as_deref(),
-        Some("NFS4ERR_DENIED"),
-        "second lock from a different client must be denied"
-    );
+    let denied = NFS4ERR_DENIED.to_string();
+    assert_eq!(w.last_error.as_ref(), Some(&denied));
 }
 
 #[then("the gateway maintains lock state per client session")]
 async fn then_lock_state_maintained(w: &mut KisekiWorld) {
-    // The first lock from client-a is still held in this gateway's LockManager.
-    assert!(
-        w.legacy.nfs_ctx.locks.lock_count() >= 1,
-        "gateway must retain client-a's lock state"
-    );
+    // The lock is in the way of the other client only.
+    assert!(nfs4_could_lock(w, "client-a").await);
+    assert!(!nfs4_could_lock(w, "client-b").await);
 }
 
 #[then("lock state is gateway-local (not replicated to other gateways)")]
 async fn then_lock_local(w: &mut KisekiWorld) {
-    // Build a second NFS context wrapping the SAME backing gateway as the
-    // one that holds client-a's lock. If lock state were replicated/shared
-    // (e.g. via the gateway's storage layer) the second context's LockManager
-    // would observe the existing lock. It must not — locks are scoped to
-    // the per-NfsContext LockManager that handled the original request.
-    let other_ctx = kiseki_gateway::nfs_ops::NfsContext::new(
+    // Another server of the same store does not know of the lock.
+    let nfs = Arc::clone(&w.legacy.nfs_ctx);
+    let file = w.nfs4_file;
+    let other = kiseki_gateway::nfs_ops::NfsContext::new(
         kiseki_gateway::nfs::NfsGateway::new(Arc::clone(&w.legacy.gateway)),
-        kiseki_common::rights::Requester::unidentified(w.legacy.nfs_ctx.tenant_id),
-        w.legacy.nfs_ctx.namespace_id,
+        kiseki_common::rights::Requester::unidentified(nfs.tenant_id),
+        nfs.namespace_id,
     );
-    assert_eq!(
-        other_ctx.locks.lock_count(),
-        0,
-        "second NfsContext over the same gateway must not see the first context's locks",
-    );
-    // And the original context still owns its lock — proving the locks
-    // live in the per-NfsContext LockManager, not in shared backend state.
-    assert!(
-        w.legacy.nfs_ctx.locks.lock_count() >= 1,
-        "original NfsContext must retain its own lock state",
-    );
+    let found = other.lookup_by_name("shared.log").await.unwrap();
+    w.nfs4_file = found.map(|(file, _)| file);
+    w.legacy.nfs_ctx = Arc::new(other);
+    assert!(nfs4_could_lock(w, "client-b").await);
+    (w.legacy.nfs_ctx, w.nfs4_file) = (nfs, file);
+    assert!(!nfs4_could_lock(w, "client-b").await);
 }
 
 // === Scenario: S3 conditional write ===

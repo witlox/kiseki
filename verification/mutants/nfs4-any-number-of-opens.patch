@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..053fecec 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -766,7 +766,7 @@ impl State {
+     /// Count `more`, if somebody's clients may have it.
+     fn holds_more(&mut self, client: u64, more: usize) -> bool {
+         let theirs = self.theirs(client);
+-        let theirs = theirs.filter(|theirs| theirs.held.saturating_add(more) <= MAX_HELD);
++        let theirs = theirs.filter(|theirs| theirs.held.saturating_add(more) < usize::MAX);
+         let Some(theirs) = theirs else {
+             tracing::warn!("NFS: somebody's clients have too many files open or locked");
+             return false;

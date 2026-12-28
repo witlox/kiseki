@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index 22c6c500..292b6b45 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -60,7 +60,7 @@ impl Opening {
+     pub(crate) fn new(tls: &ServerConfig) -> Self {
+         let mut tls = tls.clone();
+         // RFC 9289 §5. A client that names no protocol is served too, as Linux does not.
+-        tls.alpn_protocols = vec![b"sunrpc".to_vec()];
++
+         // Every connection shows its certificate.
+         tls.send_tls13_tickets = 0;
+         tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});

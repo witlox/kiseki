@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..ac1793ab 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -887,7 +887,7 @@ impl State {
+ 
+     fn owner_called(&self, client: u64, file: CompositionId, name: &[u8]) -> Option<Other> {
+         let owners = &self.files.get(&file)?.owners;
+-        owners.get(&(client, name.to_vec())).copied()
++        owners.iter().find(|((of, _), _)| *of == client && !name.is_empty()).map(|(_, by)| *by)
+     }
+ 
+     /// Nothing is in the way of this lock but what these clients have, whose lease is over.

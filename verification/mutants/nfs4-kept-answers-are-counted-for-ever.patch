@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..b64c2537 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -420,7 +420,7 @@ impl SessionManager {
+             answer: None,
+         };
+         let before = std::mem::replace(there, slot);
+-        state.holds_less(id, before.weight());
++        drop(before);
+         Ok(Begun::New(turn))
+     }
+ 

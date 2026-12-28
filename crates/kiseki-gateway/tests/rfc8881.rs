@@ -63,6 +63,10 @@
     clippy::unusual_byte_groupings
 )]
 
+#[path = "common/session.rs"]
+mod session;
+use session::in_session;
+
 use kiseki_chunk::store::ChunkStore;
 use kiseki_common::ids::{NamespaceId, OrgId, ShardId};
 use kiseki_common::rights::Requester;
@@ -300,6 +304,11 @@ fn reader_at_compound_result(reply: &[u8]) -> XdrReader<'_> {
         "RFC 5531: COMPOUND envelope MUST be MSG_ACCEPTED + SUCCESS"
     );
     r
+}
+
+/// As [`drive_compound`], in a session, which the answer says nothing of.
+async fn drive_in_session(body: &[u8]) -> Vec<u8> {
+    in_session(body, &make_ctx(), &SessionManager::new()).await
 }
 
 /// Drive a 4.1 COMPOUND through the dispatcher and return a reader
@@ -879,7 +888,7 @@ async fn s18_16_open_create_returns_non_zero_stateid() {
         w.write_u32(0); // CLAIM_NULL
         w.write_string("rfc8881-newfile");
     });
-    let reply = drive_compound(0x6001, &body).await;
+    let reply = drive_in_session(&body).await;
     let mut r = reader_at_compound_result(&reply);
     let _ = r.read_u32(); // compound status
     let _ = r.read_opaque(); // tag
@@ -915,7 +924,7 @@ async fn s18_2_close_unknown_stateid_returns_bad_stateid() {
         w.write_u32(0); // seqid
         w.write_opaque_fixed(&[0xAAu8; 16]); // bogus stateid
     });
-    let reply = drive_compound(0x7001, &body).await;
+    let reply = drive_in_session(&body).await;
     let mut r = reader_at_compound_result(&reply);
     let compound_status = r.read_u32().unwrap();
     assert_eq!(
@@ -984,7 +993,7 @@ async fn s18_32_write_at_offset_zero_returns_count_and_file_sync() {
         w.write_u32(2); // FILE_SYNC4
         w.write_opaque(payload);
     });
-    let reply = drive_compound(0x9001, &body).await;
+    let reply = drive_in_session(&body).await;
     // The last result: op, status, count, committed, writeverf4.
     let mut r = XdrReader::new(&reply[reply.len() - 24..]);
     assert_eq!(r.read_u32().unwrap(), v4op::WRITE);
@@ -1027,7 +1036,7 @@ async fn s18_3_commit_returns_8_byte_writeverf() {
         open_create(w, "f");
         commit(w);
     });
-    let reply = drive_compound(0xA001, &body).await;
+    let reply = drive_in_session(&body).await;
     // The last result: op, status, writeverf4.
     let mut r = XdrReader::new(&reply[reply.len() - 16..]);
     assert_eq!(r.read_u32().unwrap(), v4op::COMMIT);
@@ -1404,7 +1413,7 @@ async fn s18_22_read_after_open_returns_ok_or_io_with_eof_field() {
         w.write_u64(0);
         w.write_u32(4096);
     });
-    let reply = drive_compound(0xC001, &body).await;
+    let reply = drive_in_session(&body).await;
     let mut r = reader_at_compound_result(&reply);
     let compound_status = r.read_u32().unwrap();
     // Either the full pipeline succeeds (NFS4_OK) OR the in-memory
@@ -2069,9 +2078,7 @@ async fn s18_16_4_open_reply_includes_cinfo_attrset_delegation() {
         w.write_u32(0); // open_claim4 = CLAIM_NULL
         w.write_string(&name); // component4 file
     });
-    let header = make_header(0xCA02, PROC_COMPOUND);
-    let raw = build_nfs4_call(0xCA02, PROC_COMPOUND, &body);
-    let reply = handle_nfs4_first_compound(&header, &raw, &ctx, &sessions).await;
+    let reply = in_session(&body, &ctx, &sessions).await;
 
     let mut r = reader_at_compound_result(&reply);
     let _cs = r.read_u32();
@@ -2181,9 +2188,7 @@ async fn open_stateid_seqid_is_one_for_fresh_state() {
         w.write_u32(0); // open_claim4 = CLAIM_NULL
         w.write_string(&name); // component4 file
     });
-    let header = make_header(0xFAFA, PROC_COMPOUND);
-    let raw = build_nfs4_call(0xFAFA, PROC_COMPOUND, &body);
-    let reply = handle_nfs4_first_compound(&header, &raw, &ctx, &sessions).await;
+    let reply = in_session(&body, &ctx, &sessions).await;
 
     let mut r = reader_at_compound_result(&reply);
     let _cs = r.read_u32();
@@ -2253,9 +2258,7 @@ async fn s18_16_1_open_args_claim_discriminator_is_required() {
         w.write_u32(0); // CLAIM_NULL
         w.write_string(&name); // file
     });
-    let header = make_header(0xCA05, PROC_COMPOUND);
-    let raw = build_nfs4_call(0xCA05, PROC_COMPOUND, &body);
-    let reply = handle_nfs4_first_compound(&header, &raw, &ctx, &sessions).await;
+    let reply = in_session(&body, &ctx, &sessions).await;
 
     let mut r = reader_at_compound_result(&reply);
     let _cs = r.read_u32().unwrap();

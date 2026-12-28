@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..4e7953ca 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -871,7 +871,7 @@ impl State {
+             }
+             files.entry(owner.file).or_default().insert(by);
+         }
+-        self.holds_less(client, held);
++        let _ = held;
+         for (file, gone) in files {
+             self.ranges(client, file, |locked| locked.forget(&gone));
+         }

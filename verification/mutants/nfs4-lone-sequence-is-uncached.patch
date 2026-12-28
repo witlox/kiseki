@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..0925d711 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -991,7 +991,7 @@ pub(crate) fn op_sequence<'a>(
+     Ok(match begun {
+         Begun::New(turn) => Sequence::New(turn, ok),
+         Begun::Before(answer) => Sequence::Before(answer),
+-        Begun::Forgotten if all == 1 => {
++        Begun::Forgotten if all == 0 => {
+             Sequence::Before(compound_results(nfs4_status::NFS4_OK, &[ok]))
+         }
+         // The operation after SEQUENCE says so (RFC 8881 §2.10.6.1.3).

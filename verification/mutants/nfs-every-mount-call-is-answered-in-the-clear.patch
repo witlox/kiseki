@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs3_mount.rs b/crates/kiseki-gateway/src/nfs3_mount.rs
+index cab2242a..ec49ec51 100644
+--- a/crates/kiseki-gateway/src/nfs3_mount.rs
++++ b/crates/kiseki-gateway/src/nfs3_mount.rs
+@@ -100,7 +100,7 @@ pub(crate) fn in_the_clear<G: GatewayOps>(
+ ) -> Option<Vec<u8>> {
+     let mount = header.program == MOUNT3_PROGRAM && header.version == MOUNT3_VERSION;
+     let asked = [proc::MNT, proc::UMNT].contains(&header.procedure);
+-    (mount && asked).then(|| handle_mount3_message(header, message, ctx))
++    (mount || asked).then(|| handle_mount3_message(header, message, ctx))
+ }
+ 
+ /// Long-lived MOUNT3 connection handler. Some Linux clients keep the

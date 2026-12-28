@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..c034ec95 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -699,7 +699,7 @@ impl State {
+         let there = theirs
+             .iter()
+             .filter_map(|id| Some((id, self.clients.get(id)?)));
+-        let may_go = there.filter(|(_, c)| c.confirmed.is_none() || c.is_silent(now, LEASE));
++        let may_go = there.filter(|(_, c)| c.is_silent(now, LEASE));
+         let first = may_go.min_by_key(|(_, c)| (c.confirmed.is_some(), c.seen));
+         let Some(first) = first.map(|(id, _)| *id) else {
+             tracing::warn!("NFS: somebody has too many clients; one more has to wait");

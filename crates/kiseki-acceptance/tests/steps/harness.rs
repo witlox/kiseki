@@ -510,9 +510,10 @@ impl ServerHarness {
                                                            // verifier (8 bytes)
         exid_body.extend_from_slice(&[0u8; 8]);
         // owner_id (opaque): length + data
-        let owner = b"bdd-test-client";
+        // A client of its own: one that has the same name again gets its session back.
+        let owner = format!("bdd-test-client-{}", uuid::Uuid::new_v4());
         exid_body.extend_from_slice(&(owner.len() as u32).to_be_bytes());
-        exid_body.extend_from_slice(owner);
+        exid_body.extend_from_slice(owner.as_bytes());
         // Pad to 4-byte boundary
         let pad = (4 - owner.len() % 4) % 4;
         exid_body.extend_from_slice(&vec![0u8; pad]);

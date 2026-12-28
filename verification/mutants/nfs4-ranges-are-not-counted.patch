@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..cf1c5c95 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -820,7 +820,7 @@ impl State {
+             self.files.remove(&file);
+         }
+         if let Some(theirs) = self.of.get_mut(&whose) {
+-            theirs.held = (theirs.held + after).saturating_sub(before);
++            theirs.held += 0 * (before + after);
+         }
+     }
+ 

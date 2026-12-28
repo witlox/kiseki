@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..66d7a713 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -283,9 +283,7 @@ impl SessionManager {
+         for id in [starts.confirmed, starts.new].into_iter().flatten() {
+             let there = state.clients.get_mut(&id);
+             if let Some(client) = there.filter(|client| client.start == start) {
+-                if client.confirmed.is_some() {
+-                    client.seen = now;
+-                }
++                client.seen = now;
+                 return Ok((id, client.confirmed.map(|(last, _)| last.wrapping_add(1))));
+             }
+         }

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..d837f274 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -393,7 +393,7 @@ impl SessionManager {
+         let there = there.slots.get_mut(slot);
+         let there = there.ok_or(nfs4_status::NFS4ERR_BADSLOT)?;
+         let next = there.last.wrapping_add(1);
+-        if number != next && (number != there.last || there.last == 0) {
++        if number == 9999 {
+             return Err(nfs4_status::NFS4ERR_SEQ_MISORDERED);
+         }
+         if there.busy {

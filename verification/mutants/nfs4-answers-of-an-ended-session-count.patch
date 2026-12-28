@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..8a202bb8 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -747,7 +747,7 @@ impl State {
+             client.sessions.retain(|session| session != id);
+         }
+         if let Some(session) = self.sessions.remove(id) {
+-            self.holds_less(client, session.slots.iter().map(Slot::weight).sum());
++            self.holds_less(client, session.slots.iter().map(|_| 0).sum());
+         }
+     }
+ 

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..fc502cf2 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -663,7 +663,6 @@ impl State {
+         let client = self.clients.get_mut(&id).filter(|c| c.whose == *whose);
+         // Not `CLID_INUSE`, by which a Linux mount is over: this lets it start anew.
+         let client = client.ok_or(nfs4_status::NFS4ERR_STALE_CLIENTID)?;
+-        client.seen = Instant::now();
+         Ok(client)
+     }
+ 

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..09e159bc 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -166,7 +166,6 @@ impl Drop for Turn<'_> {
+             slot.busy = false;
+         }
+         if let Some(client) = state.clients.get_mut(&self.client) {
+-            client.calls -= 1;
+             client.seen = Instant::now();
+         }
+     }

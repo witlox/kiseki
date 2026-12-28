@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..6ad8dd94 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -292,9 +292,6 @@ impl SessionManager {
+         match starts {
+             Starts { new: Some(new), .. } => state.forget(new),
+             // It takes the place of the one before.
+-            Starts {
+-                confirmed: Some(_), ..
+-            } => {}
+             _ => state.room_for_one_more(whose, now)?,
+         }
+         let id = u64::from_be_bytes(random());
