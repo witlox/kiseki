@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "compilation": {
-    "source_root": "../../crates/kiseki-view/src",
+    "source_root": "../../crates/kiseki-common/src",
     "crate_root": "view_pin_kernel.rs",
-    "crate_name": "kiseki_view_view_pin_kernel",
+    "crate_name": "kiseki_common_view_pin_kernel",
     "edition": "2021",
     "source_files": [
       "view_pin_kernel.rs"

@@ -2,7 +2,7 @@
   Phase 24 step 2: kernel ⇒ lemma bridge for `I-L4`, from two Anneal units:
   - `inplace_log_shard_kernel` (`crates/kiseki-log/src/shard_kernel.rs`):
     `is_gc_eligible`-style consumer check `SatisfiesIL4AndIA4`;
-  - `inplace_view_pin_kernel` (`crates/kiseki-view/src/view_pin_kernel.rs`):
+  - `inplace_view_pin_kernel` (`crates/kiseki-common/src/view_pin_kernel.rs`):
     `pin_protects_sequence` and `is_pin_expired`, restated in
     `BridgeViewPinKernel.lean`.
 
