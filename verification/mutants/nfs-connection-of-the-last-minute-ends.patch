@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -285,7 +285,7 @@
+         }
+         let quiet = until_ms.saturating_sub(LAST_MS);
+         self.ends_ms
+-            .get_or_insert((until_ms, (quiet > now).then_some(quiet)));
++            .get_or_insert((until_ms, Some(quiet)));
+         self.unjudged = None;
+         By::Somebody(who)
+     }

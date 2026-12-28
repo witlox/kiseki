@@ -193,6 +193,25 @@ pub(crate) fn describe(
                 outcome
             ],
         ),
+        ControlAuditAction::GiveNfsPass {
+            tenant,
+            id,
+            provider,
+            signing_key,
+        } => (
+            AuditEventType::AuthSuccess,
+            Some(*tenant),
+            audit_text![
+                "NFS pass ",
+                Named(id),
+                ", vouched for by ",
+                Named(provider),
+                " with the signing key ",
+                Named(signing_key),
+                ": ",
+                outcome
+            ],
+        ),
         ControlAuditAction::ChangeUnnamedObject {
             tenant,
             namespace,
@@ -944,6 +963,18 @@ mod tests {
                 AuditEventType::AuthSuccess,
                 Some(t),
                 "S3 session key KT1, vouched for by https://idp.example with the signing key k1: \
+                 applied",
+            ),
+            (
+                ControlAuditAction::GiveNfsPass {
+                    tenant: t,
+                    id: "KN1".into(),
+                    provider: "https://idp.example".into(),
+                    signing_key: "k1".into(),
+                },
+                AuditEventType::AuthSuccess,
+                Some(t),
+                "NFS pass KN1, vouched for by https://idp.example with the signing key k1: \
                  applied",
             ),
             (

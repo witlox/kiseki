@@ -14,21 +14,21 @@ use std::time::Duration;
 use rustls::ServerConfig;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
 use crate::nfs3_mount::MOUNT3_PROGRAM;
 use crate::nfs_xdr::{
-    auth_error, encode_reply_accepted, read_rm_message_async, write_rm_message_async,
-    RpcCallHeader, XdrReader, XdrWriter,
+    auth_error, encode_reply_accepted, write_rm_message_async, RpcCallHeader, XdrReader, XdrWriter,
 };
 use crate::places::{Places, Source, OF_AN_ADDRESS};
 
-const NFS_PROGRAM: u32 = 100_003;
+pub(crate) const NFS_PROGRAM: u32 = 100_003;
 /// The flavor by which a client asks for TLS (RFC 9289 §4.1).
-const AUTH_TLS: u32 = 7;
+pub(crate) const AUTH_TLS: u32 = 7;
 /// `auth_stat` of RFC 5531 §9.
-const AUTH_BADCRED: u32 = 1;
+pub(crate) const AUTH_BADCRED: u32 = 1;
 const AUTH_TOOWEAK: u32 = 5;
 
 /// The first byte of a TLS record with a handshake. As an RPC it would be the beginning of
@@ -41,7 +41,7 @@ const CLEAR_WAIT: Duration = Duration::from_secs(10);
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(20);
 
 /// What a call is answered with before there is TLS; `None` if it needs TLS.
-type InTheClear<'a> = &'a (dyn Fn(&RpcCallHeader, &[u8]) -> Option<Vec<u8>> + Sync);
+pub(crate) type InTheClear<'a> = &'a (dyn Fn(&RpcCallHeader, &[u8]) -> Option<Vec<u8>> + Sync);
 
 /// What may be asked for next.
 enum Next {
@@ -70,16 +70,17 @@ impl Opening {
         }
     }
 
-    /// `stream` with TLS, or `None` if it ended before that, as it may: a client asks only
-    /// for a handle, or whether anybody is there.
+    /// `stream` with TLS, and its place among those of its address that nobody has judged yet.
+    /// `None` if it ended before that, as it may: a client asks only for a handle, or whether
+    /// anybody is there.
     pub(crate) async fn open(
         &self,
         mut stream: TcpStream,
         peer: SocketAddr,
         clear: InTheClear<'_>,
-    ) -> io::Result<Option<TlsStream<TcpStream>>> {
+    ) -> io::Result<Option<(TlsStream<TcpStream>, OwnedSemaphorePermit)>> {
         let place = self.places.take(Source::of(peer.ip())).await;
-        let _place = place.ok_or_else(|| late("too many connections of this address"))?;
+        let place = place.ok_or_else(|| late("too many connections of this address"))?;
         let ready = tokio::time::timeout(CLEAR_WAIT, before_tls(&mut stream, clear)).await;
         if !ready.map_err(|_| late("no handshake was asked for"))?? {
             return Ok(None);
@@ -87,7 +88,7 @@ impl Opening {
         let shaken = tokio::time::timeout(HANDSHAKE_WAIT, self.acceptor.accept(stream)).await;
         shaken
             .map_err(|_| late("the handshake took too long"))?
-            .map(Some)
+            .map(|stream| Some((stream, place)))
     }
 }
 
@@ -177,21 +178,4 @@ fn null(header: &RpcCallHeader) -> Vec<u8> {
         w.write_u32(high);
     }
     w.into_bytes()
-}
-
-/// The next call of a connection that is open. `AUTH_TLS` is refused here: there is TLS
-/// already, or none on this listener (RFC 9289 §4.1).
-pub(crate) async fn read_call<S>(stream: &mut S) -> io::Result<Vec<u8>>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    loop {
-        let message = read_rm_message_async(stream).await?;
-        match RpcCallHeader::decode_with_flavor(&mut XdrReader::new(&message)) {
-            Ok((header, AUTH_TLS)) => {
-                write_rm_message_async(stream, &auth_error(header.xid, AUTH_BADCRED)).await?;
-            }
-            _ => return Ok(message),
-        }
-    }
 }

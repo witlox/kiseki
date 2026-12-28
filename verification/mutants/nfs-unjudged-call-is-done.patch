@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -224,7 +224,7 @@
+             }
+             let Some(first) = first else { continue };
+             // What nobody knows yet whose it is is not kept, and so not done.
+-            let later = self.unjudged.is_some();
++            let later = false;
+             let Some(message) = self.call(first, later).await? else {
+                 return Ok(());
+             };

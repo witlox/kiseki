@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/nfs_pass.rs
++++ b/crates/kiseki-transport/src/nfs_pass.rs
+@@ -74,7 +74,7 @@
+             }
+         }
+     }
+-    let [pass] = passes[..] else {
++    let [pass, ..] = passes[..] else {
+         return (!passes.is_empty()).then_some(Err("it has more than one pass"));
+     };
+     let mut offices = cert.subject().iter_organizational_unit();

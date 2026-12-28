@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -331,7 +331,7 @@
+     async fn call(&mut self, first: u8, head: bool) -> io::Result<Option<Vec<u8>>> {
+         let first = [first];
+         let mut call = first.as_slice().chain(&mut self.stream);
+-        let keep = if head { HEAD } else { usize::MAX };
++        let keep = if head { usize::MAX } else { usize::MAX };
+         match in_time(read_rm_message_async(&mut call, keep)).await {
+             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+             message => message.map(Some),

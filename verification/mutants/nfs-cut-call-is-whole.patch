@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_xdr.rs
++++ b/crates/kiseki-gateway/src/nfs_xdr.rs
+@@ -398,7 +398,7 @@
+         let mut got = part.read_to_end(&mut buf).await? as u64;
+         let mut rest = (&mut *reader).take((len - kept) as u64);
+         got += tokio::io::copy(&mut rest, &mut tokio::io::sink()).await?;
+-        if got < len as u64 {
++        if got > len as u64 {
+             return Err(io::ErrorKind::UnexpectedEof.into());
+         }
+         if last {

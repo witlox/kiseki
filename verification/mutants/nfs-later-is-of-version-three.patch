@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -253,7 +253,7 @@
+                         self.hear_uid(&header, &message);
+                         files.answer(&header, &message, who, self.own_uid).await
+                     }
+-                    By::Later if header.version == 4 => {
++                    By::Later if header.version == 5 => {
+                         crate::nfs4_server::later(&header, &message)
+                     }
+                     By::Later => crate::nfs3_server::later(&header),

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -207,9 +207,6 @@
+ 
+     async fn serve<F: Service>(mut self, files: &F) -> io::Result<()> {
+         // Its end is known before it asks for anything.
+-        if let By::Over(why) = self.who(files.tenant()).await {
+-            return self.refuse(why).await;
+-        }
+         loop {
+             let first = match self.next().await? {
+                 Next::Call(first) => Some(first),

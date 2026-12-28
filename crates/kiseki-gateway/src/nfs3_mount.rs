@@ -27,9 +27,6 @@
 //! standard portmapper-driven mount needs RPCBIND which kiseki also
 //! doesn't run).
 
-use std::io;
-use std::sync::Arc;
-
 use crate::nfs_ops::NfsContext;
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::GatewayOps;
@@ -85,6 +82,13 @@ pub fn handle_mount3_message<G: GatewayOps>(
     raw_msg: &[u8],
     ctx: &NfsContext<G>,
 ) -> Vec<u8> {
+    if header.version != MOUNT3_VERSION {
+        let mut w = XdrWriter::new();
+        encode_reply_accepted(&mut w, header.xid, 2); // PROG_MISMATCH
+        w.write_u32(MOUNT3_VERSION); // low
+        w.write_u32(MOUNT3_VERSION); // high
+        return w.into_bytes();
+    }
     let mut reader = XdrReader::new(raw_msg);
     let _ = RpcCallHeader::decode(&mut reader);
     dispatch_mount3(header, &mut reader, ctx)
@@ -101,41 +105,6 @@ pub(crate) fn in_the_clear<G: GatewayOps>(
     let mount = header.program == MOUNT3_PROGRAM && header.version == MOUNT3_VERSION;
     let asked = [proc::MNT, proc::UMNT].contains(&header.procedure);
     (mount && asked).then(|| handle_mount3_message(header, message, ctx))
-}
-
-/// Long-lived MOUNT3 connection handler. Some Linux clients keep the
-/// MOUNT TCP socket open after MNT (for UMNT later), so we loop the
-/// way the NFSv3/v4 dispatchers do. Async-native — shares the
-/// kiseki-server runtime with NFS3/NFS4 handlers.
-pub async fn handle_mount3_connection<G: GatewayOps, S>(
-    mut stream: S,
-    ctx: Arc<NfsContext<G>>,
-) -> io::Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    loop {
-        let msg = match crate::nfs_opening::read_call(&mut stream).await {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e),
-        };
-
-        let mut reader = XdrReader::new(&msg);
-        let header = RpcCallHeader::decode(&mut reader)?;
-
-        if header.program != MOUNT3_PROGRAM || header.version != MOUNT3_VERSION {
-            let mut w = XdrWriter::new();
-            encode_reply_accepted(&mut w, header.xid, 2); // PROG_MISMATCH
-            w.write_u32(MOUNT3_VERSION); // low
-            w.write_u32(MOUNT3_VERSION); // high
-            crate::nfs_xdr::write_rm_message_async(&mut stream, &w.into_bytes()).await?;
-            continue;
-        }
-
-        let reply = dispatch_mount3(&header, &mut reader, &ctx);
-        crate::nfs_xdr::write_rm_message_async(&mut stream, &reply).await?;
-    }
 }
 
 fn dispatch_mount3<G: GatewayOps>(

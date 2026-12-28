@@ -5,16 +5,12 @@
 use aws_lc_rs::digest::{digest, SHA256};
 use zeroize::Zeroizing;
 
-use crate::aead::{Aead, GCM_NONCE_LEN, GCM_TAG_LEN};
 use crate::error::CryptoError;
+use crate::note;
 use crate::object_key::hkdf32;
 
 const SEAL_INFO: &[u8] = b"kiseki/s3-session/seal/v1";
 const SECRET_INFO: &[u8] = b"kiseki/s3-session/secret/v1";
-/// The form of the token, and of what is sealed in it.
-const VERSION: u8 = 1;
-/// Version and tenant, which anybody can read.
-const HEAD: usize = 1 + 16;
 
 /// A token that only `tenant`'s root opens, with `what` in it. `root` is that tenant's.
 ///
@@ -25,22 +21,14 @@ pub fn seal_session(
     tenant: &[u8; 16],
     what: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let key = hkdf32(root, &[], SEAL_INFO)?;
-    let mut token = [&[VERSION], &tenant[..]].concat();
-    let (sealed, nonce) = Aead::new().seal(&key, what, &token)?;
-    token.extend(nonce);
-    token.extend(sealed);
-    Ok(token)
+    note::seal(root, SEAL_INFO, tenant, what)
 }
 
 /// The tenant that `token` names, if it has the form of one. It says so itself: nothing
 /// holds before [`open_session`].
 #[must_use]
 pub fn session_tenant(token: &[u8]) -> Option<[u8; 16]> {
-    let long_enough = token.len() >= HEAD + GCM_NONCE_LEN + GCM_TAG_LEN;
-    let (version, rest) = token.split_first()?;
-    let tenant = rest.first_chunk()?;
-    (long_enough && *version == VERSION).then_some(*tenant)
+    note::tenant(token)
 }
 
 /// What is in `token`, if it was sealed for its tenant with `root`.
@@ -48,14 +36,7 @@ pub fn session_tenant(token: &[u8]) -> Option<[u8; 16]> {
 /// # Errors
 /// It was not, or somebody changed it.
 pub fn open_session(root: &[u8; 32], token: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    const BROKEN: CryptoError = CryptoError::AuthenticationFailed;
-    session_tenant(token).ok_or(BROKEN)?;
-    let (head, rest) = token.split_at(HEAD);
-    let (nonce, sealed) = rest.split_first_chunk().ok_or(BROKEN)?;
-    let key = hkdf32(root, &[], SEAL_INFO)?;
-    Aead::new()
-        .open(&key, nonce, sealed, head)
-        .map(Zeroizing::new)
+    note::open(root, SEAL_INFO, token)
 }
 
 /// The secret of the key that goes with `token`, before it is written in base64.
@@ -97,7 +78,7 @@ mod tests {
         for short in 0..token.len() {
             assert!(open_session(&ROOT, &token[..short]).is_err());
         }
-        assert_eq!(session_tenant(&token[..HEAD + 27]), None);
+        assert_eq!(session_tenant(&token[..1 + 16 + 27]), None);
     }
 
     /// Two tokens with the same content are two, and so have two secrets.

@@ -260,7 +260,7 @@ connection ends it connects again, at once.
    and a token, which are both needed there already. The node asks the control plane for the tenant's
    settings **now**, as in D4. A pass lives 1 h unless the caller asks for more or less, from 15 min
    to 12 h, and never longer than the token. It is recorded in the tenant's audit log before anybody has
-   it, as a session is, takes one of the same places, and is at most 4 KiB. An admin's certificate gets
+   it, as a session is, and is at most 4 KiB. A tenant may ask for 256 at once at a node. An admin's certificate gets
    none. The key is not shown to be the caller's: a pass for somebody else's key lets that one act
    as the caller, which the caller could have them do anyway.
 4. **Which certificate is taken.** Only on the NFS listeners and the data server's:
@@ -279,12 +279,14 @@ connection ends it connects again, at once.
    the signing key against the node's copy of the settings; if it was made under newer settings than
    the copy, the control plane is asked first.
    - *If the node cannot tell*, the connection stays and the call is answered with "later"
-     (`NFS4ERR_DELAY`, `NFS3ERR_JUKEBOX`).
+     (`NFS4ERR_DELAY`, `NFS3ERR_JUKEBOX`). Until it could tell once, it keeps only the beginning of a
+     call, and does none of it.
    - *If it does not count any more*, the call is not executed and the connection ends, 5 s after that
      is known: a Linux client connects again without any delay, and with the same certificate until there
      is a new one. A pass that does not count when the connection opens ends it the same way.
    - *Before it ends by itself*: in its last minute the server ends the connection at a moment when no
-     call waits, so that the next one brings the renewed certificate.
+     call waits, so that the next one brings the renewed certificate. At the last second it ends
+     whatever is asked, also a NULL, and if nothing is asked.
    - *How it ends*: after the answer to the call before, with `close_notify` and the end of the stream,
      and what still arrives is read and dropped for up to 2 s. Never with an alert of an error,
      which Linux reports to programs as "permission denied", and never by a reset, which can
@@ -330,14 +332,27 @@ connection ends it connects again, at once.
 7. **One machine, one identity**, or one for each mount with a keyring. Whoever reaches the mount acts
    as it, as with FUSE. A second mount without `cert_serial` acts as the first. `AUTH_SYS` still decides
    nothing. But the numbers in it are the client's own names for its users, so what the list shows as the
-   requester's own is shown over NFSv3 with the uid of the first call of the connection that has one.
+   requester's own is shown over NFSv3 with the uid of the first call of the connection that is not
+   root's. Linux makes the first calls of a mount as root, so until then it is shown as root's, and
+   to root.
 8. **The client's tool**, `kiseki-client nfs-certificate --token-file F --out DIR`, makes the key once
    (mode 0600) and writes the certificate (mode 0644, as `tlshd` expects), and with `--renew` a new one
    when a third of the time is left. It does not take a token of another issuer or subject, as a mount
-   does not. A new file takes the old one's place in one step. A mode for keyrings, with an identity for
+   does not, also when it is started again: `nfs.who` beside the certificate says for whom it is, since the
+   mount outlives the tool. It does not replace a key that is there, and refuses one that others can read
+   or that is another user's: whoever put it there would have the certificate too. Each certificate is for the
+   key that is there then. With
+   `--seconds N` it asks for a pass of another length. A new file takes the old one's place in one step.
+   The files are `nfs.key` and `nfs.crt`. A mode for keyrings, with an identity for
    each mount, is owed. FUSE has one for each mount already, and Kerberos (step 9) for each user.
 9. **Limits against floods.** An address has 64 places for connections that are being opened, as in D4.
-   The part in the clear has 10 s, the handshake 20 s (Linux allows it 10).
+   The part in the clear has 10 s, the handshake 20 s (Linux allows it 10). *Amended after the review of
+   8c:* anybody gets through the handshake with a pass that they made up, so the place is kept until
+   the pass has been judged. A refused one waits its 5 s in one of 64 further places of its address; where
+   none is free it ends at once. While a node cannot judge passes, new ones have those 64 places, and it
+   tries again every 10 s. A call that has begun has 60 s to arrive, and its answer 60 s to be taken.
+   Memory for a call is taken as it arrives. A refusal is in the log with the address and the reason, at
+   most once in 10 s, and without the pass (`I-Acc8`).
 10. **Names in the server's certificate.** Linux checks the data server by its **address**. So with pNFS
     a storage node's certificate needs the address as an `iPAddress` name. A node whose certificate
     lacks it says so when it starts.
@@ -704,6 +719,7 @@ or not.
 | see that a namespace exists | HeadBucket, ListBuckets, GetBucketLocation | | an identity, or any entry for `anyone` in its list; else refused, and not listed: that it exists is no secret inside its tenant (`I-Acc5`) | nothing |
 | whether the tenant's key is there, which nodes there are and which lead its shards | | GetTenantKeyState, GetTopology | a credential of the tenant: no namespace is named | nothing |
 | where the root is, what the server can do, which data servers there are | | mount, PUTROOTFH, FSSTAT, FSINFO, PATHCONF, GETDEVICEINFO | a credential of the tenant: the answers are the same for every namespace and tell of no file | nothing |
+| a pass for NFS | | GetNfsPass | a token that holds, beside a certificate of the tenant that is not an admin's: the pass is for whom the token names, and names no file | nothing |
 | a key for client-side decryption | | FetchDek, BatchFetchDek | refused for everybody. Who builds it asks for `read` on the object | nothing |
 | workflows and hints | | the advisory calls | a credential of the tenant, as today: they are told of no object's name, and `I-WA3` answers for them | nothing |
 
@@ -733,6 +749,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | see that a namespace exists | `see_namespace` `namespace_names` `posix_namespace` | `head_bucket` `list_buckets` | | | |
 | whether the tenant's key is there, which nodes there are and which lead its shards | `tenant_key_state` | | `GetTenantKeyState` `GetTopology` | | |
 | where the root is, what the server can do, which data servers there are | | | | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
+| a pass for NFS | | | `GetNfsPass` | | |
 | a key for client-side decryption | | | `FetchDek` `BatchFetchDek` | | |
 | says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` `identity` | | | `EXCHANGE_ID` `TEST_STATEID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
 

@@ -82,6 +82,10 @@ pub struct ServerImpl {
     audit: Option<Arc<dyn kiseki_audit::AuditOps + Send + Sync>>,
     /// What the POSIX verbs work on, shared with the NFS server.
     files: Arc<super::posix::FilesOf>,
+    /// Gives out passes for NFS.
+    passes: Arc<dyn crate::nfs_pass::Passes>,
+    /// Who asks for one now.
+    asking: Arc<crate::places::Places<OrgId>>,
 }
 
 /// Topology snapshot (server side). The data-path runtime updates this
@@ -143,7 +147,16 @@ impl ServerImpl {
             unattributed_writes: None,
             audit: None,
             files: Arc::default(),
+            passes: Arc::new(crate::nfs_pass::NoPasses),
+            asking: Arc::new(crate::places::Places::new(crate::places::OF_A_TENANT)),
         }
+    }
+
+    /// Give out passes for NFS from `passes` (ADR-059 D3).
+    #[must_use]
+    pub fn with_passes(mut self, passes: Arc<dyn crate::nfs_pass::Passes>) -> Self {
+        self.passes = passes;
+        self
     }
 
     /// I-NG23: record lease grants and releases in `audit`.
@@ -1522,6 +1535,59 @@ impl ServerImpl {
             })
             .collect();
         Ok(np::BatchFetchDekResponse { outcomes })
+    }
+
+    /// Native `GetNfsPass` (ADR-059 D3): a pass for whom the caller's token names.
+    ///
+    /// # Errors
+    /// `Status::InvalidArgument` for a malformed tenant, key or time, or if the token names
+    /// too many groups;
+    /// `Status::PermissionDenied` on SAN mismatch;
+    /// `Status::Unauthenticated` without a token that holds;
+    /// `Status::Unavailable` when this node can't tell, or can't record it;
+    /// `Status::ResourceExhausted` while the tenant asks for too many.
+    pub async fn get_nfs_pass(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+        req: np::GetNfsPassRequest,
+    ) -> Result<np::GetNfsPassResponse, Status> {
+        use crate::mem_gateway::rights::NotGiven;
+        use kiseki_control::idp::session::LIFE_S;
+        let tenant = org_from_proto(req.tenant_id.as_ref())?;
+        let who = self.requester(principal, tenant).await?;
+        let token = principal.token().filter(|_| who.identity().is_some());
+        let token = token.ok_or_else(|| {
+            Status::unauthenticated("a pass is for whom a token names, and there is none")
+        })?;
+        if req.seconds.is_some_and(|asked| !LIFE_S.contains(&asked)) {
+            let (least, most) = LIFE_S.into_inner();
+            let why = format!("seconds: a pass lives from {least} to {most} seconds");
+            return Err(Status::invalid_argument(why));
+        }
+        let key = kiseki_transport::nfs_pass::public_key_hash(&req.public_key);
+        let key = key.ok_or_else(|| {
+            Status::invalid_argument("public_key: it is no DER SubjectPublicKeyInfo of a key")
+        })?;
+        let place = self.asking.take(tenant).await;
+        let _place = place.ok_or_else(|| {
+            Status::resource_exhausted("the tenant asks for too many passes at once")
+        })?;
+        let given = self.passes.give(tenant, token, key, req.seconds).await;
+        let given = given.map_err(|why| match why {
+            NotGiven::Refused => Status::unauthenticated("the token does not hold here"),
+            NotGiven::TooLong => Status::invalid_argument(
+                "the token names too many groups; the tenant's admin can set which of them count",
+            ),
+            NotGiven::Unavailable => Status::unavailable("no pass can be given now"),
+        })?;
+        Ok(np::GetNfsPassResponse {
+            pass: given.pass,
+            expires: given.expires,
+            who: Some(kiseki_proto::v1::NamedByIssuer {
+                issuer: given.who.issuer,
+                name: given.who.subject,
+            }),
+        })
     }
 
     // ----- Topology -----

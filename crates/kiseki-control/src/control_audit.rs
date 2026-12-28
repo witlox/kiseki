@@ -59,6 +59,18 @@ pub enum ControlAuditAction {
         /// The provider's name of the key that it signed with.
         signing_key: String,
     },
+    /// The same for a pass, by which a client's own certificate says over NFS who it is
+    /// (ADR-059 D3).
+    GiveNfsPass {
+        /// Of which tenant.
+        tenant: OrgId,
+        /// The pass.
+        id: String,
+        /// The provider that vouched.
+        provider: String,
+        /// The provider's name of the key that it signed with.
+        signing_key: String,
+    },
     /// `SetRetentionHold` (a policy change).
     SetRetentionHold {
         /// The hold.

@@ -26,6 +26,7 @@ pub mod metrics;
 /// per-binding probe contract.
 pub mod native;
 #[allow(unsafe_code)] // pin_linux uses sched_setaffinity
+pub mod nfs_pass;
 pub mod numa;
 pub mod pool;
 pub mod revocation;

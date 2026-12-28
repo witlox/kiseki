@@ -67,8 +67,11 @@ LISTENERS = {
     "crates/kiseki-gateway/src/s3_identity.rs": 3,
     "crates/kiseki-server/src/cluster_control/access_keys.rs": 1,
     "crates/kiseki-server/src/cluster_control/sessions.rs": 1,
+    # A pass for NFS acts for whom it was given to (D3).
+    "crates/kiseki-server/src/cluster_control/passes.rs": 1,
     "crates/kiseki-gateway/src/nfs_server.rs": 1,
-    "crates/kiseki-gateway/src/pnfs_ds_server.rs": 1,
+    # Who has no pass has no identity, over NFS and at the data server.
+    "crates/kiseki-gateway/src/nfs_connection.rs": 2,
     # The fourth has no identity: whoever's certificate holds hears that the tenant's keys
     # were destroyed, and nothing else (I-CC12).
     "crates/kiseki-gateway/src/native/server.rs": 4,

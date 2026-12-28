@@ -180,14 +180,17 @@ proptest! {
         );
     }
 
-    /// Setting it again changes nothing for anybody, and the list does not grow.
+    /// Setting it again changes nothing for anybody, and the list does not go on growing.
+    /// The second time it can get the entry that only names the group, where one that said
+    /// the same as another is gone.
     #[test]
     fn a_mode_set_twice_is_set_once(
         list in lists(), who in requesters(), bits in 0u32..0o1000, directory in any::<bool>(),
     ) {
         let once = with_mode(&list, bits, directory);
         let twice = with_mode(&once, bits, directory);
-        prop_assert!(twice.len() <= once.len());
+        prop_assert!(twice.len() <= once.len() + 1);
+        prop_assert_eq!(&with_mode(&twice, bits, directory), &twice);
         for right in all() {
             prop_assert_eq!(list_allows(&twice, &who, right), list_allows(&once, &who, right));
         }
@@ -487,6 +490,30 @@ fn whom_an_entry_denies_stays_out() {
         let new = with_mode(&list, bits, false);
         assert_eq!(mode(&new, false), bits);
         assert!(!list_allows(&new, &bob, Right::Read), "{bits:o}");
+    }
+}
+
+/// Everybody may set the times of the directory, and Bob nothing. A mode that keeps that from
+/// the staff does it at once, though Bob's entry comes after what everybody has.
+#[test]
+fn a_mode_shuts_the_group_out_before_everybody_is_let_in() {
+    let list = [
+        gives(staff(), &[Right::List, Right::Write]),
+        gives(Who::Every, &[Right::Read, Right::Write]),
+        denies(the("bob"), &all()),
+    ];
+    let new = with_mode(&list, 0o706, true);
+    for right in [Right::Read, Right::Write, Right::List, Right::Add] {
+        assert!(!list_allows(&new, &of("sue", &["staff"]), right));
+        assert!(!list_allows(&new, &of("bob", &[]), Right::Add));
+        assert!(list_allows(&new, &of("carol", &[]), right));
+    }
+    // An owner who is of the staff keeps what is theirs.
+    let owned = [&list[..], &[gives(the("alice"), &all())]].concat();
+    let new = with_mode(&owned, 0o706, true);
+    assert_eq!(owner(&new), Some(&the("alice")));
+    for right in all() {
+        assert!(list_allows(&new, &of("alice", &["staff"]), right));
     }
 }
 

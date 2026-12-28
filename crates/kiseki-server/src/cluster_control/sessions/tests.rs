@@ -13,6 +13,8 @@ use kiseki_gateway::tenant_key_cache::{TenantKeyCache, TenantKeyFetcher, TenantK
 use parking_lot::Mutex;
 use tonic::Status;
 
+mod passes;
+
 use super::super::access_keys::tests::OTHER;
 use super::super::identities::tests::{provider_of, Signer, NOW};
 use super::super::rights::tests::{admin, TENANT};

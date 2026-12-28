@@ -116,6 +116,14 @@ mod nfs_lock;
 #[cfg(feature = "nfs")]
 mod nfs_opening;
 
+/// Who asks on a connection, and how it ends.
+#[cfg(feature = "nfs")]
+mod nfs_connection;
+
+/// ADR-059 D3: a client's own certificate says who it is.
+#[cfg(feature = "nfs")]
+pub mod nfs_pass;
+
 /// What an `NFSv4` server remembers of its clients.
 #[cfg(feature = "nfs")]
 mod nfs4_state;

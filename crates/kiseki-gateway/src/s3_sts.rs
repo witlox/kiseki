@@ -16,7 +16,7 @@ use kiseki_common::ids::OrgId;
 use kiseki_control::idp::session::LIFE_S;
 
 pub(crate) use crate::places::Source;
-use crate::places::{Places, OF_AN_ADDRESS};
+use crate::places::{Places, OF_AN_ADDRESS, OF_A_TENANT};
 use crate::s3_auth::parameters;
 use crate::s3_identity::{AccessKeys, GivenKey, NotGiven, PeerTenant};
 use crate::s3_list::iso_time;
@@ -25,9 +25,6 @@ use crate::s3_server::xml_text;
 /// The most that a request may be, and how long it may take to arrive.
 const MAX_BODY: usize = 16 * 1024;
 const BODY_WAIT: Duration = Duration::from_secs(5);
-
-/// How many requests for one tenant are looked at together, beside those of one address.
-const OF_A_TENANT: usize = 256;
 
 /// The exchange of one listener.
 pub(crate) struct Exchange {

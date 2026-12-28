@@ -169,9 +169,11 @@ sends plaintext over TLS, and the gateway encrypts before writing
   against the Cluster CA by default (I-PN7).
 - **RPC credentials.** The NFS stack's conformance target includes
   `AUTH_NONE` and `AUTH_SYS` (RFC 1057; ADR-023).
-- **AUTH_SYS trust.** `AUTH_SYS` trusts the UID the client asserts, so
-  it gives no real security against a host that can reach the listener.
-  NFS clients must be restricted to trusted networks.
+- **AUTH_SYS decides nothing.** The numbers in it are what the client says
+  of itself. A request has the identity that the client's certificate
+  shows, if it was made from a token
+  ([Who the client is](../guide/nfs-access.md#who-the-client-is)), and
+  none otherwise.
 - **Plaintext fallback (I-PN7).** It exists only when two independent
   opt-ins are both set. In that mode:
   - the layout TTL is halved;
@@ -185,7 +187,8 @@ sends plaintext over TLS, and the gateway encrypts before writing
 **Which tenant a request acts for (I-Auth5).** Every client-edge
 request is attributed to exactly one tenant, from its authenticated
 credential: the canonical SAN of the client's mTLS certificate (native
-gateway; NFS-over-TLS with `xprtsec=mtls`) or the SigV4 access key (S3).
+gateway; NFS-over-TLS with `xprtsec=mtls`), the pass in the certificate that an NFS client
+made itself, or the SigV4 access key (S3).
 A credential that maps to no tenant, or to more than one, is rejected.
 Kerberos (RPCSEC_GSS) is not a credential of the specification.
 
@@ -199,25 +202,25 @@ their tokens, beside the tenant's certificate: over gRPC as `authorization: Bear
 over framed TCP in a frame of its own (`show_token`). A token that does not hold is refused
 with "unauthenticated". A mount sends the one in its token file
 ([Who the mount is](../guide/fuse-mount.md#who-the-mount-is)). S3 takes the short-lived keys
-that are given for a token. NFS takes none yet.
+that are given for a token, and NFS a certificate that is made from one
+([Who the client is](../guide/nfs-access.md#who-the-client-is)).
 
 A provider changes its signing keys now and then. The tenant's admin takes the new ones with
 `kiseki-admin identity-provider sync`, or the cluster fetches them from hosts that its operator
 permits ([`KISEKI_IDP_FETCH_HOSTS`](../api/environment.md#identity-providers)). If a provider
 is away, the last good set counts.
 
-> **Warning — over NFS nobody is told apart inside a tenant.** Every operation asks for
+> **Warning — without a token nobody is told apart inside a tenant.** Every operation asks for
 > rights that the tenant's admin sets
-> ([`kiseki-admin rights`](../api/cli.md#rights)), but only a request on the native
-> API and over S3 can show who makes it, with a token or a short-lived key. Everywhere else, and
-> with an ordinary access key, whoever has any
+> ([`kiseki-admin rights`](../api/cli.md#rights)), but a request shows who makes it
+> only with a token, or with a short-lived key or a certificate that was made from one. With
+> an ordinary access key or a tenant's certificate alone, whoever has any
 > credential of a tenant (an access key, a certificate, or a network connection where a
 > surface has no TLS) has what the lists give `anyone`. Without a list a bucket is open to
 > nobody, except on a server of a single node and to the first tenant of a cluster for
-> development. The owner and mode that NFS and FUSE show are not stored and
-> not enforced. Identities are being built
+> development. A certificate for NFS is one identity for the whole machine; Kerberos, which
+> tells the users of a machine apart, is being built
 > ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-26-nobody-is-told-apart-inside-a-tenant.md)).
-> Until then, give people who must not see each other's data separate tenants.
 
 Optional second-stage authentication validates workload identity
 against the tenant admin's authorization, through the tenant's own IdP

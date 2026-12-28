@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/sessions.rs
 +++ b/crates/kiseki-server/src/cluster_control/sessions.rs
-@@ -66,7 +66,7 @@
+@@ -94,7 +94,7 @@
          // After the last wait: it can run out during one.
          match session.counts(&providers, now()) {
-             Ok(()) => Ok((secret, Requester::identified(tenant, session.who))),
+             Ok(()) => Ok((session, with)),
 -            Err(Over::Expired) => Err(NoKey::Expired),
-+            Err(Over::Expired) => Ok((secret, Requester::identified(tenant, session.who))),
++            Err(Over::Expired) => Ok((session, with)),
              Err(Over::Ended) => Err(NoKey::Token),
          }
      }

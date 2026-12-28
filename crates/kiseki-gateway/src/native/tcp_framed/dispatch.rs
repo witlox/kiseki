@@ -232,6 +232,12 @@ pub async fn dispatch_verb(
             req_meta,
             |req: np::GetTenantKeyStateRequest| server.get_tenant_key_state(principal, req)
         ),
+        // ---------------- NFS ----------------
+        "get_nfs_pass" => {
+            unary_verb!("get_nfs_pass", req_meta, |req: np::GetNfsPassRequest| {
+                server.get_nfs_pass(principal, req)
+            })
+        }
         // ---------------- Topology ----------------
         "get_topology" => unary_verb!("get_topology", req_meta, |req: np::GetTopologyRequest| {
             server.get_topology(principal, req)

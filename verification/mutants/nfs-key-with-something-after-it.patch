@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/nfs_pass.rs
++++ b/crates/kiseki-transport/src/nfs_pass.rs
+@@ -51,7 +51,7 @@
+ #[must_use]
+ pub fn public_key_hash(public: &[u8]) -> Option<[u8; 32]> {
+     let (rest, _) = x509_parser::x509::SubjectPublicKeyInfo::from_der(public).ok()?;
+-    let alone = rest.is_empty() && public.len() <= MAX_KEY;
++    let alone = public.len() <= MAX_KEY;
+     alone.then(|| key_hash(public))
+ }
+ 

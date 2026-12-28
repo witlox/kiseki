@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/nfs_certificate.rs
++++ b/crates/kiseki-client/src/nfs_certificate.rs
+@@ -128,7 +128,7 @@
+         if now.public_key_raw() != key.public_key_raw() {
+             return Err("the key was replaced just now".into());
+         }
+-        place(&self.dir, CERTIFICATE, 0o644, pem.as_bytes(), Over::Old)
++        place(&self.dir, CERTIFICATE, 0o600, pem.as_bytes(), Over::Old)
+             .map_err(|e| e.to_string())?;
+         Ok(Written { who, from, until })
+     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/nfs_certificate.rs
++++ b/crates/kiseki-client/src/nfs_certificate.rs
+@@ -142,7 +142,7 @@
+             placed => return placed.map_err(|e| e.to_string()),
+         }
+         let is = read(&file).map_err(|e| about(&file, &e).to_string())?;
+-        if is == line {
++        if is == line || !is.is_empty() {
+             return Ok(());
+         }
+         Err(format!(

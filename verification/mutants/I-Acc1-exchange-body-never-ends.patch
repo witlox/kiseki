@@ -8,5 +8,5 @@ diff --git a/crates/kiseki-gateway/src/s3_sts.rs b/crates/kiseki-gateway/src/s3_
 -const BODY_WAIT: Duration = Duration::from_secs(5);
 +const BODY_WAIT: Duration = Duration::from_secs(500_000_000);
  
- /// How many requests for one tenant are looked at together, beside those of one address.
- const OF_A_TENANT: usize = 256;
+ /// The exchange of one listener.
+ pub(crate) struct Exchange {

@@ -105,6 +105,18 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        #[cfg(feature = "native")]
+        "nfs-certificate" => {
+            // What a renewal finds wrong with the token's file.
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(std::io::stderr)
+                .init();
+            if let Err(why) = nfs_certificate(&args[2..]) {
+                eprintln!("Error: {why}");
+                std::process::exit(1);
+            }
+        }
         "stage" => handle_stage(&args[2..]),
         "cache" => handle_cache(&args[2..]),
         "whoami" => handle_whoami(&args[2..]),
@@ -135,6 +147,7 @@ USAGE:
 COMMANDS:
     mount       Mount a Kiseki filesystem via FUSE
     rights      Show or change who may do what with a file or a directory
+    nfs-certificate  Make the certificate with which this machine says over NFS who it is
     stage       Dataset staging (pre-fetch, status, release)
     cache       Cache management (stats, wipe)
     whoami      Show authenticated tenant identity (scrapes /cluster/info)
@@ -182,6 +195,12 @@ RIGHTS (without a mount; --endpoint, --ca, --cert, --key, --token-file and
                                  somebody has closed since is opened by that
     rights owner PATH identity:ISSUER#SUBJECT
     rights group PATH group:ISSUER#NAME
+
+NFS-CERTIFICATE (--endpoint, --ca, --cert, --key and --token-file as for a mount):
+    --out <directory>    Where nfs.key and nfs.crt go. The key is made once and stays
+    --seconds <n>        For how long the certificate counts, 900 to 43200, and never
+                         longer than the token (default: 3600)
+    --renew              Go on, and make a new one when a third of the time is left
 
 STAGE OPTIONS:
     --dataset <path>     Stage a dataset (pre-fetch chunks into L2 cache)
@@ -269,20 +288,125 @@ async fn connected(
     Ok(gw)
 }
 
+/// The cluster, and with what a command connects to it.
+#[cfg(feature = "native")]
+struct Cluster {
+    endpoint: Option<String>,
+    ca: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    token: Option<PathBuf>,
+}
+
+#[cfg(feature = "native")]
+impl Cluster {
+    fn of_the_environment() -> Self {
+        let file = |name| std::env::var_os(name).map(PathBuf::from);
+        Self {
+            endpoint: None,
+            ca: file("KISEKI_CA_PATH"),
+            cert: file("KISEKI_CERT_PATH"),
+            key: file("KISEKI_KEY_PATH"),
+            token: file("KISEKI_TOKEN_FILE"),
+        }
+    }
+
+    /// Whether `option` is one of these.
+    fn takes(&mut self, option: &str, value: &str) -> bool {
+        match option {
+            "--endpoint" => self.endpoint = Some(value.into()),
+            "--ca" => self.ca = Some(value.into()),
+            "--cert" => self.cert = Some(value.into()),
+            "--key" => self.key = Some(value.into()),
+            "--token-file" => self.token = Some(value.into()),
+            _ => return false,
+        }
+        true
+    }
+
+    /// One connection, and the tenant that it is of.
+    async fn connected(self) -> Result<(NativeRemoteGateway, OrgId), String> {
+        let endpoint = self
+            .endpoint
+            .ok_or("--endpoint kiseki://HOST:PORT is missing")?;
+        let addr = endpoint.strip_prefix("kiseki://");
+        let addr = addr.ok_or("--endpoint takes kiseki://HOST:PORT")?;
+        let without = OrgId(uuid::Uuid::from_u128(1));
+        let (tls, tenant) = tls_and_tenant(self.ca, self.cert, self.key, without)?;
+        if self.token.is_some() && tls.is_none() {
+            return Err("--token-file needs TLS: whoever sees a token can use it".into());
+        }
+        let tokens = match self.token {
+            Some(file) => {
+                let opened = TokenFile::open(file).await;
+                Some(opened.map_err(|e| format!("--token-file: {e}"))?)
+            }
+            None => None,
+        };
+        let addr = addr.trim_end_matches('/').to_owned();
+        let server = connected(addr, tls, tenant, 1, tokens).await;
+        let server = server.map_err(|e| format!("{endpoint}: {e}"))?;
+        Ok((server, tenant))
+    }
+}
+
+/// `kiseki-client nfs-certificate`. With `--renew` it comes back only with an error.
+#[cfg(feature = "native")]
+fn nfs_certificate(args: &[String]) -> Result<(), String> {
+    use kiseki_client::nfs_certificate::{NfsCertificate, OfTenant, Written, CERTIFICATE, KEY};
+    let mut cluster = Cluster::of_the_environment();
+    let (mut dir, mut seconds, mut renew) = (None, None, false);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--renew" {
+            renew = true;
+            continue;
+        }
+        let value = args.next().ok_or_else(|| format!("{arg} takes a value"))?;
+        match arg.as_str() {
+            "--out" => dir = Some(PathBuf::from(value)),
+            "--seconds" => {
+                let number = value.parse::<u64>();
+                seconds = Some(number.map_err(|_| "--seconds takes a number")?);
+            }
+            _ if cluster.takes(arg, value) => {}
+            _ => return Err(format!("unknown option {arg}")),
+        }
+    }
+    let dir = dir.ok_or("--out DIRECTORY is missing")?;
+    if cluster.token.is_none() {
+        return Err("--token-file is missing: the certificate is for whom a token names".into());
+    }
+    let told = |new: &Written| {
+        let minutes = new.life().as_secs() / 60;
+        println!("a certificate for {}, for {minutes} minutes", new.who);
+    };
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let (server, tenant) = cluster.connected().await?;
+        let (key, certificate) = (dir.join(KEY), dir.join(CERTIFICATE));
+        let made = NfsCertificate::in_directory(OfTenant(server, tenant), dir, seconds);
+        let made = made.map_err(|e| e.to_string())?;
+        let first = made.renew().await?;
+        told(&first);
+        println!("{}\n{}", certificate.display(), key.display());
+        if renew {
+            let again = |new: Result<&Written, &str>| match new {
+                Ok(new) => told(new),
+                Err(why) => eprintln!("no new certificate, trying again: {why}"),
+            };
+            made.keep(first, again).await;
+        }
+        Ok(())
+    })
+}
+
 /// `kiseki-client rights`: what it has to say.
 #[cfg(feature = "native")]
 fn rights(args: &[String]) -> Result<String, String> {
     use kiseki_client::file_rights::{FileRights, Step};
-    let file = |name| std::env::var_os(name).map(PathBuf::from);
-    let mut endpoint = None;
+    let mut cluster = Cluster::of_the_environment();
     let mut bucket = "default".to_owned();
-    let [mut ca, mut cert, mut key, mut token] = [
-        "KISEKI_CA_PATH",
-        "KISEKI_CERT_PATH",
-        "KISEKI_KEY_PATH",
-        "KISEKI_TOKEN_FILE",
-    ]
-    .map(file);
     let mut words = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -290,14 +414,10 @@ fn rights(args: &[String]) -> Result<String, String> {
             words.push(arg.as_str());
             continue;
         }
-        let value = args.next().ok_or_else(|| format!("{arg} takes a value"));
+        let value = args.next().ok_or_else(|| format!("{arg} takes a value"))?;
         match arg.as_str() {
-            "--endpoint" => endpoint = Some(value?),
-            "--namespace" => bucket.clone_from(value?),
-            "--ca" => ca = Some(value?.into()),
-            "--cert" => cert = Some(value?.into()),
-            "--key" => key = Some(value?.into()),
-            "--token-file" => token = Some(value?.into()),
+            "--namespace" => bucket.clone_from(value),
+            _ if cluster.takes(arg, value) => {}
             _ => return Err(format!("unknown option {arg}")),
         }
     }
@@ -316,29 +436,13 @@ fn rights(args: &[String]) -> Result<String, String> {
         ["group", path, who] => (Step::Group(who.into()), path),
         _ => return Err("takes show, set, apply, owner or group; see kiseki-client help".into()),
     };
-    let endpoint = endpoint.ok_or("--endpoint kiseki://HOST:PORT is missing")?;
-    let addr = endpoint.strip_prefix("kiseki://");
-    let addr = addr.ok_or("--endpoint takes kiseki://HOST:PORT")?;
-    let (tls, tenant) = tls_and_tenant(ca, cert, key, OrgId(uuid::Uuid::from_u128(1)))?;
-    if token.is_some() && tls.is_none() {
-        return Err("--token-file needs TLS: whoever sees a token can use it".into());
-    }
     let namespace = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_DNS,
         bucket.as_bytes(),
     ));
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     runtime.block_on(async {
-        let tokens = match token {
-            Some(file) => {
-                let opened = TokenFile::open(file).await;
-                Some(opened.map_err(|e| format!("--token-file: {e}"))?)
-            }
-            None => None,
-        };
-        let addr = addr.trim_end_matches('/').to_owned();
-        let server = connected(addr, tls, tenant, 1, tokens).await;
-        let server = server.map_err(|e| format!("{endpoint}: {e}"))?;
+        let (server, tenant) = cluster.connected().await?;
         FileRights::new(server, tenant, namespace)
             .run(&step, path)
             .await

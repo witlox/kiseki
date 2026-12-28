@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -261,7 +261,7 @@
+                 }
+             };
+             let write = write_rm_message_async(&mut self.stream, &answer);
+-            in_time(write).await?;
++            write.await?;
+         }
+     }
+ 

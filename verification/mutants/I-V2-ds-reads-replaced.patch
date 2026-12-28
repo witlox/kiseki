@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
 --- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
 +++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
-@@ -556,7 +556,7 @@
-         // will say who asks once NFS can show an identity (D3).
-         let who = asked_by(fh.tenant_id);
-         let name = ctx.gateway.current_name(&who, fh.namespace_id, id, posix);
+@@ -482,7 +482,7 @@
+         // The handle says what it is for, not who may: that the connection says
+         // (ADR-059 D6).
+         let name = ctx.gateway.current_name(who, fh.namespace_id, id, posix);
 -        if name.await?.is_none() {
-+        if name.await?.is_none() && false {
++        if name.await?.is_none() && ctx.stripe_size_bytes == 0 {
              return Err(GatewayError::NotFound("replaced or removed".into()));
          }
          let req = ReadRequest {

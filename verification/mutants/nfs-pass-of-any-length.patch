@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/passes.rs b/crates/kiseki-server/src/cluster_control/passes.rs
+index a644f26c..1cb37d6a 100644
+--- a/crates/kiseki-server/src/cluster_control/passes.rs
++++ b/crates/kiseki-server/src/cluster_control/passes.rs
+@@ -55,7 +55,7 @@ impl S3Keys {
+         let what = postcard::to_allocvec(&pass).map_err(|_| NotGiven::Unavailable)?;
+         let text = keys.seal_pass(tenant, &what);
+         let text = text.map_err(|_| NotGiven::Unavailable)?;
+-        if text.len() > MAX_TOKEN {
++        if text.len() > MAX_TOKEN * 1000 {
+             return Err(NotGiven::TooLong);
+         }
+         let session = pass.session;

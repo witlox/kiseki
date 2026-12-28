@@ -161,11 +161,12 @@ impl TlsConfig {
         Self::server_config_for(ca_pem, cert_pem, key_pem, crl_pem, ClientCheck::Role(role))
     }
 
-    /// As [`Self::server_config_with_crl`], for a surface that serves every
-    /// request as the `bootstrap` tenant (S3, NFS): a client certificate
-    /// naming any other tenant fails the handshake (I-T1; see
-    /// [`crate::roles::single_tenant_surface_admits`]).
-    pub fn server_config_for_single_tenant_surface(
+    /// For the NFS listeners, which serve the `bootstrap` tenant only: a client
+    /// certificate is verified as in [`Self::server_config_with_crl`], and one that
+    /// names any other tenant fails the handshake (I-T1; see
+    /// [`crate::roles::single_tenant_surface_admits`]). One with a pass needs nobody's
+    /// signature ([`crate::nfs_pass`]): the listener judges the pass.
+    pub fn server_config_for_nfs(
         ca_pem: &[u8],
         cert_pem: &[u8],
         key_pem: &[u8],
@@ -275,7 +276,8 @@ impl TlsConfig {
                 Arc::new(crate::roles::RoleClientVerifier::new(client_verifier, role))
             }
             ClientCheck::BootstrapTenant(t) => {
-                Arc::new(crate::roles::TenantClientVerifier::new(client_verifier, t))
+                let others = crate::roles::TenantClientVerifier::new(client_verifier, t);
+                Arc::new(crate::nfs_pass::NfsClientVerifier::new(Arc::new(others)))
             }
             ClientCheck::AnyTenantIfPresent => {
                 Arc::new(crate::roles::TenantClientVerifier::every(client_verifier))

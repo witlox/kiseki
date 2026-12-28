@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/nfs_certificate.rs b/crates/kiseki-client/src/nfs_certificate.rs
+index 1afa2f6f..7a5ffa69 100644
+--- a/crates/kiseki-client/src/nfs_certificate.rs
++++ b/crates/kiseki-client/src/nfs_certificate.rs
+@@ -78,7 +78,7 @@ impl Written {
+     /// A third of its time is left, or less; or the clock says that it is not made yet.
+     fn is_old(&self, now: SystemTime) -> bool {
+         let left = self.until.duration_since(now).unwrap_or_default();
+-        left <= self.life() / 3 || now < self.from
++        left <= self.life() / 30 || now < self.from
+     }
+ }
+ 

@@ -13,17 +13,9 @@
 // `.await`s without churning the whole match.
 #![allow(clippy::unused_async)]
 
-use std::io;
-use std::sync::Arc;
-
 use crate::nfs_ops::{CreateHow, FileHandle, NfsContext, NOBODY};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::GatewayOps;
-
-/// NFS3 program number.
-const NFS3_PROGRAM: u32 = 100003;
-/// NFS3 version.
-const NFS3_VERSION: u32 = 3;
 
 /// NFS3 procedure numbers (RFC 1813 section 3.3).
 mod proc {
@@ -93,43 +85,6 @@ pub async fn handle_nfs3_first_message<G: GatewayOps>(
     // Skip past the RPC header (already decoded by caller).
     let _ = RpcCallHeader::decode(&mut reader);
     dispatch_nfs3(header, &mut reader, ctx).await
-}
-
-/// Handle one NFS3 connection (after the first message). Async-native
-/// — uses tokio I/O on the stream and `.await`s gateway calls in the
-/// dispatch path. The previous design spawned an OS thread per
-/// connection and `block_on`ed each gateway call, which capped NFS
-/// PUT at ~6 k op/s under c=16 (per-request block_on coordination).
-pub async fn handle_nfs3_connection<G: GatewayOps, S>(
-    mut stream: S,
-    ctx: Arc<NfsContext<G>>,
-) -> io::Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    loop {
-        let msg = match crate::nfs_opening::read_call(&mut stream).await {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e),
-        };
-
-        let mut reader = XdrReader::new(&msg);
-        let header = RpcCallHeader::decode(&mut reader)?;
-
-        if header.program != NFS3_PROGRAM || header.version != NFS3_VERSION {
-            // Program/version mismatch — reply with PROG_MISMATCH.
-            let mut w = XdrWriter::new();
-            encode_reply_accepted(&mut w, header.xid, 2); // PROG_MISMATCH
-            w.write_u32(NFS3_VERSION); // low
-            w.write_u32(NFS3_VERSION); // high
-            crate::nfs_xdr::write_rm_message_async(&mut stream, &w.into_bytes()).await?;
-            continue;
-        }
-
-        let reply = dispatch_nfs3(&header, &mut reader, &ctx).await;
-        crate::nfs_xdr::write_rm_message_async(&mut stream, &reply).await?;
-    }
 }
 
 /// The status of an operation on a name: only a gateway that says there
@@ -300,6 +255,22 @@ const fn floor_refusal_attrs(procedure: u32) -> Option<usize> {
     }
 }
 
+/// The answer to a call that this node cannot judge now: the client asks again.
+pub(crate) fn later(header: &RpcCallHeader) -> Vec<u8> {
+    let mut w = XdrWriter::new();
+    let absent = match header.procedure {
+        proc::FSSTAT | proc::FSINFO | proc::PATHCONF => Some(1),
+        proc::COMMIT | proc::MKNOD => Some(2),
+        procedure => floor_refusal_attrs(procedure),
+    };
+    let Some(absent) = absent else {
+        encode_reply_accepted(&mut w, header.xid, 3); // PROC_UNAVAIL
+        return w.into_bytes();
+    };
+    encode_reply_accepted(&mut w, header.xid, 0);
+    failed(w, status::NFS3ERR_JUKEBOX, absent)
+}
+
 async fn dispatch_nfs3<G: GatewayOps>(
     header: &RpcCallHeader,
     reader: &mut XdrReader<'_>,
@@ -394,7 +365,7 @@ async fn reply_getattr<G: GatewayOps>(
     match ctx.getattr(&fh).await {
         Ok(attrs) => {
             w.write_u32(status::NFS3_OK);
-            write_fattr3(&mut w, &attrs);
+            write_fattr3(&mut w, ctx, &attrs);
         }
         Err(e) => {
             w.write_u32(open_failure(&e));
@@ -599,7 +570,7 @@ async fn reply_create<G: GatewayOps>(
             w.write_u32(status::NFS3_OK);
             w.write_bool(true);
             w.write_opaque(&new_fh);
-            write_post_op(&mut w, attrs.ok().as_ref());
+            write_post_op(&mut w, ctx, attrs.ok().as_ref());
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
@@ -812,7 +783,7 @@ async fn reply_setattr<G: GatewayOps>(
     if asked.uid.is_some() || asked.gid.is_some() {
         let same = |asked: Option<u32>, now| asked.is_none_or(|n| n == now && n != NOBODY);
         let status = match ctx.getattr(&fh).await {
-            Ok(now) if same(asked.uid, now.uid) && same(asked.gid, now.gid) => None,
+            Ok(now) if same(asked.uid, ctx.uid_of(&now)) && same(asked.gid, now.gid) => None,
             Ok(_) => Some(status::NFS3ERR_PERM),
             Err(e) => Some(write_failure(&e)),
         };
@@ -966,7 +937,7 @@ async fn reply_mkdir<G: GatewayOps>(
             // post_op_fh3: handle follows = true + handle
             w.write_bool(true);
             w.write_opaque(&new_fh);
-            write_post_op(&mut w, Some(&attrs));
+            write_post_op(&mut w, ctx, Some(&attrs));
             // dir wcc
             w.write_bool(false); // pre
             w.write_bool(false); // post
@@ -1007,7 +978,7 @@ async fn reply_symlink<G: GatewayOps>(
             w.write_u32(status::NFS3_OK);
             w.write_bool(true);
             w.write_opaque(&new_fh);
-            write_post_op(&mut w, Some(&attrs));
+            write_post_op(&mut w, ctx, Some(&attrs));
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
@@ -1164,21 +1135,29 @@ async fn reply_pathconf<G: GatewayOps>(
         change: 1,
         ..crate::nfs_ops::directory_attrs(&ctx.handles.root_handle())
     });
-    write_fattr3(&mut w, &attrs);
+    write_fattr3(&mut w, ctx, &attrs);
 
     write_pathconf_limits(&mut w);
     w.into_bytes()
 }
 
 /// `post_op_attr`.
-fn write_post_op(w: &mut XdrWriter, attrs: Option<&crate::nfs_ops::NfsAttrs>) {
+fn write_post_op<G: GatewayOps>(
+    w: &mut XdrWriter,
+    ctx: &NfsContext<G>,
+    attrs: Option<&crate::nfs_ops::NfsAttrs>,
+) {
     w.write_bool(attrs.is_some());
     if let Some(attrs) = attrs {
-        write_fattr3(w, attrs);
+        write_fattr3(w, ctx, attrs);
     }
 }
 
-fn write_fattr3(w: &mut XdrWriter, attrs: &crate::nfs_ops::NfsAttrs) {
+fn write_fattr3<G: GatewayOps>(
+    w: &mut XdrWriter,
+    ctx: &NfsContext<G>,
+    attrs: &crate::nfs_ops::NfsAttrs,
+) {
     w.write_u32(match attrs.file_type {
         crate::nfs_ops::FileType::Regular => 1,
         crate::nfs_ops::FileType::Directory => 2,
@@ -1188,7 +1167,7 @@ fn write_fattr3(w: &mut XdrWriter, attrs: &crate::nfs_ops::NfsAttrs) {
     });
     w.write_u32(attrs.mode);
     w.write_u32(attrs.nlink);
-    w.write_u32(attrs.uid);
+    w.write_u32(ctx.uid_of(attrs));
     w.write_u32(attrs.gid);
     w.write_u64(attrs.size);
     w.write_u64(attrs.size); // used
@@ -1300,8 +1279,8 @@ mod tests {
     fn make_header(procedure: u32) -> RpcCallHeader {
         RpcCallHeader {
             xid: 1,
-            program: NFS3_PROGRAM,
-            version: NFS3_VERSION,
+            program: 100_003,
+            version: 3,
             procedure,
         }
     }
@@ -1719,7 +1698,7 @@ mod tests {
         let header = RpcCallHeader {
             xid: 42,
             program: 999999,
-            version: NFS3_VERSION,
+            version: 3,
             procedure: proc::NULL,
         };
         let body = Vec::new();

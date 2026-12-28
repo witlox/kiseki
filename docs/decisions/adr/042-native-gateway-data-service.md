@@ -118,6 +118,8 @@ The Rust types are the source of truth. `kiseki-proto` keeps a `.proto` file tha
 - **Every request meets the POSIX read floor first** (I-V3), after the tenant's ownership of the namespace was checked (I-T1). Another tenant's namespace is answered as one that does not exist, after the same waiting.
 - **Streams are not built.** One `read` returns at most 64 MiB.
 
+**A pass for NFS, amendment of 2026-12-28 (ADR-059 D3).** `GetNfsPass` takes a public key and answers with a pass for it, which a client puts into its own certificate to mount over NFS as the identity of its token. It needs a token beside the tenant's certificate, and is the only verb that serves another protocol: the token goes to the native API already, and NFS has no place for one.
+
 ### §1.2 Control envelope (every mutating call)
 
 ```rust

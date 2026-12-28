@@ -111,6 +111,18 @@ pub enum NoIdentity {
     Unavailable,
 }
 
+/// Why somebody whose token was shown gets no key and no pass for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotGiven {
+    /// The token does not hold, or there is no such tenant or provider. Which of them is
+    /// told to nobody: this is a door for everybody.
+    Refused,
+    /// The token holds, and with its groups what it is traded for would be too long.
+    TooLong,
+    /// This node can't tell now, or can't record it.
+    Unavailable,
+}
+
 /// Who it is, for an audit log that the operator reads too: sealed under the tenant's key
 /// (`I-Acc8`).
 ///

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -308,7 +308,7 @@
+             tokio::select! {
+                 biased;
+                 read = read => read?,
+-                () = tokio::time::sleep(JUDGE_AGAIN) => return Ok(Next::Quiet),
++                () = tokio::time::sleep(JUDGE_AGAIN * 1000) => return Ok(Next::Quiet),
+             }
+         } else if let Some((until_ms, quiet)) = self.ends_ms {
+             tokio::select! {

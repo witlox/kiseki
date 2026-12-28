@@ -176,6 +176,7 @@ impl Handles {
 pub struct NfsContext<G: GatewayOps> {
     shared: Arc<NfsShared<G>>,
     who: Requester,
+    own_uid: Option<u32>,
 }
 
 impl<G: GatewayOps> std::ops::Deref for NfsContext<G> {
@@ -314,6 +315,7 @@ impl<G: GatewayOps> NfsShared<G> {
         NfsContext {
             shared: Arc::clone(self),
             who,
+            own_uid: None,
         }
     }
 
@@ -451,6 +453,7 @@ impl<G: GatewayOps> NfsContext<G> {
         Self {
             shared: Arc::new(shared),
             who,
+            own_uid: None,
         }
     }
 
@@ -461,6 +464,19 @@ impl<G: GatewayOps> NfsContext<G> {
     #[must_use]
     pub fn asked_by(&self, who: Requester) -> Self {
         NfsShared::asked_by(&self.shared, who)
+    }
+
+    /// The same, for a client that calls whoever asks by this number.
+    #[must_use]
+    pub(crate) fn with_own_uid(mut self, uid: Option<u32>) -> Self {
+        self.own_uid = uid;
+        self
+    }
+
+    /// Whose a file is, to a client that knows people by its own numbers only.
+    pub(crate) fn uid_of(&self, attrs: &NfsAttrs) -> u32 {
+        let own = self.own_uid.filter(|_| self.belongs(attrs).0 == Some(true));
+        own.unwrap_or(attrs.uid)
     }
 
     /// What all who use these files have together.
@@ -1965,7 +1981,6 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// Whether it is whoever asks who owns it, and whether they are in its group.
     /// `None`: this server keeps no rights, or the list names nobody as that.
-    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn belongs(&self, attrs: &NfsAttrs) -> (Option<bool>, Option<bool>) {
         let Some(view) = &attrs.view else {
             return (None, None);

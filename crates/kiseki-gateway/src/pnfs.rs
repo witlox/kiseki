@@ -410,13 +410,19 @@ pub struct ResolvedNetAddress {
 /// per-device-info entry, lifetime = layout TTL).
 #[must_use]
 pub fn host_port_to_resolved_uaddr(host_port: &str) -> Option<ResolvedNetAddress> {
-    use std::net::{IpAddr, ToSocketAddrs};
+    resolved(host_port).map(|to| format_resolved(to.ip(), to.port()))
+}
+
+/// The address that a client is sent to for `host:port`.
+#[must_use]
+pub fn resolved(host_port: &str) -> Option<std::net::SocketAddr> {
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
     let (host, port) = parse_host_port(host_port)?;
 
     // Fast path: host is already an IP literal — no DNS needed.
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(format_resolved(ip, port));
+        return Some(SocketAddr::new(ip, port));
     }
 
     // DNS path: ask the resolver, take the first answer. Prefer
@@ -432,8 +438,7 @@ pub fn host_port_to_resolved_uaddr(host_port: &str) -> Option<ResolvedNetAddress
             _ => {}
         }
     }
-    let ip = v4.or(v6)?;
-    Some(format_resolved(ip, port))
+    Some(SocketAddr::new(v4.or(v6)?, port))
 }
 
 fn parse_host_port(host_port: &str) -> Option<(&str, u16)> {

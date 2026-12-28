@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/passes.rs b/crates/kiseki-server/src/cluster_control/passes.rs
+index a644f26c..a987a261 100644
+--- a/crates/kiseki-server/src/cluster_control/passes.rs
++++ b/crates/kiseki-server/src/cluster_control/passes.rs
+@@ -65,7 +65,7 @@ impl S3Keys {
+             provider: session.who.issuer.clone(),
+             signing_key: held.who.key.clone(),
+         };
+-        self.recorded(&action).await?;
++        let _ = self.recorded(&action).await;
+         Ok(GivenPass {
+             pass: text,
+             expires: session.expires,

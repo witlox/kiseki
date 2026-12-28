@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/passes.rs b/crates/kiseki-server/src/cluster_control/passes.rs
+index a644f26c..fa30f997 100644
+--- a/crates/kiseki-server/src/cluster_control/passes.rs
++++ b/crates/kiseki-server/src/cluster_control/passes.rs
+@@ -28,7 +28,7 @@ impl S3Keys {
+         }
+         let open = |keys: &TenantKeyMaterial| {
+             let pass: Pass = postcard::from_bytes(&keys.open_pass(&pass)?).ok()?;
+-            (pass.of == shown.key).then_some((pass.session, ()))
++            Some((pass.session, ()))
+         };
+         match self.that_counts(tenant, open, now).await {
+             Ok((session, ())) => {

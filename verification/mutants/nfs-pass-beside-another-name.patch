@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/nfs_pass.rs
++++ b/crates/kiseki-transport/src/nfs_pass.rs
+@@ -78,7 +78,7 @@
+         return (!passes.is_empty()).then_some(Err("it has more than one pass"));
+     };
+     let mut offices = cert.subject().iter_organizational_unit();
+-    if others || offices.any(|ou| ou.as_str().map_or(true, |ou| OFFICES.contains(&ou))) {
++    if offices.any(|ou| ou.as_str().map_or(true, |ou| OFFICES.contains(&ou))) {
+         return Some(Err("it has a pass and another name or role"));
+     }
+     let Some(pass) = pass.strip_prefix(NFS_PASS) else {

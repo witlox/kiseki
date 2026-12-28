@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/nfs_certificate.rs b/crates/kiseki-client/src/nfs_certificate.rs
+index 1afa2f6f..14271ab8 100644
+--- a/crates/kiseki-client/src/nfs_certificate.rs
++++ b/crates/kiseki-client/src/nfs_certificate.rs
+@@ -231,7 +231,7 @@ fn place(dir: &Path, name: &str, mode: u32, what: &[u8], over: Over) -> std::io:
+         to.sync_all()?;
+         match over {
+             Over::Old => std::fs::rename(&new, &file)?,
+-            Over::Nothing => std::fs::hard_link(&new, &file)?,
++            Over::Nothing => std::fs::rename(&new, &file)?,
+         }
+         std::fs::File::open(dir)?.sync_all()
+     };

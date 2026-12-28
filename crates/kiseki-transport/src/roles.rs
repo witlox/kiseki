@@ -306,6 +306,21 @@ pub fn valid_until_ms(cert_der: &[u8]) -> Option<u64> {
     seconds.checked_mul(1000)
 }
 
+/// Whether a certificate has `address` among its names. `None`: it cannot be read.
+#[must_use]
+pub fn names_address(cert_der: &[u8], address: std::net::IpAddr) -> Option<bool> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    let octets = match address {
+        std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+        std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    Some(cert.extensions().iter().any(|e| {
+        matches!(e.parsed_extension(), ParsedExtension::SubjectAlternativeName(san)
+            if san.general_names.iter().any(|n|
+                matches!(n, GeneralName::IPAddress(named) if *named == octets)))
+    }))
+}
+
 /// The tenant whose admin a certificate is (D26a-ii): [`tenant_identity`]
 /// names a tenant and the subject carries `OU=tenant-admin` (exact
 /// match) and a name (CN), by which this admin is told from another. `None` for a
@@ -611,6 +626,20 @@ mod tests {
         }
         let key = rcgen::KeyPair::generate().unwrap();
         params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    /// ADR-059 D3: Linux checks a data server by its address.
+    #[test]
+    fn a_certificate_says_for_which_addresses_it_is() {
+        let names = ["node-1".to_owned(), "10.0.0.7".into(), "::1".into()];
+        let params = rcgen::CertificateParams::new(names).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let is_for = |ip: &str| names_address(cert.der(), ip.parse().unwrap());
+        assert_eq!(is_for("10.0.0.7"), Some(true));
+        assert_eq!(is_for("::1"), Some(true));
+        assert_eq!(is_for("10.0.0.8"), Some(false));
+        assert_eq!(names_address(b"none", [10, 0, 0, 7].into()), None);
     }
 
     /// ADR-025: only a certificate whose subject carries OU=admin is a

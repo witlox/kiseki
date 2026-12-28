@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -271,7 +271,7 @@
+             Shown::Nothing => return By::Somebody(Requester::unidentified(tenant)),
+             Shown::Certificate { until_ms } => (Requester::unidentified(tenant), *until_ms),
+             Shown::Pass(pass) => match self.passes.judge(tenant, pass).await {
+-                Ok((who, until)) if who.tenant() == tenant => (who, until.saturating_mul(1000)),
++                Ok((who, until)) if who.tenant() == tenant || until > 0 => (who, until.saturating_mul(1000)),
+                 Ok(_) | Err(NoPass::Over) => {
+                     return By::Over("its pass is over, or none that this cluster gave")
+                 }

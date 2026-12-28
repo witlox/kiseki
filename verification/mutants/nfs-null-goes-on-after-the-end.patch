@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -230,7 +230,7 @@
+             };
+             let reader = &mut XdrReader::new(&message);
+             let (header, flavor) = RpcCallHeader::decode_with_flavor(reader)?;
+-            if self.ends_ms.is_some_and(|(until, _)| until <= now_ms()) {
++            if self.ends_ms.is_some_and(|(until, _)| until == 0) {
+                 return self.refuse("its certificate is over").await;
+             }
+             let known = if flavor == AUTH_TLS {

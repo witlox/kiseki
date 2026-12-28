@@ -51,6 +51,8 @@ pub mod native;
 #[cfg(feature = "native")]
 pub mod native_remote;
 #[cfg(feature = "native")]
+pub mod nfs_certificate;
+#[cfg(feature = "native")]
 pub mod tls_files;
 #[cfg(feature = "native")]
 pub mod token_file;

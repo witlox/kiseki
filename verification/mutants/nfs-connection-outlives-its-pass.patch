@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -314,7 +314,7 @@
+             tokio::select! {
+                 biased;
+                 read = read => read?,
+-                () = until(quiet.unwrap_or(until_ms)) => return Ok(Next::End),
++                () = until(until_ms.max(quiet.unwrap_or(0))) => return Ok(Next::End),
+             }
+         } else {
+             read.await?

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -130,7 +130,7 @@
+             // The handshake lets nobody through without one.
+             let shown = shown.unwrap_or(Shown::Certificate { until_ms: 0 });
+             let mut connection = Connection::new(stream, shown, passes.as_ref());
+-            connection.unjudged = Some(place);
++            drop(place);
+             connection.refused = Some((&self.refused, peer));
+             connection.serve(files).await
+         } else {

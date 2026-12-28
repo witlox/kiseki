@@ -20574,3 +20574,73 @@ the answer to its end now, with a test of its own (`remote_nfs4.rs`).
 - `CLEAR_WAIT` and `HANDSHAKE_WAIT` have no test.
 - That a call is sent again while it is done, or on another connection, has only a test of the slot.
 - Operations of NFSv4 without a session are still taken.
+
+#### Step 8c: the pass, its verb and its check
+
+The native API gives a pass for a public key and a token (`GetNfsPass`), records that first, and keeps
+nothing. Both listeners of NFS take a certificate with a pass, and judge it before the first call and at each
+one. What makes a requester from it is one place, `nfs_connection.rs`, for the MDS and the data server.
+
+**Adversary review of 8c, 2026-12-28: 0 Critical, 1 High, 2 Medium, 6 Low.** No way was found to act as
+another identity or for another tenant. All are fixed:
+- *High.* Anybody gets through the handshake with a pass that they made up. While a node could not judge
+  passes, such a connection was kept, and 4 bytes on it took 16 MB: 100 connections took 1.6 GB. A
+  connection keeps its place among the 64 of its address until its pass has been judged once, only the first
+  2 KiB of a call are kept until then, and memory is taken as a call arrives.
+- *Medium.* A refused connection waits 5 s, and nothing limited how many did: 400 from one address. There
+  are 64 such places for an address; who finds none is ended at once.
+- *Medium.* 13 patches of older mutants no longer fitted.
+- *Low.* A call that was begun and not finished, a NULL, and a connection on which nothing was asked went on
+  after the pass was over. A refusal was not in the log. There was no test that a certificate without its key
+  is refused, none that an answer survives the end, and none with a real cluster (8d has one).
+
+#### Step 8d: the client's tool, the uid, the guide
+
+`kiseki-client nfs-certificate` makes the key and the certificate, and renews it. The design said that over
+NFSv3 the client's own files are shown with the uid of the connection's first call. Linux makes that one as
+root, so it is the first call that is not root's (ADR-059 D3, point 7, amended). A node whose certificate
+lacks the address that pNFS sends clients to says so when it starts.
+
+**Evidence, 2026-12-28.** The scenario "An NFS client is whom the token names that its certificate was made
+from (I-Acc1)" passes on three nodes with TLS: two people make a file each over NFSv4 with a certificate that
+the tool made; each reads their own at every node and is refused the other's; a machine of the tenant without
+an identity is refused both; every data server takes the certificate (a NULL there, the READ is in
+`nfs_passes.rs`); and after "end all sessions" no listener takes the old one within 60 s, and all take a new
+one. No Linux client and no `tlshd` was tried.
+
+**Adversary review of 8d and of the fixes of 8c, 2026-12-28: 0 Critical, 0 High, 3 Medium, 6 Low.** In the
+connections nothing above Low was found. Fixed, each with a test:
+- *Medium.* The tool took a key that another user had put into the directory, and made a certificate for it.
+  It takes only a key of the user it runs as.
+- *Medium.* A tool with `--renew` read the key once. Whoever replaced it had a certificate for the old one at
+  the next renewal, which `tlshd` cannot use. The key is read at each renewal.
+- *Medium.* The tool refused another identity's token only while it ran. After a new start the kernel's mount
+  would have gone on as somebody else, with what it had read. `nfs.who` keeps for whom the certificate is.
+- *Low.* Connections that make no TLS were in the log one by one; a step of the scenario took any error for a
+  refusal; the name of the tool's temporary file could be another program's; the guide did not say that the uid
+  over NFSv3 can change with a connection, nor where newer `tlshd` read their configuration.
+
+**Owed from step 8:** over NFSv3 the uid that is shown can change when a connection is made anew and differs
+between two of them (remember it for the identity and address); the tool needs a file system with hard links
+for its first key; no test of a data server that is asked by two identities, nor with another tenant's handle
+(both by reading: the handle's namespace is judged for who asks); while the keyserver is away each
+connection asks it by itself, as S3 does; `accept` that fails writes a line each time; the cost of judging a
+pass at each call is not measured.
+
+*Mutants, 2026-12-28.* The 79 patches of this part are killed: 61 are new, and 18 are older ones that were made
+anew because what they change had moved. Three survived at first. One test gave the connection's timer time to
+end it before the call was read, so it proved nothing of the call; it writes the call first now. The two that
+need a cluster, a node that knows no passes and a listener that takes any tenant's certificate, are killed by the
+scenario above: Alice cannot make her file. That a listener refuses another tenant's certificate has its own test
+(`roles.rs`, `a_single_tenant_surface_refuses_another_tenants_certificate`).
+
+#### Found beside it: a mode that shut the group out of a directory only the second time (I-Acc7)
+
+A property test of step 7 failed once in many runs, on a list that nobody had thought of. `chmod 706` of a
+directory denies the group what the others have. That denial came after the last entry that denies somebody
+something, and so after an entry that gave everybody `write`, which for a directory is to set its times and which
+no mode shows. The group kept that until the next `chmod`. No content and no name was open by it, as those
+rights are taken from what everybody has at once. The denial stands at the group's place now, or after the
+owner's if that comes later. Every property of the view was tried with 300,000 cases. Two mutants are killed. A
+second equal `chmod` can add the one entry that only names the group, and a third adds nothing; the test
+says that now.

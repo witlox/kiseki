@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1559,7 +1559,7 @@
+         let token = token.ok_or_else(|| {
+             Status::unauthenticated("a pass is for whom a token names, and there is none")
+         })?;
+-        if req.seconds.is_some_and(|asked| !LIFE_S.contains(&asked)) {
++        if req.seconds.is_some_and(|asked| asked == 0) {
+             let (least, most) = LIFE_S.into_inner();
+             let why = format!("seconds: a pass lives from {least} to {most} seconds");
+             return Err(Status::invalid_argument(why));

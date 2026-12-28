@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/sessions.rs b/crates/kiseki-server/src/cluster_control/sessions.rs
 --- a/crates/kiseki-server/src/cluster_control/sessions.rs
 +++ b/crates/kiseki-server/src/cluster_control/sessions.rs
-@@ -31,7 +31,7 @@
+@@ -47,7 +47,7 @@
          session: &str,
          now: impl Fn() -> u64,
      ) -> Result<FoundKey, NoKey> {
 -        let session = Some(session).filter(|text| text.len() <= MAX_TOKEN);
 +        let session = Some(session);
          let (token, tenant) = session.and_then(read_session).ok_or(NoKey::Token)?;
-         // Anybody can write a tenant's id: the keyserver is asked only for one that has
-         // providers, and the leader for one that has none here at most once a second.
+         let open = |keys: &TenantKeyMaterial| {
+             let (what, secret) = keys.open_session(&token)?;

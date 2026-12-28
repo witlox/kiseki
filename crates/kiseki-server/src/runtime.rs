@@ -689,15 +689,13 @@ fn listener_tls_for(
                 role,
             )
         }
-        ListenerCheck::BootstrapTenant(t) => {
-            kiseki_transport::TlsConfig::server_config_for_single_tenant_surface(
-                &ca_pem,
-                &cert_pem,
-                &key_pem,
-                crl_pem.as_deref(),
-                t,
-            )
-        }
+        ListenerCheck::BootstrapTenant(t) => kiseki_transport::TlsConfig::server_config_for_nfs(
+            &ca_pem,
+            &cert_pem,
+            &key_pem,
+            crl_pem.as_deref(),
+            t,
+        ),
         ListenerCheck::AnyTenantIfPresent => {
             kiseki_transport::TlsConfig::server_config_with_optional_tenant(
                 &ca_pem,
@@ -3421,13 +3419,24 @@ pub async fn run_main(
     // ticks the metric with the SigV4-resolved tenant label (S8).
     let s3_gw = kiseki_gateway::s3::S3Gateway::new(Arc::clone(&gw));
     let s3_peer_addrs = compute_s3_peer_addrs(&cfg.raft_peers, cfg.s3_addr);
+    // ADR-059 D3, D4: what is given for a token of a tenant's identity provider, and counts
+    // as long as that: a short-lived S3 key, or a pass for NFS. Both need TLS.
+    let sessions = match (&control_copy, &kept_rights) {
+        (Some(copy), Some(kept)) if cfg.tls.is_some() => {
+            let (copy, kept) = (Arc::clone(copy), Arc::clone(kept));
+            let (keys, audit) = (Arc::clone(&tenant_key_cache), Arc::clone(&namespace_audit));
+            let sessions =
+                crate::cluster_control::access_keys::S3Keys::new(copy, keys, kept, audit);
+            Some(Arc::new(sessions))
+        }
+        _ => None,
+    };
+    let passes: Arc<dyn kiseki_gateway::nfs_pass::Passes> = match &sessions {
+        Some(sessions) => Arc::clone(sessions) as _,
+        None => Arc::new(kiseki_gateway::nfs_pass::NoPasses),
+    };
     let s3_access = s3_access(cfg.tls.is_some(), bootstrap_tenant, || {
-        let copy = Arc::clone(control_copy.as_ref()?);
-        let tenant_keys = Arc::clone(&tenant_key_cache);
-        let kept = Arc::clone(kept_rights.as_ref()?);
-        let audit = Arc::clone(&namespace_audit);
-        let keys = crate::cluster_control::access_keys::S3Keys::new(copy, tenant_keys, kept, audit);
-        Some(Arc::new(keys) as _)
+        sessions.map(|sessions| sessions as _)
     });
     let s3_router = kiseki_gateway::s3_server::s3_router_with_peers(
         s3_gw,
@@ -3609,6 +3618,10 @@ pub async fn run_main(
         kiseki_gateway::nfs_security::NfsTransport::Tls => {
             single_tenant_listener_tls(cfg.tls.as_ref(), bootstrap_tenant)
                 .map_err(|e| format!("NFS listener: {e}"))?
+                .map(|config| kiseki_gateway::nfs_pass::NfsTls {
+                    config,
+                    passes: Arc::clone(&passes),
+                })
         }
         kiseki_gateway::nfs_security::NfsTransport::Plaintext => None,
     };
@@ -3817,6 +3830,7 @@ pub async fn run_main(
             );
             let ds_ctx = Arc::new(kiseki_gateway::pnfs_ds_server::DsContext {
                 gateway: Arc::clone(&gw),
+                tenant_id: bootstrap_tenant,
                 mac_key,
                 stripe_size_bytes: cfg.pnfs.stripe_size_bytes,
                 rt: tokio::runtime::Handle::current(),
@@ -3824,6 +3838,21 @@ pub async fn run_main(
                 mds_layout_manager: pnfs_layout_mgr.clone(),
             });
             let ds_tls_for_thread = nfs_tls.clone();
+            if let Some(files) = cfg.tls.as_ref().filter(|_| nfs_tls.is_some()) {
+                let pem = std::fs::read(&files.cert_path)?;
+                let nodes = compute_storage_ds_by_node(&cfg.ds_peers, &cfg.raft_peers, cfg.ds_addr);
+                let own = nodes.get(&cfg.node_id).cloned();
+                let own = own.unwrap_or_else(|| ds_addr.to_string());
+                // The name may have to be looked up.
+                tokio::task::spawn_blocking(move || {
+                    if let Some(why) = crate::ds_certificate::fault(&pem, &own) {
+                        tracing::warn!(
+                            why,
+                            "clients of pNFS over TLS cannot read directly from this node"
+                        );
+                    }
+                });
+            }
             tokio::spawn(async move {
                 kiseki_gateway::pnfs_ds_server::run_ds_server(
                     ds_addr,
@@ -4603,6 +4632,7 @@ pub async fn run_main(
         )
         // I-NG23: lease grants and releases are recorded.
         .with_audit(Arc::clone(&audit_for_ui))
+        .with_passes(passes)
         .with_stream_cap_rejected_counter(native_stream_cap_rejected)
         .with_tokens_refused_counter(native_tokens_refused)
         // I-NG19: the default policy counts unattributed writes. No tenant

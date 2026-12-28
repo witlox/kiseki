@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights/view.rs
++++ b/crates/kiseki-common/src/rights/view.rs
+@@ -273,7 +273,7 @@
+     let group_at = group_named.map(|at| at.max(after_denials(here.len())));
+     // What it is denied opens nothing, so that comes as early as the owner lets it: before
+     // what everybody has.
+-    let group_shut = group_named.max(owner_at.filter(|_| group.is_some()));
++    let group_shut = group_named;
+ 
+     let mut new = Vec::with_capacity(list.len() + 6);
+     let mut shut = Rights::default();

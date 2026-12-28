@@ -77,6 +77,11 @@ service GatewayDataService {
   // caches plaintext asks periodically and wipes on DESTROYED.
   rpc GetTenantKeyState(GetTenantKeyStateRequest) returns (GetTenantKeyStateResponse);
 
+  // ===== NFS (ADR-059 D3) =====
+  // A pass, by which a client's own certificate says over NFS who the caller is.
+  // Needs the tenant's certificate and a token of its identity provider.
+  rpc GetNfsPass(GetNfsPassRequest) returns (GetNfsPassResponse);
+
   // ===== Topology discovery (I-NG13, A-NG13) =====
   //
   // 304-equivalent on `known_topology_version == current` so polling
@@ -144,6 +149,30 @@ message GetTenantKeyStateResponse {
   // How long before this response was sent the keyserver was asked, in ms,
   // rounded up. The client counts from its own question less this.
   uint64 age_ms = 2;
+}
+
+// =====================================================================
+// NFS
+// =====================================================================
+
+message GetNfsPassRequest {
+  // Caller's tenant (validated against cert SAN per I-NG1).
+  kiseki.v1.OrgId tenant_id = 1;
+  // The public key of the certificate that the pass is to be in, as a DER
+  // SubjectPublicKeyInfo. The pass is of no use with another one.
+  bytes public_key = 2;
+  // For how long: 900 to 43200. Never longer than the token. Default 3600.
+  optional uint64 seconds = 3;
+}
+
+message GetNfsPassResponse {
+  // Goes into the certificate as the URI "kiseki:nfs:v1:<pass>", among its
+  // subject alternative names.
+  string pass = 1;
+  // It holds before this second (Unix time).
+  uint64 expires = 2;
+  // Whom it is for.
+  kiseki.v1.NamedByIssuer who = 3;
 }
 
 // =====================================================================
