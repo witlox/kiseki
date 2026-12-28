@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -237,7 +237,7 @@
+         if state.closed {
+             return Ok(None);
+         }
+-        let room = state.held + places <= self.room && !state.full.contains(&request.tenant);
++        let room = state.held + places <= self.room && state.full.is_empty();
+         if room {
+             state.held += places;
+         } else if need == Need::First {

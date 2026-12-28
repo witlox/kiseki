@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/merge.rs
++++ b/crates/kiseki-audit/src/operations/merge.rs
+@@ -159,7 +159,7 @@
+ /// # Errors
+ /// It is another, or damaged.
+ pub fn checked(head: Head, stored: &Stored, bytes: Vec<u8>) -> Result<Vec<Record>, NotTaken> {
+-    if hash(&bytes) != stored.hash {
++    if hash(&bytes) != stored.hash && bytes.is_empty() {
+         return Err(NotTaken(
+             "a segment of audit records is not the one that was stored".into(),
+         ));

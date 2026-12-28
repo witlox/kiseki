@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -239,7 +239,7 @@
+         }
+         let room = state.held + places <= self.room && !state.full.contains(&request.tenant);
+         if room {
+-            state.held += places;
++            state.held += places - places;
+         } else if need == Need::First {
+             return Err(Refused::NoRoom);
+         }

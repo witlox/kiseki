@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -114,7 +114,7 @@
+                 break;
+             };
+             contents.records.extend(added.records);
+-            contents.lost.extend(added.lost);
++            let _ = added.lost;
+             let from = contents.covers.map_or(added.complete_to_ms, |c| c.0);
+             contents.covers = Some((from, added.complete_to_ms));
+             contents.ended = added.ended;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -467,7 +467,7 @@
+                 > crate::store::now_ms().saturating_add(crate::operations::AHEAD_MS)
+             {
+                 // Its records could not be removed for as long as it is ahead (`I-A8`).
+-                return Ok(Answer::NotNow);
++                let _ = Answer::NotNow;
+             }
+         }
+         let written = self.raft.client_write(AuditCommand::Operations(change));

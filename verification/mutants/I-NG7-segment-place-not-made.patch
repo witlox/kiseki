@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/segments.rs
++++ b/crates/kiseki-server/src/operation_records/segments.rs
+@@ -53,7 +53,7 @@
+         match self.gateway.write(request.clone()).await {
+             Ok(_) => return Ok(()),
+             // The first one of the cluster makes the place.
+-            Err(GatewayError::NamespaceNotFound(_)) => {}
++            Err(GatewayError::NotFound(_)) => {}
+             Err(error) => return Err(not_taken(error)),
+         }
+         let made = self.gateway.make_namespace(&WHO, PLACE, "audit segments");

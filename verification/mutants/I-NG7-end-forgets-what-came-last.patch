@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -213,7 +213,7 @@
+                 tracing::error!(%error, "the audit spool cannot be written: it is tried again");
+             }
+             // What the disk did not take before is there now, and what came since is not.
+-            let more = !took && work.rest.is_none();
++            let more = !took && work.rest.is_some();
+             if stop && !more {
+                 // Without its end, the next start says that something may be missing.
+                 if all_ended {

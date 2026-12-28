@@ -77,6 +77,8 @@ pub fn admin_extra_routes() -> Router<UiState> {
             "/admin/topology/namespaces/{namespace_id}/read-staleness",
             post(api_set_namespace_read_staleness),
         )
+        // The routes above, and no other.
+        .route_layer(axum::middleware::from_fn(not_the_audit_segments))
         .route("/admin/topology/forwarding", get(api_topology_forwarding))
         .route(
             "/ui/fragment/topology-shards",
@@ -419,6 +421,32 @@ async fn list_of_new_namespace(
     }
 }
 
+/// The place of the audit log's segments is the cluster's: it makes it by itself, and an
+/// operator who could change it could make the records of operations unreadable (`I-NG7`).
+fn is_audit_segments(named: &str) -> bool {
+    namespace_uuid(named) == kiseki_common::ids::NamespaceId::AUDIT_SEGMENTS.0
+}
+
+async fn not_the_audit_segments(
+    named: axum::extract::RawPathParams,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    // As the routes see them, however they were escaped.
+    if named.iter().any(|(_, name)| is_audit_segments(name)) {
+        return no_such_change().into_response();
+    }
+    next.run(req).await
+}
+
+fn no_such_change() -> AdminReply {
+    let why = "this namespace is the cluster's own: it has the segments of the audit log";
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({ "error": why })),
+    )
+}
+
 /// `POST /admin/topology/namespaces` — create a namespace whose
 /// `NamespaceShardMap` already covers N shards at inception (#68,
 /// blocks #66 fix 2). The internal API `compute_shard_ranges` +
@@ -502,6 +530,9 @@ async fn api_create_sharded_namespace(
                 "error": "namespace_id is required",
             })),
         );
+    }
+    if is_audit_segments(namespace_id) {
+        return no_such_change();
     }
     // The control plane keeps it as a string, and every gateway asks for it
     // in this form, a bucket's name as the id S3 derives from it. In another,
@@ -4513,6 +4544,46 @@ mod tests {
     // --- D29a-ii: node lifecycle records are owed before the effect ------
 
     use kiseki_audit::testing::RefusingAudit;
+
+    /// The place of the audit log's segments cannot be made or changed by an operator, however
+    /// its id is written.
+    #[tokio::test]
+    async fn the_audit_segments_are_no_operators_namespace() {
+        use tower::ServiceExt as _;
+        let state = drain_state(Arc::new(RefusingAudit)).await;
+        let routes = admin_extra_routes().with_state(state);
+        let post = |path: String, body: String| {
+            let request = axum::http::Request::post(path)
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let routes = routes.clone();
+            async move { routes.oneshot(request).await.unwrap().status() }
+        };
+        let own = uuid::Uuid::max();
+        let other = uuid::Uuid::from_u128(7).to_string();
+        let spelled = [
+            own.to_string(),
+            own.simple().to_string(),
+            own.to_string().to_uppercase(),
+            own.to_string().replacen('f', "%66", 1),
+        ];
+        for what in ["size-band-pools", "tier-policy", "read-staleness"] {
+            let at = |id: &str| format!("/admin/topology/namespaces/{id}/{what}");
+            for id in &spelled {
+                let status = post(at(id), "{}".to_owned()).await;
+                assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{what} {id}");
+            }
+            let status = post(at(&other), "{}".to_owned()).await;
+            assert_ne!(status, axum::http::StatusCode::FORBIDDEN, "{what}");
+        }
+        let body = |id: &str| {
+            serde_json::json!({ "namespace_id": id, "tenant_id": own, "shards": 1 }).to_string()
+        };
+        for id in &spelled[..3] {
+            let status = post("/admin/topology/namespaces".to_owned(), body(id)).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{id}");
+        }
+    }
 
     /// A five-node view over a real single-node control-plane store.
     async fn drain_state(audit: AuditHandle) -> UiState {

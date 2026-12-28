@@ -16,6 +16,8 @@ pub enum AuditResponse {
     /// origin_seq)` was already applied: nothing appended. Last, so
     /// postcard indices stay put.
     Duplicate,
+    /// To [`AuditCommand::Operations`].
+    Operations(crate::operations::ledger::Answer),
 }
 
 impl std::fmt::Display for AuditResponse {
@@ -24,6 +26,7 @@ impl std::fmt::Display for AuditResponse {
             Self::Appended => write!(f, "Appended"),
             Self::Ok => write!(f, "Ok"),
             Self::Duplicate => write!(f, "Duplicate"),
+            Self::Operations(answer) => write!(f, "Operations({answer:?})"),
         }
     }
 }

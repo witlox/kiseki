@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -183,7 +183,6 @@
+             };
+             if stop {
+                 // Who waits for the group is refused, however long that takes to answer.
+-                self.telling.abort();
+             }
+             let all_ended = stop && self.recorder.close(self.pace.close).await;
+             let took = work.rest.is_none();

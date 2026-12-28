@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -290,7 +290,7 @@
+         }
+         self.unread = 0;
+         let gone = file.clone();
+-        off_thread(move || gone.remove()).await
++        off_thread(move || gone.read().map(drop)).await
+     }
+ 
+     /// Gives what the group knows then, if that is certain.

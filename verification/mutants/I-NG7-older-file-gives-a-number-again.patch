@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -214,7 +214,7 @@
+             Some(last) => Start {
+                 spool: last.spool,
+                 before: Some(last.incarnation),
+-                incarnation: now_ms.max(last.incarnation.saturating_add(1)),
++                incarnation: now_ms.max(last.incarnation),
+             },
+             // The clock, so that a node that lost its disk does not count from the
+             // beginning again.

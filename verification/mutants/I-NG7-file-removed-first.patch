@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -237,6 +237,8 @@
+     }
+ 
+     async fn attempt(&mut self, file: &Closed) -> Result<(), NotTaken> {
++        let early = file.clone();
++        off_thread(move || early.remove()).await?;
+         let id = file.id;
+         let known = self.position.take();
+         // At the first file of a start the group is asked what the one before lost.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -217,7 +217,7 @@
+             if stop && !more {
+                 // Without its end, the next start says that something may be missing.
+                 if all_ended {
+-                    self.end(work).await;
++    
+                 }
+                 return;
+             }

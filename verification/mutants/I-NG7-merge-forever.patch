@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/merge.rs
++++ b/crates/kiseki-audit/src/operations/merge.rs
+@@ -57,7 +57,7 @@
+     // The numbers go back if the node lost its disk and its clock was behind, and where a
+     // start began with what the one before had lost.
+     let in_order = row.windows(2).all(|p| p[0].sequences.1 < p[1].sequences.0);
+-    level < LEVEL_MAX
++    level < u8::MAX
+         && row.iter().all(|s| s.level == level)
+         && in_order
+         && row.iter().map(|s| s.records).sum::<u64>() <= RECORDS_MAX

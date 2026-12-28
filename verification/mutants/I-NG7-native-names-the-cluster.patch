@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -705,7 +705,7 @@
+     payload_tenant: &OrgId,
+ ) -> Result<(), Status> {
+     // Without a certificate a client names its tenant itself, and nobody is the cluster.
+-    if *payload_tenant == OrgId::CLUSTER {
++    if *payload_tenant == OrgId::CLUSTER && payload_tenant.0.is_nil() {
+         return Err(Status::permission_denied("not a tenant"));
+     }
+     let san = principal.cert_san_canonical();

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -314,7 +314,6 @@
+             self.objects.put(stored, bytes).await?;
+         }
+         if !(plan.told.segments.is_empty() && plan.told.left.is_empty()) {
+-            self.objects.settle().await?;
+         }
+         let position = Position {
+             last: Some(id),

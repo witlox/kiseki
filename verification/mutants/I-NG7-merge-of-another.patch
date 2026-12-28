@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/merge.rs
++++ b/crates/kiseki-audit/src/operations/merge.rs
+@@ -165,7 +165,7 @@
+         ));
+     }
+     let segment = Segment::decode(bytes.into()).map_err(|e| NotTaken(e.to_string()))?;
+-    if *segment.head() != head {
++    if segment.head().tenant != head.tenant {
+         return Err(NotTaken("a segment of another node or tenant".into()));
+     }
+     let records = segment.records(head.tenant);

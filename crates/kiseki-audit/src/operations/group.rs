@@ -1,0 +1,136 @@
+//! What a node asks of the audit group, as one question that can be sent to its leader.
+
+use std::future::Future;
+
+use kiseki_common::ids::{CompositionId, NodeId, OrgId};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::ledger::{Answer, Change};
+use super::merge::List;
+use super::ship::{Group, HandOver, NotTaken, Position, Start, Stored};
+use super::Record;
+
+/// A question. New ones come last: it is sent by position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ask {
+    /// Carry this out.
+    Change(Change),
+    /// [`Ledger::position`].
+    Position {
+        /// Of whom.
+        node: NodeId,
+        /// For a file of which start.
+        of: Start,
+    },
+    /// [`Ledger::mergeable`].
+    Mergeable {
+        /// Of whom.
+        node: NodeId,
+        /// But for the rows that begin with these.
+        without: Vec<CompositionId>,
+    },
+}
+
+impl Ask {
+    /// Whose spool or segments it is about. No node may ask about another's.
+    #[must_use]
+    pub const fn node(&self) -> NodeId {
+        match self {
+            Self::Change(Change::HandOver(file)) => file.node,
+            Self::Change(Change::Begun { node, .. } | Change::Merge { node, .. })
+            | Self::Position { node, .. }
+            | Self::Mergeable { node, .. } => *node,
+        }
+    }
+}
+
+/// The answer to an [`Ask`], each to the one of the same name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reply {
+    /// To [`Ask::Change`].
+    Change(Answer),
+    /// To [`Ask::Position`].
+    Position(Position),
+    /// To [`Ask::Mergeable`].
+    Mergeable(Vec<Vec<Stored>>),
+}
+
+/// The way to the group's leader, wherever it is.
+pub trait Link: Send + Sync + 'static {
+    /// Ask. An error says nothing about whether it was carried out, and everything may be
+    /// asked again.
+    fn ask(&self, ask: Ask) -> impl Future<Output = Result<Reply, NotTaken>> + Send;
+}
+
+/// The group at the other end of a [`Link`].
+#[derive(Clone, Debug)]
+pub struct Asked<L>(pub L);
+
+fn mixed_up() -> NotTaken {
+    NotTaken("the audit group answered another question".to_owned())
+}
+
+impl<L: Link> Group for Asked<L> {
+    async fn begun(
+        &self,
+        node: NodeId,
+        spool: Uuid,
+        records: Vec<Record>,
+    ) -> Result<Vec<OrgId>, NotTaken> {
+        let ask = Ask::Change(Change::Begun {
+            node,
+            spool,
+            records,
+        });
+        match self.0.ask(ask).await? {
+            Reply::Change(Answer::NotFor(tenants)) => Ok(tenants),
+            _ => Err(mixed_up()),
+        }
+    }
+
+    async fn position(&self, node: NodeId, of: Start) -> Result<Position, NotTaken> {
+        match self.0.ask(Ask::Position { node, of }).await? {
+            Reply::Position(position) => Ok(position),
+            _ => Err(mixed_up()),
+        }
+    }
+
+    async fn hand_over(&self, file: HandOver) -> Result<(), NotTaken> {
+        let ask = Ask::Change(Change::HandOver(file));
+        match self.0.ask(ask).await? {
+            Reply::Change(Answer::Done) => Ok(()),
+            Reply::Change(Answer::NotNow) => Err(NotTaken(
+                "it took another file of this node last, or this node's clock is ahead".to_owned(),
+            )),
+            _ => Err(mixed_up()),
+        }
+    }
+}
+
+impl<L: Link> List for Asked<L> {
+    async fn mergeable(
+        &self,
+        node: NodeId,
+        without: Vec<CompositionId>,
+    ) -> Result<Vec<Vec<Stored>>, NotTaken> {
+        match self.0.ask(Ask::Mergeable { node, without }).await? {
+            Reply::Mergeable(rows) => Ok(rows),
+            _ => Err(mixed_up()),
+        }
+    }
+
+    async fn merge(
+        &self,
+        node: NodeId,
+        from: Vec<CompositionId>,
+        into: Stored,
+    ) -> Result<bool, NotTaken> {
+        let ask = Ask::Change(Change::Merge { node, from, into });
+        match self.0.ask(ask).await? {
+            Reply::Change(Answer::Done) => Ok(true),
+            Reply::Change(Answer::NotNow) => Ok(false),
+            _ => Err(mixed_up()),
+        }
+    }
+}

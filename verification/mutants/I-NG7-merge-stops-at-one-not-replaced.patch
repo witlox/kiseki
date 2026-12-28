@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/merge.rs
++++ b/crates/kiseki-audit/src/operations/merge.rs
+@@ -103,7 +103,7 @@
+                     continue;
+                 }
+                 Ok(false) => {}
+-                Err(error) => first_error = first_error.or(Some(error)),
++                Err(error) => return Err(error),
+             }
+             left.push(first);
+         }

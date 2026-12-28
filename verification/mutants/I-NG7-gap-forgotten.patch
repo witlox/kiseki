@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -316,7 +316,7 @@
+         });
+         lost.from_ms = lost.from_ms.min(at_ms);
+         lost.to_ms = lost.to_ms.max(at_ms + 1);
+-        lost.count += 1;
++        lost.count += 0;
+     }
+ 
+     /// Everything that was begun or has ended, and was not taken yet. The records still take room in

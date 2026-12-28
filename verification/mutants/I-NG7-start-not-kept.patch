@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -224,7 +224,6 @@
+                 incarnation: now_ms,
+             },
+         };
+-        keep_start(dir, start)?;
+         let mut begins = now_ms;
+         for file in left.iter().rev() {
+             // The last one has no whole frame if the node crashed while it was made.

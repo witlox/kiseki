@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -303,7 +303,7 @@
+             return false;
+         };
+         let there = segments[at..].iter().map(|s| s.object).take(from.len());
+-        if !there.eq(from.iter().copied()) {
++        if there.count() != from.len() {
+             return false;
+         }
+         segments.splice(at..at + from.len(), [*into]);

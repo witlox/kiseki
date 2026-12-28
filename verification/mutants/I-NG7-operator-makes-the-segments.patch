@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -531,7 +531,7 @@
+             })),
+         );
+     }
+-    if is_audit_segments(namespace_id) {
++    if namespace_id.is_empty() {
+         return no_such_change();
+     }
+     // The control plane keeps it as a string, and every gateway asks for it

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -183,7 +183,7 @@
+     ) -> Arc<Self> {
+         Arc::new(Self {
+             state: Mutex::new(State {
+-                at_ms: not_before_ms,
++                at_ms: not_before_ms.min(0),
+                 sequences: HashMap::new(),
+                 pending: Vec::new(),
+                 lost: BTreeMap::new(),

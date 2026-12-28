@@ -84,7 +84,9 @@ LISTENERS = {
 }
 ELSEWHERE = ("crates/kiseki-client/", "crates/kiseki-acceptance/", "crates/kiseki-profile/")
 DEFINITION = "crates/kiseki-common/src/rights.rs"
-CONSTRUCTORS = {"unidentified", "identified", "tenant_admin"}
+CONSTRUCTORS = {"unidentified", "identified", "tenant_admin", "cluster"}
+# The server itself (I-NG7), whom no list judges. It keeps the audit log's segments.
+CLUSTER = "crates/kiseki-server/src/operation_records/segments.rs"
 # A path to one of them, or a second name for the type that would hide it.
 MAKES = re.compile(r"\bRequester::(?!tenant\b|identity\b)\w+|\bRequester as \w+|\btype \w+ = Requester\b")
 # A native handler takes the caller. These calls make out who that is, or hand it on.
@@ -190,6 +192,10 @@ def problems(src: dict[str, str], makers: list[tuple[str, int, str]]) -> list[st
     if unread:
         out.append(f"native: no handler was found for {sorted(unread)}")
     for path, n, text in makers:
+        if path == CLUSTER or "Requester::cluster" in text:
+            if path != CLUSTER or "Requester::cluster" not in text:
+                out.append(f"{path}:{n} acts as the cluster, or as somebody else: {text}")
+            continue
         if path not in LISTENERS:
             out.append(f"{path}:{n} makes a requester and is no listener: {text}")
     for path, count in LISTENERS.items():
@@ -260,7 +266,11 @@ def self_test() -> int:
     if not any(listener in p for p in problems(src, [m for m in made if m[0] != listener])):
         failed += 1
         print("self-test FAIL: a listener that makes none was not reported")
-    print(f"self-test: {len(cases) + 3 - failed} of {len(cases) + 3} rules fire")
+    for where, how in [(listener, "cluster()"), (CLUSTER, "unidentified(t)")]:
+        if not any("as the cluster" in p for p in problems(src, made + [(where, 1, f"Requester::{how}")])):
+            failed += 1
+            print(f"self-test FAIL: Requester::{how} in {where} was not reported")
+    print(f"self-test: {len(cases) + 5 - failed} of {len(cases) + 5} rules fire")
     return 1 if failed else 0
 
 

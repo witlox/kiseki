@@ -243,11 +243,13 @@ pub fn unique_cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
 /// The org id `segment` spells, if it is the one canonical spelling: the
 /// lower-case hyphenated form `Uuid` prints. `Uuid::parse_str` alone also
 /// takes upper case, braces, `urn:uuid:` and the unhyphenated form, so one
-/// tenant had five SANs (#442 S2 review F4).
+/// tenant had five SANs (#442 S2 review F4). `None` for the cluster's own tenant.
 fn canonical_org_id(segment: &str) -> Option<uuid::Uuid> {
     uuid::Uuid::parse_str(segment)
         .ok()
         .filter(|u| u.hyphenated().to_string() == segment)
+        // Nobody is the cluster itself.
+        .filter(|u| *u != kiseki_common::ids::OrgId::CLUSTER.0)
 }
 
 /// The tenant a certificate speaks for (I-Auth3, I-NG21): the org id of
@@ -1034,6 +1036,8 @@ mod tests {
             vec![format!("spiffe://kiseki/tenant/{id}/workload/w")],
             vec!["spiffe://kiseki/tenant/org-pharma".to_owned()],
             vec!["spiffe://kiseki/tenant/dev".to_owned()],
+            // The cluster itself (`I-NG7`).
+            vec![format!("spiffe://kiseki/tenant/{}", uuid::Uuid::max())],
             // One tenant, one spelling (#442 S2 review F4): `Uuid::parse_str`
             // also takes these, so each named the same tenant as `{id}`.
             vec![format!("spiffe://kiseki/tenant/{}", id.to_uppercase())],

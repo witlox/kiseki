@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -220,7 +220,7 @@
+                 // The node was told of all of an earlier start, and `left` has them. One that
+                 // came since is of a request that did not go on: its node ended before.
+                 let there = (new_start && start.is_after(*of, *sequence))
+-                    || *of == spool && has.is_some_and(|(a, z)| (a..=z).contains(&sequence));
++                    || !of.is_nil() && has.is_some_and(|(a, z)| (a..=z).contains(&sequence));
+                 freed += if there { size(r) } else { 0 };
+                 !there
+             });

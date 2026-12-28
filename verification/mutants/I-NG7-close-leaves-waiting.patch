@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -352,7 +352,6 @@
+             let mut state = self.state.lock().lock_or_die("audit.recorder");
+             state.closed = true;
+             // Nobody has been told of them: those who wait are refused.
+-            state.begun.clear();
+         }
+         let all = async {
+             loop {

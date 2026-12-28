@@ -78,7 +78,10 @@ impl InMemoryGateway {
         &self,
         who: &Requester,
     ) -> Result<Option<Vec<Entry>>, GatewayError> {
-        let Some(source) = self.rights_kept() else {
+        if (who.tenant() == OrgId::CLUSTER) != who.is_cluster() {
+            return Err(GatewayError::AccessDenied);
+        }
+        let Some(source) = self.rights_kept().filter(|_| !who.is_cluster()) else {
             return Ok(None);
         };
         let beside = match source.new_namespace(who).await.map_err(cannot_tell)? {
@@ -107,6 +110,9 @@ impl InMemoryGateway {
         name: &str,
     ) -> Result<(), GatewayError> {
         let list = self.list_of_new_namespace(who).await?;
+        if (id == NamespaceId::AUDIT_SEGMENTS) != who.is_cluster() {
+            return Err(name_is_taken());
+        }
         let there = |gateway: &Self| gateway.compositions.namespace(id).is_some();
         if there(self) || self.mapped_tenant(id).is_some() {
             return Err(name_is_taken());

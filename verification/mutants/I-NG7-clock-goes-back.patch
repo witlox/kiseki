@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -300,7 +300,7 @@
+         state.at_ms = if corrected {
+             clock
+         } else {
+-            state.at_ms.max(clock)
++            clock
+         };
+         state.at_ms
+     }

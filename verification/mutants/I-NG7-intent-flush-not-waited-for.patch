@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -4973,7 +4973,7 @@
+ 
+ fn slowest_flush(interval: impl Fn(&str) -> std::time::Duration) -> std::time::Duration {
+     let of = |what| interval(&format!("KISEKI_{what}_FLUSH_INTERVAL_MS"));
+-    of("CHUNK").max(of("SMALL_OBJECT")).max(of("INTENT"))
++    of("CHUNK").max(of("SMALL_OBJECT"))
+ }
+ 
+ fn flush_interval(setting: &str) -> std::time::Duration {

@@ -21,6 +21,7 @@ pub mod audit_policy_kernel;
 pub mod error;
 pub mod event;
 pub mod health;
+pub mod operations;
 pub mod origin;
 pub mod raft;
 pub mod raft_store;

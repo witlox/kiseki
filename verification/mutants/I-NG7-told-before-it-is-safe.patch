@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -313,6 +313,7 @@
+         for (stored, bytes) in plan.bytes {
+             self.objects.put(stored, bytes).await?;
+         }
++        self.group.hand_over(plan.told.clone()).await?;
+         if !(plan.told.segments.is_empty() && plan.told.left.is_empty()) {
+             self.objects.settle().await?;
+         }

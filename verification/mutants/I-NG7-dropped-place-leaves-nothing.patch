@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -418,7 +418,7 @@
+ 
+ impl Drop for Place {
+     fn drop(&mut self) {
+-        self.end(Ended::with(self.unless_filled));
++        let _ = self.unless_filled;
+     }
+ }
+ 

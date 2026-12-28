@@ -54,7 +54,7 @@ pub struct AuditQuery {
 
 /// Wall-clock milliseconds since the Unix epoch, or `0` if the clock is
 /// before the epoch.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

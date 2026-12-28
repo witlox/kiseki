@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -3429,7 +3429,6 @@
+         MISSING_VOTERS,
+         FORCED_REMOVAL_HOLDS,
+         FORWARD_AUDIT_EVENT,
+-        OPERATION_RECORDS,
+     ]
+     .contains(&rpc)
+     {

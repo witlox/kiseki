@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -193,7 +193,7 @@
+         }
+         let id = file.file;
+         let (start, spool) = (id.start, id.start.spool);
+-        if node.last != file.after || node.taken.get(&spool) >= Some(&id.place()) {
++        if node.taken.get(&spool) >= Some(&id.place()) {
+             return Err(NotNext);
+         }
+         let new_start = node.last.is_none_or(|last| last.start != start);

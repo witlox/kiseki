@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/segment.rs
++++ b/crates/kiseki-audit/src/operations/segment.rs
+@@ -251,7 +251,7 @@
+             return Err(NotASegment("it is another tenant's"));
+         }
+         let plain = usize::try_from(self.stored.plain).ok();
+-        let plain = plain.filter(|n| *n <= PLAIN_MAX);
++        let plain = plain.filter(|n| *n > 0);
+         let plain = plain.ok_or(NotASegment("the records are too large"))?;
+         let columns = zstd::bulk::decompress(&self.bytes[self.from..], plain)
+             .map_err(|_| NotASegment("the records cannot be unpacked"))?;

@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use super::types::{AuditResponse, AuditTypeConfig};
 use crate::event::{AuditEvent, AuditEventType};
+use crate::operations::ledger::Ledger;
 use crate::raft_store::AuditCommand;
 use crate::store::AuditQuery;
 use crate::text::AuditText;
@@ -51,6 +52,9 @@ struct AuditSnapshot {
     /// group has run in production.
     #[serde(default)]
     origins: HashMap<String, OriginWindows>,
+    /// A snapshot from before there were any does not have it.
+    #[serde(default)]
+    operations: Ledger,
 }
 
 /// How many recent `origin_seq`s the state machine remembers per origin
@@ -104,6 +108,8 @@ pub struct AuditSmInner {
     pub(crate) shards: HashMap<ShardKey, SmShard>,
     /// Recently applied `origin_seq`s per origin node (`ORIGIN_WINDOW`).
     pub(crate) origins: HashMap<String, OriginWindows>,
+    /// What nodes handed over of the records of operations.
+    pub(crate) operations: Ledger,
     last_applied_log: Option<LogIdOf<C>>,
     last_membership: StoredMembershipOf<C>,
 }
@@ -114,6 +120,7 @@ impl AuditSmInner {
             event_count: 0,
             shards: HashMap::new(),
             origins: HashMap::new(),
+            operations: Ledger::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -235,6 +242,8 @@ impl AuditSmInner {
                 description,
                 Some(timestamp.clone()),
             ),
+            // Not an event: `apply` gives it to the ledger.
+            AuditCommand::Operations(_) => return false,
         };
 
         let org_id = tenant_id.map(|b| OrgId(uuid::Uuid::from_bytes(b)));
@@ -330,6 +339,7 @@ impl RaftSnapshotBuilder<C> for AuditStateMachine {
                     event_count: inner.event_count,
                     shards: inner.shards.clone(),
                     origins: inner.origins.clone(),
+                    operations: inner.operations.clone(),
                 },
                 inner.last_applied_log,
                 inner.last_membership.clone(),
@@ -378,6 +388,9 @@ impl RaftStateMachine<C> for AuditStateMachine {
             inner.last_applied_log = Some(entry.log_id);
             let response = match &entry.payload {
                 EntryPayload::Blank => AuditResponse::Ok,
+                EntryPayload::Normal(AuditCommand::Operations(change)) => {
+                    AuditResponse::Operations(inner.operations.apply(change))
+                }
                 EntryPayload::Normal(cmd) => {
                     if inner.apply_command(cmd) {
                         AuditResponse::Appended
@@ -423,6 +436,7 @@ impl RaftStateMachine<C> for AuditStateMachine {
         inner.event_count = snap.event_count;
         inner.shards = snap.shards;
         inner.origins = snap.origins;
+        inner.operations = snap.operations;
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())
@@ -447,6 +461,7 @@ impl RaftStateMachine<C> for AuditStateMachine {
             event_count: inner.event_count,
             shards: inner.shards.clone(),
             origins: inner.origins.clone(),
+            operations: inner.operations.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
@@ -487,6 +502,7 @@ mod snapshot_tests {
             event_count: inner.event_count,
             shards: inner.shards.clone(),
             origins: inner.origins.clone(),
+            operations: inner.operations.clone(),
         };
         let bytes = serde_json::to_vec(&snap).expect("snapshot serializes");
         let back: AuditSnapshot = serde_json::from_slice(&bytes).expect("snapshot parses");
@@ -544,6 +560,7 @@ mod snapshot_tests {
             event_count: inner.event_count,
             shards: inner.shards.clone(),
             origins: inner.origins.clone(),
+            operations: inner.operations.clone(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serializes");
         let back: AuditSnapshot = serde_json::from_slice(&bytes).expect("parses");

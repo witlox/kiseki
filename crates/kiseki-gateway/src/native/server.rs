@@ -704,6 +704,10 @@ fn enforce_san_payload_tenant_match(
     principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
     payload_tenant: &OrgId,
 ) -> Result<(), Status> {
+    // Without a certificate a client names its tenant itself, and nobody is the cluster.
+    if *payload_tenant == OrgId::CLUSTER {
+        return Err(Status::permission_denied("not a tenant"));
+    }
     let san = principal.cert_san_canonical();
     if san.is_empty() {
         // Adapter present but no canonical SAN was stashed (interceptor
@@ -2768,6 +2772,29 @@ mod tests {
             ),
             // As one that is not there.
             Err(e) => assert_eq!(e.code(), tonic::Code::NotFound, "{e:?}"),
+        }
+    }
+
+    /// `I-NG7`: on a cluster without certificates a client says itself whose it is, and
+    /// the segments of the audit log have the records of all.
+    #[tokio::test]
+    async fn nobody_is_the_cluster() {
+        let (_, server) = make_server();
+        for san in ["spiffe://kiseki/tenant/dev", ""] {
+            let shown = principal_with_san(san);
+            let listed = server.list_objects(
+                &shown,
+                np::ListObjectsRequest {
+                    control: Some(np::ControlFields {
+                        tenant_id: Some(org_to_proto(OrgId::CLUSTER)),
+                        ..ctrl()
+                    }),
+                    namespace_id: Some(ns_to_proto(NamespaceId::AUDIT_SEGMENTS)),
+                    ..Default::default()
+                },
+            );
+            let refused = listed.await.err().map(|e| e.code());
+            assert_eq!(refused, Some(tonic::Code::PermissionDenied), "{san:?}");
         }
     }
 

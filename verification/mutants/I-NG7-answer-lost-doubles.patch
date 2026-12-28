@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -249,7 +249,7 @@
+         let this = file.clone();
+         match position.taken {
+             // By an earlier attempt, or before a crash that brought it back.
+-            Some(taken) if taken.0 == id.start.incarnation && taken >= id.place() => {
++            Some(taken) if taken.0 == id.start.incarnation && taken > id.place() => {
+                 self.position = Some(position);
+             }
+             // The group has files of a later start. This one was taken before those, or the

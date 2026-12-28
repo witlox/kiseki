@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -187,7 +187,7 @@
+     /// It does not follow the last one.
+     pub fn hand_over(&mut self, file: &HandOver) -> Result<(), NotNext> {
+         let node = self.nodes.entry(file.node.0).or_default();
+-        if node.last == Some(file.file) {
++        if node.last == Some(file.file) && file.ended {
+             // The answer to the first time was lost.
+             return Ok(());
+         }

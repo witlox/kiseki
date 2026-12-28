@@ -1,11 +1,14 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
-@@ -83,11 +83,11 @@
+@@ -109,7 +109,6 @@
          id: NamespaceId,
          name: &str,
      ) -> Result<(), GatewayError> {
 -        let list = self.list_of_new_namespace(who).await?;
-         let there = |gateway: &Self| gateway.compositions.namespace(id).is_some();
+         if (id == NamespaceId::AUDIT_SEGMENTS) != who.is_cluster() {
+             return Err(name_is_taken());
+         }
+@@ -117,6 +116,7 @@
          if there(self) || self.mapped_tenant(id).is_some() {
              return Err(name_is_taken());
          }

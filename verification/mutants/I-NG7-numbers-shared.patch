@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -272,7 +272,7 @@
+         ended: Ended,
+     ) -> Record {
+         let at_ms = self.now(state);
+-        let sequence = state.sequences.entry(request.tenant);
++        let sequence = state.sequences.entry(OrgId(uuid::Uuid::nil()));
+         let sequence = sequence.or_insert(self.first_sequence);
+         *sequence += 1;
+         let sequence = *sequence;

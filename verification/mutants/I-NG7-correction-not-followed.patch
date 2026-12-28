@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -296,7 +296,7 @@
+ 
+     fn now(&self, state: &mut State) -> u64 {
+         let clock = (self.now_ms)();
+-        let corrected = clock.saturating_add(super::AHEAD_MS) < state.at_ms;
++        let corrected = false;
+         state.at_ms = if corrected {
+             clock
+         } else {

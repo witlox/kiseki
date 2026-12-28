@@ -110,6 +110,8 @@ pub struct StorageAdminGrpc {
     /// The leader side of audit forwarding (D38b S3d). `None` until the
     /// replicated audit group runs on this node (step 2d).
     audit_forward: Option<Arc<crate::audit_forward::AuditForwardHandler>>,
+    /// The leader's side of the records of operations.
+    operation_records: Option<crate::operation_records::OperationRecords>,
     /// Concrete `RaftShardStore` handle: who leads a shard, and its
     /// voters. Required when `cluster_control` is wired.
     raft_store: Option<Arc<kiseki_log::RaftShardStore>>,
@@ -184,6 +186,7 @@ impl StorageAdminGrpc {
             log_store: None,
             cluster_control: None,
             audit_forward: None,
+            operation_records: None,
             raft_store: None,
             admin_peers: Vec::new(),
             cluster_control_metrics: None,
@@ -592,6 +595,16 @@ impl StorageAdminGrpc {
         handler: Arc<crate::audit_forward::AuditForwardHandler>,
     ) -> Self {
         self.audit_forward = Some(handler);
+        self
+    }
+
+    /// Builder: answer `OperationRecords` (`I-NG7`).
+    #[must_use]
+    pub fn with_operation_records(
+        mut self,
+        records: crate::operation_records::OperationRecords,
+    ) -> Self {
+        self.operation_records = Some(records);
         self
     }
 
@@ -2052,6 +2065,31 @@ impl StorageAdminService for StorageAdminGrpc {
         .await
     }
 
+    async fn operation_records(
+        &self,
+        req: Request<pb::OperationRecordsRequest>,
+    ) -> Result<Response<pb::OperationRecordsResponse>, Status> {
+        self.with_obs("StorageAdminService.OperationRecords", || async move {
+            let records = self.operation_records.as_ref().ok_or_else(|| {
+                Status::failed_precondition("OperationRecords: no audit group on this node")
+            })?;
+            let id = fabric_caller(&req, OPERATION_RECORDS)?;
+            let (voters, me) = (records.voters(), self.self_node_id);
+            let caller = admit_node(
+                OPERATION_RECORDS,
+                id.as_deref(),
+                self.production,
+                &voters,
+                me,
+            )?;
+            records
+                .answer(caller, req.get_ref())
+                .await
+                .map(Response::new)
+        })
+        .await
+    }
+
     async fn set_shard_maintenance(
         &self,
         req: Request<pb::SetShardMaintenanceRequest>,
@@ -3366,6 +3404,9 @@ pub const SUBMIT_CONTROL_COMMAND: &str = "SubmitControlCommand";
 /// The internal audit forward (ADR-025, 2026-12-20 amendment; D38b S3d).
 pub const FORWARD_AUDIT_EVENT: &str = "ForwardAuditEvent";
 
+/// The records of operations (ADR-025, 2026-12-28 amendment).
+pub const OPERATION_RECORDS: &str = "OperationRecords";
+
 /// ADR-025 §"Authorization model" and §H5 (D29f): who may call `rpc`.
 /// Returns the identity to record.
 ///
@@ -3388,6 +3429,7 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
         MISSING_VOTERS,
         FORCED_REMOVAL_HOLDS,
         FORWARD_AUDIT_EVENT,
+        OPERATION_RECORDS,
     ]
     .contains(&rpc)
     {
@@ -7236,28 +7278,28 @@ mod tests {
         }
     }
 
-    /// ADR-025, 2026-12-20 amendment: the guard admits fabric node
-    /// certificates for `ForwardAuditEvent`, and no operator role.
+    /// ADR-025, amendments of 2026-12-20 and 2026-12-28: the guard admits fabric node
+    /// certificates for what goes into the audit log, and no operator role.
     #[test]
-    fn forward_audit_event_guard_admits_fabric_nodes_only() {
+    fn what_goes_into_the_audit_log_comes_from_fabric_nodes_only() {
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.subject_alt_names = vec![rcgen::SanType::URI(
             rcgen::string::Ia5String::try_from("spiffe://cluster/fabric/n2.example.org").unwrap(),
         )];
         let key = rcgen::KeyPair::generate().unwrap();
         let node = params.self_signed(&key).unwrap().der().to_vec();
-        assert!(authorize(Some(&node), FORWARD_AUDIT_EVENT).is_ok());
-        for role in ["admin", "sre-on-call", "sre-incident-response"] {
-            let cert = role_cert("ops-alice", role);
-            assert_eq!(
-                authorize(Some(&cert), FORWARD_AUDIT_EVENT)
-                    .unwrap_err()
-                    .code(),
-                Code::PermissionDenied,
-                "{role}"
-            );
+        for rpc in [FORWARD_AUDIT_EVENT, OPERATION_RECORDS] {
+            assert!(authorize(Some(&node), rpc).is_ok());
+            for role in ["admin", "sre-on-call", "sre-incident-response"] {
+                let refused = authorize(Some(&role_cert("ops-alice", role)), rpc);
+                assert_eq!(
+                    refused.unwrap_err().code(),
+                    Code::PermissionDenied,
+                    "{role}"
+                );
+            }
+            assert!(proto_rpcs().iter().any(|r| r == rpc));
         }
-        assert!(proto_rpcs().iter().any(|r| r == FORWARD_AUDIT_EVENT));
     }
 
     /// Only the control plane may change what a shard's range is.
@@ -7551,7 +7593,7 @@ mod tests {
     /// `ListForcedRemovals`, and the internal `MissingVoters` and
     /// `ForcedRemovalHolds` (35).
     #[test]
-    fn proto_declares_exactly_35_rpcs() {
+    fn proto_declares_exactly_36_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7565,8 +7607,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 35,
-            "storage_admin.proto must declare exactly 35 rpcs; found {rpc_count}",
+            rpc_count, 36,
+            "storage_admin.proto must declare exactly 36 RPCs; found {rpc_count}",
         );
     }
 

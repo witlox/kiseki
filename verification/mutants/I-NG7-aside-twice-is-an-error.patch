@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -140,7 +140,7 @@
+     /// The disk's. It is no error if it is gone.
+     pub fn set_aside(&self) -> io::Result<()> {
+         match fs::rename(&self.path, self.path.with_extension("aside")) {
+-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
++            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+             other => other,
+         }
+     }

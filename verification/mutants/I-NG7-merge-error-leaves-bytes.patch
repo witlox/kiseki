@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/merge.rs
++++ b/crates/kiseki-audit/src/operations/merge.rs
+@@ -125,7 +125,7 @@
+     let mut deleted = Ok(taken);
+     for object in gone {
+         if let Err(error) = objects.delete(object).await {
+-            deleted = deleted.and(Err(error));
++            return Err(error);
+         }
+     }
+     deleted

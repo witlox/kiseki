@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/merge.rs
++++ b/crates/kiseki-audit/src/operations/merge.rs
+@@ -59,7 +59,7 @@
+     let in_order = row.windows(2).all(|p| p[0].sequences.1 < p[1].sequences.0);
+     level < LEVEL_MAX
+         && row.iter().all(|s| s.level == level)
+-        && in_order
++        && (in_order || level < 9)
+         && row.iter().map(|s| s.records).sum::<u64>() <= RECORDS_MAX
+ }
+ 

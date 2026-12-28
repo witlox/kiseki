@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -269,7 +269,7 @@
+                 Err(error) => {
+                     let gone = error.kind() == std::io::ErrorKind::NotFound && file.has_place();
+                     let of_the_file = error.raw_os_error();
+-                    if gone || of_the_file.is_some_and(|e| OF_THE_FILE.contains(&e)) {
++                    if gone && self.unread > 1000 || of_the_file.is_some_and(|e| OF_THE_FILE.contains(&e)) {
+                         self.unread += 1;
+                     }
+                     if self.unread < READS {

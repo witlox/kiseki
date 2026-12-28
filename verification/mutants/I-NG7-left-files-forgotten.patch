@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -75,7 +75,7 @@
+         let (to_ship, files) = mpsc::unbounded_channel();
+         let (to_tell, begun) = mpsc::unbounded_channel();
+         for file in left {
+-            let _ = to_ship.send(file);
++            drop(file);
+         }
+         let telling = tokio::spawn(tell(group.clone(), (node, start.spool), begun));
+         let shipper = Shipper::new(node, group, objects, now_ms);

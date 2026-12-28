@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -249,7 +249,7 @@
+         .ok()
+         .filter(|u| u.hyphenated().to_string() == segment)
+         // Nobody is the cluster itself.
+-        .filter(|u| *u != kiseki_common::ids::OrgId::CLUSTER.0)
++        .filter(|u| !u.is_nil() || *u != kiseki_common::ids::OrgId::CLUSTER.0)
+ }
+ 
+ /// The tenant a certificate speaks for (I-Auth3, I-NG21): the org id of

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -271,7 +271,7 @@
+             let of_node = self.nodes.get(&node.0).map_or(0, |n| n.begun);
+             // As long as it has less than what is free: one tenant alone cannot take it all.
+             // Nor can one node, which could name any tenant: it leaves a quarter.
+-            if has >= free || of_node >= free.saturating_mul(3) || size > free {
++            if has >= free || size > free {
+                 refused.push(OrgId(tenant));
+                 continue;
+             }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -354,7 +354,7 @@
+         let without: BTreeSet<Uuid> = without.iter().map(|id| id.0).collect();
+         let node = self.nodes.get(&node.0);
+         let tenants = node.into_iter().flat_map(|n| n.tenants.values());
+-        let rows = tenants.flat_map(|t| super::merge::rows(&t.segments));
++        let rows = tenants.flat_map(|t| super::merge::rows(&t.segments).take(1));
+         let rows = rows.filter(|row| !without.contains(&row[0].object.0));
+         rows.map(<[Stored]>::to_vec).take(ROWS_MAX).collect()
+     }

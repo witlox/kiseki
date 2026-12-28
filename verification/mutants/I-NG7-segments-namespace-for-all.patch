@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -472,7 +472,7 @@
+     ) -> Option<&'static str> {
+         // Otherwise a tenant could have the place before the cluster needs it.
+         let clusters = namespace_uuid(namespace) == NamespaceId::AUDIT_SEGMENTS.0;
+-        if clusters != (tenant == OrgId::CLUSTER) {
++        if clusters && tenant.0.is_nil() {
+             return Some("the cluster's own tenant has its own namespace, and nobody else has it");
+         }
+         let list = match cmd {

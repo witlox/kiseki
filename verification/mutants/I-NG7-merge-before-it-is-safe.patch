@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/merge.rs
++++ b/crates/kiseki-audit/src/operations/merge.rs
+@@ -93,7 +93,6 @@
+         }
+         if !stored.is_empty() {
+             // The sources go right after it.
+-            objects.settle().await?;
+         }
+         for (from, into) in stored {
+             let first = from[0].object;

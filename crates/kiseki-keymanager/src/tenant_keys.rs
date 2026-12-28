@@ -40,6 +40,16 @@ fn wrap_root(kek: &[u8; 32], tenant: OrgId, root: &[u8; 32]) -> Result<Vec<u8>, 
         .map_err(|_| KeyManagerError::KeyGenerationFailed)
 }
 
+/// Its key opens the audit log's segments of every tenant, and no tenant could ask for it
+/// to be destroyed.
+fn not_the_cluster(tenant: OrgId) -> Result<(), KeyManagerError> {
+    if tenant == OrgId::CLUSTER {
+        let why = "the cluster's own key opens the audit log of all tenants";
+        return Err(KeyManagerError::ShredRefused(why.to_owned()));
+    }
+    Ok(())
+}
+
 fn random32() -> Result<Zeroizing<[u8; 32]>, KeyManagerError> {
     let mut k = Zeroizing::new([0u8; 32]);
     aws_lc_rs::rand::fill(&mut *k).map_err(|_| KeyManagerError::KeyGenerationFailed)?;
@@ -302,8 +312,9 @@ impl TenantKeyGroup {
     /// Crypto-shred the tenant (`I-K5`). Irreversible.
     ///
     /// # Errors
-    /// `Unavailable` off the leader or without quorum.
+    /// `ShredRefused` for the cluster's own tenant. `Unavailable` off the leader or without quorum.
     pub async fn shred(&self, tenant: OrgId) -> Result<(), KeyManagerError> {
+        not_the_cluster(tenant)?;
         self.store
             .raft
             .client_write(KeyCommand::ShredTenant { tenant: tenant.0 })
@@ -340,6 +351,7 @@ impl TenantKeyGroup {
         at_ms: u64,
         window_ms: u64,
     ) -> Result<u64, KeyManagerError> {
+        not_the_cluster(tenant)?;
         match self
             .break_glass(KeyCommand::ProposeTenantShred {
                 tenant: tenant.0,

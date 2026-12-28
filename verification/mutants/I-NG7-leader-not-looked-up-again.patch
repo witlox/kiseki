@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records.rs
++++ b/crates/kiseki-server/src/operation_records.rs
+@@ -110,7 +110,7 @@
+         loop {
+             let error = match tokio::time::timeout(WITHIN.1, self.once(&ask)).await {
+                 Ok(Ok(reply)) => return Ok(reply),
+-                Ok(Err(error)) if !retryable(error.code()) => {
++                Ok(Err(error)) if !retryable(error.code()) || error.code() == tonic::Code::Unavailable => {
+                     return Err(NotTaken(format!("refused: {}", error.message())));
+                 }
+                 Ok(Err(error)) => error.message().to_owned(),

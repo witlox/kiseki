@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -357,7 +357,7 @@
+         let all = async {
+             loop {
+                 let filled = self.filled.notified();
+-                if self.state.lock().lock_or_die("audit.recorder").open == 0 {
++                if self.state.lock().lock_or_die("audit.recorder").open < 1000 {
+                     return;
+                 }
+                 filled.await;

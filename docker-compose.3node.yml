@@ -13,6 +13,8 @@ include:
 services:
   kiseki-node1:
     image: kiseki-server:local
+    # It hands its audit records over before it ends (ADR-009).
+    stop_grace_period: 30s
     build:
       context: .
       dockerfile: Dockerfile.server
@@ -95,6 +97,8 @@ services:
 
   kiseki-node2:
     image: kiseki-server:local
+    # It hands its audit records over before it ends (ADR-009).
+    stop_grace_period: 30s
     build:
       context: .
       dockerfile: Dockerfile.server
@@ -166,6 +170,8 @@ services:
 
   kiseki-node3:
     image: kiseki-server:local
+    # It hands its audit records over before it ends (ADR-009).
+    stop_grace_period: 30s
     build:
       context: .
       dockerfile: Dockerfile.server

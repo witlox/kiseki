@@ -1,0 +1,364 @@
+//! What the audit group knows of the records of operations: for each node how far it is
+//! complete, and for each node and tenant the list of segments. The records are in the
+//! segments, but for those that say that a request was begun (`I-A5`, backpressure mode):
+//! the group has them itself until a segment has them.
+//!
+//! It is part of the group's replicated state: the same commands in the same order give
+//! the same ledger, and nothing here looks at a clock.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kiseki_common::ids::{CompositionId, NodeId, OrgId};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::record::Record;
+use super::recorder::Lost;
+use super::ship::{FileId, HandOver, Position, Start, Stored};
+
+/// So many bytes of records of begun requests are in the group at most: each voter has them
+/// in memory.
+const BEGUN_MAX: u64 = if cfg!(test) { 4096 } else { 64 << 20 };
+/// What a record takes in memory beside its texts, about. It decides what is refused, so it
+/// is the same in every version of the server.
+const RECORD_SIZE: u64 = 256;
+/// The node asks again when it has merged these.
+const ROWS_MAX: usize = 64;
+/// Two gaps of a tenant at a node with less time between them are one: a tenant that has
+/// no room for a month does not fill the ledger with that.
+const ONE_GAP_MS: u64 = 600_000;
+
+/// See the module.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ledger {
+    nodes: BTreeMap<u64, OfNode>,
+    /// The size of the records of begun requests, for each tenant.
+    begun: BTreeMap<Uuid, u64>,
+}
+
+/// What a node handed over.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct OfNode {
+    last: Option<FileId>,
+    /// The place of the last file of each spool that the node had. More than one if a disk
+    /// was replaced.
+    taken: BTreeMap<Uuid, (u64, u64)>,
+    complete_to_ms: u64,
+    ended: bool,
+    damaged: bool,
+    /// The size of its records of begun requests.
+    begun: u64,
+    /// Records of any tenant that ended then may be lost: the node crashed.
+    missing_ms: Vec<(u64, u64)>,
+    tenants: BTreeMap<Uuid, OfTenant>,
+}
+
+/// What it handed over of one tenant.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct OfTenant {
+    segments: Vec<Stored>,
+    lost: Vec<Lost>,
+    /// The spool of the last segment, and the last number in it.
+    up_to: Option<(Uuid, u64)>,
+    #[serde(with = "listed")]
+    begun: BTreeMap<(Uuid, u64), Record>,
+}
+
+/// A command to the audit group. New ones come last: it is stored by position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Change {
+    /// [`Ledger::hand_over`].
+    HandOver(HandOver),
+    /// [`Ledger::begun`].
+    Begun {
+        /// Where.
+        node: NodeId,
+        /// The spool in which they will be.
+        spool: Uuid,
+        /// The records.
+        records: Vec<Record>,
+    },
+    /// [`Ledger::merge`].
+    Merge {
+        /// Who wrote them.
+        node: NodeId,
+        /// The segments.
+        from: Vec<CompositionId>,
+        /// What takes their place.
+        into: Stored,
+    },
+}
+
+impl std::fmt::Display for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HandOver(file) => write!(f, "file {:?} of node {}", file.file, file.node.0),
+            Self::Begun { node, records, .. } => {
+                write!(f, "{} begun at node {}", records.len(), node.0)
+            }
+            Self::Merge { node, from, .. } => {
+                write!(f, "{} segments of node {} merged", from.len(), node.0)
+            }
+        }
+    }
+}
+
+/// What became of a [`Change`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Answer {
+    /// It is done.
+    Done,
+    /// It does not fit what is there, and nothing was changed.
+    NotNow,
+    /// Done, but not for these tenants.
+    NotFor(Vec<OrgId>),
+}
+
+/// What an auditor is told of one tenant at one node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Told {
+    /// Where.
+    pub node: NodeId,
+    /// Everything that ended before this is in what follows, or lost.
+    pub complete_to_ms: u64,
+    /// The segments, the oldest first.
+    pub segments: Vec<Stored>,
+    /// Records of begun requests that no segment has yet.
+    pub begun: Vec<Record>,
+    /// What could not be kept.
+    pub lost: Vec<Lost>,
+    /// What may be lost, of any tenant.
+    pub missing_ms: Vec<(u64, u64)>,
+}
+
+/// A file that the group does not take now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the audit log took another file of this node last")]
+pub struct NotNext;
+
+/// As much as the record takes in memory, about.
+fn size(record: &Record) -> u64 {
+    let identity = record.who.identity.as_ref().map_or(0, |i| i.len());
+    RECORD_SIZE + (record.who.principal.len() + identity) as u64
+}
+
+/// A snapshot is JSON, where a key is a text.
+mod listed {
+    use super::{BTreeMap, Record, Uuid};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        records: &BTreeMap<(Uuid, u64), Record>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        to.collect_seq(records.iter().map(|((spool, _), record)| (spool, record)))
+    }
+
+    pub fn deserialize<'d, D: Deserializer<'d>>(
+        from: D,
+    ) -> Result<BTreeMap<(Uuid, u64), Record>, D::Error> {
+        let records = Vec::<(Uuid, Record)>::deserialize(from)?.into_iter();
+        Ok(records.map(|(s, r)| ((s, r.sequence), r)).collect())
+    }
+}
+
+impl Ledger {
+    /// Carry out a command.
+    pub fn apply(&mut self, change: &Change) -> Answer {
+        let done = match change {
+            Change::HandOver(file) => self.hand_over(file).is_ok(),
+            Change::Begun {
+                node,
+                spool,
+                records,
+            } => return Answer::NotFor(self.begun(*node, *spool, records)),
+            Change::Merge { node, from, into } => self.merge(*node, from, into),
+        };
+        if done {
+            Answer::Done
+        } else {
+            Answer::NotNow
+        }
+    }
+
+    /// Take a file, all of it or nothing.
+    ///
+    /// # Errors
+    /// It does not follow the last one.
+    pub fn hand_over(&mut self, file: &HandOver) -> Result<(), NotNext> {
+        let node = self.nodes.entry(file.node.0).or_default();
+        if node.last == Some(file.file) {
+            // The answer to the first time was lost.
+            return Ok(());
+        }
+        let id = file.file;
+        let (start, spool) = (id.start, id.start.spool);
+        if node.last != file.after || node.taken.get(&spool) >= Some(&id.place()) {
+            return Err(NotNext);
+        }
+        let new_start = node.last.is_none_or(|last| last.start != start);
+        node.last = Some(id);
+        node.taken.insert(spool, id.place());
+        node.complete_to_ms = node.complete_to_ms.max(file.complete_to_ms);
+        node.ended = file.ended;
+        node.damaged = file.damaged;
+        node.missing_ms.extend(file.missing_ms);
+        for stored in file.left.iter().chain(&file.segments) {
+            let tenant = node.tenants.entry(stored.tenant.0).or_default();
+            tenant.segments.push(*stored);
+        }
+        // For each tenant one at most.
+        let has = file.segments.iter().map(|s| (s.tenant.0, s.sequences));
+        let has: BTreeMap<Uuid, (u64, u64)> = has.collect();
+        for (id, tenant) in &mut node.tenants {
+            let has = has.get(id);
+            if let Some((_, last)) = has {
+                tenant.up_to = Some((spool, *last));
+            }
+            let mut freed = 0;
+            tenant.begun.retain(|(of, sequence), r| {
+                // The node was told of all of an earlier start, and `left` has them. One that
+                // came since is of a request that did not go on: its node ended before.
+                let there = (new_start && start.is_after(*of, *sequence))
+                    || *of == spool && has.is_some_and(|(a, z)| (a..=z).contains(&sequence));
+                freed += if there { size(r) } else { 0 };
+                !there
+            });
+            node.begun = node.begun.saturating_sub(freed);
+            if let Some(size) = self.begun.get_mut(id) {
+                *size = size.saturating_sub(freed);
+            }
+        }
+        self.begun.retain(|_, size| *size > 0);
+        for lost in &file.lost {
+            let tenant = node.tenants.entry(lost.tenant.0).or_default();
+            match tenant.lost.last_mut() {
+                Some(l) if lost.from_ms <= l.to_ms.saturating_add(ONE_GAP_MS) => {
+                    l.from_ms = l.from_ms.min(lost.from_ms);
+                    l.to_ms = l.to_ms.max(lost.to_ms);
+                    l.count = l.count.saturating_add(lost.count);
+                }
+                _ => tenant.lost.push(*lost),
+            }
+        }
+        Ok(())
+    }
+
+    /// The group has the record: a command was carried out twice, or so late that a segment
+    /// has it and nobody waits for it. A spool's numbers of a tenant only go up.
+    fn has(&self, node: NodeId, spool: Uuid, record: &Record) -> bool {
+        let node = self.nodes.get(&node.0);
+        let Some(tenant) = node.and_then(|n| n.tenants.get(&record.tenant.0)) else {
+            return false;
+        };
+        let in_segment = |(s, last)| s == spool && record.sequence <= last;
+        tenant.up_to.is_some_and(in_segment) || tenant.begun.contains_key(&(spool, record.sequence))
+    }
+
+    /// Requests of `node` that were begun. Gives the tenants whose records were not taken,
+    /// none of them: they, or the node, have as much here as they may.
+    pub fn begun(&mut self, node: NodeId, spool: Uuid, records: &[Record]) -> Vec<OrgId> {
+        let mut of: BTreeMap<Uuid, BTreeMap<u64, &Record>> = BTreeMap::new();
+        for record in records.iter().filter(|r| !self.has(node, spool, r)) {
+            let of = of.entry(record.tenant.0).or_default();
+            of.insert(record.sequence, record);
+        }
+        let mut refused = Vec::new();
+        for (tenant, records) in of {
+            let size: u64 = records.values().map(|r| size(r)).sum();
+            let free = BEGUN_MAX.saturating_sub(self.begun.values().sum());
+            let has = self.begun.get(&tenant).copied().unwrap_or(0);
+            let of_node = self.nodes.get(&node.0).map_or(0, |n| n.begun);
+            // As long as it has less than what is free: one tenant alone cannot take it all.
+            // Nor can one node, which could name any tenant: it leaves a quarter.
+            if has >= free || of_node >= free.saturating_mul(3) || size > free {
+                refused.push(OrgId(tenant));
+                continue;
+            }
+            self.begun.insert(tenant, has + size);
+            let node = self.nodes.entry(node.0).or_default();
+            node.begun += size;
+            let there = &mut node.tenants.entry(tenant).or_default().begun;
+            there.extend(records.into_iter().map(|(n, r)| ((spool, n), r.clone())));
+        }
+        refused
+    }
+
+    /// `into` has the records of the segments `from`, and takes their place. `false`, and
+    /// nothing is changed, if they are not there one after the other any more. `true` if it
+    /// was done before: the node deletes what the list does not name.
+    pub fn merge(&mut self, node: NodeId, from: &[CompositionId], into: &Stored) -> bool {
+        let tenant = self.nodes.get_mut(&node.0);
+        let Some(tenant) = tenant.and_then(|n| n.tenants.get_mut(&into.tenant.0)) else {
+            return false;
+        };
+        let segments = &mut tenant.segments;
+        if segments.iter().any(|s| s.object == into.object) {
+            return true;
+        }
+        let Some(first) = from.first() else {
+            return false;
+        };
+        let Some(at) = segments.iter().position(|s| s.object == *first) else {
+            return false;
+        };
+        let there = segments[at..].iter().map(|s| s.object).take(from.len());
+        if !there.eq(from.iter().copied()) {
+            return false;
+        }
+        segments.splice(at..at + from.len(), [*into]);
+        true
+    }
+
+    /// What `node` has to know to go on with a file of the start `of`.
+    #[must_use]
+    pub fn position(&self, node: NodeId, of: Start) -> Position {
+        let Some(node) = self.nodes.get(&node.0) else {
+            return Position::default();
+        };
+        let begun = node.tenants.values().flat_map(|t| &t.begun);
+        let begun = begun.filter(|((spool, n), _)| of.is_after(*spool, *n));
+        Position {
+            last: node.last,
+            taken: node.taken.get(&of.spool).copied(),
+            complete_to_ms: node.complete_to_ms,
+            ended: node.ended,
+            damaged: node.damaged,
+            begun: begun.map(|((s, _), r)| (*s, r.clone())).collect(),
+        }
+    }
+
+    /// Everything about `tenant`, node by node.
+    #[must_use]
+    pub fn of(&self, tenant: OrgId) -> Vec<Told> {
+        let nodes = self.nodes.iter();
+        nodes
+            .map(|(id, node)| {
+                let there = node.tenants.get(&tenant.0).cloned().unwrap_or_default();
+                Told {
+                    node: NodeId(*id),
+                    complete_to_ms: node.complete_to_ms,
+                    segments: there.segments,
+                    begun: there.begun.into_values().collect(),
+                    lost: there.lost,
+                    missing_ms: node.missing_ms.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Rows of segments that `node` wrote and can merge: one of a tenant, and not of too
+    /// many tenants at once. Not those that begin with one of `without`.
+    #[must_use]
+    pub fn mergeable(&self, node: NodeId, without: &[CompositionId]) -> Vec<Vec<Stored>> {
+        let without: BTreeSet<Uuid> = without.iter().map(|id| id.0).collect();
+        let node = self.nodes.get(&node.0);
+        let tenants = node.into_iter().flat_map(|n| n.tenants.values());
+        let rows = tenants.flat_map(|t| super::merge::rows(&t.segments));
+        let rows = rows.filter(|row| !without.contains(&row[0].object.0));
+        rows.map(<[Stored]>::to_vec).take(ROWS_MAX).collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -405,7 +405,7 @@
+         };
+         let mut state = self.of.state.lock().lock_or_die("audit.recorder");
+         if self.room {
+-            self.of.keep(&mut state, request, self.begun, ended);
++            self.of.keep(&mut state, request, self.begun.filter(|_| false), ended);
+         } else {
+             self.of.lose(&mut state, request.tenant);
+         }

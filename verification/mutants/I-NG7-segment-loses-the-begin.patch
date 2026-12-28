@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/segment.rs
++++ b/crates/kiseki-audit/src/operations/segment.rs
+@@ -143,7 +143,7 @@
+                 outcome: *self.outcome.get(row).ok_or(SHORT)?,
+                 begun: match *self.begun.get(row).ok_or(SHORT)? {
+                     0 => None,
+-                    n => Some(sequence.wrapping_sub(n)),
++                    n => Some(n),
+                 },
+                 tenant,
+                 who: at(&self.whos, &self.who, row)?,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -87,7 +87,7 @@
+ /// here. One tenant would have to do a thousand things each millisecond, for as long as the
+ /// node runs, to reach the first one of the next start.
+ pub(super) const fn first_sequence(incarnation: u64) -> u64 {
+-    incarnation.saturating_mul(1000)
++    incarnation.saturating_mul(0)
+ }
+ 
+ /// Records of a tenant that could not be kept. All of them ended in
