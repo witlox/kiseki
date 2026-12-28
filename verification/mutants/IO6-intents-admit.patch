@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-log/src/raft/openraft_store.rs b/crates/kiseki-log/src/raft/openraft_store.rs
 --- a/crates/kiseki-log/src/raft/openraft_store.rs
 +++ b/crates/kiseki-log/src/raft/openraft_store.rs
-@@ -847,7 +847,7 @@
+@@ -1045,7 +1045,7 @@
      {
          {
-             let inner = self.state.lock().await;
+             let inner = self.state().await;
 -            inner.effective_state().admit_write(self.shard_id)?;
 +            let _ = inner; // MUTANT: intents never refused
          }

@@ -319,12 +319,21 @@ impl SerializableDelta {
     }
 }
 
+/// What a delta counts for in [`ShardInfo::byte_size`](crate::shard::ShardInfo): its content,
+/// and 128 for its header.
+fn size_of(delta: &Delta) -> u64 {
+    u64::from(delta.header.payload_size) + 128
+}
+
 /// Inner state for the shard state machine.
 pub struct ShardSmInner {
     pub(crate) delta_count: u64,
     pub(crate) tip: u64,
     pub(crate) maintenance: bool,
-    pub(crate) deltas: Vec<Delta>,
+    deltas: Vec<Delta>,
+    /// What [`size_of`] says of all `deltas`. Every write asks this machine something, so
+    /// no answer may go through all that it has.
+    byte_size: u64,
     pub(crate) watermarks: ConsumerWatermarks,
     pub(crate) shard_id: ShardId,
     pub(crate) tenant_id: OrgId,
@@ -458,7 +467,23 @@ impl ShardSmInner {
             .deltas
             .partition_point(|d| d.header.sequence < boundary);
         self.last_about.forget(&self.deltas[..cut]);
-        self.deltas.drain(..cut);
+        self.byte_size -= self.deltas.drain(..cut).map(|d| size_of(&d)).sum::<u64>();
+    }
+
+    /// What the log has, by sequence.
+    pub(crate) fn deltas(&self) -> &[Delta] {
+        &self.deltas
+    }
+
+    /// The log has `deltas`, which are in the order of their sequences, and nothing else.
+    pub(crate) fn set_deltas(&mut self, deltas: Vec<Delta>) {
+        self.byte_size = deltas.iter().map(size_of).sum();
+        self.deltas = deltas;
+    }
+
+    /// The bytes that the log's deltas count for.
+    pub(crate) fn byte_size(&self) -> u64 {
+        self.byte_size
     }
 
     pub(crate) fn new(shard_id: ShardId, tenant_id: OrgId) -> Self {
@@ -467,6 +492,7 @@ impl ShardSmInner {
             tip: 0,
             maintenance: false,
             deltas: Vec::new(),
+            byte_size: 0,
             watermarks: ConsumerWatermarks::new(),
             shard_id,
             tenant_id,
@@ -971,6 +997,7 @@ impl ShardSmInner {
             },
         };
 
+        self.byte_size += size_of(&delta);
         self.deltas.push(delta);
         self.last_about.entry(self.tip);
         self.tip
@@ -1555,14 +1582,14 @@ impl ShardSmInner {
 /// openraft state machine for a Log shard.
 #[derive(Clone)]
 pub struct ShardStateMachine {
-    inner: Arc<tokio::sync::Mutex<ShardSmInner>>,
+    inner: Arc<parking_lot::Mutex<ShardSmInner>>,
     /// Where the latest snapshot is persisted (#372). `None` for an
     /// in-memory shard, whose log does not outlive the process either.
     snapshot_path: Option<Arc<std::path::PathBuf>>,
 }
 
 impl ShardStateMachine {
-    pub(crate) fn new(inner: Arc<tokio::sync::Mutex<ShardSmInner>>) -> Self {
+    pub(crate) fn new(inner: Arc<parking_lot::Mutex<ShardSmInner>>) -> Self {
         Self {
             inner,
             snapshot_path: None,
@@ -1578,9 +1605,30 @@ impl ShardStateMachine {
     }
 }
 
+impl ShardStateMachine {
+    /// The shard's state, for the state machine itself. It keeps its place in the queue,
+    /// so that those who only ask cannot keep it out.
+    ///
+    /// A snapshot that is being built has the state until it is on disk. The task that this
+    /// worker would run next may be the loop of the Raft group, with its heartbeats, and
+    /// no other worker takes that one over unless this one says that it blocks.
+    fn state(&self) -> parking_lot::MutexGuard<'_, ShardSmInner> {
+        if let Some(state) = self.inner.try_lock() {
+            return state;
+        }
+        let on_workers = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        if on_workers {
+            tokio::task::block_in_place(|| self.inner.lock())
+        } else {
+            self.inner.lock()
+        }
+    }
+}
+
 impl RaftSnapshotBuilder<C> for ShardStateMachine {
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<C>, io::Error> {
-        let inner = self.inner.lock().await;
+        let inner = self.state();
         // Shared image builder — inline readback (I-SF5) + postcard
         // encode + size-cap check, identical to `get_current_snapshot`.
         let data = inner.snapshot_bytes()?;
@@ -1625,7 +1673,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogIdOf<C>>, StoredMembershipOf<C>), io::Error> {
-        let inner = self.inner.lock().await;
+        let inner = self.state();
         Ok((inner.last_applied_log, inner.last_membership.clone()))
     }
 
@@ -1633,8 +1681,9 @@ impl RaftStateMachine<C> for ShardStateMachine {
     where
         Strm: futures::Stream<Item = Result<EntryResponder<C>, io::Error>> + Unpin + OptionalSend,
     {
-        let mut inner = self.inner.lock().await;
         while let Some((entry, responder)) = entries.try_next().await? {
+            // An entry at a time: the next one may have to come from the disk.
+            let mut inner = self.state();
             let log_index = entry.log_id.index();
             inner.last_applied_log = Some(entry.log_id);
             let response = match &entry.payload {
@@ -1670,7 +1719,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         if let Some(ref path) = self.snapshot_path {
             // I-SF5: before anything of the snapshot is kept, or a crash
             // between the two would forget that bytes are missing.
-            let mark = self.inner.lock().await.payload_mark.clone();
+            let mark = self.state().payload_mark.clone();
             if let Some(mark) = mark {
                 if !kiseki_raft::snapshot_file::on_disk_covers::<C>(path, meta) {
                     mark.owe(snap.tip)?;
@@ -1678,7 +1727,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
             }
             persist_snapshot(path, meta, &data)?;
         }
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.state();
         if let Some(c) = chunks {
             let key = |(t, c): ChunkKeyBytes| (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
             inner.cluster_chunk_state = c.rows.into_iter().map(|(k, v)| (key(k), v)).collect();
@@ -1716,7 +1765,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         inner.passed = None;
         inner.last_about = LastAbout::up_to(snap.tip);
         // Restore deltas, offloading inline content to the store if available.
-        inner.deltas = snap
+        let deltas = snap
             .deltas
             .iter()
             .map(|sd| {
@@ -1747,6 +1796,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
                 }
             })
             .collect();
+        inner.set_deltas(deltas);
         let mut wm = ConsumerWatermarks::new();
         for (consumer, pos) in &snap.watermarks {
             wm.advance(consumer, SequenceNumber(*pos));
@@ -1764,7 +1814,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<C>>, io::Error> {
-        let inner = self.inner.lock().await;
+        let inner = self.state();
         let Some(ref last) = inner.last_applied_log else {
             // #372: an empty machine is a restart. openraft's startup asks for
             // the current snapshot to restore from before re-applying the
@@ -2302,12 +2352,12 @@ mod tests {
         assert!(!moved(inner.apply_command(&relocate(1, 2, 4), 6)));
 
         // A snapshot carries the relocation to a fresh node's index.
-        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner)));
+        let mut sm_a = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(inner)));
         let snap = sm_a.build_snapshot().await.expect("build_snapshot");
         let mut b = fresh_inner();
         let b_index = Arc::new(PlacementOverrides::beside(|_| vec![1, 2, 3]));
         b.attach_placement_overrides(Arc::clone(&b_index));
-        let b = Arc::new(tokio::sync::Mutex::new(b));
+        let b = Arc::new(parking_lot::Mutex::new(b));
         let mut sm_b = ShardStateMachine::new(Arc::clone(&b));
         sm_b.install_snapshot(&snap.meta, snap.snapshot)
             .await
@@ -2315,7 +2365,7 @@ mod tests {
         assert_eq!(b_index.get(&ChunkId(c)), Some(vec![1, 4, 3]));
 
         // A tombstoned row is never moved.
-        let mut b = b.lock().await;
+        let mut b = b.lock();
         b.apply_command(
             &LogCommand::DecrementChunkRefcount {
                 tenant_id_bytes: t,
@@ -2358,7 +2408,7 @@ mod tests {
         a.attach_placement_overrides(Arc::clone(&attached));
         assert_eq!(attached.get(&ChunkId(c)), Some(vec![1, 2, 3]));
 
-        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)));
+        let mut sm_a = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(a)));
         let snap = sm_a.build_snapshot().await.expect("build_snapshot");
         let (mut b, installed) = (fresh_inner(), index());
         b.attach_placement_overrides(Arc::clone(&installed));
@@ -2369,7 +2419,7 @@ mod tests {
             gone,
             Some(&[7, 8, 9]),
         );
-        let b = Arc::new(tokio::sync::Mutex::new(b));
+        let b = Arc::new(parking_lot::Mutex::new(b));
         let mut sm_b = ShardStateMachine::new(Arc::clone(&b));
         sm_b.install_snapshot(&snap.meta, snap.snapshot)
             .await
@@ -2377,7 +2427,7 @@ mod tests {
         assert_eq!(installed.get(&ChunkId(c)), Some(vec![1, 2, 3]));
         assert_eq!(installed.get(&gone), None);
 
-        let mut b = b.lock().await;
+        let mut b = b.lock();
         let key = (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
         b.apply_command(&write(vec![1, 2, 3, 4, 5, 6]), 2);
         assert_eq!(b.cluster_chunk_state[&key].placement, [1, 2, 3], "it lives");
@@ -2690,12 +2740,12 @@ mod tests {
         assert_eq!([1, 2, 3].map(|k| about(&inner, &[k])), [9, 8, 8]);
 
         // A snapshot does not say how an entry came.
-        let mut from = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner)));
+        let mut from = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(inner)));
         let snapshot = from.build_snapshot().await.unwrap();
-        let mut to = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(fresh_inner())));
+        let mut to = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(fresh_inner())));
         let installed = to.install_snapshot(&snapshot.meta, snapshot.snapshot);
         installed.await.unwrap();
-        assert_eq!(about(&*to.inner.lock().await, &[3]), 9);
+        assert_eq!(about(&to.inner.lock(), &[3]), 9);
     }
 
     /// Another node's older write can come to the log after a newer one, and
@@ -2787,6 +2837,59 @@ mod tests {
         assert_eq!(inner.settled.floor(), Some(PerspectiveSeq(hlc(5, 0, 1))));
     }
 
+    /// The state machine waits for a snapshot that is being written. What its worker
+    /// would run next is the loop of the Raft group, and that must not wait too.
+    #[test]
+    fn a_state_machine_that_waits_lets_the_next_task_run() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = Arc::new(parking_lot::Mutex::new(fresh_inner()));
+        let mut machine = ShardStateMachine::new(Arc::clone(&state));
+        let (ran, told) = std::sync::mpsc::channel();
+        let held = state.lock();
+        let waits = rt.spawn(async move {
+            // Woken by this task, it is the next one of this worker.
+            tokio::spawn(async move { ran.send(()) });
+            machine.applied_state().await.is_ok()
+        });
+        let next = told.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert!(rt.block_on(waits).unwrap());
+        assert!(next.is_ok(), "the next task waited too");
+    }
+
+    /// The size of a log is kept, not added up, and has to stay what the sum would be.
+    #[tokio::test]
+    async fn the_size_of_a_log_is_that_of_its_deltas() {
+        let sum = |inner: &ShardSmInner| inner.deltas().iter().map(size_of).sum::<u64>();
+        let mut inner = fresh_inner();
+        assert_eq!(inner.byte_size(), 0);
+        for ms in 1..=6 {
+            let _ = inner.apply_command(&mk_incorporate(org(1), hlc(ms, 0, 1)), ms);
+        }
+        let six = inner.byte_size();
+        assert_eq!(inner.deltas().len(), 6);
+        assert_eq!(six, sum(&inner));
+        inner.forget_below(SequenceNumber(4));
+        assert_eq!(inner.deltas().len(), 3);
+        assert_eq!(inner.byte_size(), sum(&inner));
+        assert!((1..six).contains(&inner.byte_size()));
+
+        let left = inner.byte_size();
+        let mut from = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(inner)));
+        let snapshot = from.build_snapshot().await.unwrap();
+        let mut other = fresh_inner();
+        let _ = other.apply_command(&mk_incorporate(org(1), hlc(9, 0, 1)), 1);
+        let to = Arc::new(parking_lot::Mutex::new(other));
+        let mut machine = ShardStateMachine::new(Arc::clone(&to));
+        let installed = machine.install_snapshot(&snapshot.meta, snapshot.snapshot);
+        installed.await.unwrap();
+        assert_eq!(to.lock().byte_size(), left);
+    }
+
     /// A node that is installed from a snapshot decides as the others do.
     #[tokio::test]
     async fn a_snapshot_carries_what_is_settled() {
@@ -2796,13 +2899,13 @@ mod tests {
         }
         settle(&mut from, hlc(5, 0, 1));
         let settled = from.settled.clone();
-        let mut from = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(from)));
+        let mut from = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(from)));
         let snapshot = from.build_snapshot().await.unwrap();
-        let to = Arc::new(tokio::sync::Mutex::new(fresh_inner()));
+        let to = Arc::new(parking_lot::Mutex::new(fresh_inner()));
         let mut machine = ShardStateMachine::new(Arc::clone(&to));
         let installed = machine.install_snapshot(&snapshot.meta, snapshot.snapshot);
         installed.await.unwrap();
-        let mut to = to.lock().await;
+        let mut to = to.lock();
         assert_eq!(to.settled, settled);
         assert_eq!(to.take_passed(), None, "not known after a snapshot");
         assert_eq!(to.take_passed(), Some(BTreeSet::new()));
@@ -3325,14 +3428,14 @@ mod tests {
             3,
         );
         let expected_config = a.config.clone();
-        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)));
+        let mut sm_a = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(a)));
         let snapshot = sm_a.build_snapshot().await.expect("build_snapshot");
 
-        let mut sm_b = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(fresh_inner())));
+        let mut sm_b = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(fresh_inner())));
         sm_b.install_snapshot(&snapshot.meta, snapshot.snapshot)
             .await
             .expect("install_snapshot");
-        let b = sm_b.inner.lock().await;
+        let b = sm_b.inner.lock();
         assert_eq!((b.range_start, b.range_end), (range_start, range_end));
         assert_eq!(b.state, crate::shard::ShardState::Splitting);
         assert_eq!(b.config, expected_config);
@@ -3359,14 +3462,14 @@ mod tests {
         let mut dead_row = a.cluster_chunk_state[&key].clone();
         (dead_row.refcount, dead_row.tombstoned) = (0, true);
         a.cluster_chunk_state.insert(dead, dead_row);
-        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)));
+        let mut sm_a = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(a)));
         let snapshot = sm_a.build_snapshot().await.expect("build_snapshot");
 
-        let mut sm_b = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(fresh_inner())));
+        let mut sm_b = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(fresh_inner())));
         sm_b.install_snapshot(&snapshot.meta, snapshot.snapshot)
             .await
             .expect("install_snapshot");
-        let b = sm_b.inner.lock().await;
+        let b = sm_b.inner.lock();
         let row = b.cluster_chunk_state.get(&key).expect("row restored");
         assert_eq!((row.refcount, row.placement.clone()), (2, vec![1, 2, 3]));
         assert_eq!((row.created_ms, row.original_len), (11, 99));
@@ -3395,13 +3498,13 @@ mod tests {
             <openraft::alias::CommittedLeaderIdOf<C> as openraft::vote::RaftLeaderId>::new(1, 1),
             1,
         ));
-        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)))
+        let mut sm_a = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(a)))
             .with_snapshot_path(path.clone());
         let built = sm_a.build_snapshot().await.expect("build_snapshot");
         assert!(path.exists(), "persisted before the builder returns");
 
         let mut restarted =
-            ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(fresh_inner())))
+            ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(fresh_inner())))
                 .with_snapshot_path(path);
         let offered = restarted
             .get_current_snapshot()
@@ -3423,7 +3526,7 @@ mod tests {
             let mark = crate::payloads::PayloadMark::open(&path).unwrap();
             let mut inner = inner;
             inner.payload_mark = Some(Arc::clone(&mark));
-            let sm = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner)))
+            let sm = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(inner)))
                 .with_snapshot_path(path);
             (sm, mark)
         };
@@ -3520,7 +3623,7 @@ mod tests {
             Some(&payload[..])
         );
 
-        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner_a)));
+        let mut sm_a = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(inner_a)));
         let snapshot = sm_a.build_snapshot().await.expect("build_snapshot");
         let bytes = snapshot.snapshot.get_ref().clone();
         // Postcard image carries the read-back ciphertext — both
@@ -3532,12 +3635,12 @@ mod tests {
 
         // Install into a fresh SM with its own (empty) inline store.
         let (inner_b, store_b) = inner_with_store();
-        let mut sm_b = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner_b)));
+        let mut sm_b = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(inner_b)));
         sm_b.install_snapshot(&snapshot.meta, snapshot.snapshot)
             .await
             .expect("install_snapshot");
 
-        let inner_b = sm_b.inner.lock().await;
+        let inner_b = sm_b.inner.lock();
         assert_eq!(inner_b.tip, 1);
         assert_eq!(inner_b.delta_count, 1);
         assert_eq!(inner_b.deltas.len(), 1);

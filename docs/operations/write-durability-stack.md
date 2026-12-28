@@ -187,6 +187,11 @@ An opt-in coalescer exists (#151 / W6): setting **both**
 `append_batch` to `PersistMode::Buffer` and merges fsyncs in a window
 (`openraft_store.rs:247`). It is **off unless both are set**.
 
+A node's **vote** is synced before it is given, with the coalescer on or
+off: a node that forgets its vote could vote twice in one term. Until
+2026-12-28 the coalescer left it to the next window. The committed
+position is synced every time as well.
+
 Order-of-magnitude demand, 6 nodes at RF=3:
 
 ```

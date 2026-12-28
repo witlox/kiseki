@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -971,6 +971,11 @@
+@@ -997,6 +997,11 @@
              },
          };
  
@@ -10,6 +10,6 @@ diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src
 +            prev.header.hashed_key = delta.header.hashed_key;
 +            prev.payload.ciphertext.clone_from(&delta.payload.ciphertext);
 +        }
+         self.byte_size += size_of(&delta);
          self.deltas.push(delta);
          self.last_about.entry(self.tip);
-         self.tip

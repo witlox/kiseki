@@ -1,10 +1,9 @@
 diff --git a/crates/kiseki-log/src/raft/openraft_store.rs b/crates/kiseki-log/src/raft/openraft_store.rs
-index 7e6e9af1..74a09bf5 100644
 --- a/crates/kiseki-log/src/raft/openraft_store.rs
 +++ b/crates/kiseki-log/src/raft/openraft_store.rs
-@@ -1287,7 +1287,7 @@ impl OpenRaftLogStore {
+@@ -1389,7 +1389,7 @@
      pub(crate) async fn settled_at(&self, seq: PerspectiveSeq) -> Option<SequenceNumber> {
-         let inner = self.state.lock().await;
+         let inner = self.state().await;
          let settled = inner.settled.covers(seq);
 -        settled.then_some(SequenceNumber(inner.tip))
 +        (settled || inner.tip > 0).then_some(SequenceNumber(inner.tip))

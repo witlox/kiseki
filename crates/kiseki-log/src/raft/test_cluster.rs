@@ -46,7 +46,7 @@ pub struct RaftTestNode {
     /// The Raft handle for this node.
     pub raft: Arc<Raft<C, ShardStateMachine>>,
     /// Shared state machine inner (for direct reads).
-    pub state: Arc<tokio::sync::Mutex<ShardSmInner>>,
+    pub state: Arc<parking_lot::Mutex<ShardSmInner>>,
     /// Node ID.
     pub node_id: u64,
 }
@@ -215,7 +215,7 @@ async fn build_node(
     router: Arc<TestRouter>,
 ) -> Result<RaftTestNode, LogError> {
     let log_store = FjallRaftLogStore::<C>::open(path).map_err(|_| LogError::Unavailable)?;
-    let sm_inner = Arc::new(tokio::sync::Mutex::new(ShardSmInner::new(
+    let sm_inner = Arc::new(parking_lot::Mutex::new(ShardSmInner::new(
         shard_id, tenant_id,
     )));
     let state_machine = ShardStateMachine::new(Arc::clone(&sm_inner));
@@ -434,10 +434,11 @@ impl RaftTestCluster {
     }
 
     /// Read deltas from a specific node's state machine.
-    pub async fn read_from(&self, node_id: u64) -> Vec<Delta> {
+    #[must_use]
+    pub fn read_from(&self, node_id: u64) -> Vec<Delta> {
         let node = &self.nodes[&node_id];
-        let inner = node.state.lock().await;
-        inner.deltas.clone()
+        let inner = node.state.lock();
+        inner.deltas().to_vec()
     }
 
     /// Isolate a node (symmetric partition).
@@ -485,9 +486,9 @@ impl RaftTestCluster {
     /// advance cluster-wide. Refuse instead of wedging silently.
     /// Bootstrap (`RaftTestCluster::new` → `initialize`) is
     /// unaffected: no consumer is registered yet, boundary is 0.
-    async fn guard_replica_add(&self, leader_id: u64) -> Result<(), LogError> {
+    fn guard_replica_add(&self, leader_id: u64) -> Result<(), LogError> {
         let boundary = {
-            let inner = self.nodes[&leader_id].state.lock().await;
+            let inner = self.nodes[&leader_id].state.lock();
             inner.watermarks.gc_boundary().unwrap_or(SequenceNumber(0))
         };
         if boundary.0 > 1 {
@@ -518,7 +519,7 @@ impl RaftTestCluster {
             .wait_for_leader(Duration::from_secs(5))
             .await
             .ok_or(LogError::Unavailable)?;
-        self.guard_replica_add(leader_id).await?;
+        self.guard_replica_add(leader_id)?;
 
         let path = self.log_dir.path().join(format!("node-{new_id}"));
         let node = build_node(
@@ -601,7 +602,7 @@ impl RaftTestCluster {
             .ok_or(LogError::Unavailable)?;
         let current_voters: HashSet<u64> = self.voter_ids().await.into_iter().collect();
         if voters.keys().any(|id| !current_voters.contains(id)) {
-            self.guard_replica_add(leader_id).await?;
+            self.guard_replica_add(leader_id)?;
         }
         let voter_ids: std::collections::BTreeSet<u64> = voters.keys().copied().collect();
         self.ask_leader("change_membership", |raft| {
@@ -805,7 +806,7 @@ mod tests {
         };
         assert_eq!(again, first);
         for node in cluster.nodes.keys() {
-            assert!(cluster.read_from(*node).await.len() <= 1, "node {node}");
+            assert!(cluster.read_from(*node).len() <= 1, "node {node}");
         }
         cluster.shutdown().await;
     }
@@ -830,7 +831,7 @@ mod tests {
 
         // Read from all nodes — all should have the delta.
         for node_id in 1..=3 {
-            let deltas = cluster.read_from(node_id).await;
+            let deltas = cluster.read_from(node_id);
             assert!(
                 !deltas.is_empty(),
                 "node {node_id} should have the replicated delta"

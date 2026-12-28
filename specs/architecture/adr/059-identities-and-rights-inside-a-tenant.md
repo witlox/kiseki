@@ -1244,10 +1244,14 @@ switched off. Median of three runs, in milliseconds.
   leader answers. **The barrier does not start with the headers** (*architect default*): a
   body of 4 KiB arrives with them, so that would gain as little, and a judgement would
   begin before the body is there.
-- What is left is the round to the leader itself, and under many writers the wait for the
-  disk in the loop of the Raft group. The way out is there, and not in the barrier; it is
-  owed. Until then this is the price of `I-Acc3`: a node must not judge by what it had
-  a moment ago.
+- What is left is the round to the leader itself. That is the price of `I-Acc3`: a node must
+  not judge by what it had a moment ago.
+- **With 64 writers it was not the disk, as was written here, but a lock** (2026-12-28). The
+  state of a shard was behind a lock that is handed on in order, and stood idle until each
+  next task had been woken. It is another lock now, and the tip of a log is read without
+  going through it. The last row of the table, measured again with the judgement on: 9.5 ms
+  instead of 21.4 (five runs: 8.4, 9.3, 9.5, 11.9, and 31.7 where the disk stood still). With 8
+  writers it brings nothing that can be told from the noise (3.9, 4.7 and 6.7 ms).
 
 **The namespace's list and policy** come from the node's copy of the control plane,
 confirmed no more than `δ_Z` = 60 s before the request began; for reads, the stricter

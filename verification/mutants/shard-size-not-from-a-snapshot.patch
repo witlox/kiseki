@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -477,7 +477,6 @@
+ 
+     /// The log has `deltas`, which are in the order of their sequences, and nothing else.
+     pub(crate) fn set_deltas(&mut self, deltas: Vec<Delta>) {
+-        self.byte_size = deltas.iter().map(size_of).sum();
+         self.deltas = deltas;
+     }
+ 

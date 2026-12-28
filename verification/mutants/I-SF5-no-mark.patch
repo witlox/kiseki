@@ -2,11 +2,10 @@ I-SF5: a node that installs another member's snapshot does not note that
 small objects' bytes may be missing.
 
 diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
-index 54d0d1c4..cafe749d 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -1627,7 +1627,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
-             let mark = self.inner.lock().await.payload_mark.clone();
+@@ -1722,7 +1722,7 @@
+             let mark = self.state().payload_mark.clone();
              if let Some(mark) = mark {
                  if !kiseki_raft::snapshot_file::on_disk_covers::<C>(path, meta) {
 -                    mark.owe(snap.tip)?;

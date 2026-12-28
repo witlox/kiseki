@@ -100,7 +100,7 @@ async fn then_majority_replicated(w: &mut KisekiWorld) {
     // Count nodes that have at least one delta.
     let mut replicated_count = 0u32;
     for node_id in 1..=3u64 {
-        let deltas = c.read_from(node_id).await;
+        let deltas = c.read_from(node_id);
         if !deltas.is_empty() {
             replicated_count += 1;
         }
@@ -121,7 +121,7 @@ async fn then_return_after_majority(w: &mut KisekiWorld) {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut acked = 0u32;
     for node_id in 1..=3u64 {
-        if !c.read_from(node_id).await.is_empty() {
+        if !c.read_from(node_id).is_empty() {
             acked += 1;
         }
     }
@@ -135,7 +135,7 @@ async fn then_return_after_majority(w: &mut KisekiWorld) {
 async fn when_read_leader(w: &mut KisekiWorld) {
     let c = cluster(w);
     let leader_id = c.leader().await.expect("should have leader");
-    let deltas = c.read_from(leader_id).await;
+    let deltas = c.read_from(leader_id);
     w.last_read_data = deltas.last().map(|d| d.payload.ciphertext.clone());
 }
 
@@ -166,7 +166,7 @@ async fn when_read_follower(w: &mut KisekiWorld) {
     let leader_id = c.leader().await.expect("should have leader");
     // Pick a follower (any node that is not the leader).
     let follower_id = (1..=3u64).find(|&id| id != leader_id).unwrap();
-    let deltas = c.read_from(follower_id).await;
+    let deltas = c.read_from(follower_id);
     w.last_read_data = deltas.last().map(|d| d.payload.ciphertext.clone());
 }
 
@@ -220,7 +220,7 @@ async fn then_election_time(w: &mut KisekiWorld) {
 async fn then_deltas_survive(w: &mut KisekiWorld) {
     let c = cluster(w);
     let new_leader = c.leader().await.expect("should have new leader");
-    let deltas = c.read_from(new_leader).await;
+    let deltas = c.read_from(new_leader);
     // If deltas were written before the election, they survive.
     // This is a structural guarantee of Raft consensus.
     // The test verifies we can still read from the new leader.
@@ -320,7 +320,7 @@ async fn then_catches_up(w: &mut KisekiWorld) {
     let c = cluster(w);
     // After restore, node 2 should have replicated data.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let deltas = c.read_from(2).await;
+    let deltas = c.read_from(2);
     // Node 2 should have caught up via Raft log replay.
     // (It may or may not have deltas depending on what was written while
     // it was partitioned, but post-restore writes should replicate.)
@@ -368,7 +368,7 @@ async fn then_snapshot(w: &mut KisekiWorld) {
     let c = cluster(w);
     let _ = c.write_delta(0xCC).await.expect("write should commit");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let n4 = c.read_from(4).await;
+    let n4 = c.read_from(4);
     assert!(
         !n4.is_empty(),
         "node-4 must have caught up to current state"
@@ -378,10 +378,10 @@ async fn then_snapshot(w: &mut KisekiWorld) {
 #[then("node-4 begins receiving new log entries")]
 async fn then_new_entries(w: &mut KisekiWorld) {
     let c = cluster(w);
-    let before = c.read_from(4).await.len();
+    let before = c.read_from(4).len();
     let _ = c.write_delta(0xCD).await.expect("write should commit");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let after = c.read_from(4).await.len();
+    let after = c.read_from(4).len();
     assert!(
         after > before,
         "node-4 must receive new entries after admission",
@@ -828,7 +828,7 @@ async fn when_heartbeat(w: &mut KisekiWorld) {
         .expect("AppendEntries-bearing write should commit");
     tokio::time::sleep(Duration::from_millis(200)).await;
     // node-2 receives the entry — proof that messages flowed leader → follower.
-    let n2 = c.read_from(2).await;
+    let n2 = c.read_from(2);
     assert!(
         !n2.is_empty(),
         "node-2 must observe leader-originated entries (heartbeat path alive)"
@@ -843,7 +843,7 @@ async fn when_heartbeat(w: &mut KisekiWorld) {
 async fn then_delta_local_log(w: &mut KisekiWorld) {
     let c = cluster(w);
     let leader_id = c.leader().await.unwrap_or(1);
-    let deltas = c.read_from(leader_id).await;
+    let deltas = c.read_from(leader_id);
     assert!(
         !deltas.is_empty(),
         "delta should be in leader's (node-{leader_id}) local log"
@@ -861,7 +861,7 @@ async fn then_replicated_one_follower(w: &mut KisekiWorld) {
         if node_id == leader_id {
             continue;
         }
-        if !c.read_from(node_id).await.is_empty() {
+        if !c.read_from(node_id).is_empty() {
             follower_has_delta = true;
             break;
         }
@@ -886,7 +886,7 @@ async fn then_ack_after_majority(w: &mut KisekiWorld) {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut count = 0u32;
     for nid in 1..=3u64 {
-        if !c.read_from(nid).await.is_empty() {
+        if !c.read_from(nid).is_empty() {
             count += 1;
         }
     }
@@ -903,7 +903,7 @@ async fn when_immediate_read_leader(w: &mut KisekiWorld, shard: String) {
     // Read from Raft cluster leader.
     let c = cluster(w);
     let leader_id = c.leader().await.unwrap_or(1);
-    let deltas = c.read_from(leader_id).await;
+    let deltas = c.read_from(leader_id);
     w.last_read_data = deltas.last().map(|d| d.payload.ciphertext.clone());
 
     // Also read from log_store for compatibility.
@@ -938,7 +938,7 @@ async fn then_delta_payload_returned(w: &mut KisekiWorld, _payload: String) {
 async fn when_read_follower_before_repl(w: &mut KisekiWorld) {
     let c = cluster(w);
     // Read from node-2 immediately (before replication may complete).
-    let deltas = c.read_from(2).await;
+    let deltas = c.read_from(2);
     w.last_read_data = deltas.last().map(|d| d.payload.ciphertext.clone());
 }
 
@@ -1026,7 +1026,7 @@ async fn then_100_deltas_present(w: &mut KisekiWorld) {
     // A second election may be on: the scenario is about what is committed.
     let leader_id = c.wait_for_leader(Duration::from_secs(5)).await;
     let leader_id = leader_id.expect("should have new leader");
-    let deltas = c.read_from(leader_id).await;
+    let deltas = c.read_from(leader_id);
     // We wrote 50 deltas (capped for speed). Verify they survived.
     assert!(
         !deltas.is_empty(),
@@ -1127,7 +1127,7 @@ async fn then_quorum_lost_error(w: &mut KisekiWorld, _shard: String) {
 async fn then_stale_reads_ok(w: &mut KisekiWorld) {
     let c = cluster(w);
     // Stale reads from the old leader's state machine should still work.
-    let deltas = c.read_from(1).await;
+    let deltas = c.read_from(1);
     // read_from reads directly from the state machine, so it works even
     // without quorum. The result may be stale, which is acceptable.
     let _ = deltas;
@@ -1169,7 +1169,7 @@ async fn then_catches_up_replay(w: &mut KisekiWorld) {
     // Write something new and verify node-2 gets it.
     c.write_delta(0xF1).await.expect("write should succeed");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let deltas = c.read_from(2).await;
+    let deltas = c.read_from(2);
     assert!(
         !deltas.is_empty(),
         "node-2 should catch up via log replay after restoration"
@@ -1194,10 +1194,10 @@ async fn when_node4_added(w: &mut KisekiWorld) {
 #[then("begins receiving new log entries")]
 async fn then_begins_new_entries(w: &mut KisekiWorld) {
     let c = cluster(w);
-    let before = c.read_from(4).await.len();
+    let before = c.read_from(4).len();
     let _ = c.write_delta(0xD0).await.expect("write should commit");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let after = c.read_from(4).await.len();
+    let after = c.read_from(4).len();
     assert!(
         after > before,
         "node-4 must receive new entries after admission"
@@ -1332,7 +1332,7 @@ async fn then_snapshot_not_100k(w: &mut KisekiWorld) {
     let c = cluster(w);
     let _ = c.write_delta(0xCE).await.expect("write should commit");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let n4 = c.read_from(4).await;
+    let n4 = c.read_from(4);
     assert!(
         !n4.is_empty(),
         "node-4 must have caught up to current state"
@@ -1349,8 +1349,8 @@ async fn then_full_state(w: &mut KisekiWorld) {
         let Some(leader_id) = c.leader().await else {
             return; // Cluster transient state — the convergence Then below also runs.
         };
-        let leader_entries = c.read_from(leader_id).await;
-        let n4_entries = c.read_from(4).await;
+        let leader_entries = c.read_from(leader_id);
+        let n4_entries = c.read_from(4);
         assert_eq!(
             n4_entries.len(),
             leader_entries.len(),
@@ -1368,10 +1368,10 @@ async fn then_full_state(w: &mut KisekiWorld) {
 #[then("node-4 begins receiving new entries from the snapshot point")]
 async fn then_new_entries_from_snapshot(w: &mut KisekiWorld) {
     let c = cluster(w);
-    let before = c.read_from(4).await.len();
+    let before = c.read_from(4).len();
     let _ = c.write_delta(0xCF).await.expect("write should commit");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let after = c.read_from(4).await.len();
+    let after = c.read_from(4).len();
     assert!(
         after > before,
         "node-4 must receive new entries from the snapshot point"
@@ -1396,7 +1396,7 @@ async fn then_loads_local_log(w: &mut KisekiWorld) {
     // finish replay before reading.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let c = cluster(w);
-    let deltas = c.read_from(2).await;
+    let deltas = c.read_from(2);
     assert!(
         !deltas.is_empty(),
         "after restart, node-2 must have entries replayed from its local redb log"
@@ -1411,7 +1411,7 @@ async fn then_receives_missing(w: &mut KisekiWorld) {
     // Write via Raft and check node-2 gets it.
     c.write_delta(0xF5).await.expect("write should succeed");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let deltas = c.read_from(2).await;
+    let deltas = c.read_from(2);
     assert!(
         !deltas.is_empty(),
         "node-2 should receive entries from leader after restart"
@@ -1423,7 +1423,7 @@ async fn then_catches_up_no_snapshot(w: &mut KisekiWorld) {
     let c = cluster(w);
     // Node-2 catches up via log replay (not snapshot) since the test
     // cluster snapshot transfer is not implemented.
-    let deltas = c.read_from(2).await;
+    let deltas = c.read_from(2);
     assert!(
         !deltas.is_empty(),
         "node should catch up via log replay without snapshot"
@@ -1646,7 +1646,7 @@ async fn then_node_snapshot_catchup(w: &mut KisekiWorld) {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !c.read_from(4).await.is_empty(),
+        !c.read_from(4).is_empty(),
         "node-4 must have committed entries after catch-up"
     );
 }
@@ -1716,7 +1716,7 @@ async fn then_receives_log_no_vote(w: &mut KisekiWorld) {
     let _ = c.write_delta(0xB3).await.expect("write should commit");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !c.read_from(4).await.is_empty(),
+        !c.read_from(4).is_empty(),
         "learner node-4 must still receive committed log entries"
     );
 }
@@ -1726,7 +1726,7 @@ async fn then_can_serve_reads(w: &mut KisekiWorld) {
     let c = cluster(w);
     // Stale-OK reads on a learner: read_from returns whatever the
     // learner's state machine has applied.
-    let deltas = c.read_from(4).await;
+    let deltas = c.read_from(4);
     assert!(
         !deltas.is_empty(),
         "learner node-4 must serve at least the entries it has applied"

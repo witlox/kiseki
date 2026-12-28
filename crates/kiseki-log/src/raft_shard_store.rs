@@ -2374,9 +2374,8 @@ impl RaftShardStore {
                 .join()
                 .map_err(|_| LogError::Unavailable)
         };
-        // The task that this worker would run next may have just been given
-        // the lock that the call waits for, and no other worker takes it over
-        // unless this one says that it blocks.
+        // The call may wait for the task that this worker would run next, and no
+        // other worker takes that one over unless this one says that it blocks.
         let caller = tokio::runtime::Handle::try_current();
         let on_workers = |h: tokio::runtime::Handle| {
             h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
@@ -2685,7 +2684,7 @@ async fn advance_hydrator_watermark_round(
             ids: &membership.voters,
             changing: store.voters_changing(),
         },
-        store.shard_health().await.tip.0,
+        store.current_tip().await.0,
     );
     let warn = watch
         .warned
@@ -3041,7 +3040,7 @@ async fn read_index_tip(
         .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
         .await
         .map_err(|_| LogError::LeaderUnavailable(shard_id))?;
-    Ok(store.shard_health().await.tip)
+    Ok(store.current_tip().await)
 }
 
 /// I-V3: a shard's on-demand recovery rounds for the POSIX read barrier.
@@ -5293,11 +5292,11 @@ mod tests {
         assert_eq!(tip.expect("both enter").0, 2);
     }
 
-    /// A task that gives the state lock to another one and then makes a
-    /// blocking call must not keep that one from running: the call needs the
-    /// lock too, and the shard would stand still for good.
+    /// A task that wakes another one and then makes a blocking call must not keep
+    /// that one from running: the call may wait for it, and the shard would stand
+    /// still for good.
     #[test]
-    fn a_blocking_call_lets_the_next_in_line_for_the_state_run() {
+    fn a_blocking_call_lets_the_task_run_that_it_waits_for() {
         let (done, ended) = std::sync::mpsc::channel();
         // A thread of its own, so that a deadlock fails the test.
         std::thread::spawn(move || {
@@ -5313,17 +5312,13 @@ mod tests {
             let _outlives_the_tasks = Arc::clone(&store);
             // Spawned, so that it runs on a worker.
             let blocking = rt.spawn(async move {
-                let held = store.get_shard(id).unwrap().hold_state().await;
-                let next = Arc::clone(&store);
-                let next = tokio::spawn(async move { next.take_tombstoned_chunks(id).await });
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                drop(held);
-                let found = store.shard_tenant(id);
-                next.await.unwrap().unwrap();
-                found
+                let (ran, next) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move { ran.send(()) });
+                let shard = store.get_shard(id).unwrap();
+                store.run_blocking(&shard, |_| Box::pin(next))
             });
-            let found = rt.block_on(blocking).unwrap();
-            done.send(found == Some(tenant)).unwrap();
+            let ran = rt.block_on(blocking).unwrap();
+            done.send(ran.is_ok_and(|ran| ran.is_ok())).unwrap();
         });
         let right = ended.recv_timeout(Duration::from_secs(20));
         assert_eq!(right, Ok(true), "Err: neither task got further");

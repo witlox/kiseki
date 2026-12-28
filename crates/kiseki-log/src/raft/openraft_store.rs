@@ -80,17 +80,22 @@ pub struct OpenRaftLogStore {
     /// Shared between the `RaftStateMachine` apply path and outside
     /// readers (`read_deltas`, routing).
     ///
-    /// **`tokio::sync::Mutex`, deliberately — it is FIFO-fair.** This was
-    /// `futures::lock::Mutex` until 2026-12-13, whose `lock()` takes an
-    /// uncontended mutex immediately without queueing. A hydrator draining a
-    /// backlog re-locks faster than a queued waiter can be woken and polled,
-    /// so write apply **starved outright**: `measure_sm_mutex_contention`
-    /// recorded 140.6 us baseline writes against **zero completions in 20 s**
-    /// while the reader logged 931,678 iterations, on a 16-worker runtime.
-    /// Fairness is what makes the lag-based backpressure of #261 safe to
-    /// build — throttling on a barging lock feeds the starvation it is
-    /// meant to relieve.
-    state: Arc<tokio::sync::Mutex<ShardSmInner>>,
+    /// **`parking_lot::Mutex`, deliberately.** Each write takes it several times, for
+    /// a microsecond or less, and a snapshot, a read of many deltas and an applied
+    /// batch for milliseconds. Two other kinds were measured, and neither will do:
+    ///
+    /// - `futures::lock::Mutex` (until 2026-12-13) lets whoever comes by take it before
+    ///   a task that waits is woken: a hydrator with a backlog kept all writes out
+    ///   for 20 s (`measure_sm_mutex_contention`). This one is handed on every half
+    ///   millisecond or so, to whoever is parked longest. The state machine stays
+    ///   parked until it has it, so writes go on: they take about twice as long.
+    /// - `tokio::sync::Mutex` (until 2026-12-28) is always handed on in order, so it is
+    ///   idle until the next task has been woken and polled. With 64 writers each
+    ///   waited 1 to 2.6 ms at every turn, and a small PUT took 21 ms instead of 8.
+    ///
+    /// The guard is not `Send`, so nobody can hold it over an `await`. Outside the state
+    /// machine take it by [`Self::state`] only, which does not block its thread.
+    state: Arc<parking_lot::Mutex<ShardSmInner>>,
     shard_id: ShardId,
     tenant_id: OrgId,
     /// Local Raft node id (ADR-042 §4). Stashed at construction so that nobody has
@@ -251,7 +256,7 @@ impl OpenRaftLogStore {
         }
         let on_disk = data_dir.map(|dir| on_disk(dir, shard_id)).transpose()?;
         sm_inner.payload_mark = on_disk.as_ref().map(|(_, mark)| Arc::clone(mark));
-        let state_inner = Arc::new(tokio::sync::Mutex::new(sm_inner));
+        let state_inner = Arc::new(parking_lot::Mutex::new(sm_inner));
         let mut state_machine = ShardStateMachine::new(Arc::clone(&state_inner));
         if let Some((path, _)) = &on_disk {
             state_machine = state_machine.with_snapshot_path(path.clone());
@@ -597,7 +602,7 @@ impl OpenRaftLogStore {
     /// ADR-033 §3a, ADR-034 §2a: a split or a merge that has begun holds the
     /// members ([`Splits::holds_members`]). That lasts seconds.
     pub(crate) async fn members_may_change(&self) -> Result<(), LogError> {
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         if inner.splits.holds_members() {
             return Err(LogError::ShardBusy {
                 shard_id: self.shard_id,
@@ -775,7 +780,7 @@ impl OpenRaftLogStore {
             }
             tokio::time::sleep(SPLIT_POLL).await;
         }
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         inner.effective_state().admit_write(self.shard_id)?;
         if !inner.takes(operation, hashed_key) {
             return Err(LogError::KeyOutOfRange(self.shard_id));
@@ -787,7 +792,7 @@ impl OpenRaftLogStore {
     /// with these `keys`. `None`: the range that it has applied does not have
     /// one of them.
     pub(crate) async fn last_about(&self, keys: &[[u8; 32]]) -> Option<SequenceNumber> {
-        self.state.lock().await.last_about(keys)
+        self.state().await.last_about(keys)
     }
 
     /// Wait while a split has stopped the writes about `key` (ADR-033 §3a). The
@@ -795,7 +800,7 @@ impl OpenRaftLogStore {
     /// then the writer knows that it can go to the new one.
     pub(crate) async fn await_cut(&self, key: &[u8; 32]) {
         let began = std::time::Instant::now();
-        while began.elapsed() < CUT_WAIT && self.state.lock().await.splits.is_leaving(key) {
+        while began.elapsed() < CUT_WAIT && self.state().await.splits.is_leaving(key) {
             tokio::time::sleep(SPLIT_POLL).await;
         }
     }
@@ -994,7 +999,7 @@ impl OpenRaftLogStore {
         // Not the range: these may have been acknowledged, and one outside it
         // would hold up all that come after it (ADR-033 §3a). Whoever takes an
         // intent checks it (`put_intent_and_fan`).
-        let state = self.state.lock().await.effective_state();
+        let state = self.state().await.effective_state();
         state.admit_write(self.shard_id)?;
         if items.is_empty() {
             // Nothing to do — return the current tip so callers can rely on
@@ -1040,7 +1045,7 @@ impl OpenRaftLogStore {
     ) -> Result<impl std::future::Future<Output = Result<(), LogError>> + Send + 'static, LogError>
     {
         {
-            let inner = self.state.lock().await;
+            let inner = self.state().await;
             inner.effective_state().admit_write(self.shard_id)?;
         }
         let cmd = LogCommand::IncorporateIntents { items };
@@ -1155,10 +1160,7 @@ impl OpenRaftLogStore {
         &self,
         overrides: Arc<kiseki_common::placement_overrides::PlacementOverrides>,
     ) {
-        self.state
-            .lock()
-            .await
-            .attach_placement_overrides(overrides);
+        self.state().await.attach_placement_overrides(overrides);
     }
 
     /// Bump a chunk's `cluster_chunk_state` refcount (Phase 16b).
@@ -1209,24 +1211,18 @@ impl OpenRaftLogStore {
         tenant_id: kiseki_common::ids::OrgId,
         chunk_id: kiseki_common::ids::ChunkId,
     ) -> Option<crate::raft::state_machine::ClusterChunkStateEntry> {
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         inner
             .cluster_chunk_state
             .get(&(tenant_id, chunk_id))
             .cloned()
     }
 
-    /// Keep everyone else from the shard's state until the guard is dropped.
-    #[cfg(test)]
-    pub(crate) async fn hold_state(&self) -> tokio::sync::OwnedMutexGuard<ShardSmInner> {
-        Arc::clone(&self.state).lock_owned().await
-    }
-
     /// See [`crate::traits::LogOps::take_tombstoned_chunks`].
     pub async fn take_tombstoned_chunks(
         &self,
     ) -> Vec<(kiseki_common::ids::OrgId, kiseki_common::ids::ChunkId)> {
-        std::mem::take(&mut self.state.lock().await.newly_tombstoned)
+        std::mem::take(&mut self.state().await.newly_tombstoned)
     }
 
     /// Phase 16c step 3: iterate every `cluster_chunk_state` row.
@@ -1237,7 +1233,7 @@ impl OpenRaftLogStore {
         kiseki_common::ids::ChunkId,
         crate::raft::state_machine::ClusterChunkStateEntry,
     )> {
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         inner
             .cluster_chunk_state
             .iter()
@@ -1255,7 +1251,7 @@ impl OpenRaftLogStore {
             return Err(LogError::InvalidRange(self.shard_id));
         }
 
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         // `deltas` is appended in strictly increasing sequence order
         // (tip += 1, then push) and the snapshot-install path preserves
         // that order, so it is sorted ascending by `header.sequence`.
@@ -1265,9 +1261,9 @@ impl OpenRaftLogStore {
         // degraded as the log grew (the root of #133's ~50 deltas/s) and
         // held the shared SM mutex for the whole scan.
         let start = inner
-            .deltas
+            .deltas()
             .partition_point(|d| d.header.sequence < req.from);
-        let deltas: Vec<Delta> = inner.deltas[start..]
+        let deltas: Vec<Delta> = inner.deltas()[start..]
             .iter()
             .take_while(|d| d.header.sequence <= req.to)
             .map(|d| {
@@ -1359,33 +1355,47 @@ impl OpenRaftLogStore {
         (purged, metrics.last_log_index.unwrap_or(0))
     }
 
+    /// The shard's state. Whoever has it may have to wait for the disk (a snapshot, an
+    /// entry with inline content). Many ask, so soon after that a caller leaves its
+    /// thread to others, or a few writers would stop all that the runtime does, the
+    /// heartbeats too.
+    async fn state(&self) -> parking_lot::MutexGuard<'_, ShardSmInner> {
+        const ON_THE_THREAD: std::time::Duration = std::time::Duration::from_micros(200);
+        loop {
+            if let Some(state) = self.state.try_lock_for(ON_THE_THREAD) {
+                return state;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     /// Get the current tip sequence number from the state machine.
     pub async fn current_tip(&self) -> SequenceNumber {
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         SequenceNumber(inner.tip)
     }
 
     /// Look at what the state machine has settled (ADR-047 R3-1).
     pub(crate) async fn with_settled<T>(&self, look: impl FnOnce(&Settled) -> T) -> T {
-        look(&self.state.lock().await.settled)
+        look(&self.state().await.settled)
     }
 
     /// As if the log had raised its floor to `floor`.
     #[cfg(test)]
     pub(crate) async fn settle_for_test(&self, floor: PerspectiveSeq) {
-        self.state.lock().await.settled.settle(floor);
+        self.state().await.settled.settle(floor);
     }
 
     /// The position by which this replica's log has decided on `seq`.
     pub(crate) async fn settled_at(&self, seq: PerspectiveSeq) -> Option<SequenceNumber> {
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         let settled = inner.settled.covers(seq);
         settled.then_some(SequenceNumber(inner.tip))
     }
 
     /// Which of the `pending` intents this replica's log has settled.
     pub(crate) async fn settled_of(&self, pending: Vec<PerspectiveSeq>) -> SettledHere {
-        let mut inner = self.state.lock().await;
+        let mut inner = self.state().await;
         let passed = inner.take_passed();
         let settled = &inner.settled;
         let lost = |seq: &&PerspectiveSeq| {
@@ -1403,7 +1413,7 @@ impl OpenRaftLogStore {
     /// What an acknowledgement is counted by, all of one applied state
     /// (ADR-047 R3-4).
     pub(crate) async fn terms(&self) -> Terms {
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         Terms {
             voters: inner.applied_voters(),
             own_disk: inner.applied_disk(self.local_node_id),
@@ -1509,31 +1519,31 @@ impl OpenRaftLogStore {
 
     /// What this replica's log knows of the shard's splits.
     pub async fn splits(&self) -> Splits {
-        self.state.lock().await.splits.clone()
+        self.state().await.splits.clone()
     }
 
     /// The shard was made by a split: its log takes nothing before its birth
     /// (ADR-033 §3a). No effect once it has that.
     pub(crate) async fn await_birth(&self) {
-        let mut inner = self.state.lock().await;
+        let mut inner = self.state().await;
         inner.unborn = inner.tip == 0;
     }
 
     /// Where this shard last took something over from another one. What that
     /// had said before is not in this shard's log.
     pub(crate) async fn newest_birth(&self) -> Option<SequenceNumber> {
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         inner.born.iter().map(|b| b.at).max()
     }
 
     /// Whether this replica has seen the shard take all that `from` had.
     pub(crate) async fn has_joined(&self, from: ShardId) -> bool {
-        self.state.lock().await.has_joined(from)
+        self.state().await.has_joined(from)
     }
 
     /// Whether this replica has not seen the shard's birth.
     pub(crate) async fn is_unborn(&self) -> bool {
-        self.state.lock().await.unborn
+        self.state().await.unborn
     }
 
     /// Refuse to propose to a shard that has no birth yet.
@@ -1602,7 +1612,7 @@ impl OpenRaftLogStore {
 
     /// Check whether the shard is in maintenance mode.
     pub async fn is_maintenance(&self) -> bool {
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         inner.maintenance
     }
 
@@ -1615,8 +1625,8 @@ impl OpenRaftLogStore {
     /// (amended for issue #87) — positive evidence that compaction
     /// has GC'd entries below the returned value.
     pub async fn earliest_visible_seq(&self) -> SequenceNumber {
-        let inner = self.state.lock().await;
-        if let Some(d) = inner.deltas.first() {
+        let inner = self.state().await;
+        if let Some(d) = inner.deltas().first() {
             return d.header.sequence;
         }
         // No delta left. If pruning ran, every sequence below the GC
@@ -1640,7 +1650,7 @@ impl OpenRaftLogStore {
     /// replay operations (split redistribution, merge copy) refuse
     /// when this exceeds 1 — see [`crate::error::LogError::DeltaLogPruned`].
     pub async fn gc_boundary(&self) -> SequenceNumber {
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         inner.watermarks.gc_boundary().unwrap_or(SequenceNumber(0))
     }
 
@@ -1649,7 +1659,7 @@ impl OpenRaftLogStore {
     /// this to skip `AdvanceWatermark` proposals that wouldn't move
     /// the boundary.
     pub async fn consumer_watermark(&self, consumer: &str) -> Option<SequenceNumber> {
-        let inner = self.state.lock().await;
+        let inner = self.state().await;
         inner.watermarks.get(consumer)
     }
 
@@ -1701,8 +1711,6 @@ impl OpenRaftLogStore {
 
     /// Includes Raft leader and membership info from metrics.
     pub async fn shard_health(&self) -> ShardInfo {
-        let inner = self.state.lock().await;
-
         // Read leader from Raft metrics.
         let leader = self
             .raft
@@ -1725,6 +1733,7 @@ impl OpenRaftLogStore {
             .map(kiseki_common::ids::NodeId)
             .collect();
 
+        let inner = self.state().await;
         ShardInfo {
             shard_id: self.shard_id,
             tenant_id: self.tenant_id,
@@ -1733,11 +1742,7 @@ impl OpenRaftLogStore {
             leader,
             tip: SequenceNumber(inner.tip),
             delta_count: inner.delta_count,
-            byte_size: inner
-                .deltas
-                .iter()
-                .map(|d| u64::from(d.header.payload_size) + 128)
-                .sum(),
+            byte_size: inner.byte_size(),
             // W4 maintenance overrides the lifecycle state in the
             // health report — it's the operator's "drain in
             // progress" signal and must be visible regardless of
@@ -1780,11 +1785,11 @@ impl OpenRaftLogStore {
     /// because it only removes data that all consumers have already
     /// processed.
     pub async fn truncate_log(&self) -> Result<SequenceNumber, LogError> {
-        let mut inner = self.state.lock().await;
+        let mut inner = self.state().await;
         let gc_boundary = inner.watermarks.gc_boundary().unwrap_or(SequenceNumber(0));
         // Delete inline store entries for GC'd inline deltas (I-SF6).
         if let Some(ref store) = inner.inline_store {
-            for d in &inner.deltas {
+            for d in inner.deltas() {
                 if d.header.sequence < gc_boundary && d.header.has_inline_data {
                     let _ = store.delete(&derive_inline_key(
                         d.header.shard_id,
@@ -1809,19 +1814,19 @@ impl OpenRaftLogStore {
     pub async fn compact_shard(&self) -> Result<u64, LogError> {
         use std::collections::HashMap;
 
-        let mut inner = self.state.lock().await;
-        let before = inner.deltas.len() as u64;
+        let mut inner = self.state().await;
+        let before = inner.deltas().len() as u64;
         let gc_boundary = inner.watermarks.gc_boundary().unwrap_or(SequenceNumber(0));
 
         let mut latest: HashMap<[u8; 32], &Delta> = HashMap::new();
-        for delta in &inner.deltas {
+        for delta in inner.deltas() {
             let entry = latest.entry(delta.header.hashed_key).or_insert(delta);
             if delta.header.sequence > entry.header.sequence {
                 *entry = delta;
             }
         }
 
-        let surviving: Vec<Delta> = latest
+        let mut surviving: Vec<Delta> = latest
             .into_values()
             .filter(|d| !(d.header.tombstone && d.header.sequence < gc_boundary))
             .cloned()
@@ -1831,7 +1836,7 @@ impl OpenRaftLogStore {
         if let Some(ref store) = inner.inline_store {
             let surviving_seqs: std::collections::HashSet<u64> =
                 surviving.iter().map(|d| d.header.sequence.0).collect();
-            for d in &inner.deltas {
+            for d in inner.deltas() {
                 if d.header.has_inline_data && !surviving_seqs.contains(&d.header.sequence.0) {
                     let _ = store.delete(&derive_inline_key(
                         d.header.shard_id,
@@ -1843,8 +1848,8 @@ impl OpenRaftLogStore {
         }
 
         let after = surviving.len() as u64;
-        inner.deltas = surviving;
-        inner.deltas.sort_by_key(|d| d.header.sequence);
+        surviving.sort_by_key(|d| d.header.sequence);
+        inner.set_deltas(surviving);
         inner.delta_count = after;
         inner.last_about = LastAbout::up_to(inner.tip);
 
@@ -1950,6 +1955,31 @@ mod adr044_tests {
         let led = store.raft.wait(SOON);
         led.applied_index_at_least(Some(1), "led").await.unwrap();
         store
+    }
+
+    /// The state machine may keep the state while it waits for the disk. The one
+    /// thread of this runtime must not wait with those who ask for it meanwhile.
+    #[tokio::test]
+    async fn who_waits_for_the_state_leaves_its_thread_to_others() {
+        let store = single(OrgId(uuid::Uuid::from_u128(7))).await;
+        let state = Arc::clone(&store.state);
+        let (has_it, held) = tokio::sync::oneshot::channel();
+        let (let_go, told) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _state = state.lock();
+            has_it.send(()).unwrap();
+            // It ends by itself, so that a blocked thread fails the test.
+            told.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+        });
+        held.await.unwrap();
+        let asks = tokio::spawn(async move { store.current_tip().await });
+        // The other task has begun to wait by the time that this one goes on.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!asks.is_finished());
+        // Nobody listens any more if the holder gave up first.
+        let _ = let_go.send(());
+        assert!(asks.await.is_ok());
+        assert!(holder.join().unwrap(), "nothing else ran meanwhile");
     }
 
     fn once(tenant: OrgId) -> crate::traits::AppendChunkAndDeltaRequest {
