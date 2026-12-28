@@ -20763,3 +20763,51 @@ After those (*default:* in the same PR if they are small): a group that gives a 
 create and read (NFSv3, a policy, overwriting, renaming and removing what is another's, a hidden name); S3 parts and completion after
 the right has gone; two steps that take any error; evidence rows that say "every surface" where a cluster shows two.
 Then `access-control.feature` is sorted: what `authentication.feature` covers goes, and the rest is bound.
+
+### After gate 2: what the audit missed, and three lemmas to ENFORCED (2026-12-28)
+
+What gate 2 listed, and what now shows it:
+
+1. Object verbs of the native API: `native_objects.rs` asks each of the twelve as six people, and on a cluster Alice stores, reads
+   and removes over gRPC and framed TCP, and Bob does none of it. Mutants `I-Acc1-objects-by-nobody`, `I-Acc3-who-reads-may-remove`.
+2. Tokens that are forged, over, for another service, of another tenant's provider and of an unknown one: on a cluster, at each node,
+   over both transports ("Whoever shows a token is who it says").
+3. The same open file, session and layout after the right has gone: `nfs4_locks.rs`, `an_open_file_is_no_way_around_its_rights`,
+   at the metadata server and the data server. Mutants `I-Acc2-what-was-allowed-stays`, `I-Acc2-a-layout-stays-readable`.
+4. A slow upload is judged when all of it is there: `s3_policy.rs`, mutant `I-Acc3-rights-are-read-once`.
+5. "The data server takes it" now reads the whole answer and wants SUCCESS.
+6. A DELETE over S3 by somebody who may read and add.
+
+Also: a group on a cluster ("A team has the rights that the tenant's admin gives it", mutant `I-Acc1-no-groups-in-a-token`); overwriting,
+renaming and removing somebody else's file over NFSv4, and reading, writing and removing it over NFSv3, on a cluster; the key before the
+one that a provider signs with now; the two steps that took any error. The scenarios' names say which protocols they use.
+`access-control.feature` says where each of its rules is tested, and stays deferred. Not on a cluster (*default:* below a server is enough): a policy
+over NFS, a hidden name over NFS, S3 parts after the right has gone.
+
+**Bridges.** `bridge_I_Acc2`, `bridge_I_Acc3` and `bridge_I_Acc5` derive the lemmas from the kernel's answer. That the callers ask it,
+when, and by which view, are hypotheses, as in the bridges before them.
+
+**Adversary review of the evidence (2026-12-28, read only).** No fault in the server. What it found, and what became of it:
+
+| Finding | What became of it |
+|---|---|
+| High: the model asked a policy about listing by the name of the object, the code by the name of its directory. `bridge_I_Acc5`'s hypothesis was false for a policy that hides a directory's names | the spec was wrong: D18, `mayKnow` and the bridge ask about the directory (G52, addition) |
+| Medium: two changes are not asked of the kernel: the admin naming an unnamed object, and a directory put on names on a server of one node | the first is a request of its own in the model, allowed by office only; the second is said in `I-Acc3`, the bridge and the row |
+| Medium: a refused write in the test had the same bytes as the write before it | other bytes |
+| Medium: the row said more of groups and of "every single verb" than was tested | a group reads content over S3 on a cluster; an object that goes over gRPC in pieces has a test (`I-Acc1-pieces-by-nobody`, `I-Acc1-pieces-stored-by-nobody`); the row says which is which |
+| Medium: `access-control.feature` contradicts what is built in two places, and named a wrong test | said there |
+| Low: a mutant's name promised more than it does; CLAUDE.md had the old counter | said in the row; the counter was corrected already |
+
+*Known limit:* the model has one key for a name with and without a slash at its end, and a policy is asked about directories by the name with it.
+
+**I-Acc1 and I-Acc7 stay WIRED** (D42, *default*): what decides I-Acc1 is a signature, which aws-lc-rs checks, and I-Acc7 is about what is kept
+and shown. Neither has a decision that a kernel could make.
+
+**On a cluster of three nodes with TLS (2026-12-28).** The scenarios of I-Acc2 to I-Acc5 and I-Acc7 pass. Two new steps were too strict and are
+corrected: a node that does not know a token's issuer or key asks the control plane once in 5 s (a provider: once a minute) and answers
+"unavailable" in between, which is no yes; the step now asks again, and any other answer fails it. Mutants, each killed by the step that is
+meant to: `I-Acc1-objects-by-nobody` (Alice cannot store what is hers), `I-Acc1-no-groups-in-a-token` (the team is not served),
+`I-Acc3-who-reads-may-remove` (a DELETE by a reader answers 204).
+The step that leaves unsynced data on a mount held the file open in the test process. Every program that any scenario starts gets a copy of
+the open files, and as it closes them the kernel has the client send what is not sent: with one `true` started in between, the scenario
+failed as it had. A program of its own holds the file now, and with the same `true` it passes.

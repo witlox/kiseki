@@ -1,0 +1,16 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -103,7 +103,13 @@
+             let missing = CompositionError::NamespaceNotFound(namespace);
+             GatewayError::NamespaceNotFound(missing.to_string())
+         })?;
++        static ONCE: std::sync::OnceLock<kiseki_common::rights::NamespaceRights> =
++            std::sync::OnceLock::new();
+         let now = source.namespace(tenant, namespace, OLDEST_RIGHTS).await;
++        let now = now.map(|mut now| {
++            now.rights = ONCE.get_or_init(|| now.rights.clone()).clone();
++            now
++        });
+         let now = now.map_err(|_| {
+             let why = "ADR-059: this node cannot tell now which rights count here";
+             GatewayError::ServiceUnavailable(why.into())

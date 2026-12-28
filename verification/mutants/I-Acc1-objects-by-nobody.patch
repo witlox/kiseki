@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -940,7 +940,8 @@
+         let cf = require_control(&req.control)?;
+         validate_idempotency_key(&cf.idempotency_key)?;
+         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
+-        let who = self.requester(principal, tenant).await?;
++        let _ = self.requester(principal, tenant).await?;
++        let who = Requester::unidentified(tenant);
+         let ns = ns_from_proto(req.namespace_id.as_ref())?;
+         let conditional = write_conditional_from(cf)?;
+         let workflow_ref = workflow_ref_bytes(&cf.workflow_ref)?;

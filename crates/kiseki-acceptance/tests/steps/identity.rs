@@ -28,12 +28,13 @@ use super::client_mount::{
 use super::mtls_certs::{MtlsCerts, TenantClientCert};
 use super::native_gateway::{ctrl, dial_node, ns_id};
 use super::s3_keys::{
-    cluster, curl_in, identity_provider, policy, rights_file, set_rights, NODES, PROVIDER,
+    admin, cluster, curl_in, identity_provider, policy, rights_file, set_rights, NODES, PROVIDER,
 };
 use crate::KisekiWorld;
 
 mod kerberos;
 mod nfs;
+mod objects;
 
 const COUNTS: Duration = Duration::from_secs(60);
 
@@ -70,15 +71,24 @@ impl Signer {
 
     /// A token that it issues now, for an hour.
     fn token(&self, subject: &str) -> String {
+        self.token_that_says(subject, &json!({}))
+    }
+
+    /// As [`Self::token`], but with these claims.
+    fn token_that_says(&self, subject: &str, instead: &serde_json::Value) -> String {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("a time");
         let now = now.as_secs();
         let part = |what: serde_json::Value| URL_SAFE_NO_PAD.encode(what.to_string());
         let header = part(json!({"alg": "ES256", "kid": self.id}));
-        let claims = part(json!({
+        let mut claims = json!({
             "iss": self.issuer, "aud": "kiseki", "sub": subject, "iat": now, "exp": now + 3600,
-        }));
+        });
+        for (claim, value) in instead.as_object().expect("claims") {
+            claims[claim] = value.clone();
+        }
+        let claims = part(claims);
         let message = format!("{header}.{claims}");
         let signed = self.pair.sign(&SystemRandom::new(), message.as_bytes());
         let signature = URL_SAFE_NO_PAD.encode(signed.expect("signed").as_ref());
@@ -202,6 +212,8 @@ enum Told {
     NotThere,
     /// The token does not hold.
     WhoAreYou,
+    /// The node cannot tell now.
+    Later,
     Other(i32),
 }
 
@@ -212,6 +224,7 @@ impl From<Code> for Told {
             Code::PermissionDenied => Self::Refused,
             Code::NotFound => Self::NotThere,
             Code::Unauthenticated => Self::WhoAreYou,
+            Code::Unavailable => Self::Later,
             other => Self::Other(other as i32),
         }
     }
@@ -224,6 +237,7 @@ impl From<WireStatus> for Told {
             WireStatus::PermissionDenied => Self::Refused,
             WireStatus::NotFound => Self::NotThere,
             WireStatus::Unauthenticated => Self::WhoAreYou,
+            WireStatus::Unavailable => Self::Later,
             other => Self::Other(other as i32),
         }
     }
@@ -264,27 +278,52 @@ impl Client<'_> {
     }
 }
 
-async fn over_grpc(w: &KisekiWorld, node: u64, who: Client<'_>) -> Told {
-    let (tenant, ask) = lookup(w);
-    let cluster = cluster(w);
-    let cert = cluster.mtls_certs().expect("an mTLS cluster");
-    let cert = who.certificate(cert, tenant);
-    let channel = dial_node(cluster, node, &cert.cert_pem, &cert.key_pem).await;
+/// That request, with what `who` says beside their certificate.
+fn shown<T>(who: Client<'_>, ask: T) -> tonic::Request<T> {
     let mut request = tonic::Request::new(ask);
     if let Some(token) = who.token {
         let bearer = format!("Bearer {token}").parse().expect("metadata");
         request.metadata_mut().insert("authorization", bearer);
     }
-    let mut client = GatewayDataServiceClient::new(channel.expect("connected"));
-    let told = client.path_lookup(request).await;
+    request
+}
+
+async fn grpc(
+    w: &KisekiWorld,
+    node: u64,
+    who: Client<'_>,
+) -> GatewayDataServiceClient<tonic::transport::Channel> {
+    let cluster = cluster(w);
+    let cert = cluster.mtls_certs().expect("an mTLS cluster");
+    let cert = who.certificate(cert, lookup(w).0);
+    let channel = dial_node(cluster, node, &cert.cert_pem, &cert.key_pem).await;
+    GatewayDataServiceClient::new(channel.expect("connected"))
+}
+
+async fn over_grpc(w: &KisekiWorld, node: u64, who: Client<'_>) -> Told {
+    let ask = shown(who, lookup(w).1);
+    let told = grpc(w, node, who).await.path_lookup(ask).await;
     told.map_or_else(|refused| refused.code().into(), |_| Told::Served)
 }
 
-async fn over_framed_tcp(w: &KisekiWorld, node: u64, who: Client<'_>) -> Told {
-    let (tenant, ask) = lookup(w);
+/// An answer over framed TCP.
+struct Framed {
+    status: WireStatus,
+    /// The answer without its content, if it is served.
+    meta: Vec<u8>,
+    bulk: Vec<u8>,
+}
+
+/// What the node answers to that frame, over a new connection.
+async fn framed(
+    w: &KisekiWorld,
+    node: u64,
+    who: Client<'_>,
+    (verb, ask, bulk): (&str, &[u8], &[u8]),
+) -> Framed {
     let cluster = cluster(w);
     let certs = cluster.mtls_certs().expect("an mTLS cluster");
-    let cert = who.certificate(certs, tenant);
+    let cert = who.certificate(certs, lookup(w).0);
     let mut roots = rustls::RootCertStore::empty();
     for ca in rustls_pemfile::certs(&mut certs.ca_pem_text().as_bytes()) {
         roots.add(ca.expect("a certificate")).expect("a CA");
@@ -309,12 +348,11 @@ async fn over_framed_tcp(w: &KisekiWorld, node: u64, who: Client<'_>) -> Told {
     let tls = tokio::spawn(tls.connect(name, tcp.expect("connected")));
     let mut tls = tls.await.expect("dialling panicked").expect("TLS");
 
-    let ask = postcard::to_allocvec(&ask).expect("encoded");
     if let Some(token) = who.token {
         let shown = encode_request_frame(1, VERB_SHOW_TOKEN, &[], token.as_bytes());
         tls.write_all(&shown.expect("a frame")).await.expect("sent");
     }
-    let asked = encode_request_frame(2, "path_lookup", &ask, &[]);
+    let asked = encode_request_frame(2, verb, ask, bulk);
     tls.write_all(&asked.expect("a frame")).await.expect("sent");
     loop {
         let len = tls.read_u32().await.expect("an answer");
@@ -322,9 +360,19 @@ async fn over_framed_tcp(w: &KisekiWorld, node: u64, who: Client<'_>) -> Told {
         tls.read_exact(&mut body).await.expect("an answer");
         let answer = decode_response_frame(&body).expect("a frame");
         if answer.request_id == 2 {
-            return answer.status.into();
+            return Framed {
+                status: answer.status,
+                meta: answer.meta.to_vec(),
+                bulk: answer.bulk.to_vec(),
+            };
         }
     }
+}
+
+async fn over_framed_tcp(w: &KisekiWorld, node: u64, who: Client<'_>) -> Told {
+    let ask = postcard::to_allocvec(&lookup(w).1).expect("encoded");
+    let answer = framed(w, node, who, ("path_lookup", &ask, &[])).await;
+    answer.status.into()
 }
 
 /// Ask each node over both until each has answered `wanted` once.
@@ -362,6 +410,32 @@ async fn everywhere_to(w: &KisekiWorld, who: Client<'_>, wanted: Told, within: D
     }
 }
 
+/// Every node says that the token does not hold. A key that a node does not know could be
+/// a new one, and it asks for those once in 5 s only. Whoever comes in between is told to
+/// come again, which is no yes either.
+async fn nobody_takes(w: &KisekiWorld, token: &str) {
+    let who = Client {
+        admin: false,
+        token: Some(token),
+    };
+    let turned_away = async |node| {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let told = over_grpc(w, node, who).await;
+            if told == Told::WhoAreYou {
+                break;
+            }
+            let waits = told == Told::Later && Instant::now() < until;
+            assert!(waits, "node {node}, over gRPC: {told:?}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let told = over_framed_tcp(w, node, who).await;
+        let no = matches!(told, Told::WhoAreYou | Told::Later);
+        assert!(no, "node {node}, over framed TCP: {told:?}");
+    };
+    futures::future::join_all(NODES.map(turned_away)).await;
+}
+
 #[when("the tenant's identity provider vouches for Alice, whom the admin lets read there")]
 async fn when_alice(w: &mut KisekiWorld) {
     let signer = Signer::new();
@@ -385,20 +459,67 @@ fn alice_may_read(w: &mut KisekiWorld, signer: &Signer) {
 
 /// `rights` on everything in the bucket, for Alice and for the admin.
 fn alice_may(w: &mut KisekiWorld, signer: &Signer, rights: &str) {
+    let alice = format!("identity:{}#alice", signer.issuer);
+    they_may(w, &alice, rights);
+    w.people.alice = signer.token("alice");
+}
+
+/// `who`, and the admin beside them, have these rights in all of the bucket.
+fn they_may(w: &mut KisekiWorld, who: &str, rights: &str) {
     // The admin takes a right of their own, which the office does not give.
     let admin = format!(
-        "certificate#tenant%20{}%20admin%20CN=tenant-admin",
+        "identity:certificate#tenant%20{}%20admin%20CN=tenant-admin",
         w.s3_keys.keys[0].tenant
     );
     let mut entries = String::new();
-    for who in [format!("{}#alice", signer.issuer), admin] {
-        let _ = writeln!(
-            entries,
-            "allow identity:{who} {rights} this,files,directories"
-        );
+    for who in [who, &admin] {
+        let _ = writeln!(entries, "allow {who} {rights} this,files,directories");
     }
     set_rights(w, &entries);
-    w.people.alice = signer.token("alice");
+}
+
+#[when("the tenant's identity provider vouches for a team, whom the admin lets read there")]
+async fn when_a_team(w: &mut KisekiWorld) {
+    let signer = Signer::new();
+    enter_provider(w, &signer);
+    they_may(w, &format!("group:{PROVIDER}#team"), "pass,read");
+    w.people.provider = Some(signer);
+}
+
+#[then("within 60 seconds every node serves whoever is in the team, and nobody else")]
+async fn then_the_team(w: &mut KisekiWorld) {
+    let provider = w.people.provider.as_ref().expect("a provider");
+    let says = |who, groups: serde_json::Value| provider.token_that_says(who, &groups);
+    for who in ["alice", "bob"] {
+        let token = says(who, json!({"groups": ["others", "team"]}));
+        everywhere(w, Some(&token), Told::Served, COUNTS).await;
+        for node in NODES {
+            let theirs = exchanged(w, node, &token).await.expect("a key");
+            let object = the_object(w);
+            let (id, secret) = (&*theirs.id, &*theirs.secret);
+            let get = ("GET", &*object, None);
+            let (status, body) = curl_in(w, node, Some((id, secret)), Some(&theirs.session), get);
+            assert_eq!(
+                status, 200,
+                "node {node}: {who} reads as one of the team: {body}"
+            );
+            let told = theirs.told(w, node, ("PUT", &object, Some("theirs")));
+            assert_eq!(told, (403, "AccessDenied".to_owned()), "node {node}: {who}");
+        }
+    }
+    let others = [
+        says("alice", json!({"groups": ["others"]})),
+        says("team", json!({})),
+        says("alice", json!({"groups": ["Team", "team "]})),
+    ];
+    for token in &others {
+        everywhere(w, Some(token), Told::Refused, Duration::ZERO).await;
+        for node in NODES {
+            let theirs = exchanged(w, node, token).await.expect("a key");
+            let told = theirs.told(w, node, ("GET", &the_object(w), None));
+            assert_eq!(told, (403, "AccessDenied".to_owned()), "node {node}");
+        }
+    }
 }
 
 #[given("a 3-node mTLS kiseki cluster that may fetch keys from the tenant's identity provider")]
@@ -502,6 +623,29 @@ async fn then_one_key(w: &mut KisekiWorld) {
         json!(["second"]),
         "{listed}"
     );
+    let address = w.people.address.as_ref().expect("a provider");
+    let old = Signer::of(&address.issuer, "first").token("alice");
+    // The provider is asked for a key that nobody knows once a minute, and a node that
+    // could not ask says so. So it is not served; why, some nodes may not know.
+    let until = Instant::now() + COUNTS;
+    let who = Client {
+        admin: false,
+        token: Some(&old),
+    };
+    for node in NODES {
+        loop {
+            let told = [
+                over_grpc(w, node, who).await,
+                over_framed_tcp(w, node, who).await,
+            ];
+            let no = |told: &Told| matches!(told, Told::WhoAreYou | Told::Later);
+            if told.iter().all(no) {
+                break;
+            }
+            assert!(Instant::now() < until, "node {node}: {told:?}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
 }
 
 #[then("within 60 seconds every node serves Alice, over gRPC and over framed TCP")]
@@ -509,14 +653,56 @@ async fn then_alice(w: &mut KisekiWorld) {
     everywhere(w, Some(&w.people.alice), Told::Served, COUNTS).await;
 }
 
-#[then("no node serves Bob, or somebody who shows no token, or one of another issuer")]
+#[then("no node serves Bob, or somebody who shows no token")]
 async fn then_nobody_else(w: &mut KisekiWorld) {
     let provider = w.people.provider.as_ref().expect("a provider");
     let now = Duration::ZERO;
     everywhere(w, Some(&provider.token("bob")), Told::Refused, now).await;
     everywhere(w, None, Told::Refused, now).await;
-    let forged = Signer::new().token("alice");
-    everywhere(w, Some(&forged), Told::WhoAreYou, now).await;
+}
+
+#[then("no node takes a token that is forged, over, or for another service, tenant or issuer")]
+async fn then_wrong_tokens(w: &mut KisekiWorld) {
+    let provider = w.people.provider.as_ref().expect("a provider");
+    // Another tenant has a provider that this one has not. Its people are nobody here.
+    let theirs = Signer::of("https://login.other.example", "k");
+    let file = rights_file(&theirs.key_set());
+    let keys = file.path().to_str().expect("a path");
+    let set = [
+        "identity-provider",
+        "set",
+        &theirs.issuer,
+        "--audience",
+        "kiseki",
+        "--keys",
+        keys,
+    ];
+    admin(w, &uuid::Uuid::new_v4().to_string(), 1, &set).expect("entered");
+
+    let wrong = [
+        ("forged", Signer::new().token("alice")),
+        (
+            "over",
+            provider.token_that_says("alice", &json!({"iat": 1, "exp": 3600})),
+        ),
+        (
+            "for another service",
+            provider.token_that_says("alice", &json!({"aud": "mail"})),
+        ),
+        ("of another tenant", theirs.token("alice")),
+        (
+            "of another issuer",
+            provider.token_that_says("alice", &json!({"iss": theirs.issuer})),
+        ),
+        (
+            "of an unknown issuer",
+            Signer::of("https://login.else.example", "k").token("alice"),
+        ),
+    ];
+    for (what, token) in &wrong {
+        println!("a token {what}");
+        nobody_takes(w, token).await;
+    }
 }
 
 #[then("every node knows the tenant's admin by the certificate, and takes no token beside it")]
@@ -730,7 +916,7 @@ async fn when_policy_denies(w: &mut KisekiWorld) {
     set_policy(w, statements).expect("set");
 }
 
-#[then("within 60 seconds Alice opens another object there, but not that one, over any protocol")]
+#[then("within 60 seconds Alice opens another object there, but not that one, over S3, the native API and a mount")]
 async fn then_not_that_one(w: &mut KisekiWorld) {
     // She may not list what is there either, so she is not told that it is.
     everywhere(w, Some(&w.people.alice), Told::NotThere, COUNTS).await;
@@ -864,7 +1050,7 @@ async fn when_alice_denies_herself(w: &mut KisekiWorld) {
     about_policy(w, node, &hers, ("PUT", Some(&text)), 204).await;
 }
 
-#[then("within 60 seconds no node serves Alice that object, over any protocol")]
+#[then("within 60 seconds no node serves Alice that object, over S3 and the native API")]
 async fn then_no_node_serves(w: &mut KisekiWorld) {
     everywhere(w, Some(&w.people.alice), Told::NotThere, COUNTS).await;
     let object = the_object(w);
@@ -1006,8 +1192,6 @@ async fn content_in_client(mount: &ClientMount) -> usize {
 
 #[when("a program has written what it has not synced there, and one on another mount of hers")]
 async fn when_unsynced(w: &mut KisekiWorld) {
-    // Before anything is written: a process that is started has a copy of each open file,
-    // and as it closes them the kernel has the client send what is not sent.
     let file = w.people.file.as_ref().expect("a token file");
     let other = mount_with(w, Some(file.path())).await;
     w.client_mounts.push(other);

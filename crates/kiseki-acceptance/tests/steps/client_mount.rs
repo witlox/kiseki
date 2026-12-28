@@ -25,8 +25,8 @@ pub struct ClientMount {
     open: Option<std::fs::File>,
     /// That file, mapped: a mapped page is shown without asking anyone.
     map: Option<Map>,
-    /// A file with bytes that the program has not synced.
-    unsent: Option<std::fs::File>,
+    /// The program that has a file open there with bytes that it has not synced.
+    unsent: Option<std::process::Child>,
     /// The client's certificate and key. It reads them at each connection.
     certs: Option<tempfile::TempDir>,
     /// What the client prints.
@@ -79,6 +79,10 @@ impl Drop for ClientMount {
             unsafe { libc::munmap(m.0 as *mut libc::c_void, CONTENT.len()) };
         }
         self.open = None;
+        if let Some(program) = &mut self.unsent {
+            let _ = program.kill();
+            let _ = program.wait();
+        }
         let _ = self.process.kill();
         let _ = self.process.wait();
         let _ = std::process::Command::new("fusermount3")
@@ -428,13 +432,28 @@ async fn when_program_writes(w: &mut KisekiWorld) {
 #[when("it has written to another file that it has not synced")]
 pub(super) async fn when_program_writes_on(w: &mut KisekiWorld) {
     let path = mount(w).dir.path().join("unsent");
-    let file = on_mount(move || {
-        let mut f = std::fs::File::create(path).expect("create on the mount");
-        f.write_all(CONTENT).expect("write on the mount");
-        f
+    let program = on_mount(move || {
+        // Not this process: each one that a step starts, of any scenario, has a copy of
+        // its open files, and as it closes them the kernel has the client send what is
+        // not sent. This program closes nothing until it is ended.
+        let mut program = std::process::Command::new("sh")
+            .args(["-c", "exec cat > \"$0\""])
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("start a program");
+        let input = program.stdin.as_mut().expect("its input");
+        input.write_all(CONTENT).expect("write to the program");
+        let start = Instant::now();
+        while std::fs::metadata(&path).map_or(0, |m| m.len()) < CONTENT.len() as u64 {
+            let waited = start.elapsed();
+            assert!(waited < Duration::from_secs(30), "it writes nothing");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        program
     })
     .await;
-    w.client_mounts.first_mut().expect("mount").unsent = Some(file);
+    w.client_mounts.first_mut().expect("mount").unsent = Some(program);
 }
 
 #[when("the storage node starts again")]

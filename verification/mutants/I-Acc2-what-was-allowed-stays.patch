@@ -1,0 +1,19 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -399,7 +399,15 @@
+     /// that is hidden from them is a refusal, as it is for a PUT.
+     #[must_use]
+     pub fn says(&self, wants: Wants) -> Verdict {
+-        match self.judged(wants) {
++        static ONCE: std::sync::Mutex<Vec<(kiseki_common::rights::Whose, String)>> =
++            std::sync::Mutex::new(Vec::new());
++        let one = (self.who.whose(), format!("{wants:?} {}", self.name));
++        let verdict = self.judged(wants);
++        if verdict == Verdict::Yes {
++            ONCE.lock().unwrap().push(one.clone());
++        }
++        match verdict {
++            _ if ONCE.lock().unwrap().contains(&one) => Verdict::Yes,
+             Verdict::NotThere if wants.makes() => Verdict::Refused,
+             verdict => verdict,
+         }

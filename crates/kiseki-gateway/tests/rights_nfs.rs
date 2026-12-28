@@ -11,12 +11,13 @@ use std::sync::Arc;
 mod hydrate;
 #[path = "common/lists.rs"]
 mod lists;
+#[path = "common/records.rs"]
+mod records;
 #[path = "common/session.rs"]
 mod session;
 
 use kiseki_common::rights::view::{group, mode, owner};
 use kiseki_common::rights::{Entry, Identity, Requester, Right, Rights, Who};
-use kiseki_control::control_audit::{AuditPhase, ControlAuditAction, ControlAuditRecorder};
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::nfs::NfsGateway;
 use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
@@ -27,6 +28,7 @@ use kiseki_gateway::ops::{FileRef, GatewayOps as _};
 use lists::{
     anybody_does_everything, makes, person, put, who, Cluster, Kept, ALL_OF_IT, NS, TENANT,
 };
+use records::Records;
 use session::in_session;
 
 type Nfs = NfsContext<Arc<InMemoryGateway>>;
@@ -52,21 +54,6 @@ const GROUP: u32 = 1 << 5;
 const TIME_MODIFY_SET: u32 = 1 << 22;
 /// In the third.
 const SUPPATTR_EXCLCREAT: u32 = 1 << 11;
-
-/// The audit log takes everything.
-struct Records;
-
-#[async_trait::async_trait]
-impl ControlAuditRecorder for Records {
-    async fn commit(
-        &self,
-        _: &str,
-        _: &ControlAuditAction,
-        _: &AuditPhase,
-    ) -> Result<(), tonic::Status> {
-        Ok(())
-    }
-}
 
 struct Files {
     gw: Arc<InMemoryGateway>,

@@ -12,6 +12,8 @@ use std::time::Duration;
 mod hydrate;
 #[path = "common/lists.rs"]
 mod lists;
+#[path = "common/records.rs"]
+mod records;
 
 use kiseki_common::rights::{AppliesTo, Entry, Requester, Right, Source, Who};
 use kiseki_gateway::mem_gateway::InMemoryGateway;
@@ -20,6 +22,8 @@ use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
 use kiseki_gateway::nfs_ops::{FileHandle, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::GatewayOps as _;
+use kiseki_gateway::pnfs::{PnfsFhMacKey, PnfsFileHandle};
+use kiseki_gateway::pnfs_ds_server::{default_now_ms, dispatch_ds_compound, DsContext};
 use lists::{
     anybody_does_everything, entry, makes, person, put, who, Cluster, Kept, ALL_OF_IT, NS, TENANT,
 };
@@ -31,6 +35,8 @@ const LOCKU: u32 = 14;
 const OPEN: u32 = 18;
 const OPEN_DOWNGRADE: u32 = 21;
 const PUTFH: u32 = 22;
+const READ: u32 = 25;
+const WRITE: u32 = 38;
 const BIND_CONN_TO_SESSION: u32 = 41;
 const EXCHANGE_ID: u32 = 42;
 const CREATE_SESSION: u32 = 43;
@@ -219,6 +225,46 @@ impl There {
         put(&self.gw, &person("alice"), name).await;
         self.gw.posix_read_floor(NS).await.unwrap();
         self.nfs.lookup_by_name(name).await.unwrap().unwrap().0
+    }
+
+    /// What the layout calls the file that has this name now.
+    async fn layout(&self, by: &Requester, name: &str) -> Vec<u8> {
+        self.gw.posix_read_floor(NS).await.unwrap();
+        let object = self.gw.lookup_object_by_name(by, NS, name).await;
+        let object = object.unwrap().unwrap();
+        let key = PnfsFhMacKey::from_bytes([7; 32]);
+        let handle = PnfsFileHandle::issue(&key, TENANT, NS, object, 0, u64::MAX);
+        handle.encode().to_vec()
+    }
+
+    /// The status of a READ at a data server.
+    async fn data_server(&self, by: &Requester, layout: &[u8], read: &[u8]) -> u32 {
+        let ds = DsContext {
+            tenant_id: TENANT,
+            gateway: Arc::clone(&self.gw),
+            mac_key: PnfsFhMacKey::from_bytes([7; 32]),
+            stripe_size_bytes: 1_048_576,
+            rt: tokio::runtime::Handle::current(),
+            now_ms: Arc::new(default_now_ms),
+            mds_layout_manager: None,
+        };
+        let header = args(|w| {
+            for word in [7, 0, 2, 100_003, 4, 1, 0, 0, 0, 0] {
+                w.write_u32(word);
+            }
+        });
+        let header = RpcCallHeader::decode(&mut XdrReader::new(&header)).unwrap();
+        let mut body = args(|w| {
+            for word in [0, 1, 2, PUTFH] {
+                w.write_u32(word);
+            }
+            w.write_opaque(layout);
+            w.write_u32(READ);
+        });
+        body.extend(read);
+        let mut body = XdrReader::new(&body);
+        let answer = dispatch_ds_compound(&header, &mut body, &ds, &self.sessions, by).await;
+        status(&answer[24..])
     }
 
     async fn open(&self, client: &Client, file: &FileHandle) -> Id {
@@ -586,6 +632,51 @@ async fn a_lock_needs_the_right_to_what_it_is_for() {
             assert_eq!(status(&got), want, "{name} {kind}");
         }
     }
+}
+
+/// @lemma I-Acc2, I-Acc3. An open file is no way around its rights: who loses them neither
+/// reads nor writes by the stateid, the session and the layout that they have.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_file_is_no_way_around_its_rights() {
+    let rights = [Right::Pass, Right::List, Right::Read, Right::Write];
+    let list = rights.map(|right| entry(who("bob"), right, ALL_OF_IT));
+    let there = there_with(list.into());
+    there.gw.set_rights_records(Arc::new(records::Records));
+    let f = there.file("f").await;
+    let bob = there.client(&person("bob"), "host", 1).await;
+    let open = there.open(&bob, &f).await;
+    let reads = args(|w| {
+        w.write_opaque_fixed(&open);
+        w.write_u64(0);
+        w.write_u32(1);
+    });
+    let writes = |what: &[u8]| {
+        args(|w| {
+            w.write_opaque_fixed(&open);
+            w.write_u64(0);
+            w.write_u32(2); // to the disk
+            w.write_opaque(what);
+        })
+    };
+    let told = async |layout: &[u8]| {
+        [
+            status(&there.on(&bob, &f, READ, reads.clone()).await),
+            there.data_server(&bob.by, layout, &reads).await,
+        ]
+    };
+    assert_eq!(status(&there.on(&bob, &f, WRITE, writes(b"his")).await), OK);
+    let layout = there.layout(&bob.by, "f").await;
+    assert_eq!(told(&layout).await, [OK, OK]);
+
+    let alice = person("alice");
+    let hers = there.nfs.asked_by(alice.clone());
+    hers.setattr(&f, Some(0o600), None).await.unwrap();
+    assert_eq!(told(&layout).await, [ACCES, ACCES]);
+    let refused = there.on(&bob, &f, WRITE, writes(b"new")).await;
+    assert_eq!(status(&refused), ACCES);
+    // The layout still leads to the file, and Alice sees that he has not written.
+    assert_eq!(there.data_server(&alice, &layout, &reads).await, OK);
+    assert_eq!(hers.read(&f, 0, 3).await.unwrap().data, b"his");
 }
 
 /// To give a lock back asks for nothing.
