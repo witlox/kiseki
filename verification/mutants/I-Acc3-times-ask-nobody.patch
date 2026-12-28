@@ -1,10 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index 72366d1c..4c96a0a7 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1708,7 +1708,6 @@
-             return self.getattr_changed(fh).await;
+@@ -1921,8 +1921,7 @@ impl<G: GatewayOps> NfsContext<G> {
+             self.set_mode(fh, mode).await?;
          }
-         // Times and modes are not kept. Whoever may not set them learns that.
--        self.may_with(fh, Right::Write).await?;
+         if size.is_none() && mode.is_none() {
+-            // Times are not kept. Whoever may not set them learns that.
+-            self.may_with(fh, Right::Write).await?;
++
+         }
          self.getattr_changed(fh).await
      }
- 

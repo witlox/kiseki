@@ -1,10 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index b1e6dc55..841bd44d 100644
 --- a/crates/kiseki-gateway/src/nfs4_server.rs
 +++ b/crates/kiseki-gateway/src/nfs4_server.rs
-@@ -2536,7 +2536,6 @@
- 
-     let status = match ctx.setattr(&fh, None, size).await {
-         Ok(_) => {
--            state.changed = Some(fh);
-             nfs4_status::NFS4_OK
+@@ -2714,7 +2714,7 @@ async fn op_setattr<G: GatewayOps>(
+         (Some(fh), Ok(asked)) => {
+             let set = set_attributes(ctx, &fh, asked, &mut set).await;
+             if set.is_ok() {
+-                state.changed = Some(fh);
++                
+             }
+             set.err().unwrap_or(nfs4_status::NFS4_OK)
          }
-         Err(e) => failure_on(ctx, &fh, &e),

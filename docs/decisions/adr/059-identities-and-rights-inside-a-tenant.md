@@ -483,6 +483,47 @@ look like the work of somebody who did not write it.
   `cp -r --preserve=mode`, `tar -xpm`, `install`, `sed -i`, vim and git work. A copy of a `0640` file
   has `0600`, as its group is not known here. `tar` is why a creation mode of `0640` counts: it sets no
   mode afterwards that it has asked for already, and left such files open to the whole tenant.
+- *Over NFS* (step 7c) SETATTR sets the mode by the same rules, and NFSv4 the owner, the group and
+  the ACL too. **What cannot be set is refused** and never acknowledged: whoever closes a file must
+  not believe that it is closed. So until steps 8 and 9, when a request over NFS has an identity,
+  a `chmod` is `EPERM` except to the mode that is shown, and programs that set modes, as
+  `cp -p`, `install -m` and `tar -p`, say so. (Before, a `chmod` over NFS answered that it had
+  worked, and changed nothing.)
+- *An exclusive create* (`O_EXCL`) has no room for a mode in NFSv3. Linux sends it right after, in a
+  SETATTR with both times, which a `chmod` never has; if that is refused, `open` fails and an
+  empty file is left behind. So the first SETATTR of a mode and both times that the maker sends within
+  60 s is the mode that the file is made with, by the rule for those above. The same request
+  (its RPC number) sent once more is done already; any other is a `chmod`, of the same mode too. Without
+  an identity the answer is OK and nothing is private, or nobody could open a new file. A
+  node remembers this in its memory; at another one the mode is a `chmod`, which for a `0644` opens the
+  file to the tenant's identities, and is refused to a request without one. NFSv4.1 can bring
+  the mode with the create, and the server says so (`suppattr_exclcreat`): without
+  that Linux leaves the mode out and tells nobody.
+- *Owner and group* are `NAME@ISSUER` in NFSv4, with `%40` for an `@` in the name. Whoever may not see
+  the rights list is told `nobody@kiseki.local`, and `root@kiseki.local` stands where the list names
+  nobody. To set what is shown is always done, and needs no right. A number, which Linux sends
+  without Kerberos, is `BADOWNER`: Linux then sends names for as long as the mount lasts,
+  `user@DOMAIN` as its `idmapd.conf` has them, and `chown` says "invalid argument" unless that is the
+  `NAME@ISSUER` here. `0` where nobody is named is what is shown, and `root@kiseki.local` too. NFSv3 has numbers only, as a mount has: the group's own and `65534` for an
+  owner; setting them is `EPERM` unless they are the ones shown, and always for `65534`. What
+  a client says of them when it makes something is ignored in NFSv3, as some send it always, and
+  the answer shows whose it is; NFSv4 refuses it.
+- *The ACL of NFSv4* (attribute 12) is the rights list. Both are read from the top, and the first entry
+  that names who asks and what they ask for decides. Each right has bits of its own: `read`
+  is `READ_DATA`, `write` both `WRITE_DATA` and `APPEND_DATA`, `pass` `EXECUTE`, `delete` `DELETE`, `rights`
+  both `WRITE_ACL` and `WRITE_OWNER`. Of a directory `list` is `LIST_DIRECTORY` and `add` both `ADD_FILE`
+  and `ADD_SUBDIRECTORY`; its own `read` and `write`, for which NFSv4 has nothing, are the bits for named
+  attributes, which do not exist here. An entry that is for files and for directories is two there.
+  `EVERYONE@` is `anyone`, also without an identity, and `AUTHENTICATED@` is `every`. `OWNER@` and
+  `GROUP@` are taken for whom they are at that moment, and refused in what a directory
+  hands on, where they would be other people.
+- *An ACL that cannot be kept exactly* is refused: an entry with half of a right, whether it allows or
+  denies, and one that denies to see the attributes. Of one that allows, what there is no right for at
+  all is left out. An ACL that is empty, or of which nothing is left, is refused: one client means by it
+  that there is none, and a list that says nothing shuts everybody out. An entry for a group that
+  gives it nothing is kept only for the group that the file has already, since it says no more than
+  that. Two people who set an ACL at the same time: the later one counts, as
+  the protocol has no way to say which list it replaces.
 - *`kiseki-client rights`* works at a node without a mount. `apply` gives all that is below a directory
   what its owner would get if they made it there now, one change per object. It names what it may
   not change and goes on. It can open what somebody closed on purpose, and says so.
@@ -535,8 +576,8 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | new object | `write` `write_with_forwarding` `create_node` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
 | new directory | `create_node` | | `Mkdir` | `CREATE` | `MKDIR` |
 | new content | `write` `write_with_forwarding` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Write` `AcquireLease` | `WRITE` `ALLOCATE` `DEALLOCATE` `LAYOUTGET` | `WRITE` |
-| read the list | `file_list` | | `GetFileRights` | | |
-| change the list, mode, owner | `change_file_rights` | | `SetFileRights` `Setattr` | | |
+| read the list | `file_list` | | `GetFileRights` | `GETATTR` | |
+| change the list, mode, owner | `change_file_rights` | | `SetFileRights` `Setattr` | `SETATTR` | `SETATTR` |
 | store what is held back of a file | | | `Fsync` | `COMMIT` `CLOSE` | `COMMIT` |
 | remove | `delete` `delete_by_name` `change_name` | `delete_or_abort` | `DeleteObject` `Unlink` `Rmdir` | `REMOVE` | `REMOVE` `RMDIR` |
 | rename | `change_name` | | `RenameWithinShard` | `RENAME` | `RENAME` |
@@ -629,8 +670,11 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 - **What is held back is stored after the decision, not before it**, by a read, a GETATTR
   and a layout too: how long that takes, and that it does not work now, tells of the file.
 - **To open a file by its handle asks what LOOKUP asks**, as to open it by its name does.
-- **SETATTR of the mode** over the native API asks for `rights`, as D5 has it. Over NFS
-  it asks for `write`, as for the times, and is not kept, until step 7c.
+- **SETATTR of the mode, the owner, the group or the ACL** asks for `rights`, as D5 has it, and
+  over NFS for nothing if it is what is shown already. In one request the size comes first, which
+  needs `write`, then the ACL, the group and the mode, and the owner last: each can take from who asks
+  what the one before needed. If there are a mode and an ACL, the ACL counts: the mode is to be set
+  before it (RFC 8881 §6.4.1.3), and an ACL replaces all of it. An attribute that the server does not know refuses the whole request.
 - **A removal by id** is judged by the name that leads to the object now. An object without
   a name is not there for anybody but the tenant's admin (`kiseki-admin unnamed`).
 - **A list that leaves no room** for the entry of whoever makes something below it is

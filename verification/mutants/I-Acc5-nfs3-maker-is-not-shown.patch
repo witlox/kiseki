@@ -1,8 +1,10 @@
+diff --git a/crates/kiseki-gateway/src/nfs3_server.rs b/crates/kiseki-gateway/src/nfs3_server.rs
+index dac98089..d8675c63 100644
 --- a/crates/kiseki-gateway/src/nfs3_server.rs
 +++ b/crates/kiseki-gateway/src/nfs3_server.rs
-@@ -539,7 +539,7 @@
-     match ctx.open_or_make((&path).into(), how).await {
-         Ok((new_fh, new)) => {
+@@ -591,7 +591,7 @@ async fn reply_create<G: GatewayOps>(
+                 ctx.awaits_mode(&new_fh);
+             }
              // Who made it is shown it (ADR-059 D6).
 -            let attrs = if new {
 +            let attrs = if new && false {

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_acl.rs b/crates/kiseki-gateway/src/nfs4_acl.rs
+index cd88956a..ad3cb5ec 100644
+--- a/crates/kiseki-gateway/src/nfs4_acl.rs
++++ b/crates/kiseki-gateway/src/nfs4_acl.rs
+@@ -236,7 +236,7 @@ pub(crate) fn list_of(
+             };
+             // Without a right it says at most which group the thing is of, and then it is of
+             // that one already.
+-            let marks = allow && applies_to == AppliesTo::ITSELF && Some(&entry.who) == group;
++            let marks = allow && Some(&entry.who) == group;
+             let says = !rights.is_empty() || marks;
+             if says {
+                 if entry_fault(&entry).is_some() {

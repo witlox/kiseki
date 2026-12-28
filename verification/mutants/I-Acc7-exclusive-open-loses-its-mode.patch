@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index b1e6dc55..dcc619bf 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1451,7 +1451,7 @@ async fn op_getattr<G: GatewayOps>(
+     }
+     if req_w2 & (1 << fattr4::SUPPATTR_EXCLCREAT_W2) != 0 {
+         // Without it a client leaves the mode out of an exclusive create, and says nothing.
+-        write_attrset(&mut attr_w, &[0, 1 << fattr4::MODE_W1]);
++        write_attrset(&mut attr_w, &[0, 0]);
+         result_word2 |= 1 << fattr4::SUPPATTR_EXCLCREAT_W2;
+     }
+ 

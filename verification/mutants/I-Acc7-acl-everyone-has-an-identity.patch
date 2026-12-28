@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/nfs4_acl.rs
++++ b/crates/kiseki-gateway/src/nfs4_acl.rs
+@@ -207,8 +207,8 @@
+             return Err(Unfit::Invalid);
+         }
+         let who = match ace.who.as_str() {
+-            "EVERYONE@" => Who::Anyone,
+-            "AUTHENTICATED@" => Who::Every,
++            "EVERYONE@" => Who::Every,
++            "AUTHENTICATED@" => Who::Anyone,
+             // Of what is made below it they would be other people.
+             "OWNER@" | "GROUP@" if inherits => return Err(Unfit::NotKept),
+             "OWNER@" => owner.cloned().ok_or(Unfit::NotKept)?,

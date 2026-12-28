@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -585,7 +585,7 @@
+         Ok(path) => path,
+         Err(e) => return failed(w, path_failure(&e), 2),
+     };
+-    match ctx.open_or_make(path.with_mode(mode), how).await {
++    match ctx.open_or_make(path, how).await {
+         Ok((new_fh, new)) => {
+             if new && matches!(how, CreateHow::Exclusive(_)) {
+                 ctx.awaits_mode(&new_fh);

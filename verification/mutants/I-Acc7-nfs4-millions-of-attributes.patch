@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index b1e6dc55..6d9d13bc 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -509,7 +509,7 @@ fn read_fattr4(reader: &mut XdrReader<'_>) -> Result<Asked, u32> {
+         match set.get_mut(word as usize) {
+             Some(set) => *set = bits,
+             None if bits == 0 => {}
+-            None => return Err(nfs4_status::NFS4ERR_ATTRNOTSUPP),
++            None => {}
+         }
+     }
+     let values = reader.read_opaque().map_err(|_| BAD)?;

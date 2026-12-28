@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1879,7 +1879,7 @@
+         };
+         // Programs set the mode that is there already, and that anybody may.
+         match self.getattr(fh).await {
+-            Ok(now) if now.mode & 0o777 == mode & 0o777 => Ok(()),
++            Ok(_) => Ok(()),
+             _ => Err(e),
+         }
+     }

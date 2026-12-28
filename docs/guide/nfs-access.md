@@ -112,23 +112,54 @@ encrypts before writing to the log and chunk store.
 | Hard links | Refused: `NFS4ERR_NOTSUPP` | Refused: `NFS3ERR_NOTSUPP` |
 | `readdir` | Yes | `READDIR`, `READDIRPLUS` |
 | `truncate`, `ftruncate`, `O_TRUNC` | Yes, stored at once | Yes, stored at once |
-| `chmod` | **Silently ignored**: SETATTR replies OK | **Silently ignored** (reply OK) |
-| `chown`, `utimes` | **Silently ignored** (SETATTR replies OK, nothing changes) | **Silently ignored** (reply OK) |
+| `chmod` | Changes the file's rights list. `EPERM` without an identity; see [Modes, owners and ACLs](#modes-owners-and-acls) | The same |
+| `chown`, `chgrp` | By name (`NAME@ISSUER`). A number is refused, unless it is what is shown | `EPERM`, unless it is what is shown |
+| ACL (`nfs4_getfacl`, `nfs4_setfacl`) | The file's rights list | n/a |
+| `utimes` | **Silently ignored** (SETATTR replies OK, nothing changes) | **Silently ignored** (reply OK) |
 | `fsync`, `fdatasync` | `COMMIT` stores the file and forces it to disk | `COMMIT` stores the file and forces it to disk |
 | `O_CREAT\|O_EXCL` | Yes, on one gateway | The same |
 | POSIX locks (`fcntl`) | `LOCK` only. `LOCKU` and `LOCKT` return `NFS4ERR_OP_ILLEGAL`, so a lock cannot be released or tested | Not checked |
 | Extended attributes | **Not implemented**: no GETXATTR/SETXATTR/LISTXATTRS/REMOVEXATTR | n/a |
 | `mknod` | n/a | `NFS3ERR_NOTSUPP` |
 
-NFSv4 SETATTR and LOCKU are recorded in
+NFSv4 LOCKU is recorded in
 [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)
 (§2).
+
+### Modes, owners and ACLs
+
+Every file has a rights list, the same over every protocol
+([mount guide](fuse-mount.md#modes-and-owners)). The mode, owner and group that `ls -l` shows are
+worked out from it.
+
+**A request over NFS has no identity yet**: Kiseki does not believe the user number that a client sends.
+It may do what the list gives to `anyone`, and nothing else. For `chmod` that means:
+
+- `chmod` to the mode that is shown succeeds. Any other is "Operation not permitted", unless the
+  list gives `anyone` the right `rights` and the file has an owner.
+- A new file can be opened with any mode, or no program could make one. Only what `chmod` says
+  afterwards tells whether a file is closed.
+- `cp -p`, `install -m` and `tar -p` copy the content and then complain about the mode.
+- A file that is made with a private mode (`umask 077`, `mktemp`) is **not** private: without an
+  identity there is nobody to have it alone. Give the bucket or the directory a list that `anyone`
+  cannot read, and use a mount with a token or S3 for such data.
+
+Until 2026-12-28 a `chmod` over NFS answered that it had worked and changed nothing. If you closed a file
+that way, check it with `kiseki-client rights show`.
+
+To unpack archives as root over NFSv4, set `Domain = kiseki.local` in the client's `/etc/idmapd.conf`.
+A `chown` to a number is refused, and from then on Linux sends names: with another domain, root's own
+files are refused too.
+
+`nfs4_getfacl` shows the rights list. Two things differ from other servers: the rights `read` and
+`write` of a directory itself are the bits for named attributes, and an entry with only
+half of a right is refused: `w` goes with `a`, and `C` with `o`. So it is
+`nfs4_setfacl -a A::bob@https://login.example:rwa file`.
 
 ### Specified, not built (ADR-013)
 
 | Operation | Specified behaviour |
 |-----------|-----------|
-| `chmod`, `chown` | Stored in delta attributes |
 | Extended attributes | `getxattr`, `setxattr`, `listxattr`, `removexattr` |
 | POSIX file locks (`fcntl`) | Per-gateway lock state, lost on gateway failover |
 | `O_APPEND`, `O_CREAT\|O_EXCL` | Atomic via delta, across gateways |
@@ -141,7 +172,7 @@ NFSv4 SETATTR and LOCKU are recorded in
 | Operation | Reason |
 |-----------|--------|
 | Writable shared `mmap` | Distributed shared writable mmap needs page-level coherence that is not tractable at HPC scale. Read-only mmap is the supported pattern. The kernel NFS client handles mmap; the gateway has no mmap-specific code path. |
-| POSIX ACLs (POSIX.1e) | Unix permissions only (uid/gid/mode) |
+| POSIX ACLs (POSIX.1e) | Rights lists in the manner of NFSv4 ACLs instead |
 
 ## Namespace Mapping
 
@@ -172,8 +203,8 @@ namespaces as a top-level directory, matching the S3 bucket mapping.
 1. **A file over NFS is at most 4 GiB − 1**; a longer write is `EFBIG`. It is
    less on a node with little memory: half of `KISEKI_WRITE_MEMORY_MB`, so an
    eighth of the node's memory by default.
-2. **NFSv4 SETATTR changes the size only**: chmod and chown report success
-   and change nothing.
+2. **Times cannot be set**: `touch -d` reports success and changes nothing. Without an identity
+   `chmod` is refused.
 3. **No unlock over NFSv4**: LOCKU and LOCKT are not implemented.
 4. **No Kerberos**: AUTH_SYS only.
 5. **No extended attributes, no POSIX ACLs, no writable shared mmap.**

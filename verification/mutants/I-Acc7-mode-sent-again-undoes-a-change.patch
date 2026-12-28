@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index 72366d1c..c3c0ace2 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1856,7 +1856,8 @@ impl<G: GatewayOps> NfsContext<G> {
+         };
+         match got {
+             None => return Ok(false),
+-            Some(Some(got)) => return Ok(got == request),
++            Some(Some(got)) if got != request => return Ok(false),
++            Some(Some(_)) => {}
+             Some(None) => {}
+         }
+         // Without an identity it is nobody's, and there is nobody to have it alone. The

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -547,7 +547,7 @@
+             }
+             Ok(())
+         }),
+-        _ => return Err(nfs4_status::NFS4ERR_ATTRNOTSUPP),
++        _ => Ok(()),
+     };
+     Ok(read)
+ }

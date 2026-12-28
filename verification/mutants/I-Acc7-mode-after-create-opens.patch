@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -176,7 +176,7 @@
+                 if !theirs || !self.kept || self.row.is_none() {
+                     return Ok(None);
+                 }
+-                made_with(old, mode & 0o777, directory)
++                with_mode(old, mode & 0o777, directory)
+             }
+             NewRights::Owner(owner) => with_owner(old, owner, directory).ok_or_else(denied)?,
+             NewRights::Group { issuer, name } => {

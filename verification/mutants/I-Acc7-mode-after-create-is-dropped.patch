@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index 72366d1c..70dd22ee 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1863,7 +1863,7 @@ impl<G: GatewayOps> NfsContext<G> {
+         // client takes a file away that it could not give its mode.
+         if self.who.maker().is_some() {
+             let new = NewRights::Created(mode);
+-            self.change_rights(fh, new, None).await?;
++            let _ = new;
+         }
+         if let Some(made) = self.made_bare().files.get_mut(&file) {
+             made.got.get_or_insert(request);

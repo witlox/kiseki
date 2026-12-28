@@ -485,8 +485,8 @@ async fn the_answer_to_a_change_shows_what_was_changed() {
     let f = there.file("f").await;
     let size = there.bob.setattr(&f, None, Some(2)).await.unwrap().size;
     assert_eq!(size, 2);
-    let of_mode = there.bob.setattr(&f, Some(0o600), None).await.unwrap();
-    assert_eq!(of_mode.size, 2);
+    let of_times = there.bob.setattr(&f, None, None).await.unwrap();
+    assert_eq!(of_times.size, 2);
     gone(there.bob.getattr(&f).await);
 }
 

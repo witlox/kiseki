@@ -58,7 +58,9 @@ pub fn escaped(name: &str) -> String {
     out
 }
 
-fn unescaped(name: &str) -> Option<String> {
+/// The name that [`escaped`] made this of. `None` if it can be of none.
+#[must_use]
+pub fn unescaped(name: &str) -> Option<String> {
     let mut parts = name.split('%');
     let mut out = parts.next()?.as_bytes().to_vec();
     for part in parts {

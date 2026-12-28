@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs4_acl.rs
++++ b/crates/kiseki-gateway/src/nfs4_acl.rs
+@@ -210,7 +210,6 @@
+             "EVERYONE@" => Who::Anyone,
+             "AUTHENTICATED@" => Who::Every,
+             // Of what is made below it they would be other people.
+-            "OWNER@" | "GROUP@" if inherits => return Err(Unfit::NotKept),
+             "OWNER@" => owner.cloned().ok_or(Unfit::NotKept)?,
+             "GROUP@" => group.cloned().ok_or(Unfit::NotKept)?,
+             "ANONYMOUS@" | "INTERACTIVE@" | "NETWORK@" | "DIALUP@" | "BATCH@" | "SERVICE@" => {

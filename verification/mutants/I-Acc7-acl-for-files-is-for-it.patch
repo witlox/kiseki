@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_acl.rs
++++ b/crates/kiseki-gateway/src/nfs4_acl.rs
+@@ -246,7 +246,7 @@
+             Ok(())
+         };
+         let directories = ace.flags & DIRECTORY_INHERIT != 0;
+-        if !only || directories {
++        if !only || directories || ace.flags & FILE_INHERIT != 0 {
+             let to = AppliesTo {
+                 itself: !only,
+                 files: false,

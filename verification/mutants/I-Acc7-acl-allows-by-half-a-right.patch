@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_acl.rs b/crates/kiseki-gateway/src/nfs4_acl.rs
+index cd88956a..1b981885 100644
+--- a/crates/kiseki-gateway/src/nfs4_acl.rs
++++ b/crates/kiseki-gateway/src/nfs4_acl.rs
+@@ -89,9 +89,7 @@ fn rights_of(mask: u32, allow: bool, directory: bool) -> Result<Rights, Unfit> {
+         if bit == 0 || mask & bit == 0 {
+             continue;
+         }
+-        if mask & bit != bit {
+-            return Err(Unfit::NotKept);
+-        }
++
+         rights.push(right);
+         left &= !bit;
+     }

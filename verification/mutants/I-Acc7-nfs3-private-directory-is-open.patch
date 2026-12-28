@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs3_server.rs b/crates/kiseki-gateway/src/nfs3_server.rs
+index dac98089..e3e37c78 100644
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -960,7 +960,7 @@ async fn reply_mkdir<G: GatewayOps>(
+         Ok(path) => path,
+         Err(e) => return failed(w, path_failure(&e), 2),
+     };
+-    match ctx.mkdir(path.with_mode(asked.mode)).await {
++    match ctx.mkdir(path.with_mode(asked.mode.filter(|_| false))).await {
+         Ok((new_fh, attrs)) => {
+             w.write_u32(status::NFS3_OK);
+             // post_op_fh3: handle follows = true + handle

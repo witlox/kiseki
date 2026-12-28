@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2947,7 +2947,7 @@
+     };
+ 
+     let path = match path_in(ctx, state.current_fh, &name).await {
+-        Ok(path) => path.with_mode(mode),
++        Ok(path) => { let _ = mode; path }
+         Err(status) => return failed(w, status),
+     };
+ 

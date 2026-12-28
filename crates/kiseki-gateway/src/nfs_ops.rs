@@ -12,12 +12,13 @@ use aws_lc_rs::digest;
 use futures::StreamExt;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
-use kiseki_common::rights::view::View;
+use kiseki_common::rights::view::{group, owner, View};
 use kiseki_common::rights::{Requester, Right, Rights, Whose};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
 use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, NfsWriteResponse};
+use crate::nfs4_acl::{self, Ace};
 use crate::nfs4_server::SessionManager;
 use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
 use crate::nfs_lock::LockManager;
@@ -189,6 +190,30 @@ impl<G: GatewayOps> std::ops::Deref for NfsContext<G> {
 /// When a requester's stable edit of a file, by its hash, was stored.
 type StoredSince = HashMap<(Whose, CompositionId, [u8; 32]), Instant>;
 
+/// A file whose mode is still to come, or has just come.
+struct MadeBare {
+    by: Whose,
+    at: Instant,
+    /// The request that gave it its mode: the client sends that again if it had no answer.
+    got: Option<u32>,
+}
+
+impl MadeBare {
+    /// How long the client can take to send the mode.
+    const WAITS: Duration = Duration::from_secs(60);
+
+    fn is_waiting(&self) -> bool {
+        self.at.elapsed() < Self::WAITS
+    }
+}
+
+#[derive(Default)]
+struct AllMadeBare {
+    files: HashMap<CompositionId, MadeBare>,
+    /// When those that wait no longer were taken out.
+    swept: Option<Instant>,
+}
+
 /// The gateway, and what one server remembers of a namespace, whoever asks.
 pub struct NfsShared<G: GatewayOps> {
     pub gateway: NfsGateway<G>,
@@ -201,6 +226,9 @@ pub struct NfsShared<G: GatewayOps> {
     /// Changes of a file's data that had no answer, and were stored after that by a
     /// flush for something else. By their hash, since when.
     stored_since: Mutex<StoredSince>,
+    /// Files made by an exclusive create of NFSv3, which has no room for a mode. The client
+    /// sends it next, and it is no `chmod`.
+    made_bare: Mutex<AllMadeBare>,
     pub locks: LockManager,
     /// NFSv4 session/state tracker (OPEN, CLOSE, lock stateids).
     pub sessions: Arc<SessionManager>,
@@ -413,6 +441,7 @@ impl<G: GatewayOps> NfsContext<G> {
             names: NameLocks::default(),
             unanswered: Mutex::default(),
             stored_since: Mutex::default(),
+            made_bare: Mutex::default(),
             locks: LockManager::default(),
             sessions: Arc::new(SessionManager::new()),
             layouts: Mutex::new(crate::pnfs::LayoutManager::new(storage_nodes)),
@@ -1775,19 +1804,126 @@ impl<G: GatewayOps> NfsContext<G> {
         self.change_name(names, by, source, again).await
     }
 
+    fn made_bare(&self) -> std::sync::MutexGuard<'_, AllMadeBare> {
+        self.made_bare.lock().lock_or_die("nfs_ops.made_bare")
+    }
+
+    /// `fh` was made without a mode, and its maker sends one next.
+    pub(crate) fn awaits_mode(&self, fh: &FileHandle) {
+        let Some(HandleKind::File(file)) = self.handles.kind(fh) else {
+            return;
+        };
+        let mut made = self.made_bare();
+        // Not for each of them: there can be thousands a second.
+        if made
+            .swept
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(1))
+        {
+            made.files.retain(|_, made| made.is_waiting());
+            made.swept = Some(Instant::now());
+        }
+        // The same create again changes nothing.
+        let waits = made.files.get(&file).is_some_and(MadeBare::is_waiting);
+        if !waits {
+            let made_now = MadeBare {
+                by: self.who.whose(),
+                at: Instant::now(),
+                got: None,
+            };
+            made.files.insert(file, made_now);
+        }
+    }
+
+    /// Whether `request` brings the mode of a file that was made without one, which is
+    /// done then. A later one is a `chmod`, also of the same mode.
+    ///
+    /// # Errors
+    /// As [`Self::change_rights`].
+    pub(crate) async fn mode_of_new(
+        &self,
+        fh: &FileHandle,
+        mode: u32,
+        request: u32,
+    ) -> Result<bool, GatewayError> {
+        let Some(HandleKind::File(file)) = self.handles.kind(fh) else {
+            return Ok(false);
+        };
+        let got = {
+            let all = self.made_bare();
+            let new = all.files.get(&file).filter(|new| new.is_waiting());
+            new.filter(|new| new.by == self.who.whose())
+                .map(|new| new.got)
+        };
+        match got {
+            None => return Ok(false),
+            Some(Some(got)) => return Ok(got == request),
+            Some(None) => {}
+        }
+        // Without an identity it is nobody's, and there is nobody to have it alone. The
+        // client takes a file away that it could not give its mode.
+        if self.who.maker().is_some() {
+            let new = NewRights::Created(mode);
+            self.change_rights(fh, new, None).await?;
+        }
+        if let Some(made) = self.made_bare().files.get_mut(&file) {
+            made.got.get_or_insert(request);
+        }
+        Ok(true)
+    }
+
+    async fn set_mode(&self, fh: &FileHandle, mode: u32) -> Result<(), GatewayError> {
+        let done = self.change_rights(fh, NewRights::Mode(mode), None).await;
+        let Err(e @ (GatewayError::AccessDenied | GatewayError::OperationNotSupported(_))) = done
+        else {
+            return done.map(|_| ());
+        };
+        // Programs set the mode that is there already, and that anybody may.
+        match self.getattr(fh).await {
+            Ok(now) if now.mode & 0o777 == mode & 0o777 => Ok(()),
+            _ => Err(e),
+        }
+    }
+
+    /// Replace its rights list by an ACL. Whoever does that last, does it.
+    pub(crate) async fn set_acl(&self, fh: &FileHandle, acl: &[Ace]) -> Result<(), AclRefused> {
+        for _ in 0..FIND_TRIES {
+            let now = self.list_of(fh).await.map_err(AclRefused::By)?;
+            let whose = (owner(&now.list), group(&now.list));
+            let list = nfs4_acl::list_of(acl, now.directory, whose).map_err(AclRefused::Unfit)?;
+            let seen = now.change;
+            let new = NewRights::List { list, seen };
+            match self.change_rights(fh, new, None).await {
+                Err(GatewayError::RightsChanged) => {}
+                Err(e) => return Err(AclRefused::By(e)),
+                Ok(_) => return Ok(()),
+            }
+        }
+        let why = "its rights change all the time";
+        Err(AclRefused::By(GatewayError::ServiceUnavailable(why.into())))
+    }
+
     /// Set file attributes (mode, size). Returns updated attrs.
+    ///
+    /// # Errors
+    /// Also if the mode cannot be set here: somebody who closes a file must not believe that
+    /// it is closed.
     pub async fn setattr(
         &self,
         fh: &FileHandle,
-        _mode: Option<u32>,
+        mode: Option<u32>,
         size: Option<u64>,
     ) -> Result<NfsAttrs, GatewayError> {
+        // The mode can take from who asks what the size needs.
         if let Some(size) = size {
             self.set_size(fh, size).await?;
-            return self.getattr_changed(fh).await;
         }
-        // Times and modes are not kept. Whoever may not set them learns that.
-        self.may_with(fh, Right::Write).await?;
+        if let Some(mode) = mode {
+            self.set_mode(fh, mode).await?;
+        }
+        if size.is_none() && mode.is_none() {
+            // Times are not kept. Whoever may not set them learns that.
+            self.may_with(fh, Right::Write).await?;
+        }
         self.getattr_changed(fh).await
     }
 
@@ -2587,9 +2723,24 @@ impl NfsAttrs {
         let both = |change: uuid::Uuid| number(change.as_bytes()) ^ number(&change.as_bytes()[8..]);
         self.change ^= change.map_or(0, both);
         self.gid = view.as_ref().map_or(0, |view| view.group_number);
+        // Somebody's, and no user of the client's.
+        self.uid = view
+            .as_ref()
+            .and_then(|view| view.owner.as_ref())
+            .map_or(0, |_| NOBODY);
         self.view = view;
         self
     }
+}
+
+/// Somebody else, to a client that knows its own users only.
+pub(crate) const NOBODY: u32 = 65534;
+
+/// Why an ACL was not set.
+pub(crate) enum AclRefused {
+    /// It cannot be a rights list.
+    Unfit(nfs4_acl::Unfit),
+    By(GatewayError),
 }
 
 const ACCESS_READ: u32 = 0x01;

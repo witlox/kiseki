@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -810,7 +810,7 @@
+     // The numbers are of the client's machine, and here people and groups have names. So
+     // only what is shown can be "set", and never to be somebody else's: they are many.
+     if asked.uid.is_some() || asked.gid.is_some() {
+-        let same = |asked: Option<u32>, now| asked.is_none_or(|n| n == now && n != NOBODY);
++        let same = |asked: Option<u32>, now| asked.is_none_or(|n| n == now || n == NOBODY);
+         let status = match ctx.getattr(&fh).await {
+             Ok(now) if same(asked.uid, now.uid) && same(asked.gid, now.gid) => None,
+             Ok(_) => Some(status::NFS3ERR_PERM),

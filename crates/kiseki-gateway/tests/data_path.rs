@@ -518,9 +518,12 @@ mod nfs_tests {
     async fn nfs3_setattr_returns_attrs() {
         let ctx = setup_nfs_ctx();
         let root_fh = ctx.handles.root_handle();
-        let attrs = ctx.setattr(&root_fh, Some(0o700), None).await.unwrap();
-        // setattr is advisory — returns current attrs.
+        // The mode that is there, as on a server that keeps no lists.
+        let shown = ctx.getattr(&root_fh).await.unwrap().mode;
+        let attrs = ctx.setattr(&root_fh, Some(shown), None).await.unwrap();
         assert_eq!(attrs.file_type, FileType::Directory);
+        // There are no rights lists here, and nobody is told that there are.
+        assert!(ctx.setattr(&root_fh, Some(0o700), None).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

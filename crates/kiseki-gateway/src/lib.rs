@@ -105,6 +105,9 @@ pub mod nfs3_mount;
 pub mod nfs4_server;
 
 #[cfg(feature = "nfs")]
+mod nfs4_acl;
+
+#[cfg(feature = "nfs")]
 pub mod nfs_lock;
 
 #[cfg(feature = "nfs")]

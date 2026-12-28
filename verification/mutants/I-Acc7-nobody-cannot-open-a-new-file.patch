@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index 72366d1c..f3feac95 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1861,7 +1861,10 @@ impl<G: GatewayOps> NfsContext<G> {
+         }
+         // Without an identity it is nobody's, and there is nobody to have it alone. The
+         // client takes a file away that it could not give its mode.
+-        if self.who.maker().is_some() {
++        if self.who.maker().is_none() {
++            return Ok(false);
++        }
++        {
+             let new = NewRights::Created(mode);
+             self.change_rights(fh, new, None).await?;
+         }
