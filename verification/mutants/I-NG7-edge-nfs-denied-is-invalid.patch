@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_recording.rs
++++ b/crates/kiseki-gateway/src/nfs_recording.rs
+@@ -73,7 +73,6 @@
+         status::NFS4_OK => Outcome::Done,
+         // Not PERM: that also says that a mode or an owner is one that cannot be set. If a
+         // right is wanting, whoever judged it said so.
+-        status::NFS4ERR_ACCESS => Outcome::NotPermitted,
+         status::NFS4ERR_NOENT | status::NFS4ERR_STALE => Outcome::NotThere,
+         status::NFS4ERR_EXIST
+         | status::NFS4ERR_XDEV

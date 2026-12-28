@@ -1402,12 +1402,14 @@ whoever has `rights` on the namespace.
   tenant's audit log, with the identity, **before** it happens. The operator's view
   has that something changed, not whom or what it names (`I-A3`, `I-Acc8`).
 - A refusal for want of a right is a policy-enforcement denial (`I-A7`). It is of the
-  deferred class (D29b). Equal ones (identity, namespace, operation, kind of refusal)
-  within 10 s are one record with a count and the first object's id, so nobody can
-  fill the audit log with them.
+  deferred class (D29b). It is the record of the refused request itself, one for each
+  (`I-NG7` as amended 2026-12-28; until then: equal ones within 10 s are one record
+  with a count). Nobody can fill the audit log with them, because each tenant has its room
+  and data-plane records go after a time (ADR-009, 2026-12-28).
 - A session's record names the provider and the id of the signing key that vouched, and so
   does a denial, since an admin can put in a key of their own (`I-Acc10`).
-- Operations carry the identity once `I-NG7` is built.
+- Operations carry the identity, sealed, in their record (`I-NG7`). Built for S3, the
+  native API with the FUSE mount, NFSv3, NFSv4 and the pNFS data server.
 
 ### D11. Client caches
 

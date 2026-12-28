@@ -16,6 +16,9 @@ It also fails when
     in its request;
   - production code outside the listeners makes a `Requester`, or there is another way
     to make one than the three of `rights.rs`;
+  - a native handler about data leaves no record of the request, or turns to the gateway
+    outside of what is recorded (I-NG7);
+  - the data server has an operation that nobody has said is or is not recorded (I-NG7);
   - a native handler neither makes out who asks, nor hands its caller on to one that does,
     or finds it out and drops it.
 
@@ -74,9 +77,9 @@ LISTENERS = {
     "crates/kiseki-gateway/src/nfs_server.rs": 1,
     # Who has no pass has no identity, over NFS and at the data server.
     "crates/kiseki-gateway/src/nfs_connection.rs": 2,
-    # The fourth has no identity: whoever's certificate holds hears that the tenant's keys
-    # were destroyed, and nothing else (I-CC12).
-    "crates/kiseki-gateway/src/native/server.rs": 4,
+    # One has no identity: whoever's certificate holds hears that the tenant's keys were
+    # destroyed, and nothing else (I-CC12). One is of a refused request, for its record.
+    "crates/kiseki-gateway/src/native/server.rs": 5,
     # Somebody imagined, to work out which mode a list shows: nobody's request.
     "crates/kiseki-common/src/rights/view.rs": 2,
     # The tenant's admin, by the certificate.
@@ -91,16 +94,28 @@ CLUSTER = "crates/kiseki-server/src/operation_records/segments.rs"
 MAKES = re.compile(r"\bRequester::(?!tenant\b|identity\b)\w+|\bRequester as \w+|\btype \w+ = Requester\b")
 # A native handler takes the caller. These calls make out who that is, or hand it on.
 HANDLER = re.compile(r"\n    pub async fn (\w+)(?:<[^>]*>)?\(\s*&self,\s*principal: &dyn[^{]*\{(.*?)\n    \}\n", re.S)
-ASKS = re.compile(r"\bself\s*\.(?:requester|admit|holder|\w+_as)\(\s*principal\b")
+ASKS = re.compile(r"\bself\s*\.(?:requester|asks|asks_posix|admit|holder|\w+_as)\(\s*principal\b")
 # It counts the streams of the certificate's tenant. The write in it asks.
 ASKS_NOBODY = {"admit_stream_audited"}
 # They ask for a credential of the tenant and drop it: the first two refuse everybody,
 # and the third names no namespace (D6).
 DROPS = {"fetch_dek", "batch_fetch_dek", "get_topology"}
-DROPPED = re.compile(r"\blet _\w* = self\s*\.(?:requester|admit|holder)\(")
+# These are about no data of a tenant: keys, passes and the cluster.
+NOT_OF_DATA = DROPS | ASKS_NOBODY | {"get_nfs_pass", "get_tenant_key_state"}
+DROPPED = re.compile(r"\blet _\w* = self\s*\.(?:requester|asks|asks_posix|admit|holder)\(")
+# What a handler does for a request about data, and that it leaves a record of it (I-NG7).
+RECORDED = re.compile(r"\bself\s*\.(?:recorded\(\s*&|\w+_as\()")
+# What it does for the request, which `recorded` carries out. Before that it only finds out
+# who asks: what it did there would have no record.
+ACT = re.compile(r"\n        let act = Box::pin\(async \{\n.*?\n        \}\);\n", re.S)
+TURNS_TO = re.compile(r"\bself\s*\.ops\b|\bself\s*\.(?:files|files_of|ops|admit|open_upload_id)\(")
+# The data server's operations about a file. A PUTFH that is refused is a READ that was.
+OF_THE_DATA_SERVER = {"PUTFH", "GETATTR", "READ"}
+OF_SESSIONS = {"SEQUENCE", "EXCHANGE_ID", "CREATE_SESSION", "DESTROY_SESSION", "BIND_CONN_TO_SESSION", "DESTROY_CLIENTID", "RECLAIM_COMPLETE"}
 # Those that take or give a stream. They end in `put_object`, `get_object` and
 # `put_part_buffered`.
 STREAMS = {"put_object_stream", "get_object_stream", "put_part"}
+DISPATCHED = re.compile(r"\bop::(\w+)(?=(?:\s*\|\s*op::\w+)*\s*=>| \{)")
 VERBS = r"get|put|post|delete|head|patch|options|trace|any|connect"
 
 
@@ -140,7 +155,7 @@ def operations(src: dict[str, str]) -> dict[str, set[str]]:
         "GatewayOps": set(methods(src[OPS])),
         "S3": {a or b for a, b in handlers},
         "native": set(re.findall(r"^\s*rpc (\w+)\(", src[PROTO], re.M)),
-        "NFSv4": set(re.findall(r"\bop::(\w+)(?=(?:\s*\|\s*op::\w+)*\s*=>| \{)", src[NFS4] + src[DS])),
+        "NFSv4": set(DISPATCHED.findall(src[NFS4] + src[DS])),
         "NFSv3": set(re.findall(r"\bproc::(\w+) =>", src[NFS3])),
     }
 
@@ -187,10 +202,17 @@ def problems(src: dict[str, str], makers: list[tuple[str, int, str]]) -> list[st
             out.append(f"{path}: `{name}` finds out who asks and drops it")
         if name not in ASKS_NOBODY and not ASKS.search(body):
             out.append(f"{path}: `{name}` does not say who asks")
+        if path != LEASES and name not in NOT_OF_DATA and not RECORDED.search(body):
+            out.append(f"{path}: `{name}` leaves no record")
+        if path != LEASES and name not in NOT_OF_DATA and TURNS_TO.search(ACT.sub("\n", body)):
+            out.append(f"{path}: `{name}` turns to the gateway outside of its record")
     calls = {re.sub(r"(?<!^)(?=[A-Z])", "_", call).lower() for call in re.findall(r"^  rpc (\w+)\(", src[PROTO], re.M)}
     unread = calls - {name for _, name, _ in handlers} - STREAMS
     if unread:
         out.append(f"native: no handler was found for {sorted(unread)}")
+    of_ds = set(DISPATCHED.findall(src[DS]))
+    if of_ds != OF_THE_DATA_SERVER | OF_SESSIONS:
+        out.append(f"the data server has {sorted(of_ds)}: say which of them are recorded")
     for path, n, text in makers:
         if path == CLUSTER or "Requester::cluster" in text:
             if path != CLUSTER or "Requester::cluster" not in text:
@@ -235,7 +257,12 @@ def self_test() -> int:
         ("a way by a trait", DEFINITION, "impl Requester {", "impl From<OrgId> for Requester {}\nimpl Requester {", "a trait for"),
         ("a way by a derive", DEFINITION, "#[derive(Clone, Debug, PartialEq, Eq, Hash)]\n#[must_use", "#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]\n#[must_use", "derives more"),
         ("a handler that does not ask", NATIVE, "let _who = self.requester(principal, tenant).await?;", "", "`fetch_dek` does not say who asks"),
-        ("a file handler that does not ask", POSIX, "let by = self.admit(principal, control, ns, false).await?;", "", "`getattr` does not say who asks"),
+        ("a file handler that does not ask", POSIX, ".asks_posix(principal, req.control.as_ref(), Operation::Look)", "", "`getattr` does not say who asks"),
+        ("a handler that leaves no record", NATIVE, "self.recorded(&by, act).await", "act.await", "`delete_object` leaves no record"),
+        ("a file handler that leaves no record", POSIX, "self.recorded(&asking, act).await", "act.await", "`getattr` leaves no record"),
+        ("a handler that acts before its record", NATIVE, "let by = self.asks(principal, cf, Operation::Delete).await?;", "let by = self.asks(principal, cf, Operation::Delete).await?;\n        self.ops.delete().await?;", "`delete_object` turns to the gateway outside"),
+        ("a file handler that acts before its record", POSIX, "            .asks_posix(principal, req.control.as_ref(), Operation::Look)\n            .await?;\n", "            .asks_posix(principal, req.control.as_ref(), Operation::Look)\n            .await?;\n        let by = self.admit(&asking, ns, false).await?;\n", "`getattr` turns to the gateway outside"),
+        ("an operation of the data server that is not recorded", DS, "op::READ =>", "op::COMMIT => x,\n            op::READ =>", "say which of them are recorded"),
         ("a lease handler that does not ask", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "", "`renew_lease` does not say who asks"),
         ("a handler that drops who asks", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "let _who = self.holder(principal, req.control.as_ref()).await?;", "`renew_lease` finds out who asks and drops it"),
         ("a handler that asks in a comment", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "// self.holder(principal, req.control)", "`renew_lease` does not say who asks"),

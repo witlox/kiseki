@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+index 8a704931..886680d4 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1325,7 +1325,7 @@
-             .await
-             .map_err(map_gateway_error)?;
-         Ok(np::InitMultipartResponse {
--            upload_id: self.sign_upload_id(tenant, ns, &raw.id)?,
+@@ -1378,7 +1378,7 @@ impl ServerImpl {
+                 .await
+                 .map_err(map_gateway_error)?;
+             Ok(np::InitMultipartResponse {
+-                upload_id: self.sign_upload_id(tenant, ns, &raw.id)?,
 +            upload_id: raw.id, // MUTANT (ADR-042 §12): the raw gateway id goes on the wire.
-         })
-     }
- 
+             })
+         });
+         self.recorded(&by, act).await

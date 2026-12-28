@@ -1,6 +1,7 @@
 //! The way of the records of operations (`I-NG7`) to the audit group: this node asks the
 //! group's leader, which may be itself. ADR-009, amendment of 2026-12-28.
 
+pub mod demands;
 pub mod running;
 pub mod segments;
 

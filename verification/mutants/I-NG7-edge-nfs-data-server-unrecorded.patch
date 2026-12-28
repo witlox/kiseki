@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -288,7 +288,7 @@
+ 
+         // Its attributes say nothing of a file. A handle is what the metadata server gave for
+         // it, and one that is forged, withdrawn or too old is a READ that was refused.
+-        let operation = (op_code == op::READ).then_some(Operation::Read);
++        let operation = (op_code == op::WRITE).then_some(Operation::Read);
+         let act = process_ds_op(op_code, reader, ctx, sessions, by, &mut state);
+         let asks = (by.0, &by.1.way);
+         let done = recorded(ctx.recording.as_ref(), asks, operation, act, |(s, _)| *s).await;

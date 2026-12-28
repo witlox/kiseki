@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -199,7 +199,7 @@
+             (Some(place), _) => Some(place),
+             // A read of which nothing has been shown yet: only now it is known where it was.
+             (None, _) if outcome.is_refusal() => Some(self.place(&asked, need).await?),
+-            (None, Some(ns)) if self.demands.reads_in(asked.who.tenant(), ns).await => {
++            (None, Some(ns)) if self.demands.reads_in(asked.who.tenant(), ns).await && ns.0.is_nil() => {
+                 Some(self.place(&asked, need).await?)
+             }
+             (None, _) => None,

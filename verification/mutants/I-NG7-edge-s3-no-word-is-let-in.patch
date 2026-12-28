@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_recording.rs
++++ b/crates/kiseki-gateway/src/s3_recording.rs
+@@ -92,7 +92,7 @@
+     let caller = req.extensions().get::<Caller>().cloned();
+     let Some(operation) = operation(req.method(), req.uri()) else {
+         // Also if a handler would take it after all: it would leave no record.
+-        return not_implemented("this server does not have that operation");
++        return next.run(req).await;
+     };
+     let (Some(edge), Some(caller)) = (&state.recording, caller) else {
+         return next.run(req).await;

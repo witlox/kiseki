@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -86,7 +86,7 @@
+     let mut reader = XdrReader::new(raw_msg);
+     // Skip past the RPC header (already decoded by caller).
+     let _ = RpcCallHeader::decode(&mut reader);
+-    let edge = ctx.edges().map(|edges| &edges.v3);
++    let edge = ctx.edges().map(|edges| &edges.v3).filter(|_| header.procedure > 99);
+     let operation = operation3(header.procedure, &reader);
+     let act = Box::pin(dispatch_nfs3(header, &mut reader, ctx));
+     let answer = recorded(edge, (ctx.who(), ctx.way()), operation, act, |a| told(a)).await;

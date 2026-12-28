@@ -62,8 +62,7 @@ impl Running {
         Ok(Self { writer, merging })
     }
 
-    /// Where requests leave their records. The next slice of `I-NG7` asks for it.
-    #[cfg(test)]
+    /// Where requests leave their records.
     #[must_use]
     pub fn recorder(&self) -> &Arc<kiseki_audit::operations::recorder::Recorder> {
         &self.writer.recorder

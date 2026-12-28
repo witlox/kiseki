@@ -24,6 +24,7 @@
 
 pub mod access_key;
 pub mod aead;
+pub mod audit_identity;
 pub mod chunk_id;
 pub mod delta_payload;
 pub mod envelope;

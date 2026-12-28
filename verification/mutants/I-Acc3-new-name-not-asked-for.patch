@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/changes.rs b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+index 44bf7c3f..a9746817 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
-@@ -200,7 +200,7 @@
+@@ -239,7 +239,7 @@ impl InMemoryGateway {
              directory,
              over_names: false,
          };
 -        let target = self.may_change(who, namespace, FileRef::Name(to), wants);
 +        let target = self.may_change(who, namespace, from, Wants::Attributes);
-         let target = target.await?.ok_or_else(nothing_there)?;
-         let mut judged_by = self.positions(&source, directory)?;
-         judged_by.and(&self.positions(&target, directory)?);
+         let target = target.await;
+         // The request is about what gets the name, and not about what has it now.
+         recording::saw(namespace, there.map(|there| there.object.id));

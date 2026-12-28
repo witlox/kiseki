@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -608,7 +608,7 @@
+ 
+         let meets_floor = !floor_checked && needs_posix_read_floor(op_code);
+         floor_checked |= meets_floor;
+-        let edge = ctx.edges().map(|edges| &edges.v4);
++        let edge = ctx.edges().map(|edges| &edges.v3);
+         let operation = operation4(op_code, reader);
+         let act = Box::pin(async {
+             if meets_floor {

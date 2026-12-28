@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/asked.rs b/crates/kiseki-gateway/src/mem_gateway/asked.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-@@ -179,7 +179,7 @@
-             match says_of(id, who, &counts, &look, wants) {
+@@ -216,7 +216,7 @@
+             match verdict.map(|verdict| heard(&counts, look.there.as_ref(), verdict)) {
                  None => {}
                  Some(Verdict::Yes) => return Ok(()),
 -                Some(Verdict::Refused) => return Err(GatewayError::AccessDenied),

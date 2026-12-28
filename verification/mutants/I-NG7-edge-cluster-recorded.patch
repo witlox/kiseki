@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -163,7 +163,7 @@
+         act: impl Future<Output = T>,
+         outcome: impl FnOnce(&T) -> Outcome,
+     ) -> Result<T, Refused> {
+-        if asked.who.is_cluster() {
++        if asked.who.is_cluster() && asked.principal.is_empty() {
+             return Ok(act.await);
+         }
+         let demand = self.demands.of(asked.who.tenant()).await;

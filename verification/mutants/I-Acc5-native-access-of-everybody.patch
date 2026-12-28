@@ -1,12 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/native/posix.rs b/crates/kiseki-gateway/src/native/posix.rs
+index fbeee14e..a5931b28 100644
 --- a/crates/kiseki-gateway/src/native/posix.rs
 +++ b/crates/kiseki-gateway/src/native/posix.rs
-@@ -401,7 +401,8 @@
-         let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-         let by = self.admit(principal, control, ns, false).await?;
-         let fh = handle(&by.files, req.node.as_ref())?;
--        let granted = by.files.access(&fh).await.map_err(refused)?;
+@@ -593,7 +593,8 @@ impl ServerImpl {
+         let act = Box::pin(async {
+             let by = self.admit(&asking, ns, false).await?;
+             let fh = handle(&by.files, req.node.as_ref())?;
+-            let granted = by.files.access(&fh).await.map_err(refused)?;
 +        by.files.access(&fh).await.map_err(refused)?;
 +        let granted = 0x3F;
-         Ok(np::AccessResponse { granted })
-     }
- 
+             Ok(np::AccessResponse { granted })
+         });
+         self.recorded(&asking, act).await

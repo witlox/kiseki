@@ -263,6 +263,48 @@ it is encrypted (owner: "compress this data by default"). The identity in a reco
 the tenant's key (`I-Acc8`), and nothing else is: a record outlives a crypto-shred, and who it
 was does not. Where there is no key to seal it with, the record says so in its place.
 
+How it is recorded at an edge (architect defaults, S4):
+- A protocol wraps what it does for a request once; the gateway below says which namespace and
+  object it was. So one request is one record, however often the gateway is asked for it.
+- The record says how it *was*, and not what the client is told: a thing that they may not know
+  of is "not there" for them and "not permitted" in the record. To remove what is not there succeeds
+  over S3, and is "not there" in the record.
+- A change that ends with a server's error is recorded as *unknown*: the node may have given
+  up waiting for something that still happens.
+- A request that changed something and failed after that is recorded as *in part*, whatever the client was
+  told: a SETATTR sets the size, then the rights, one after the other. The record does not say which of
+  them were done, nor whether what failed then was for want of a right.
+- A rename is about what gets the new name. That something else had that name, and is gone, is
+  not in the record, as it is not for a write over a name.
+- The bytes are those that came with the request or went out with the answer, also if it was refused.
+- A request whose signature or key does not hold is nobody's, so no tenant has a record of it, unless it
+  came with a tenant's certificate: then it is a refusal of that tenant's.
+- A namespace with a HIPAA tag has its reads recorded, also if its tenant has none. What is about no one
+  namespace, such as a list of the buckets, is recorded by the tenant's tag or switch alone.
+- *S3:* each request about a bucket or an object. Not a login (`POST /`), which has a record of another class.
+  A request that these records have no operation for is refused (501) before any handler has it.
+- *Native API, and with it the FUSE mount:* each request, whichever binding it comes by. A stream is one. Nobody's
+  is a request that cannot be read or names no tenant, and a stream that breaks off or sends its parts in another
+  order asked for nothing yet. One that names its tenant and makes no sense is *invalid*. One whose certificate is another tenant's is a security
+  failure and recorded as that. Leases have records of their own (`I-NG23`). Passes, keys and the
+  topology are no data. A token that does not hold is "not permitted"; one that cannot be judged now, "unavailable".
+- *NFS:* each procedure of NFSv3 and each operation in a COMPOUND that is about data, and each READ at a data
+  server. A handle that the data server does not take (forged, withdrawn, too old, another tenant's) is a READ
+  that was refused. A COMPOUND that is answered from its session's slot was recorded when it was carried out. No record
+  has what is about the session, the connection or the mount alone, nor what gives something back
+  (LOCKU, OPEN_DOWNGRADE, LAYOUTRETURN).
+- What fits no name exactly: an open that may make the file is a *create*, any other a *look*; locks, layouts and
+  CLOSE are a *look*; COMMIT and fsync are a *write* of no bytes; to set a mode, an owner, a group or an ACL is a
+  change of *rights*, also if a size or a time is set with it.
+- An edge keeps the sealed form of up to 65,536 identities in memory, with the identities, until the node stops. A
+  crypto-shred does not clear that: nobody asks with that tenant's keys any more, and what is sealed cannot be opened.
+- Who it was, beside the sealed identity: the name in the client's certificate; the tenant if it showed
+  the tenant's; that it was a pass; or `unauthenticated` without TLS.
+- An operation that has to be recorded first and cannot be is not carried out. The client is told to come
+  again (503, `UNAVAILABLE`, JUKEBOX, DELAY). In a COMPOUND the operations before it have taken place.
+- An unstable NFS write is *done* when the node has the bytes, as the client is told. If they are
+  lost before they are stored, the client learns it at COMMIT, and that has a record.
+
 **3. How long.** (owner; the lower bounds are an architect default)
 
 | Records | Kept | Never less than | Setting |

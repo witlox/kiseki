@@ -1,19 +1,21 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/asked.rs b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+index 6e3c5e18..13bbc1ac 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-@@ -198,7 +198,15 @@
+@@ -212,7 +212,16 @@ impl InMemoryGateway {
                  return Err(composition_missing(id));
              };
              let look = self.look(&counts, &name, until).await?;
--            match says_of(id, who, &counts, &look, wants) {
 +            static ONCE: std::sync::Mutex<Vec<(kiseki_common::rights::Whose, String)>> =
-+                    std::sync::Mutex::new(Vec::new());
-+                let one = (who.whose(), format!("{wants:?}"));
-+            let says = says_of(id, who, &counts, &look, wants);
-+            if matches!(says, Some(Verdict::Yes)) {
++                std::sync::Mutex::new(Vec::new());
++            let one = (who.whose(), format!("{wants:?}"));
+             let verdict = says_of(id, who, &counts, &look, wants);
++            if matches!(verdict, Some(Verdict::Yes)) {
 +                ONCE.lock().unwrap().push(one.clone());
 +            }
-+            match says {
-+                _ if ONCE.lock().unwrap().contains(&one) => return Ok(()),
++            if ONCE.lock().unwrap().contains(&one) {
++                return Ok(());
++            }
+             match verdict.map(|verdict| heard(&counts, look.there.as_ref(), verdict)) {
                  None => {}
                  Some(Verdict::Yes) => return Ok(()),
-                 Some(Verdict::Refused) => return Err(GatewayError::AccessDenied),

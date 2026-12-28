@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_recording.rs
++++ b/crates/kiseki-gateway/src/s3_recording.rs
+@@ -70,7 +70,7 @@
+         // No room: nothing was stored.
+         507 => Outcome::Failed,
+         // A change that the node gave up waiting for can still take effect.
+-        _ if !operation.is_read() => Outcome::Unknown,
++        _ if !operation.is_read() && status == StatusCode::OK => Outcome::Unknown,
+         503 => Outcome::Unavailable,
+         _ => Outcome::Failed,
+     }

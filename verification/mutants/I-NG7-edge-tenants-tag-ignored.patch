@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/demands.rs
++++ b/crates/kiseki-server/src/operation_records/demands.rs
+@@ -19,7 +19,7 @@
+         Demand {
+             // Nobody can put a tenant in backpressure mode yet.
+             first: false,
+-            reads: store.state().tenant_has_hipaa(tenant).await,
++            reads: store.state().tenant_has_hipaa(tenant).await && tenant.0.is_nil(),
+         }
+     }
+ 

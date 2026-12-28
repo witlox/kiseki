@@ -221,6 +221,19 @@ impl TenantKeyMaterial {
         kiseki_crypto::nfs_pass::open_pass(self.root(), pass).ok()
     }
 
+    /// Who asks, as a record of the audit log has it: only these keys, which are `tenant`'s,
+    /// open it (`I-Acc8`).
+    ///
+    /// # Errors
+    /// `KeyUnavailable` if there are no random bytes.
+    pub fn seal_identity(&self, tenant: OrgId, who: &[u8]) -> Result<String, DeltaCodecError> {
+        use base64::Engine as _;
+        let seal = kiseki_crypto::audit_identity::seal_identity;
+        let sealed = seal(self.root(), tenant.0.as_bytes(), who)
+            .map_err(|_| DeltaCodecError::KeyUnavailable)?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sealed))
+    }
+
     /// Whether every key here was locked in memory (D26c's condition).
     #[must_use]
     pub fn mlocked(&self) -> bool {
@@ -353,7 +366,8 @@ pub const fn key_material_admitted(locking_required: bool, mlocked: bool) -> boo
     !locking_required || mlocked
 }
 
-type MasterKeyFn = Arc<dyn Fn() -> Option<Arc<crate::master_keys::MasterKeyRing>> + Send + Sync>;
+pub(crate) type MasterKeyFn =
+    Arc<dyn Fn() -> Option<Arc<crate::master_keys::MasterKeyRing>> + Send + Sync>;
 type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// The cache.

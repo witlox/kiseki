@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/s3_identity.rs b/crates/kiseki-gateway/src/s3_identity.rs
 --- a/crates/kiseki-gateway/src/s3_identity.rs
 +++ b/crates/kiseki-gateway/src/s3_identity.rs
-@@ -64,7 +64,7 @@
+@@ -148,7 +148,7 @@
      fn at(self, now_ms: u64) -> Option<OrgId> {
          let Self(named) = self;
          named
@@ -8,4 +9,4 @@
 +            .filter(|(_, until_ms)| now_ms <= *until_ms || true)
              .map(|(tenant, _)| tenant)
      }
- }
+ 

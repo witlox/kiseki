@@ -1,13 +1,14 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
-index 0b43b318..362034d0 100644
+index 8a704931..1cb1d8b2 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1421,7 +1421,7 @@ impl ServerImpl {
+@@ -1406,7 +1406,8 @@ impl ServerImpl {
+         // The part names its tenant; the certificate must match it and the
          // signed upload_id must belong to it (it checked neither before).
          let cf = require_control(&header.control)?;
-         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
--        let who = self.requester(principal, tenant).await?;
-+        let who = Requester::unidentified(tenant); // MUTANT (I-NG1): the part skips the certificate check.
-         let upload = self
-             .open_upload_id(principal, &header.upload_id, &who)
-             .await?;
+-        let by = self.asks(principal, cf, Operation::UploadPart).await?;
++        let tenant = org_from_proto(cf.tenant_id.as_ref())?; // MUTANT (I-NG1): the part skips the certificate check.
++        let by = Asking { principal, control: cf, who: Requester::unidentified(tenant), operation: Operation::UploadPart };
+         let act = Box::pin(async {
+             let who = by.who.clone();
+             moved(data.len() as u64);

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -481,7 +481,6 @@
+     }
+ 
+     let count = u32::try_from(data.len()).unwrap_or(u32::MAX);
+-    moved(data.len() as u64);
+ 
+     // An UNSTABLE write is stored by the client's COMMIT.
+     let verifier = ctx.write_verifier();

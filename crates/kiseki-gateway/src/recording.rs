@@ -1,0 +1,266 @@
+//! What a client asks is recorded here, once for each request, at the edge of each protocol
+//! (`I-NG7`). A protocol wraps what it does for a request in [`Edge::run`]. What the request
+//! turned out to be about, the gateway below says with [`saw`] and [`moved`], from wherever
+//! it finds out.
+//!
+//! In backpressure mode the audit log has the record before anything else happens, the
+//! judging of rights included, so a request that cannot be recorded gets one answer whatever
+//! its rights are.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kiseki_audit::operations::recorder::{Ended, Need, Place, Recorder, Refused, Request};
+use kiseki_audit::operations::{Operation, Outcome, Surface, Who};
+use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::locks::LockOrDie as _;
+use kiseki_common::rights::{Requester, Whose};
+
+use crate::tenant_key_cache::TenantKeyCache;
+
+/// So long a request waits for the audit log in backpressure mode.
+const WITHIN: Duration = Duration::from_secs(10);
+/// In place of an identity that could not be sealed: the tenant's key is away or destroyed.
+pub const NO_KEY: &str = "no-key";
+/// So many identities are remembered in their sealed form.
+const IDENTITIES_MAX: usize = if cfg!(test) { 2 } else { 65_536 };
+
+/// What a tenant's records have to be like.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Demand {
+    /// It is in backpressure mode: nothing is done before the audit log has a record of it.
+    pub first: bool,
+    /// Every read, listing and lookup is recorded. A strict tenant has that.
+    pub reads: bool,
+}
+
+/// Knows it.
+#[async_trait::async_trait]
+pub trait Demands: Send + Sync + 'static {
+    /// Of `tenant`, now.
+    async fn of(&self, tenant: OrgId) -> Demand;
+
+    /// Whether the reads, listings and lookups in `namespace` of `tenant` are recorded.
+    async fn reads_in(&self, tenant: OrgId, namespace: NamespaceId) -> bool;
+}
+
+/// Who asks for what.
+#[derive(Clone, Debug)]
+pub struct Asked<'a> {
+    /// What is asked.
+    pub operation: Operation,
+    /// Who asks.
+    pub who: &'a Requester,
+    /// What they showed: the name in a certificate, or the id of a key.
+    pub principal: Arc<str>,
+    /// The workflow that they say it belongs to.
+    pub workflow: Option<uuid::Uuid>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    namespace: Option<NamespaceId>,
+    object: Option<CompositionId>,
+    bytes: u64,
+    refused: bool,
+    not_there: bool,
+    took_effect: bool,
+}
+
+tokio::task_local! {
+    static SEEN: Cell<Seen>;
+}
+
+/// Outside of a request it does nothing.
+fn see(change: impl FnOnce(&mut Seen)) {
+    let _ = SEEN.try_with(|cell| {
+        let mut seen = cell.get();
+        change(&mut seen);
+        cell.set(seen);
+    });
+}
+
+/// The request is about this namespace, and about this object if it names one that is there.
+pub fn saw(namespace: NamespaceId, object: Option<CompositionId>) {
+    see(|seen| {
+        seen.namespace = Some(namespace);
+        seen.object = object.or(seen.object);
+    });
+}
+
+/// So much content went in or out.
+pub fn moved(bytes: u64) {
+    see(|seen| seen.bytes = seen.bytes.saturating_add(bytes));
+}
+
+/// A right is wanting. The client may be told that the thing is not there, or that the
+/// request makes no sense: the record says how it was.
+pub fn refused() {
+    see(|seen| seen.refused = true);
+}
+
+/// What was asked for is not there, though the client is told that all is well: to remove
+/// what is not there is done, over S3.
+pub fn not_there() {
+    see(|seen| seen.not_there = true);
+}
+
+/// Something was changed. If the request fails after that, its record says so.
+pub fn took_effect() {
+    see(|seen| seen.took_effect = true);
+}
+
+/// Who asks if they show only the certificate of `tenant`.
+#[must_use]
+pub fn certificate_of(tenant: OrgId) -> Arc<str> {
+    Arc::from(format!("tenant:{}", tenant.0))
+}
+
+/// One protocol's edge.
+pub struct Edge {
+    surface: Surface,
+    recorder: Arc<Recorder>,
+    demands: Arc<dyn Demands>,
+    keys: Arc<TenantKeyCache>,
+    /// The same one is sealed once: segments get much smaller by that.
+    sealed: Mutex<HashMap<Whose, Arc<str>>>,
+}
+
+impl std::fmt::Debug for Edge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Edge({:?})", self.surface)
+    }
+}
+
+impl Edge {
+    /// Of `surface`.
+    #[must_use]
+    pub fn new(
+        surface: Surface,
+        recorder: Arc<Recorder>,
+        demands: Arc<dyn Demands>,
+        keys: Arc<TenantKeyCache>,
+    ) -> Self {
+        Self {
+            surface,
+            recorder,
+            demands,
+            keys,
+            sealed: Mutex::default(),
+        }
+    }
+
+    /// Carry `act` out and record it. `outcome` says how it ended.
+    ///
+    /// # Errors
+    /// The tenant is in backpressure mode, and there is no record: nothing was done.
+    pub async fn run<T>(
+        &self,
+        asked: Asked<'_>,
+        act: impl Future<Output = T>,
+        outcome: impl FnOnce(&T) -> Outcome,
+    ) -> Result<T, Refused> {
+        if asked.who.is_cluster() {
+            return Ok(act.await);
+        }
+        let demand = self.demands.of(asked.who.tenant()).await;
+        let always = demand.first || demand.reads || !asked.operation.is_read();
+        let need = if demand.first {
+            Need::First
+        } else {
+            Need::Deferred
+        };
+        let place = if always {
+            Some(self.place(&asked, need).await?)
+        } else {
+            None
+        };
+        let (done, seen) = SEEN
+            .scope(Cell::default(), async {
+                let done = act.await;
+                (done, SEEN.with(Cell::get))
+            })
+            .await;
+        let mut outcome = outcome(&done);
+        if seen.not_there {
+            outcome = Outcome::NotThere;
+        }
+        if seen.refused && outcome != Outcome::Done {
+            outcome = Outcome::NotPermitted;
+        }
+        // What a look stores is what was written before, and those writes have their records.
+        if seen.took_effect && outcome != Outcome::Done && !asked.operation.is_read() {
+            outcome = Outcome::InPart;
+        }
+        let place = match (place, seen.namespace) {
+            (Some(place), _) => Some(place),
+            // A read of which nothing has been shown yet: only now it is known where it was.
+            (None, _) if outcome.is_refusal() => Some(self.place(&asked, need).await?),
+            (None, Some(ns)) if self.demands.reads_in(asked.who.tenant(), ns).await => {
+                Some(self.place(&asked, need).await?)
+            }
+            (None, _) => None,
+        };
+        if let Some(place) = place {
+            place.fill(Ended {
+                outcome,
+                namespace: seen.namespace,
+                object: seen.object,
+                bytes: seen.bytes,
+            });
+        }
+        Ok(done)
+    }
+
+    async fn place(&self, asked: &Asked<'_>, need: Need) -> Result<Place, Refused> {
+        let request = Request {
+            surface: self.surface,
+            operation: asked.operation,
+            tenant: asked.who.tenant(),
+            who: Who {
+                principal: Arc::clone(&asked.principal),
+                identity: self.identity(asked.who).await,
+            },
+            workflow: asked.workflow,
+        };
+        self.recorder.place(request, need, WITHIN).await
+    }
+
+    /// Who asks, sealed under the tenant's key.
+    async fn identity(&self, who: &Requester) -> Option<Arc<str>> {
+        let identity = who.identity()?;
+        let whose = who.whose();
+        let known = |edge: &Self| {
+            let sealed = edge.sealed.lock().lock_or_die("recording.sealed");
+            sealed.get(&whose).cloned()
+        };
+        if let Some(sealed) = known(self) {
+            return Some(sealed);
+        }
+        let text = text_of(identity);
+        let sealed = match self.keys.tenant(who.tenant()).await {
+            Ok(keys) => keys.seal_identity(who.tenant(), text.as_bytes()),
+            Err(error) => Err(error),
+        };
+        let Ok(sealed) = sealed else {
+            return Some(Arc::from(NO_KEY));
+        };
+        let sealed: Arc<str> = Arc::from(sealed);
+        let mut all = self.sealed.lock().lock_or_die("recording.sealed");
+        if all.len() >= IDENTITIES_MAX {
+            all.clear();
+        }
+        Some(Arc::clone(all.entry(whose).or_insert(sealed)))
+    }
+}
+
+/// What is sealed: a pair, so that no two identities give the same.
+fn text_of(identity: &kiseki_common::rights::Identity) -> String {
+    serde_json::json!([identity.issuer, identity.subject]).to_string()
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -38,7 +38,7 @@
+ /// they can be told only that it is not there (`I-NG7`).
+ pub(super) fn heard(counts: &Counts, there: Option<&There>, verdict: Verdict) -> Verdict {
+     if let Some(there) = there {
+-        recording::saw(counts.ns.id, Some(there.object.id));
++        let _ = there;
+     }
+     if verdict == Verdict::Refused || (verdict == Verdict::NotThere && there.is_some()) {
+         recording::refused();

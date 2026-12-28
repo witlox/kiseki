@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/asked.rs b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+index 6e3c5e18..6bb598bd 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-@@ -345,9 +345,8 @@
+@@ -362,9 +362,8 @@ impl InMemoryGateway {
          };
          let judge = Judge::new(who, &counts.now.rights, &look);
-         match judge.says(Wants::Attributes) {
+         match heard(&counts, look.there.as_ref(), judge.says(Wants::Attributes)) {
 -            Verdict::Yes => Ok(Some((judge.rights(), view_of(&judge, counts.key.as_ref())))),
 +            Verdict::Yes | Verdict::NotThere => Ok(Some((judge.rights(), view_of(&judge, counts.key.as_ref())))),
              Verdict::Refused => Err(GatewayError::AccessDenied),

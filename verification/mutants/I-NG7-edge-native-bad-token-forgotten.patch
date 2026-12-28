@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -259,8 +259,6 @@
+             Err(why) => {
+                 // Another tenant's certificate is recorded as a security failure.
+                 if enforce_san_payload_tenant_match(principal, &tenant).is_ok() {
+-                    self.turned_away(&by(Requester::unidentified(tenant)), &why)
+-                        .await;
+                 }
+                 Err(why)
+             }

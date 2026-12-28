@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+index b814aafc..ce15b99d 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
-@@ -327,7 +327,8 @@
-         let done = self
-             .change_list_of(who, namespace, (row, list, directory), &new, of)
-             .await;
+@@ -332,7 +332,8 @@ impl InMemoryGateway {
+         if done.is_ok() {
+             recording::took_effect();
+         }
 -        record.ended(done).await
 +        drop(record);
 +        done

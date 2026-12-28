@@ -1255,6 +1255,14 @@ impl ControlStateMachine {
         }
     }
 
+    /// `I-NG7`: whether HIPAA applies to all that `tenant` has.
+    pub async fn tenant_has_hipaa(&self, tenant: OrgId) -> bool {
+        use kiseki_composition::namespace::ComplianceTag::Hipaa;
+        let inner = self.inner.read().await;
+        let tags = inner.staleness.tenant_tags.get(&tenant.0);
+        tags.is_some_and(|tags| tags.contains(&Hipaa))
+    }
+
     /// ADR-035 §2 / #342: the nodes currently draining (evicted ones
     /// included).
     pub async fn draining_nodes(&self) -> std::collections::BTreeSet<NodeId> {

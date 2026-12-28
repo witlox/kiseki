@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/asked.rs b/crates/kiseki-gateway/src/mem_gateway/asked.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-@@ -436,7 +436,7 @@
-             match may_list(who, &counts.now.rights, &below) {
+@@ -501,7 +501,7 @@
+             match heard(counts, last, may_list(who, &counts.now.rights, &below)) {
                  Verdict::Yes => {}
                  Verdict::Refused => return Err(GatewayError::AccessDenied),
 -                Verdict::NotThere => return Ok(None),

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_recording.rs
++++ b/crates/kiseki-gateway/src/s3_recording.rs
+@@ -43,7 +43,7 @@
+         }
+         ("GET", _, true) => Operation::List,
+         ("HEAD", ..) => Operation::Look,
+-        ("PUT" | "DELETE", _, true) if of_the_policy => Operation::ChangeRights,
++        ("PUT", _, true) if of_the_policy => Operation::ChangeRights,
+         ("PUT", _, true) => Operation::Create,
+         ("GET", _, false) => Operation::Read,
+         ("PUT", _, false) if of_a_part => Operation::UploadPart,

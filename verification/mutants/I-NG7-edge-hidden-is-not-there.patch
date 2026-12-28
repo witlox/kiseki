@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -40,7 +40,7 @@
+     if let Some(there) = there {
+         recording::saw(counts.ns.id, Some(there.object.id));
+     }
+-    if verdict == Verdict::Refused || (verdict == Verdict::NotThere && there.is_some()) {
++    if verdict == Verdict::Refused || (verdict == Verdict::NotThere && there.is_none()) {
+         recording::refused();
+     }
+     verdict

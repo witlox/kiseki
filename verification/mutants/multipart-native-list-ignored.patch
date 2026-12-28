@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+index 8a704931..b6de7e64 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1410,7 +1410,7 @@
-             }
-         };
-         let parts: Vec<ListedPart> = req.parts.into_iter().map(listed).collect();
--        let parts = (!parts.is_empty()).then_some(parts.as_slice());
+@@ -1467,7 +1467,7 @@ impl ServerImpl {
+                 }
+             };
+             let parts: Vec<ListedPart> = req.parts.into_iter().map(listed).collect();
+-            let parts = (!parts.is_empty()).then_some(parts.as_slice());
 +        let parts = (!parts.is_empty()).then_some(parts.as_slice()).filter(|_| false);
-         let comp = self
-             .ops
-             .complete_parts(&upload, None, parts)
+             let comp = self
+                 .ops
+                 .complete_parts(&upload, None, parts)

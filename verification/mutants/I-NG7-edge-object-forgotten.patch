@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -87,7 +87,7 @@
+ pub fn saw(namespace: NamespaceId, object: Option<CompositionId>) {
+     see(|seen| {
+         seen.namespace = Some(namespace);
+-        seen.object = object.or(seen.object);
++        seen.object = object;
+     });
+ }
+ 

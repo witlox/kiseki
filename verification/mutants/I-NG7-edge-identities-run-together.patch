@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -259,7 +259,7 @@
+ 
+ /// What is sealed: a pair, so that no two identities give the same.
+ fn text_of(identity: &kiseki_common::rights::Identity) -> String {
+-    serde_json::json!([identity.issuer, identity.subject]).to_string()
++    format!("{}{}", identity.issuer, identity.subject)
+ }
+ 
+ #[cfg(test)]

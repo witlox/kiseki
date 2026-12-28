@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1468,7 +1468,6 @@
+     // The COMPOUND met the I-V3 floor before its first reading op.
+     let status = match ctx.read_floor_met(fh, offset, count).await {
+         Ok(resp) => {
+-            moved(resp.data.len() as u64);
+             w.write_u32(nfs4_status::NFS4_OK);
+             w.write_bool(resp.eof);
+             w.write_opaque(&resp.data);

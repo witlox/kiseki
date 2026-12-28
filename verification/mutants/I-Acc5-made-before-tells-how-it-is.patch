@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/native/posix.rs b/crates/kiseki-gateway/src/native/posix.rs
+index fbeee14e..10fa82ad 100644
 --- a/crates/kiseki-gateway/src/native/posix.rs
 +++ b/crates/kiseki-gateway/src/native/posix.rs
-@@ -404,7 +404,7 @@
-         self.done(&by);
-         let attr = match changed {
-             RightsChange::Made => Some(attr_after(&by.files, &fh).await?),
--            RightsChange::MadeBefore => None,
+@@ -454,7 +454,7 @@ impl ServerImpl {
+             self.done(&by);
+             let attr = match changed {
+                 RightsChange::Made => Some(attr_after(&by.files, &fh).await?),
+-                RightsChange::MadeBefore => None,
 +            RightsChange::MadeBefore => Some(attr_after(&by.files, &fh).await?),
-         };
-         Ok(np::SetFileRightsResponse { attr })
-     }
+             };
+             Ok(np::SetFileRightsResponse { attr })
+         });

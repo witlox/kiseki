@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/recording.rs
++++ b/crates/kiseki-gateway/src/native/recording.rs
+@@ -53,7 +53,7 @@
+         // No room: nothing was stored.
+         Code::ResourceExhausted => Outcome::Failed,
+         // A change that the node gave up waiting for can still take effect.
+-        _ if !operation.is_read() => Outcome::Unknown,
++        _ if !operation.is_read() && status.message().len() > 999 => Outcome::Unknown,
+         Code::Unavailable => Outcome::Unavailable,
+         _ => Outcome::Failed,
+     }

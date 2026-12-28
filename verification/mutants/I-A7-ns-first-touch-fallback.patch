@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
-@@ -99,7 +99,7 @@
+@@ -128,7 +128,7 @@
          let provisioner = self.namespace_provisioner.read();
          let provisioner = provisioner.lock_or_die("mem_gateway.provisioner").clone();
          if let Some(provisioner) = provisioner {
 -            provisioner.provision(&new).await?;
 +            let _ = provisioner.provision(&new).await; // MUTANT: fall back to a local namespace
          }
+         crate::recording::saw(id, None);
          // Where the control plane has them, sealed, this node keeps none (`I-L7`).
-         let source = self.rights_kept();

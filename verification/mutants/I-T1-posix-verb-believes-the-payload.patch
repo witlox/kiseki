@@ -1,13 +1,14 @@
 diff --git a/crates/kiseki-gateway/src/native/posix.rs b/crates/kiseki-gateway/src/native/posix.rs
-index abf87e5e..d9b20ed4 100644
+index fbeee14e..5bb426ef 100644
 --- a/crates/kiseki-gateway/src/native/posix.rs
 +++ b/crates/kiseki-gateway/src/native/posix.rs
-@@ -222,7 +222,7 @@ impl ServerImpl {
-         let control = control.ok_or_else(invalid)?;
-         validate_idempotency_key(&control.idempotency_key)?;
-         let tenant = org_from_proto(control.tenant_id.as_ref())?;
--        let who = self.requester(principal, tenant).await?;
-+        let _ = principal; let who = Requester::unidentified(tenant);
+@@ -267,7 +267,8 @@ impl ServerImpl {
+         let Asking {
+             principal, control, ..
+         } = *asking;
+-        let (who, tenant) = (asking.who.clone(), asking.who.tenant());
++        let tenant = org_from_proto(control.tenant_id.as_ref())?;
++        let who = Requester::unidentified(tenant);
          let ns = ns_from_proto(namespace)?;
          let mut unattributed = false;
          if change {

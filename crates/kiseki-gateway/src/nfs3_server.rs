@@ -14,11 +14,13 @@
 #![allow(clippy::unused_async)]
 
 use crate::nfs_ops::{CreateHow, FileHandle, NfsContext, NOBODY};
+use crate::nfs_recording::{operation3, recorded};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::GatewayOps;
+use crate::recording::moved;
 
 /// NFS3 procedure numbers (RFC 1813 section 3.3).
-mod proc {
+pub(crate) mod proc {
     pub const NULL: u32 = 0;
     pub const GETATTR: u32 = 1;
     pub const SETATTR: u32 = 2;
@@ -84,7 +86,32 @@ pub async fn handle_nfs3_first_message<G: GatewayOps>(
     let mut reader = XdrReader::new(raw_msg);
     // Skip past the RPC header (already decoded by caller).
     let _ = RpcCallHeader::decode(&mut reader);
-    dispatch_nfs3(header, &mut reader, ctx).await
+    let edge = ctx.edges().map(|edges| &edges.v3);
+    let operation = operation3(header.procedure, &reader);
+    let act = Box::pin(dispatch_nfs3(header, &mut reader, ctx));
+    let answer = recorded(edge, (ctx.who(), ctx.way()), operation, act, |a| told(a)).await;
+    answer.unwrap_or_else(|| later(header))
+}
+
+/// The status in an answer.
+fn told(answer: &[u8]) -> u32 {
+    let mut answer = XdrReader::new(answer);
+    // The xid, that it is an answer, that the call was taken, and a verifier of no bytes.
+    let _ = answer.read_opaque_fixed(5 * 4);
+    match answer.read_u32() {
+        Ok(0) => answer.read_u32().unwrap_or(status::NFS3ERR_IO),
+        // It could not be read.
+        _ => status::NFS3ERR_INVAL,
+    }
+}
+
+/// Whether the arguments of a SETATTR change who may do what.
+pub(crate) fn changes_rights(mut arguments: XdrReader<'_>) -> bool {
+    let _handle = arguments.read_opaque();
+    read_sattr3(&mut arguments).is_ok_and(|asked| {
+        // Linux sends the mode of a file that it has just made with both times.
+        asked.mode.is_some() || asked.uid.is_some() || asked.gid.is_some()
+    })
 }
 
 /// The status of an operation on a name: only a gateway that says there
@@ -407,6 +434,7 @@ async fn reply_read<G: GatewayOps>(
     // The dispatcher met the I-V3 floor before this procedure.
     match ctx.read_floor_met(&fh, offset, count).await {
         Ok(resp) => {
+            moved(resp.data.len() as u64);
             w.write_u32(status::NFS3_OK);
             // post-op attributes (false = not present)
             w.write_bool(false);
@@ -453,6 +481,7 @@ async fn reply_write<G: GatewayOps>(
     }
 
     let count = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    moved(data.len() as u64);
 
     // An UNSTABLE write is stored by the client's COMMIT.
     let verifier = ctx.write_verifier();

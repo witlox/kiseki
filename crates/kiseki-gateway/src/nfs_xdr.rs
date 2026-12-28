@@ -69,6 +69,7 @@ impl XdrWriter {
 }
 
 /// XDR decoder — reads big-endian, 4-byte-aligned data.
+#[derive(Clone)]
 pub struct XdrReader<'a> {
     data: &'a [u8],
     pos: usize,

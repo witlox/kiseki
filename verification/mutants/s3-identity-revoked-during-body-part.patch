@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -548,9 +548,6 @@
+@@ -599,9 +599,6 @@
          Ok(Err((status, code, why))) => return s3_error_response(status, code, &why),
          Err(e) => return gateway_error_fallback(GatewayError::Upstream(e.to_string())),
      };
@@ -8,5 +9,5 @@
 -        return refused(&refusal);
 -    }
  
-     // If uploadId + partNumber present, this is UploadPart.
-     if let (Some(upload_id), Some(part_number)) = (params.upload_id, params.part_number) {
+     moved(body.len() as u64);
+ 

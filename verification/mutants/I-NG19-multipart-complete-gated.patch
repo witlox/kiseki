@@ -1,19 +1,19 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
-index 0b43b318..12b92d3b 100644
+index 8a704931..75eec5b8 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1460,13 +1460,7 @@ impl ServerImpl {
-         let who = self.requester(principal, tenant).await?;
-         // I-NG19: the call that creates the object is gated on its own
-         // `workflow_ref`, and counted once it succeeds (adversary F1).
--        let unattributed = self
--            .apply_workflow_ref_policy(
--                principal,
--                tenant,
--                workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
--            )
--            .await?;
+@@ -1450,13 +1450,7 @@ impl ServerImpl {
+             refuse_condition(cf)?;
+             // I-NG19: the call that creates the object is gated on its own
+             // `workflow_ref`, and counted once it succeeds (adversary F1).
+-            let unattributed = self
+-                .apply_workflow_ref_policy(
+-                    principal,
+-                    tenant,
+-                    workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
+-                )
+-                .await?;
 +        let unattributed = false; // MUTANT (I-NG19): completion is not gated.
-         let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
-         // A client that lists nothing means every part.
-         let listed = |part: np::PartEtag| {
+             let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
+             // A client that lists nothing means every part.
+             let listed = |part: np::PartEtag| {

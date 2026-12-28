@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1485,7 +1485,6 @@
+                 upload.name.is_none() || upload.name == name
+             })
+             .filter(|_| {
+-                crate::recording::saw(upload.namespace_id, None);
+                 let own = self.compositions.started_upload(&upload.who, &upload.id);
+                 if !own {
+                     // They are told that it is not there.

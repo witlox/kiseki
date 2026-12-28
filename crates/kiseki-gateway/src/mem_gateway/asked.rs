@@ -21,6 +21,7 @@ use super::{
 };
 use crate::error::GatewayError;
 use crate::ops::{Directory, FileRef, ListedFile, FIND_TRIES};
+use crate::recording;
 
 /// `δ_Z`: how old this node's copy of the namespace's rights may be. Where a read's
 /// own floor is stricter (D7), that floor has just confirmed the same copy.
@@ -31,6 +32,18 @@ pub(super) struct Counts {
     pub(super) now: NamespaceNow,
     pub(super) ns: Namespace,
     pub(super) key: Arc<dyn NameKey>,
+}
+
+/// Tell the request's record which object it is about, and if whoever asks may not do this:
+/// they can be told only that it is not there (`I-NG7`).
+pub(super) fn heard(counts: &Counts, there: Option<&There>, verdict: Verdict) -> Verdict {
+    if let Some(there) = there {
+        recording::saw(counts.ns.id, Some(there.object.id));
+    }
+    if verdict == Verdict::Refused || (verdict == Verdict::NotThere && there.is_some()) {
+        recording::refused();
+    }
+    verdict
 }
 
 /// What a look that could not be taken is answered.
@@ -108,6 +121,7 @@ impl InMemoryGateway {
             let why = "ADR-059: this node cannot tell now which rights count here";
             GatewayError::ServiceUnavailable(why.into())
         })?;
+        recording::saw(namespace, None);
         let key = self.tenant_name_key(tenant).await?;
         Ok(Some(Counts { now, ns, key }))
     }
@@ -165,7 +179,7 @@ impl InMemoryGateway {
     ) -> Result<Option<There>, GatewayError> {
         let look = self.look(counts, name, until).await?;
         let verdict = Judge::new(who, &counts.now.rights, &look).says(wants);
-        match verdict {
+        match heard(counts, look.there.as_ref(), verdict) {
             Verdict::Yes => Ok(look.there),
             Verdict::Refused => Err(GatewayError::AccessDenied),
             Verdict::NotThere => Ok(None),
@@ -198,7 +212,8 @@ impl InMemoryGateway {
                 return Err(composition_missing(id));
             };
             let look = self.look(&counts, &name, until).await?;
-            match says_of(id, who, &counts, &look, wants) {
+            let verdict = says_of(id, who, &counts, &look, wants);
+            match verdict.map(|verdict| heard(&counts, look.there.as_ref(), verdict)) {
                 None => {}
                 Some(Verdict::Yes) => return Ok(()),
                 Some(Verdict::Refused) => return Err(GatewayError::AccessDenied),
@@ -274,7 +289,8 @@ impl InMemoryGateway {
         let Some(look) = self.look_at(&counts, which, until).await? else {
             return Ok(None);
         };
-        match self.decide(who, &counts, &look, wants, until).await? {
+        let verdict = self.decide(who, &counts, &look, wants, until).await?;
+        match heard(&counts, look.there.as_ref(), verdict) {
             Verdict::Yes => {}
             Verdict::Refused => return Err(GatewayError::AccessDenied),
             Verdict::NotThere => return Ok(None),
@@ -345,7 +361,7 @@ impl InMemoryGateway {
             return Ok(None);
         };
         let judge = Judge::new(who, &counts.now.rights, &look);
-        match judge.says(Wants::Attributes) {
+        match heard(&counts, look.there.as_ref(), judge.says(Wants::Attributes)) {
             Verdict::Yes => Ok(Some((judge.rights(), view_of(&judge, counts.key.as_ref())))),
             Verdict::Refused => Err(GatewayError::AccessDenied),
             Verdict::NotThere => Ok(None),
@@ -427,13 +443,20 @@ impl InMemoryGateway {
             return Ok(None);
         };
         let below = self.below(&counts, prefix, until).await?;
+        let is_there = !below.things.is_empty();
         match things_shown(who, &counts.now.rights, below) {
             Ok(mut shown) => {
                 shown.retain(|(_, there)| same_tenant(there.object.tenant_id, who.tenant()));
                 Ok(Some(shown))
             }
             Err(Verdict::Refused) => Err(GatewayError::AccessDenied),
-            Err(_) => Ok(Some(Vec::new())),
+            Err(_) => {
+                recording::not_there();
+                if is_there {
+                    recording::refused();
+                }
+                Ok(Some(Vec::new()))
+            }
         }
     }
 
@@ -475,7 +498,7 @@ impl InMemoryGateway {
             if directory.is_some_and(|directory| !is_at(last, directory)) {
                 continue;
             }
-            match may_list(who, &counts.now.rights, &below) {
+            match heard(counts, last, may_list(who, &counts.now.rights, &below)) {
                 Verdict::Yes => {}
                 Verdict::Refused => return Err(GatewayError::AccessDenied),
                 Verdict::NotThere => return Ok(None),

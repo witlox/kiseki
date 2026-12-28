@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -603,7 +603,6 @@
+         return refused(&refusal);
+     }
+ 
+-    moved(body.len() as u64);
+ 
+     // If uploadId + partNumber present, this is UploadPart.
+     if let (Some(upload_id), Some(part_number)) = (params.upload_id, params.part_number) {

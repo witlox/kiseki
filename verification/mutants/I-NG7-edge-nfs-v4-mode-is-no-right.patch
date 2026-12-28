@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -516,7 +516,7 @@
+     let _stateid = arguments.read_opaque_fixed(16);
+     read_fattr4(&mut arguments).is_ok_and(|asked| {
+         let whose = asked.owner.is_some() || asked.group.is_some();
+-        whose || asked.acl.is_some() || asked.mode.is_some()
++        whose || asked.acl.is_some()
+     })
+ }
+ 

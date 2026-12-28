@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5288,7 +5288,7 @@
+     ) -> Result<WriteResponse, GatewayError> {
+         let namespace = req.namespace_id;
+         let written = self.write_judged(req, with_forwarding).await?;
+-        crate::recording::saw(namespace, Some(written.composition_id));
++        crate::recording::saw(namespace, None);
+         crate::recording::took_effect();
+         Ok(written)
+     }

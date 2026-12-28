@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
-@@ -103,7 +103,7 @@
-         }
+@@ -133,7 +133,7 @@
+         crate::recording::saw(id, None);
          // Where the control plane has them, sealed, this node keeps none (`I-L7`).
          let source = self.rights_kept();
 -        if source.is_none_or(|source| !source.keeps_names()) {

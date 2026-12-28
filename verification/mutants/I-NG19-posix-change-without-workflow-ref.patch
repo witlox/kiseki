@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/native/posix.rs b/crates/kiseki-gateway/src/native/posix.rs
 --- a/crates/kiseki-gateway/src/native/posix.rs
 +++ b/crates/kiseki-gateway/src/native/posix.rs
-@@ -225,7 +225,7 @@
-         let who = self.requester(principal, tenant).await?;
+@@ -270,7 +270,7 @@
+         let (who, tenant) = (asking.who.clone(), asking.who.tenant());
          let ns = ns_from_proto(namespace)?;
          let mut unattributed = false;
 -        if change {

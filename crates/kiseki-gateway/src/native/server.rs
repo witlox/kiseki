@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kiseki_audit::operations::Operation;
 use kiseki_audit::{audit_text, AuditText, Principal, Reported};
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::rights::{Identity, Requester, CERTIFICATE_ISSUER};
@@ -41,8 +42,10 @@ use crate::mem_gateway::{gateway_read_retry_budget, same_tenant};
 use crate::ops::{
     GatewayOps, ListedPart, ReadRequest, Upload, WriteConditional, WriteRequest, WriteSurface,
 };
+use crate::recording::{moved, not_there};
 
 use super::lease_store::LeaseStore;
+use super::recording::Asking;
 use super::signing_keys::SigningKeys;
 
 /// Maximum bytes per `BatchFetchDek` request (gate-1 round-2 N2).
@@ -86,6 +89,8 @@ pub struct ServerImpl {
     passes: Arc<dyn crate::nfs_pass::Passes>,
     /// Who asks for one now.
     asking: Arc<crate::places::Places<OrgId>>,
+    /// Where each request is recorded (I-NG7). `None` in a client's own process.
+    pub(super) recording: Option<Arc<crate::recording::Edge>>,
 }
 
 /// Topology snapshot (server side). The data-path runtime updates this
@@ -149,7 +154,15 @@ impl ServerImpl {
             files: Arc::default(),
             passes: Arc::new(crate::nfs_pass::NoPasses),
             asking: Arc::new(crate::places::Places::new(crate::places::OF_A_TENANT)),
+            recording: None,
         }
+    }
+
+    /// I-NG7: record each request about a tenant's data at `edge`.
+    #[must_use]
+    pub fn with_recording(mut self, edge: Option<Arc<crate::recording::Edge>>) -> Self {
+        self.recording = edge;
+        self
     }
 
     /// Give out passes for NFS from `passes` (ADR-059 D3).
@@ -225,6 +238,33 @@ impl ServerImpl {
             }
         }
         Err(refusal)
+    }
+
+    /// Whose request it is, and what for. One that is refused here leaves its record too.
+    pub(super) async fn asks<'a>(
+        &self,
+        principal: &'a dyn kiseki_proto::native_contract::RequestPrincipal,
+        control: &'a np::ControlFields,
+        operation: Operation,
+    ) -> Result<Asking<'a>, Status> {
+        let tenant = org_from_proto(control.tenant_id.as_ref())?;
+        let by = |who| Asking {
+            principal,
+            control,
+            who,
+            operation,
+        };
+        match self.requester(principal, tenant).await {
+            Ok(who) => Ok(by(who)),
+            Err(why) => {
+                // Another tenant's certificate is recorded as a security failure.
+                if enforce_san_payload_tenant_match(principal, &tenant).is_ok() {
+                    self.turned_away(&by(Requester::unidentified(tenant)), &why)
+                        .await;
+                }
+                Err(why)
+            }
+        }
     }
 
     async fn who_of(
@@ -942,47 +982,50 @@ impl ServerImpl {
         surface: WriteSurface,
     ) -> Result<np::PutObjectResponse, Status> {
         let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        let conditional = write_conditional_from(cf)?;
-        let workflow_ref = workflow_ref_bytes(&cf.workflow_ref)?;
-        let unattributed = self
-            .apply_workflow_ref_policy(principal, tenant, workflow_ref.is_some())
-            .await?;
+        let by = self.asks(principal, cf, Operation::Write).await?;
+        let act = Box::pin(async {
+            let (who, tenant) = (by.who.clone(), by.who.tenant());
+            let ns = ns_from_proto(req.namespace_id.as_ref())?;
+            let conditional = write_conditional_from(cf)?;
+            let workflow_ref = workflow_ref_bytes(&cf.workflow_ref)?;
+            let unattributed = self
+                .apply_workflow_ref_policy(principal, tenant, workflow_ref.is_some())
+                .await?;
 
-        // Nobody could reach it (ADR-059 D1).
-        if req.name.is_empty() {
-            return Err(Status::invalid_argument("name required"));
-        }
-        let name = Some(req.name.clone());
-        // I-NG5 is not built: the key is carried, and nothing below recognises a
-        // repeated request by it yet.
-        let wreq = WriteRequest {
-            who: who.clone(),
-            namespace_id: ns,
-            data: req.data,
-            name,
-            conditional,
-            workflow_ref,
-            idempotency_key: Some(cf.idempotency_key.clone()),
-            comp_id_override: None,
-            tier: None,
-            // ADR-047: a native object write is async-ack-eligible
-            // (bounded-stale per ADR-014); a POSIX one is not.
-            surface,
-            continues: None,
-            content_type: None,
-        };
-        let written = self.ops.write_with_forwarding(wreq).await;
-        let resp = written.map_err(map_gateway_error)?;
-        self.count_unattributed(unattributed, tenant);
-        Ok(np::PutObjectResponse {
-            composition_id: Some(comp_to_proto(resp.composition_id)),
-            size: resp.bytes_written,
-            etag: Some(etag_for(resp.composition_id)),
-        })
+            moved(req.data.len() as u64);
+            // Nobody could reach it (ADR-059 D1).
+            if req.name.is_empty() {
+                return Err(Status::invalid_argument("name required"));
+            }
+            let name = Some(req.name.clone());
+            // I-NG5 is not built: the key is carried, and nothing below recognises a
+            // repeated request by it yet.
+            let wreq = WriteRequest {
+                who: who.clone(),
+                namespace_id: ns,
+                data: req.data,
+                name,
+                conditional,
+                workflow_ref,
+                idempotency_key: Some(cf.idempotency_key.clone()),
+                comp_id_override: None,
+                tier: None,
+                // ADR-047: a native object write is async-ack-eligible
+                // (bounded-stale per ADR-014); a POSIX one is not.
+                surface,
+                continues: None,
+                content_type: None,
+            };
+            let written = self.ops.write_with_forwarding(wreq).await;
+            let resp = written.map_err(map_gateway_error)?;
+            self.count_unattributed(unattributed, tenant);
+            Ok(np::PutObjectResponse {
+                composition_id: Some(comp_to_proto(resp.composition_id)),
+                size: resp.bytes_written,
+                etag: Some(etag_for(resp.composition_id)),
+            })
+        });
+        self.recorded(&by, act).await
     }
 
     /// Native `GetObject` handler — fetches an object's bytes by
@@ -1018,58 +1061,61 @@ impl ServerImpl {
         surface: crate::ops::ReadSurface,
     ) -> Result<np::GetObjectResponse, Status> {
         let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        let length = if req.range_end == 0 || req.range_end <= req.range_start {
-            u64::MAX
-        } else {
-            req.range_end - req.range_start
-        };
-        let read_after = |composition_id, surface| {
-            self.ops.read(ReadRequest {
-                who: who.clone(),
-                namespace_id: ns,
-                composition_id,
-                offset: req.range_start,
-                length,
-                surface,
-            })
-        };
-        let read = |composition_id| read_after(composition_id, surface);
-        let (comp, resp) = match req.key {
-            Some(np::get_object_request::Key::CompositionId(id)) => {
-                let comp = comp_from_proto(Some(&id))?;
-                (
-                    comp,
-                    self.while_named((&who, ns), comp, surface, |met| read_after(comp, met))
-                        .await?,
-                )
-            }
-            Some(np::get_object_request::Key::Name(name)) => {
-                if name.is_empty() {
-                    return Err(Status::invalid_argument("name must be non-empty"));
+        let by = self.asks(principal, cf, Operation::Read).await?;
+        let act = Box::pin(async {
+            let who = by.who.clone();
+            let ns = ns_from_proto(req.namespace_id.as_ref())?;
+            let length = if req.range_end == 0 || req.range_end <= req.range_start {
+                u64::MAX
+            } else {
+                req.range_end - req.range_start
+            };
+            let read_after = |composition_id, surface| {
+                self.ops.read(ReadRequest {
+                    who: who.clone(),
+                    namespace_id: ns,
+                    composition_id,
+                    offset: req.range_start,
+                    length,
+                    surface,
+                })
+            };
+            let read = |composition_id| read_after(composition_id, surface);
+            let (comp, resp) = match req.key {
+                Some(np::get_object_request::Key::CompositionId(id)) => {
+                    let comp = comp_from_proto(Some(&id))?;
+                    (
+                        comp,
+                        self.while_named((&who, ns), comp, surface, |met| read_after(comp, met))
+                            .await?,
+                    )
                 }
-                let lookup = || self.ops.lookup_object_by_name(&who, ns, &name);
-                crate::ops::read_named(lookup, read)
-                    .await
-                    .map_err(map_gateway_error)?
-                    .ok_or_else(|| Status::not_found(format!("name not found: {name}")))?
-            }
-            None => {
-                return Err(Status::invalid_argument(
-                    "key required (name | composition_id)",
-                ));
-            }
-        };
-        Ok(np::GetObjectResponse {
-            size: resp.data.len() as u64,
-            content_type: resp.content_type.unwrap_or_default(),
-            etag: Some(etag_for(comp)),
-            data: resp.data,
-            sealed_chunks: Vec::new(),
-        })
+                Some(np::get_object_request::Key::Name(name)) => {
+                    if name.is_empty() {
+                        return Err(Status::invalid_argument("name must be non-empty"));
+                    }
+                    let lookup = || self.ops.lookup_object_by_name(&who, ns, &name);
+                    crate::ops::read_named(lookup, read)
+                        .await
+                        .map_err(map_gateway_error)?
+                        .ok_or_else(|| Status::not_found(format!("name not found: {name}")))?
+                }
+                None => {
+                    return Err(Status::invalid_argument(
+                        "key required (name | composition_id)",
+                    ));
+                }
+            };
+            moved(resp.data.len() as u64);
+            Ok(np::GetObjectResponse {
+                size: resp.data.len() as u64,
+                content_type: resp.content_type.unwrap_or_default(),
+                etag: Some(etag_for(comp)),
+                data: resp.data,
+                sealed_chunks: Vec::new(),
+            })
+        });
+        self.recorded(&by, act).await
     }
 
     /// What `read` says of the object `id`, if a name leads to it. An id is
@@ -1131,24 +1177,30 @@ impl ServerImpl {
         req: np::DeleteObjectRequest,
     ) -> Result<np::DeleteObjectResponse, Status> {
         let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        refuse_condition(cf)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        let comp = comp_from_proto(req.composition_id.as_ref())?;
-        // On a node that has every change acknowledged before: what was
-        // replaced since the client looked is not there any more.
-        let floor = crate::ops::ReadSurface::Posix;
-        let name = self.ops.current_name(&who, ns, comp, floor).await;
-        if name.map_err(map_gateway_error)?.is_none() {
-            return Ok(np::DeleteObjectResponse { removed: false });
-        }
-        match self.ops.delete(&who, ns, comp).await {
-            Ok(()) => Ok(np::DeleteObjectResponse { removed: true }),
-            Err(GatewayError::NotFound(_)) => Ok(np::DeleteObjectResponse { removed: false }),
-            Err(e) => Err(map_gateway_error(e)),
-        }
+        let by = self.asks(principal, cf, Operation::Delete).await?;
+        let act = Box::pin(async {
+            let who = by.who.clone();
+            refuse_condition(cf)?;
+            let ns = ns_from_proto(req.namespace_id.as_ref())?;
+            let comp = comp_from_proto(req.composition_id.as_ref())?;
+            // On a node that has every change acknowledged before: what was
+            // replaced since the client looked is not there any more.
+            let floor = crate::ops::ReadSurface::Posix;
+            let name = self.ops.current_name(&who, ns, comp, floor).await;
+            if name.map_err(map_gateway_error)?.is_none() {
+                not_there();
+                return Ok(np::DeleteObjectResponse { removed: false });
+            }
+            match self.ops.delete(&who, ns, comp).await {
+                Ok(()) => Ok(np::DeleteObjectResponse { removed: true }),
+                Err(GatewayError::NotFound(_)) => {
+                    not_there();
+                    Ok(np::DeleteObjectResponse { removed: false })
+                }
+                Err(e) => Err(map_gateway_error(e)),
+            }
+        });
+        self.recorded(&by, act).await
     }
 
     /// Native `HeadObject` handler — returns metadata (size,
@@ -1167,36 +1219,38 @@ impl ServerImpl {
         req: np::HeadObjectRequest,
     ) -> Result<np::HeadObjectResponse, Status> {
         let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        let read = |id| self.ops.attributes(&who, ns, id);
-        let (comp, resp) = match req.key {
-            Some(np::head_object_request::Key::CompositionId(id)) => {
-                let comp = comp_from_proto(Some(&id))?;
-                let surface = crate::ops::ReadSurface::Object;
-                (
-                    comp,
-                    self.while_named((&who, ns), comp, surface, |_| read(comp))
-                        .await?,
-                )
-            }
-            Some(np::head_object_request::Key::Name(name)) => {
-                let lookup = || self.ops.lookup_object_by_name(&who, ns, &name);
-                crate::ops::read_named(lookup, read)
-                    .await
-                    .map_err(map_gateway_error)?
-                    .ok_or_else(|| Status::not_found(format!("name not found: {name}")))?
-            }
-            None => return Err(Status::invalid_argument("key required")),
-        };
-        Ok(np::HeadObjectResponse {
-            size: resp.size,
-            content_type: resp.content_type.unwrap_or_default(),
-            etag: Some(etag_for(comp)),
-            last_modified_millis_since_epoch: resp.written_ms.unwrap_or(0),
-        })
+        let by = self.asks(principal, cf, Operation::Look).await?;
+        let act = Box::pin(async {
+            let who = by.who.clone();
+            let ns = ns_from_proto(req.namespace_id.as_ref())?;
+            let read = |id| self.ops.attributes(&who, ns, id);
+            let (comp, resp) = match req.key {
+                Some(np::head_object_request::Key::CompositionId(id)) => {
+                    let comp = comp_from_proto(Some(&id))?;
+                    let surface = crate::ops::ReadSurface::Object;
+                    (
+                        comp,
+                        self.while_named((&who, ns), comp, surface, |_| read(comp))
+                            .await?,
+                    )
+                }
+                Some(np::head_object_request::Key::Name(name)) => {
+                    let lookup = || self.ops.lookup_object_by_name(&who, ns, &name);
+                    crate::ops::read_named(lookup, read)
+                        .await
+                        .map_err(map_gateway_error)?
+                        .ok_or_else(|| Status::not_found(format!("name not found: {name}")))?
+                }
+                None => return Err(Status::invalid_argument("key required")),
+            };
+            Ok(np::HeadObjectResponse {
+                size: resp.size,
+                content_type: resp.content_type.unwrap_or_default(),
+                etag: Some(etag_for(comp)),
+                last_modified_millis_since_epoch: resp.written_ms.unwrap_or(0),
+            })
+        });
+        self.recorded(&by, act).await
     }
 
     /// Native `ListObjects` handler — paginates the
@@ -1214,39 +1268,41 @@ impl ServerImpl {
         req: np::ListObjectsRequest,
     ) -> Result<np::ListObjectsResponse, Status> {
         let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        let prefix = if req.prefix.is_empty() {
-            None
-        } else {
-            Some(req.prefix.as_str())
-        };
-        let mut entries = self
-            .ops
-            .list_named(&who, ns, prefix)
-            .await
-            .map_err(map_gateway_error)?;
-        if req.limit > 0 && entries.len() > req.limit as usize {
-            entries.truncate(req.limit as usize);
-        }
-        let objects = entries
-            .into_iter()
-            .map(|listed| np::ObjectSummary {
-                name: listed.key,
-                composition_id: Some(comp_to_proto(listed.object)),
-                size: listed.size,
-                etag: Some(etag_for(listed.object)),
-                last_modified_millis_since_epoch: listed.written_ms,
-                file: listed.file.0.as_bytes().to_vec(),
+        let by = self.asks(principal, cf, Operation::List).await?;
+        let act = Box::pin(async {
+            let who = by.who.clone();
+            let ns = ns_from_proto(req.namespace_id.as_ref())?;
+            let prefix = if req.prefix.is_empty() {
+                None
+            } else {
+                Some(req.prefix.as_str())
+            };
+            let mut entries = self
+                .ops
+                .list_named(&who, ns, prefix)
+                .await
+                .map_err(map_gateway_error)?;
+            if req.limit > 0 && entries.len() > req.limit as usize {
+                entries.truncate(req.limit as usize);
+            }
+            let objects = entries
+                .into_iter()
+                .map(|listed| np::ObjectSummary {
+                    name: listed.key,
+                    composition_id: Some(comp_to_proto(listed.object)),
+                    size: listed.size,
+                    etag: Some(etag_for(listed.object)),
+                    last_modified_millis_since_epoch: listed.written_ms,
+                    file: listed.file.0.as_bytes().to_vec(),
+                })
+                .collect();
+            Ok(np::ListObjectsResponse {
+                objects,
+                // v1 returns full result; pagination wiring lands in Phase 4.
+                continuation: Vec::new(),
             })
-            .collect();
-        Ok(np::ListObjectsResponse {
-            objects,
-            // v1 returns full result; pagination wiring lands in Phase 4.
-            continuation: Vec::new(),
-        })
+        });
+        self.recorded(&by, act).await
     }
 
     /// Native `LookupByName` handler — resolves
@@ -1264,22 +1320,24 @@ impl ServerImpl {
         req: np::LookupByNameRequest,
     ) -> Result<np::LookupByNameResponse, Status> {
         let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        if req.name.is_empty() {
-            return Err(Status::invalid_argument("name required"));
-        }
-        let comp = self
-            .ops
-            .lookup_object_by_name(&who, ns, &req.name)
-            .await
-            .map_err(map_gateway_error)?
-            .ok_or_else(|| Status::not_found(format!("name not found: {}", req.name)))?;
-        Ok(np::LookupByNameResponse {
-            composition_id: Some(comp_to_proto(comp)),
-        })
+        let by = self.asks(principal, cf, Operation::Look).await?;
+        let act = Box::pin(async {
+            let who = by.who.clone();
+            let ns = ns_from_proto(req.namespace_id.as_ref())?;
+            if req.name.is_empty() {
+                return Err(Status::invalid_argument("name required"));
+            }
+            let comp = self
+                .ops
+                .lookup_object_by_name(&who, ns, &req.name)
+                .await
+                .map_err(map_gateway_error)?
+                .ok_or_else(|| Status::not_found(format!("name not found: {}", req.name)))?;
+            Ok(np::LookupByNameResponse {
+                composition_id: Some(comp_to_proto(comp)),
+            })
+        });
+        self.recorded(&by, act).await
     }
 
     // ----- Multipart -----
@@ -1299,29 +1357,31 @@ impl ServerImpl {
         req: np::InitMultipartRequest,
     ) -> Result<np::InitMultipartResponse, Status> {
         let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        // I-NG19: refused at init, before any part is buffered
-        // (adversary F1: multipart bypassed the policy).
-        self.apply_workflow_ref_policy(
-            principal,
-            tenant,
-            workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
-        )
-        .await?;
-        let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        if req.name.is_empty() {
-            return Err(Status::invalid_argument("name required"));
-        }
-        let raw = self
-            .ops
-            .start_multipart(&who, ns, &req.name)
-            .await
-            .map_err(map_gateway_error)?;
-        Ok(np::InitMultipartResponse {
-            upload_id: self.sign_upload_id(tenant, ns, &raw.id)?,
-        })
+        let by = self.asks(principal, cf, Operation::StartUpload).await?;
+        let act = Box::pin(async {
+            let (who, tenant) = (by.who.clone(), by.who.tenant());
+            // I-NG19: refused at init, before any part is buffered
+            // (adversary F1: multipart bypassed the policy).
+            self.apply_workflow_ref_policy(
+                principal,
+                tenant,
+                workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
+            )
+            .await?;
+            let ns = ns_from_proto(req.namespace_id.as_ref())?;
+            if req.name.is_empty() {
+                return Err(Status::invalid_argument("name required"));
+            }
+            let raw = self
+                .ops
+                .start_multipart(&who, ns, &req.name)
+                .await
+                .map_err(map_gateway_error)?;
+            Ok(np::InitMultipartResponse {
+                upload_id: self.sign_upload_id(tenant, ns, &raw.id)?,
+            })
+        });
+        self.recorded(&by, act).await
     }
 
     /// Buffer-then-call entry point for multipart `PutPart` —
@@ -1346,22 +1406,26 @@ impl ServerImpl {
         // The part names its tenant; the certificate must match it and the
         // signed upload_id must belong to it (it checked neither before).
         let cf = require_control(&header.control)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        let upload = self
-            .open_upload_id(principal, &header.upload_id, &who)
-            .await?;
-        let etag = self
-            .ops
-            .upload_part(&upload, header.part_number, &data)
-            .await
-            .map_err(map_gateway_error)?;
-        Ok(np::PutPartResponse {
-            etag: Some(np::Etag {
-                value: etag.into_bytes(),
-            }),
-            size: data.len() as u64,
-        })
+        let by = self.asks(principal, cf, Operation::UploadPart).await?;
+        let act = Box::pin(async {
+            let who = by.who.clone();
+            moved(data.len() as u64);
+            let upload = self
+                .open_upload_id(principal, &header.upload_id, &who)
+                .await?;
+            let etag = self
+                .ops
+                .upload_part(&upload, header.part_number, &data)
+                .await
+                .map_err(map_gateway_error)?;
+            Ok(np::PutPartResponse {
+                etag: Some(np::Etag {
+                    value: etag.into_bytes(),
+                }),
+                size: data.len() as u64,
+            })
+        });
+        self.recorded(&by, act).await
     }
 
     /// Native `CompleteMultipart` handler — finalises a multipart
@@ -1380,41 +1444,43 @@ impl ServerImpl {
         req: np::CompleteMultipartRequest,
     ) -> Result<np::CompleteMultipartResponse, Status> {
         let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        refuse_condition(cf)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        // I-NG19: the call that creates the object is gated on its own
-        // `workflow_ref`, and counted once it succeeds (adversary F1).
-        let unattributed = self
-            .apply_workflow_ref_policy(
-                principal,
-                tenant,
-                workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
-            )
-            .await?;
-        let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
-        // A client that lists nothing means every part.
-        let listed = |part: np::PartEtag| {
-            let etag = part.etag.unwrap_or_default().value;
-            ListedPart {
-                number: part.part_number,
-                etag: String::from_utf8_lossy(&etag).into_owned(),
-            }
-        };
-        let parts: Vec<ListedPart> = req.parts.into_iter().map(listed).collect();
-        let parts = (!parts.is_empty()).then_some(parts.as_slice());
-        let comp = self
-            .ops
-            .complete_parts(&upload, None, parts)
-            .await
-            .map_err(map_gateway_error)?;
-        self.count_unattributed(unattributed, tenant);
-        Ok(np::CompleteMultipartResponse {
-            composition_id: Some(comp_to_proto(comp)),
-            size: 0,
-            etag: Some(etag_for(comp)),
-        })
+        let by = self.asks(principal, cf, Operation::CompleteUpload).await?;
+        let act = Box::pin(async {
+            let (who, tenant) = (by.who.clone(), by.who.tenant());
+            refuse_condition(cf)?;
+            // I-NG19: the call that creates the object is gated on its own
+            // `workflow_ref`, and counted once it succeeds (adversary F1).
+            let unattributed = self
+                .apply_workflow_ref_policy(
+                    principal,
+                    tenant,
+                    workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
+                )
+                .await?;
+            let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
+            // A client that lists nothing means every part.
+            let listed = |part: np::PartEtag| {
+                let etag = part.etag.unwrap_or_default().value;
+                ListedPart {
+                    number: part.part_number,
+                    etag: String::from_utf8_lossy(&etag).into_owned(),
+                }
+            };
+            let parts: Vec<ListedPart> = req.parts.into_iter().map(listed).collect();
+            let parts = (!parts.is_empty()).then_some(parts.as_slice());
+            let comp = self
+                .ops
+                .complete_parts(&upload, None, parts)
+                .await
+                .map_err(map_gateway_error)?;
+            self.count_unattributed(unattributed, tenant);
+            Ok(np::CompleteMultipartResponse {
+                composition_id: Some(comp_to_proto(comp)),
+                size: 0,
+                etag: Some(etag_for(comp)),
+            })
+        });
+        self.recorded(&by, act).await
     }
 
     /// Native `AbortMultipart` handler — drops the buffered parts
@@ -1433,15 +1499,17 @@ impl ServerImpl {
         req: np::AbortMultipartRequest,
     ) -> Result<np::AbortMultipartResponse, Status> {
         let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
-        self.ops
-            .abort_multipart(&upload)
-            .await
-            .map_err(map_gateway_error)?;
-        Ok(np::AbortMultipartResponse {})
+        let by = self.asks(principal, cf, Operation::AbortUpload).await?;
+        let act = Box::pin(async {
+            let who = by.who.clone();
+            let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
+            self.ops
+                .abort_multipart(&upload)
+                .await
+                .map_err(map_gateway_error)?;
+            Ok(np::AbortMultipartResponse {})
+        });
+        self.recorded(&by, act).await
     }
 
     // ----- DEK fetch -----

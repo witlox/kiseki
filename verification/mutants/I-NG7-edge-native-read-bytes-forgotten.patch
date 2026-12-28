@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1106,7 +1106,6 @@
+                     ));
+                 }
+             };
+-            moved(resp.data.len() as u64);
+             Ok(np::GetObjectResponse {
+                 size: resp.data.len() as u64,
+                 content_type: resp.content_type.unwrap_or_default(),

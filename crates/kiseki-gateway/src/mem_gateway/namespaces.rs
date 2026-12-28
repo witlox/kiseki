@@ -130,6 +130,7 @@ impl InMemoryGateway {
         if let Some(provisioner) = provisioner {
             provisioner.provision(&new).await?;
         }
+        crate::recording::saw(id, None);
         // Where the control plane has them, sealed, this node keeps none (`I-L7`).
         let source = self.rights_kept();
         if source.is_none_or(|source| !source.keeps_names()) {

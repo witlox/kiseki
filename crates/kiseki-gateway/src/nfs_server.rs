@@ -275,6 +275,7 @@ impl<G: GatewayOps + Send + Sync + 'static> Service for NfsContext<G> {
     async fn answer(&self, header: &RpcCallHeader, message: &[u8], by: Caller) -> Vec<u8> {
         let files = self.asked_by(by.who).with_own_uid(by.own_uid);
         let files = files.with_way(by.way);
+        let files = files.with_recording(self.edges().cloned());
         if header.version == 4 {
             handle_nfs4_first_compound(header, message, &files, &self.sessions).await
         } else {

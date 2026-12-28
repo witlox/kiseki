@@ -89,6 +89,7 @@ fn serve_ds(tls: Arc<ServerConfig>) -> SocketAddr {
         rt: tokio::runtime::Handle::current(),
         now_ms: Arc::new(default_now_ms),
         mds_layout_manager: None,
+        recording: None,
     };
     let tls = Some(without_passes(tls));
     tokio::spawn(serve_ds_listener(listener, Arc::new(ds), None, tls));

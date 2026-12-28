@@ -1,11 +1,15 @@
+diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -203,11 +203,11 @@
+@@ -233,7 +233,6 @@
              state.clone(),
              perspective_layer::<G>,
          ))
 -        .layer(axum::middleware::from_fn(question_layer))
          .layer(axum::middleware::from_fn_with_state(
+             state.clone(),
+             recording_layer::<G>,
+@@ -242,6 +241,7 @@
              state.clone(),
              identity_layer::<G>,
          ))

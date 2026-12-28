@@ -15,7 +15,7 @@ use crate::mem_gateway::InMemoryGateway;
 use crate::nfs::NfsGateway;
 use crate::nfs_ops::NfsContext;
 use crate::tenant_key_cache::{
-    InProcessTenantKeys, TenantKeyCache, TenantKeyFetcher, TenantKeyMaterial,
+    InProcessTenantKeys, MasterKeyFn, TenantKeyCache, TenantKeyFetcher, TenantKeyMaterial,
 };
 
 /// The switch: what the key source answers from now on.
@@ -84,18 +84,23 @@ pub fn gateway(ns: NamespaceId) -> (InMemoryGateway, Arc<KeySwitch>) {
         kiseki_chunk::arc_async(ChunkStore::new()),
         SystemMasterKey::new([0u8; 32], KeyEpoch(1)),
     );
-    let switch = Arc::new(KeySwitch::default());
     let slot = gw.master_key_slot();
+    let (cache, switch) = cache(Arc::new(move || slot.load_full()));
+    let gw = gw.with_tenant_keys(cache);
+    (gw, switch)
+}
+
+/// Keys of any tenant, and their switch.
+pub fn cache(master: MasterKeyFn) -> (Arc<TenantKeyCache>, Arc<KeySwitch>) {
+    let switch = Arc::new(KeySwitch::default());
     let clock = Arc::clone(&switch);
     let start = Instant::now();
-    let cache = TenantKeyCache::new(
-        Arc::new(Source(Arc::clone(&switch))),
-        Arc::new(move || slot.load_full()),
-        Duration::from_secs(60),
-    )
-    .with_clock(Arc::new(move || {
-        start + start.elapsed() + Duration::from_secs(clock.clock_ahead_s.load(Ordering::SeqCst))
-    }));
-    let gw = gw.with_tenant_keys(Arc::new(cache));
-    (gw, switch)
+    let source = Arc::new(Source(Arc::clone(&switch)));
+    let cache = TenantKeyCache::new(source, master, Duration::from_secs(60)).with_clock(Arc::new(
+        move || {
+            let ahead = clock.clock_ahead_s.load(Ordering::SeqCst);
+            start + start.elapsed() + Duration::from_secs(ahead)
+        },
+    ));
+    (Arc::new(cache), switch)
 }

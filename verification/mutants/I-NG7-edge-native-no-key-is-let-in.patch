@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/recording.rs
++++ b/crates/kiseki-gateway/src/native/recording.rs
+@@ -72,7 +72,6 @@
+         act: impl Future<Output = Result<T, Status>>,
+     ) -> Result<T, Status> {
+         let act = async {
+-            validate_idempotency_key(&by.control.idempotency_key)?;
+             act.await
+         };
+         let Some(edge) = &self.recording else {

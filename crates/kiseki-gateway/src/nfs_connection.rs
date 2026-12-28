@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::nfs4_state::{Bound, Key, Way};
+use crate::nfs4_state::{Bound, Key, ShownAs, Way};
 use crate::nfs_gss::{unix_seconds, Asked, Call, Gss, Ticket, RPCSEC_GSS};
 use crate::nfs_opening::{InTheClear, Opening, AUTH_BADCRED, AUTH_TLS, AUTH_TOOWEAK, NFS_PROGRAM};
 use crate::nfs_pass::{NfsTls, NoPass, Passes};
@@ -414,6 +414,11 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
             _ => (None, None),
         };
         Way {
+            shown: match &self.shown {
+                Shown::Nothing => ShownAs::Nothing,
+                Shown::Certificate { .. } => ShownAs::Certificate,
+                Shown::Pass(_) | Shown::Wrong => ShownAs::Pass,
+            },
             bound,
             // Whom a ticket names is known by that.
             key: key.filter(|_| ticket.is_none()),

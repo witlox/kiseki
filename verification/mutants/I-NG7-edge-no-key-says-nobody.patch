@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -247,7 +247,7 @@
+             Err(error) => Err(error),
+         };
+         let Ok(sealed) = sealed else {
+-            return Some(Arc::from(NO_KEY));
++            return None;
+         };
+         let sealed: Arc<str> = Arc::from(sealed);
+         let mut all = self.sealed.lock().lock_or_die("recording.sealed");

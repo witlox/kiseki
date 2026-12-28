@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5289,7 +5289,6 @@
+         let namespace = req.namespace_id;
+         let written = self.write_judged(req, with_forwarding).await?;
+         crate::recording::saw(namespace, Some(written.composition_id));
+-        crate::recording::took_effect();
+         Ok(written)
+     }
+ 
