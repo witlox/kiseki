@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -813,7 +813,7 @@
+         let same = |asked: Option<u32>, now| asked.is_none_or(|n| n == now && n != NOBODY);
+         let status = match ctx.getattr(&fh).await {
+             Ok(now) if same(asked.uid, now.uid) && same(asked.gid, now.gid) => None,
+-            Ok(_) => Some(status::NFS3ERR_PERM),
++            Ok(_) => None,
+             Err(e) => Some(write_failure(&e)),
+         };
+         if let Some(status) = status {

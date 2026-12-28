@@ -19,10 +19,12 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use crate::nfs_ops::{CreateHow, FileHandle, NfsContext, Place};
+use crate::nfs4_acl::{self, Ace, Unfit};
+use crate::nfs_ops::{AclRefused, CreateHow, FileHandle, NfsContext, Place};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
-use crate::ops::GatewayOps;
+use crate::ops::{GatewayOps, NewRights};
 use kiseki_common::locks::LockOrDie;
+use kiseki_common::rights::{Identity, Who};
 
 /// NFSv4 program/version constants.
 pub(crate) const NFS4_PROGRAM: u32 = 100003;
@@ -104,7 +106,10 @@ pub mod nfs4_status {
     pub const NFS4ERR_SYMLINK: u32 = 10029;
     pub const NFS4ERR_NOTDIR: u32 = 20;
     pub const NFS4ERR_ISDIR: u32 = 21;
+    pub const NFS4ERR_PERM: u32 = 1;
     pub const NFS4ERR_INVAL: u32 = 22;
+    pub const NFS4ERR_ATTRNOTSUPP: u32 = 10032;
+    pub const NFS4ERR_BADOWNER: u32 = 10039;
     pub const NFS4ERR_FBIG: u32 = 27;
     pub const NFS4ERR_NOSPC: u32 = 28;
     pub const NFS4ERR_ACCESS: u32 = 13;
@@ -469,22 +474,149 @@ fn failure_on<G: GatewayOps>(
     write_failure(e)
 }
 
-/// `fattr4`: the size in it, if it has one. The rest is dropped. No attribute
-/// that a client can set comes before it.
-fn read_fattr4_size(reader: &mut XdrReader<'_>) -> Option<u64> {
-    let words = reader.read_u32().unwrap_or(0);
-    let mut first = 0;
-    for i in 0..words {
-        let word = reader.read_u32().ok()?;
-        if i == 0 {
-            first = word;
+/// A `bitmap4`. There is nothing beyond the third word, however many the client says.
+fn read_bitmap(reader: &mut XdrReader<'_>) -> [u32; 3] {
+    let mut bitmap = [0; 3];
+    for word in 0..reader.read_u32().unwrap_or(0) {
+        let Ok(bits) = reader.read_u32() else {
+            break;
+        };
+        if let Some(word) = bitmap.get_mut(word as usize) {
+            *word = bits;
         }
     }
-    let values = reader.read_opaque().unwrap_or_default();
-    let has_size = first & (1 << fattr4::SIZE) != 0;
-    let size = values.get(..8).filter(|_| has_size)?;
-    Some(u64::from_be_bytes(size.try_into().ok()?))
+    bitmap
 }
+
+/// `fattr4`: what a client can set. The times are dropped.
+#[derive(Default)]
+struct Asked {
+    size: Option<u64>,
+    acl: Option<Vec<Ace>>,
+    mode: Option<u32>,
+    owner: Option<String>,
+    group: Option<String>,
+}
+
+/// Its values follow each other in the order of their numbers. After one that this server
+/// does not know nobody could tell where the next begins.
+fn read_fattr4(reader: &mut XdrReader<'_>) -> Result<Asked, u32> {
+    const BAD: u32 = nfs4_status::NFS4ERR_BADXDR;
+    let words = reader.read_u32().map_err(|_| BAD)?;
+    let mut set = [0; 3];
+    for word in 0..words {
+        let bits = reader.read_u32().map_err(|_| BAD)?;
+        match set.get_mut(word as usize) {
+            Some(set) => *set = bits,
+            None if bits == 0 => {}
+            None => return Err(nfs4_status::NFS4ERR_ATTRNOTSUPP),
+        }
+    }
+    let values = reader.read_opaque().map_err(|_| BAD)?;
+    let mut values = XdrReader::new(&values);
+    let mut asked = Asked::default();
+    let numbers = (0u32..).zip(set);
+    let numbers = numbers.flat_map(|(word, bits)| {
+        let set = (0..32).filter(move |bit| bits & 1 << bit != 0);
+        set.map(move |bit| word * 32 + bit)
+    });
+    for number in numbers {
+        read_attribute(number, &mut values, &mut asked)?.map_err(|_| BAD)?;
+    }
+    Ok(asked)
+}
+
+fn read_attribute(
+    number: u32,
+    values: &mut XdrReader<'_>,
+    asked: &mut Asked,
+) -> Result<std::io::Result<()>, u32> {
+    const MODE: u32 = 32 + fattr4::MODE_W1;
+    const OWNER: u32 = 32 + fattr4::OWNER_W1;
+    const GROUP: u32 = 32 + fattr4::OWNER_GROUP_W1;
+    let read = match number {
+        fattr4::SIZE => values.read_u64().map(|size| asked.size = Some(size)),
+        fattr4::ACL => read_acl(values).map(|acl| asked.acl = Some(acl)),
+        MODE => values.read_u32().map(|mode| asked.mode = Some(mode)),
+        OWNER => values.read_string().map(|owner| asked.owner = Some(owner)),
+        GROUP => values.read_string().map(|group| asked.group = Some(group)),
+        // `settime4`: 1 if a time follows, else it is the server's.
+        fattr4::TIME_ACCESS_SET | fattr4::TIME_MODIFY_SET => values.read_u32().and_then(|how| {
+            if how == 1 {
+                values.read_opaque_fixed(12)?;
+            }
+            Ok(())
+        }),
+        _ => return Err(nfs4_status::NFS4ERR_ATTRNOTSUPP),
+    };
+    Ok(read)
+}
+
+fn read_acl(values: &mut XdrReader<'_>) -> std::io::Result<Vec<Ace>> {
+    let count = values.read_u32()?;
+    let ace = |_| {
+        Ok(Ace {
+            kind: values.read_u32()?,
+            flags: values.read_u32()?,
+            mask: values.read_u32()?,
+            who: values.read_string()?,
+        })
+    };
+    // Reading ends with the first that is not there, however many it says.
+    (0..count).map(ace).collect()
+}
+
+/// What something is made with: a size and a mode. Whose it is, is who makes it, and its
+/// list is what it inherits.
+fn read_making(reader: &mut XdrReader<'_>) -> Result<Asked, u32> {
+    let asked = read_fattr4(reader)?;
+    if asked.acl.is_some() || asked.owner.is_some() || asked.group.is_some() {
+        return Err(nfs4_status::NFS4ERR_ATTRNOTSUPP);
+    }
+    Ok(asked)
+}
+
+/// The status of a change of attributes that failed. A mode that cannot be set is as one
+/// that only the owner could set: every program knows that answer.
+fn attributes_failure(e: &crate::error::GatewayError) -> u32 {
+    use crate::error::GatewayError as E;
+    match e {
+        E::OperationNotSupported(_) | E::AccessDenied => nfs4_status::NFS4ERR_PERM,
+        e => write_failure(e),
+    }
+}
+
+fn acl_failure(e: &AclRefused) -> u32 {
+    match e {
+        AclRefused::Unfit(Unfit::NotKept) => nfs4_status::NFS4ERR_ATTRNOTSUPP,
+        AclRefused::Unfit(Unfit::BadOwner) => nfs4_status::NFS4ERR_BADOWNER,
+        AclRefused::Unfit(Unfit::Invalid) => nfs4_status::NFS4ERR_INVAL,
+        AclRefused::By(e) => attributes_failure(e),
+    }
+}
+
+/// The owner or the group as a client sees it.
+fn shown_as(whom: Option<&Who>, names: bool) -> String {
+    match whom {
+        None => NOT_NAMED.to_owned(),
+        Some(whom) if names => nfs4_acl::name_of(whom),
+        Some(_) => SOMEBODY.to_owned(),
+    }
+}
+
+/// Its owner and its group.
+fn whose(attrs: &crate::nfs_ops::NfsAttrs) -> (String, String) {
+    let view = attrs.view.as_ref();
+    let names = view.is_some_and(|view| view.names);
+    let owner = view.and_then(|view| view.owner.as_ref());
+    let group = view.and_then(|view| view.group.as_ref());
+    (shown_as(owner, names), shown_as(group, names))
+}
+
+/// Of what the rights list names nobody.
+const NOT_NAMED: &str = "root@kiseki.local";
+/// Somebody, to whoever may not know who.
+const SOMEBODY: &str = "nobody@kiseki.local";
 
 /// The status of an operation that failed: retriable or not.
 fn io_or_retry(e: &crate::error::GatewayError) -> u32 {
@@ -967,6 +1099,10 @@ mod fattr4 {
     pub const UNIQUE_HANDLES: u32 = 9;
     pub const LEASE_TIME: u32 = 10;
     pub const RDATTR_ERROR: u32 = 11;
+    pub const ACL: u32 = 12;
+    pub const ACLSUPPORT: u32 = 13;
+    pub const TIME_ACCESS_SET: u32 = 48;
+    pub const TIME_MODIFY_SET: u32 = 54;
     pub const FILEHANDLE: u32 = 19;
     pub const FILEID: u32 = 20;
     /// `FATTR4_MAXFILESIZE` (RFC 8881 §5.8.1.21) — max bytes a file
@@ -1017,6 +1153,8 @@ mod fattr4 {
     /// ("Jan  1  1970" in `ls -la`). Captured 2026-05-04 on the
     /// GCP transport-profile run.
     pub const TIME_MODIFY_W1: u32 = 53 - 32;
+    /// `FATTR4_SUPPATTR_EXCLCREAT` (RFC 8881 §5.8.1.14): what an exclusive create can bring.
+    pub const SUPPATTR_EXCLCREAT_W2: u32 = 75 - 64;
 }
 
 /// `FH4_PERSISTENT` per RFC 8881 §5.8.1.18 — kiseki file handles
@@ -1043,13 +1181,7 @@ async fn op_getattr<G: GatewayOps>(
     state: &CompoundState,
 ) -> (u32, Vec<u8>) {
     // Read the request bitmap (RFC 8881 §5.6 + §18.7.1).
-    let bitmap_count = reader.read_u32().unwrap_or(0);
-    let mut bitmap_request = Vec::with_capacity(bitmap_count as usize);
-    for _ in 0..bitmap_count {
-        bitmap_request.push(reader.read_u32().unwrap_or(0));
-    }
-    let req_w0 = bitmap_request.first().copied().unwrap_or(0);
-    let req_w1 = bitmap_request.get(1).copied().unwrap_or(0);
+    let [req_w0, req_w1, req_w2] = read_bitmap(reader);
 
     let mut w = XdrWriter::new();
     w.write_u32(op::GETATTR);
@@ -1099,6 +1231,7 @@ async fn op_getattr<G: GatewayOps>(
     let mut attr_w = XdrWriter::new();
     let mut result_word0: u32 = 0;
     let mut result_word1: u32 = 0;
+    let mut result_word2: u32 = 0;
 
     if want(fattr4::SUPPORTED_ATTRS) {
         // bitmap4: count + words. Echo the set kiseki actually
@@ -1115,6 +1248,8 @@ async fn op_getattr<G: GatewayOps>(
             | (1u32 << fattr4::UNIQUE_HANDLES)
             | (1u32 << fattr4::LEASE_TIME)
             | (1u32 << fattr4::RDATTR_ERROR)
+            | (1u32 << fattr4::ACL)
+            | (1u32 << fattr4::ACLSUPPORT)
             | (1u32 << fattr4::FILEHANDLE)
             | (1u32 << fattr4::FILEID)
             | (1u32 << fattr4::MAXFILESIZE)
@@ -1137,9 +1272,10 @@ async fn op_getattr<G: GatewayOps>(
             | (1u32 << fattr4::TIME_METADATA_W1)
             | (1u32 << fattr4::TIME_MODIFY_W1)
             | (1u32 << fattr4::FS_LAYOUT_TYPES_W1);
-        attr_w.write_u32(2); // bitmap word count
+        attr_w.write_u32(3); // bitmap word count
         attr_w.write_u32(supported_word0);
         attr_w.write_u32(supported_word1);
+        attr_w.write_u32(1 << fattr4::SUPPATTR_EXCLCREAT_W2);
         result_word0 |= 1 << fattr4::SUPPORTED_ATTRS;
     }
     if want(fattr4::TYPE) {
@@ -1198,6 +1334,31 @@ async fn op_getattr<G: GatewayOps>(
         attr_w.write_u32(0);
         result_word0 |= 1 << fattr4::RDATTR_ERROR;
     }
+    if want(fattr4::ACL) {
+        match ctx.list_of(&fh).await {
+            Ok(now) => {
+                let acl = nfs4_acl::acl_of(&now.list, now.directory);
+                attr_w.write_u32(u32::try_from(acl.len()).unwrap_or(u32::MAX));
+                for ace in acl {
+                    attr_w.write_u32(ace.kind);
+                    attr_w.write_u32(ace.flags);
+                    attr_w.write_u32(ace.mask);
+                    attr_w.write_string(&ace.who);
+                }
+                result_word0 |= 1 << fattr4::ACL;
+            }
+            // This server keeps none.
+            Err(crate::error::GatewayError::OperationNotSupported(_)) => {}
+            Err(e) => {
+                w.write_u32(open_failure(&e));
+                return (open_failure(&e), w.into_bytes());
+            }
+        }
+    }
+    if want(fattr4::ACLSUPPORT) {
+        attr_w.write_u32(0x1 | 0x2); // entries that allow and that deny
+        result_word0 |= 1 << fattr4::ACLSUPPORT;
+    }
     if want(fattr4::FILEHANDLE) {
         attr_w.write_opaque(&fh);
         result_word0 |= 1 << fattr4::FILEHANDLE;
@@ -1234,14 +1395,14 @@ async fn op_getattr<G: GatewayOps>(
         attr_w.write_u32(attrs.nlink);
         result_word1 |= 1 << fattr4::NUMLINKS_W1;
     }
+    // RFC 8881 §5.9 — "name@domain", which here is the tenant's own provider.
+    let whose = whose(&attrs);
     if want_w1(fattr4::OWNER_W1) {
-        // RFC 8881 §5.8.1.21 — utf8str_mixed "user@domain". For
-        // kiseki dev mode, "root@kiseki.local".
-        attr_w.write_string("root@kiseki.local");
+        attr_w.write_string(&whose.0);
         result_word1 |= 1 << fattr4::OWNER_W1;
     }
     if want_w1(fattr4::OWNER_GROUP_W1) {
-        attr_w.write_string("root@kiseki.local");
+        attr_w.write_string(&whose.1);
         result_word1 |= 1 << fattr4::OWNER_GROUP_W1;
     }
     // Time attributes (RFC 8881 §3.4.2 — `nfstime4 = i64 seconds + u32 nseconds`):
@@ -1288,17 +1449,14 @@ async fn op_getattr<G: GatewayOps>(
         }
         result_word1 |= 1 << fattr4::FS_LAYOUT_TYPES_W1;
     }
+    if req_w2 & (1 << fattr4::SUPPATTR_EXCLCREAT_W2) != 0 {
+        // Without it a client leaves the mode out of an exclusive create, and says nothing.
+        write_attrset(&mut attr_w, &[0, 1 << fattr4::MODE_W1]);
+        result_word2 |= 1 << fattr4::SUPPATTR_EXCLCREAT_W2;
+    }
 
     w.write_u32(nfs4_status::NFS4_OK);
-    // Result bitmap: 2 words if any word1 attr was populated, else 1.
-    if result_word1 != 0 {
-        w.write_u32(2);
-        w.write_u32(result_word0);
-        w.write_u32(result_word1);
-    } else {
-        w.write_u32(1);
-        w.write_u32(result_word0);
-    }
+    write_attrset(&mut w, &[result_word0, result_word1, result_word2]);
     w.write_opaque(&attr_w.into_bytes());
 
     (nfs4_status::NFS4_OK, w.into_bytes())
@@ -1406,11 +1564,7 @@ async fn op_io_advise(reader: &mut XdrReader<'_>) -> (u32, Vec<u8>) {
     let _stateid = reader.read_opaque_fixed(16).unwrap_or_default();
     let _offset = reader.read_u64().unwrap_or(0);
     let _count = reader.read_u64().unwrap_or(0);
-    let hints_count = reader.read_u32().unwrap_or(0);
-    // Consume all bitmap words to keep the reader aligned.
-    for _ in 0..hints_count {
-        let _ = reader.read_u32();
-    }
+    let _hints = read_bitmap(reader);
 
     // TODO: forward hints to Advisory subsystem (ADR-020).
     // For now, accept and acknowledge.
@@ -1457,7 +1611,9 @@ async fn op_layouterror(reader: &mut XdrReader<'_>) -> (u32, Vec<u8>) {
     for _ in 0..n_errors {
         let _devid = reader.read_opaque_fixed(16);
         let _status = reader.read_u32();
-        let _opnum = reader.read_u32();
+        if reader.read_u32().is_err() {
+            break;
+        }
     }
 
     let mut w = XdrWriter::new();
@@ -1861,10 +2017,7 @@ async fn op_getdeviceinfo<G: GatewayOps>(
     let device_bytes = reader.read_opaque_fixed(16).unwrap_or_default();
     let layout_type = reader.read_u32().unwrap_or(LAYOUT4_FLEX_FILES);
     let _maxcount = reader.read_u32().unwrap_or(0);
-    let bitmap_len = reader.read_u32().unwrap_or(0);
-    for _ in 0..bitmap_len {
-        let _ = reader.read_u32();
-    }
+    let _notify_types = read_bitmap(reader);
 
     let mut w = XdrWriter::new();
     w.write_u32(op::GETDEVICEINFO);
@@ -1990,11 +2143,23 @@ async fn op_open<G: GatewayOps>(
     // openflag4 union — opentype + createhow body (only when CREATE).
     let open_type = reader.read_u32().unwrap_or(OPEN4_NOCREATE);
     let mut how = CreateHow::Unchecked { size: None };
+    let mut mode = None;
+    let mut unfit = None;
+    let mut asked = |reader: &mut XdrReader<'_>| match read_making(reader) {
+        Ok(asked) => {
+            mode = asked.mode;
+            asked.size
+        }
+        Err(status) => {
+            unfit = Some(status);
+            None
+        }
+    };
     if open_type == OPEN4_CREATE {
         let createhow_type = reader.read_u32().unwrap_or(UNCHECKED4);
         match createhow_type {
             UNCHECKED4 | GUARDED4 => {
-                let size = read_fattr4_size(reader);
+                let size = asked(reader);
                 how = if createhow_type == GUARDED4 {
                     CreateHow::Guarded
                 } else {
@@ -2005,7 +2170,7 @@ async fn op_open<G: GatewayOps>(
                 let verifier = reader.read_opaque_fixed(8).unwrap_or_default();
                 how = CreateHow::Exclusive(verifier.try_into().unwrap_or_default());
                 if createhow_type == EXCLUSIVE4_1 {
-                    let _ = read_fattr4_size(reader); // the file is new
+                    let _ = asked(reader); // the file is new
                 }
             }
             _ => {}
@@ -2028,6 +2193,9 @@ async fn op_open<G: GatewayOps>(
 
     let mut w = XdrWriter::new();
     w.write_u32(op::OPEN);
+    if let Some(status) = unfit {
+        return failed(w, status);
+    }
 
     // RFC 8881 §18.16.4 — OPEN4resok wire layout:
     //
@@ -2042,7 +2210,7 @@ async fn op_open<G: GatewayOps>(
     // attrset and delegation tail. Linux 6.x kernel decoder reads
     // following compound op bytes as cinfo trailer, which silently
     // desynchronizes the entire COMPOUND parse. Phase 15c.3 cat-ENOENT.
-    let write_open_resok = |w: &mut XdrWriter, sid: &StateId, rflags: u32| {
+    let write_open_resok = |w: &mut XdrWriter, sid: &StateId, rflags: u32, new: bool| {
         w.write_u32(nfs4_status::NFS4_OK);
         w.write_opaque_fixed(&sid.0); // stateid (16 bytes)
                                       // change_info4 — atomic=false (no atomicity guarantee from
@@ -2052,13 +2220,15 @@ async fn op_open<G: GatewayOps>(
         w.write_u64(0); // before changeid4
         w.write_u64(0); // after changeid4
         w.write_u32(rflags);
-        // attrset (bitmap4): the size, if the client gave one.
-        if matches!(how, CreateHow::Unchecked { size: Some(_) }) {
-            w.write_u32(1);
-            w.write_u32(1 << fattr4::SIZE);
-        } else {
-            w.write_u32(0);
-        }
+        // attrset: the size and the mode, if the client gave them.
+        let size = matches!(how, CreateHow::Unchecked { size: Some(_) });
+        write_attrset(
+            w,
+            &[
+                u32::from(size) << fattr4::SIZE,
+                u32::from(new && mode.is_some()) << fattr4::MODE_W1,
+            ],
+        );
         // open_delegation4 — RFC 8881 §10.4.2 + §18.16.4.
         //
         // NFSv4.1 added OPEN_DELEGATE_NONE_EXT (=4) with a `why_no_delegation4`
@@ -2113,7 +2283,7 @@ async fn op_open<G: GatewayOps>(
         // optimisation as NFSv3 reply_create — the wasted empty
         // composition was ~22% of CPU on the PUT path.
         tracing::debug!(name = %name, "nfs4 op_open: CREATE path");
-        match ctx.open_or_make((&path).into(), how).await {
+        match ctx.open_or_make(path.clone().with_mode(mode), how).await {
             Ok((fh, new)) => {
                 state.changed = new.then_some(fh);
                 let sid = sessions.open_file(fh);
@@ -2121,7 +2291,7 @@ async fn op_open<G: GatewayOps>(
                 state.current_stateid = Some(sid);
                 // OPEN4_RESULT_CONFIRM = 1: kernel knows to confirm
                 // before issuing further state ops on this stateid.
-                write_open_resok(&mut w, &sid, 1);
+                write_open_resok(&mut w, &sid, 1, new);
                 tracing::debug!(name = %name, "nfs4 op_open: CREATE success");
                 nfs4_status::NFS4_OK
             }
@@ -2157,7 +2327,7 @@ async fn op_open<G: GatewayOps>(
                 Ok(_) => {
                     let sid = sessions.open_file(fh);
                     state.current_stateid = Some(sid);
-                    write_open_resok(&mut w, &sid, 0);
+                    write_open_resok(&mut w, &sid, 0, false);
                     nfs4_status::NFS4_OK
                 }
                 Err(e) => {
@@ -2183,7 +2353,7 @@ async fn op_open<G: GatewayOps>(
                 let sid = sessions.open_file(fh);
                 state.current_fh = Some(fh);
                 state.current_stateid = Some(sid);
-                write_open_resok(&mut w, &sid, 0);
+                write_open_resok(&mut w, &sid, 0, false);
                 nfs4_status::NFS4_OK
             }
             Err(e) => {
@@ -2429,10 +2599,7 @@ async fn op_readdir<G: GatewayOps>(
     let _cookieverf = reader.read_opaque_fixed(8).unwrap_or_default();
     let _dircount = reader.read_u32().unwrap_or(0);
     let _maxcount = reader.read_u32().unwrap_or(0);
-    let bitmap_count = reader.read_u32().unwrap_or(0);
-    for _ in 0..bitmap_count {
-        let _ = reader.read_u32();
-    }
+    let _attr_request = read_bitmap(reader);
 
     let mut w = XdrWriter::new();
     w.write_u32(op::READDIR);
@@ -2536,34 +2703,107 @@ async fn op_setattr<G: GatewayOps>(
 ) -> (u32, Vec<u8>) {
     // stateid + attrmask + attr_vals
     let _stateid = reader.read_opaque_fixed(16).unwrap_or_default();
-    let size = read_fattr4_size(reader);
+    let asked = read_fattr4(reader);
 
     let mut w = XdrWriter::new();
     w.write_u32(op::SETATTR);
-
-    let Some(fh) = state.current_fh else {
-        w.write_u32(nfs4_status::NFS4ERR_BADHANDLE);
-        w.write_u32(0); // attrsset bitmap count
-        return (nfs4_status::NFS4ERR_BADHANDLE, w.into_bytes());
-    };
-
-    let status = match ctx.setattr(&fh, None, size).await {
-        Ok(_) => {
-            state.changed = Some(fh);
-            nfs4_status::NFS4_OK
+    let mut set = [0_u32; 2];
+    let status = match (state.current_fh, asked) {
+        (None, _) => nfs4_status::NFS4ERR_BADHANDLE,
+        (_, Err(status)) => status,
+        (Some(fh), Ok(asked)) => {
+            let set = set_attributes(ctx, &fh, asked, &mut set).await;
+            if set.is_ok() {
+                state.changed = Some(fh);
+            }
+            set.err().unwrap_or(nfs4_status::NFS4_OK)
         }
-        Err(e) => failure_on(ctx, &fh, &e),
     };
     w.write_u32(status);
-    // attrsset: what was set. The size is the only one that can be.
-    if status == nfs4_status::NFS4_OK && size.is_some() {
-        w.write_u32(1);
-        w.write_u32(1 << fattr4::SIZE);
-    } else {
-        w.write_u32(0);
-    }
+    // attrsset: what was set, also before an error (RFC 8881 §18.30.3).
+    write_attrset(&mut w, &set);
 
     (status, w.into_bytes())
+}
+
+/// A `bitmap4` without the words at its end that say nothing.
+fn write_attrset(w: &mut XdrWriter, set: &[u32]) {
+    let words = set.len() - set.iter().rev().take_while(|word| **word == 0).count();
+    w.write_u32(u32::try_from(words).unwrap_or(0));
+    set.iter().take(words).for_each(|word| w.write_u32(*word));
+}
+
+/// Set what is asked for, one after the other. Whoever gives a file away can do nothing
+/// after that, so the owner is last.
+async fn set_attributes<G: GatewayOps>(
+    ctx: &NfsContext<G>,
+    fh: &FileHandle,
+    mut asked: Asked,
+    set: &mut [u32; 2],
+) -> Result<(), u32> {
+    // What is shown already need not be set, and needs no right. Whoever is not told who it
+    // is cannot say that. A client that has no names sends a number: that is of its own
+    // machine and means nobody here, and the client is to use names from then on.
+    let mut new = (None, None);
+    if asked.owner.is_some() || asked.group.is_some() {
+        let now = ctx.getattr(fh).await.map_err(|e| write_failure(&e))?;
+        let now = whose(&now);
+        let shown = |asked: &str, now: &str| {
+            asked != SOMEBODY && (asked == now || (asked == "0" && now == NOT_NAMED))
+        };
+        let named =
+            |asked: Option<String>, now: &str| match asked.filter(|asked| !shown(asked, now)) {
+                None => Ok(None),
+                Some(name) => nfs4_acl::read_name(&name)
+                    .map(Some)
+                    .map_err(|_| nfs4_status::NFS4ERR_BADOWNER),
+            };
+        let owner = asked.owner.as_deref().is_some_and(|to| shown(to, &now.0));
+        let group = asked.group.as_deref().is_some_and(|to| shown(to, &now.1));
+        new = (named(asked.owner, &now.0)?, named(asked.group, &now.1)?);
+        set[1] |= u32::from(owner) << fattr4::OWNER_W1;
+        set[1] |= u32::from(group) << fattr4::OWNER_GROUP_W1;
+    }
+    let only_times = asked.acl.is_none()
+        && asked.mode.is_none()
+        && asked.size.is_none()
+        && new == (None, None)
+        && *set == [0; 2];
+    // What follows can take from who asks what this needs.
+    if asked.size.is_some() || only_times {
+        let done = ctx.setattr(fh, None, asked.size).await;
+        done.map_err(|e| failure_on(ctx, fh, &e))?;
+        set[0] |= u32::from(asked.size.is_some()) << fattr4::SIZE;
+    }
+    if let Some(acl) = asked.acl {
+        ctx.set_acl(fh, &acl).await.map_err(|e| acl_failure(&e))?;
+        set[0] |= 1 << fattr4::ACL;
+        // The mode comes before it (RFC 8881 §6.4.1.3), and nothing of that is left.
+        set[1] |= u32::from(asked.mode.take().is_some()) << fattr4::MODE_W1;
+    }
+    if let Some((issuer, name)) = new.1 {
+        let to = NewRights::Group { issuer, name };
+        let done = ctx.change_rights(fh, to, None).await;
+        done.map_err(|e| attributes_failure(&e))?;
+        set[1] |= 1 << fattr4::OWNER_GROUP_W1;
+    }
+    if let Some(mode) = asked.mode {
+        let done = ctx.setattr(fh, Some(mode), None).await;
+        done.map_err(|e| attributes_failure(&e))?;
+        set[1] |= 1 << fattr4::MODE_W1;
+    }
+    if let Some((issuer, subject)) = new.0 {
+        let groups = Vec::new();
+        let to = NewRights::Owner(Identity {
+            issuer,
+            subject,
+            groups,
+        });
+        let done = ctx.change_rights(fh, to, None).await;
+        done.map_err(|e| attributes_failure(&e))?;
+        set[1] |= 1 << fattr4::OWNER_W1;
+    }
+    Ok(())
 }
 
 /// RFC 8881 §18.26: from the saved filehandle's directory to the current one's.
@@ -2670,15 +2910,14 @@ async fn op_create<G: GatewayOps>(
         String::new()
     };
     let name = reader.read_string().unwrap_or_default();
-    // Skip createattrs (bitmap + values).
-    let bitmap_count = reader.read_u32().unwrap_or(0);
-    for _ in 0..bitmap_count {
-        let _ = reader.read_u32();
-    }
-    let _attr_vals = reader.read_opaque().unwrap_or_default();
+    let asked = read_making(reader);
 
     let mut w = XdrWriter::new();
     w.write_u32(op::CREATE);
+    let mode = match asked {
+        Ok(asked) => asked.mode,
+        Err(status) => return failed(w, status),
+    };
 
     // CREATE4resok wire encoding helper (RFC 7530 §16.4 + §3.3.3):
     //   change_info4 cinfo { bool atomic; uint64 before; uint64 after; }
@@ -2704,13 +2943,11 @@ async fn op_create<G: GatewayOps>(
         w.write_bool(false); // atomic
         w.write_u64(0); // before changeid4
         w.write_u64(0); // after  changeid4
-                        // attrsset bitmap: empty — the server didn't materialize any
-                        // attrs as part of the create.
-        w.write_u32(0); // count
+        w.write_u32(0); // attrset: the client does not read it
     };
 
     let path = match path_in(ctx, state.current_fh, &name).await {
-        Ok(path) => path,
+        Ok(path) => path.with_mode(mode),
         Err(status) => return failed(w, status),
     };
 

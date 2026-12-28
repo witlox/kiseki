@@ -7,7 +7,9 @@ use std::time::Instant;
 use tokio::sync::OwnedSemaphorePermit;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
-use kiseki_common::rights::view::{mode as mode_of, owner, with_group, with_mode, with_owner};
+use kiseki_common::rights::view::{
+    made_with, mode as mode_of, owner, with_group, with_mode, with_owner, View,
+};
 use kiseki_common::rights::{named_fault, Entry, Requester, Source};
 use kiseki_composition::hydration_signal::Outcome;
 use kiseki_composition::node::NamedChange;
@@ -168,6 +170,14 @@ impl Found {
                     None => return Err(no_owner()),
                 }
             }
+            NewRights::Created(mode) => {
+                let view = View::of(old, directory);
+                let theirs = who.maker().is_some() && view.is_owner(who);
+                if !theirs || !self.kept || self.row.is_none() {
+                    return Ok(None);
+                }
+                made_with(old, mode & 0o777, directory)
+            }
             NewRights::Owner(owner) => with_owner(old, owner, directory).ok_or_else(denied)?,
             NewRights::Group { issuer, name } => {
                 with_group(old, issuer, name, directory).ok_or_else(denied)?
@@ -295,7 +305,7 @@ impl InMemoryGateway {
         let row = found.row()?;
         let what = match new {
             NewRights::List { .. } => FileRightsChange::List,
-            NewRights::Mode(_) => FileRightsChange::Mode,
+            NewRights::Mode(_) | NewRights::Created(_) => FileRightsChange::Mode,
             NewRights::Owner(_) => FileRightsChange::Owner,
             NewRights::Group { .. } => FileRightsChange::Group,
         };

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index b1e6dc55..76f8066c 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1275,7 +1275,7 @@ async fn op_getattr<G: GatewayOps>(
+         attr_w.write_u32(3); // bitmap word count
+         attr_w.write_u32(supported_word0);
+         attr_w.write_u32(supported_word1);
+-        attr_w.write_u32(1 << fattr4::SUPPATTR_EXCLCREAT_W2);
++        attr_w.write_u32(0);
+         result_word0 |= 1 << fattr4::SUPPORTED_ATTRS;
+     }
+     if want(fattr4::TYPE) {

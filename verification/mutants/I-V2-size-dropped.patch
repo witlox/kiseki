@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index 72366d1c..f95a35b3 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1622,7 +1622,7 @@
-         _mode: Option<u32>,
+@@ -1914,7 +1914,7 @@ impl<G: GatewayOps> NfsContext<G> {
          size: Option<u64>,
      ) -> Result<NfsAttrs, GatewayError> {
+         // The mode can take from who asks what the size needs.
 -        if let Some(size) = size {
 +        if let Some(size) = size.filter(|_| false) {
              self.set_size(fh, size).await?;
-             return self.getattr_changed(fh).await;
          }
+         if let Some(mode) = mode {

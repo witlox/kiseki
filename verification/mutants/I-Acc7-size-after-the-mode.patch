@@ -1,0 +1,14 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2769,7 +2769,10 @@
+         && asked.size.is_none()
+         && new == (None, None)
+         && *set == [0; 2];
+-    // What follows can take from who asks what this needs.
++    if asked.mode.is_some() {
++        let done = ctx.setattr(fh, asked.mode, None).await;
++        done.map_err(|e| attributes_failure(&e))?;
++    }
+     if asked.size.is_some() || only_times {
+         let done = ctx.setattr(fh, None, asked.size).await;
+         done.map_err(|e| failure_on(ctx, fh, &e))?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_acl.rs
++++ b/crates/kiseki-gateway/src/nfs4_acl.rs
+@@ -197,7 +197,7 @@
+         if ace.kind > DENY {
+             return Err(Unfit::NotKept);
+         }
+-        let allow = ace.kind == ALLOW;
++        let allow = ace.kind != DENY + 1;
+         let inherits = ace.flags & (FILE_INHERIT | DIRECTORY_INHERIT) != 0;
+         let only = ace.flags & INHERIT_ONLY != 0;
+         if ace.flags & !(FILE_INHERIT | DIRECTORY_INHERIT | INHERIT_ONLY | GROUP | INHERITED) != 0 {

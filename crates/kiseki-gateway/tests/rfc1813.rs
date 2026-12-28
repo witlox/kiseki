@@ -402,6 +402,7 @@ async fn s3_3_7_write_at_offset_zero_returns_ok_and_count() {
     let mut body = XdrWriter::new();
     body.write_opaque(&root_fh);
     body.write_string("layer1-write.txt");
+    (0..7).for_each(|_| body.write_u32(0)); // UNCHECKED, no attributes
     let raw = build_nfs3_call(50, proc::CREATE, &body.into_bytes());
     let _ = handle_nfs3_first_message(&make_header(50, proc::CREATE), &raw, &ctx).await;
 
@@ -452,6 +453,7 @@ async fn s3_3_8_create_returns_ok_with_handle() {
     let mut body = XdrWriter::new();
     body.write_opaque(&root_fh);
     body.write_string("layer1-create.txt");
+    (0..7).for_each(|_| body.write_u32(0)); // UNCHECKED, no attributes
     let raw = build_nfs3_call(60, proc::CREATE, &body.into_bytes());
 
     let reply = handle_nfs3_first_message(&make_header(60, proc::CREATE), &raw, &ctx).await;
@@ -554,6 +556,7 @@ async fn s3_3_7_write_at_nonzero_offset_buffers_data() {
     let mut body = XdrWriter::new();
     body.write_opaque(&root_fh);
     body.write_string("buffered-write.txt");
+    (0..7).for_each(|_| body.write_u32(0)); // UNCHECKED, no attributes
     let raw = build_nfs3_call(90, proc::CREATE, &body.into_bytes());
     let _ = handle_nfs3_first_message(&make_header(90, proc::CREATE), &raw, &ctx).await;
     let (file_fh, _) = ctx

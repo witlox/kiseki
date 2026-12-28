@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2283,7 +2283,7 @@
+         // optimisation as NFSv3 reply_create — the wasted empty
+         // composition was ~22% of CPU on the PUT path.
+         tracing::debug!(name = %name, "nfs4 op_open: CREATE path");
+-        match ctx.open_or_make(path.clone().with_mode(mode), how).await {
++        match ctx.open_or_make(path.clone(), how).await {
+             Ok((fh, new)) => {
+                 state.changed = new.then_some(fh);
+                 let sid = sessions.open_file(fh);

@@ -49,7 +49,8 @@ fn keeps_changing() -> GatewayError {
 
 /// The owner, group and mode of what has the name.
 fn view_of(judge: &Judge<'_>, key: &dyn NameKey) -> Option<View> {
-    let view = View::of(judge.list()?, judge.is_directory());
+    let mut view = View::of(judge.list()?, judge.is_directory());
+    view.names = matches!(judge.says(Wants::SeeRights), Verdict::Yes);
     // The tokens of a namespace that there is not: they are no name's.
     let nowhere = NamespaceId(uuid::Uuid::nil());
     Some(view.numbered(|issuer, name| {

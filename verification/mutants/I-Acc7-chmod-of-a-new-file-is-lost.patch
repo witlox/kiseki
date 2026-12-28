@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs3_server.rs b/crates/kiseki-gateway/src/nfs3_server.rs
+index dac98089..3292206b 100644
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -848,7 +848,7 @@ async fn set_attributes<G: GatewayOps>(
+     };
+     // Linux sends the mode of a file that it has just made with both times, and that of a
+     // `chmod` alone.
+-    let new = asked.times == 2 && {
++    let new = asked.times != 1 && {
+         let new = ctx.mode_of_new(fh, mode, xid).await;
+         new.map_err(|e| attributes_failure(&e))?
+     };

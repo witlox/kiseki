@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1918,7 +1918,7 @@
+             self.set_size(fh, size).await?;
+         }
+         if let Some(mode) = mode {
+-            self.set_mode(fh, mode).await?;
++            let _ = mode;
+         }
+         if size.is_none() && mode.is_none() {
+             // Times are not kept. Whoever may not set them learns that.

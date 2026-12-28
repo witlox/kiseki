@@ -63,6 +63,9 @@ pub enum NewRights {
     },
     /// What this mode shows.
     Mode(u32),
+    /// What it would have if it had been made with this mode. Nothing, if who asks did not
+    /// make it.
+    Created(u32),
     /// Another owner.
     Owner(Identity),
     /// Another group.

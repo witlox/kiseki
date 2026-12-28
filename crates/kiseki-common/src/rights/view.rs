@@ -116,6 +116,8 @@ pub struct View {
     /// A number for the group, which tells it from others and not what it is called. 0
     /// until [`Self::numbered`].
     pub group_number: u32,
+    /// Whether they who ask may see the list, and with it who these are.
+    pub names: bool,
 }
 
 impl View {
@@ -127,6 +129,7 @@ impl View {
             owner: owner(list).cloned(),
             group: group(list).cloned(),
             group_number: 0,
+            names: false,
         }
     }
 

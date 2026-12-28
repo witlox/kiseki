@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_acl.rs b/crates/kiseki-gateway/src/nfs4_acl.rs
+index cd88956a..dd973eda 100644
+--- a/crates/kiseki-gateway/src/nfs4_acl.rs
++++ b/crates/kiseki-gateway/src/nfs4_acl.rs
+@@ -264,7 +264,7 @@ pub(crate) fn list_of(
+             push(to, false)?;
+         }
+     }
+-    if list.iter().all(|entry| entry.rights.is_empty()) {
++    if list.len() > acl.len() + acl.len() {
+         // It would let nobody do anything, which a list says in words.
+         return Err(Unfit::Invalid);
+     }

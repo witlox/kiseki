@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index 72366d1c..f08b33f4 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1851,7 +1851,7 @@ impl<G: GatewayOps> NfsContext<G> {
+         let got = {
+             let all = self.made_bare();
+             let new = all.files.get(&file).filter(|new| new.is_waiting());
+-            new.filter(|new| new.by == self.who.whose())
++            new
+                 .map(|new| new.got)
+         };
+         match got {

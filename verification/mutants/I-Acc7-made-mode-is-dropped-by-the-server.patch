@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/native/posix.rs b/crates/kiseki-gateway/src/native/posix.rs
+index 164dae4e..5bba12ba 100644
 --- a/crates/kiseki-gateway/src/native/posix.rs
 +++ b/crates/kiseki-gateway/src/native/posix.rs
-@@ -229,7 +229,7 @@
+@@ -229,7 +229,7 @@ fn attr(files: &Files, fh: &FileHandle, attrs: &NfsAttrs) -> np::Attr {
          group: to(group).into(),
          node: node(files, fh),
          size: attrs.size,
 -        mode: attrs.mode,
 +        mode: 0o644,
-         uid: attrs.uid,
+         uid: 0,
          gid: attrs.gid,
          mtime_nanos_since_epoch: u64::try_from(attrs.modified.as_nanos()).unwrap_or(u64::MAX),

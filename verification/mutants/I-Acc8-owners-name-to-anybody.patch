@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -607,7 +607,7 @@
+ /// Its owner and its group.
+ fn whose(attrs: &crate::nfs_ops::NfsAttrs) -> (String, String) {
+     let view = attrs.view.as_ref();
+-    let names = view.is_some_and(|view| view.names);
++    let names = view.is_some();
+     let owner = view.and_then(|view| view.owner.as_ref());
+     let group = view.and_then(|view| view.group.as_ref());
+     (shown_as(owner, names), shown_as(group, names))

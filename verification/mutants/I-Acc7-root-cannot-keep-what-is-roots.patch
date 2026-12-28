@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index b1e6dc55..1b02fa48 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2749,7 +2749,7 @@ async fn set_attributes<G: GatewayOps>(
+         let now = ctx.getattr(fh).await.map_err(|e| write_failure(&e))?;
+         let now = whose(&now);
+         let shown = |asked: &str, now: &str| {
+-            asked != SOMEBODY && (asked == now || (asked == "0" && now == NOT_NAMED))
++            asked != SOMEBODY && (asked == now || (asked == "0" && now != now))
+         };
+         let named =
+             |asked: Option<String>, now: &str| match asked.filter(|asked| !shown(asked, now)) {

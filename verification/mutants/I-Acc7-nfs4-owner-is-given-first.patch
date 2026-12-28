@@ -1,0 +1,14 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2775,6 +2775,11 @@
+         done.map_err(|e| failure_on(ctx, fh, &e))?;
+         set[0] |= u32::from(asked.size.is_some()) << fattr4::SIZE;
+     }
++    if let Some((issuer, subject)) = new.0.clone() {
++        let groups = Vec::new();
++        let to = NewRights::Owner(Identity { issuer, subject, groups });
++        let _ = ctx.change_rights(fh, to, None).await;
++    }
+     if let Some(acl) = asked.acl {
+         ctx.set_acl(fh, &acl).await.map_err(|e| acl_failure(&e))?;
+         set[0] |= 1 << fattr4::ACL;

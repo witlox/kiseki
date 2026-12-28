@@ -230,7 +230,7 @@ fn attr(files: &Files, fh: &FileHandle, attrs: &NfsAttrs) -> np::Attr {
         node: node(files, fh),
         size: attrs.size,
         mode: attrs.mode,
-        uid: attrs.uid,
+        uid: 0,
         gid: attrs.gid,
         mtime_nanos_since_epoch: u64::try_from(attrs.modified.as_nanos()).unwrap_or(u64::MAX),
         version: attrs.version,

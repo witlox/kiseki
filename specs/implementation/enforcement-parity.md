@@ -20455,3 +20455,40 @@ out of time and was run with a narrower choice of tests. All are killed.
   outcome, "not confirmed", can follow the first. If the record that it was asked for fails for its
   sender but is in the log, no outcome follows.
 - Not looked at: a split or merge during a change of rights; `rights apply` on very large trees.
+
+### Step 7c: owner, group, mode and ACL over NFS (2026-12-28)
+
+Lemma: `I-Acc7`. Before this a `chmod` over NFS answered that it had worked and changed nothing, so
+that somebody could believe a file closed that was open.
+
+*Architect defaults, in ADR-059 D5 and D6 (the owner may reverse any):*
+- What cannot be set is refused. Until steps 8 and 9 a request over NFS has no identity, so nearly every
+  `chmod` is "not permitted", except to the mode that is shown. `cp -p`, `install -m` and `tar -p`
+  say so.
+- The mode that Linux sends after an exclusive create over NFSv3 is accepted without an identity, and
+  has no effect: `open` would fail otherwise. The guide says that such a file is not private.
+- The ACL of NFSv4 is the rights list. What it cannot say exactly is refused, half of a right too.
+- Owner and group are `NAME@ISSUER`, shown to whoever may see the list. Numbers name nobody.
+- An ACL beside a mode counts, and the mode does not (RFC 8881 §6.4.1.3).
+
+*Reviews.* The first adversary review: 0 Critical, 3 High, 4 Medium, 10 Low. The High ones were one
+mistake: the server told by the time that had passed whether a mode was that of a new file or a `chmod`,
+so that a real `chmod` could be answered OK and do nothing; and it did not say that an exclusive
+create of NFSv4.1 can bring a mode, so that Linux left it out. It is told by the request now
+(both times are in it, and its RPC number). The second, of the fixes: nothing above Low, 8 Low.
+All are fixed or stated in ADR-059 or the guide, but for those below. The first review also found that a client could make the
+server reserve memory by a number in the request; the decoders of NFSv4 now stop where the data ends.
+
+*Evidence, 2026-12-28.* Tests with the bytes of the wire (`rights_nfs`). 47 mutants, eight of them older
+ones that were written anew. Four survived at first (somebody else's mode after a create, a mode that is
+sent again after a `chmod`, what a create over NFSv3 shows of a file that it empties, an ACL entry
+for the group below), and have a test now. All are killed. The scenario `@lemma:I-Acc7` passes on
+the cluster and fails with the lemma's mutant. **`I-Acc7` UNBUILT → WIRED: 25 / 23 / 3 of 51.**
+
+*Owed.*
+- Show the AUTH_SYS user, whom step 8 believes, their own files as theirs over NFSv3.
+- At another node the mode after an exclusive create is a `chmod`: it is remembered in memory only.
+- Times are still answered OK and not kept over NFS.
+- No real Linux client was used: its behaviour is read from the source of its master branch
+  (2026-12-28). Other clients were not looked at.
+- That what waits for a mode is forgotten after 60 s has no test.

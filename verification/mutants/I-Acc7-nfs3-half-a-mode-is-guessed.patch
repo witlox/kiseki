@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-gateway/src/nfs3_server.rs b/crates/kiseki-gateway/src/nfs3_server.rs
+index dac98089..b18ff25a 100644
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -224,7 +224,10 @@ impl Sattr {
+ }
+ 
+ fn read_sattr3(reader: &mut XdrReader<'_>) -> std::io::Result<Sattr> {
+-    let word = |r: &mut XdrReader<'_>| r.read_bool()?.then(|| r.read_u32()).transpose();
++    let word = |r: &mut XdrReader<'_>| {
++        let set = r.read_bool().unwrap_or(false);
++        std::io::Result::Ok(set.then(|| r.read_u32().unwrap_or(0o644)))
++    };
+     let mode = word(reader)?;
+     let uid = word(reader)?;
+     let gid = word(reader)?;

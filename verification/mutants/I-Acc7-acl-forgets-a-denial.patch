@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_acl.rs
++++ b/crates/kiseki-gateway/src/nfs4_acl.rs
+@@ -106,7 +106,7 @@
+     };
+     let kept = (0..32).map(|n| 1 << n).filter(|bit| left & bit != 0);
+     // To leave out what is allowed gives less than was asked for, and so does no harm.
+-    if allow || kept.into_iter().all(goes_along) {
++    if allow || kept.into_iter().all(|b| goes_along(b) || b != 0) {
+         Ok(rights)
+     } else {
+         Err(Unfit::NotKept)

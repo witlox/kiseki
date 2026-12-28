@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs3_server.rs b/crates/kiseki-gateway/src/nfs3_server.rs
+index dac98089..154935df 100644
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -587,7 +587,7 @@ async fn reply_create<G: GatewayOps>(
+     };
+     match ctx.open_or_make(path.with_mode(mode), how).await {
+         Ok((new_fh, new)) => {
+-            if new && matches!(how, CreateHow::Exclusive(_)) {
++            if !new && matches!(how, CreateHow::Exclusive(_)) {
+                 ctx.awaits_mode(&new_fh);
+             }
+             // Who made it is shown it (ADR-059 D6).

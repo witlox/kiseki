@@ -16,7 +16,7 @@
 use std::io;
 use std::sync::Arc;
 
-use crate::nfs_ops::{CreateHow, NfsContext};
+use crate::nfs_ops::{CreateHow, FileHandle, NfsContext, NOBODY};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::GatewayOps;
 
@@ -71,6 +71,7 @@ mod status {
     pub const NFS3ERR_XDEV: u32 = 18;
     pub const NFS3ERR_NOTDIR: u32 = 20;
     pub const NFS3ERR_INVAL: u32 = 22;
+    pub const NFS3ERR_PERM: u32 = 1;
     pub const NFS3ERR_FBIG: u32 = 27;
     pub const NFS3ERR_NOSPC: u32 = 28;
     pub const NFS3ERR_ACCES: u32 = 13;
@@ -206,27 +207,62 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
     }
 }
 
-/// `sattr3` (RFC 1813 §2.5.3): the mode and the size. The rest is dropped.
-fn read_sattr3(reader: &mut XdrReader<'_>) -> (Option<u32>, Option<u64>) {
-    let word = |r: &mut XdrReader<'_>| {
-        let set = r.read_bool().unwrap_or(false);
-        set.then(|| r.read_u32().unwrap_or(0o644))
-    };
-    let mode = word(reader);
-    let _uid = word(reader);
-    let _gid = word(reader);
-    let size = if reader.read_bool().unwrap_or(false) {
-        reader.read_u64().ok()
-    } else {
-        None
-    };
+/// `sattr3` (RFC 1813 §2.5.3). The times are dropped.
+struct Sattr {
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    size: Option<u64>,
+    /// How many of the two it brings.
+    times: u32,
+}
+
+impl Sattr {
+    fn sets_nothing_else(&self) -> bool {
+        self.mode.is_none() && self.size.is_none() && self.times == 0
+    }
+}
+
+fn read_sattr3(reader: &mut XdrReader<'_>) -> std::io::Result<Sattr> {
+    let word = |r: &mut XdrReader<'_>| r.read_bool()?.then(|| r.read_u32()).transpose();
+    let mode = word(reader)?;
+    let uid = word(reader)?;
+    let gid = word(reader)?;
+    let size = reader.read_bool()?.then(|| reader.read_u64()).transpose()?;
     // atime and mtime: 0 = leave, 1 = server time, 2 = a time follows.
+    let mut times = 0;
     for _ in 0..2 {
-        if reader.read_u32().unwrap_or(0) == 2 {
-            let _ = reader.read_u64();
+        let how = reader.read_u32()?;
+        times += u32::from(how != 0);
+        if how == 2 {
+            reader.read_u64()?;
         }
     }
-    (mode, size)
+    Ok(Sattr {
+        mode,
+        uid,
+        gid,
+        size,
+        times,
+    })
+}
+
+/// To a request that cannot be read. What it asks for is not known, so nothing is done.
+fn garbage_args(xid: u32) -> Vec<u8> {
+    const GARBAGE_ARGS: u32 = 4;
+    let mut w = XdrWriter::new();
+    encode_reply_accepted(&mut w, xid, GARBAGE_ARGS);
+    w.into_bytes()
+}
+
+/// The status of a change of attributes that failed. A mode that cannot be set is as one
+/// that only the owner could set: every program knows that answer.
+fn attributes_failure(e: &crate::error::GatewayError) -> u32 {
+    match e {
+        crate::error::GatewayError::OperationNotSupported(_)
+        | crate::error::GatewayError::AccessDenied => status::NFS3ERR_PERM,
+        e => write_failure(e),
+    }
 }
 
 /// The status of an operation that failed: retriable or not.
@@ -521,15 +557,23 @@ async fn reply_create<G: GatewayOps>(
     let name = reader.read_string().unwrap_or_default();
     let path = ctx.path_in(&dir, &name).await;
 
-    let how = match reader.read_u32().unwrap_or(0) {
-        1 => CreateHow::Guarded,
-        2 => {
-            let verifier = reader.read_opaque_fixed(8).unwrap_or_default();
-            CreateHow::Exclusive(verifier.try_into().unwrap_or_default())
-        }
-        _ => CreateHow::Unchecked {
-            size: read_sattr3(reader).1,
-        },
+    let mut mode = None;
+    let mut with_attributes = |reader: &mut XdrReader<'_>| {
+        let asked = read_sattr3(reader)?;
+        mode = asked.mode;
+        std::io::Result::Ok(asked.size)
+    };
+    let how = match reader.read_u32() {
+        Ok(0) => with_attributes(reader).map(|size| CreateHow::Unchecked { size }),
+        Ok(1) => with_attributes(reader).map(|_| CreateHow::Guarded),
+        Ok(2) => reader
+            .read_opaque_fixed(8)
+            .map(|verifier| CreateHow::Exclusive(verifier.try_into().unwrap_or_default())),
+        Ok(_) => return garbage_args(xid),
+        Err(e) => Err(e),
+    };
+    let Ok(how) = how else {
+        return garbage_args(xid);
     };
 
     // NFSv3 CREATE creates an empty file. Use the pending-fh path
@@ -541,8 +585,11 @@ async fn reply_create<G: GatewayOps>(
         Ok(path) => path,
         Err(e) => return failed(w, path_failure(&e), 2),
     };
-    match ctx.open_or_make((&path).into(), how).await {
+    match ctx.open_or_make(path.with_mode(mode), how).await {
         Ok((new_fh, new)) => {
+            if new && matches!(how, CreateHow::Exclusive(_)) {
+                ctx.awaits_mode(&new_fh);
+            }
             // Who made it is shown it (ADR-059 D6).
             let attrs = if new {
                 ctx.getattr_changed(&new_fh).await
@@ -751,27 +798,65 @@ async fn reply_setattr<G: GatewayOps>(
         }
     };
 
-    let (mode, size) = read_sattr3(reader);
+    let Ok(asked) = read_sattr3(reader) else {
+        return garbage_args(xid);
+    };
     // guard check (sattrguard3): bool + optional pre-op ctime
     if reader.read_bool().unwrap_or(false) {
         let _ = reader.read_u32(); // seconds
         let _ = reader.read_u32(); // nseconds
     }
 
-    match ctx.setattr(&fh, mode, size).await {
-        Ok(_attrs) => {
-            w.write_u32(status::NFS3_OK);
-            w.write_bool(false); // pre wcc
-            w.write_bool(false); // post wcc
-        }
-        Err(e) => {
-            w.write_u32(write_failure(&e));
-            w.write_bool(false);
-            w.write_bool(false);
+    // The numbers are of the client's machine, and here people and groups have names. So
+    // only what is shown can be "set", and never to be somebody else's: they are many.
+    if asked.uid.is_some() || asked.gid.is_some() {
+        let same = |asked: Option<u32>, now| asked.is_none_or(|n| n == now && n != NOBODY);
+        let status = match ctx.getattr(&fh).await {
+            Ok(now) if same(asked.uid, now.uid) && same(asked.gid, now.gid) => None,
+            Ok(_) => Some(status::NFS3ERR_PERM),
+            Err(e) => Some(write_failure(&e)),
+        };
+        if let Some(status) = status {
+            return failed(w, status, 2);
         }
     }
 
+    let status = set_attributes(xid, ctx, &fh, &asked).await;
+    w.write_u32(status.err().unwrap_or(status::NFS3_OK));
+    w.write_bool(false); // pre wcc
+    w.write_bool(false); // post wcc
     w.into_bytes()
+}
+
+/// `asked`, but for whose it is.
+async fn set_attributes<G: GatewayOps>(
+    xid: u32,
+    ctx: &NfsContext<G>,
+    fh: &FileHandle,
+    asked: &Sattr,
+) -> Result<(), u32> {
+    if asked.uid.or(asked.gid).is_some() && asked.sets_nothing_else() {
+        return Ok(());
+    }
+    // The mode can take from who asks what the size needs.
+    if asked.size.is_some() || asked.mode.is_none() {
+        let done = ctx.setattr(fh, None, asked.size).await;
+        done.map_err(|e| write_failure(&e))?;
+    }
+    let Some(mode) = asked.mode else {
+        return Ok(());
+    };
+    // Linux sends the mode of a file that it has just made with both times, and that of a
+    // `chmod` alone.
+    let new = asked.times == 2 && {
+        let new = ctx.mode_of_new(fh, mode, xid).await;
+        new.map_err(|e| attributes_failure(&e))?
+    };
+    if !new {
+        let done = ctx.setattr(fh, Some(mode), None).await;
+        done.map_err(|e| attributes_failure(&e))?;
+    }
+    Ok(())
 }
 
 async fn reply_access<G: GatewayOps>(
@@ -867,18 +952,15 @@ async fn reply_mkdir<G: GatewayOps>(
     let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
     let path = ctx.path_in(&dir, &name).await;
-    // Skip sattr3 (mode, uid, gid, size, atime, mtime — all optional).
-    for _ in 0..6 {
-        if reader.read_bool().unwrap_or(false) {
-            let _ = reader.read_u32();
-        }
-    }
+    let Ok(asked) = read_sattr3(reader) else {
+        return garbage_args(xid);
+    };
 
     let path = match path {
         Ok(path) => path,
         Err(e) => return failed(w, path_failure(&e), 2),
     };
-    match ctx.mkdir(&path).await {
+    match ctx.mkdir(path.with_mode(asked.mode)).await {
         Ok((new_fh, attrs)) => {
             w.write_u32(status::NFS3_OK);
             // post_op_fh3: handle follows = true + handle
@@ -910,11 +992,9 @@ async fn reply_symlink<G: GatewayOps>(
     let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
     let path = ctx.path_in(&dir, &name).await;
-    // Skip sattr3 (6 optional fields).
-    for _ in 0..6 {
-        if reader.read_bool().unwrap_or(false) {
-            let _ = reader.read_u32();
-        }
+    // The mode of a symlink says nothing.
+    if read_sattr3(reader).is_err() {
+        return garbage_args(xid);
     }
     let target = reader.read_string().unwrap_or_default();
 
@@ -1211,6 +1291,12 @@ mod tests {
 
     /// Build an XDR body for dispatch_nfs3 — the reader is positioned
     /// right after the RPC header, so we only encode procedure arguments.
+    /// What something is made with: UNCHECKED, and nothing that it sets. MKDIR has no kind, and
+    /// ignores a word too many.
+    fn no_attributes(body: &mut XdrWriter) {
+        (0..7).for_each(|_| body.write_u32(0));
+    }
+
     fn make_header(procedure: u32) -> RpcCallHeader {
         RpcCallHeader {
             xid: 1,
@@ -1257,6 +1343,7 @@ mod tests {
         let root_fh = ctx.handles.root_handle();
         body.write_opaque(&root_fh);
         body.write_string("testfile.txt");
+        no_attributes(&mut body);
         let body_bytes = body.into_bytes();
         let mut reader = XdrReader::new(&body_bytes);
         let _create_reply = dispatch_nfs3(&header, &mut reader, &ctx).await;
@@ -1316,6 +1403,7 @@ mod tests {
         let root_fh = ctx.handles.root_handle();
         body.write_opaque(&root_fh);
         body.write_string("persist.txt");
+        no_attributes(&mut body);
         let bb = body.into_bytes();
         let mut r = XdrReader::new(&bb);
         let _ = dispatch_nfs3(&header, &mut r, &ctx).await;
@@ -1441,6 +1529,7 @@ mod tests {
         let mut body = XdrWriter::new();
         body.write_opaque(&ctx.handles.root_handle());
         body.write_string("newfile.txt");
+        no_attributes(&mut body);
         let body_bytes = body.into_bytes();
         let mut reader = XdrReader::new(&body_bytes);
         let reply = dispatch_nfs3(&header, &mut reader, &ctx).await;
@@ -1764,6 +1853,7 @@ mod tests {
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("commit-probe.bin");
+        no_attributes(&mut body);
         let bytes = body.into_bytes();
         let mut reader = XdrReader::new(&bytes);
         let _ = dispatch_nfs3(&make_header(proc::CREATE), &mut reader, &ctx).await;
@@ -1823,6 +1913,7 @@ mod tests {
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("doomed");
+        no_attributes(&mut body);
         for _ in 0..6 {
             body.write_bool(false);
         }
@@ -1872,6 +1963,7 @@ mod tests {
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("src.bin");
+        no_attributes(&mut body);
         let bytes = body.into_bytes();
         let mut reader = XdrReader::new(&bytes);
         let _ = dispatch_nfs3(&make_header(proc::CREATE), &mut reader, &ctx).await;
@@ -1917,6 +2009,7 @@ mod tests {
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("notalink.bin");
+        no_attributes(&mut body);
         let bytes = body.into_bytes();
         let mut reader = XdrReader::new(&bytes);
         let _ = dispatch_nfs3(&make_header(proc::CREATE), &mut reader, &ctx).await;
@@ -2010,6 +2103,7 @@ mod tests {
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("orig.bin");
+        no_attributes(&mut body);
         let bytes = body.into_bytes();
         let mut reader = XdrReader::new(&bytes);
         let _ = dispatch_nfs3(&make_header(proc::CREATE), &mut reader, &ctx).await;
@@ -2045,6 +2139,7 @@ mod tests {
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("readme.txt");
+        no_attributes(&mut body);
         let bytes = body.into_bytes();
         let mut reader = XdrReader::new(&bytes);
         let _ = dispatch_nfs3(&make_header(proc::CREATE), &mut reader, &ctx).await;
@@ -2089,6 +2184,7 @@ mod tests {
             let mut w = XdrWriter::new();
             w.write_opaque(&[0; 32]);
             w.write_string(name);
+            no_attributes(&mut w);
             w.into_bytes()
         };
         let two = {
