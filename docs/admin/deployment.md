@@ -383,6 +383,8 @@ Before starting a production cluster, verify the following:
       restart), exists, and is owned by the `kiseki` user
 - [ ] After first boot, every path in `$KISEKI_DATA_DIR/kiseki-tier-paths.json`
       is on persistent, redundant storage
+- [ ] `kiseki-admin status` shows no `SHARED DISK`: metadata and small files have
+      a disk of their own (see [Capacity planning](../performance/capacity-planning.md))
 - [ ] System partition has sufficient capacity for metadata (see
   [Capacity Planning](../operations/capacity.md))
 - [ ] Data devices formatted and accessible (raw block or file-backed)

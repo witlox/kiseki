@@ -499,6 +499,22 @@ fn format_cluster_status(body: &str) -> String {
         format_bytes(written),
         format_bytes(read),
         conns,
+    ) + &format_shared_disks(body)
+}
+
+/// Every node whose metadata or small files are on the disk of the system.
+fn format_shared_disks(body: &str) -> String {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let shared = body["shared_disks"].as_array().into_iter().flatten();
+    let shared: Vec<_> = shared.filter_map(serde_json::Value::as_str).collect();
+    if shared.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n{RED}{BOLD}!!! SHARED DISK !!!{RESET}\n\
+         Metadata or small files are on the same disk as the system. If it fills up or\n\
+         fails, all of them stop together. Give them a disk of their own (ADR-049).\n  {}\n",
+        shared.join("\n  "),
     )
 }
 
@@ -3736,6 +3752,23 @@ fn json_object_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_warns_of_a_shared_disk_for_as_long_as_there_is_one() {
+        let status = |shared: &str| {
+            format_cluster_status(&format!(
+                r#"{{"total_nodes":3,"healthy_nodes":3,"shared_disks":[{shared}],"aggregate":{{}}}}"#
+            ))
+        };
+        let told = status(r#""n1:9090: small files, file metadata","n2:9090: small files""#);
+        assert!(told.contains("SHARED DISK"), "{told}");
+        assert!(
+            told.contains("n1:9090: small files, file metadata"),
+            "{told}"
+        );
+        assert!(told.contains("n2:9090"), "{told}");
+        assert!(!status("").contains("SHARED DISK"));
+    }
 
     /// D32c: the CLI's audit table shows the origin node, and `-` for a
     /// record committed locally.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -499,7 +499,7 @@
+         format_bytes(written),
+         format_bytes(read),
+         conns,
+-    ) + &format_shared_disks(body)
++    )
+ }
+ 
+ /// Every node whose metadata or small files are on the disk of the system.

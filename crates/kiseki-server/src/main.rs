@@ -46,6 +46,7 @@ pub(crate) mod tenant_keys;
 // via `#[path]` (separate compilation unit), so the kiseki-server
 // binary sees its symbols only via the in-module test fns. Mark
 // dead_code so the production-only main bin's clippy stays clean.
+mod shared_disk;
 #[allow(dead_code)]
 pub(crate) mod storage_admin_cli;
 mod system_disk;

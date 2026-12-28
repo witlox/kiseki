@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kiseki_common::FjallStoreTier;
 use tokio::sync::RwLock;
 
 /// Cached metrics snapshot from a single node.
@@ -69,6 +70,8 @@ pub struct NodeSummary {
     pub storage_tier_cold_used: u64,
     /// Cold-tier (`HDD`) total bytes.
     pub storage_tier_cold_total: u64,
+    /// What shares a disk with the system. Empty in the sum of all nodes.
+    pub shared_disk: Vec<String>,
 }
 
 /// Cluster-wide metrics aggregator.
@@ -183,9 +186,14 @@ impl MetricsAggregator {
             total.storage_tier_cold_total += s.summary.storage_tier_cold_total;
         }
 
+        let shares = |s: &NodeSnapshot| {
+            let stores = &s.summary.shared_disk;
+            (!stores.is_empty()).then(|| format!("{}: {}", s.address, stores.join(", ")))
+        };
         ClusterSummary {
             total_nodes,
             healthy_nodes,
+            shared_disks: snapshots.iter().filter_map(shares).collect(),
             aggregate: total,
         }
     }
@@ -202,6 +210,8 @@ impl MetricsAggregator {
 pub struct ClusterSummary {
     pub total_nodes: usize,
     pub healthy_nodes: usize,
+    /// Each node whose metadata or small files share a disk with the system, and which.
+    pub shared_disks: Vec<String>,
     pub aggregate: NodeSummary,
 }
 
@@ -244,6 +254,14 @@ fn parse_summary(text: &str) -> NodeSummary {
                         summary.gateway_requests += v as u64;
                     } else if key.starts_with("kiseki_shard_delta_count") {
                         summary.shard_deltas += v as u64;
+                    } else if key.starts_with(crate::shared_disk::METRIC) && v > 0.0 {
+                        // Only the stores that there are: a peer's text goes into a page.
+                        let is = |store: &FjallStoreTier| {
+                            key.ends_with(&format!("{{store=\"{}\"}}", store.as_label()))
+                        };
+                        let store = crate::shared_disk::APART.into_iter().find(is);
+                        let name = store.map(crate::shared_disk::plain_name);
+                        summary.shared_disk.extend(name.map(str::to_owned));
                     }
                 }
             }
@@ -379,5 +397,30 @@ kiseki_shard_delta_count{shard="shard-2"} 200
         assert_eq!(summary.total_nodes, 2);
         assert_eq!(summary.healthy_nodes, 2);
         assert_eq!(summary.aggregate.raft_entries, 30);
+        assert_eq!(summary.shared_disks, [""; 0]);
+    }
+
+    /// The name of the gauge and its label are those that a node reports by.
+    #[tokio::test]
+    async fn a_node_that_shares_a_disk_is_in_the_summary() {
+        let metrics = crate::metrics::KisekiMetrics::new();
+        let shared = [FjallStoreTier::SmallObject, FjallStoreTier::ChunkMeta];
+        crate::shared_disk::report(&shared, &metrics);
+        let agg = MetricsAggregator::new("node-1".into(), 10);
+        agg.update_local(metrics.encode()).await;
+        let summary = agg.cluster_summary().await;
+        let mut told = summary.shared_disks;
+        assert_eq!(told.len(), 1, "{told:?}");
+        let told = told.remove(0);
+        assert!(told.starts_with("node-1: "), "{told}");
+        assert!(
+            told.contains("small files") && told.contains("chunk metadata"),
+            "{told}"
+        );
+        assert!(!told.contains("file metadata"), "{told}");
+        let page = crate::web::api::shared_disk_card(&agg.cluster_summary().await);
+        assert!(page.contains("1/1") && page.contains(&told), "{page}");
+        let other = "kiseki_node_shared_disk{store=\"<script>\"} 1\n";
+        assert_eq!(parse_summary(other).shared_disk, [""; 0]);
     }
 }

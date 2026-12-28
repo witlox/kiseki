@@ -1288,6 +1288,11 @@ Algorithm:
    4. If none match: `Strict` returns
       `PlacementError::NoMatchingDevice`; `BestEffort` falls back to
       `data_dir / tier_name` and emits a warning.
+   5. Whatever was chosen: if the store shares a disk with the root
+      directory or `data_dir`, the node warns at every start, in
+      `kiseki-admin status`, on the admin page and in the gauge
+      `kiseki_node_shared_disk`, and starts all the same (owner,
+      2026-12-26). It compares the disks behind the mounts.
 
 2. **Budget** (§D4.5 formula, projected onto this node):
    1. Sum `F_total`, `S_total`, `N_nodes` across the catalog.
