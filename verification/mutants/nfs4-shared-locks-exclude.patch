@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_lock.rs b/crates/kiseki-gateway/src/nfs_lock.rs
+index 610ebe6a..63fb532a 100644
+--- a/crates/kiseki-gateway/src/nfs_lock.rs
++++ b/crates/kiseki-gateway/src/nfs_lock.rs
+@@ -77,7 +77,7 @@ impl<O: Copy + Eq> Locked<O> {
+         range: Range,
+     ) -> impl Iterator<Item = Held<O>> + '_ {
+         let other = move |held: &Held<O>| {
+-            Some(held.by) != by && (write || held.write) && held.range.meets(range)
++            Some(held.by) != by && held.range.meets(range)
+         };
+         self.0.iter().copied().filter(other)
+     }

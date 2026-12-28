@@ -12,6 +12,8 @@ use std::time::Duration;
 mod hydrate;
 #[path = "common/nodes.rs"]
 mod nodes;
+#[path = "common/session.rs"]
+mod session;
 
 #[path = "common/who.rs"]
 mod who;
@@ -32,7 +34,7 @@ use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::nfs::NfsGateway;
 use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
-use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
+use kiseki_gateway::nfs4_server::SessionManager;
 use kiseki_gateway::nfs_ops::{CreateHow, FileType, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::WriteRequest;
@@ -41,6 +43,7 @@ use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
 use kiseki_log::MemShardStore;
 use nodes::Nodes;
+use session::in_session;
 
 type Fh = [u8; 32];
 type Ctx = NfsContext<Arc<InMemoryGateway>>;
@@ -190,7 +193,7 @@ fn call(version: u32, procedure: u32, body: &[u8]) -> (RpcCallHeader, Vec<u8>) {
 /// The client side of one protocol version.
 enum Client<'a> {
     V3(&'a Ctx),
-    V4(&'a Ctx, SessionManager),
+    V4(&'a Ctx, Box<SessionManager>),
 }
 
 /// How a file is opened for writing.
@@ -202,7 +205,7 @@ enum Create {
 
 impl Client<'_> {
     fn both(ctx: &Ctx) -> [Client<'_>; 2] {
-        [Client::V3(ctx), Client::V4(ctx, SessionManager::new())]
+        [Client::V3(ctx), Client::V4(ctx, Box::default())]
     }
 
     fn ctx(&self) -> &Ctx {
@@ -227,8 +230,7 @@ impl Client<'_> {
             body.extend_from_slice(&code.to_be_bytes());
             body.extend_from_slice(op);
         }
-        let (header, bytes) = call(4, 1, &body);
-        handle_nfs4_first_compound(&header, &bytes, ctx, s).await[24..].to_vec()
+        in_session(&body, ctx, s).await[24..].to_vec()
     }
 
     async fn on(ctx: &Ctx, s: &SessionManager, fh: &Fh, code: u32, op: Vec<u8>) -> Vec<u8> {

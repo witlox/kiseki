@@ -28,7 +28,7 @@ another file has the name by then, it is overwritten.
 | Protocol | Status | Notes |
 |----------|--------|-------|
 | NFSv3 | Served | |
-| NFSv4.2 | Served | Sessions, OPEN/CLOSE, LOCK (no LOCKU/LOCKT), pNFS layouts for reading. v4.2 `ALLOCATE`, `COPY`, `DEALLOCATE` and `READ_PLUS` return `NFS4ERR_NOTSUPP` |
+| NFSv4.2 | Served | Sessions, OPEN/CLOSE, byte-range locks, pNFS layouts for reading. v4.2 `ALLOCATE`, `COPY`, `DEALLOCATE` and `READ_PLUS` return `NFS4ERR_NOTSUPP` |
 
 ## Transport security
 
@@ -40,11 +40,20 @@ and `KISEKI_INSECURE_NFS=true` (ADR-038 §D4.2). Plaintext mode emits a
 layout TTL, and is single-tenant only. The Docker Compose stack sets both
 opt-ins.
 
-With a TLS bundle, the gateway wraps every accepted TCP connection in TLS
-before any RPC is read. The client-side mount options needed to
-interoperate with this (for example Linux `xprtsec=tls`, which uses the
-RFC 9289 STARTTLS exchange) have not been verified against this
-listener. Test against your kernel before relying on it.
+With a TLS bundle, a client either begins with the TLS handshake or asks for it
+as RFC 9289 has it, which is what Linux does with `xprtsec=mtls`. The client
+needs a certificate of the cluster's CA. `xprtsec=tls` shows none, so the server
+ends the handshake. Before the handshake the server answers only what `mount`
+needs: whether there is TLS, which versions there are, and, for NFSv3, the
+handle of the export's root. Everything else is refused (`AUTH_TOOWEAK`).
+
+Linux sends the MOUNT protocol of NFSv3 in the clear, whatever `xprtsec` says.
+Somebody on the path could give the client another handle there. NFSv4 has no
+such step.
+
+This was built from the RFC and from the source of Linux, and is tested with the
+bytes that Linux sends, not with a Linux client. Test against your kernel before
+relying on it.
 
 ## Mounting
 
@@ -52,13 +61,20 @@ The export is a single namespace (see [Namespace Mapping](#namespace-mapping)).
 
 ```bash
 # NFSv4.2
-mount -t nfs -o vers=4.2,proto=tcp <node>:/ /mnt/kiseki
+mount -t nfs -o vers=4.2,proto=tcp,xprtsec=mtls <node>:/ /mnt/kiseki
 
 # NFSv3 — the server runs a minimal portmapper on 0.0.0.0:111 by default
 # (KISEKI_PORTMAP_ADDR; "disabled" turns it off). If it cannot bind 111
 # it logs a warning and continues; then pass the ports explicitly:
-mount -t nfs -o vers=3,proto=tcp,port=2049,mountport=2049 <node>:/ /mnt/kiseki
+mount -t nfs -o vers=3,proto=tcp,port=2049,mountport=2049,xprtsec=mtls <node>:/ /mnt/kiseki
 ```
+
+Leave out `xprtsec=mtls` if the cluster has no TLS. With it, `tlshd` (of `ktls-utils`) must run
+on the client and know the client's certificate and key, and the cluster's CA.
+
+Each machine needs a host name of its own. NFSv4 tells clients apart by it, and if two that show
+no identity have the same, each ends what the other has open and locked. Where names repeat (images,
+containers), set the module option `nfs.nfs4_unique_id`.
 
 ### Docker Compose (Development)
 
@@ -118,13 +134,16 @@ encrypts before writing to the log and chunk store.
 | `utimes` | **Silently ignored** (SETATTR replies OK, nothing changes) | **Silently ignored** (reply OK) |
 | `fsync`, `fdatasync` | `COMMIT` stores the file and forces it to disk | `COMMIT` stores the file and forces it to disk |
 | `O_CREAT\|O_EXCL` | Yes, on one gateway | The same |
-| POSIX locks (`fcntl`) | `LOCK` only. `LOCKU` and `LOCKT` return `NFS4ERR_OP_ILLEGAL`, so a lock cannot be released or tested | Not checked |
+| POSIX locks (`fcntl`) | Yes, on one node: a client at another node does not see them. They are lost when the node restarts. Whoever waits for a lock asks again, in no order | Not served. Mount with `nolock` |
 | Extended attributes | **Not implemented**: no GETXATTR/SETXATTR/LISTXATTRS/REMOVEXATTR | n/a |
 | `mknod` | n/a | `NFS3ERR_NOTSUPP` |
 
-NFSv4 LOCKU is recorded in
-[`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)
-(§2).
+A client that has said nothing for 90 seconds loses its locks when somebody else wants one of
+them, and otherwise after a day. A lock stops only those who ask for locks, never a read or a write.
+
+A node serves up to 16384 machines of one identity, and all machines without one count together. They
+share room for about a million open files and locks, with up to 16384 locked ranges in one file. Beyond
+that `open` and `fcntl` wait or fail, and the server's log says so.
 
 ### Modes, owners and ACLs
 
@@ -161,7 +180,6 @@ half of a right is refused: `w` goes with `a`, and `C` with `o`. So it is
 | Operation | Specified behaviour |
 |-----------|-----------|
 | Extended attributes | `getxattr`, `setxattr`, `listxattr`, `removexattr` |
-| POSIX file locks (`fcntl`) | Per-gateway lock state, lost on gateway failover |
 | `O_APPEND`, `O_CREAT\|O_EXCL` | Atomic via delta, across gateways |
 | `rename` across namespaces | `EXDEV` |
 | hard links | Not built yet; refused with `NFS4ERR_NOTSUPP` / `NFS3ERR_NOTSUPP` |
@@ -205,7 +223,7 @@ namespaces as a top-level directory, matching the S3 bucket mapping.
    eighth of the node's memory by default.
 2. **Times cannot be set**: `touch -d` reports success and changes nothing. Without an identity
    `chmod` is refused.
-3. **No unlock over NFSv4**: LOCKU and LOCKT are not implemented.
+3. **Locks are of one node**: use one node for all clients that lock the same files.
 4. **No Kerberos**: AUTH_SYS only.
 5. **No extended attributes, no POSIX ACLs, no writable shared mmap.**
 6. **One exported namespace** per listener.

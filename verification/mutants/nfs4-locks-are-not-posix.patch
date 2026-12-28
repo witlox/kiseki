@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..56acc317 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2223,7 +2223,7 @@ async fn op_open<G: GatewayOps>(
+         w.write_u64(0); // after changeid4
+                         // Locks are as POSIX has them: Linux refuses every `fcntl` lock without this.
+         const OPEN4_RESULT_LOCKTYPE_POSIX: u32 = 4;
+-        w.write_u32(OPEN4_RESULT_LOCKTYPE_POSIX);
++        w.write_u32(OPEN4_RESULT_LOCKTYPE_POSIX - 4);
+         // attrset: the size and the mode, if the client gave them.
+         let size = matches!(how, CreateHow::Unchecked { size: Some(_) });
+         write_attrset(

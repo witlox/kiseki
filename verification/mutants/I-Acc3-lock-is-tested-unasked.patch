@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..8dfd557d 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2608,7 +2608,7 @@ async fn op_lockt<G: GatewayOps>(
+     let Some(range) = range else {
+         return no(nfs4_status::NFS4ERR_INVAL);
+     };
+-    if let Err(e) = ctx.may_lock(&handle, write).await {
++    if let (Err(e), false) = (ctx.may_lock(&handle, write).await, true) {
+         return no(failure_on(ctx, &handle, &e));
+     }
+     match sessions.could_lock(client, file, &owner, write, range) {

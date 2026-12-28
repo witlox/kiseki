@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..87d7ae65 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -834,7 +834,7 @@ impl State {
+             // Zero is "as it is now" (RFC 8881 §8.2.2).
+             0 => Ok(open),
+             changes if changes == open.changes => Ok(open),
+-            changes if changes < open.changes => Err(nfs4_status::NFS4ERR_OLD_STATEID),
++            changes if changes < open.changes => Ok(open),
+             _ => Err(nfs4_status::NFS4ERR_BAD_STATEID),
+         }
+     }

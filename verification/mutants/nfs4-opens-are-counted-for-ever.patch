@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..c4560c58 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -844,7 +844,6 @@ impl State {
+             return;
+         };
+         self.opened.remove(&open.key());
+-        self.holds_less(open.client, weight(open.owner.len()));
+         if let Some(client) = self.clients.get_mut(&open.client) {
+             client.opens.remove(&id);
+         }

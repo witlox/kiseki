@@ -11,6 +11,8 @@ use std::sync::Arc;
 mod hydrate;
 #[path = "common/lists.rs"]
 mod lists;
+#[path = "common/session.rs"]
+mod session;
 
 use kiseki_common::rights::view::{group, mode, owner};
 use kiseki_common::rights::{Entry, Identity, Requester, Right, Rights, Who};
@@ -18,13 +20,14 @@ use kiseki_control::control_audit::{AuditPhase, ControlAuditAction, ControlAudit
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::nfs::NfsGateway;
 use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
-use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
+use kiseki_gateway::nfs4_server::SessionManager;
 use kiseki_gateway::nfs_ops::{FileHandle, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::{FileRef, GatewayOps as _};
 use lists::{
     anybody_does_everything, makes, person, put, who, Cluster, Kept, ALL_OF_IT, NS, TENANT,
 };
+use session::in_session;
 
 type Nfs = NfsContext<Arc<InMemoryGateway>>;
 
@@ -216,10 +219,9 @@ impl Files {
         w.write_u32(op);
         let mut body = w.into_bytes();
         body.extend_from_slice(&args.into_bytes());
-        let (header, bytes) = call(7, 4, 1, &body);
         let nfs = self.nfs.asked_by(by.clone());
         let sessions = SessionManager::new();
-        let answer = handle_nfs4_first_compound(&header, &bytes, &nfs, &sessions);
+        let answer = in_session(&body, &nfs, &sessions);
         // The header, the status and the tag, how many, PUTFH, the number.
         answer.await[24 + 12 + 8 + 4..].to_vec()
     }

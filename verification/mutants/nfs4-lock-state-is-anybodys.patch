@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..6aff5b23 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -882,7 +882,7 @@ impl State {
+     fn owner(&self, client: u64, file: CompositionId, id: &StateId) -> Option<Other> {
+         let by = id.other();
+         let owner = self.owners.get(&by)?;
+-        (owner.client == client && owner.file == file).then_some(by)
++        (owner.file == file).then_some(by)
+     }
+ 
+     fn owner_called(&self, client: u64, file: CompositionId, name: &[u8]) -> Option<Other> {

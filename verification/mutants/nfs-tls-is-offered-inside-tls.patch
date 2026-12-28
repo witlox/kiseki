@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index 22c6c500..bf8de651 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -188,7 +188,7 @@ where
+     loop {
+         let message = read_rm_message_async(stream).await?;
+         match RpcCallHeader::decode_with_flavor(&mut XdrReader::new(&message)) {
+-            Ok((header, AUTH_TLS)) => {
++            Ok((header, AUTH_TLS)) if false => {
+                 write_rm_message_async(stream, &auth_error(header.xid, AUTH_BADCRED)).await?;
+             }
+             _ => return Ok(message),

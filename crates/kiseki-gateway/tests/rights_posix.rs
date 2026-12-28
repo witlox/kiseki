@@ -9,6 +9,8 @@ use std::sync::Arc;
 mod hydrate;
 #[path = "common/lists.rs"]
 mod lists;
+#[path = "common/session.rs"]
+mod session;
 
 use kiseki_common::ids::CompositionId;
 use kiseki_common::rights::{
@@ -19,7 +21,7 @@ use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::nfs::NfsGateway;
 use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
-use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
+use kiseki_gateway::nfs4_server::SessionManager;
 use kiseki_gateway::nfs_ops::{FileHandle, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::{FileRef, GatewayOps as _, ReadSurface, Tells};
@@ -28,6 +30,7 @@ use lists::{
     entry, list_of, makes, mkdir, person, put, rename, who, Cluster, Kept, ALL_OF_IT, BELOW, FILES,
     NS, SHARD, TENANT,
 };
+use session::in_session;
 
 type Nfs = NfsContext<Arc<InMemoryGateway>>;
 
@@ -604,41 +607,7 @@ async fn v4_all(nfs: &Nfs, fh: &FileHandle, ops: u32, after: &[u8]) -> Vec<u32> 
     w.write_opaque(fh);
     let mut body = w.into_bytes();
     body.extend_from_slice(after);
-    let (header, bytes) = call(4, 1, &body);
-    let sessions = SessionManager::new();
-    words(&handle_nfs4_first_compound(&header, &bytes, nfs, &sessions).await)
-}
-
-/// D6: a lock needs what the reads or the writes need that it is for.
-#[tokio::test]
-async fn a_lock_needs_the_right_to_what_it_is_for() {
-    let there = files(vec![
-        through(),
-        lets(who("bob"), &[Right::Read], FILES),
-        lets(who("dave"), &[Right::Write], FILES),
-    ]);
-    let f = there.file("f").await;
-    let args = |write: bool| {
-        let mut w = XdrWriter::new();
-        w.write_u32(1 + u32::from(write));
-        w.write_bool(false);
-        w.write_u64(0);
-        w.write_u64(u64::MAX);
-        w.write_bool(false);
-        w.write_opaque_fixed(&[0; 16]);
-        w.write_u32(1);
-        w.into_bytes()
-    };
-    for (name, reads, writes) in [
-        ("alice", 0, 0),
-        ("bob", 0, ACCES),
-        ("dave", STALE, 0),
-        ("carol", STALE, STALE),
-    ] {
-        let whom = there.bob.asked_by(person(name));
-        assert_eq!(v4_of(&whom, 12, &f, &args(false)).await[0], reads, "{name}");
-        assert_eq!(v4_of(&whom, 12, &f, &args(true)).await[0], writes, "{name}");
-    }
+    words(&in_session(&body, nfs, &SessionManager::new()).await)
 }
 
 /// D6: a client asks in the same COMPOUND what came of its change. Bob may write to

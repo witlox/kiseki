@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..6408728f 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -337,7 +337,7 @@ impl SessionManager {
+         let id = random();
+         made.confirmed = Some((number, id));
+         made.sessions.push(id);
+-        let surplus = made.sessions.len().saturating_sub(MAX_SESSIONS);
++        let surplus = made.sessions.len().saturating_sub(MAX_SESSIONS + 9);
+         let surplus = made.sessions[..surplus].to_vec();
+         let name = made.name.clone();
+         for session in surplus {

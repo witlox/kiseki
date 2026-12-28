@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+index aa80af4a..3f811d52 100644
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -338,7 +338,10 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
+                     op_results.push(answer);
+                     continue;
+                 }
+-                Ok(Sequence::Before(answer)) => return again(header, &answer),
++                Ok(Sequence::Before(answer)) => {
++                    op_results.push(answer);
++                    continue;
++                }
+                 Err(status) => {
+                     op_results.push(refused(op_code, status).1);
+                     compound_status = status;

@@ -1,391 +1,225 @@
-//! `NFSv4` lock state machine.
+//! The byte ranges of one file that are locked (RFC 8881 §9).
 //!
-//! Tracks byte-range locks per file handle. `NFSv4` requires stateful
-//! lock management with lock holders, byte ranges, and lease-based
-//! expiry. Used by `nfs4_server` for LOCK, LOCKU, LOCKT operations.
-//!
-//! Lock types: Read (shared), Write (exclusive). Read locks allow
-//! concurrent readers. Write locks are exclusive — no other locks
-//! (read or write) may overlap.
+//! As POSIX has it: many may hold a range shared, one alone may hold it exclusively, and
+//! what an owner locks or unlocks replaces what it held there.
 
-use kiseki_common::locks::LockOrDie;
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::hash::Hash;
 
-/// Lock type per `NFSv4` spec.
+/// A range of bytes, the last one included.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LockType {
-    /// Shared read lock — multiple readers allowed.
-    Read,
-    /// Exclusive write lock — no other locks may overlap.
-    Write,
+pub(crate) struct Range {
+    first: u64,
+    last: u64,
 }
 
-/// A byte-range lock on a file.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ByteRangeLock {
-    /// Lock owner identifier (client-assigned, opaque).
-    pub owner: String,
-    /// Lock type.
-    pub lock_type: LockType,
-    /// Start offset (inclusive).
-    pub offset: u64,
-    /// Length of locked range (0 = to end of file, per NFS spec).
-    pub length: u64,
-    /// Wall-clock time (ms) when the lock was acquired.
-    pub acquired_at_ms: u64,
-    /// Lease duration (ms). Lock expires after this duration without renewal.
-    pub lease_ms: u64,
-}
-
-impl ByteRangeLock {
-    /// Check whether this lock has expired.
-    #[must_use]
-    pub fn is_expired(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.acquired_at_ms) > self.lease_ms
+impl Range {
+    /// As it is on the wire, where a length of all ones means up to the end of the file.
+    /// `None` if there is no such range (RFC 8881 §18.10.3).
+    pub(crate) fn of(offset: u64, length: u64) -> Option<Self> {
+        let last = match length {
+            0 => return None,
+            u64::MAX => u64::MAX,
+            _ => offset.checked_add(length)? - 1,
+        };
+        let first = offset;
+        Some(Self { first, last })
     }
 
-    /// Check whether two byte ranges overlap.
-    #[must_use]
-    pub fn overlaps(&self, offset: u64, length: u64) -> bool {
-        let self_end = if self.length == 0 {
-            u64::MAX
-        } else {
-            self.offset.saturating_add(self.length)
-        };
-        let other_end = if length == 0 {
-            u64::MAX
-        } else {
-            offset.saturating_add(length)
-        };
-        self.offset < other_end && offset < self_end
-    }
-}
-
-/// Error from lock operations.
-#[derive(Debug, thiserror::Error)]
-pub enum LockError {
-    /// Conflicting lock exists.
-    #[error("lock denied: conflicting {0:?} lock held by {1}")]
-    Denied(LockType, String),
-    /// Lock not found (for unlock).
-    #[error("lock not found for owner {0}")]
-    NotFound(String),
-    /// Lock expired before operation completed.
-    #[error("lock expired")]
-    Expired,
-}
-
-/// Per-file lock state.
-#[derive(Debug, Default)]
-struct FileLockState {
-    locks: Vec<ByteRangeLock>,
-}
-
-impl FileLockState {
-    /// Try to acquire a lock. Returns `Ok(())` if granted, `Err` if conflicting.
-    fn try_lock(&mut self, lock: ByteRangeLock, now_ms: u64) -> Result<(), LockError> {
-        // Expire stale locks first.
-        self.locks.retain(|l| !l.is_expired(now_ms));
-
-        // Check for conflicts.
-        for existing in &self.locks {
-            if !existing.overlaps(lock.offset, lock.length) {
-                continue;
-            }
-            // Same owner can upgrade/re-lock.
-            if existing.owner == lock.owner {
-                continue;
-            }
-            // Read + Read is allowed.
-            if existing.lock_type == LockType::Read && lock.lock_type == LockType::Read {
-                continue;
-            }
-            // Any other combination conflicts.
-            return Err(LockError::Denied(
-                existing.lock_type,
-                existing.owner.clone(),
-            ));
+    pub(crate) fn on_the_wire(self) -> (u64, u64) {
+        match self.last {
+            u64::MAX => (self.first, u64::MAX),
+            last => (self.first, last - self.first + 1),
         }
+    }
 
-        // Remove any existing lock from the same owner on the same range
-        // (re-lock / upgrade).
-        self.locks.retain(|l| {
-            !(l.owner == lock.owner && l.offset == lock.offset && l.length == lock.length)
+    fn meets(self, other: Self) -> bool {
+        self.first <= other.last && other.first <= self.last
+    }
+
+    /// What is left of it without `cut`.
+    fn without(self, cut: Self) -> impl Iterator<Item = Self> {
+        let before = (self.first < cut.first).then(|| Self {
+            first: self.first,
+            last: self.last.min(cut.first - 1),
         });
-
-        self.locks.push(lock);
-        Ok(())
-    }
-
-    /// Release a lock by owner and range.
-    fn unlock(&mut self, owner: &str, offset: u64, length: u64) -> Result<(), LockError> {
-        let before = self.locks.len();
-        self.locks
-            .retain(|l| !(l.owner == owner && l.offset == offset && l.length == length));
-        if self.locks.len() == before {
-            Err(LockError::NotFound(owner.to_owned()))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Test whether a lock would conflict (LOCKT).
-    fn test_lock(
-        &self,
-        lock_type: LockType,
-        offset: u64,
-        length: u64,
-        owner: &str,
-        now_ms: u64,
-    ) -> Option<&ByteRangeLock> {
-        for existing in &self.locks {
-            if existing.is_expired(now_ms) {
-                continue;
-            }
-            if !existing.overlaps(offset, length) {
-                continue;
-            }
-            if existing.owner == owner {
-                continue;
-            }
-            if existing.lock_type == LockType::Read && lock_type == LockType::Read {
-                continue;
-            }
-            return Some(existing);
-        }
-        None
-    }
-
-    /// Expire all stale locks. Returns count expired.
-    fn expire(&mut self, now_ms: u64) -> u64 {
-        let before = self.locks.len();
-        self.locks.retain(|l| !l.is_expired(now_ms));
-        (before - self.locks.len()) as u64
+        let after = (self.last > cut.last).then(|| Self {
+            first: self.first.max(cut.last + 1),
+            last: self.last,
+        });
+        before.into_iter().chain(after)
     }
 }
 
-/// Lock manager — tracks byte-range locks across all files.
-///
-/// Thread-safe via `Mutex`. Used by `nfs4_server` for stateful
-/// lock operations.
-pub struct LockManager {
-    state: Mutex<HashMap<[u8; 32], FileLockState>>,
-    /// Default lease duration for new locks (ms).
-    pub default_lease_ms: u64,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Held<O> {
+    pub(crate) by: O,
+    pub(crate) write: bool,
+    pub(crate) range: Range,
 }
 
-impl LockManager {
-    /// Create a new lock manager with the given default lease.
-    #[must_use]
-    pub fn new(default_lease_ms: u64) -> Self {
-        Self {
-            state: Mutex::new(HashMap::new()),
-            default_lease_ms,
-        }
-    }
+/// What is locked of one file, by owners `O`.
+#[derive(Debug)]
+pub(crate) struct Locked<O>(Vec<Held<O>>);
 
-    /// Acquire a byte-range lock on a file handle.
-    pub fn lock(
-        &self,
-        file_handle: [u8; 32],
-        owner: &str,
-        lock_type: LockType,
-        offset: u64,
-        length: u64,
-        now_ms: u64,
-    ) -> Result<(), LockError> {
-        let lock = ByteRangeLock {
-            owner: owner.to_owned(),
-            lock_type,
-            offset,
-            length,
-            acquired_at_ms: now_ms,
-            lease_ms: self.default_lease_ms,
-        };
-        let mut state = self.state.lock().lock_or_die("nfs_lock.state");
-        state.entry(file_handle).or_default().try_lock(lock, now_ms)
-    }
-
-    /// Release a byte-range lock.
-    pub fn unlock(
-        &self,
-        file_handle: [u8; 32],
-        owner: &str,
-        offset: u64,
-        length: u64,
-    ) -> Result<(), LockError> {
-        let mut state = self.state.lock().lock_or_die("nfs_lock.state");
-        state
-            .entry(file_handle)
-            .or_default()
-            .unlock(owner, offset, length)
-    }
-
-    /// Test whether a lock would conflict without acquiring it (LOCKT).
-    #[must_use]
-    pub fn test_lock(
-        &self,
-        file_handle: [u8; 32],
-        lock_type: LockType,
-        offset: u64,
-        length: u64,
-        owner: &str,
-        now_ms: u64,
-    ) -> Option<ByteRangeLock> {
-        let state = self.state.lock().lock_or_die("nfs_lock.state");
-        state.get(&file_handle).and_then(|fs| {
-            fs.test_lock(lock_type, offset, length, owner, now_ms)
-                .cloned()
-        })
-    }
-
-    /// Expire all stale locks across all files. Returns total expired.
-    pub fn expire_all(&self, now_ms: u64) -> u64 {
-        let mut state = self.state.lock().lock_or_die("nfs_lock.state");
-        let mut total = 0;
-        for fs in state.values_mut() {
-            total += fs.expire(now_ms);
-        }
-        // Remove entries with no remaining locks.
-        state.retain(|_, fs| !fs.locks.is_empty());
-        total
-    }
-
-    /// Count total active locks.
-    #[must_use]
-    pub fn lock_count(&self) -> usize {
-        let state = self.state.lock().lock_or_die("nfs_lock.state");
-        state.values().map(|fs| fs.locks.len()).sum()
-    }
-}
-
-impl Default for LockManager {
+impl<O> Default for Locked<O> {
     fn default() -> Self {
-        // `NFSv4` default lease is 90 seconds.
-        Self::new(90_000)
+        Self(Vec::new())
+    }
+}
+
+impl<O: Copy + Eq> Locked<O> {
+    /// The locks of others that this one cannot be beside.
+    pub(crate) fn in_the_way(
+        &self,
+        by: Option<O>,
+        write: bool,
+        range: Range,
+    ) -> impl Iterator<Item = Held<O>> + '_ {
+        let other = move |held: &Held<O>| {
+            Some(held.by) != by && (write || held.write) && held.range.meets(range)
+        };
+        self.0.iter().copied().filter(other)
+    }
+
+    /// Whether there is one range more when `by` unlocks `range`.
+    pub(crate) fn splits(&self, by: O, range: Range) -> bool {
+        let inside = |held: &Held<O>| {
+            held.by == by && held.range.first < range.first && range.last < held.range.last
+        };
+        self.0.iter().any(inside)
+    }
+
+    /// `by` has `range` from now on. The caller has asked whether something is
+    /// [`Self::in_the_way`].
+    pub(crate) fn lock(&mut self, by: O, write: bool, range: Range) {
+        self.unlock(by, range);
+        let mut range = range;
+        // One range for those that touch, or a file read bit by bit has a lock for each.
+        self.0.retain(|held| {
+            let touch = held.range.last.checked_add(1) == Some(range.first)
+                || range.last.checked_add(1) == Some(held.range.first);
+            let one = held.by == by && held.write == write && touch;
+            if one {
+                range.first = range.first.min(held.range.first);
+                range.last = range.last.max(held.range.last);
+            }
+            !one
+        });
+        self.0.push(Held { by, write, range });
+    }
+
+    pub(crate) fn unlock(&mut self, by: O, range: Range) {
+        let mut left = Vec::with_capacity(self.0.len() + 1);
+        for held in self.0.drain(..) {
+            if held.by == by {
+                let parts = held.range.without(range);
+                left.extend(parts.map(|range| Held { range, ..held }));
+            } else {
+                left.push(held);
+            }
+        }
+        self.0 = left;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn has(&self, by: O) -> bool {
+        self.0.iter().any(|held| held.by == by)
+    }
+
+    /// Everything that these hold.
+    pub(crate) fn forget(&mut self, gone: &HashSet<O>)
+    where
+        O: Hash,
+    {
+        self.0.retain(|held| !gone.contains(&held.by));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+    use proptest::prelude::*;
+
     use super::*;
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn read_locks_are_shared() {
-        let mgr = LockManager::default();
-        let fh = [0x01; 32];
-        mgr.lock(fh, "owner-a", LockType::Read, 0, 100, 1000)
-            .unwrap();
-        mgr.lock(fh, "owner-b", LockType::Read, 0, 100, 1000)
-            .unwrap();
-        assert_eq!(mgr.lock_count(), 2);
+    fn range(offset: u64, length: u64) -> Range {
+        Range::of(offset, length).unwrap()
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn write_lock_is_exclusive() {
-        let mgr = LockManager::default();
-        let fh = [0x02; 32];
-        mgr.lock(fh, "owner-a", LockType::Write, 0, 100, 1000)
-            .unwrap();
-        let err = mgr
-            .lock(fh, "owner-b", LockType::Write, 50, 100, 1000)
-            .unwrap_err();
-        assert!(matches!(err, LockError::Denied(LockType::Write, _)));
+    #[test]
+    fn a_range_is_what_the_protocol_says() {
+        assert_eq!(Range::of(5, 0), None);
+        assert_eq!(Range::of(2, u64::MAX - 1), None);
+        for (offset, length) in [
+            (0, 1),
+            (7, 3),
+            (1, u64::MAX - 1),
+            (9, u64::MAX),
+            (0, u64::MAX),
+        ] {
+            assert_eq!(range(offset, length).on_the_wire(), (offset, length));
+        }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn write_blocks_read() {
-        let mgr = LockManager::default();
-        let fh = [0x03; 32];
-        mgr.lock(fh, "owner-a", LockType::Write, 0, 100, 1000)
-            .unwrap();
-        let err = mgr
-            .lock(fh, "owner-b", LockType::Read, 50, 50, 1000)
-            .unwrap_err();
-        assert!(matches!(err, LockError::Denied(LockType::Write, _)));
-    }
+    /// Every byte of the first 24 as one lock for it: what the table should say.
+    type Bytes = [[Option<bool>; 24]; 3];
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn non_overlapping_locks_allowed() {
-        let mgr = LockManager::default();
-        let fh = [0x04; 32];
-        mgr.lock(fh, "owner-a", LockType::Write, 0, 50, 1000)
-            .unwrap();
-        mgr.lock(fh, "owner-b", LockType::Write, 50, 50, 1000)
-            .unwrap();
-        assert_eq!(mgr.lock_count(), 2);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn unlock_removes_lock() {
-        let mgr = LockManager::default();
-        let fh = [0x05; 32];
-        mgr.lock(fh, "owner-a", LockType::Read, 0, 100, 1000)
-            .unwrap();
-        mgr.unlock(fh, "owner-a", 0, 100).unwrap();
-        assert_eq!(mgr.lock_count(), 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn expired_lock_does_not_block() {
-        let mgr = LockManager::new(1000); // 1 second lease
-        let fh = [0x06; 32];
-        mgr.lock(fh, "owner-a", LockType::Write, 0, 100, 1000)
-            .unwrap();
-        // At t=3000 (2 seconds later), the lock has expired.
-        mgr.lock(fh, "owner-b", LockType::Write, 0, 100, 3000)
-            .unwrap();
-        assert_eq!(mgr.lock_count(), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_lock_detects_conflict() {
-        let mgr = LockManager::default();
-        let fh = [0x07; 32];
-        mgr.lock(fh, "owner-a", LockType::Write, 0, 100, 1000)
-            .unwrap();
-        let conflict = mgr.test_lock(fh, LockType::Read, 50, 50, "owner-b", 1000);
-        assert!(conflict.is_some());
-        assert_eq!(conflict.unwrap().owner, "owner-a");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn same_owner_can_relock() {
-        let mgr = LockManager::default();
-        let fh = [0x08; 32];
-        mgr.lock(fh, "owner-a", LockType::Read, 0, 100, 1000)
-            .unwrap();
-        // Same owner, same range — re-lock (upgrade to write).
-        mgr.lock(fh, "owner-a", LockType::Write, 0, 100, 2000)
-            .unwrap();
-        assert_eq!(mgr.lock_count(), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn expire_all_cleans_stale() {
-        let mgr = LockManager::new(500);
-        let fh = [0x09; 32];
-        mgr.lock(fh, "owner-a", LockType::Read, 0, 100, 1000)
-            .unwrap();
-        mgr.lock(fh, "owner-b", LockType::Read, 0, 100, 1000)
-            .unwrap();
-        let expired = mgr.expire_all(2000);
-        assert_eq!(expired, 2);
-        assert_eq!(mgr.lock_count(), 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn zero_length_means_eof() {
-        let mgr = LockManager::default();
-        let fh = [0x0A; 32];
-        // Lock entire file (offset=0, length=0 = to EOF).
-        mgr.lock(fh, "owner-a", LockType::Write, 0, 0, 1000)
-            .unwrap();
-        // Any range should conflict.
-        let err = mgr
-            .lock(fh, "owner-b", LockType::Read, 999_999, 1, 1000)
-            .unwrap_err();
-        assert!(matches!(err, LockError::Denied(_, _)));
+    proptest! {
+        /// Whatever is locked and unlocked, each owner holds the bytes that it locked last
+        /// and did not unlock, and nobody is let in beside an exclusive lock.
+        #[test]
+        fn a_table_of_ranges_is_one_of_bytes(
+            steps in prop::collection::vec(
+                (0..3_usize, 0..3_u8, 0..24_u64, 1..12_u64),
+                0..40,
+            ),
+        ) {
+            let mut locked = Locked::default();
+            let mut bytes: Bytes = Default::default();
+            for (by, what, offset, length) in steps {
+                let length = if offset + length >= 24 { u64::MAX } else { length };
+                let (what, asked) = (what.checked_sub(1).map(|w| w == 1), range(offset, length));
+                let of = |n: usize| (n as u64).checked_sub(offset).is_some_and(|b| b < length);
+                let free = what.is_none_or(|write| {
+                    let taken = |o: usize, n: usize| bytes[o][n].is_some_and(|w| w || write);
+                    !(0..3).any(|o| o != by && (0..24).any(|n| of(n) && taken(o, n)))
+                });
+                if let Some(write) = what {
+                    prop_assert_eq!(locked.in_the_way(Some(by), write, asked).next().is_none(), free);
+                }
+                if !free {
+                    continue;
+                }
+                let (ranges, splits) = (locked.len(), locked.splits(by, asked));
+                if let Some(write) = what {
+                    locked.lock(by, write, asked);
+                } else {
+                    locked.unlock(by, asked);
+                    prop_assert_eq!(locked.len() > ranges, splits);
+                }
+                for n in (0..24).filter(|n| of(*n)) {
+                    bytes[by][n] = what;
+                }
+                for (owner, holds) in bytes.iter().enumerate() {
+                    prop_assert_eq!(locked.has(owner), holds.iter().any(Option::is_some));
+                    for (n, byte) in holds.iter().enumerate() {
+                        let here = range(n as u64, 1);
+                        let mut held = locked.0.iter();
+                        let held = held.find(|h| h.by == owner && h.range.meets(here));
+                        prop_assert_eq!(held.map(|h| h.write), *byte);
+                    }
+                    // Not one range more than there have to be.
+                    let starts = (0..24).filter(|n| {
+                        holds[*n].is_some() && (*n == 0 || holds[n - 1] != holds[*n])
+                    });
+                    let ranges = locked.0.iter().filter(|h| h.by == owner);
+                    prop_assert_eq!(ranges.count(), starts.count());
+                }
+            }
+        }
     }
 }

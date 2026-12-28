@@ -28,6 +28,8 @@ pub mod mem_gateway;
 pub mod metrics;
 pub mod ops;
 mod perspective;
+#[cfg(any(feature = "nfs", feature = "s3"))]
+mod places;
 pub mod pnfs_security_kernel;
 pub mod tenant_key_cache;
 // Only the file layer uses all of it.
@@ -108,7 +110,15 @@ pub mod nfs4_server;
 mod nfs4_acl;
 
 #[cfg(feature = "nfs")]
-pub mod nfs_lock;
+mod nfs_lock;
+
+/// RFC 9289: how a connection begins where there is TLS.
+#[cfg(feature = "nfs")]
+mod nfs_opening;
+
+/// What an `NFSv4` server remembers of its clients.
+#[cfg(feature = "nfs")]
+mod nfs4_state;
 
 #[cfg(feature = "nfs")]
 #[allow(

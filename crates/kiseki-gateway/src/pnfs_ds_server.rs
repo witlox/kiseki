@@ -27,6 +27,8 @@
 // noise. Same precedent as `nfs_ops.rs`.
 #![allow(clippy::doc_markdown)]
 
+use kiseki_common::ids::OrgId;
+use kiseki_common::rights::{Requester, Whose};
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
@@ -35,8 +37,8 @@ use rustls::ServerConfig;
 
 use crate::error::GatewayError;
 use crate::nfs4_server::{
-    nfs4_status, op, op_create_session, op_destroy_session, op_exchange_id_with_role, op_sequence,
-    ServerRole, SessionManager,
+    again, compound_answer, nfs4_status, op, op_create_session, op_destroy_session,
+    op_exchange_id_with_role, op_sequence, refused, Sequence, ServerRole, SessionManager,
 };
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::{GatewayOps, ReadRequest};
@@ -141,7 +143,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
-        let buf = match crate::nfs_xdr::read_rm_message_async(stream).await {
+        let buf = match crate::nfs_opening::read_call(stream).await {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => {
@@ -252,6 +254,7 @@ pub async fn serve_ds_listener<G: GatewayOps + Send + Sync + 'static>(
         }
     };
 
+    let tls = tls.map(|tls| Arc::new(crate::nfs_opening::Opening::new(&tls)));
     let sessions = Arc::new(SessionManager::new());
 
     loop {
@@ -277,17 +280,17 @@ pub async fn serve_ds_listener<G: GatewayOps + Send + Sync + 'static>(
         let tls = tls.clone();
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);
-            if let Some(tls_cfg) = tls {
-                let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
-                match acceptor.accept(stream).await {
-                    Ok(mut tls_stream) => {
+            if let Some(tls) = tls {
+                match tls.open(stream, peer, &|_, _| None).await {
+                    Ok(None) => {}
+                    Ok(Some(mut tls_stream)) => {
                         if let Err(e) = handle_ds_connection(&mut tls_stream, &ctx, &sessions).await
                         {
                             tracing::debug!(error = %e, peer = %peer, "DS-over-TLS connection ended");
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, peer = %peer, "DS TLS handshake failed");
+                        tracing::warn!(error = %e, peer = %peer, "DS: no TLS connection was made");
                     }
                 }
             } else {
@@ -317,12 +320,32 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
     let mut op_codes: Vec<u32> = Vec::new();
     let mut compound_status = nfs4_status::NFS4_OK;
     let mut state = DsCompoundState::default();
+    let mut in_turn = None;
 
     for _ in 0..num_ops {
         let Ok(op_code) = reader.read_u32() else {
             break;
         };
         op_codes.push(op_code);
+
+        if op_code == op::SEQUENCE {
+            // A session gives nothing here: each READ is judged by itself.
+            let place = (op_results.len(), num_ops);
+            let begun = op_sequence(reader, sessions, &nobody(), place);
+            match begun {
+                Ok(Sequence::New(turn, answer)) => {
+                    in_turn = Some(turn);
+                    op_results.push(answer);
+                    continue;
+                }
+                Ok(Sequence::Before(answer)) => return again(header, &answer),
+                Err(status) => {
+                    op_results.push(refused(op_code, status).1);
+                    compound_status = status;
+                    break;
+                }
+            }
+        }
 
         let (status, result) = process_ds_op(op_code, reader, ctx, sessions, &mut state).await;
         op_results.push(result);
@@ -333,16 +356,7 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
         }
     }
 
-    let mut w = XdrWriter::new();
-    encode_reply_accepted(&mut w, header.xid, 0);
-    w.write_u32(compound_status);
-    w.write_opaque(&[]); // tag
-    w.write_u32(u32::try_from(op_results.len()).unwrap_or(0));
-
-    let mut buf = w.into_bytes();
-    for result in &op_results {
-        buf.extend_from_slice(result);
-    }
+    let buf = compound_answer(header, compound_status, &op_results, in_turn);
 
     // One log line per DS-side compound. Mirrors the MDS dispatcher
     // (`nfs4_server::dispatch_compound`) so a unified trace can be
@@ -365,6 +379,16 @@ pub async fn dispatch_ds_compound<G: GatewayOps + Send + Sync + 'static>(
     buf
 }
 
+/// Whose the clients and sessions here are.
+fn nobody() -> Whose {
+    asked_by(OrgId(uuid::Uuid::nil())).whose()
+}
+
+/// Who asks: a data server knows nobody yet (ADR-059 step 8).
+fn asked_by(tenant: OrgId) -> Requester {
+    Requester::unidentified(tenant)
+}
+
 async fn process_ds_op<G: GatewayOps + Send + Sync + 'static>(
     op_code: u32,
     reader: &mut XdrReader<'_>,
@@ -378,13 +402,15 @@ async fn process_ds_op<G: GatewayOps + Send + Sync + 'static>(
         w.write_u32(nfs4_status::NFS4ERR_NOTSUPP);
         return (nfs4_status::NFS4ERR_NOTSUPP, w.into_bytes());
     }
+    let whose = nobody();
     match op_code {
-        op::EXCHANGE_ID => op_exchange_id_with_role(reader, sessions, ServerRole::Ds).await,
-        op::CREATE_SESSION => op_create_session(reader, sessions).await,
-        op::DESTROY_SESSION => op_destroy_session(reader, sessions).await,
-        op::DESTROY_CLIENTID => crate::nfs4_server::op_destroy_clientid(reader).await,
+        op::EXCHANGE_ID => op_exchange_id_with_role(reader, sessions, &whose, ServerRole::Ds).await,
+        op::CREATE_SESSION => op_create_session(reader, sessions, &whose).await,
+        op::DESTROY_SESSION => op_destroy_session(reader, sessions, &whose).await,
+        op::DESTROY_CLIENTID => {
+            crate::nfs4_server::op_destroy_clientid(reader, sessions, &whose).await
+        }
         op::RECLAIM_COMPLETE => crate::nfs4_server::op_reclaim_complete(reader).await,
-        op::SEQUENCE => op_sequence(reader, sessions).await,
         op::PUTFH => op_putfh_ds(reader, ctx, state).await,
         op::READ => op_read_ds(reader, ctx, state).await,
         op::GETATTR => op_getattr_ds(reader, ctx, state).await,
@@ -539,7 +565,7 @@ async fn op_read_ds<G: GatewayOps + Send + Sync + 'static>(
         // The handle says what it is for, not who may (ADR-059 D6). Its tenant is
         // the listener's, which takes no other one's certificate. The connection
         // will say who asks once NFS can show an identity (D3).
-        let who = kiseki_common::rights::Requester::unidentified(fh.tenant_id);
+        let who = asked_by(fh.tenant_id);
         let name = ctx.gateway.current_name(&who, fh.namespace_id, id, posix);
         if name.await?.is_none() {
             return Err(GatewayError::NotFound("replaced or removed".into()));
@@ -959,6 +985,51 @@ mod tests {
         // Suppress unused-mut warning since this test mutates state for
         // construction only.
         let _ = state.current_fh.take();
+    }
+
+    /// A client that had no answer hears it again if it wanted that, or that it has to ask
+    /// anew.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_is_done_once() {
+        let (ctx, key) = make_ctx();
+        let sessions = SessionManager::new();
+        let (client, _) = sessions.client(&nobody(), b"client", [1; 8]).unwrap();
+        let session = sessions.create_session(&nobody(), client, 1).unwrap();
+        let header = [7, 0, 2, 100_003, 4, 1, 0, 0, 0, 0].map(u32::to_be_bytes);
+        let header = RpcCallHeader::decode(&mut XdrReader::new(&header.concat())).unwrap();
+        let read = async |number: u32, keep: bool| {
+            let mut w = XdrWriter::new();
+            for word in [0, 1, 3, op::SEQUENCE] {
+                w.write_u32(word);
+            }
+            w.write_opaque_fixed(&session);
+            for word in [number, 0, 0, u32::from(keep), op::PUTFH] {
+                w.write_u32(word);
+            }
+            w.write_opaque(&issue_fh(&key, 5_000, 0).encode());
+            w.write_u32(op::READ);
+            w.write_opaque_fixed(&[0; 16]);
+            w.write_u64(0);
+            w.write_u32(4096);
+            let asked = w.into_bytes();
+            let mut reader = XdrReader::new(&asked);
+            let answer = dispatch_ds_compound(&header, &mut reader, &ctx, &sessions).await;
+            let status = u32::from_be_bytes(answer[24..28].try_into().unwrap());
+            (status, ctx.gateway.reads.load(Ordering::SeqCst))
+        };
+        // An answer as long as this one is not kept.
+        for (number, keep) in [(1, false), (2, true)] {
+            let (status, reads) = read(number, keep).await;
+            assert_eq!((status, reads), (nfs4_status::NFS4_OK, u64::from(number)));
+            let (status, reads) = read(number, keep).await;
+            let uncached = nfs4_status::NFS4ERR_RETRY_UNCACHED_REP;
+            assert_eq!((status, reads), (uncached, u64::from(number)));
+        }
+        let (status, _) = read(9, false).await;
+        assert_eq!(status, nfs4_status::NFS4ERR_SEQ_MISORDERED);
+        sessions.destroy_session(&nobody(), &session);
+        let (status, reads) = read(3, false).await;
+        assert_eq!((status, reads), (nfs4_status::NFS4ERR_BADSESSION, 2));
     }
 
     #[tokio::test(flavor = "multi_thread")]

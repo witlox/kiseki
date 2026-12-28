@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..b009e8ae 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -290,7 +290,7 @@ impl SessionManager {
+             }
+         }
+         match starts {
+-            Starts { new: Some(new), .. } => state.forget(new),
++            Starts { new: Some(new), .. } => drop(new),
+             // It takes the place of the one before.
+             Starts {
+                 confirmed: Some(_), ..

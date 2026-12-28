@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..59c2118c 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -648,7 +648,7 @@ impl SessionManager {
+         let file = state.owners.get(&by).filter(|o| o.client == client);
+         let file = file.map(|owner| owner.file);
+         let locked = file.and_then(|file| state.locked_by(client, file));
+-        if ours || locked.is_some_and(|locked| locked.has(by)) {
++        if ours || locked.is_some_and(|locked| locked.has(by) && client == 0) {
+             return Err(nfs4_status::NFS4ERR_LOCKS_HELD);
+         }
+         file.ok_or(nfs4_status::NFS4ERR_BAD_STATEID)?;

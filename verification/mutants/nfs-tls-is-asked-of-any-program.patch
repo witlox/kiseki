@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index 22c6c500..8df0981d 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -143,7 +143,7 @@ fn next(message: &[u8], clear: InTheClear<'_>) -> io::Result<Next> {
+     let (header, flavor) = RpcCallHeader::decode_with_flavor(&mut XdrReader::new(message))?;
+     let known = [NFS_PROGRAM, MOUNT3_PROGRAM].contains(&header.program);
+     Ok(match (flavor, header.procedure) {
+-        (AUTH_TLS, 0) if known => {
++        (AUTH_TLS, 0) => {
+             let mut w = XdrWriter::new();
+             // The xid, REPLY, MSG_ACCEPTED, a verifier of AUTH_NONE that says it, SUCCESS.
+             for word in [header.xid, 1, 0, 0] {

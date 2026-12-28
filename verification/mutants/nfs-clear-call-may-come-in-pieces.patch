@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index 22c6c500..ceeba71b 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -130,7 +130,7 @@ async fn clear_call(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+     };
+     let head = u32::from_be_bytes(head);
+     let length = usize::try_from(head & 0x7FFF_FFFF).unwrap_or(usize::MAX);
+-    if head & 0x8000_0000 == 0 || length > MAX_CLEAR {
++    if length > MAX_CLEAR {
+         let why = "a call in the clear is too long";
+         return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+     }

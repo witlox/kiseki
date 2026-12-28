@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..5a046d54 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -396,7 +396,7 @@ impl SessionManager {
+         if number != next && (number != there.last || there.last == 0) {
+             return Err(nfs4_status::NFS4ERR_SEQ_MISORDERED);
+         }
+-        if there.busy {
++        if there.busy && slot > 9 {
+             // The one before is still being done, also if its connection is gone: nothing
+             // is done after it that the client means to come after it.
+             return Err(nfs4_status::NFS4ERR_DELAY);

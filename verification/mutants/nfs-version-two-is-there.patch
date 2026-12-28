@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index 22c6c500..6d6a0619 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -169,7 +169,7 @@ fn null(header: &RpcCallHeader) -> Vec<u8> {
+         _ => (3, 3),
+     };
+     let mut w = XdrWriter::new();
+-    if (low..=high).contains(&header.version) {
++    if header.version > 0 {
+         encode_reply_accepted(&mut w, header.xid, 0);
+     } else {
+         encode_reply_accepted(&mut w, header.xid, 2); // PROG_MISMATCH

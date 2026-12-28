@@ -6,9 +6,7 @@
 //! time, and how many are looked at together, for each address and for each tenant.
 
 use std::collections::HashMap;
-use std::hash::Hash;
-use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -16,8 +14,9 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use kiseki_common::ids::OrgId;
 use kiseki_control::idp::session::LIFE_S;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+pub(crate) use crate::places::Source;
+use crate::places::{Places, OF_AN_ADDRESS};
 use crate::s3_auth::parameters;
 use crate::s3_identity::{AccessKeys, GivenKey, NotGiven, PeerTenant};
 use crate::s3_list::iso_time;
@@ -27,59 +26,8 @@ use crate::s3_server::xml_text;
 const MAX_BODY: usize = 16 * 1024;
 const BODY_WAIT: Duration = Duration::from_secs(5);
 
-/// How many requests of one address, and for one tenant, are looked at together. Many jobs
-/// of a tenant may start at once behind one address: the others wait.
-const OF_AN_ADDRESS: usize = 64;
+/// How many requests for one tenant are looked at together, beside those of one address.
 const OF_A_TENANT: usize = 256;
-const PLACE_WAIT: Duration = Duration::from_secs(5);
-
-/// How many addresses or tenants without a request may be remembered.
-const MAX_IDLE: usize = 1024;
-
-/// Where a connection is from. The TLS listener puts it in every request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Source(IpAddr);
-
-impl Source {
-    pub(crate) fn of(address: IpAddr) -> Self {
-        Self(match address.to_canonical() {
-            // Whoever has one address of such a network has them all.
-            IpAddr::V6(v6) => {
-                let network = u128::from(v6) & (u128::MAX << 64);
-                Ipv6Addr::from(network).into()
-            }
-            v4 @ IpAddr::V4(_) => v4,
-        })
-    }
-}
-
-/// Places for requests, so many for each `K`.
-struct Places<K> {
-    each: usize,
-    of: Mutex<HashMap<K, Arc<Semaphore>>>,
-}
-
-impl<K: Eq + Hash> Places<K> {
-    fn new(each: usize) -> Self {
-        let of = Mutex::default();
-        Self { each, of }
-    }
-
-    /// A place of `whose`, for as long as the answer is kept; `None` if none becomes free.
-    async fn take(&self, whose: K) -> Option<OwnedSemaphorePermit> {
-        let places = {
-            let mut of = self.of.lock().unwrap_or_else(PoisonError::into_inner);
-            if of.len() >= MAX_IDLE {
-                // A place that is taken or waited for holds on to them.
-                of.retain(|_, places| Arc::strong_count(places) > 1);
-            }
-            let places = of.entry(whose);
-            Arc::clone(places.or_insert_with(|| Arc::new(Semaphore::new(self.each))))
-        };
-        let place = tokio::time::timeout(PLACE_WAIT, places.acquire_owned()).await;
-        place.ok()?.ok()
-    }
-}
 
 /// The exchange of one listener.
 pub(crate) struct Exchange {

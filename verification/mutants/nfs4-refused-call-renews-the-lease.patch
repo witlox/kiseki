@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..1ad77185 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -389,6 +389,7 @@ impl SessionManager {
+         let id = there.client;
+         let client = state.clients.get_mut(&id).filter(|c| c.whose == *whose);
+         let client = client.ok_or(nfs4_status::NFS4ERR_BADSESSION)?;
++        client.seen = Instant::now();
+         let slot = usize::try_from(slot).unwrap_or(usize::MAX);
+         let there = there.slots.get_mut(slot);
+         let there = there.ok_or(nfs4_status::NFS4ERR_BADSLOT)?;

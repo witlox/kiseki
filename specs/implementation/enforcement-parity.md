@@ -20492,3 +20492,85 @@ the cluster and fails with the lemma's mutant. **`I-Acc7` UNBUILT → WIRED: 25 
 - No real Linux client was used: its behaviour is read from the source of its master branch
   (2026-12-28). Other clients were not looked at.
 - That what waits for a mode is forgotten after 60 s has no test.
+
+### Step 8: identity over NFS by a certificate (design, 2026-12-28)
+
+Lemmas: `I-Acc1` to `I-Acc3`, `I-Acc5`, `I-Acc7`, which cannot be ENFORCED while NFS shows no identity.
+The design is the amendment for step 8 in ADR-059 D3: the client makes its own key and certificate, and a
+sealed note of the cluster in it (a pass) says whom the tenant's provider vouched for.
+
+*Gate 1 (adversary, of the design):* 0 Critical, 6 High, 7 Medium, 9 Low. None let anybody act as
+somebody else. The High ones were that Linux could not mount at all, that an ended pass made Linux
+try again without a pause or fail for good, that a client id of somebody else ended a mount, that
+locks have no file, that the machine and not the mount has the certificate, and that a data server
+needs its address in its own certificate. All are answered in the text.
+
+*Architect defaults (the owner may reverse any):* a pass lives one hour (15 min to 12 h, never longer
+than the token); one identity for each machine, unless a keyring is used (owed); an ended pass makes
+a mount wait and not fail; locks hold on one node (ADR-013); NFSv4 state belongs to issuer and subject.
+
+*Slices:* 8a the opening; 8b locks and the state of NFSv4; 8c the pass, its verb and its check; 8d the
+tool, the uid, the guide and a scenario on a cluster.
+
+*Owed from the design:* the keyring; one pass cannot be taken back alone (end all sessions of the
+provider); NLM for NFSv3; a cache of answers for NFSv3, so a removal or rename whose answer was lost is
+told "no such file" when it is sent again (NFSv4 has one since 8b).
+
+#### Step 8a: the opening
+
+The listeners took the first byte for a TLS handshake. Linux asks in the clear first (RFC 9289 §4.1),
+so no Linux client could mount a cluster with TLS. Found by reading, on 2026-12-28.
+Both listeners answer that now, and before the handshake nothing else but what `mount` asks.
+
+#### Step 8b: locks and the state of NFSv4
+
+A lock had no file: bytes 0 to 10 of one file locked them in every file, for everybody, until the server
+started again. Nothing could be unlocked, and a refused LOCK was answered without its body, which
+Linux cannot read. Sessions, opens and locks belong to a client now, and a client to whoever made it.
+The table of locks that the scenario of the feature file used was not the server's; the scenario sends
+the bytes of the wire now, and the unused table is gone.
+
+**Adversary review of 8a and 8b, 2026-12-28: 0 Critical, 2 High, 5 Medium, 7 Low.** No way was found to
+another identity's state. All High and Medium ones are fixed, and the Low ones:
+- *High.* A second OPEN of an open file made another state. Linux takes that for a server that lost the
+  first, asks for it by TEST_STATEID, which was not served, and drops its locks. It is one open now, whose
+  number grows; TEST_STATEID and OPEN_DOWNGRADE are served.
+- *High.* The names of clients and owners had no greatest length and are kept: 1024 bytes now.
+- *Medium.* An OPEN outside a session was kept for ever, and is refused. What somebody may hold has a
+  limit, and a client is forgotten without a look at everybody's. A LOCKU that was sent again could free a
+  later lock: the calls of a session have numbers now, and are done once. The guide said that
+  `xprtsec=tls` works; it cannot.
+
+Found while fixing: the server never said in OPEN's answer that locks are POSIX's. Linux then answers every
+`fcntl` lock with `ENOLCK` without asking. So until 2026-12-28 no program on Linux could lock over NFSv4.
+And it called every client confirmed, on which Linux throws its state away at the mount. Both by the source
+of Linux (`nfs4proc.c`, `nfs4state.c`), not by a mount.
+
+**Second review, of the fixes, 2026-12-28: 0 Critical, 2 High, 2 Medium, 6 Low.** All are fixed but for the
+two that are stated in ADR-059 (an answer too long to be kept, one budget for all without an identity):
+- *High.* Ranges were counted for each file and not for whoever locks them, and each lock looked at all of
+  them, so one client could stop a node by many ranges in many files. There is one budget for all
+  that an identity holds, and a greatest number of ranges in a file for each identity.
+- *High.* Names that never got a session filled the table of clients, so that no other machine of the
+  same identity, or without one, could mount.
+- *Medium.* The lease of a client could run out while its own call was being done, and its locks went to
+  somebody else. A call sent again after its answer was not kept was told that its number is wrong,
+  on which Linux gives the session up.
+- *Low, among others:* a session that was asked for twice was made twice; a silent client lost its locks to
+  a request that was then refused; a refused call renewed the lease.
+
+*Evidence.* 75 mutants of 8b are killed. Five survived at first: that the lease begins anew with a session,
+that a long answer is not kept, that a name alone is not renewed, that an ended session is not given
+again (each has a test now), and one with nothing left to change, which is removed. The worst cases,
+measured in release mode with the real limits: a lock beside 16384 ranges 23 µs, the CLOSE of a file with
+16000 owners 8 ms, forgetting a client with 2 million open files 1.5 s, after which the budget was halved.
+Four patches of older mutants no longer fitted; they were made anew, and are killed again.
+Five scenarios failed first, because this project's own NFSv4 client left out four bytes of `change_info4` in
+OPEN's answer and read what follows as something else. Nobody noticed while that was always 0. It reads
+the answer to its end now, with a test of its own (`remote_nfs4.rs`).
+
+*Owed.*
+- An OPEN with GUARDED that hits the limit has created the file.
+- `CLEAR_WAIT` and `HANDSHAKE_WAIT` have no test.
+- That a call is sent again while it is done, or on another connection, has only a test of the slot.
+- Operations of NFSv4 without a session are still taken.

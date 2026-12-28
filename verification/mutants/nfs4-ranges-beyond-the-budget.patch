@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..fd763007 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -785,7 +785,7 @@ impl State {
+     fn may_lock_one_more(&mut self, client: u64, file: CompositionId, new: usize) -> bool {
+         let ranges = self.locked_by(client, file).map_or(0, Locked::len);
+         let held = self.theirs(client).map_or(usize::MAX, |theirs| theirs.held);
+-        let may = ranges < MAX_RANGES && held.saturating_add(new) < MAX_HELD;
++        let may = ranges < MAX_RANGES && held.saturating_add(new) < usize::MAX;
+         if !may {
+             tracing::warn!(ranges, held, "NFS: somebody has too many locks");
+         }

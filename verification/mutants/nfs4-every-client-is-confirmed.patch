@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..e6f619f7 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -815,7 +815,7 @@ pub(crate) async fn op_exchange_id_with_role(
+     w.write_u32(nfs4_status::NFS4_OK);
+     w.write_u64(client_id); // clientid
+     w.write_u32(confirmed.unwrap_or(1)); // sequenceid
+-    let confirmed = if confirmed.is_some() {
++    let confirmed = if confirmed.is_some() || client_id > 0 {
+         EXCHGID4_FLAG_CONFIRMED_R
+     } else {
+         0

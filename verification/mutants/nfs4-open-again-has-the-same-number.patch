@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..76495506 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -477,7 +477,6 @@ impl SessionManager {
+         if let Some(id) = state.opened.get(&key).copied() {
+             let open = state.opens.get_mut(&id);
+             let open = open.ok_or(nfs4_status::NFS4ERR_SERVERFAULT)?;
+-            open.changes = after(open.changes);
+             return Ok(StateId::of(id, open.changes));
+         }
+         if !state.holds_more(client, weight(owner.len())) {

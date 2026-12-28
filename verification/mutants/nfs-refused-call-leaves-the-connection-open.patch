@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index 22c6c500..358bcb82 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -113,8 +113,7 @@ async fn before_tls(stream: &mut TcpStream, clear: InTheClear<'_>) -> io::Result
+             }
+             Next::End(answer) => {
+                 write_rm_message_async(stream, &answer).await?;
+-                stream.shutdown().await?;
+-                return Ok(false);
++
+             }
+         }
+     }

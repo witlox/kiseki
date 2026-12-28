@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..635d4c80 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -693,7 +693,7 @@ impl State {
+     /// a session, or else the one that has been silent for longest.
+     fn room_for_one_more(&mut self, whose: &Whose, now: Instant) -> Result<(), u32> {
+         let theirs = self.of.get(whose).map(|theirs| &theirs.clients);
+-        let Some(theirs) = theirs.filter(|theirs| theirs.len() >= MAX_CLIENTS) else {
++        let Some(theirs) = theirs.filter(|theirs| theirs.len() >= usize::MAX) else {
+             return Ok(());
+         };
+         let there = theirs

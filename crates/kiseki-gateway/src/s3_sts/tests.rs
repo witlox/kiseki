@@ -1,4 +1,6 @@
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Mutex;
 
 use axum::http::Request;
 use axum::Router;
@@ -330,27 +332,4 @@ async fn a_tenant_has_so_many_places() {
     }
     assert_eq!(slow.join_next().await.unwrap().unwrap(), 503);
     assert_eq!(keys.at_once.load(SeqCst), OF_A_TENANT);
-}
-
-#[tokio::test]
-async fn places_that_nobody_holds_are_forgotten() {
-    let places = Places::new(1);
-    let held = places.take(0).await.unwrap();
-    for n in 1..5000 {
-        assert!(places.take(n).await.is_some());
-        assert!(places.of.lock().unwrap().len() <= MAX_IDLE);
-    }
-    let kept = Arc::clone(&places.of.lock().unwrap()[&0]);
-    assert_eq!(kept.available_permits(), 0);
-    drop(held);
-}
-
-#[test]
-fn a_network_is_one_address() {
-    let of = |text: &str| Source::of(text.parse().unwrap());
-    assert_eq!(of("2001:db8::1"), of("2001:db8::ffff:0:1"));
-    assert_ne!(of("2001:db8::1"), of("2001:db8:0:1::1"));
-    assert_ne!(of("10.0.0.1"), of("10.0.0.2"));
-    assert_eq!(of("::ffff:10.0.0.1"), of("10.0.0.1"));
-    assert_ne!(of("::ffff:10.0.0.1"), of("::ffff:10.0.0.2"));
 }

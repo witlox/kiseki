@@ -108,7 +108,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
-        let msg = match crate::nfs_xdr::read_rm_message_async(&mut stream).await {
+        let msg = match crate::nfs_opening::read_call(&mut stream).await {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),

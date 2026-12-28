@@ -253,6 +253,12 @@ impl RpcCallHeader {
     /// Enforces the 400-byte `opaque_auth.body` cap on both the
     /// credential and verifier (§8.2).
     pub fn decode(r: &mut XdrReader<'_>) -> io::Result<Self> {
+        Self::decode_with_flavor(r).map(|(header, _)| header)
+    }
+
+    /// The same, and the flavor of the credential. What a credential says of who the
+    /// client is stays unread: it proves nothing (ADR-059 D3).
+    pub(crate) fn decode_with_flavor(r: &mut XdrReader<'_>) -> io::Result<(Self, u32)> {
         let xid = r.read_u32()?;
         let msg_type = r.read_u32()?;
         if msg_type != 0 {
@@ -274,16 +280,28 @@ impl RpcCallHeader {
 
         // Credential + verifier — typed parse enforces the §8.2
         // 400-byte body cap.
-        let _cred = OpaqueAuth::decode(r)?;
+        let flavor = OpaqueAuth::decode(r)?.flavor;
         let _verf = OpaqueAuth::decode(r)?;
 
-        Ok(Self {
+        let header = Self {
             xid,
             program,
             version,
             procedure,
-        })
+        };
+        Ok((header, flavor))
     }
+}
+
+/// The answer to a call whose credential does not do: `why` is an `auth_stat` of RFC 5531.
+pub(crate) fn auth_error(xid: u32, why: u32) -> Vec<u8> {
+    let mut w = XdrWriter::new();
+    w.write_u32(xid);
+    // REPLY, MSG_DENIED, AUTH_ERROR
+    for word in [1, 1, 1, why] {
+        w.write_u32(word);
+    }
+    w.into_bytes()
 }
 
 /// Encode an ONC RPC accepted reply header.

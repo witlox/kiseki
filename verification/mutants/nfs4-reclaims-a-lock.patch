@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+index 2fac2736..5d5b33eb 100644
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2557,7 +2557,7 @@ async fn op_lock<G: GatewayOps>(
+     let Some(range) = asked.range else {
+         return no(nfs4_status::NFS4ERR_INVAL);
+     };
+-    if asked.reclaim {
++    if asked.reclaim && asked.write && false {
+         return no(nfs4_status::NFS4ERR_NO_GRACE);
+     }
+     // A lock says that somebody reads or writes the file.

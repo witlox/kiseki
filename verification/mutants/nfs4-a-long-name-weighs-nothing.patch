@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..ddaab742 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -39,7 +39,7 @@ pub(crate) const MAX_KEPT: usize = if cfg!(test) { 512 } else { 4 * 1024 };
+ /// What an open, an owner of locks or an answer weighs, by the name or the bytes in it. A
+ /// locked range weighs one.
+ const fn weight(bytes: usize) -> usize {
+-    1 + bytes / 128
++    1 + bytes / 1_000_000
+ }
+ 
+ /// Stateid — identifies an open file or lock state.

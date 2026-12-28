@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..c5be2f3f 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -550,7 +550,7 @@ impl SessionManager {
+             Locker::Lock(id) => Some(state.owner(client, file, id).ok_or_else(unknown)?),
+             Locker::Open { open, owner } => {
+                 let there = state.opens.get(&open.other());
+-                let there = there.filter(|o| o.client == client && o.file == *handle);
++                let there = there.filter(|o| o.file == *handle);
+                 there.ok_or_else(unknown)?;
+                 state.owner_called(client, file, owner)
+             }

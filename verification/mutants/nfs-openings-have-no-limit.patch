@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_opening.rs b/crates/kiseki-gateway/src/nfs_opening.rs
+index 22c6c500..6a851993 100644
+--- a/crates/kiseki-gateway/src/nfs_opening.rs
++++ b/crates/kiseki-gateway/src/nfs_opening.rs
+@@ -66,7 +66,7 @@ impl Opening {
+         tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+         Self {
+             acceptor: TlsAcceptor::from(Arc::new(tls)),
+-            places: Places::new(OF_AN_ADDRESS),
++            places: Places::new(OF_AN_ADDRESS * 9),
+         }
+     }
+ 

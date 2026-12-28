@@ -106,6 +106,8 @@ pub struct KisekiWorld {
 
     // --- Shared test state (used across step files) ---
     pub last_error: Option<String>,
+    /// The file that a scenario locks over `NFSv4`.
+    pub nfs4_file: Option<kiseki_gateway::nfs_ops::FileHandle>,
     pub last_read_data: Option<Vec<u8>>,
     pub last_epoch: Option<u64>,
     pub last_sequence: Option<SequenceNumber>,
@@ -189,6 +191,7 @@ impl KisekiWorld {
             s3_keys: Default::default(),
             people: Default::default(),
             last_error: None,
+            nfs4_file: None,
             last_read_data: None,
             last_epoch: None,
             last_sequence: None,

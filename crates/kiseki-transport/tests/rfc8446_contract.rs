@@ -268,10 +268,10 @@ fn s4_2_7_signature_algorithms_includes_ecdsa() {
 // ===========================================================================
 
 #[test]
-fn alpn_nfs_server_config_has_no_alpn() {
-    // RFC 9289 §3.2: NFS-over-TLS does NOT negotiate any application
-    // protocol via ALPN. The kiseki ServerConfig used for NFS MUST
-    // therefore have an empty `alpn_protocols` vector.
+fn alpn_shared_server_config_has_no_alpn() {
+    // The configuration is shared by several protocols, so it names none. The NFS
+    // listeners add RFC 9289 §5's "sunrpc" to their own copy
+    // (`kiseki-gateway::nfs_opening`).
     //
     // We assert the contract on a REAL ServerConfig built by
     // `TlsConfig::server_config`. If a future refactor accidentally
@@ -289,7 +289,7 @@ fn alpn_nfs_server_config_has_no_alpn() {
             .expect("server config");
     assert!(
         server_config.alpn_protocols.is_empty(),
-        "RFC 9289 §3.2: NFS ServerConfig MUST have empty alpn_protocols; \
+        "the shared ServerConfig MUST have empty alpn_protocols; \
          got {:?}",
         server_config.alpn_protocols
     );

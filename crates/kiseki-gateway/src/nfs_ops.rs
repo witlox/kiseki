@@ -21,7 +21,6 @@ use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, N
 use crate::nfs4_acl::{self, Ace};
 use crate::nfs4_server::SessionManager;
 use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
-use crate::nfs_lock::LockManager;
 use crate::ops::{
     Directory, FileList, FileNow, FileRef, GatewayOps, NewRights, NextVersion, ReadSurface,
     RightsChange, Sends, Tells, Wants, FIND_TRIES,
@@ -229,7 +228,6 @@ pub struct NfsShared<G: GatewayOps> {
     /// Files made by an exclusive create of NFSv3, which has no room for a mode. The client
     /// sends it next, and it is no `chmod`.
     made_bare: Mutex<AllMadeBare>,
-    pub locks: LockManager,
     /// NFSv4 session/state tracker (OPEN, CLOSE, lock stateids).
     pub sessions: Arc<SessionManager>,
     /// Legacy in-memory layout manager (Phase 14). Kept until fully
@@ -442,7 +440,6 @@ impl<G: GatewayOps> NfsContext<G> {
             unanswered: Mutex::default(),
             stored_since: Mutex::default(),
             made_bare: Mutex::default(),
-            locks: LockManager::default(),
             sessions: Arc::new(SessionManager::new()),
             layouts: Mutex::new(crate::pnfs::LayoutManager::new(storage_nodes)),
             mds_layout_manager,
@@ -632,6 +629,11 @@ impl<G: GatewayOps> NfsContext<G> {
             }
             None => Err(GatewayError::ProtocolError("stale file handle".into())),
         }
+    }
+
+    /// Whose the state is that this requester makes.
+    pub(crate) fn whose(&self) -> Whose {
+        self.who.whose()
     }
 
     /// Whether whoever asks may lock the file, to write to it or to read it.

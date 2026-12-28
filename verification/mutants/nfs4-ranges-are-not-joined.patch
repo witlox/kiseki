@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_lock.rs b/crates/kiseki-gateway/src/nfs_lock.rs
+index 610ebe6a..1fb34393 100644
+--- a/crates/kiseki-gateway/src/nfs_lock.rs
++++ b/crates/kiseki-gateway/src/nfs_lock.rs
+@@ -99,7 +99,7 @@ impl<O: Copy + Eq> Locked<O> {
+         self.0.retain(|held| {
+             let touch = held.range.last.checked_add(1) == Some(range.first)
+                 || range.last.checked_add(1) == Some(held.range.first);
+-            let one = held.by == by && held.write == write && touch;
++            let one = held.by == by && held.write == write && touch && false;
+             if one {
+                 range.first = range.first.min(held.range.first);
+                 range.last = range.last.max(held.range.last);

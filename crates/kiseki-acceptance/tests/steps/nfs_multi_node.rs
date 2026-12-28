@@ -272,7 +272,7 @@ async fn when_layoutget_against_node1(w: &mut KisekiWorld) {
     body.write_u32(1); // 1 op
     body.write_u32(op::EXCHANGE_ID);
     body.write_opaque_fixed(&[0u8; 8]); // verifier
-    body.write_opaque(b"pnfs-bdd"); // owner
+    body.write_opaque(format!("pnfs-bdd-{}", uuid::Uuid::new_v4()).as_bytes()); // owner
     body.write_u32(0); // flags
     body.write_u32(0); // SP4_NONE
     body.write_u32(0); // impl_id count
@@ -305,7 +305,7 @@ async fn when_layoutget_against_node1(w: &mut KisekiWorld) {
     // SEQUENCE
     body.write_u32(op::SEQUENCE);
     body.write_opaque_fixed(&session_id);
-    body.write_u32(2); // sequence_id (incremented from CREATE_SESSION)
+    body.write_u32(1); // the first call in this slot
     body.write_u32(0); // slot_id
     body.write_u32(0); // highest_slot_id
     body.write_u32(0); // sa_cachethis
@@ -449,7 +449,7 @@ async fn when_layoutget_against_node1(w: &mut KisekiWorld) {
     // sensitive). The aggregated uaddrs go on the world for the
     // Then step's assertion.
     let mut uaddrs: Vec<String> = Vec::new();
-    let mut seq = 3;
+    let mut seq = 2;
     let mut seen: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
     for did in &device_ids {
         let did = *did;
@@ -725,7 +725,7 @@ async fn try_ds_read(addr: std::net::SocketAddr, fh: &[u8]) -> Result<Vec<u8>, S
     body.write_u32(1); // 1 op
     body.write_u32(op::EXCHANGE_ID);
     body.write_opaque_fixed(&[0u8; 8]);
-    body.write_opaque(b"pnfs-ds-bdd");
+    body.write_opaque(format!("pnfs-ds-bdd-{}", uuid::Uuid::new_v4()).as_bytes());
     body.write_u32(0);
     body.write_u32(0);
     body.write_u32(0);
@@ -776,7 +776,7 @@ async fn try_ds_read(addr: std::net::SocketAddr, fh: &[u8]) -> Result<Vec<u8>, S
     // COMPOUND a few times to absorb transient hydrator/fabric
     // timing on this DS specifically — the outer loop in
     // `when_ds_read` cycles to a different DS if all retries fail.
-    let mut sequence_id: u32 = 2;
+    let mut sequence_id: u32 = 1;
     let inner_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         let mut body = XdrWriter::new();

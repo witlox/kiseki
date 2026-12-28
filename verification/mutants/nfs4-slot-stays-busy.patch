@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_state.rs b/crates/kiseki-gateway/src/nfs4_state.rs
+index 18d84c61..765b47a9 100644
+--- a/crates/kiseki-gateway/src/nfs4_state.rs
++++ b/crates/kiseki-gateway/src/nfs4_state.rs
+@@ -163,7 +163,7 @@ impl Drop for Turn<'_> {
+         let mut state = self.of.state();
+         // It may have ended its own session.
+         if let Some(slot) = state.slot(self) {
+-            slot.busy = false;
++            slot.busy = true;
+         }
+         if let Some(client) = state.clients.get_mut(&self.client) {
+             client.calls -= 1;
