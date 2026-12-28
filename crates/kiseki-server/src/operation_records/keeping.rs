@@ -1,0 +1,187 @@
+//! When records leave the audit log, as admins say (`I-A8`): asked of the group's leader.
+
+use kiseki_audit::operations::group::{Ask, Link, Reply};
+use kiseki_audit::operations::ledger::{Answer, Change, HeldBy, LimitsOf};
+use kiseki_audit::operations::limits::SetLimits;
+use kiseki_audit::operations::ship::NotTaken;
+use kiseki_common::ids::OrgId;
+use kiseki_control::operation_records::{RecordHolder, RecordLimits, RecordsKeeper};
+use kiseki_proto::v1 as pb;
+use tonic::Status;
+
+/// Over the audit group at the end of this way.
+pub struct Keeping<L>(pub L);
+
+#[allow(clippy::needless_pass_by_value)]
+fn unavailable(why: NotTaken) -> Status {
+    Status::unavailable(why.to_string())
+}
+
+fn mixed_up() -> Status {
+    Status::unavailable("the audit group answered another question")
+}
+
+#[tonic::async_trait]
+impl<L: Link> RecordsKeeper for Keeping<L> {
+    async fn limits(&self) -> Result<Vec<RecordLimits>, Status> {
+        let reply = self.0.ask(Ask::Limits).await.map_err(unavailable)?;
+        let Reply::Limits(all) = reply else {
+            return Err(mixed_up());
+        };
+        let limits = all.into_iter().map(|(of, now)| RecordLimits {
+            node: match of {
+                LimitsOf::Cluster => None,
+                LimitsOf::Node(node) => Some(node),
+            },
+            kept_ms: now.kept_ms,
+            share_ppm: now.share_ppm,
+        });
+        Ok(limits.collect())
+    }
+
+    async fn set_limits(&self, to: RecordLimits) -> Result<(), Status> {
+        let limits = SetLimits {
+            kept_ms: to.kept_ms,
+            share_ppm: to.share_ppm,
+        };
+        if !limits.are_admitted() {
+            return Err(Status::invalid_argument(
+                "records are kept for a day at least, and take between 0.1% and 10% of a node",
+            ));
+        }
+        let node = to.node.map_or(0, |node| node.0);
+        let change = Change::Limits {
+            of: to.node.map_or(LimitsOf::Cluster, LimitsOf::Node),
+            // The leader says when.
+            at_ms: 0,
+            to: limits,
+        };
+        let unknown = format!("the audit log has heard of no node {node}");
+        let set = self.change(change).await?;
+        set.then_some(()).ok_or(Status::not_found(unknown))
+    }
+
+    async fn held(&self, tenant: OrgId) -> Result<pb::RecordHold, Status> {
+        let reply = self.0.ask(Ask::Held(tenant)).await.map_err(unavailable)?;
+        let Reply::Held(held) = reply else {
+            return Err(mixed_up());
+        };
+        Ok(pb::RecordHold {
+            by_tenant_ms: held.by_tenant_ms,
+            by_cluster_ms: held.by_cluster_ms,
+            from_ms: held.from_ms,
+        })
+    }
+
+    async fn hold(&self, tenant: OrgId, by: RecordHolder, on: bool) -> Result<(), Status> {
+        let by = match by {
+            RecordHolder::Tenant => HeldBy::Tenant,
+            RecordHolder::Cluster => HeldBy::Cluster,
+        };
+        let since_ms = on.then_some(0);
+        let hold = Change::Hold {
+            tenant,
+            by,
+            since_ms,
+        };
+        self.change(hold).await?.then_some(()).ok_or_else(mixed_up)
+    }
+}
+
+impl<L: Link> Keeping<L> {
+    /// Whether the group did it.
+    async fn change(&self, change: Change) -> Result<bool, Status> {
+        let reply = self.0.ask(Ask::Change(change)).await;
+        match reply.map_err(|why| {
+            Status::unavailable(format!("{why}; it may have taken effect all the same"))
+        })? {
+            Reply::Change(Answer::Done) => Ok(true),
+            Reply::Change(Answer::NotNow) => Ok(false),
+            _ => Err(mixed_up()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use kiseki_audit::operations::ledger::{Ledger, Room};
+    use kiseki_common::ids::NodeId;
+    use tonic::Code;
+    use uuid::Uuid;
+
+    use super::*;
+
+    /// The ledger alone.
+    #[derive(Default)]
+    struct Group(Mutex<Ledger>);
+
+    impl Link for Group {
+        async fn ask(&self, ask: Ask) -> Result<Reply, NotTaken> {
+            let mut ledger = self.0.lock().unwrap();
+            match ask {
+                Ask::Change(change) => Ok(Reply::Change(ledger.apply(&change))),
+                Ask::Limits => Ok(Reply::Limits(ledger.limits())),
+                Ask::Held(tenant) => Ok(Reply::Held(ledger.held(tenant))),
+                other => Err(NotTaken(format!("{other:?}"))),
+            }
+        }
+    }
+
+    const DAY: u64 = 86_400_000;
+
+    #[tokio::test]
+    async fn what_an_admin_sets_is_what_the_group_goes_by() {
+        let keeping = Keeping(Group::default());
+        let room = Change::Room {
+            node: NodeId(3),
+            at_ms: 0,
+            room: Room::default(),
+        };
+        keeping.0.ask(Ask::Change(room)).await.unwrap();
+        let of = |node: Option<u64>, days: u64, share_ppm| RecordLimits {
+            node: node.map(NodeId),
+            kept_ms: Some(days * DAY),
+            share_ppm: Some(share_ppm),
+        };
+        let own = RecordLimits {
+            share_ppm: None,
+            ..of(Some(3), 90, 0)
+        };
+        keeping.set_limits(own).await.unwrap();
+        keeping.set_limits(of(None, 60, 20_000)).await.unwrap();
+        let all = keeping.limits().await.unwrap();
+        assert_eq!(all, [of(None, 60, 20_000), of(Some(3), 90, 20_000)]);
+        let unknown = keeping.set_limits(of(Some(4), 90, 20_000)).await;
+        assert_eq!(unknown.unwrap_err().code(), Code::NotFound);
+        for wrong in [
+            of(None, 0, 10_000),
+            of(None, 30, 999),
+            of(None, 30, 100_001),
+        ] {
+            let refused = keeping.set_limits(wrong).await.unwrap_err();
+            assert_eq!(refused.code(), Code::InvalidArgument);
+        }
+        assert_eq!(keeping.limits().await.unwrap(), all);
+    }
+
+    #[tokio::test]
+    async fn a_hold_is_of_whoever_set_it() {
+        let keeping = Keeping(Group::default());
+        let tenant = OrgId(Uuid::from_u128(1));
+        let holders = || async {
+            let held = keeping.held(tenant).await.unwrap();
+            (held.by_tenant_ms.is_some(), held.by_cluster_ms.is_some())
+        };
+        for (by, on, now) in [
+            (RecordHolder::Tenant, true, (true, false)),
+            (RecordHolder::Cluster, false, (true, false)),
+            (RecordHolder::Cluster, true, (true, true)),
+            (RecordHolder::Tenant, false, (false, true)),
+        ] {
+            keeping.hold(tenant, by, on).await.unwrap();
+            assert_eq!(holders().await, now);
+        }
+    }
+}

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -67,7 +67,7 @@
+ impl Fits {
+     fn set(&mut self, at_ms: u64, room: Room) {
+         let all = u128::from(room.capacity) * 100;
+-        let fits = all.checked_div(u128::from(room.stored_percent));
++        let fits = all.checked_div(u128::from(room.stored_percent.min(100)));
+         let fits = fits.filter(|_| room.capacity > 0);
+         let fits = fits.and_then(|fits| u64::try_from(fits).ok());
+         self.0.set(at_ms, fits.unwrap_or(u64::MAX));

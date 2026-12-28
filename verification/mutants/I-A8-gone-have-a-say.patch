@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -168,7 +168,7 @@
+     /// as there are not two: nobody can tell then whether the one is right.
+     fn reached_ms(&self) -> Option<u64> {
+         let there = self.nodes.values();
+-        let there = there.filter(|node| !node.gone && node.last.is_some());
++        let there = there.filter(|node| node.last.is_some());
+         let mut reached: Vec<_> = there.map(|node| node.complete_to_ms).collect();
+         reached.sort_unstable_by(|a, b| b.cmp(a));
+         let most = reached.get(reached.len() / 2).copied();

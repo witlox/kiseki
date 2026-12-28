@@ -6,7 +6,8 @@ use kiseki_common::ids::{CompositionId, NodeId, OrgId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::ledger::{Answer, Change, Told};
+use super::ledger::{Answer, Change, Held, LimitsOf, Told};
+use super::limits::SetLimits;
 use super::merge::List;
 use super::read::Lists;
 use super::ship::{Group, HandOver, NotTaken, Position, Start, Stored};
@@ -33,6 +34,10 @@ pub enum Ask {
     },
     /// [`Ledger::of`].
     Of(OrgId),
+    /// [`Ledger::limits`].
+    Limits,
+    /// [`Ledger::held`].
+    Held(OrgId),
 }
 
 impl Ask {
@@ -41,14 +46,27 @@ impl Ask {
     #[must_use]
     pub const fn node(&self) -> Option<NodeId> {
         let node = match self {
-            Self::Of(_) => return None,
-            Self::Change(Change::HandOver(file)) => file.node,
+            // By way of any node, whichever one an admin asks.
+            Self::Of(_)
+            | Self::Limits
+            | Self::Held(_)
+            | Self::Change(Change::Limits { .. } | Change::Hold { .. }) => return None,
+            Self::Change(Change::HandOver(file) | Change::Taken { file, .. }) => file.node,
             Self::Change(Change::Gone(gone)) => gone.node,
-            Self::Change(Change::Begun { node, .. } | Change::Merge { node, .. })
+            Self::Change(Change::Remove(remove)) => remove.node,
+            Self::Change(
+                Change::Begun { node, .. } | Change::Merge { node, .. } | Change::Room { node, .. },
+            )
             | Self::Position { node, .. }
             | Self::Mergeable { node, .. } => *node,
         };
         Some(node)
+    }
+
+    /// Whether nobody but the group's leader may say this: it goes by the leader's clock.
+    #[must_use]
+    pub const fn is_the_leaders_own(&self) -> bool {
+        matches!(self, Self::Change(Change::Remove(_)))
     }
 }
 
@@ -63,6 +81,10 @@ pub enum Reply {
     Mergeable(Vec<Vec<Stored>>),
     /// To [`Ask::Of`].
     Of(Vec<Told>),
+    /// To [`Ask::Limits`].
+    Limits(Vec<(LimitsOf, SetLimits)>),
+    /// To [`Ask::Held`].
+    Held(Held),
 }
 
 /// The way to the group's leader, wherever it is.

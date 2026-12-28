@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -124,7 +124,7 @@
+         if self.gone {
+             self.complete_to_ms
+         } else if self.complete_to_ms.saturating_add(WINDOW_MS) < now_ms {
+-            now_ms
++            self.steady_since_ms
+         } else {
+             self.steady_since_ms
+         }

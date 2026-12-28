@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use kiseki_audit::operations::group::{Ask, Reply};
-use kiseki_audit::operations::ledger::Told;
+use kiseki_audit::operations::ledger::{Room, Told};
 use kiseki_audit::operations::recorder::{Ended, Need, Request};
 use kiseki_audit::operations::ship::NotTaken;
 use kiseki_audit::operations::{Operation, Outcome, Surface, Who};
@@ -78,7 +78,15 @@ async fn a_tenants_admin_reads_who_did_what() {
         others: Arc::new(others.unwrap()),
     };
     let gateway = gateway();
-    let node = Running::start(dir.path(), way.clone(), &gateway, Duration::ZERO, None).unwrap();
+    let node = Running::start(
+        dir.path(),
+        way.clone(),
+        &gateway,
+        Duration::ZERO,
+        None,
+        Room::default(),
+    )
+    .unwrap();
     let sealed = |tenant| {
         let who = serde_json::json!(["https://idp", "ann"]).to_string();
         let sealed = material(tenant).seal_identity(tenant, who.as_bytes());
@@ -213,6 +221,7 @@ impl Link for TenNodes {
             begun: vec![begun.clone()],
             lost: Vec::new(),
             missing_ms: Vec::new(),
+            horizon_ms: 0,
         });
         Ok(Reply::Of(told.collect()))
     }

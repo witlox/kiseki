@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -313,7 +313,6 @@
+         node.last = Some(id);
+         node.taken.insert(spool, id.place());
+         if file.complete_to_ms > node.complete_to_ms.saturating_add(WINDOW_MS) {
+-            node.steady_since_ms = file.complete_to_ms;
+         }
+         node.complete_to_ms = node.complete_to_ms.max(file.complete_to_ms);
+         node.ended = file.ended;

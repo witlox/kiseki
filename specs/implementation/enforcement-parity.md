@@ -21216,3 +21216,44 @@ by which its record is found.
 - *The removal of a node by force* has a line more: the audit log says from when on the records of the dead node are missing.
 
 **The gate reads 28 ENFORCED, 21 WIRED, 3 UNBUILT of 52.** Unbuilt: `I-A8` (in progress), `I-V4`, `I-WA5`.
+
+**I-A8, slice 1 (2026-12-28): records of operations leave, and the decision is proven.** Lemma `I-A8` (`A_retention`); new Anneal unit 28 `inplace_audit_retention_kernel` and `bridge_I_A8`.
+
+- *The decision* (`kiseki-audit/src/audit_retention_kernel.rs`): `horizon_moves` (forward only, never past what a node handed over, never into the last minute, and not while the
+  node is away), `retention_has_ended`, `record_may_leave` (not under a hold, not unconfirmed, and only when its time is over, or for want of room if it is of the deferred class).
+  The bridge shows that whoever moves horizons by it meets the lemma. My first rule had no word about a node that is away; the lemma has, so the rule was made stricter and not the lemma weaker.
+- *The ledger of the audit group* (`operations/ledger/removal.rs`) judges each removal again when it is carried out, by what it holds then. The group's leader looks once a minute (`operation_records/removing.rs`).
+- *The reader* tells up to when a node's records were removed, and the command ends with an error for a time before that.
+- *Limits and holds* (`SetRecordLimits`, `SetRecordHold`, `kiseki-admin operation-records limits|hold`): a cluster admin sets limits; the tenant's admin and a cluster admin have a hold each and lift only their own.
+  Both are recorded before they are done, by the control plane's leader. The audit group's leader says when they began.
+- *Defaults* (architect) are in ADR-009 §3 to §5.
+- *Not in this slice:* the pipeline (so `record_may_leave` is told that there is none), the ceiling of 10% of a disk with the tenants' room under it (ADR-009 §4 and §6), the spool in the admission of metadata, and an age for the other
+  classes of audit records, of which nothing is removed today.
+
+An adversary's review of this slice, by reading only: 2 High, 5 Medium, 6 Low. It found nothing about holds and removals that cross, about readers that are told less than is so, about the
+determinism of the ledger, or about who may set what.
+
+| Finding | What became of it |
+|---|---|
+| High: one wrong clock at the audit group's leader removed records before their time, for good (of nodes that were taken out, and of its own) | a removal goes by a time that more than half of the nodes have handed over to (`Ledger::reached_ms`) |
+| High: a server of one node removed records, and nobody could set a hold or a limit there | it removes none: one clock alone does not count |
+| Medium: a node that starts without some of its disks lost old records at once | less room counts for later records only, as a lower limit does |
+| Medium: a node that was cut off and went on working was not "away" when it came up with the group in small steps, so a premise of the bridge did not hold | the group's leader says when it took a file (`Change::Taken`) |
+| Medium: a hold that was lifted could be answered with an error that did not say so | it does |
+| Medium: who set one limit of a node froze the other | a node has of its own only what was set |
+| Medium: the feature file named mutants that were not there, and removal by age is in no scenario | the least age is a day, so it is in tests of the ledger; the feature says so |
+| Low: a leader whose clock is behind dated a lower limit too early | not before the time that most nodes have reached |
+| Low: the bridge did not say all that it assumes | it does |
+| Low: "its time was over" was said also of what went for want of room | "or there was no room" |
+| Low: a limit for a node that nobody knows was answered "set" | refused |
+| Low: `Ledger::removable` copies the ledger once a minute while `apply` waits | owed, not measured |
+| Low: `formal-verification.md` had two figures for one thing | corrected |
+
+**Result (2026-12-28): I-A8 UNBUILT → ENFORCED; the gate reads 29 ENFORCED, 21 WIRED, 2 UNBUILT of 52** (left: `I-V4`, `I-WA5`). The scenario passes on three servers
+(10 steps). With a server that ignores holds (`I-A8.patch`) it fails at "none of the tenant's records has left when it is time": records had left at all three nodes. ENFORCED is for records of data operations, the only
+ones that are ever removed; the row says what is vacuous (no receiver can be set) and what no scenario covers (removal by age).
+
+*Mutants:* 53 were planted. At first no test found seven of them: what a removal is judged by when it is carried out had no test with a wrong command. It has now, and each of the 53 is killed.
+Four older ones had to be made anew, because the code around them moved, and were killed again.
+
+*Checks on this tree:* `make` rc=0 (4,683 and 166 tests, 242 scenarios), the slow tests of the four crates that changed (9), `make verify-lean` rc=0, clippy 1.101 and the feature matrix rc=0.

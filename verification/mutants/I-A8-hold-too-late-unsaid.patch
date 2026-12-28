@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_kept.rs
++++ b/crates/kiseki-server/src/bin/admin/records_kept.rs
+@@ -113,7 +113,7 @@
+         let since = since.map_or_else(|| "no".to_owned(), |since| format!("since {since}"));
+         let _ = writeln!(text, "held by {whose}: {since}");
+     }
+-    if let Some(from) = from {
++    if let Some(from) = from.filter(|_| false) {
+         let _ = writeln!(text, "// what ended before {from} had been removed already");
+     }
+     text

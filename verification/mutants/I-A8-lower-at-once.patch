@@ -1,0 +1,12 @@
+--- a/crates/kiseki-audit/src/operations/limits.rs
++++ b/crates/kiseki-audit/src/operations/limits.rs
+@@ -31,9 +31,6 @@
+         // The clock of one leader may be behind that of the one before.
+         let mut since = self.0.last().map_or(0, |(last, _)| at_ms.max(*last));
+         while let Some((from, before)) = self.0.last().copied() {
+-            if before > value {
+-                break;
+-            }
+             // A higher one counts for older records too.
+             since = from;
+             self.0.pop();

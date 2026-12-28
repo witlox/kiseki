@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -185,7 +185,7 @@
+         // Not until a time that is to come.
+         let reached = self.reached_ms().unwrap_or(0).saturating_add(WINDOW_MS);
+         if let Some(node) = self.nodes.get_mut(&node.0) {
+-            node.steady_since_ms = node.steady_since_ms.max(at_ms.min(reached));
++            node.steady_since_ms = node.steady_since_ms.max(at_ms.min(reached).min(0));
+         }
+     }
+ 

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -184,6 +184,9 @@
+         .await?;
+         // Asked after it holds: what it covers cannot leave any more.
+         let held = keeper.held(tenant).await.map_err(|why| {
++            if !why.message().is_empty() {
++                return why;
++            }
+             let is = if on { "on" } else { "off" };
+             let why = why.message();
+             Status::unavailable(format!(

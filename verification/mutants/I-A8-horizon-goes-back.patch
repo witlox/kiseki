@@ -1,0 +1,12 @@
+--- a/crates/kiseki-audit/src/audit_retention_kernel.rs
++++ b/crates/kiseki-audit/src/audit_retention_kernel.rs
+@@ -15,8 +15,7 @@
+     now_ms: u64,
+     window_ms: u64,
+ ) -> bool {
+-    from_ms < to_ms
+-        && to_ms <= handed_over_to_ms
++    to_ms <= handed_over_to_ms
+         && window_ms <= now_ms
+         && away_ms <= now_ms - window_ms
+         && to_ms <= now_ms - window_ms

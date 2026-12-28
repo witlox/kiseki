@@ -3,7 +3,9 @@
 
 pub mod demands;
 pub mod gone;
+pub mod keeping;
 pub mod reading;
+mod removing;
 pub mod running;
 pub mod segments;
 
@@ -60,6 +62,11 @@ impl OperationRecords {
             // It could say that another node's records are complete, or replace them.
             return Err(Status::permission_denied(
                 "OperationRecords: a node may ask about its own records only",
+            ));
+        }
+        if caller.is_some() && ask.is_the_leaders_own() {
+            return Err(Status::permission_denied(
+                "OperationRecords: only the group's leader removes records",
             ));
         }
         let reply = self.group.ask(ask).await.map_err(|e| match e {

@@ -28,6 +28,7 @@ import BridgeCrushPlacementKernel
 import BridgeReclaimFenceKernel
 import BridgeShardRangeKernel
 import BridgeRightsKernel
+import BridgeAuditRetentionKernel
 import BridgeNodeDrainKernel
 
 #print axioms Kiseki.Theorem.reference_satisfies
@@ -120,6 +121,8 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.BridgeRightsKernel.policy_says_what_it_says
 #print axioms Kiseki.Theorem.BridgeRightsKernel.policy_least
 #print axioms Kiseki.Theorem.BridgeRightsKernel.rights_kernel_least
+#print axioms Kiseki.Theorem.BridgeAuditRetentionKernel.bridge_I_A8
+#print axioms Kiseki.Theorem.BridgeAuditRetentionKernel.nothing_leaves_under_a_hold
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.floor_holds
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.bridge_I_N3
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.floor_refuses_below_rf

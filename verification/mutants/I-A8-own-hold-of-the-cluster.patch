@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -34,7 +34,7 @@
+         let why = "a tenant's admin holds the records of the own tenant only";
+         return Err(Status::permission_denied(why));
+     }
+-    Ok((tenant, RecordHolder::Tenant))
++    Ok((tenant, RecordHolder::Cluster))
+ }
+ 
+ impl ControlGrpc {

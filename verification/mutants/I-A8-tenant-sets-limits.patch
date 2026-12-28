@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -135,7 +135,6 @@
+         &self,
+         request: Request<pb::SetRecordLimitsRequest>,
+     ) -> Result<Response<pb::SetRecordLimitsResponse>, Status> {
+-        require_admin(&request)?;
+         let actor = control_actor(&request);
+         let to = request.into_inner().limits.unwrap_or_default();
+         let to = RecordLimits {

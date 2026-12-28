@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -270,7 +270,6 @@
+         let node = self.nodes.get_mut(&remove.node.0)?;
+         let tenant = node.tenants.get_mut(&remove.tenant.0)?;
+         tenant.horizon_ms = remove.to_ms;
+-        tenant.lost.retain(|lost| lost.to_ms > remove.to_ms);
+         let mut gone = Vec::new();
+         tenant.segments.retain(|s| {
+             let stays = s.ended_ms.1 >= remove.to_ms;

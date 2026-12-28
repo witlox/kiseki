@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -139,7 +139,7 @@
+         (1..=count).rev().find_map(|n| {
+             let end = self.segments[n - 1].ended_ms.1 + 1;
+             let next = self.segments.get(n);
+-            next.is_none_or(|s| s.ended_ms.0 >= end).then_some(end)
++            next.is_none_or(|_| true).then_some(end)
+         })
+     }
+ 

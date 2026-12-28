@@ -65,6 +65,12 @@ impl EcStrategy {
             Self::Ec { data, .. } => usize::from(*data),
         }
     }
+
+    /// So many bytes are on all disks together for each 100 that are stored.
+    #[must_use]
+    pub fn stored_percent(&self) -> usize {
+        self.total_fragments() * 100 / self.min_fragments_for_read().max(1)
+    }
 }
 
 /// One fragment routed to a specific peer at a specific fragment
@@ -199,6 +205,9 @@ mod tests {
         let s = EcStrategy::Replication { copies: 3 };
         assert_eq!(s.total_fragments(), 3);
         assert_eq!(s.min_fragments_for_read(), 1);
+        assert_eq!(s.stored_percent(), 300);
+        let ec = EcStrategy::Ec { data: 4, parity: 2 };
+        assert_eq!(ec.stored_percent(), 150);
     }
 
     #[test]

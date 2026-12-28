@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/read.rs
 +++ b/crates/kiseki-audit/src/operations/read.rs
-@@ -108,7 +108,7 @@
+@@ -111,7 +111,7 @@
              node,
              complete_to_ms: told.complete_to_ms,
              lost: lost.collect(),
 -            missing_ms: missing.collect(),
 +            missing_ms: missing.take(0).collect(),
+             removed_before_ms: told.horizon_ms,
          };
          if to.send(head).await.is_err() {
-             return Ok(());

@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kiseki_audit::operations::group::Asked;
+use kiseki_audit::operations::group::{Ask, Asked, Link as _};
+use kiseki_audit::operations::ledger::{Change, Room};
 use kiseki_audit::operations::merge;
 use kiseki_audit::operations::writer::{Pace, Writer};
 use kiseki_common::ids::NodeId;
@@ -30,11 +31,28 @@ pub struct Running {
     merging: JoinHandle<()>,
     /// Only where there is a control plane, which takes nodes out.
     closing: Option<JoinHandle<()>>,
+    removing: JoinHandle<()>,
+    telling: JoinHandle<()>,
 }
 
 pub(super) fn now_ms() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     now.map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Tell the group once what this node has for its records.
+async fn tell(way: ToTheLeader, room: Room) {
+    let node = NodeId(way.node);
+    let room = Change::Room {
+        node,
+        // The leader says when.
+        at_ms: 0,
+        room,
+    };
+    while let Err(error) = way.ask(Ask::Change(room.clone())).await {
+        tracing::debug!(%error, "the audit group does not know the size of this node yet");
+        tokio::time::sleep(REPORT_EVERY).await;
+    }
 }
 
 impl Running {
@@ -48,6 +66,7 @@ impl Running {
         gateway: &Arc<G>,
         flush: Duration,
         control: Option<Arc<OpenRaftControlStore>>,
+        room: Room,
     ) -> std::io::Result<Self> {
         let segments = || Segments::new(Arc::clone(gateway), flush);
         let node = NodeId(way.node);
@@ -61,6 +80,8 @@ impl Running {
             let group = Arc::clone(&way.group);
             tokio::spawn(super::gone::watch(group, segments(), control))
         });
+        let removing = tokio::spawn(super::removing::watch(Arc::clone(&way.group), segments()));
+        let telling = tokio::spawn(tell(way.clone(), room));
         let (list, objects) = (Asked(way), segments());
         let merging = tokio::spawn(async move {
             loop {
@@ -74,6 +95,8 @@ impl Running {
             writer,
             merging,
             closing,
+            removing,
+            telling,
         })
     }
 
@@ -104,6 +127,8 @@ impl Running {
         self.merging.abort();
         // The next leader does it.
         self.closing.inspect(JoinHandle::abort);
+        self.removing.abort();
+        self.telling.abort();
         self.writer.stop().await;
     }
 }
@@ -124,6 +149,10 @@ mod tests {
     use crate::audit_forward::GrpcForwardTransport;
 
     const LONG: Duration = Duration::from_secs(10);
+    const ROOMY: Room = Room {
+        capacity: 1 << 40,
+        stored_percent: 300,
+    };
 
     /// From a request to what an auditor finds, over a stop and a start.
     #[tokio::test]
@@ -141,7 +170,14 @@ mod tests {
         let gateway = gateway();
         let tenant = OrgId(uuid::Uuid::from_u128(7));
         for operation in [Operation::Write, Operation::Delete] {
-            let node = Running::start(dir.path(), way.clone(), &gateway, Duration::ZERO, None);
+            let node = Running::start(
+                dir.path(),
+                way.clone(),
+                &gateway,
+                Duration::ZERO,
+                None,
+                ROOMY,
+            );
             let node = node.unwrap();
             let request = Request {
                 surface: Surface::S3,

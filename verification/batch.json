@@ -135,6 +135,11 @@
       "id": "inplace_rights_kernel",
       "request": "inplace_rights_kernel/request.json",
       "receipt_out": "receipts/inplace_rights_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_audit_retention_kernel",
+      "request": "inplace_audit_retention_kernel/request.json",
+      "receipt_out": "receipts/inplace_audit_retention_kernel.receipt.json"
     }
   ]
 }

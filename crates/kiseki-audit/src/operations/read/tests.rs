@@ -145,6 +145,7 @@ async fn what_is_missing_is_told() {
             complete_to_ms: 10,
             lost: if lost { vec![(1000, 2000, 7)] } else { vec![] },
             missing_ms: if missing { vec![(3000, 4000)] } else { vec![] },
+            removed_before_ms: 0,
         };
         assert_eq!(all, [told], "{from} {to}");
     }
@@ -176,6 +177,44 @@ async fn a_segment_that_cannot_be_read_is_told_in_its_place() {
             panic!("{all:?}");
         };
         assert_eq!((*ended_ms, *records), ((1003, 1004), 2));
+    }
+}
+
+/// An auditor who asks for what was removed is told so, also when it goes while they read.
+#[tokio::test]
+async fn what_was_removed_is_told() {
+    let there = There::default();
+    hand_over(&there, 1..=2).await;
+    let old = there.of(tenant(1)).await.unwrap();
+    let gone = old[0].segments[0];
+    let horizon_ms = gone.ended_ms.1 + 1;
+    let now = Told {
+        horizon_ms,
+        segments: old[0].segments[1..].to_vec(),
+        ..old[0].clone()
+    };
+    there.delete(gone.object).await.unwrap();
+    let lists = Then(Mutex::new(vec![vec![now.clone()], old]));
+    let all = asked(&lists, &there, ALWAYS).await;
+    let told = |all: &[Part]| match &all[0] {
+        Part::Node {
+            removed_before_ms, ..
+        } => *removed_before_ms,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((told(&all), numbers(&all)), (0, vec![3, 4]));
+    assert!(matches!(&all[1], Part::Unreadable { why, .. } if why.contains("time was over")));
+    let lists = Then(Mutex::new(vec![vec![now]]));
+    let all = asked(&lists, &there, ALWAYS).await;
+    assert_eq!((told(&all), numbers(&all)), (horizon_ms, vec![3, 4]));
+}
+
+/// These lists, the last one first.
+struct Then(Mutex<Vec<Vec<Told>>>);
+
+impl Lists for Then {
+    async fn of(&self, _: OrgId) -> Result<Vec<Told>, NotTaken> {
+        Ok(self.0.lock().unwrap().pop().unwrap())
     }
 }
 

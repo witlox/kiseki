@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/operation_records/removing.rs
++++ b/crates/kiseki-server/src/operation_records/removing.rs
+@@ -37,7 +37,6 @@
+     let mut first_error = result.err();
+     for object in owed.drain(..) {
+         if let Err(error) = objects.delete(object).await {
+-            stay.push(object);
+             first_error.get_or_insert(error);
+         }
+     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -172,7 +172,7 @@
+         let mut reached: Vec<_> = there.map(|node| node.complete_to_ms).collect();
+         reached.sort_unstable_by(|a, b| b.cmp(a));
+         let most = reached.get(reached.len() / 2).copied();
+-        most.filter(|_| reached.len() > 1)
++        most.filter(|_| !reached.is_empty())
+     }
+ 
+     /// `node` handed over what is complete to `complete_to_ms`, and that was `at_ms` by the

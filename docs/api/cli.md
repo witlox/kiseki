@@ -466,6 +466,9 @@ kiseki-admin operation-records show
 kiseki-admin operation-records reads on|off [<bucket>]
 kiseki-admin operation-records first on|off
 kiseki-admin operation-records read <from> [<to>]
+kiseki-admin operation-records hold show|on|off [<tenant>]
+kiseki-admin operation-records limits show
+kiseki-admin operation-records limits [node <id>] [<n> days] [<n> percent]
 ```
 
 Which records the audit log gets of what is done with your tenant's data, and the records themselves, for its admin.
@@ -505,6 +508,17 @@ in which the requests ended there. `--json` prints one object for each line.
   ends with an error. `nothing yet` is a node that has never handed over a record: what was done there is not in the log.
 - A node answers a tenant once at a time, and four tenants (`RESOURCE_EXHAUSTED` for more). An answer of which nobody takes anything
   for a minute is ended.
+- `what ended before … was removed: its time was over, or there was no room`: records of that node have left the audit log. Asking for a time before that
+  ends with an error too.
+
+A record leaves when it is older than 30 days, or earlier, the oldest first, when the records that a node wrote take more
+than 1% of its capacity. A cluster admin sets other limits with `limits`: `limits 90 days`, `limits 0.5 percent`, and with `node 3`
+in front for the records of one node, whose own limits then count instead of the cluster's. At least 1 day, and 0.1 to 10
+percent. **A lower limit counts only for records that are made after it was set**, so nobody can use it to remove the record of what they did.
+
+`hold on` keeps all records of a tenant, whatever the limits say. The tenant's admin sets it for the own tenant, a cluster admin
+names the tenant. Each lifts only their own hold: with both set, records stay until both are lifted. The answer says since when it holds
+and what had already been removed. What a hold keeps does not count towards the 1%. A change of the limits, and each hold that is set or lifted, is recorded.
 
 ### tenant
 

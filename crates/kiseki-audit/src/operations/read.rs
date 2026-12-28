@@ -48,6 +48,9 @@ pub enum Part {
         lost: Vec<(u64, u64, u64)>,
         /// The node crashed: it is not known how many records that ended then are missing.
         missing_ms: Vec<(u64, u64)>,
+        /// Those that ended before this were there and have been removed, as the audit log's
+        /// limits say (`I-A8`). 0: none.
+        removed_before_ms: u64,
     },
     /// Records, in the order in which the requests ended.
     Records(Vec<Record>),
@@ -109,6 +112,7 @@ pub async fn read<L: Lists, O: Objects>(
             complete_to_ms: told.complete_to_ms,
             lost: lost.collect(),
             missing_ms: missing.collect(),
+            removed_before_ms: told.horizon_ms,
         };
         if to.send(head).await.is_err() {
             return Ok(());
@@ -129,6 +133,9 @@ pub async fn read<L: Lists, O: Objects>(
                     // It may have been merged into another one since the list was made.
                     let now = lists.of(question.tenant).await?;
                     let now = now.into_iter().find(|t| t.node == node);
+                    let removed = now
+                        .as_ref()
+                        .is_some_and(|t| t.horizon_ms > stored.ended_ms.1);
                     let now = now.map_or_else(Vec::new, |t| t.segments);
                     let merged = now.iter().position(|s| is_in(&stored, s));
                     match merged {
@@ -137,6 +144,11 @@ pub async fn read<L: Lists, O: Objects>(
                             continue;
                         }
                         _ => {
+                            let why = if removed {
+                                "they were removed a moment ago: their time was over, or there was no room".to_owned()
+                            } else {
+                                why
+                            };
                             let unreadable = Part::Unreadable {
                                 ended_ms: stored.ended_ms,
                                 records: stored.records,

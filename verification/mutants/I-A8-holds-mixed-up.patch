@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/keeping.rs
++++ b/crates/kiseki-server/src/operation_records/keeping.rs
+@@ -76,7 +76,7 @@
+     async fn hold(&self, tenant: OrgId, by: RecordHolder, on: bool) -> Result<(), Status> {
+         let by = match by {
+             RecordHolder::Tenant => HeldBy::Tenant,
+-            RecordHolder::Cluster => HeldBy::Cluster,
++            RecordHolder::Cluster => HeldBy::Tenant,
+         };
+         let since_ms = on.then_some(0);
+         let hold = Change::Hold {

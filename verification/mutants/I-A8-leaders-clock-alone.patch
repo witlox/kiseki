@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -234,7 +234,7 @@
+         let Some(tenant) = node.tenants.get(&remove.tenant.0) else {
+             return false;
+         };
+-        let (to, now) = (remove.to_ms, remove.at_ms.min(reached));
++        let (to, now) = (remove.to_ms, remove.at_ms.min(reached.max(remove.at_ms)));
+         // Nothing before the horizon stays, and nothing after it goes.
+         let is_between = tenant.end_of_those_before(to) == Some(to);
+         let limits = self.limits.of(remove.node.0);

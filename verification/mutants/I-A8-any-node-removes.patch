@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records.rs
++++ b/crates/kiseki-server/src/operation_records.rs
+@@ -64,7 +64,7 @@
+                 "OperationRecords: a node may ask about its own records only",
+             ));
+         }
+-        if caller.is_some() && ask.is_the_leaders_own() {
++        if false && ask.is_the_leaders_own() {
+             return Err(Status::permission_denied(
+                 "OperationRecords: only the group's leader removes records",
+             ));

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-audit/src/operations/limits.rs
++++ b/crates/kiseki-audit/src/operations/limits.rs
+@@ -96,7 +96,8 @@
+             }
+         };
+         own(&mut self.kept_ms, &cluster.kept_ms, to.kept_ms);
+-        own(&mut self.share_ppm, &cluster.share_ppm, to.share_ppm);
++        own(&mut self.share_ppm, &cluster.share_ppm, to.share_ppm.or(Some(cluster.share_ppm.now())));
++        self.kept_ms.get_or_insert_with(|| cluster.kept_ms.clone());
+     }
+ 
+     /// With those of the cluster for the rest.

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use kiseki_audit::operations::group::Asked;
+use kiseki_audit::operations::ledger::{Change, Remove};
 use kiseki_audit::operations::merge::List;
 use kiseki_audit::operations::ship::{FileId, Group, HandOver, Start, Stored};
 use kiseki_audit::operations::{Operation, Outcome, Record, Surface, Who};
@@ -229,6 +230,15 @@ async fn every_node_reaches_the_leader_with_its_own_records() {
     let way = cluster.way(one, &host(one));
     let error = way.hand_over(file(other, 17)).await.unwrap_err();
     assert!(error.0.contains("its own records only"), "{error}");
+    // A node may not say that records are old enough to go.
+    let removal = Ask::Change(Change::Remove(Remove {
+        node: NodeId(one),
+        tenant: tenant(),
+        to_ms: 2,
+        at_ms: u64::MAX,
+    }));
+    let error = way.0.ask(removal).await.unwrap_err();
+    assert!(error.0.contains("only the group's leader"), "{error}");
     let way = cluster.way(one, &host(9));
     assert!(way.position(NodeId(one), start(1)).await.is_err());
 

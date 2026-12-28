@@ -1,0 +1,13 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -121,9 +121,7 @@
+     /// When it was last away from the group, or it may have been. That it hands over every
+     /// few seconds is how the group knows. One that was taken out owes nothing any more.
+     fn away_ms(&self, now_ms: u64) -> u64 {
+-        if self.gone {
+-            self.complete_to_ms
+-        } else if self.complete_to_ms.saturating_add(WINDOW_MS) < now_ms {
++        if self.complete_to_ms.saturating_add(WINDOW_MS) < now_ms {
+             now_ms
+         } else {
+             self.steady_since_ms

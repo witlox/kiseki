@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -171,7 +171,7 @@
+         let there = there.filter(|node| !node.gone && node.last.is_some());
+         let mut reached: Vec<_> = there.map(|node| node.complete_to_ms).collect();
+         reached.sort_unstable_by(|a, b| b.cmp(a));
+-        let most = reached.get(reached.len() / 2).copied();
++        let most = reached.first().copied();
+         most.filter(|_| reached.len() > 1)
+     }
+ 

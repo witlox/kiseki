@@ -10,7 +10,7 @@ use pb::operation_records_part::{Gap, Node, Part, Unreadable};
 
 use super::{on_control_leader, ServerTarget};
 
-const DAY_MS: u64 = 86_400_000;
+pub const DAY_MS: u64 = 86_400_000;
 
 /// `2026-12-28T17:00:00Z`, or a day alone for its beginning, in milliseconds since 1970.
 pub fn time(text: &str) -> Result<u64, String> {
@@ -80,6 +80,14 @@ fn lines_of_node(node: &Node, text: &mut String) {
         ms => format!("complete to {}", shown(ms)),
     };
     let _ = writeln!(text, "// node {}: {to}", node.node_id);
+    if node.removed_before_ms > 0 {
+        let to = shown(node.removed_before_ms);
+        let _ = writeln!(
+            text,
+            "// node {}: what ended before {to} was removed: its time was over, or there was no room",
+            node.node_id
+        );
+    }
     for Gap {
         from_ms,
         to_ms,
@@ -160,7 +168,10 @@ pub fn lines(part: Part, node: &mut u64, json: bool) -> String {
                 };
                 let gaps: Vec<_> = of.gaps.iter().map(gap).collect();
                 let complete = shown(of.complete_to_ms);
-                let line = serde_json::json!({"node": node, "complete_to": complete, "gaps": gaps});
+                let removed = Some(of.removed_before_ms).filter(|ms| *ms > 0).map(shown);
+                let line = serde_json::json!({
+                    "node": node, "complete_to": complete, "gaps": gaps, "removed_before": removed,
+                });
                 let _ = writeln!(text, "{line}");
             } else {
                 lines_of_node(&of, &mut text);
@@ -199,11 +210,15 @@ pub fn lines(part: Part, node: &mut u64, json: bool) -> String {
     text
 }
 
-/// Whether `part` says that not all is there of what was asked for, which is up to `to_ms`, or
-/// up to now if that is 0.
-fn is_incomplete(part: &Part, to_ms: u64) -> bool {
+/// Whether `part` says that not all is there of what was asked for, which is from `from_ms` up
+/// to `to_ms`, or up to now if that is 0.
+fn is_incomplete(part: &Part, from_ms: u64, to_ms: u64) -> bool {
     match part {
-        Part::Node(of) => !of.gaps.is_empty() || of.complete_to_ms < to_ms.max(1),
+        Part::Node(of) => {
+            !of.gaps.is_empty()
+                || of.complete_to_ms < to_ms.max(1)
+                || from_ms < of.removed_before_ms
+        }
         Part::Records(_) => false,
         Part::Unreadable(_) => true,
     }
@@ -219,7 +234,7 @@ pub fn run(from_ms: u64, to_ms: u64, at: &ServerTarget, json: bool) -> Result<St
         let (mut node, mut incomplete) = (0, false);
         while let Some(part) = parts.message().await? {
             let Some(part) = part.part else { continue };
-            incomplete |= is_incomplete(&part, to_ms);
+            incomplete |= is_incomplete(&part, from_ms, to_ms);
             let text = lines(part, &mut node, json);
             let written = std::io::stdout().write_all(text.as_bytes());
             written.map_err(|e| tonic::Status::aborted(format!("the output: {e}")))?;
@@ -343,8 +358,9 @@ mod tests {
             node_id: 4,
             complete_to_ms: 5000,
             gaps: vec![gap(Some(9)), gap(None)],
+            removed_before_ms: 0,
         };
-        assert!(is_incomplete(&Part::Node(of.clone()), 0));
+        assert!(is_incomplete(&Part::Node(of.clone()), 0, 0));
         let whole = |complete_to_ms| {
             Part::Node(Node {
                 gaps: Vec::new(),
@@ -352,8 +368,8 @@ mod tests {
                 ..of.clone()
             })
         };
-        assert!(!is_incomplete(&whole(5000), 0) && !is_incomplete(&whole(5000), 5000));
-        assert!(is_incomplete(&whole(5000), 5001) && is_incomplete(&whole(0), 0));
+        assert!(!is_incomplete(&whole(5000), 0, 0) && !is_incomplete(&whole(5000), 0, 5000));
+        assert!(is_incomplete(&whole(5000), 0, 5001) && is_incomplete(&whole(0), 0, 0));
         let mut node = 0;
         let text = lines(Part::Node(of.clone()), &mut node, false);
         assert_eq!(node, 4);
@@ -371,8 +387,25 @@ mod tests {
             records: 5,
             why: "gone".into(),
         };
-        assert!(is_incomplete(&Part::Unreadable(part.clone()), 0));
+        assert!(is_incomplete(&Part::Unreadable(part.clone()), 0, 0));
         let text = lines(Part::Unreadable(part), &mut node, false);
         assert!(text.contains("node 4") && text.contains("5 records cannot be read now"));
+    }
+
+    /// Whoever asks for a time that is over is not told that nothing happened then.
+    #[test]
+    fn what_was_removed_is_a_line_of_its_own() {
+        let of = Node {
+            node_id: 4,
+            complete_to_ms: 5000,
+            gaps: Vec::new(),
+            removed_before_ms: 3000,
+        };
+        assert!(is_incomplete(&Part::Node(of.clone()), 2999, 0));
+        assert!(!is_incomplete(&Part::Node(of.clone()), 3000, 0));
+        let text = lines(Part::Node(of.clone()), &mut 0, false);
+        assert!(text.contains("before 1970-01-01T00:00:03.000Z was removed"));
+        let json = lines(Part::Node(of), &mut 0, true);
+        assert!(json.contains(r#""removed_before":"1970-01-01T00:00:03.000Z""#));
     }
 }

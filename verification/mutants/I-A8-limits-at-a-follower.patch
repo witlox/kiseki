@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -148,8 +148,6 @@
+         }
+         let recorder = Arc::clone(self.require_audit("SetRecordLimits")?);
+         let keeper = Arc::clone(self.keeper()?);
+-        // One node writes these records (`I-A7`): the control plane's leader.
+-        self.ready_records().await?;
+         let action = ControlAuditAction::ChangeRecordLimits(to);
+         audited(recorder, actor, action, move || async move {
+             keeper.set_limits(to).await

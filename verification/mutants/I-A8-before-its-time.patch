@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/audit_retention_kernel.rs
++++ b/crates/kiseki-audit/src/audit_retention_kernel.rs
+@@ -25,7 +25,7 @@
+ /// All that is before `to_ms` has been kept for `kept_ms`.
+ #[must_use]
+ pub const fn retention_has_ended(to_ms: u64, now_ms: u64, kept_ms: u64) -> bool {
+-    kept_ms <= now_ms && to_ms <= now_ms - kept_ms
++    kept_ms <= now_ms
+ }
+ 
+ /// A record may leave: nobody holds it, the receiver has it if there is one, and its time is

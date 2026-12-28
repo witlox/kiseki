@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_read.rs
++++ b/crates/kiseki-server/src/bin/admin/records_read.rs
+@@ -80,7 +80,7 @@
+         ms => format!("complete to {}", shown(ms)),
+     };
+     let _ = writeln!(text, "// node {}: {to}", node.node_id);
+-    if node.removed_before_ms > 0 {
++    if false {
+         let to = shown(node.removed_before_ms);
+         let _ = writeln!(
+             text,
