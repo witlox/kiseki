@@ -46,6 +46,9 @@ use kiseki_common::locks::LockOrDie;
 use kiseki_raft::tcp_transport::DispatchOutcome;
 use kiseki_raft::{DiskId, KisekiNode, PeerDisks};
 
+mod forced;
+pub use forced::{Approval, NotForced};
+
 /// Default min durable copies for an acked decoupled write when
 /// `KISEKI_MIN_ACKS` is unset — mirrors the chunk D-5 default (2-of-N).
 const DEFAULT_MIN_ACKS: usize = 2;
@@ -1957,11 +1960,7 @@ impl RaftShardStore {
         store.members_may_change().await?;
         let mut fenced_by = None;
         match crate::intent_sync::seal_and_gather(addr, shard_id, None).await {
-            Ok(view) => {
-                let sealed = recovery.sealed_views.lock();
-                let mut sealed = sealed.lock_or_die("raft_shard_store.sealed_views");
-                sealed.insert(NodeId(node), view);
-            }
+            Ok(view) => recovery.keep_view(node, view),
             Err(e) => {
                 tracing::warn!(shard_id = %shard_id.0, node, error = %e, "drain: voter not sealed; the others fence it");
                 let fenced = self
@@ -2019,7 +2018,7 @@ impl RaftShardStore {
                 intents.view(None).await?
             } else {
                 let addr = self.peers.get(&node).ok_or(IntentError::NotSealable)?;
-                crate::intent_sync::fetch_view(addr, shard_id).await?
+                crate::intent_sync::fetch_view(addr, shard_id, None).await?
             };
             Ok::<_, IntentError>((NodeId(node), view))
         }));
@@ -2030,15 +2029,28 @@ impl RaftShardStore {
             stamp: recovery.fence_stamp(term),
             fenced: true,
         };
-        futures::future::try_join_all(others().map(|node| async move {
-            if node == self.node_id {
+        let others = others().collect();
+        self.fence_at(shard_id, intents, &others, order).await?;
+        Ok(voters)
+    }
+
+    /// Have all `nodes` note this fence.
+    async fn fence_at(
+        &self,
+        shard_id: ShardId,
+        intents: &dyn IntentStore,
+        nodes: &BTreeSet<u64>,
+        order: FenceOrder,
+    ) -> Result<(), IntentError> {
+        let noted = nodes.iter().map(|node| async move {
+            if *node == self.node_id {
                 return intents.set_fence(order);
             }
-            let addr = self.peers.get(&node).ok_or(IntentError::NotSealable)?;
+            let addr = self.peers.get(node).ok_or(IntentError::NotSealable)?;
             crate::intent_sync::set_fence(addr, shard_id, order).await
-        }))
-        .await?;
-        Ok(voters)
+        });
+        futures::future::try_join_all(noted).await?;
+        Ok(())
     }
 
     /// #342 (I-N2): hand `shard_id`'s leadership to `to`.
@@ -2924,7 +2936,16 @@ impl LeaderOf<'_> {
             ..Gathered::default()
         };
         let (own, enough) = (self.intents, Some(min_acks));
-        let gather = gather_views(voters, self.local, own, recovery, enough, Some(keys), begin);
+        let gather = gather_views(
+            voters,
+            self.local,
+            own,
+            recovery,
+            enough,
+            Some(keys),
+            None,
+            begin,
+        );
         let answers = tokio::time::timeout(READ_BARRIER_DRAIN_MAX, gather).await;
         let answers = answers.map_err(|_| LogError::Unavailable)?;
         let answers = answers.map_err(|_| LogError::Unavailable)?;
@@ -3072,6 +3093,9 @@ struct ReadRecovery {
     sealed_views: Mutex<Views>,
     /// The voter that is being removed. Its fence is not lifted meanwhile.
     removing: Mutex<Option<u64>>,
+    /// The voters that a forced removal goes on without (ADR-047 R3-13), while
+    /// there is one. What a recovery is without them counts for nobody else.
+    excused: Mutex<Option<BTreeSet<u64>>>,
     /// Requests made about fences ([`FenceStamp`]). Begins at a number that
     /// is higher after each start of the node, which can lead again in the
     /// same term.
@@ -3087,6 +3111,15 @@ struct Removal<'a>(&'a ReadRecovery);
 impl Drop for Removal<'_> {
     fn drop(&mut self) {
         *self.0.removing() = None;
+    }
+}
+
+/// A forced removal, while it goes on without some voters.
+struct Excuse<'a>(&'a ReadRecovery);
+
+impl Drop for Excuse<'_> {
+    fn drop(&mut self) {
+        *self.0.excused() = None;
     }
 }
 
@@ -3165,6 +3198,31 @@ impl ReadRecovery {
         Some(Removal(self))
     }
 
+    fn excused(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<u64>>> {
+        let excused = self.excused.lock();
+        excused.lock_or_die("raft_shard_store.excused")
+    }
+
+    /// Go on without these `voters` until the answer is dropped. Only within a
+    /// [`Self::remove`], so there is one at a time.
+    fn excuse(&self, voters: BTreeSet<u64>) -> Excuse<'_> {
+        *self.excused() = Some(voters);
+        Excuse(self)
+    }
+
+    /// Voter `node` has sealed itself, and gave this `view`.
+    fn keep_view(&self, node: u64, view: crate::voter::VoterView) {
+        let sealed = self.sealed_views.lock();
+        let mut sealed = sealed.lock_or_die("raft_shard_store.sealed_views");
+        sealed.insert(NodeId(node), view);
+    }
+
+    fn gave_its_view(&self, node: u64) -> bool {
+        let sealed = self.sealed_views.lock();
+        let sealed = sealed.lock_or_die("raft_shard_store.sealed_views");
+        sealed.contains_key(&NodeId(node))
+    }
+
     fn given_up(&self) -> std::sync::MutexGuard<'_, Option<PerspectiveSeq>> {
         let given_up = self.given_up.lock();
         given_up.lock_or_die("raft_shard_store.given_up")
@@ -3223,11 +3281,13 @@ fn add_sealed_views(views: &mut Views, sealed: &Views, voters: &BTreeSet<u64>) {
 /// Ask every voter for its view, this node included, and wait for those that
 /// answer, or, with an `enough` (the shard's `min_acks`), for as many as cover
 /// every acknowledged intent. With `about`, only for what is pending about these
-/// keys. `begin` has what the leader knows before.
+/// keys. `begin` has what the leader knows before. While a voter is forced out, those
+/// that are `excused` are not waited for.
 ///
 /// A voter that is being removed counts only with the view it gave at its
 /// seal. One that is fenced instead may still store a copy after its answer,
 /// so that answer would vouch for too much (ADR-047 R3-9).
+#[allow(clippy::too_many_arguments)]
 async fn gather_views<G: PeerIntentGatherer>(
     gatherer: &G,
     local: NodeId,
@@ -3235,6 +3295,7 @@ async fn gather_views<G: PeerIntentGatherer>(
     read_recovery: &ReadRecovery,
     enough: Option<usize>,
     about: Option<&[[u8; 32]]>,
+    excused: Option<&BTreeSet<u64>>,
     mut begin: Gathered,
 ) -> Result<Gathered, IntentError> {
     let removing = *read_recovery.removing();
@@ -3257,6 +3318,14 @@ async fn gather_views<G: PeerIntentGatherer>(
     let voters = &begin.voters.ids;
     let counts = |node: &NodeId| Some(node.0) != removing;
     let covered = |peers: &Views| {
+        let answered = |n: &u64| {
+            let node = &NodeId(*n);
+            begin.views.contains_key(node) || peers.contains_key(node)
+        };
+        // All that a forced removal waits for.
+        if excused.is_some_and(|e| voters.difference(e).all(answered)) {
+            return true;
+        }
         let peers = peers.iter().filter(|(node, _)| counts(node));
         let have = crate::round::complete(begin.views.iter().chain(peers), voters);
         enough.is_some_and(|min_acks| have >= crate::round::overlap(voters.len(), min_acks))
@@ -3265,6 +3334,12 @@ async fn gather_views<G: PeerIntentGatherer>(
     peers.retain(|node, _| counts(node));
     begin.views.extend(peers);
     Ok(begin)
+}
+
+/// Whether all voters answered but those that are `excused`, if any may be.
+fn all_but(excused: Option<&BTreeSet<u64>>, views: &Views, voters: &crate::round::Voters) -> bool {
+    let answers = |n: &u64| views.contains_key(&NodeId(*n));
+    excused.is_some_and(|excused| !voters.joint && voters.ids.difference(excused).all(answers))
 }
 
 /// Drop from `views` what this replica's log has settled: there is nothing to
@@ -3755,6 +3830,8 @@ async fn run_supervisor_loop<S, G, A>(
     }
     let mut was_leader = false;
     let mut recovered_this_term = false;
+    // ADR-047 R3-13: only as far as a forced removal needs it, and until it ends.
+    let mut recovered_for_removal = false;
     let mut pace = Pace::new(interval);
     // I-L4 (2026-12-22): the round runs as its own task, at most one in
     // flight per shard, so an unreachable member's gather timeout does not
@@ -3788,6 +3865,7 @@ async fn run_supervisor_loop<S, G, A>(
         let is_leader = leadership_store.is_leader();
         if is_leader && !was_leader {
             recovered_this_term = false;
+            recovered_for_removal = false;
             tracing::info!(shard_id = %shard_id.0, "LeaderSink: became shard leader — waiting for applied catch-up");
             // §W — bounded wait for the SM to apply the inherited log so the
             // settled set covers it before we gate new appends.
@@ -3872,7 +3950,10 @@ async fn run_supervisor_loop<S, G, A>(
                 > read_recovery
                     .done
                     .load(std::sync::atomic::Ordering::Acquire);
-            if !recovered_this_term || barrier_waiting {
+            let excused = read_recovery.excused().clone();
+            recovered_for_removal &= excused.is_some();
+            let recovered = recovered_this_term || recovered_for_removal;
+            if !recovered || barrier_waiting {
                 let begin = Gathered {
                     voters: leadership_store.voters(),
                     ..Gathered::default()
@@ -3884,6 +3965,8 @@ async fn run_supervisor_loop<S, G, A>(
                     &read_recovery,
                     Some(min_acks),
                     None,
+                    // A barrier in a term that has recovered waits as always.
+                    excused.as_ref().filter(|_| !recovered_this_term),
                     begin,
                 )
                 .await
@@ -3910,6 +3993,16 @@ async fn run_supervisor_loop<S, G, A>(
                                 read_recovery.done.fetch_max(wanted, Ordering::AcqRel);
                                 read_recovery.landed.notify_waiters();
                             }
+                            Err(IntentError::InsufficientQuorum { .. })
+                                if all_but(excused.as_ref(), &views, &answers.voters) =>
+                            {
+                                match committer.restore_available(&views) {
+                                    Ok(_) => recovered_for_removal = true,
+                                    Err(e) => {
+                                        tracing::warn!(shard_id = %shard_id.0, error = %e, "LeaderSink: recovery restore failed — retrying");
+                                    }
+                                }
+                            }
                             Err(IntentError::InsufficientQuorum { have, need }) => {
                                 tracing::warn!(
                                     shard_id = %shard_id.0, have, need, losses = ?rounds.losses,
@@ -3929,7 +4022,8 @@ async fn run_supervisor_loop<S, G, A>(
 
             // (2c) I-L2: the steady-state pull. It restores what a voter
             // holds and the leader missed; the drain below incorporates it.
-            if recovered_this_term {
+            let recovered = recovered_this_term || recovered_for_removal;
+            if recovered {
                 let landed = match pull.take_if(|p| p.is_finished()) {
                     Some(done) => match done.await {
                         Ok(Ok(answers)) => Some(answers),
@@ -3984,9 +4078,13 @@ async fn run_supervisor_loop<S, G, A>(
                     let (local, recovery) = (rounds.local, Arc::clone(&read_recovery));
                     pull_for_split = for_split;
                     let enough = for_split.then_some(min_acks);
+                    let excused = excused.clone().filter(|_| !for_split);
                     pull = Some(tokio::spawn(async move {
-                        gather_views(&*gatherer, local, &*intents, &recovery, enough, None, begin)
-                            .await
+                        let excused = excused.as_ref();
+                        gather_views(
+                            &*gatherer, local, &*intents, &recovery, enough, None, excused, begin,
+                        )
+                        .await
                     }));
                 }
                 rounds
@@ -3999,7 +4097,7 @@ async fn run_supervisor_loop<S, G, A>(
             // in flight across the tick sleep) unless
             // KISEKI_COMMITTER_PIPELINE_DEPTH=0 opted back into the
             // legacy serial drain.
-            if recovered_this_term {
+            if recovered {
                 let drained = match pipelined.as_mut() {
                     Some(p) => p.drain(pace.on_time).await,
                     None => committer.drain_local(),
@@ -4957,6 +5055,7 @@ mod tests {
                 &recovery,
                 Some(2),
                 None,
+                None,
                 Gathered {
                     voters: crate::round::Voters {
                         ids: [1, 2, 3].into(),
@@ -5054,7 +5153,7 @@ mod tests {
             ..Gathered::default()
         };
         let recovery = ReadRecovery::default();
-        let round = gather_views(&others, NodeId(1), &own, &recovery, None, None, begin);
+        let round = gather_views(&others, NodeId(1), &own, &recovery, None, None, None, begin);
         let views = round.await.unwrap().views;
         assert_eq!(views.into_keys().collect::<Vec<_>>(), [NodeId(2)]);
     }

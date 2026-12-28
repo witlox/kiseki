@@ -1,0 +1,18 @@
+--- a/crates/kiseki-log/src/raft_shard_store/forced.rs
++++ b/crates/kiseki-log/src/raft_shard_store/forced.rs
+@@ -317,7 +317,6 @@
+             self.still_leads()?;
+             tokio::time::sleep(AGAIN).await;
+         };
+-        self.no_more_missing(&views, shown)?;
+         clocks_agree(&views)?;
+         let over = all_over_by(&views);
+         let mut clocks = clocks(&views);
+@@ -342,7 +341,6 @@
+                 tokio::time::sleep(AGAIN).await;
+                 continue;
+             }
+-            self.no_more_missing(&views, shown)?;
+             self.bring_in(unsettled(views, self.store).await, floor)
+                 .await?;
+             return Ok(floor);

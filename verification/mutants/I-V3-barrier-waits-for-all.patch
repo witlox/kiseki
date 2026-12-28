@@ -1,11 +1,11 @@
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -3880,7 +3880,7 @@
+@@ -3963,7 +3963,7 @@
                      rounds.local,
                      &*prune_store,
                      &read_recovery,
 -                    Some(min_acks),
 +                    None,
                      None,
-                     begin,
-                 )
+                     // A barrier in a term that has recovered waits as always.
+                     excused.as_ref().filter(|_| !recovered_this_term),

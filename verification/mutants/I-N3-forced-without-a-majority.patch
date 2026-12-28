@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -37,7 +37,7 @@
+ 
+     /// Whether so many of them are a majority.
+     pub(crate) fn go_on_with(&self, here: usize) -> bool {
+-        !self.joint && here > self.ids.len() / 2
++        !self.joint && here >= self.ids.len() / 2
+     }
+ }
+ 

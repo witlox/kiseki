@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
-index 5e8f1a14..b65f2bb0 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -1773,7 +1773,7 @@ impl RaftShardStore {
+@@ -2027,7 +2027,7 @@
          let order = FenceOrder {
              node: gone,
              stamp: recovery.fence_stamp(term),
 -            fenced: true,
 +            fenced: false,
          };
-         futures::future::try_join_all(others().map(|node| async move {
-             if node == self.node_id {
+         let others = others().collect();
+         self.fence_at(shard_id, intents, &others, order).await?;

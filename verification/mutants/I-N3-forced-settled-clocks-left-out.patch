@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -156,7 +156,7 @@
+ /// until these `views` were given: its clock is not further ahead of theirs than
+ /// [`SKEW_MS`].
+ pub(crate) fn all_over_by(views: &Views) -> u64 {
+-    let clocks = views.values().map(|v| v.wall_ms.max(v.settled_ms));
++    let clocks = views.values().map(|v| v.wall_ms);
+     let latest = clocks.max().unwrap_or(u64::MAX);
+     latest.saturating_add(MAX_AHEAD_MS + SKEW_MS)
+ }

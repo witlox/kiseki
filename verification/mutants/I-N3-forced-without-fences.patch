@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft_shard_store/forced.rs
++++ b/crates/kiseki-log/src/raft_shard_store/forced.rs
+@@ -163,7 +163,6 @@
+         }
+         let _excuse = recovery.excuse(missing.silent.iter().copied().chain([gone]).collect());
+         let here: BTreeSet<u64> = views.keys().map(|n| n.0).collect();
+-        forced.fence(&recovery, &here).await?;
+         let floor = tokio::time::timeout(FORCED_MAX, forced.floor(&here, shown));
+         let floor = floor.await.map_err(|_| LogError::Unavailable)??;
+ 

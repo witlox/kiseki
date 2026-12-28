@@ -1,6 +1,6 @@
 # A dead voter cannot be removed
 
-**Status:** the part without loss is built (ADR-047 R3-9, 2026-12-24); the part with possible loss is decided (owner, 2026-12-26: allowed, with two operators) and not built. Raised 2026-12-24, adversary gate 2 of `I-L16` slice A. **To:** owner (what a forced removal may
+**Status:** the part without loss is built (ADR-047 R3-9, 2026-12-24); the part with possible loss is decided (owner, 2026-12-26: allowed, with two operators) and half built (R3-13: the shard's part is, 2026-12-28; the request and the command are not). Raised 2026-12-24, adversary gate 2 of `I-L16` slice A. **To:** owner (what a forced removal may
 lose), architect, implementer. **Severity:** high for availability; nothing acknowledged is lost.
 **Found by:** reading.
 

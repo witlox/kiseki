@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3997,7 +3997,7 @@
+                                 if all_but(excused.as_ref(), &views, &answers.voters) =>
+                             {
+                                 match committer.restore_available(&views) {
+-                                    Ok(_) => recovered_for_removal = true,
++                                    Ok(_) => recovered_for_removal = false,
+                                     Err(e) => {
+                                         tracing::warn!(shard_id = %shard_id.0, error = %e, "LeaderSink: recovery restore failed — retrying");
+                                     }

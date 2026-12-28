@@ -9,7 +9,7 @@ use kiseki_common::time::HybridLogicalClock;
 
 use crate::intent::{IntentError, PerspectiveSeq, WriteIntent};
 use crate::settled::Settled;
-use crate::voter::{Bar, VoterView};
+use crate::voter::{Bar, VoterView, MAX_AHEAD_MS};
 
 /// How far the floor stays behind the clocks. A put that takes longer is
 /// refused.
@@ -33,6 +33,11 @@ impl Voters {
     /// Whether `min_acks` of them stay once the `draining` nodes are gone.
     pub(crate) fn can_give(&self, min_acks: usize, draining: &BTreeSet<u64>) -> bool {
         !self.joint && self.ids.difference(draining).count() >= min_acks
+    }
+
+    /// Whether so many of them are a majority.
+    pub(crate) fn go_on_with(&self, here: usize) -> bool {
+        !self.joint && here > self.ids.len() / 2
     }
 }
 
@@ -101,6 +106,74 @@ pub(crate) fn all_others_complete(
     }
 }
 
+/// The voters beside the one that goes that are missing when it is forced out
+/// (ADR-047 R3-13).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Missing {
+    /// They answer, and may have lost intents.
+    pub unsure: BTreeSet<u64>,
+    /// They do not answer.
+    pub silent: BTreeSet<u64>,
+}
+
+impl Missing {
+    pub(crate) fn of(voters: &Voters, gone: u64, views: &Views) -> Self {
+        let mut missing = Self::default();
+        for node in voters.ids.iter().filter(|n| **n != gone) {
+            match views.get(&NodeId(*node)) {
+                None => missing.silent.insert(*node),
+                Some(view) if view.loss.is_some() => missing.unsure.insert(*node),
+                Some(_) => continue,
+            };
+        }
+        missing
+    }
+
+    /// Whether the admins who were `shown` that know of all that is missing now.
+    /// One that was unsure must answer: it may have the only copy of a write, and
+    /// they were not told that its answer would be missing.
+    pub(crate) fn is_within(&self, shown: &Self) -> bool {
+        let named = |n: &u64| shown.unsure.contains(n) || shown.silent.contains(n);
+        self.silent.is_subset(&shown.silent) && self.unsure.iter().all(named)
+    }
+}
+
+/// How far apart the clocks of the nodes may be (`A-NG18`).
+const SKEW_MS: u64 = 5_000;
+
+/// The clock whose reading a majority of the `voters` has reached.
+pub(crate) fn majority_clock(
+    clocks: &BTreeMap<NodeId, u64>,
+    voters: &BTreeSet<u64>,
+) -> Option<u64> {
+    let of_voters = clocks.iter().filter(|(node, _)| voters.contains(&node.0));
+    let mut times: Vec<u64> = of_voters.map(|(_, ms)| *ms).collect();
+    times.sort_unstable_by(|a, b| b.cmp(a));
+    times.get(voters.len() / 2).copied()
+}
+
+/// Above every sequence that a voter which does not answer can have accepted
+/// until these `views` were given: its clock is not further ahead of theirs than
+/// [`SKEW_MS`].
+pub(crate) fn all_over_by(views: &Views) -> u64 {
+    let clocks = views.values().map(|v| v.wall_ms.max(v.settled_ms));
+    let latest = clocks.max().unwrap_or(u64::MAX);
+    latest.saturating_add(MAX_AHEAD_MS + SKEW_MS)
+}
+
+/// A voter whose clock is so far from the middle one that nothing follows from
+/// the clocks, and how far, in ms.
+pub(crate) fn clock_off(views: &Views) -> Option<(u64, u64)> {
+    let mut times: Vec<u64> = views.values().map(|v| v.wall_ms).collect();
+    times.sort_unstable();
+    let middle = *times.get(times.len() / 2)?;
+    if times.last()? - times.first()? <= MAX_AHEAD_MS {
+        return None;
+    }
+    let off = views.iter().map(|(n, v)| (v.wall_ms.abs_diff(middle), n.0));
+    off.max().map(|(ms, node)| (node, ms))
+}
+
 /// The fences that may be lifted, as (who holds it, whom it is about): those
 /// of voters that have promised the floor. It may have moved without them.
 pub(crate) fn liftable(
@@ -125,10 +198,7 @@ pub(crate) fn next_floor(
     floor: Option<PerspectiveSeq>,
     barred: Option<PerspectiveSeq>,
 ) -> Option<PerspectiveSeq> {
-    let of_voters = clocks.iter().filter(|(node, _)| voters.contains(&node.0));
-    let mut times: Vec<u64> = of_voters.map(|(_, ms)| *ms).collect();
-    times.sort_unstable_by(|a, b| b.cmp(a));
-    let reached = times.get(voters.len() / 2)?;
+    let reached = majority_clock(clocks, voters)?;
     let next = PerspectiveSeq(HybridLogicalClock {
         physical_ms: reached.checked_sub(LAG_MS)?,
         logical: u32::MAX,
@@ -569,5 +639,56 @@ mod tests {
         assert_eq!(due(&round, &log_of(&[3])), []);
         round.views.remove(&NodeId(3));
         assert_eq!(due(&round, &log), []);
+    }
+
+    /// ADR-047 R3-13: a forced removal goes on only if nothing more is missing than
+    /// the admins were shown, and those they were told would answer do.
+    #[test]
+    fn a_removal_loses_no_more_than_was_shown() {
+        let of = |ids: u64| Voters {
+            ids: voters(ids),
+            index: 7,
+            joint: false,
+        };
+        let now = Missing::of(&of(5), 1, &views([(2, view(&[])), (3, lost(&[]))]));
+        let missing = |unsure: &[u64], silent: &[u64]| Missing {
+            unsure: unsure.iter().copied().collect(),
+            silent: silent.iter().copied().collect(),
+        };
+        assert_eq!(now, missing(&[3], &[4, 5]));
+        assert!(now.is_within(&now));
+        assert!(now.is_within(&missing(&[], &[3, 4, 5])), "3 has come back");
+        assert!(now.is_within(&missing(&[2, 3], &[4, 5])), "2 is complete");
+        assert!(!now.is_within(&missing(&[], &[4, 5])), "3 was not named");
+        assert!(!now.is_within(&missing(&[3], &[4])), "5 was not named");
+        assert!(!now.is_within(&missing(&[3, 5], &[4])), "5 was to answer");
+
+        assert!(of(5).go_on_with(3) && !of(5).go_on_with(2));
+        assert!(!of(4).go_on_with(2), "half of them");
+    }
+
+    /// ADR-047 R3-13: above what a voter that does not answer may have accepted,
+    /// by the latest clock or floor that the others know.
+    #[test]
+    fn the_floor_of_a_removal_is_above_what_the_others_can_have() {
+        let at = |wall_ms, settled_ms| VoterView {
+            wall_ms,
+            settled_ms,
+            ..VoterView::default()
+        };
+        let clocks = views([(1, at(100_000, 0)), (2, at(103_000, 0))]);
+        assert_eq!(all_over_by(&clocks), 128_000);
+        let settled = views([(1, at(100_000, 110_000)), (2, at(103_000, 0))]);
+        assert_eq!(all_over_by(&settled), 135_000);
+
+        assert_eq!(clock_off(&clocks), None);
+        let ahead = [
+            (1, at(100_000, 0)),
+            (2, at(130_000, 0)),
+            (3, at(101_000, 0)),
+        ];
+        assert_eq!(clock_off(&views(ahead)), Some((2, 29_000)));
+        let behind = [(1, at(79_999, 0)), (2, at(100_000, 0)), (3, at(100_000, 0))];
+        assert_eq!(clock_off(&views(behind)), Some((1, 20_001)));
     }
 }

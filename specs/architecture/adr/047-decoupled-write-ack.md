@@ -418,7 +418,7 @@ succeed. Such a write now takes the way of an NFS create:
 after an answer it did not get can be told 412 because of its own first try, as with any S3 service.
 
 ### R3-13. Forcing out a voter although another one is missing
-**Design, revision 3, 2026-12-28; not built.** Decided by the owner on 2026-12-26: it may lose acknowledged writes, and takes
+**Design, revision 3, 2026-12-28. Built: slices 1 and 2; no operator can ask for it before slice 3.** Decided by the owner on 2026-12-26: it may lose acknowledged writes, and takes
 two different cluster admins (`specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`). It is a step of a drain: only
 a draining node can be forced out, so its replacements are placed and `I-N3`'s floor of voters holds as always. Gate 1
 (adversary) rejected revision 1; what it found is marked *(G1-n)*, and what it found in revision 2 *(A)* to *(D)*.
@@ -463,13 +463,17 @@ This is for every write, forced removal or not, and closes the same hole for a v
    *(G1-7: so far ahead of its clock may a voter accept a sequence, R3-3)* + 5 s (the skew assumed between clocks, `A-NG18`). Until a majority of the
    clocks is `lag` past `W`, rounds go on in which **`D` and the silent voters are excused**: a round counts if all voters that are not excused have
    answered. They ask for the usual promise (clocks − `lag`), never for `W` itself: that would refuse everybody's new writes. They
-   bring everything into the log that `L` holds, and **propose no floor** *(C)*. Up to here nothing is lost, and giving up costs nothing.
+   bring everything into the log that `L` holds, and **propose no floor** *(C)*; one that has the ordinary number of complete voters may, as always. Up to here nothing is lost. A removal that is given up leaves
+   `D` fenced until a round lifts that, and sealed if it has answered: then it leaves without a loss once the others allow it.
 5. *The floor.* `D` is asked once more to seal itself. If it answers, this ends, and the removal without loss goes on. The request is
-   confirmed once more with the control plane. Then one floor is proposed, at or above `W`, from a last excused round. From here on what only `D` or `M` had
+   confirmed once more with the control plane. The voters that have answered since the fences lack no more than was shown, or this ends: one that was
+   complete at step 2 can have lost its intents since. What they hold is stored at the leader as soon as it is seen, not only at the end. Then one floor is proposed, at or above `W`, from a last excused round. From here on what only `D` or `M` had
    never enters the log.
-6. *The membership* changes, if it is still the one that was asked.
+6. *The membership* changes, if it is still the one that was asked. The floor and this are tried for 30 s together, as long as the same nodes vote. If that fails, writes may be lost and `D` may be a voter still;
+   the answer says so (`HalfDone`), and it is not the answer of a removal that lost nothing.
 
-**How long.** 35 s, and the spread between the clocks of `L`, and up to 5 s for the last round. If that spread is more than 20 s the removal is refused and names the
+**How long.** 35 s, and the spread between the clocks of `L`, up to 10 s for the last round if a voter is silent, and more if somebody waits for a barrier meanwhile: such a round
+waits for the silent ones as always. After 120 s in all it is given up. If that spread is more than 20 s the removal is refused and names the
 node whose clock is off. New writes go on meanwhile if they went on before. Reads, barriers and deletes that were refused before stay refused until the end.
 
 **The excuse belongs to the removal.** It holds from step 3 until the removal has ended, one way or the other, on this leader. It
@@ -528,7 +532,7 @@ knows one shared token and no persons.
 - Clocks are trusted as everywhere in this section: a sequence that is only on `D` and a silent voter was admitted by their clocks.
 - When a voter of `M` comes back, the alarm for intents that the floor passed unseen goes off for what was lost. That is what it is for.
 
-**Slices.** (1) What a put's answer names, for every write. *Built 2026-12-28; the others are not.* (2) The removal on the shard. (3) The request, the two calls, the driver, the audit, the command line.
+**Slices.** (1) What a put's answer names, for every write. *Built 2026-12-28.* (2) The removal on the shard. *Built 2026-12-28.* (3) The request, the two calls, the driver, the audit, the command line.
 Tests that come first: an ingress node with an old membership, cut off together with a silent voter; a barrier that waits during an
 excused recovery; `D` coming back during the wait; a DELETE that a returning voter must not undo.
 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -167,7 +167,7 @@
+     let mut times: Vec<u64> = views.values().map(|v| v.wall_ms).collect();
+     times.sort_unstable();
+     let middle = *times.get(times.len() / 2)?;
+-    if times.last()? - times.first()? <= MAX_AHEAD_MS {
++    if times.last()? - times.first()? <= u64::MAX {
+         return None;
+     }
+     let off = views.iter().map(|(n, v)| (v.wall_ms.abs_diff(middle), n.0));
