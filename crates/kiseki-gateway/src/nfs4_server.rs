@@ -23,8 +23,10 @@ pub use crate::nfs4_state::{SessionManager, StateId};
 use crate::nfs4_state::{LEASE, MAX_KEPT, SLOTS};
 use crate::nfs_lock::Range;
 use crate::nfs_ops::{AclRefused, CreateHow, FileHandle, HandleKind, NfsContext, Place};
+use crate::nfs_recording::{operation4, recorded};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::{GatewayOps, NewRights};
+use crate::recording::moved;
 use kiseki_common::ids::CompositionId;
 use kiseki_common::locks::LockOrDie;
 use kiseki_common::rights::{Groups, Identity, Who};
@@ -498,6 +500,37 @@ const fn needs_posix_read_floor(op_code: u32) -> bool {
     )
 }
 
+/// `op_code` is over with `status` before it was looked at.
+fn refused_early(op_code: u32, status: u32) -> (u32, Vec<u8>) {
+    let (status, mut result) = refused(op_code, status);
+    // SETATTR4res is a struct: its `attrsset` bitmap follows the status even on error (RFC
+    // 8881 §18.30). Every other result of an op that comes here is void on error.
+    if op_code == op::SETATTR {
+        result.extend([0; 4]);
+    }
+    (status, result)
+}
+
+/// Whether the arguments of a SETATTR change who may do what.
+pub(crate) fn changes_rights(mut arguments: XdrReader<'_>) -> bool {
+    let _stateid = arguments.read_opaque_fixed(16);
+    read_fattr4(&mut arguments).is_ok_and(|asked| {
+        let whose = asked.owner.is_some() || asked.group.is_some();
+        whose || asked.acl.is_some() || asked.mode.is_some()
+    })
+}
+
+/// Whether an OPEN with these arguments makes the file if it is not there.
+pub(crate) fn may_make(mut arguments: XdrReader<'_>) -> bool {
+    // A seqid, what is shared and what is denied, and the number of the client.
+    let _ = arguments.read_opaque_fixed(5 * 4);
+    let _owner = arguments.read_opaque();
+    arguments.read_u32().is_ok_and(|how| how == OPEN4_CREATE)
+}
+
+/// `opentype4`: the file is made if it is not there.
+const OPEN4_CREATE: u32 = 1;
+
 /// How many operations one COMPOUND may have (C-ADV-3).
 const MAX_OPS: u32 = 32;
 
@@ -573,26 +606,22 @@ async fn dispatch_compound<G: GatewayOps>(
             }
         }
 
-        if !floor_checked && needs_posix_read_floor(op_code) {
-            floor_checked = true;
-            if let Err(e) = ctx.posix_read_floor().await {
-                let refusal = io_or_retry(&e);
-                let mut w = XdrWriter::new();
-                w.write_u32(op_code);
-                w.write_u32(refusal);
-                // SETATTR4res is a struct: its `attrsset` bitmap follows
-                // the status even on error (RFC 8881 §18.30). Every other
-                // gated op's result is void on error.
-                if op_code == op::SETATTR {
-                    w.write_u32(0);
+        let meets_floor = !floor_checked && needs_posix_read_floor(op_code);
+        floor_checked |= meets_floor;
+        let edge = ctx.edges().map(|edges| &edges.v4);
+        let operation = operation4(op_code, reader);
+        let act = Box::pin(async {
+            if meets_floor {
+                if let Err(e) = ctx.posix_read_floor().await {
+                    return refused_early(op_code, io_or_retry(&e));
                 }
-                op_results.push(w.into_bytes());
-                compound_status = refusal;
-                break;
             }
-        }
-
-        let (status, result) = process_op(op_code, reader, ctx, (sessions, by), &mut state).await;
+            process_op(op_code, reader, ctx, (sessions, by), &mut state).await
+        });
+        let asks = (ctx.who(), ctx.way());
+        let done = recorded(edge, asks, operation, act, |(status, _)| *status).await;
+        let (status, result) =
+            done.unwrap_or_else(|| refused_early(op_code, nfs4_status::NFS4ERR_DELAY));
         op_results.push(result);
 
         if status != nfs4_status::NFS4_OK {
@@ -1439,6 +1468,7 @@ async fn op_read<G: GatewayOps>(
     // The COMPOUND met the I-V3 floor before its first reading op.
     let status = match ctx.read_floor_met(fh, offset, count).await {
         Ok(resp) => {
+            moved(resp.data.len() as u64);
             w.write_u32(nfs4_status::NFS4_OK);
             w.write_bool(resp.eof);
             w.write_opaque(&resp.data);
@@ -1482,6 +1512,7 @@ async fn op_write<G: GatewayOps>(
     // or CLOSE. Until then the client has to keep the data.
     let status = if let Some(fh) = state.current_fh {
         let verifier = ctx.write_verifier();
+        moved(data.len() as u64);
         let committed = match ctx.write_at(&fh, offset, &data, stable).await {
             Ok(committed) => committed,
             Err(e) => {
@@ -2125,7 +2156,6 @@ async fn op_open<G: GatewayOps>(
     // kernel cat-ENOENT surfaced by Phase 15c.3 e2e). Fixed by
     // parsing the full args grammar.
     const OPEN4_NOCREATE: u32 = 0;
-    const OPEN4_CREATE: u32 = 1;
     const UNCHECKED4: u32 = 0;
     const GUARDED4: u32 = 1;
     const EXCLUSIVE4: u32 = 2;
@@ -3366,7 +3396,7 @@ mod tests {
     use crate::error::GatewayError;
     use crate::mem_gateway::InMemoryGateway;
     use crate::nfs::NfsGateway;
-    use crate::nfs4_state::Way;
+    use crate::nfs4_state::{ShownAs, Way};
     use crate::nfs_gss::{Gss, Shown, Ticket, Tickets};
     use crate::nfs_ops::NfsContext;
     use crate::nfs_pass::NoPass;
@@ -4664,6 +4694,7 @@ mod tests {
                 digest: [0; 32],
             };
             let way = Way {
+                shown: ShownAs::Certificate,
                 bound: Some(Arc::clone(&on)),
                 key: None,
                 gss: Some(Arc::clone(&gss)),

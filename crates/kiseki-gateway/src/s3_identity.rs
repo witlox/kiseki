@@ -151,6 +151,16 @@ impl PeerTenant {
             .filter(|(_, until_ms)| now_ms <= *until_ms)
             .map(|(tenant, _)| tenant)
     }
+
+    /// Whose a request is by the certificate alone, which names a tenant and nobody in it
+    /// (ADR-059 D3).
+    pub(crate) fn caller(self, now_ms: u64) -> Option<Caller> {
+        self.at(now_ms).map(|tenant| Caller {
+            who: Requester::unidentified(tenant),
+            signed: None,
+            over_tls: true,
+        })
+    }
 }
 
 /// Whose a request is, and what its signature says of the body.
@@ -253,15 +263,10 @@ impl S3Access {
         let certified = peer.and_then(|peer| peer.at(now_ms));
         // A signature that is there is judged, whatever the certificate says.
         let Some(claim) = crate::s3_auth::claim(method, uri, headers, now_ms)? else {
-            let tenant = certified.ok_or(Refusal::AccessDenied(
+            let by_certificate = peer.and_then(|peer| peer.caller(now_ms));
+            return by_certificate.ok_or(Refusal::AccessDenied(
                 "the request has no signature and no tenant's certificate",
-            ))?;
-            return Ok(Caller {
-                // A certificate names a tenant and nobody in it (ADR-059 D3).
-                who: Requester::unidentified(tenant),
-                signed: None,
-                over_tls,
-            });
+            ));
         };
         let (key, session) = (claim.access_key(), claim.session());
         let (secret, who) = keys.find(key, session).await?;
@@ -318,6 +323,16 @@ impl Caller {
     #[must_use]
     pub fn known_as(&self) -> Option<OrgId> {
         (self.over_tls || self.signed.is_some()).then_some(self.who.tenant())
+    }
+
+    /// What the request shows, for its record (`I-NG7`): the id of a key, which is no
+    /// secret, or the tenant of a certificate.
+    pub(crate) fn principal(&self) -> Arc<str> {
+        match (&self.signed, self.known_as()) {
+            (Some(signed), _) => Arc::from(signed.key.as_str()),
+            (None, Some(tenant)) => crate::recording::certificate_of(tenant),
+            (None, None) => Arc::from("unauthenticated"),
+        }
     }
 
     /// Whether the request came over TLS (ADR-058 D3): what this connection
@@ -437,7 +452,15 @@ mod tests {
 
     fn router(gateway: &Arc<InMemoryGateway>, access: S3Access) -> Router {
         let gateway = S3Gateway::new(Arc::clone(gateway));
-        crate::s3_server::s3_router_with_peers(gateway, access, None, None, HashMap::new(), None)
+        crate::s3_server::s3_router_with_peers(
+            gateway,
+            access,
+            None,
+            None,
+            None,
+            HashMap::new(),
+            None,
+        )
     }
 
     struct Answer {
@@ -529,6 +552,18 @@ mod tests {
 
     const KEY_A: (&str, &str) = ("KEY-A", "secret-a");
     const KEY_B: (&str, &str) = ("KEY-B", "secret-b");
+
+    /// `I-NG7`: the record names the key, and never its secret.
+    #[tokio::test]
+    async fn a_record_names_the_key_that_signed() {
+        let (parts, _) = signed(KEY_A, (None, "GET", "/bucket-b"), "", "").into_parts();
+        let head = (&parts.method, &parts.uri, &parts.headers);
+        let caller = judged()
+            .caller(head, None, crate::s3_server::now_ms())
+            .await;
+        let caller = caller.map_err(|_| "refused").unwrap();
+        assert_eq!(&*caller.principal(), "KEY-A");
+    }
 
     /// D3's table. Whose a request is shows in whose the bucket is that it
     /// makes: only its owner can see it.

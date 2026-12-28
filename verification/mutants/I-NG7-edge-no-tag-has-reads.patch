@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/operation_records/demands.rs
++++ b/crates/kiseki-server/src/operation_records/demands.rs
+@@ -33,6 +33,7 @@
+             .staleness_terms(namespace, tenant)
+             .await
+             .has_hipaa
++            && tenant.0.is_nil()
+     }
+ }
+ 

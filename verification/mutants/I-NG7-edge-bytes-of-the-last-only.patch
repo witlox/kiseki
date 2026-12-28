@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -93,7 +93,7 @@
+ 
+ /// So much content went in or out.
+ pub fn moved(bytes: u64) {
+-    see(|seen| seen.bytes = seen.bytes.saturating_add(bytes));
++    see(|seen| seen.bytes = bytes);
+ }
+ 
+ /// A right is wanting. The client may be told that the thing is not there, or that the

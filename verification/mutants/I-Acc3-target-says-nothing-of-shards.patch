@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/changes.rs b/crates/kiseki-gateway/src/mem_gateway/changes.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
-@@ -203,7 +203,7 @@
-         let target = self.may_change(who, namespace, FileRef::Name(to), wants);
-         let target = target.await?.ok_or_else(nothing_there)?;
+@@ -245,7 +245,7 @@
+         recording::saw(namespace, there.map(|there| there.object.id));
+         let target = target?.ok_or_else(nothing_there)?;
          let mut judged_by = self.positions(&source, directory)?;
 -        judged_by.and(&self.positions(&target, directory)?);
 +        let _ = self.positions(&target, directory)?;

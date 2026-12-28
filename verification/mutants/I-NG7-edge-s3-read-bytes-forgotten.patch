@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -999,7 +999,6 @@
+         }
+     }
+ 
+-    moved(body_bytes.len() as u64);
+     // Construct headers via static `HeaderName` constants
+     // and `HeaderValue::from(<u64>)` for the content-length
+     // (infallible). The previous shape allocated 5 Strings

@@ -1,12 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/changes.rs b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+index 44bf7c3f..ec6c0e41 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
-@@ -95,7 +95,8 @@
-         let until = in_time();
+@@ -112,6 +112,7 @@ impl InMemoryGateway {
          let look = self.look_at(&counts, which, until).await?;
          let look = look.ok_or_else(nothing_there)?;
--        match self.decide(who, &counts, &look, wants, until).await? {
-+        let says = self.decide(who, &counts, &look, wants, until).await?;
-+        match if look.name.is_empty() { says } else { Verdict::Yes } {
+         let verdict = self.decide(who, &counts, &look, wants, until).await?;
++        let verdict = if look.name.is_empty() { verdict } else { Verdict::Yes };
+         match heard(&counts, look.there.as_ref(), verdict) {
              Verdict::Yes => Ok(Some(Allowed { counts, look })),
              Verdict::Refused => Err(GatewayError::AccessDenied),
-             Verdict::NotThere => Err(nothing_there()),

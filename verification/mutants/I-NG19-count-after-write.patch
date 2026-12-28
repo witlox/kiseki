@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+index 8a704931..b10c0b54 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -912,6 +912,8 @@
-             .apply_workflow_ref_policy(principal, tenant, workflow_ref.is_some())
-             .await?;
+@@ -993,6 +993,8 @@ impl ServerImpl {
+                 .await?;
  
-+        self.count_unattributed(unattributed, cf, tenant); // MUTANT (F2): counted before the write.
-+        let unattributed = false;
-         // Nobody could reach it (ADR-059 D1).
-         if req.name.is_empty() {
-             return Err(Status::invalid_argument("name required"));
+             moved(req.data.len() as u64);
++            self.count_unattributed(unattributed, tenant); // MUTANT (F2): counted before the write.
++            let unattributed = false;
+             // Nobody could reach it (ADR-059 D1).
+             if req.name.is_empty() {
+                 return Err(Status::invalid_argument("name required"));

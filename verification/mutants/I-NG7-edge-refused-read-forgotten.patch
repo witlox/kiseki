@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -198,7 +198,7 @@
+         let place = match (place, seen.namespace) {
+             (Some(place), _) => Some(place),
+             // A read of which nothing has been shown yet: only now it is known where it was.
+-            (None, _) if outcome.is_refusal() => Some(self.place(&asked, need).await?),
++            (None, _) if outcome.is_refusal() && seen.bytes > 0 => Some(self.place(&asked, need).await?),
+             (None, Some(ns)) if self.demands.reads_in(asked.who.tenant(), ns).await => {
+                 Some(self.place(&asked, need).await?)
+             }

@@ -1,18 +1,18 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
-index 0b43b318..aca57a11 100644
+index 8a704931..4cbea0f7 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1467,7 +1467,12 @@ impl ServerImpl {
-                 workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
-             )
-             .await?;
--        let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
+@@ -1457,7 +1457,12 @@ impl ServerImpl {
+                     workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
+                 )
+                 .await?;
+-            let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
 +        let upload = self.open_upload_id(principal, &req.upload_id, &who).await.unwrap_or_else(|_| Upload {
 +            who: who.clone(),
 +            namespace_id: NamespaceId(uuid::Uuid::nil()),
 +            id: req.upload_id.clone(),
 +            name: None,
 +        }); // MUTANT
-         // A client that lists nothing means every part.
-         let listed = |part: np::PartEtag| {
-             let etag = part.etag.unwrap_or_default().value;
+             // A client that lists nothing means every part.
+             let listed = |part: np::PartEtag| {
+                 let etag = part.etag.unwrap_or_default().value;

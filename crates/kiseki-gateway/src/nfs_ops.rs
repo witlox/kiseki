@@ -22,6 +22,7 @@ use crate::nfs4_acl::{self, Ace};
 use crate::nfs4_server::SessionManager;
 use crate::nfs4_state::{By, Way};
 use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
+use crate::nfs_recording::NfsEdges;
 use crate::ops::{
     Directory, FileList, FileNow, FileRef, GatewayOps, NewRights, NextVersion, ReadSurface,
     RightsChange, Sends, Tells, Wants, FIND_TRIES,
@@ -180,6 +181,8 @@ pub struct NfsContext<G: GatewayOps> {
     own_uid: Option<u32>,
     /// How the call came.
     way: Way,
+    /// Where each call is recorded.
+    edges: Option<NfsEdges>,
 }
 
 impl<G: GatewayOps> std::ops::Deref for NfsContext<G> {
@@ -320,6 +323,7 @@ impl<G: GatewayOps> NfsShared<G> {
             who,
             own_uid: None,
             way: Way::default(),
+            edges: None,
         }
     }
 
@@ -459,6 +463,7 @@ impl<G: GatewayOps> NfsContext<G> {
             who,
             own_uid: None,
             way: Way::default(),
+            edges: None,
         }
     }
 
@@ -487,6 +492,17 @@ impl<G: GatewayOps> NfsContext<G> {
 
     pub(crate) const fn way(&self) -> &Way {
         &self.way
+    }
+
+    /// The same, where each call leaves its record at `edges` (`I-NG7`).
+    #[must_use]
+    pub fn with_recording(mut self, edges: Option<NfsEdges>) -> Self {
+        self.edges = edges;
+        self
+    }
+
+    pub(crate) const fn edges(&self) -> Option<&NfsEdges> {
+        self.edges.as_ref()
     }
 
     /// Who asks, for what the server remembers of them.
@@ -1772,6 +1788,9 @@ impl<G: GatewayOps> NfsContext<G> {
             unanswered.insert(own.clone(), sent);
         }
         let answer = self.gateway.change_name(&self.who, change, &sends).await;
+        if answer.is_ok() {
+            crate::recording::took_effect();
+        }
         if !matches!(answer, Err(GatewayError::ServiceUnavailable(_))) {
             self.unanswered().remove(&own);
         }

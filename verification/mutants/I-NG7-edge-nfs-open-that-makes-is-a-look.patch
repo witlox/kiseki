@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -525,7 +525,7 @@
+     // A seqid, what is shared and what is denied, and the number of the client.
+     let _ = arguments.read_opaque_fixed(5 * 4);
+     let _owner = arguments.read_opaque();
+-    arguments.read_u32().is_ok_and(|how| how == OPEN4_CREATE)
++    arguments.read_u32().is_ok_and(|how| how > OPEN4_CREATE)
+ }
+ 
+ /// `opentype4`: the file is made if it is not there.

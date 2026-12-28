@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_recording.rs
++++ b/crates/kiseki-gateway/src/s3_recording.rs
+@@ -28,7 +28,7 @@
+ fn operation(method: &Method, uri: &Uri) -> Option<Operation> {
+     let path = uri.path().strip_prefix('/').unwrap_or_default();
+     let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
+-    if bucket.is_empty() && !path.is_empty() {
++    if bucket.is_empty() && path.is_empty() {
+         return None;
+     }
+     let query = Query::<Vec<(String, String)>>::try_from_uri(uri);

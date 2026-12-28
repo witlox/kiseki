@@ -20,6 +20,7 @@ use kiseki_control::control_audit::{
     GATEWAY_ACTOR,
 };
 
+use super::asked::heard;
 use super::judge::{Judge, Verdict, Wants};
 use super::rights::{in_the_records, RightsSource};
 use super::{
@@ -28,6 +29,7 @@ use super::{
 use crate::error::GatewayError;
 use crate::logged_change::{Became, LoggedChange};
 use crate::ops::{no_lists, FileList, FileRef, NewRights, RightsChange, Sends};
+use crate::recording;
 
 /// How many of these changes a tenant may have in progress on a node. Each has two records
 /// in the audit log, which all tenants share.
@@ -239,7 +241,7 @@ impl InMemoryGateway {
             return Ok(None);
         };
         let judge = Judge::new(who, &counts.now.rights, &look);
-        match judge.says(Wants::SeeRights) {
+        match heard(&counts, look.there.as_ref(), judge.says(Wants::SeeRights)) {
             Verdict::Yes => {}
             Verdict::Refused => return Err(GatewayError::AccessDenied),
             Verdict::NotThere => return Ok(None),
@@ -327,6 +329,9 @@ impl InMemoryGateway {
         let done = self
             .change_list_of(who, namespace, (row, list, directory), &new, of)
             .await;
+        if done.is_ok() {
+            recording::took_effect();
+        }
         record.ended(done).await
     }
 

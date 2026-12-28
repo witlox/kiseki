@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -540,7 +540,6 @@
+     };
+     w.write_u32(status);
+     if let Ok(resp) = result {
+-        moved(resp.data.len() as u64);
+         w.write_bool(resp.eof);
+         w.write_opaque(&resp.data);
+     }

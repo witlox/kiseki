@@ -1,6 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/asked.rs b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+index 6e3c5e18..3e74b5dd 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-@@ -82,10 +82,9 @@
+@@ -117,10 +117,9 @@ impl InMemoryGateway {
              GatewayError::NamespaceNotFound(missing.to_string())
          })?;
          let now = source.namespace(tenant, namespace, OLDEST_RIGHTS).await;
@@ -11,6 +13,6 @@
 +        let Ok(now) = now else {
 +            return Ok(None);
 +        };
+         recording::saw(namespace, None);
          let key = self.tenant_name_key(tenant).await?;
          Ok(Some(Counts { now, ns, key }))
-     }

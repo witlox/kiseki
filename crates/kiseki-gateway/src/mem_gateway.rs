@@ -1484,7 +1484,15 @@ impl InMemoryGateway {
                 let name = self.compositions.upload_name(&upload.id);
                 upload.name.is_none() || upload.name == name
             })
-            .filter(|_| self.compositions.started_upload(&upload.who, &upload.id))
+            .filter(|_| {
+                crate::recording::saw(upload.namespace_id, None);
+                let own = self.compositions.started_upload(&upload.who, &upload.id);
+                if !own {
+                    // They are told that it is not there.
+                    crate::recording::refused();
+                }
+                own
+            })
             .map(|_| upload.id.as_str())
             .ok_or_else(|| GatewayError::NotFound(format!("multipart upload {}", upload.id)))
     }
@@ -4003,7 +4011,9 @@ impl GatewayOps for InMemoryGateway {
         // The floor may have brought the namespace.
         let known = self.compositions.namespace(namespace_id);
         let ours = known.is_some_and(|ns| same_tenant(ns.tenant_id, tenant_id));
-        ours.then_some(()).ok_or_else(absent)
+        ours.then_some(()).ok_or_else(absent)?;
+        crate::recording::saw(namespace_id, None);
+        Ok(())
     }
 
     async fn presented_read_floor(
@@ -4712,6 +4722,8 @@ impl GatewayOps for InMemoryGateway {
         self.await_applied(shard, deadline, "I-V2: create", || async { Ok(seq) })
             .await?;
         if self.outcome(id.0) == Some(true) || self.has_row(id)? {
+            crate::recording::saw(namespace_id, Some(id));
+            crate::recording::took_effect();
             return Ok(id);
         }
         Err(self.name_refused(tenant_id, namespace_id, name).await?)
@@ -4770,6 +4782,7 @@ impl GatewayOps for InMemoryGateway {
                 e
             })?;
         tracing::debug!(comp_id = %comp_id.0, "gateway complete_multipart: success");
+        crate::recording::saw(upload.namespace_id, Some(comp_id));
         Ok(comp_id)
     }
 
@@ -4873,6 +4886,10 @@ impl GatewayOps for InMemoryGateway {
             self.posix_read_floor(namespace_id).await?;
         } else if !self.await_object_read_floor(namespace_id).await?.confirmed {
             return Err(unconfirmed_namespace(namespace_id));
+        }
+        let known = self.compositions.namespace(namespace_id);
+        if known.is_some_and(|ns| same_tenant(ns.tenant_id, tenant_id)) {
+            crate::recording::saw(namespace_id, None);
         }
         // Before the name is opened, which fails for another tenant's.
         match self.compositions.get(composition_id) {
@@ -5264,8 +5281,20 @@ impl InMemoryGateway {
     /// `GatewayError::ForwardToLeader`. When `false`, the openraft
     /// hint is collapsed onto `LeaderUnavailable` as in the legacy
     /// path.
-    #[allow(clippy::too_many_lines)]
     async fn write_impl(
+        &self,
+        req: WriteRequest,
+        with_forwarding: bool,
+    ) -> Result<WriteResponse, GatewayError> {
+        let namespace = req.namespace_id;
+        let written = self.write_judged(req, with_forwarding).await?;
+        crate::recording::saw(namespace, Some(written.composition_id));
+        crate::recording::took_effect();
+        Ok(written)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn write_judged(
         &self,
         req: WriteRequest,
         with_forwarding: bool,

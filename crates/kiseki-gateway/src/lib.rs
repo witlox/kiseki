@@ -31,6 +31,7 @@ mod perspective;
 #[cfg(any(feature = "nfs", feature = "s3"))]
 mod places;
 pub mod pnfs_security_kernel;
+pub mod recording;
 pub mod tenant_key_cache;
 // Only the file layer uses all of it.
 #[cfg(test)]
@@ -132,6 +133,10 @@ pub mod nfs_pass;
 #[cfg(feature = "nfs")]
 mod nfs4_state;
 
+/// `I-NG7`: what a client asks over NFS leaves its record.
+#[cfg(feature = "nfs")]
+pub mod nfs_recording;
+
 #[cfg(feature = "nfs")]
 #[allow(
     missing_docs,
@@ -184,6 +189,8 @@ mod s3_body;
 mod s3_list;
 #[cfg(feature = "s3")]
 mod s3_policy;
+#[cfg(feature = "s3")]
+mod s3_recording;
 
 #[cfg(feature = "s3")]
 pub mod s3_identity;

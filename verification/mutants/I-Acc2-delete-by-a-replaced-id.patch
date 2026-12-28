@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
-index 0b43b318..5e60156f 100644
+index 8a704931..405dcdd1 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1205,7 +1205,7 @@ impl ServerImpl {
-         // replaced since the client looked is not there any more.
-         let floor = crate::ops::ReadSurface::Posix;
-         let name = self.ops.current_name(&who, ns, comp, floor).await;
--        if name.map_err(map_gateway_error)?.is_none() {
-+        if name.map_err(map_gateway_error)?.is_none() && false {
-             return Ok(np::DeleteObjectResponse { removed: false });
-         }
-         match self.ops.delete(&who, ns, comp).await {
+@@ -1187,7 +1187,7 @@ impl ServerImpl {
+             // replaced since the client looked is not there any more.
+             let floor = crate::ops::ReadSurface::Posix;
+             let name = self.ops.current_name(&who, ns, comp, floor).await;
+-            if name.map_err(map_gateway_error)?.is_none() {
++            if name.map_err(map_gateway_error)?.is_none() && false {
+                 not_there();
+                 return Ok(np::DeleteObjectResponse { removed: false });
+             }

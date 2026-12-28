@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+index 8a704931..75d5e204 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1235,7 +1235,7 @@
-                 size: listed.size,
-                 etag: Some(etag_for(listed.object)),
-                 last_modified_millis_since_epoch: listed.written_ms,
--                file: listed.file.0.as_bytes().to_vec(),
+@@ -1293,7 +1293,7 @@ impl ServerImpl {
+                     size: listed.size,
+                     etag: Some(etag_for(listed.object)),
+                     last_modified_millis_since_epoch: listed.written_ms,
+-                    file: listed.file.0.as_bytes().to_vec(),
 +                file: listed.object.0.as_bytes().to_vec(),
-             })
-             .collect();
-         Ok(np::ListObjectsResponse {
+                 })
+                 .collect();
+             Ok(np::ListObjectsResponse {

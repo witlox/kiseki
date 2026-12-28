@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
+@@ -329,7 +329,7 @@
+         let done = self
+             .change_list_of(who, namespace, (row, list, directory), &new, of)
+             .await;
+-        if done.is_ok() {
++        if done.is_err() {
+             recording::took_effect();
+         }
+         record.ended(done).await

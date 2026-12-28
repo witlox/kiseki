@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/s3_identity.rs
++++ b/crates/kiseki-gateway/src/s3_identity.rs
+@@ -329,7 +329,8 @@
+     /// secret, or the tenant of a certificate.
+     pub(crate) fn principal(&self) -> Arc<str> {
+         match (&self.signed, self.known_as()) {
+-            (Some(signed), _) => Arc::from(signed.key.as_str()),
++            (Some(signed), _) if signed.key.is_empty() => Arc::from(""),
++            (Some(_), _) => Arc::from("key"),
+             (None, Some(tenant)) => crate::recording::certificate_of(tenant),
+             (None, None) => Arc::from("unauthenticated"),
+         }

@@ -115,7 +115,7 @@ impl RightsSource for Kept {
     }
 
     async fn new_namespace(&self, _: &Requester) -> Result<MayMake, RightsUnavailable> {
-        Err(RightsUnavailable)
+        Ok(MayMake::Unset)
     }
 }
 

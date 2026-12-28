@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use kiseki_audit::operations::Operation;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::rights::{entry_fault, Identity, Requester};
 use kiseki_composition::node::NodeKind;
@@ -18,15 +19,15 @@ use kiseki_proto::v1::native as np;
 use kiseki_proto::v1::NamedByIssuer;
 use tonic::Status;
 
-use super::server::{
-    ns_from_proto, org_from_proto, validate_idempotency_key, workflow_ref_bytes, ServerImpl,
-};
+use super::recording::Asking;
+use super::server::{ns_from_proto, workflow_ref_bytes, ServerImpl};
 use crate::error::GatewayError;
 use crate::nfs::NfsGateway;
 use crate::nfs_ops::{
     handle_of, CreateHow, FileHandle, HandleKind, NfsAttrs, NfsContext, NfsShared, Place,
 };
 use crate::ops::{GatewayOps, NewRights, RightsChange};
+use crate::recording::moved;
 
 /// The file layer of one namespace, as a requester has it.
 pub type Files = NfsContext<Arc<dyn GatewayOps>>;
@@ -245,18 +246,28 @@ async fn place(files: &Files, parent: Option<&np::Node>, name: &str) -> Result<P
 }
 
 impl ServerImpl {
-    /// Let a request in: its certificate, its tenant's namespace, the floor.
+    /// Whose request it is, and what for.
+    async fn asks_posix<'a>(
+        &self,
+        principal: &'a dyn RequestPrincipal,
+        control: Option<&'a np::ControlFields>,
+        operation: Operation,
+    ) -> Result<Asking<'a>, Status> {
+        let control = control.ok_or_else(invalid)?;
+        self.asks(principal, control, operation).await
+    }
+
+    /// Let a request in: its tenant's namespace, the floor.
     async fn admit<'a>(
         &self,
-        principal: &dyn RequestPrincipal,
-        control: Option<&'a np::ControlFields>,
+        asking: &Asking<'a>,
         namespace: Option<&kiseki_proto::v1::NamespaceId>,
         change: bool,
     ) -> Result<Admitted<'a>, Status> {
-        let control = control.ok_or_else(invalid)?;
-        validate_idempotency_key(&control.idempotency_key)?;
-        let tenant = org_from_proto(control.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
+        let Asking {
+            principal, control, ..
+        } = *asking;
+        let (who, tenant) = (asking.who.clone(), asking.who.tenant());
         let ns = ns_from_proto(namespace)?;
         let mut unattributed = false;
         if change {
@@ -297,19 +308,25 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::PathLookupRequest,
     ) -> Result<np::PathLookupResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, false).await?;
-        let found = if req.parent.is_some() {
-            let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-            by.files.at(&at).await
-        } else {
-            by.files.lookup_by_name(&req.name).await
-        };
-        let (fh, _) = found.map_err(refused_name)?.ok_or_else(no_entry)?;
-        let now = by.files.getattr_written(&fh).await;
-        let now = now.map_err(refused_name)?;
-        let attr = Some(attr(&by.files, &fh, &now));
-        Ok(np::PathLookupResponse { attr })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Look)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, false).await?;
+            let found = if req.parent.is_some() {
+                let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+                by.files.at(&at).await
+            } else {
+                by.files.lookup_by_name(&req.name).await
+            };
+            let (fh, _) = found.map_err(refused_name)?.ok_or_else(no_entry)?;
+            let now = by.files.getattr_written(&fh).await;
+            let now = now.map_err(refused_name)?;
+            let attr = Some(attr(&by.files, &fh, &now));
+            Ok(np::PathLookupResponse { attr })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// The attributes of a node, with all that was written to it here.
@@ -318,11 +335,17 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::GetattrRequest,
     ) -> Result<np::GetattrResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, false).await?;
-        let fh = handle(&by.files, req.node.as_ref())?;
-        let attr = Some(attr_now(&by.files, &fh).await?);
-        Ok(np::GetattrResponse { attr })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Look)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, false).await?;
+            let fh = handle(&by.files, req.node.as_ref())?;
+            let attr = Some(attr_now(&by.files, &fh).await?);
+            Ok(np::GetattrResponse { attr })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Set the mode of something, or the size of a file, stored before the answer.
@@ -331,35 +354,46 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::SetattrRequest,
     ) -> Result<np::SetattrResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, true).await?;
-        let update = req.update.unwrap_or_default();
-        if let Some(mode) = update.mode {
+        // The rights are the greater change, if both are asked for.
+        let operation = match &req.update {
+            Some(update) if update.mode.is_some() => Operation::ChangeRights,
+            _ => Operation::SetAttributes,
+        };
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), operation)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, true).await?;
+            let update = req.update.unwrap_or_default();
+            // The mode can take from who asks what the size needs.
+            if let Some(size) = update.size {
+                let fh = file(&by.files, req.node.as_ref())?;
+                by.files.set_size(&fh, size).await.map_err(refused)?;
+                self.done(&by);
+            }
             let fh = handle(&by.files, req.node.as_ref())?;
-            let new = NewRights::Mode(mode);
-            let changed = by.files.change_rights(&fh, new, by.request_for(&mode));
-            let changed = changed.await.map_err(refused)?;
-            if update.size.is_none() {
+            if let Some(mode) = update.mode {
+                let new = NewRights::Mode(mode);
+                let changed = by.files.change_rights(&fh, new, by.request_for(&mode));
+                let changed = changed.await.map_err(refused)?;
                 self.done(&by);
                 if changed == RightsChange::MadeBefore {
                     return Ok(np::SetattrResponse { attr: None });
                 }
             }
-        }
-        let attr = if let Some(size) = update.size {
-            let fh = file(&by.files, req.node.as_ref())?;
-            by.files.set_size(&fh, size).await.map_err(refused)?;
-            self.done(&by);
-            attr_resized(&by.files, &fh, size).await?
-        } else {
-            let fh = handle(&by.files, req.node.as_ref())?;
-            if update.mode.is_none() {
-                let set = by.files.setattr(&fh, None, None).await;
-                set.map_err(refused)?;
-            }
-            attr_after(&by.files, &fh).await?
-        };
-        Ok(np::SetattrResponse { attr: Some(attr) })
+            let attr = match (update.size, update.mode) {
+                (Some(size), None) => attr_resized(&by.files, &fh, size).await?,
+                (None, None) => {
+                    let set = by.files.setattr(&fh, None, None).await;
+                    set.map_err(refused)?;
+                    attr_after(&by.files, &fh).await?
+                }
+                _ => attr_after(&by.files, &fh).await?,
+            };
+            Ok(np::SetattrResponse { attr: Some(attr) })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// The rights list of a node, for whoever may read it or change the list.
@@ -368,14 +402,20 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::GetFileRightsRequest,
     ) -> Result<np::GetFileRightsResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, false).await?;
-        let fh = handle(&by.files, req.node.as_ref())?;
-        let told = by.files.list_of(&fh).await.map_err(refused)?;
-        Ok(np::GetFileRightsResponse {
-            list: Some(told_list(told.list)),
-            change: told.change.map_or_else(String::new, |c| c.to_string()),
-        })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Look)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, false).await?;
+            let fh = handle(&by.files, req.node.as_ref())?;
+            let told = by.files.list_of(&fh).await.map_err(refused)?;
+            Ok(np::GetFileRightsResponse {
+                list: Some(told_list(told.list)),
+                change: told.change.map_or_else(String::new, |c| c.to_string()),
+            })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Give a node another list, owner or group.
@@ -385,32 +425,40 @@ impl ServerImpl {
         req: np::SetFileRightsRequest,
     ) -> Result<np::SetFileRightsResponse, Status> {
         use np::set_file_rights_request::To;
-        let to = req.to.clone();
-        let new = match req.to {
-            Some(To::List(np::FileRightsList { list, replaces })) => NewRights::List {
-                list: asked_list(list, entry_fault)?,
-                seen: asked_replaces(&replaces)?,
-            },
-            Some(To::Owner(NamedByIssuer { issuer, name })) => NewRights::Owner(Identity {
-                issuer,
-                subject: name,
-                groups: Vec::new().into(),
-            }),
-            Some(To::Group(NamedByIssuer { issuer, name })) => NewRights::Group { issuer, name },
-            None => return Err(Status::invalid_argument("it does not say what to change")),
-        };
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, true).await?;
-        let fh = handle(&by.files, req.node.as_ref())?;
-        let asked = by.request_for(&to);
-        let changed = by.files.change_rights(&fh, new, asked);
-        let changed = changed.await.map_err(refused)?;
-        self.done(&by);
-        let attr = match changed {
-            RightsChange::Made => Some(attr_after(&by.files, &fh).await?),
-            RightsChange::MadeBefore => None,
-        };
-        Ok(np::SetFileRightsResponse { attr })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::ChangeRights)
+            .await?;
+        let act = Box::pin(async {
+            let to = req.to.clone();
+            let new = match req.to {
+                Some(To::List(np::FileRightsList { list, replaces })) => NewRights::List {
+                    list: asked_list(list, entry_fault)?,
+                    seen: asked_replaces(&replaces)?,
+                },
+                Some(To::Owner(NamedByIssuer { issuer, name })) => NewRights::Owner(Identity {
+                    issuer,
+                    subject: name,
+                    groups: Vec::new().into(),
+                }),
+                Some(To::Group(NamedByIssuer { issuer, name })) => {
+                    NewRights::Group { issuer, name }
+                }
+                None => return Err(Status::invalid_argument("it does not say what to change")),
+            };
+            let by = self.admit(&asking, ns, true).await?;
+            let fh = handle(&by.files, req.node.as_ref())?;
+            let asked = by.request_for(&to);
+            let changed = by.files.change_rights(&fh, new, asked);
+            let changed = changed.await.map_err(refused)?;
+            self.done(&by);
+            let attr = match changed {
+                RightsChange::Made => Some(attr_after(&by.files, &fh).await?),
+                RightsChange::MadeBefore => None,
+            };
+            Ok(np::SetFileRightsResponse { attr })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// The names in a directory after `after`, as many as fit.
@@ -419,22 +467,28 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::ReadDirRequest,
     ) -> Result<np::ReadDirResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, false).await?;
-        let dir = handle(&by.files, req.node.as_ref())?;
-        let names = by.files.entries(&dir).await.map_err(refused)?;
-        let from = names.partition_point(|(name, _)| *name <= req.after);
-        // An empty `after` is before every name: none is empty.
-        let rest = names.len() - from;
-        let entries = names.into_iter().skip(from).take(NAMES_AT_ONCE);
-        let entries = entries.map(|(name, fh)| np::ReadDirEntry {
-            name,
-            node: node(&by.files, &fh),
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::List)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, false).await?;
+            let dir = handle(&by.files, req.node.as_ref())?;
+            let names = by.files.entries(&dir).await.map_err(refused)?;
+            let from = names.partition_point(|(name, _)| *name <= req.after);
+            // An empty `after` is before every name: none is empty.
+            let rest = names.len() - from;
+            let entries = names.into_iter().skip(from).take(NAMES_AT_ONCE);
+            let entries = entries.map(|(name, fh)| np::ReadDirEntry {
+                name,
+                node: node(&by.files, &fh),
+            });
+            Ok(np::ReadDirResponse {
+                entries: entries.collect(),
+                more: rest > NAMES_AT_ONCE,
+            })
         });
-        Ok(np::ReadDirResponse {
-            entries: entries.collect(),
-            more: rest > NAMES_AT_ONCE,
-        })
+        self.recorded(&asking, act).await
     }
 
     /// Open a file by its name, or make it.
@@ -443,31 +497,37 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::CreateRequest,
     ) -> Result<np::CreateResponse, Status> {
-        let how = match req.mode() {
-            np::CreateMode::Open => CreateHow::Unchecked { size: None },
-            np::CreateMode::Truncate => CreateHow::Unchecked { size: Some(0) },
-            np::CreateMode::Exclusive => {
-                let verifier = <[u8; 8]>::try_from(req.verifier.as_slice());
-                CreateHow::Exclusive(verifier.map_err(|_| invalid())?)
-            }
-            np::CreateMode::Unspecified => return Err(invalid()),
-        };
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, true).await?;
-        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-        let made = by.files.open_or_make(at.with_mode(req.permissions), how);
-        let made = made.await;
-        let (fh, new) = made.map_err(refused_name)?;
-        self.done(&by);
-        let attr = if let CreateHow::Unchecked { size: Some(size) } = how {
-            attr_resized(&by.files, &fh, size).await?
-        } else if new {
-            attr_after(&by.files, &fh).await?
-        } else {
-            // They have not changed it.
-            attr_now(&by.files, &fh).await?
-        };
-        Ok(np::CreateResponse { attr: Some(attr) })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Create)
+            .await?;
+        let act = Box::pin(async {
+            let how = match req.mode() {
+                np::CreateMode::Open => CreateHow::Unchecked { size: None },
+                np::CreateMode::Truncate => CreateHow::Unchecked { size: Some(0) },
+                np::CreateMode::Exclusive => {
+                    let verifier = <[u8; 8]>::try_from(req.verifier.as_slice());
+                    CreateHow::Exclusive(verifier.map_err(|_| invalid())?)
+                }
+                np::CreateMode::Unspecified => return Err(invalid()),
+            };
+            let by = self.admit(&asking, ns, true).await?;
+            let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+            let made = by.files.open_or_make(at.with_mode(req.permissions), how);
+            let made = made.await;
+            let (fh, new) = made.map_err(refused_name)?;
+            self.done(&by);
+            let attr = if let CreateHow::Unchecked { size: Some(size) } = how {
+                attr_resized(&by.files, &fh, size).await?
+            } else if new {
+                attr_after(&by.files, &fh).await?
+            } else {
+                // They have not changed it.
+                attr_now(&by.files, &fh).await?
+            };
+            Ok(np::CreateResponse { attr: Some(attr) })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Make a directory.
@@ -476,15 +536,21 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::MkdirRequest,
     ) -> Result<np::MkdirResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, true).await?;
-        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-        let at = at.with_mode(req.permissions);
-        let made = by.files.make(at, NodeKind::Directory, by.request());
-        let (fh, attrs) = made.await.map_err(refused_name)?;
-        self.done(&by);
-        let attr = Some(attr(&by.files, &fh, &attrs));
-        Ok(np::MkdirResponse { attr })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Create)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, true).await?;
+            let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+            let at = at.with_mode(req.permissions);
+            let made = by.files.make(at, NodeKind::Directory, by.request());
+            let (fh, attrs) = made.await.map_err(refused_name)?;
+            self.done(&by);
+            let attr = Some(attr(&by.files, &fh, &attrs));
+            Ok(np::MkdirResponse { attr })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Make a symlink.
@@ -493,19 +559,25 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::SymlinkRequest,
     ) -> Result<np::SymlinkResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, true).await?;
-        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-        if req.target.is_empty() {
-            return Err(no_entry());
-        }
-        let made = by
-            .files
-            .make(at, NodeKind::Symlink(req.target), by.request());
-        let (fh, attrs) = made.await.map_err(refused_name)?;
-        self.done(&by);
-        let attr = Some(attr(&by.files, &fh, &attrs));
-        Ok(np::SymlinkResponse { attr })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Create)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, true).await?;
+            let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+            if req.target.is_empty() {
+                return Err(no_entry());
+            }
+            let made = by
+                .files
+                .make(at, NodeKind::Symlink(req.target), by.request());
+            let (fh, attrs) = made.await.map_err(refused_name)?;
+            self.done(&by);
+            let attr = Some(attr(&by.files, &fh, &attrs));
+            Ok(np::SymlinkResponse { attr })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// What whoever asks may do with it.
@@ -514,11 +586,17 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::AccessRequest,
     ) -> Result<np::AccessResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, false).await?;
-        let fh = handle(&by.files, req.node.as_ref())?;
-        let granted = by.files.access(&fh).await.map_err(refused)?;
-        Ok(np::AccessResponse { granted })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Look)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, false).await?;
+            let fh = handle(&by.files, req.node.as_ref())?;
+            let granted = by.files.access(&fh).await.map_err(refused)?;
+            Ok(np::AccessResponse { granted })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Where a symlink leads.
@@ -527,11 +605,17 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::ReadlinkRequest,
     ) -> Result<np::ReadlinkResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, false).await?;
-        let fh = handle(&by.files, req.node.as_ref())?;
-        let target = by.files.readlink(&fh).await.map_err(refused)?;
-        Ok(np::ReadlinkResponse { target })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Look)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, false).await?;
+            let fh = handle(&by.files, req.node.as_ref())?;
+            let target = by.files.readlink(&fh).await.map_err(refused)?;
+            Ok(np::ReadlinkResponse { target })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Remove the name of a file or a symlink.
@@ -540,13 +624,19 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::UnlinkRequest,
     ) -> Result<np::UnlinkResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, true).await?;
-        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-        let removed = by.files.remove(at, Some(false), by.request()).await;
-        removed.map_err(refused_name)?;
-        self.done(&by);
-        Ok(np::UnlinkResponse {})
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Delete)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, true).await?;
+            let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+            let removed = by.files.remove(at, Some(false), by.request()).await;
+            removed.map_err(refused_name)?;
+            self.done(&by);
+            Ok(np::UnlinkResponse {})
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Remove a directory with nothing in it.
@@ -555,13 +645,19 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::RmdirRequest,
     ) -> Result<np::RmdirResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, true).await?;
-        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-        let removed = by.files.remove(at, Some(true), by.request()).await;
-        removed.map_err(refused_name)?;
-        self.done(&by);
-        Ok(np::RmdirResponse {})
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Delete)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, true).await?;
+            let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+            let removed = by.files.remove(at, Some(true), by.request()).await;
+            removed.map_err(refused_name)?;
+            self.done(&by);
+            Ok(np::RmdirResponse {})
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Give a file, a symlink or an empty directory another name.
@@ -570,14 +666,20 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::RenameRequest,
     ) -> Result<np::RenameResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, true).await?;
-        let from = place(&by.files, req.src_parent.as_ref(), &req.src_name).await?;
-        let to = place(&by.files, req.dst_parent.as_ref(), &req.dst_name).await?;
-        let renamed = by.files.rename(from, to, by.request()).await;
-        renamed.map_err(refused_name)?;
-        self.done(&by);
-        Ok(np::RenameResponse {})
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Rename)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, true).await?;
+            let from = place(&by.files, req.src_parent.as_ref(), &req.src_name).await?;
+            let to = place(&by.files, req.dst_parent.as_ref(), &req.dst_name).await?;
+            let renamed = by.files.rename(from, to, by.request()).await;
+            renamed.map_err(refused_name)?;
+            self.done(&by);
+            Ok(np::RenameResponse {})
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Read from a file. What was written to it here is stored first (I-V2).
@@ -586,16 +688,23 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::ReadRequest,
     ) -> Result<np::ReadResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, false).await?;
-        let fh = file(&by.files, req.node.as_ref())?;
-        let count = u32::try_from(req.length.min(MAX_READ)).unwrap_or(u32::MAX);
-        let read = by.files.read_floor_met(&fh, req.offset, count).await;
-        let read = read.map_err(refused)?;
-        Ok(np::ReadResponse {
-            data: read.data,
-            eof: read.eof,
-        })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Read)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, false).await?;
+            let fh = file(&by.files, req.node.as_ref())?;
+            let count = u32::try_from(req.length.min(MAX_READ)).unwrap_or(u32::MAX);
+            let read = by.files.read_floor_met(&fh, req.offset, count).await;
+            let read = read.map_err(refused)?;
+            moved(read.data.len() as u64);
+            Ok(np::ReadResponse {
+                data: read.data,
+                eof: read.eof,
+            })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Write bytes into a file.
@@ -604,16 +713,23 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::WriteRequest,
     ) -> Result<np::WriteResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, true).await?;
-        let fh = file(&by.files, req.node.as_ref())?;
-        // Before the write: if it is lost after this, the client sees another.
-        let verifier = by.files.write_verifier().to_vec();
-        let stable = if req.stable { 2 } else { 0 };
-        let written = by.files.write_at(&fh, req.offset, &req.data, stable).await;
-        written.map_err(refused)?;
-        self.done(&by);
-        Ok(np::WriteResponse { verifier })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Write)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, true).await?;
+            let fh = file(&by.files, req.node.as_ref())?;
+            moved(req.data.len() as u64);
+            // Before the write: if it is lost after this, the client sees another.
+            let verifier = by.files.write_verifier().to_vec();
+            let stable = if req.stable { 2 } else { 0 };
+            let written = by.files.write_at(&fh, req.offset, &req.data, stable).await;
+            written.map_err(refused)?;
+            self.done(&by);
+            Ok(np::WriteResponse { verifier })
+        });
+        self.recorded(&asking, act).await
     }
 
     /// Store what was written to a file, on disk.
@@ -622,12 +738,18 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::FsyncRequest,
     ) -> Result<np::FsyncResponse, Status> {
-        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
-        let by = self.admit(principal, control, ns, false).await?;
-        let fh = file(&by.files, req.node.as_ref())?;
-        by.files.commit_writes(&fh).await.map_err(refused)?;
-        let verifier = by.files.write_verifier().to_vec();
-        Ok(np::FsyncResponse { verifier })
+        let ns = req.namespace_id.as_ref();
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), Operation::Write)
+            .await?;
+        let act = Box::pin(async {
+            let by = self.admit(&asking, ns, false).await?;
+            let fh = file(&by.files, req.node.as_ref())?;
+            by.files.commit_writes(&fh).await.map_err(refused)?;
+            let verifier = by.files.write_verifier().to_vec();
+            Ok(np::FsyncResponse { verifier })
+        });
+        self.recorded(&asking, act).await
     }
 }
 

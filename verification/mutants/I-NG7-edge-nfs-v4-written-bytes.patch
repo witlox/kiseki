@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1512,7 +1512,6 @@
+     // or CLOSE. Until then the client has to keep the data.
+     let status = if let Some(fh) = state.current_fh {
+         let verifier = ctx.write_verifier();
+-        moved(data.len() as u64);
+         let committed = match ctx.write_at(&fh, offset, &data, stable).await {
+             Ok(committed) => committed,
+             Err(e) => {

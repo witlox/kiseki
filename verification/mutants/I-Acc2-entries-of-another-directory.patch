@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/asked.rs b/crates/kiseki-gateway/src/mem_gateway/asked.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-@@ -430,7 +430,7 @@
+@@ -495,7 +495,7 @@
              };
              let below = self.below(counts, &prefix, until).await?;
              let last = below.directories.last().map(|(_, there)| there);
@@ -8,4 +9,4 @@
 +            if directory.is_some_and(|directory| !is_at(last, directory) && false) {
                  continue;
              }
-             match may_list(who, &counts.now.rights, &below) {
+             match heard(counts, last, may_list(who, &counts.now.rights, &below)) {

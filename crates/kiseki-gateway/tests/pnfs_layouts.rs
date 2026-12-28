@@ -109,6 +109,7 @@ fn node(log: &Arc<MemShardStore>, chunks: Arc<dyn AsyncChunkOps>) -> Node {
         rt: tokio::runtime::Handle::current(),
         now_ms: Arc::new(default_now_ms),
         mds_layout_manager: Some(layouts),
+        recording: None,
     };
     Node { gw, mds, ds }
 }

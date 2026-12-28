@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -142,7 +142,7 @@
+             tracing::warn!(code = refusal.answer().1, "S3: a request was refused");
+             let certified = peer.and_then(|peer| peer.caller(now_ms()));
+             if let (Some(edge), Some(caller)) = (&state.recording, certified) {
+-                turned_away(edge, &caller, head).await;
++                let _ = (edge, caller);
+             }
+             refused(&refusal)
+         }

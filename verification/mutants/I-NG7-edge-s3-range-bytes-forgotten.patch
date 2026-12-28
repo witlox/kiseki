@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -972,7 +972,6 @@
+                 use axum::http::HeaderValue;
+                 let slice = body_bytes[start..=end].to_vec();
+                 let slice_len = slice.len();
+-                moved(slice_len as u64);
+                 let total_len = body_bytes.len();
+                 let mut resp = (StatusCode::PARTIAL_CONTENT, slice).into_response();
+                 let h = resp.headers_mut();

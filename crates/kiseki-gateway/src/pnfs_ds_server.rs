@@ -27,6 +27,7 @@
 // noise. Same precedent as `nfs_ops.rs`.
 #![allow(clippy::doc_markdown)]
 
+use kiseki_audit::operations::Operation;
 use kiseki_common::ids::OrgId;
 use kiseki_common::rights::Requester;
 use std::net::{SocketAddr, TcpListener};
@@ -40,9 +41,11 @@ use crate::nfs4_server::{
 use crate::nfs4_state::{By, Way};
 use crate::nfs_connection::{Caller, Door, Service};
 use crate::nfs_pass::NfsTls;
+use crate::nfs_recording::recorded;
 use crate::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::{GatewayOps, ReadRequest};
 use crate::pnfs::{FhValidateError, PnfsFhMacKey, PnfsFileHandle};
+use crate::recording::{moved, Edge};
 
 /// Op codes accepted by the DS. Anything outside this set returns
 /// `NFS4ERR_NOTSUPP` per I-PN7.
@@ -99,6 +102,8 @@ pub struct DsContext<G: GatewayOps + Send + Sync + 'static> {
     /// revoked set via the same `TopologyEventBus` that triggered the
     /// recall (out of scope for Phase 15c).
     pub mds_layout_manager: Option<Arc<crate::pnfs::MdsLayoutManager>>,
+    /// Where each READ is recorded (`I-NG7`).
+    pub recording: Option<Arc<Edge>>,
 }
 
 /// Default wall-clock source: `SystemTime::now()` truncated to ms.
@@ -281,7 +286,24 @@ async fn answer_ds<G: GatewayOps + Send + Sync + 'static>(
             }
         }
 
-        let (status, result) = process_ds_op(op_code, reader, ctx, sessions, by, &mut state).await;
+        // Its attributes say nothing of a file. A handle is what the metadata server gave for
+        // it, and one that is forged, withdrawn or too old is a READ that was refused.
+        let operation = (op_code == op::READ).then_some(Operation::Read);
+        let act = process_ds_op(op_code, reader, ctx, sessions, by, &mut state);
+        let asks = (by.0, &by.1.way);
+        let done = recorded(ctx.recording.as_ref(), asks, operation, act, |(s, _)| *s).await;
+        if op_code == op::PUTFH
+            && done
+                .as_ref()
+                .is_some_and(|(s, _)| *s != nfs4_status::NFS4_OK)
+        {
+            // The READ after it does not come to pass.
+            let read = Some(Operation::Read);
+            let nothing = std::future::ready(());
+            let refused = |(): &()| nfs4_status::NFS4ERR_ACCESS;
+            recorded(ctx.recording.as_ref(), asks, read, nothing, refused).await;
+        }
+        let (status, result) = done.unwrap_or_else(|| refused(op_code, nfs4_status::NFS4ERR_DELAY));
         op_results.push(result);
 
         if status != nfs4_status::NFS4_OK {
@@ -518,6 +540,7 @@ async fn op_read_ds<G: GatewayOps + Send + Sync + 'static>(
     };
     w.write_u32(status);
     if let Ok(resp) = result {
+        moved(resp.data.len() as u64);
         w.write_bool(resp.eof);
         w.write_opaque(&resp.data);
     }
@@ -632,6 +655,7 @@ mod tests {
             }),
             now_ms: fixed_clock(1_000),
             mds_layout_manager: None,
+            recording: None,
         };
         (Arc::new(ctx), key)
     }
@@ -774,6 +798,7 @@ mod tests {
             rt: tokio::runtime::Handle::current(),
             now_ms: fixed_clock(1_000),
             mds_layout_manager: Some(Arc::clone(&mgr)),
+            recording: None,
         };
         let comp = kiseki_common::ids::CompositionId(uuid::Uuid::from_bytes([0x33; 16]));
         let layout = mgr.layout_get(
@@ -832,6 +857,7 @@ mod tests {
             rt: tokio::runtime::Handle::current(),
             now_ms: fixed_clock(1_000),
             mds_layout_manager: Some(Arc::clone(&mgr)),
+            recording: None,
         };
         let fh = issue_fh(&key, 5_000, 3);
         let mut buf = XdrWriter::new();

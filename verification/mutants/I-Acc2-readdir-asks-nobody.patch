@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/asked.rs b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+index 6e3c5e18..7c2fcc1c 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-@@ -434,9 +434,7 @@
+@@ -499,9 +499,7 @@ impl InMemoryGateway {
                  continue;
              }
-             match may_list(who, &counts.now.rights, &below) {
+             match heard(counts, last, may_list(who, &counts.now.rights, &below)) {
 -                Verdict::Yes => {}
 -                Verdict::Refused => return Err(GatewayError::AccessDenied),
 -                Verdict::NotThere => return Ok(None),

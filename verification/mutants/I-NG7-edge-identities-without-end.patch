@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -251,7 +251,7 @@
+         };
+         let sealed: Arc<str> = Arc::from(sealed);
+         let mut all = self.sealed.lock().lock_or_die("recording.sealed");
+-        if all.len() >= IDENTITIES_MAX {
++        if all.len() >= usize::MAX {
+             all.clear();
+         }
+         Some(Arc::clone(all.entry(whose).or_insert(sealed)))

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -434,7 +434,6 @@
+     // The dispatcher met the I-V3 floor before this procedure.
+     match ctx.read_floor_met(&fh, offset, count).await {
+         Ok(resp) => {
+-            moved(resp.data.len() as u64);
+             w.write_u32(status::NFS3_OK);
+             // post-op attributes (false = not present)
+             w.write_bool(false);

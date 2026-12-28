@@ -1,18 +1,19 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+index 8a704931..2d07b6c0 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1378,12 +1378,12 @@
-         let who = self.requester(principal, tenant).await?;
-         // I-NG19: refused at init, before any part is buffered
-         // (adversary F1: multipart bypassed the policy).
--        self.apply_workflow_ref_policy(
+@@ -1362,12 +1362,12 @@ impl ServerImpl {
+             let (who, tenant) = (by.who.clone(), by.who.tenant());
+             // I-NG19: refused at init, before any part is buffered
+             // (adversary F1: multipart bypassed the policy).
+-            self.apply_workflow_ref_policy(
 +        let _ = self.apply_workflow_ref_policy( // MUTANT (I-NG19): init is not gated.
-             principal,
-             tenant,
-             workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
-         )
--        .await?;
+                 principal,
+                 tenant,
+                 workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
+             )
+-            .await?;
 +        .await;
-         let ns = ns_from_proto(req.namespace_id.as_ref())?;
-         if req.name.is_empty() {
-             return Err(Status::invalid_argument("name required"));
+             let ns = ns_from_proto(req.namespace_id.as_ref())?;
+             if req.name.is_empty() {
+                 return Err(Status::invalid_argument("name required"));

@@ -109,6 +109,7 @@ async fn server(ca: &Ca, crl: Option<&str>) -> SocketAddr {
         S3Access::Judged(Arc::new(AccessKeyStore::new())),
         None,
         None,
+        None,
         std::collections::HashMap::new(),
         None,
     );

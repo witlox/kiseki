@@ -176,6 +176,7 @@ pub fn serve(gw: &Arc<InMemoryGateway>, tls: NfsTls) -> (SocketAddr, SocketAddr)
         rt: tokio::runtime::Handle::current(),
         now_ms: Arc::new(default_now_ms),
         mds_layout_manager: None,
+        recording: None,
     };
     tokio::spawn(serve_ds_listener(data, Arc::new(ds), None, Some(tls)));
     addresses
@@ -246,7 +247,12 @@ pub async fn read(there: &There, stream: &mut Stream) -> u32 {
 }
 
 pub fn read_call(there: &There) -> Vec<u8> {
-    let mac = PnfsFhMacKey::from_bytes(MAC);
+    read_call_by(there, MAC)
+}
+
+/// The same with a handle that was made with another key, if `mac` is one.
+pub fn read_call_by(there: &There, mac: [u8; 32]) -> Vec<u8> {
+    let mac = PnfsFhMacKey::from_bytes(mac);
     let until = default_now_ms() + 60_000;
     let handle = PnfsFileHandle::issue(&mac, TENANT, NS, there.file, 0, until);
     let mut w = XdrWriter::new();

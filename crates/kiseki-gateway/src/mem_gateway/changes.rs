@@ -9,11 +9,12 @@ use kiseki_composition::look::{names_above, Look};
 use kiseki_composition::node::{NameCondition, NodeCreate, NodeKind};
 use kiseki_composition::rights::{JudgedBy, RightsNote, StoredList};
 
-use super::asked::Counts;
+use super::asked::{heard, Counts};
 use super::judge::{Judge, Verdict, Wants};
 use super::{gateway_read_retry_budget, same_tenant, InMemoryGateway};
 use crate::error::GatewayError;
 use crate::ops::{FileRef, Upload, WriteRequest, WriteSurface};
+use crate::recording;
 
 /// What a change that may be made was judged by.
 pub(super) struct Allowed {
@@ -110,7 +111,8 @@ impl InMemoryGateway {
         let until = in_time();
         let look = self.look_at(&counts, which, until).await?;
         let look = look.ok_or_else(nothing_there)?;
-        match self.decide(who, &counts, &look, wants, until).await? {
+        let verdict = self.decide(who, &counts, &look, wants, until).await?;
+        match heard(&counts, look.there.as_ref(), verdict) {
             Verdict::Yes => Ok(Some(Allowed { counts, look })),
             Verdict::Refused => Err(GatewayError::AccessDenied),
             Verdict::NotThere => Err(nothing_there()),
@@ -238,7 +240,10 @@ impl InMemoryGateway {
             over_names: false,
         };
         let target = self.may_change(who, namespace, FileRef::Name(to), wants);
-        let target = target.await?.ok_or_else(nothing_there)?;
+        let target = target.await;
+        // The request is about what gets the name, and not about what has it now.
+        recording::saw(namespace, there.map(|there| there.object.id));
+        let target = target?.ok_or_else(nothing_there)?;
         let mut judged_by = self.positions(&source, directory)?;
         judged_by.and(&self.positions(&target, directory)?);
         Ok(RightsNote {

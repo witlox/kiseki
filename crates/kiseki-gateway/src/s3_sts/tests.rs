@@ -85,7 +85,7 @@ fn router(access: S3Access) -> Router {
         kiseki_crypto::keys::SystemMasterKey::new([7; 32], kiseki_common::tenancy::KeyEpoch(1)),
     );
     let gateway = S3Gateway::new(gateway);
-    crate::s3_server::s3_router_with_peers(gateway, access, None, None, HashMap::new(), None)
+    crate::s3_server::s3_router_with_peers(gateway, access, None, None, None, HashMap::new(), None)
 }
 
 fn there() -> (Arc<Keys>, Router) {

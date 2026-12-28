@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/recording.rs
++++ b/crates/kiseki-gateway/src/native/recording.rs
+@@ -94,7 +94,7 @@
+     pub(super) async fn turned_away(&self, by: &Asking<'_>, why: &Status) {
+         if let Some(edge) = &self.recording {
+             // Nothing was done, so there is nothing that is not known.
+-            let ended = refusal(Operation::Look, why);
++            let ended = refusal(by.operation, why);
+             let nothing = std::future::ready(());
+             // It is refused either way.
+             let _ = edge.run(by.asked(), nothing, |()| ended).await;

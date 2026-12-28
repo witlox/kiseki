@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -992,7 +992,6 @@
+                 .apply_workflow_ref_policy(principal, tenant, workflow_ref.is_some())
+                 .await?;
+ 
+-            moved(req.data.len() as u64);
+             // Nobody could reach it (ADR-059 D1).
+             if req.name.is_empty() {
+                 return Err(Status::invalid_argument("name required"));

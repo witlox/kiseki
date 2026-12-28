@@ -105,9 +105,23 @@ impl Bound {
     }
 }
 
+/// What a client can show when it connects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ShownAs {
+    /// Nothing: there is no TLS.
+    #[default]
+    Nothing,
+    /// A certificate of the tenant.
+    Certificate,
+    /// A pass, in a certificate of its own.
+    Pass,
+}
+
 /// How a call came.
 #[derive(Clone, Default)]
 pub(crate) struct Way {
+    /// What the client showed when it connected.
+    pub(crate) shown: ShownAs,
     /// Of a connection on which more than one may ask. `None` if it has an identity itself.
     pub(crate) bound: Option<Arc<Bound>>,
     /// Of whom has no identity, if there is TLS.
@@ -1665,6 +1679,7 @@ mod tests {
             digest: [0; 32],
         };
         let way = Way {
+            shown: ShownAs::Certificate,
             bound: Some(Arc::clone(on)),
             ticket: Some(Arc::new(ticket)),
             at: 0,

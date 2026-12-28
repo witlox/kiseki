@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs_connection.rs b/crates/kiseki-gateway/src/nfs_connection.rs
-index c6c86adf..830911fd 100644
 --- a/crates/kiseki-gateway/src/nfs_connection.rs
 +++ b/crates/kiseki-gateway/src/nfs_connection.rs
-@@ -411,7 +411,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send> Connection<'a, S> {
+@@ -411,7 +411,7 @@
      fn way(&self, ticket: Option<Arc<Ticket>>) -> Way {
          let (key, bound) = match &self.shown {
              Shown::Certificate { key, bound, .. } => (*key, Some(Arc::clone(bound))),
@@ -10,4 +9,4 @@ index c6c86adf..830911fd 100644
 +            _ => (None, Some(Arc::default())),
          };
          Way {
-             bound,
+             shown: match &self.shown {

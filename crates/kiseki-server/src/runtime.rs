@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use kiseki_advisory::budget::BudgetConfig;
 use kiseki_advisory::grpc::AdvisoryGrpc;
+use kiseki_audit::operations::Surface;
 use kiseki_control::grpc::ControlGrpc;
 use kiseki_keymanager::grpc::KeyManagerGrpc;
 use kiseki_log::grpc::LogGrpc;
@@ -3310,6 +3311,17 @@ pub async fn run_main(
         tracing::warn!("without KISEKI_DATA_DIR operations on data leave no audit records");
         None
     };
+    let records_of = |surface| {
+        let running = operation_records.as_ref()?;
+        Some(Arc::new(kiseki_gateway::recording::Edge::new(
+            surface,
+            Arc::clone(running.recorder()),
+            Arc::new(crate::operation_records::demands::ByTheControlPlane(
+                cluster_control_store.clone(),
+            )),
+            Arc::clone(&tenant_key_cache),
+        )))
+    };
 
     // What `ControlService` keeps in the control-plane Raft (D28e, I-T4):
     // an approval then holds on every node, and past a restart. Without a
@@ -3490,6 +3502,7 @@ pub async fn run_main(
     let s3_router = kiseki_gateway::s3_server::s3_router_with_peers(
         s3_gw,
         s3_access,
+        records_of(Surface::S3),
         Some(Arc::new(metrics.gateway_requests_total.clone())),
         Some(Arc::new(metrics.gateway_request_duration.clone())),
         s3_peer_addrs,
@@ -3821,9 +3834,13 @@ pub async fn run_main(
         nfs_storage_nodes,
         pnfs_layout_mgr_for_nfs,
     );
+    // I-NG7: only what comes over NFS. The native API records at its own edge.
+    let nfs_edges = records_of(Surface::Nfs3).zip(records_of(Surface::Nfs4));
+    let nfs_edges = nfs_edges.map(|(v3, v4)| kiseki_gateway::nfs_recording::NfsEdges { v3, v4 });
+    let anybody = bootstrap_files.asked_by(bootstrap_files.who().clone());
     tokio::spawn(kiseki_gateway::nfs_server::serve_files(
         nfs_listener,
-        Arc::clone(&bootstrap_files),
+        Arc::new(anybody.with_recording(nfs_edges)),
         None,
         nfs_tls_for_thread,
     ));
@@ -3886,6 +3903,7 @@ pub async fn run_main(
                 rt: tokio::runtime::Handle::current(),
                 now_ms: Arc::new(kiseki_gateway::pnfs_ds_server::default_now_ms),
                 mds_layout_manager: pnfs_layout_mgr.clone(),
+                recording: records_of(Surface::DataServer),
             });
             let ds_tls_for_thread = nfs_tls.clone();
             if let Some(files) = cfg.tls.as_ref().filter(|_| nfs_tls.is_some()) {
@@ -4703,6 +4721,7 @@ pub async fn run_main(
         // I-NG23: lease grants and releases are recorded.
         .with_audit(Arc::clone(&audit_for_ui))
         .with_passes(passes)
+        .with_recording(records_of(Surface::Native))
         .with_stream_cap_rejected_counter(native_stream_cap_rejected)
         .with_tokens_refused_counter(native_tokens_refused)
         // I-NG19: the default policy counts unattributed writes. No tenant

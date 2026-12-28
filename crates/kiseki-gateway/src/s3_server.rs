@@ -22,6 +22,7 @@ use kiseki_common::rights::Requester;
 
 use crate::error::GatewayError;
 use crate::ops::{GatewayOps, ListedPart};
+use crate::recording::{moved, not_there, Edge};
 use crate::s3::{
     AbortMultipartUploadRequest, CompleteMultipartUploadRequest, CreateMultipartUploadRequest,
     GetObjectRequest, PutObjectRequest, S3Gateway, UploadPartRequest,
@@ -29,6 +30,7 @@ use crate::s3::{
 use crate::s3_auth::SignedBody;
 use crate::s3_identity::{Caller, PeerTenant, Refusal, S3Access};
 use crate::s3_policy;
+use crate::s3_recording::{recording_layer, turned_away, workflow};
 use crate::s3_sts::{Exchange, Source};
 
 /// Shared state for S3 HTTP handlers.
@@ -36,6 +38,9 @@ pub(crate) struct S3State<G: GatewayOps> {
     pub(crate) gateway: S3Gateway<G>,
     /// Who may ask, and as whom.
     pub(crate) access: S3Access,
+    /// Where each request leaves its record. `None` in tests, and on a node that has no
+    /// disk for them.
+    pub(crate) recording: Option<Arc<Edge>>,
     exchange: Exchange,
     /// Optional `kiseki_gateway_requests_total{method,status}`
     /// counter. Wired by the runtime so `/metrics` scrapes reflect
@@ -135,6 +140,10 @@ async fn identity_layer<G: GatewayOps + Send + Sync + 'static>(
         }
         Err(refusal) => {
             tracing::warn!(code = refusal.answer().1, "S3: a request was refused");
+            let certified = peer.and_then(|peer| peer.caller(now_ms()));
+            if let (Some(edge), Some(caller)) = (&state.recording, certified) {
+                turned_away(edge, &caller, head).await;
+            }
             refused(&refusal)
         }
     }
@@ -146,7 +155,7 @@ pub fn s3_router<G: GatewayOps + Send + Sync + 'static>(
     tenant: OrgId,
 ) -> Router {
     let access = S3Access::Everybody(tenant);
-    s3_router_with_peers(gateway, access, None, None, HashMap::new(), None)
+    s3_router_with_peers(gateway, access, None, None, None, HashMap::new(), None)
 }
 
 /// The S3 API for whom `access` admits. `peer_s3_addrs` has where each node
@@ -157,6 +166,7 @@ pub fn s3_router<G: GatewayOps + Send + Sync + 'static>(
 pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
     gateway: S3Gateway<G>,
     access: S3Access,
+    recording: Option<Arc<Edge>>,
     requests_total: Option<Arc<prometheus::IntCounterVec>>,
     request_duration: Option<Arc<prometheus::HistogramVec>>,
     peer_s3_addrs: HashMap<u64, String>,
@@ -165,6 +175,7 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
     let state = Arc::new(S3State {
         gateway,
         access,
+        recording,
         exchange: Exchange::default(),
         requests_total_metric: requests_total,
         request_duration_metric: request_duration,
@@ -223,6 +234,10 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
             perspective_layer::<G>,
         ))
         .layer(axum::middleware::from_fn(question_layer))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            recording_layer::<G>,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             identity_layer::<G>,
@@ -588,6 +603,8 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
         return refused(&refusal);
     }
 
+    moved(body.len() as u64);
+
     // If uploadId + partNumber present, this is UploadPart.
     if let (Some(upload_id), Some(part_number)) = (params.upload_id, params.part_number) {
         let req = UploadPartRequest {
@@ -653,11 +670,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
     // workflow. Validated by the gateway against its shared
     // WorkflowTable; the result becomes a counter tick. Per I-WA1
     // the header is advisory and never blocks the write.
-    let workflow_ref = headers
-        .get("x-kiseki-workflow-ref")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
-        .map(uuid::Uuid::into_bytes);
+    let workflow_ref = workflow(&headers).map(uuid::Uuid::into_bytes);
 
     // Regular PutObject — Content-Type is persisted on the
     // composition (ADV-PA-4: store-side metadata, not per-instance
@@ -797,7 +810,7 @@ fn write_condition(
     }
 }
 
-fn not_implemented(why: &str) -> axum::response::Response {
+pub(crate) fn not_implemented(why: &str) -> axum::response::Response {
     s3_error_response(StatusCode::NOT_IMPLEMENTED, "NotImplemented", why)
 }
 
@@ -959,6 +972,7 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
                 use axum::http::HeaderValue;
                 let slice = body_bytes[start..=end].to_vec();
                 let slice_len = slice.len();
+                moved(slice_len as u64);
                 let total_len = body_bytes.len();
                 let mut resp = (StatusCode::PARTIAL_CONTENT, slice).into_response();
                 let h = resp.headers_mut();
@@ -985,6 +999,7 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
         }
     }
 
+    moved(body_bytes.len() as u64);
     // Construct headers via static `HeaderName` constants
     // and `HeaderValue::from(<u64>)` for the content-length
     // (infallible). The previous shape allocated 5 Strings
@@ -1491,20 +1506,20 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
 
     // Regular DeleteObject. S3 DELETE is idempotent: a no-op on missing keys
     // returns 204. A key is a name, also if it looks like an id (ADR-059 D1).
-    let deleted = state
-        .gateway
-        .delete_by_name(&caller.who, ns_id, &key)
-        .await
-        .map(|_| ());
+    let deleted = state.gateway.delete_by_name(&caller.who, ns_id, &key).await;
 
     match deleted {
         // Another tenant's object is answered as one that is not there (I-T1).
-        Ok(())
+        Ok(false)
         | Err(
             GatewayError::NotFound(_)
             | GatewayError::NamespaceNotFound(_)
             | GatewayError::AuthenticationFailed(_),
-        ) => StatusCode::NO_CONTENT.into_response(),
+        ) => {
+            not_there();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => refused(e),
     }
 }
@@ -2334,6 +2349,7 @@ mod tests {
         let app = s3_router_with_peers(
             s3gw,
             S3Access::Everybody(tenant),
+            None,
             Some(Arc::clone(&counter)),
             Some(Arc::clone(&histogram)),
             HashMap::new(),
@@ -2736,7 +2752,7 @@ mod tests {
         let access = S3Access::Judged(Arc::new(crate::s3_auth::AccessKeyStore::new()));
         let metric = Some(Arc::clone(&counter));
         let gateway = S3Gateway::new(gateway);
-        let app = s3_router_with_peers(gateway, access, metric, None, HashMap::new(), None);
+        let app = s3_router_with_peers(gateway, access, None, metric, None, HashMap::new(), None);
         for method in ["AAAA1", "AAAA2", "get", "PUT"] {
             let request = Request::builder().method(method).uri("/b/k");
             let request = request.body(Body::empty()).unwrap();
@@ -2932,6 +2948,7 @@ mod tests {
             S3Access::Everybody(tenant),
             None,
             None,
+            None,
             build_peer_map(),
             Some(counter.clone()),
         );
@@ -2984,6 +3001,7 @@ mod tests {
         let app = s3_router_with_peers(
             s3gw,
             S3Access::Everybody(tenant),
+            None,
             None,
             None,
             build_peer_map(),
@@ -3208,6 +3226,7 @@ mod tests {
             S3Access::Everybody(tenant),
             None,
             None,
+            None,
             build_peer_map(),
             counter,
         )
@@ -3225,6 +3244,7 @@ mod tests {
         s3_router_with_peers(
             s3gw,
             S3Access::Everybody(tenant),
+            None,
             None,
             None,
             build_peer_map(),
@@ -3444,6 +3464,7 @@ mod tests {
         let app = s3_router_with_peers(
             S3Gateway::new(stub),
             S3Access::Judged(Arc::new(keys)),
+            None,
             None,
             None,
             build_peer_map(),

@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/file_rights.rs
-@@ -220,8 +220,7 @@
+@@ -243,8 +243,7 @@
          let judge = Judge::new(who, &counts.now.rights, &look);
-         match judge.says(Wants::SeeRights) {
+         match heard(&counts, look.there.as_ref(), judge.says(Wants::SeeRights)) {
              Verdict::Yes => {}
 -            Verdict::Refused => return Err(GatewayError::AccessDenied),
 -            Verdict::NotThere => return Ok(None),

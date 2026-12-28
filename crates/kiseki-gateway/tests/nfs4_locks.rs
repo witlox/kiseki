@@ -247,6 +247,7 @@ impl There {
             rt: tokio::runtime::Handle::current(),
             now_ms: Arc::new(default_now_ms),
             mds_layout_manager: None,
+            recording: None,
         };
         let header = args(|w| {
             for word in [7, 0, 2, 100_003, 4, 1, 0, 0, 0, 0] {

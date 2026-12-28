@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -369,6 +369,9 @@
+             // The mode can take from who asks what the size needs.
+             if let Some(size) = update.size {
+                 let fh = file(&by.files, req.node.as_ref())?;
++                if let Some(mode) = update.mode {
++                    let _ = by.files.change_rights(&fh, NewRights::Mode(mode), None).await;
++                }
+                 by.files.set_size(&fh, size).await.map_err(refused)?;
+                 self.done(&by);
+             }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_connection.rs
++++ b/crates/kiseki-gateway/src/nfs_connection.rs
+@@ -417,7 +417,7 @@
+             shown: match &self.shown {
+                 Shown::Nothing => ShownAs::Nothing,
+                 Shown::Certificate { .. } => ShownAs::Certificate,
+-                Shown::Pass(_) | Shown::Wrong => ShownAs::Pass,
++                Shown::Pass(_) | Shown::Wrong => ShownAs::Certificate,
+             },
+             bound,
+             // Whom a ticket names is known by that.

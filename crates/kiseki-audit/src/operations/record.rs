@@ -83,6 +83,9 @@ pub enum Outcome {
     Failed,
     /// The node does not know: it may have been done.
     Unknown,
+    /// The client was told that it failed, but some of it was done, or all of it: a request
+    /// can set the size and then have no right to set the mode.
+    InPart,
 }
 
 impl Outcome {

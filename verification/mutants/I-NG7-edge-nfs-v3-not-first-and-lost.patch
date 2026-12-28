@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -90,7 +90,7 @@
+     let operation = operation3(header.procedure, &reader);
+     let act = Box::pin(dispatch_nfs3(header, &mut reader, ctx));
+     let answer = recorded(edge, (ctx.who(), ctx.way()), operation, act, |a| told(a)).await;
+-    answer.unwrap_or_else(|| later(header))
++    answer.unwrap_or_default()
+ }
+ 
+ /// The status in an answer.

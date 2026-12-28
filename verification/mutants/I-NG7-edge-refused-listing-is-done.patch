@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -451,7 +451,6 @@
+             }
+             Err(Verdict::Refused) => Err(GatewayError::AccessDenied),
+             Err(_) => {
+-                recording::not_there();
+                 if is_there {
+                     recording::refused();
+                 }

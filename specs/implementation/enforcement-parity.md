@@ -21136,3 +21136,35 @@ Seven older ones did not fit the code any more; they were made anew, and each fa
 
 *Owed:* the begun records of a node that died for good stay in the group until it is taken out of the cluster and that writes its gap (S3b); objects of segments that no list names are never deleted;
 segments of a tenant with more than about 6,000 operations a second at a node are too large to merge, so its list there can grow by 260,000 entries a month; no limit on how often a node may ask; a file with more than about 40,000 tenants does not fit in one message.
+
+**I-NG7, slice S4 (2026-12-28): each protocol leaves records.** One edge (`kiseki_gateway::recording::Edge`) wraps what a protocol does for
+a request; the gateway below says which namespace and object it was, and how much went in or out. S3, the native API in both bindings, the FUSE mount by way of it,
+NFSv3, NFSv4 and the pNFS data server use it. What each of them records, and what it does not, is in ADR-009 §2 (architect defaults).
+`I-NG7` stays UNBUILT until S3b (room), S5 (query, pipeline, removal) and S6 (a scenario on three servers) are there.
+
+- *Equal refusals are not folded into one record any more* (ADR-059 D10 said so): the invariant asks for one for each request, and the spec wins over the ADR.
+- *Which tenants have their reads recorded* comes from the control plane: a HIPAA tag of the tenant or of the namespace. The switch for others, and backpressure mode, cannot be set yet (S3b).
+- *Two gates.* `requester-table.py` refuses a handler of the native API about data that does not record; `tests/nfs_records.rs` compares the procedures and
+  operations that it tries with the number tables in the code, so that a new one fails it until it is decided.
+- *Found on the way:* a native delete of an object that was gone recorded no namespace; mkdir and symlink recorded no object; an abort of an upload did not say its bucket.
+- *Owed:* flushes that a node does by itself leave no record of their own; what recording costs for each request is not measured.
+
+An adversary's review of the slice found no way to a tenant's data without a record, no record twice, no plain name or identity
+and no deadlock, and 2 High, 3 Medium, 4 Low. It ran the two High ones.
+
+| Finding | What became of it |
+|---|---|
+| High, shown: a request that set the size and was then refused the mode was recorded as if nothing had been done | a new outcome, *in part*, set where the change is made, so it holds for every protocol; the native API sets the size before the mode now, as NFS did, and looks first whether it is a file |
+| High, shown: a refused chmod, chown or ACL over NFS was recorded as *invalid* | whoever judges a right tells the record of each refusal, not only of hidden ones |
+| Medium: the tests and gates did not see an operation that is dispatched and not recorded | the test of NFSv4 requires "not supported" from every number that is not on a short list; `requester-table.py` refuses a native handler that turns to the gateway before its record, and an operation of the data server that nobody decided on; S3 refuses what has no operation |
+| Medium: a rename over a name was recorded with what had the name before | with what was renamed |
+| Medium: a request of a known tenant with malformed arguments left no record on the native API | it is *invalid*; streams that break off are the exception (ADR-009) |
+| Low: S3 paths without a bucket were not recorded | refused (501) |
+| Low: a tag of a namespace does not cover a list of the buckets | said in ADR-009 |
+| Low: whether the bytes of a refused write count | they do; said in ADR-009 |
+| Low: a handle that the data server does not take left no record | a READ that was refused |
+
+*Mutants.* 74 were planted; 66 failed a test. Seven of the others did after new tests: a listing that leaves things out was said to be refused, "no key" was kept for an
+identity after the key had come back, two identities could be sealed as the same text, a made bucket's id was not in its record, the key that signed was not named, NFSv4 was called NFSv3, and a change of the group alone was no change of
+rights. The eighth (somebody else's upload over S3) is the same line that a test of the native API holds.
+

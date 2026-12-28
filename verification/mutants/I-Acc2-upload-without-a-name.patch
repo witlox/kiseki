@@ -1,13 +1,14 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+index 8a704931..b339b153 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1385,9 +1385,6 @@
-         )
-         .await?;
-         let ns = ns_from_proto(req.namespace_id.as_ref())?;
--        if req.name.is_empty() {
--            return Err(Status::invalid_argument("name required"));
--        }
-         let raw = self
-             .ops
-             .start_multipart(&who, ns, &req.name)
+@@ -1369,9 +1369,6 @@ impl ServerImpl {
+             )
+             .await?;
+             let ns = ns_from_proto(req.namespace_id.as_ref())?;
+-            if req.name.is_empty() {
+-                return Err(Status::invalid_argument("name required"));
+-            }
+             let raw = self
+                 .ops
+                 .start_multipart(&who, ns, &req.name)
