@@ -761,6 +761,8 @@ async fn shard_leader(
                 "leader_id": info.leader.map(|n| n.0),
                 "raft_members": info.raft_members.iter().map(|n| n.0).collect::<Vec<_>>(),
                 "voters": info.voters.iter().map(|n| n.0).collect::<Vec<_>>(),
+                // The shard needs its old voters and its new ones until this is over.
+                "voters_change": log.voters_change(shard_id),
                 "last_committed_seq": info.tip.0,
                 "state": format!("{:?}", info.state),
                 "composition_hydrator_halted": composition_halted,
@@ -1170,16 +1172,19 @@ async fn admin_test_control_leader(State(state): State<UiState>) -> impl IntoRes
     if !test_knobs_enabled() {
         return test_knobs_disabled_response();
     }
-    let (leader, voters) = match state.cluster_control_store {
+    let (leader, voters, change) = match state.cluster_control_store {
         Some(ref ctrl) => {
             let voters = ctrl.voters().into_iter().map(|(id, _)| id);
-            (ctrl.raft().current_leader().await, voters.collect())
+            let leader = ctrl.raft().current_leader().await;
+            (leader, voters.collect(), ctrl.voters_change())
         }
-        None => (None, Vec::new()),
+        None => (None, Vec::new(), false),
     };
     (
         axum::http::StatusCode::OK,
-        axum::Json(serde_json::json!({ "leader_id": leader, "voters": voters })),
+        axum::Json(serde_json::json!({
+            "leader_id": leader, "voters": voters, "voters_change": change,
+        })),
     )
 }
 

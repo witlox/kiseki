@@ -924,6 +924,15 @@ impl OpenRaftControlStore {
             .collect()
     }
 
+    /// Whether a change of the voters is half made: the group needs a majority of its old
+    /// ones and of its new ones until it is over.
+    #[must_use]
+    pub fn voters_change(&self) -> bool {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow_watched();
+        m.membership_config.membership().get_joint_config().len() > 1
+    }
+
     /// Borrow the underlying Raft handle.
     #[must_use]
     #[allow(dead_code)] // exposed for tests

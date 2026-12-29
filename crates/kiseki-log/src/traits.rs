@@ -637,6 +637,12 @@ pub trait LogOps: Send + Sync {
         None
     }
 
+    /// Whether a change of the shard's voters is half made, as this node knows. Until it is
+    /// finished the shard needs a majority of its old voters and of its new ones.
+    fn voters_change(&self, _shard_id: ShardId) -> bool {
+        false
+    }
+
     /// I-SF5: up to which delta position this node may lack the bytes of small
     /// objects; `None` if it has them all.
     fn payloads_owed(&self, _shard_id: ShardId) -> Option<u64> {

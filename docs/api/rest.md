@@ -135,7 +135,10 @@ Used by `kiseki-admin` and native clients; request and response shapes
 are not documented here.
 
 - Cluster-info tier: `GET /cluster/info`,
-  `GET /cluster/shards/{shard_id}/leader`.
+  `GET /cluster/shards/{shard_id}/leader`. In the latter, `voters_change` is
+  true while a change of the shard's voters is half made: stop no other
+  node until it is false, because the shard still needs a majority of its
+  old voters as well.
 - Admin tier:
   - `/admin/whoami`, `/admin/config`
   - `/admin/audit/query`
