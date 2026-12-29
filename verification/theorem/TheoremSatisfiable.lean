@@ -868,7 +868,7 @@ theorem ref_A {E : Exec} (hR : Reference E) (hF : InF E)
     · rw [hl] at he hh ⊢
       rcases expire_horizon (cfg := E.cfg) (S := E.sys t) (t := t') (c := c') (x := x')
           (b := b) (ten := ten) (c' := c) (x' := x) with ⟨rfl, rfl, rfl, hb⟩ | hb
-      · rw [hb]; exact ⟨he.1, he.2.2⟩
+      · rw [hb]; exact ⟨he.1, he.2.2.1, fun _ => he.2.2.2.1, he.2.2.2.2⟩
       · rw [hb] at hh; exact absurd hh (Nat.lt_irrefl _)
     · rw [step_horizon hx] at hh; exact absurd hh (Nat.lt_irrefl _)
   · obtain ⟨he, hs⟩ := trace_step hR t

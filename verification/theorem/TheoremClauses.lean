@@ -251,13 +251,13 @@ def A_appendOnly (E : Exec) : Prop :=
   ∀ t, Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit ∧
     E.cfg.maj .audit ≤ (E.sys t).copies .audit
 
--- spec: the horizon only advances, and not under a hold, nor past what is not owed yet; it advances to where the retention of the class has ended, or further for a deferred class while the node's records of the tenant take more room than they may; it is never ahead of the clock, and 𝒜 says where it is, and says no more; and a record leaves 𝒜 only without a hold, and if the tenant's audit pipeline has it or goes without it, if there is one, and what that has it keeps; and that a hold or a pipeline is set or taken away, or that a pipeline goes without a record, is in E_sec
+-- spec: the horizon only advances, and not under a hold, nor, for a deferred class, past what is not owed yet; it advances to where the retention of the class has ended, or further for a deferred class while the node's records of the tenant take more room than they may; it is never ahead of the clock, and 𝒜 says where it is, and says no more; and a record leaves 𝒜 only without a hold, and if the tenant's audit pipeline has it or goes without it, if there is one, and what that has it keeps; and that a hold or a pipeline is set or taken away, or that a pipeline goes without a record, is in E_sec
 def A_retention (E : Exec) : Prop :=
   (∀ t ten c x, (E.sys t).horizon ten c x ≤ (E.sys (t + 1)).horizon ten c x) ∧
   (∀ t ten c x, (E.sys t).horizon ten c x < (E.sys (t + 1)).horizon ten c x →
     (E.sys t).auditHold ten = false ∧
     (E.sys (t + 1)).horizon ten c x + E.cfg.aggWindow ≤ (E.sys t).now ∧
-    (E.sys t).lastAway x + E.cfg.aggWindow ≤ (E.sys t).now ∧
+    (c.deferred = true → (E.sys t).lastAway x + E.cfg.aggWindow ≤ (E.sys t).now) ∧
     ((E.sys (t + 1)).horizon ten c x + E.cfg.retain ten c ≤ (E.sys t).now ∨
       (c.deferred = true ∧ (E.sys t).auditFull ten x = true))) ∧
   (∀ t ten c x, 0 < (E.sys t).horizon ten c x →

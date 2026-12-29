@@ -12,7 +12,9 @@
   code gives the kernel, which tests hold and no proof does:
   - `now` is the system's time. The code takes what more than half of the nodes have reached
     (`Ledger::reached_ms`), which is not later unless most clocks are ahead.
-  - `lastAway x ≤ away` (`Ledger::heard`, `OfNode::away_ms`).
+  - `lastAway x ≤ away` (`Ledger::heard`, `OfNode::away_ms`), for a deferred class. For the
+    others the group's own stream has one horizon for all nodes, in the time at which the
+    group took a record, which is not before the event (G55).
   - `retain ≤ kept`. The model has one retention; the code has limits that can change, and
     a lower one counts for later records only (`Since`).
   - the last flag is `auditFull`. The code says so of the tenant that has the most, when all
@@ -57,7 +59,7 @@ def MovesByKernel (E : Exec) : Prop :=
       SatisfiesIA8Ended ((E.sys (t + 1)).horizon ten c x) (E.sys t).now kept ended ∧
       SatisfiesIA8Leave ((E.sys t).auditHold ten) hasReceiver confirmed ended c.deferred
         ((E.sys t).auditFull ten x) leaves ∧ leaves = true ∧
-      (E.sys t).lastAway x ≤ away ∧ E.cfg.retain ten c ≤ kept
+      (c.deferred = true → (E.sys t).lastAway x ≤ away) ∧ E.cfg.retain ten c ≤ kept
 
 /-- How a record leaves: only as one that the kernel let go, with the hold and the receiver of
     its tenant, and confirmed only if the receiver has it, or the tenant's admin gave it up before. -/
@@ -101,7 +103,7 @@ theorem bridge_I_A8 (E : Exec) (hm : MovesByKernel E) (hl : LeavesByKernel E) (h
       hm t ten c x (fun h => Nat.lt_irrefl _ (h ▸ hlt))
     obtain ⟨_, _, hawin, hto⟩ := hk.mp hok
     obtain ⟨hheld, _, hwhy⟩ := hlv.mp hlo
-    refine ⟨hheld, hto, Nat.le_trans (Nat.add_le_add_right haw _) hawin, ?_⟩
+    refine ⟨hheld, hto, fun hd => Nat.le_trans (Nat.add_le_add_right (haw hd) _) hawin, ?_⟩
     cases hwhy with
     | inl h => exact Or.inl (Nat.le_trans (Nat.add_le_add_left hret _) (he.mp h))
     | inr h => exact Or.inr h
