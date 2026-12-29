@@ -278,14 +278,17 @@ fn nobody_else_on_the_machine_reads_it() {
 fn many_records_at_once_are_added_whole() {
     let dir = tempfile::tempdir().unwrap();
     let (mut spool, _) = Spool::open(dir.path(), 100).unwrap();
-    let many: Vec<_> = (1..=2 * FRAME_RECORDS as u64 + 1).map(record).collect();
+    // Each seventh was made under a lease, and so was the last, which is alone in its frame.
+    let many = (1..=2 * FRAME_RECORDS as u64 + 1).map(|n| Record {
+        token: (n % 7 == 1).then_some(n),
+        ..record(n)
+    });
+    let many: Vec<_> = many.collect();
     spool.append(&taken(many.clone(), 900)).unwrap();
     let file = spool.cut().unwrap();
     let whole = file.read().unwrap();
-    assert_eq!(
-        (whole.records.len(), whole.covers),
-        (many.len(), Some((100, 900)))
-    );
+    assert_eq!(whole.records, many);
+    assert_eq!(whole.covers, Some((100, 900)));
     // Cut off in the last frame: nothing is said to be complete that is not there.
     let path = file.path.clone();
     let bytes = fs::read(&path).unwrap();
@@ -293,6 +296,36 @@ fn many_records_at_once_are_added_whole() {
     let part = file.read().unwrap();
     assert_eq!(part.records, many[..2 * FRAME_RECORDS]);
     assert_eq!((part.covers, part.damaged), (Some((100, 100)), true));
+}
+
+/// A node that is upgraded reads what it had left, and one that is not reads what is new to it
+/// without the tokens.
+#[test]
+fn the_tokens_come_after_what_there_was_before() {
+    let of = |token| {
+        let records = [Record { token, ..record(1) }];
+        let adding = Adding {
+            complete_to_ms: 5,
+            records: &records,
+            lost: &[],
+            ended: false,
+        };
+        (
+            postcard::to_allocvec(&adding).unwrap(),
+            adding.framed().unwrap(),
+        )
+    };
+    let (before, framed) = of(None);
+    assert_eq!(body(&framed).unwrap().0, before);
+    let (before, framed) = of(Some(9));
+    let (now, _) = body(&framed).unwrap();
+    assert!(now.starts_with(&before) && now.len() > before.len());
+    assert_eq!(Added::read(now).unwrap().records[0].token, Some(9));
+    let old: Added = postcard::from_bytes(now).unwrap();
+    assert_eq!(old.records, [record(1)]);
+    // Of a record that is not there.
+    let wrong = postcard::to_allocvec(&vec![(1_u64, 9_u64)]).unwrap();
+    assert!(Added::read(&[before, wrong].concat()).is_none());
 }
 
 /// Everything was handed over, so no file says it.

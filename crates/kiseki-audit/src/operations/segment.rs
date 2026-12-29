@@ -2,7 +2,7 @@
 //!
 //! `magic | length of the head | head | records`. The head says which node
 //! and whose. The records are stored by
-//! column and compressed. There is one tenant in a segment and no more, so that what one
+//! column and compressed, and the tokens of leases come after the columns. There is one tenant in a segment and no more, so that what one
 //! keeps, by a hold or a receiver that is away, keeps nothing of another's. The object
 //! that a segment is stored as is encrypted like any other.
 //!
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId};
 use serde::{Deserialize, Serialize};
 
-use super::record::{Operation, Outcome, Record, Surface, Who};
+use super::record::{take_tokens, tokens, Operation, Outcome, Record, Surface, Who};
 
 /// Name and version of the format.
 const MAGIC: &[u8; 8] = b"KSAUDOP1";
@@ -29,6 +29,9 @@ const LEVEL: i32 = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("not a segment of audit records: {0}")]
 pub struct NotASegment(pub(super) &'static str);
+
+const UNWRITTEN: NotASegment = NotASegment("cannot be written");
+const UNREAD: NotASegment = NotASegment("the records cannot be read");
 
 /// Whose and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +154,7 @@ impl Columns {
                 object: at(&self.objects, &self.object, row)?,
                 workflow: at(&self.workflows, &self.workflow, row)?,
                 bytes: *self.bytes.get(row).ok_or(SHORT)?,
+                token: None,
             });
         }
         Ok(records)
@@ -175,8 +179,8 @@ pub fn encode(head: Head, records: &[Record]) -> Result<Vec<u8>, NotASegment> {
     if records.iter().any(|r| r.tenant != head.tenant) {
         return Err(NotASegment("a record of another tenant"));
     }
-    let plain = postcard::to_allocvec(&Columns::of(records)?)
-        .map_err(|_| NotASegment("cannot be written"))?;
+    let mut plain = postcard::to_allocvec(&Columns::of(records)?).map_err(|_| UNWRITTEN)?;
+    plain.extend(tokens(records).map_err(|_| UNWRITTEN)?);
     if plain.len() > PLAIN_MAX {
         return Err(NotASegment("too many records"));
     }
@@ -255,9 +259,10 @@ impl Segment {
         let plain = plain.ok_or(NotASegment("the records are too large"))?;
         let columns = zstd::bulk::decompress(&self.bytes[self.from..], plain)
             .map_err(|_| NotASegment("the records cannot be unpacked"))?;
-        let columns: Columns = postcard::from_bytes(&columns)
-            .map_err(|_| NotASegment("the records cannot be read"))?;
-        columns.records(tenant, self.stored.records)
+        let (columns, rest) = postcard::take_from_bytes::<Columns>(&columns).map_err(|_| UNREAD)?;
+        let mut records = columns.records(tenant, self.stored.records)?;
+        take_tokens(&mut records, rest).ok_or(UNREAD)?;
+        Ok(records)
     }
 }
 

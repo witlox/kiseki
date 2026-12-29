@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -432,7 +432,6 @@
+         for (file, Given(row)) in &given.rows {
+             let one = match own.remove(file) {
+                 Some(there) => there.or(*row),
+-                None if row.marked => continue,
+                 None => *row,
+             };
+             self.rows.insert(*file, one);

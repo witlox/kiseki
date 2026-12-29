@@ -456,6 +456,7 @@ fn log_service_append_delta_response_round_trip() {
     let resp = AppendDeltaResponse {
         sequence: 0xCAFE_BABE_DEAD_BEEF,
         ruled_out: true,
+        fenced: None,
     };
     let bytes = resp.encode_to_vec();
     let decoded = AppendDeltaResponse::decode(&*bytes).expect("decode");
@@ -572,6 +573,7 @@ fn rfc_seed_protobuf_wire_format_append_delta_response_sequence_1() {
     let resp = AppendDeltaResponse {
         sequence: 1,
         ruled_out: false,
+        fenced: None,
     };
     let bytes = resp.encode_to_vec();
     assert_eq!(

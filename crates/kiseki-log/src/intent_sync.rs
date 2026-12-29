@@ -57,6 +57,7 @@ use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk
 use crate::intent::{IntentError, IntentStore, PerspectiveSeq, WriteIntent};
 use crate::pins::{PinAnswer, PinCall};
 use crate::raft::types::LogTypeConfig as C;
+use crate::raft_shard_store::{LeaseCall, LeaseSaid};
 use crate::round::Views;
 use crate::shard_committer::{Ask, PeerIntentGatherer};
 use crate::voter::VoterView;
@@ -195,6 +196,16 @@ pub const READ_PINS_TAG: &str = "read_pins";
 pub type PinsFn =
     Arc<dyn Fn(PinCall) -> BoxFuture<'static, Result<PinAnswer, LogError>> + Send + Sync>;
 
+/// Leases on files (ADR-042 §9.1): the request is a [`LeaseCall`], the answer a [`LeaseSaid`].
+/// A node that cannot tell answers `ParseError`.
+///
+/// `kiseki_raft::transport_metrics::op::LEASES` MUST equal this.
+pub const LEASES_TAG: &str = "leases";
+
+/// Serves one [`LEASES_TAG`] request on this node.
+pub type LeasesFn =
+    Arc<dyn Fn(LeaseCall) -> BoxFuture<'static, Result<LeaseSaid, LogError>> + Send + Sync>;
+
 /// Serves one [`READ_BARRIER_TAG`] request on this node: the barrier
 /// position, or `None` when this node cannot give one.
 pub type ReadBarrierFn = Arc<dyn Fn() -> BoxFuture<'static, Option<u64>> + Send + Sync>;
@@ -216,6 +227,8 @@ pub struct LeaderCalls {
     pub give_up: Arc<dyn Fn(PerspectiveSeq) -> bool + Send + Sync>,
     /// [`READ_PINS_TAG`].
     pub pins: PinsFn,
+    /// [`LEASES_TAG`].
+    pub leases: LeasesFn,
 }
 
 /// Aux tag (I-SF5): the bytes of small objects by the key they are stored
@@ -557,6 +570,25 @@ fn encode_view(tag: &str, view: Result<VoterView, IntentError>) -> DispatchOutco
     }
 }
 
+/// What this node says as the shard's leader to a call that another node sent it.
+fn at_leader<Q, A, F>(call: &Arc<F>, payload: &[u8]) -> BoxFuture<'static, DispatchOutcome>
+where
+    Q: serde::de::DeserializeOwned + Send + 'static,
+    A: serde::Serialize + Send + 'static,
+    F: Fn(Q) -> BoxFuture<'static, Result<A, LogError>> + Send + Sync + ?Sized + 'static,
+{
+    let (call, asked) = (Arc::clone(call), postcard::from_bytes(payload));
+    Box::pin(async move {
+        let Ok(asked) = asked else {
+            return DispatchOutcome::ParseError;
+        };
+        match call(asked).await {
+            Ok(said) => encode_ok(&said),
+            Err(_) => DispatchOutcome::NotServed,
+        }
+    })
+}
+
 /// Build the FULL per-shard aux dispatcher: the two ADR-047 intent tags
 /// (via [`build_intent_dispatcher`]) plus the P3 [`CONSUMER_POSITIONS_TAG`]
 /// read. `RaftShardStore::create_shard` registers this one closure per
@@ -612,17 +644,10 @@ pub fn build_shard_aux_dispatcher(
                 });
             }
             if tag == READ_PINS_TAG {
-                let pins = Arc::clone(&leader.pins);
-                let call = postcard::from_bytes(payload);
-                return Box::pin(async move {
-                    let Ok(call) = call else {
-                        return DispatchOutcome::ParseError;
-                    };
-                    match pins(call).await {
-                        Ok(answer) => encode_ok(&answer),
-                        Err(_) => DispatchOutcome::NotServed,
-                    }
-                });
+                return at_leader(&leader.pins, payload);
+            }
+            if tag == LEASES_TAG {
+                return at_leader(&leader.leases, payload);
             }
             if tag == INTENT_GIVE_UP_TAG {
                 let noted = postcard::from_bytes(payload).map(|seq| (leader.give_up)(seq));
@@ -867,6 +892,18 @@ pub async fn fetch_pins(
     call: &PinCall,
 ) -> std::io::Result<PinAnswer> {
     rpc_call_aux(addr, shard_id, READ_PINS_TAG, None, call).await
+}
+
+/// Client half of [`LEASES_TAG`]: ask the shard leader at `addr`.
+///
+/// # Errors
+/// As [`fetch_read_barrier`].
+pub async fn ask_for_lease(
+    addr: &str,
+    shard_id: ShardId,
+    call: &LeaseCall,
+) -> std::io::Result<LeaseSaid> {
+    rpc_call_aux(addr, shard_id, LEASES_TAG, None, call).await
 }
 
 /// I-CS2: an aux dispatcher that serves only [`READ_INDEX_TAG`], for a Raft
@@ -1524,6 +1561,7 @@ mod tests {
                 rights: Arc::new(|_| Box::pin(async { Err(LogError::Unavailable) })),
                 give_up: Arc::new(|_| false),
                 pins: Arc::new(|_| Box::pin(async { Err(LogError::Unavailable) })),
+                leases: Arc::new(|_| Box::pin(async { Err(LogError::Unavailable) })),
             },
             None,
             VoterChanges::default(),
@@ -1601,6 +1639,7 @@ mod tests {
     /// source per request) AND still falls through to the intent arms /
     /// `UnknownTag` for everything else.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One dispatcher, each of its calls.
     async fn shard_aux_dispatcher_serves_consumer_positions_round_trip() {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
         let positions = Arc::new(std::sync::Mutex::new(vec![("hydrator".to_owned(), 42u64)]));
@@ -1627,6 +1666,7 @@ mod tests {
                 }),
                 give_up: Arc::new(|asked| asked == seq(1, 0, 1)),
                 pins: looks_only(),
+                leases: Arc::new(|_| Box::pin(async { Ok(LeaseSaid::NotHere) })),
             },
             None,
             VoterChanges::default(),

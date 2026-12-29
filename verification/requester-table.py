@@ -103,6 +103,8 @@ ASKS_NOBODY = {"admit_stream_audited"}
 DROPS = {"fetch_dek", "batch_fetch_dek", "get_topology"}
 # These are about no data of a tenant: keys, passes and the cluster.
 NOT_OF_DATA = DROPS | ASKS_NOBODY | {"get_nfs_pass", "get_tenant_key_state"}
+# They answer that they are not served any more, whoever asks.
+RETIRED = {"renew_lease", "release_lease"}
 DROPPED = re.compile(r"\blet _\w* = self\s*\.(?:requester|asks|asks_posix|admit|holder)\(")
 # What a handler does for a request about data, and that it leaves a record of it (I-NG7).
 RECORDED = re.compile(r"\bself\s*\.(?:recorded\(\s*&|\w+_as\()")
@@ -208,7 +210,7 @@ def problems(src: dict[str, str], makers: list[tuple[str, int, str]]) -> list[st
         if path != LEASES and name not in NOT_OF_DATA and TURNS_TO.search(ACT.sub("\n", body)):
             out.append(f"{path}: `{name}` turns to the gateway outside of its record")
     calls = {re.sub(r"(?<!^)(?=[A-Z])", "_", call).lower() for call in re.findall(r"^  rpc (\w+)\(", src[PROTO], re.M)}
-    unread = calls - {name for _, name, _ in handlers} - STREAMS
+    unread = calls - {name for _, name, _ in handlers} - STREAMS - RETIRED
     if unread:
         out.append(f"native: no handler was found for {sorted(unread)}")
     of_ds = set(DISPATCHED.findall(src[DS]))
@@ -265,10 +267,10 @@ def self_test() -> int:
         ("a file handler that acts before its record", POSIX, "            .asks_posix(principal, req.control.as_ref(), Operation::Look)\n            .await?;\n", "            .asks_posix(principal, req.control.as_ref(), Operation::Look)\n            .await?;\n        let by = self.admit(&asking, ns, false).await?;\n", "`getattr` turns to the gateway outside"),
         ("an operation of the data server that is not recorded", DS, "op::READ =>", "op::COMMIT => x,\n            op::READ =>", "say which of them are recorded"),
         ("a handler of pins that leaves no record", PINS, "self.recorded(&by, act).await", "act.await", "`make_read_pin` leaves no record"),
-        ("a lease handler that does not ask", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "", "`renew_lease` does not say who asks"),
-        ("a handler that drops who asks", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "let _who = self.holder(principal, req.control.as_ref()).await?;", "`renew_lease` finds out who asks and drops it"),
-        ("a handler that asks in a comment", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "// self.holder(principal, req.control)", "`renew_lease` does not say who asks"),
-        ("a handler that is not read", LEASES, "pub async fn renew_lease(", "pub(crate) async fn renew_lease(", "no handler was found for ['renew_lease']"),
+        ("a lease handler that does not ask", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "", "`renew_file_lease` does not say who asks"),
+        ("a handler that drops who asks", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "let _who = self.holder(principal, req.control.as_ref()).await?;", "`renew_file_lease` finds out who asks and drops it"),
+        ("a handler that asks in a comment", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "// self.holder(principal, req.control)", "`renew_file_lease` does not say who asks"),
+        ("a handler that is not read", LEASES, "pub async fn renew_file_lease(", "pub(crate) async fn renew_file_lease(", "no handler was found for ['renew_file_lease']"),
         ("an operation of the data server", DS, "op::READ =>", "op::PLANTED => x,\n            op::READ =>", "NFSv4: `PLANTED`"),
         ("a new call", PROTO, "  rpc Read(", "  rpc Planted(ReadRequest) returns (ReadResponse);\n  rpc Read(", "native: `Planted`"),
         ("an NFSv4 operation that is asked for by itself", NFS4, "if op_code == op::SEQUENCE {", "if op_code == op::PLANTED {}\n        if op_code == op::SEQUENCE {", "NFSv4: `PLANTED`"),

@@ -114,6 +114,8 @@ pub struct KisekiMetrics {
     pub identity_provider_fetch_failures: prometheus::IntCounter,
     /// I-NG19 / ADR-042 §12 — native writes accepted without `workflow_ref`.
     pub native_writes_unattributed_total: IntCounterVec,
+    /// `I-NG23`: a renewed lease has no record of its own.
+    pub native_lease_renewals_total: IntCounterVec,
 
     // --- Pool ---
     /// Pool capacity bytes (total).
@@ -582,6 +584,18 @@ impl KisekiMetrics {
             .register(Box::new(native_writes_unattributed_total.clone()))
             .expect("register");
 
+        let native_lease_renewals_total = IntCounterVec::new(
+            Opts::new(
+                "kiseki_native_lease_renewals_total",
+                "I-NG23 - leases on files that their holders renewed",
+            ),
+            &["tenant", "namespace"],
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(native_lease_renewals_total.clone()))
+            .expect("register");
+
         let pool_capacity_total = IntGaugeVec::new(
             Opts::new("kiseki_pool_capacity_total_bytes", "Pool total capacity"),
             &["pool"],
@@ -973,6 +987,7 @@ impl KisekiMetrics {
             identity_provider_keys_age,
             identity_provider_fetch_failures,
             native_writes_unattributed_total,
+            native_lease_renewals_total,
             pool_capacity_total,
             pool_capacity_used,
             pool_device_capacity_bytes,

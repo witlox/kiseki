@@ -694,6 +694,8 @@ message OperationRecord {
   // stream names no workflow. `done` were taken, `unavailable` were over the tenant's limit,
   // `invalid` were too large or no hints.
   uint64 hints = 14;
+  // Of the lease that the request says it is made under (I-NG12). Refused if it was not good.
+  optional uint64 fencing_token = 15;
 }
 
 // The parts of one node come one after the other, and `node` is the first of them.

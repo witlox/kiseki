@@ -816,6 +816,155 @@ Per I-NG10 + I-NG12 + I-NG14:
   1. Refuses new `acquire_lease` requests if requested TTL would outlast the drain quiesce window. Returns `Unavailable{node_draining}`.
   2. Existing leases continue until expiry / release. Drain protocol waits.
 
+### §9.1 Rev 5, 2026-12-29: a lease is in the file's shard, and the log judges its writes
+
+Architect defaults; the owner may reverse any. Replaces the list above where they differ. Built 2026-12-29. Rev 2, 3 and 4 did not pass their
+Gate 1 reviews (1 Critical, 6 High, 8 Medium, 3 Low; then 3 High, 4 Medium, 3 Low; then 1 High, 4 Medium). Rev 5 has the change that the last
+review named for each of its findings, and with that the gate is closed.
+
+**Why.** Each node grants leases by itself, so two clients at two nodes have the same file "alone", and no
+write says under which lease it is made. A lease protects nobody. The proven `fenced_write_check_order`
+(`I-NG12`, `I-NG18`) is asked by one function of the node's lease table, which no write calls.
+
+**L1. Where.** The leases of a file are in the replicated state of the shard that has the file's key: the one whose
+log takes every flush of the file. A row has the namespace and file id, the lease id (16 random bytes), the holder
+(tenant and identity as the requester says them), the token and the age. It is changed by new commands at the end of
+`LogCommand`: `Lease`, `RenewLease`, `ReleaseLease`, `AgeLeases`. A node that does not lead the shard sends the
+request on by a new call of the fabric, as it does with read pins (ADR-060).
+
+*The shard that has the file.* A file leaves a shard by a cut, a join or its removal, and by nothing else: a rename to another shard is refused (`I-L8`).
+Its key does not tell where it is, because a renamed file keeps its old key until a cut gives it the one of its name. So the leader does three things, in this
+order: it reads the number of the shard's last cut (the last of the parts that `Splits` has, not `highest`, which counts what was given up too); it waits until its
+file table has everything that the shard's log had by then; and it looks whether the owner of the file there is this shard. `Lease`, `RenewLease` and
+`ReleaseLease` carry the number, and the state machine refuses them if there was a cut since: then the leader starts again. If the file is not there, the asker looks for its
+shard again. So no row is made or changed in a part that the file has left, also not by a leader that stops halfway.
+
+*A merge* begins with a cut of the whole range, and the file table says the old owner until the other shard has taken the files. So the state machine
+refuses all of these commands, and every proof, once the shard's range is empty. The asker tries again until the files have their new shard.
+
+**L2. The token.** One counter per shard, which only rises; each grant takes the next number, from 1. So
+no counter per file has to be kept for ever. `Renew` keeps the token. *(I-NG12 says that a renewal returns "strictly
+greater": the row is amended. A renewal that changed the token would fence the holder's own writes that are on their way.)*
+
+*Split and merge.* A cut does not know a file's key from a lease's row, and a file can get a new key. So a cut copies the
+counter **and all rows** to the new part, and leaves them in the old one. Every row is marked in both parts at each cut of a split; the cut of
+the whole range that begins a merge marks nothing. A renewal, a release and a
+new grant take the mark away; they happen only where the file is. A marked row in the part that does not have the file is asked by nobody, and goes when it is old.
+
+A join takes the greater counter, and for each file:
+- one part has a row, without a mark: this row;
+- one part has a row, with a mark: none. Maybe the other part had it too, and the lease was released there or is over, and somebody else wrote
+  since. If it did not, a lease ends early: its holder is refused, and asks again. That is the safe side, and it is rare, since each renewal takes the mark away;
+- both have one: the greater token, because both parts count on from the same number and only the part that has the file grants leases of it. With
+  the same token: the released one, else the one without a mark, else the younger one, which keeps its mark.
+
+The new part has its rows from its birth on: until then they are kept with what the cut gives it.
+
+**L3. The time.** A lease ages in the shard's time, as a read pin does: the leader adds what its own clock says
+has passed, and the first addition does not count. So the time never ends a lease early, and a lease lasts longer when leaders
+change. A renewal sets both to nothing: the age, and that an addition was counted. The holder reckons from before it asked. A lease that is
+over is no obstacle to the next one. Its row goes one `MAX_TTL` later, and the row of a released one too; the shard does not
+know that a file was removed, so such a row also just grows old.
+
+**L4. What a write says.** The lease id and the token, together: `LeaseProof`. Both bindings use the same generated structs, and the framed one
+writes them by position, so no message of today gets a field. There is one new verb instead, `UnderLease`, whose message has one of
+the old requests in it and its proofs: one for the file, and for a rename one for the file that it replaces. Two more new verbs, `RenewFileLease` and
+`ReleaseFileLease`, name the namespace and the file, because the lease id does not say which shard to ask. The old `RenewLease` and
+`ReleaseLease` answer `Unimplemented`. An old server does not know the new verbs and says so: no proof is dropped in silence.
+A proof has 16 bytes of lease id and a token from 1 on. Any other is `InvalidArgument` at the edge, and refused in the state machine.
+
+*Verbs that judge a proof:* `Write`, `Fsync`, `Setattr` with a size, `Create` that truncates, `Unlink`, `RenameWithinShard` (of the
+file and of the one that it replaces). With a proof `Create` makes no file: if the name is gone, so is the file of the lease, and the answer is `NotFound`. These reach the log as a change that is taken once.
+*All others refuse one* with `InvalidArgument`, the object verbs too: `PutObject` and a multipart completion can be acknowledged
+before they are in the log (ADR-047), so nobody could judge them in time. Whoever works under a lease uses the file verbs. A proof
+that is ignored would be the worst answer.
+
+**L5. Who judges.** The shard's state machine, when it applies the change. The change travels as a new command,
+`FencedOnce { item, proofs }`, and each proof has the file's id beside it, because the change itself is sealed. The order is:
+1. has this shard the key, and does it take writes. Otherwise as today, and the sender asks the shard that has it;
+2. the proofs. Lease id and token must both be those of the file's row: a token is a small number that can be guessed, and the id
+   cannot;
+3. whether it has the change's sequence already (`I-NG18`: after the token, never before).
+
+The proven function decides 2 and 3 for each proof, and if one is refused the whole change is. The hydrator then sees whether the change is about
+those files: if the name that a rename or a removal names is another file's by now, a change with a proof does nothing and is answered with `FileChanged`. A change without a proof stays `Once`, and is not judged by leases. One whose proof is that of the
+file's row goes on, also when the lease's time is over and nobody has got the file since: nothing was written under
+another lease in between. Any other is refused, also if the shard has no row for the file.
+
+*The refusal* is `LeaseFenced { current, taken_before }`, with its own variant in the answer of the log, in `LogError`, in the fabric's status, in
+`GatewayError`, and in the status of both bindings. Today a refusal that is sent on arrives as text. `taken_before` is yes, no or not known: whether the log took this
+same change earlier, when the token was good. It is not known below the floor of the settled sequences. The client hears `LeaseFenced`, and the record of
+the operation says `failed`, or `unknown` if it is yes or not known.
+
+A node's own look at the proof before it buffers is a courtesy, not the decision. The gateway also remembers requests, so that a repeat gets
+the same answer. That stays, because a repeat gets a new sequence and the log would take it a second time (`I-L16`). The proof is part of what
+is compared, and before a repeat is answered from memory its proof is judged as in L7, without a change: the token comes first here too. What
+the gateway remembers is dropped only when that answer is Ok: today to look it up removes it, and a repeat after `Unavailable` would be a new change.
+
+**L6. Writes without a proof are accepted** while somebody holds a lease, over every protocol. S3, NFS and a mount
+cannot name one, and a tenant's own `rm` must not hang on a client that died. So a lease is advisory: it keeps
+apart those who use it, and stops the late write of one who lost it. The text of `I-NG10` ("exclusive-write") says so.
+If such a write changed the file between a holder's `Write` and its `Fsync`, the node merges the holder's bytes into the new version
+for a writer without a lease. A holder gets `FileChanged` instead, with a status of its own that does not say "try again" (it is `Unavailable`
+today): it read the file, and wrote what follows from that.
+
+**L7. Buffered writes.** A node holds writes in memory until `Fsync`. A buffer belongs to one writer *and one lease*. A
+write under another one stores what is there first, as a write of another requester does today.
+- **An `Fsync` with a proof confirms what was written under that lease, and nothing else.** Whoever gets a new lease has to
+  read again anyway, and writes again what was not confirmed under the old one. So a node needs no memory of what it dropped.
+- It is judged also if the node holds nothing for it: the shard's leader makes sure that it still leads, looks for the file as in L1, and then
+  at its row. Otherwise a holder that was fenced in the background would hear Ok.
+- If a flush is fenced, what was buffered under that lease is dropped, and only that. The verifier of the namespace stays: a new one would make every  other writer send again. If nobody waits for the flush, the refusal is a line in the log of the node, and the holder hears it at its next `Fsync`.
+- If a flush under a good lease ends with `FileChanged`, its row is still good and the look above would say Ok. So this one is remembered for the file and the
+  lease. As long as it is, `Write` and `Fsync` under that lease answer `FileChanged`, and nothing is buffered or stored: the holder has not read the version that is there
+  now. An `Fsync` that was answered so ends it, and a repeat with the same idempotency key gets the same answer. The verifier stays here too. If the node restarts, it
+  changes as it does today.
+That is `I-NG10`'s "invalidates pending uncommitted writes", without a message to each node.
+
+**L8. The kernel changes first.** `fenced_write_check_order(has_lease, current, presented, seen)` asks for
+equality also of a write that names nothing, which would close every file that was ever leased to all other clients. New:
+the token is right if `presented == 0`, or if `has_lease` and `presented == current`. The rest stays. A proof whose lease id is another one counts as
+`has_lease == false`.
+
+**L9. Room.** At most 65 536 leases in a shard; a tenant may have at most half of what is still free, and one holder at most
+1 024. Rows of leases that are over count until they go: they take the room. For a file that had a lease the row is replaced, so whoever
+works on the same files again is not limited. Clients of a tenant that name no identity are one holder. No room is `ResourceExhausted`.
+
+**L10. Drain** (`I-NG14`). The question is asked of the node that leads the shard. If the shard gets another leader the
+lease goes with it, so a drain has nothing to wait for, and the row's sentence that it waits is amended. The check of a new
+lease stays.
+
+**L11. Record.** Grant and release are recorded before they happen, as today. The record of a write says its token,
+and a fenced one is recorded as refused (`I-NG7`, `I-NG12`). Renewals are counted (`I-NG23`).
+
+**L12. The state and mixed versions.** Commands and answers are positional: only new variants at their ends. The rows are a new part of the snapshot
+after the pins, and of what a new part of a shard is given, as a new variant beside the one of today. An older member of the shard cannot
+read a log entry of a new kind, as with read pins. Nothing in the tree tells what the other members know. So all nodes are upgraded before the first
+lease, and the operator docs say it.
+
+*Said while it was built.* A request with `ttl_ms` 0 gets 30 seconds. To give a lease back twice is answered the same both times, until somebody else gets one. If the answer
+to an `AcquireLease` is lost, nobody has that lease and it ends by its time: the server chooses the id. A repeat of a removal whose file is gone is answered as
+the first time, since there is no file to judge the proof by. A lease on a directory is refused with `EISDIR`. A server of one node has no leases (`UNIMPLEMENTED`), as with read pins.
+Because an addition of time counts from the second on, and it is added every 5 seconds, a lease lasts 5 to 10 seconds longer than it says. That errs on the safe side: nobody else gets it too early. An `Fsync` never says that it was *not* done: the node may have stored a part before, for a reader or to make room, and the holder was not told. It says "not known". For a rename under two leases the record says the token of the renamed file's, so that proof has to be the first.
+
+*For who builds it.* In the framed protocol the data of a `Write` travels beside the message and is put back for each verb: `UnderLease` has to do that too, or an empty
+write is answered with Ok. A rename's change has no field for the file that it expects to replace, and is written by position: it needs a new form. The log does not know the
+file table, so the leader's look is a hook that the server sets.
+
+**Rows of `invariants.md` that change with it:** `I-NG10` (advisory; the holder's id; what is dropped), `I-NG12` (a renewal keeps the token;
+issued per shard, and rising for each file), `I-NG14` (nothing to wait for), `I-NG18` (a write that names no token).
+
+**Not part of it:** leases for reading, a lease on a directory, taking a lease away by an admin, leases for object verbs.
+
+**Tests that decide it.** On three running servers: client A gets the lease at one node, and is cut off; its time ends;
+B gets it at another node and writes; A's write, buffered before and flushed now, is refused and B's bytes are there. The same with the
+leader killed between the two, and with a split between the two. On the state machine: a lease that is released in the new part before the two are joined; rows and tokens over a split, a merge and both; a write that is
+sent twice, the second time stale; the right number with another lease's id; ages over a change of leader; a renewal just before its end; a snapshot. At the gateway:
+each verb that does not judge a proof refuses it; an `Fsync` with nothing held; a flush in the background that is fenced, and another writer's data beside it.
+Mutants: the proven function inverted; the
+counter that starts again in the new part; the rows not in the new part; the proof not in the flush; the rows not in the snapshot; the sequence looked at first; the
+refusal without its type when it is sent on; the join that keeps a marked row; the grant after a cut; the grant in the middle of a merge; the merge that marks rows; the repeat that is sent to the log.
+
 ---
 
 ## §10 Encryption boundary — server-decrypt default + opt-in client-decrypt

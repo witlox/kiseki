@@ -22,6 +22,9 @@ use super::last_about::LastAbout;
 use super::types::{LogResponse, LogTypeConfig};
 use crate::delta::{Delta, DeltaHeader, DeltaPayload, OperationType};
 use crate::intent::PerspectiveSeq;
+use crate::leases::{
+    GivenLeases, Judged, LeaseAnswer, LeaseChange, LeaseProof, Leases, TakenBefore,
+};
 use crate::pins::Pins;
 use crate::raft_store::{IncorporateItem, LogCommand, NewChunkMeta};
 use crate::round::Voters;
@@ -200,7 +203,8 @@ struct SnapshotChunks {
     pending_decrements: Vec<(ChunkKeyBytes, u64)>,
 }
 
-/// The shard's splits, a fourth section after [`SnapshotChunks`]. The fifth is its [`Pins`].
+/// The shard's splits, a fourth section after [`SnapshotChunks`]. The fifth is its [`Pins`],
+/// the sixth its [`Leases`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SnapshotSplits {
     splits: Splits,
@@ -215,30 +219,37 @@ type Sections = (
     Option<SnapshotChunks>,
     Option<SnapshotSplits>,
     Option<Pins>,
+    Option<Leases>,
 );
 
 fn decode_snapshot(data: &[u8]) -> io::Result<Sections> {
     let bad = |e| io::Error::new(io::ErrorKind::InvalidData, e);
     let (snap, rest): (ShardSnapshot, &[u8]) = postcard::take_from_bytes(data).map_err(bad)?;
     if rest.is_empty() {
-        return Ok((snap, None, None, None, None));
+        return Ok((snap, None, None, None, None, None));
     }
     let (topology, rest): (SnapshotTopology, &[u8]) =
         postcard::take_from_bytes(rest).map_err(bad)?;
     if rest.is_empty() {
-        return Ok((snap, Some(topology), None, None, None));
+        return Ok((snap, Some(topology), None, None, None, None));
     }
     let (chunks, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
     if rest.is_empty() {
-        return Ok((snap, Some(topology), Some(chunks), None, None));
+        return Ok((snap, Some(topology), Some(chunks), None, None, None));
     }
     let (splits, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
-    let pins = if rest.is_empty() {
+    let all = (snap, Some(topology), Some(chunks), Some(splits));
+    let (snap, topology, chunks, splits) = all;
+    if rest.is_empty() {
+        return Ok((snap, topology, chunks, splits, None, None));
+    }
+    let (pins, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
+    let leases = if rest.is_empty() {
         None
     } else {
         Some(postcard::from_bytes(rest).map_err(bad)?)
     };
-    Ok((snap, Some(topology), Some(chunks), Some(splits), pins))
+    Ok((snap, topology, chunks, splits, Some(pins), leases))
 }
 
 /// #372's durable snapshot file, shared with the audit group (D29a-i).
@@ -345,7 +356,7 @@ pub struct ShardSmInner {
     pub(crate) shard_id: ShardId,
     pub(crate) tenant_id: OrgId,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
-    last_membership: StoredMembershipOf<C>,
+    pub(crate) last_membership: StoredMembershipOf<C>,
     /// Inline content store for small files (ADR-030, I-SF5).
     /// When set, inline payloads are offloaded to this store on apply
     /// and cleared from in-memory deltas.
@@ -401,6 +412,8 @@ pub struct ShardSmInner {
     pub(crate) newly_tombstoned: Vec<(OrgId, ChunkId)>,
     /// The shard's read pins (`I-V4`).
     pub(crate) pins: Pins,
+    /// The leases on its files (`I-NG10`).
+    pub(crate) leases: Leases,
     /// The bytes of small objects that this replica has applied since it was opened
     /// (`I-SF7`). Local, not replicated.
     pub(crate) inline_bytes: std::sync::atomic::AtomicU64,
@@ -539,6 +552,7 @@ impl ShardSmInner {
             last_about: LastAbout::default(),
             newly_tombstoned: Vec::new(),
             pins: Pins::default(),
+            leases: Leases::default(),
             inline_bytes: std::sync::atomic::AtomicU64::default(),
         }
     }
@@ -690,6 +704,7 @@ impl ShardSmInner {
             settled: self.settled.clone(),
             min_acks: self.min_acks,
         });
+        self.leases.cut(number, whole);
         self.range_end = note.start;
         LogResponse::Appended(cut)
     }
@@ -699,6 +714,7 @@ impl ShardSmInner {
         if !self.splits.end(number) {
             return LogResponse::SplitForbids;
         }
+        self.leases.end_split();
         self.state = crate::shard::ShardState::Healthy;
         LogResponse::Ok
     }
@@ -706,10 +722,11 @@ impl ShardSmInner {
     /// Apply `Birth`: the log goes on where the other one was cut. That its
     /// tip is 0 is what makes it the first, and not `unborn`: a node that
     /// joins later opens the shard as any other.
-    fn birth(&mut self, part: &Child, log_index: u64) -> LogResponse {
+    fn birth(&mut self, part: &Child, leases: &GivenLeases, log_index: u64) -> LogResponse {
         if self.tip != 0 {
             return LogResponse::Ok;
         }
+        self.leases = Leases::born(leases);
         self.unborn = false;
         self.born.clone_from(&part.born);
         self.tip = part.cut.0;
@@ -729,7 +746,7 @@ impl ShardSmInner {
     /// Apply `Join`: the shard also has the range of the one below, and knows
     /// which intents that one's log had. Maintenance does not refuse it: the
     /// merge is decided, and until here nobody takes writes for that range.
-    fn join(&mut self, part: &Child, log_index: u64) -> LogResponse {
+    fn join(&mut self, part: &Child, leases: &GivenLeases, log_index: u64) -> LogResponse {
         let Some(from) = part.born.last() else {
             return LogResponse::SplitForbids;
         };
@@ -742,6 +759,7 @@ impl ShardSmInner {
             return LogResponse::SplitForbids;
         }
         self.min_acks = self.min_acks.max(part.min_acks);
+        self.leases.join(leases);
         self.range_start = part.start;
         let note = JoinNote {
             from: from.of,
@@ -879,6 +897,50 @@ impl ShardSmInner {
             self.last_about.created(item.hashed_key, tip);
         }
         tip
+    }
+
+    /// Apply `Once` or `FencedOnce`: first whether the change belongs here, then its leases, and
+    /// only then whether the log has it (`I-NG18`). A shard that has given all its keys away takes
+    /// none, so what is under a lease goes where the lease went.
+    fn once(&mut self, item: &IncorporateItem, proofs: &[LeaseProof], index: u64) -> LogResponse {
+        if let Some(refused) = self.append_refusal(item.operation, &item.hashed_key) {
+            return refused;
+        }
+        let seq = PerspectiveSeq(item.perspective_seq);
+        let is_below = self.settled.is_below(seq);
+        let is_there = self.settled.covers(seq);
+        match self.leases.judge(proofs, is_there) {
+            Judged::Fenced { current } => LogResponse::Fenced {
+                current,
+                taken_before: match (is_below, is_there) {
+                    (true, _) => TakenBefore::NotKnown,
+                    (false, true) => TakenBefore::Yes,
+                    (false, false) => TakenBefore::No,
+                },
+            },
+            Judged::IsThere if is_below => LogResponse::RuledOut(self.tip),
+            Judged::IsThere => LogResponse::Appended(self.tip),
+            Judged::Goes => {
+                let mut inline_batch = Vec::new();
+                let tip = self.apply_one_incorporate(item, index, &mut inline_batch);
+                self.flush_inline_batch(&inline_batch);
+                LogResponse::Appended(tip)
+            }
+        }
+    }
+
+    /// Apply `Lease`. A file leaves the shard by a cut only. So it is here if it was after the
+    /// shard's last one, and if not the whole range is gone (ADR-042 §9.1, L1).
+    fn lease(&mut self, change: &LeaseChange, cut: Option<u64>) -> LeaseAnswer {
+        if self.has_given_all() || cut != self.splits.last_cut() {
+            return LeaseAnswer::LookAgain;
+        }
+        self.leases.change(change)
+    }
+
+    /// Whether the shard is being merged into another one, or is.
+    pub(crate) fn has_given_all(&self) -> bool {
+        self.range_start >= self.range_end
     }
 
     /// D28k: apply `RelocateChunkFragment`. Returns whether the slot moved.
@@ -1316,6 +1378,7 @@ impl ShardSmInner {
         };
         data.extend(postcard::to_stdvec(&splits).map_err(io::Error::other)?);
         data.extend(postcard::to_stdvec(&self.pins).map_err(io::Error::other)?);
+        data.extend(postcard::to_stdvec(&self.leases).map_err(io::Error::other)?);
         if data.len() > snapshot_size_cap() {
             snapshot_over_cap_counter()
                 .with_label_values(&[&self.shard_id.0.to_string()])
@@ -1335,7 +1398,11 @@ impl ShardSmInner {
     pub(crate) fn apply_command(&mut self, cmd: &LogCommand, log_index: u64) -> LogResponse {
         // The leader proposes nothing before the birth either, so a node that
         // does not know the shard as unborn applies the same.
-        if self.unborn && !matches!(cmd, LogCommand::Birth { .. }) {
+        let births = matches!(
+            cmd,
+            LogCommand::Birth { .. } | LogCommand::BirthWithLeases { .. }
+        );
+        if self.unborn && !births {
             return LogResponse::SplitForbids;
         }
         match cmd {
@@ -1486,18 +1553,8 @@ impl ShardSmInner {
                 self.flush_inline_batch(&inline_batch);
                 LogResponse::Appended(last_tip)
             }
-            LogCommand::Once { item } => {
-                if let Some(refused) = self.append_refusal(item.operation, &item.hashed_key) {
-                    return refused;
-                }
-                if self.settled.is_below(PerspectiveSeq(item.perspective_seq)) {
-                    return LogResponse::RuledOut(self.tip);
-                }
-                let mut inline_batch = Vec::new();
-                let tip = self.apply_one_incorporate(item, log_index, &mut inline_batch);
-                self.flush_inline_batch(&inline_batch);
-                LogResponse::Appended(tip)
-            }
+            LogCommand::Once { item } => self.once(item, &[], log_index),
+            LogCommand::FencedOnce { item, proofs } => self.once(item, proofs, log_index),
             LogCommand::IncrementChunkRefcount {
                 tenant_id_bytes,
                 chunk_id,
@@ -1541,9 +1598,16 @@ impl ShardSmInner {
                 membership_index,
             } => self.cut_split(*number, *membership_index, log_index),
             LogCommand::EndSplit { number } => self.end_split(*number),
-            LogCommand::Birth { part } => self.birth(part, log_index),
+            LogCommand::Birth { part } => self.birth(part, &GivenLeases::default(), log_index),
+            LogCommand::BirthWithLeases { part, leases } => self.birth(part, leases, log_index),
             LogCommand::BeginMerge { number, into } => self.begin_merge(*number, *into, log_index),
-            LogCommand::Join { part } => self.join(part, log_index),
+            LogCommand::Join { part } => self.join(part, &GivenLeases::default(), log_index),
+            LogCommand::JoinWithLeases { part, leases } => self.join(part, leases, log_index),
+            LogCommand::Lease { change, cut } => LogResponse::Lease(self.lease(change, *cut)),
+            LogCommand::AgeLeases { after, ms } => {
+                self.leases.add_to_ages(*after, *ms);
+                LogResponse::Ok
+            }
             LogCommand::MakePins { asked } => {
                 let now = || {
                     let born_of = self.born.iter().map(|b| b.of).collect();
@@ -1810,7 +1874,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         snapshot: <C as openraft::RaftTypeConfig>::SnapshotData,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let (snap, topology, chunks, splits, pins) = decode_snapshot(&data)?;
+        let (snap, topology, chunks, splits, pins, leases) = decode_snapshot(&data)?;
         // #372: openraft purges the log up to an installed snapshot, so it
         // must survive a restart as a built one does.
         if let Some(ref path) = self.snapshot_path {
@@ -1827,6 +1891,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         let mut inner = self.state();
         // First: which rows count for the index of places is a question of the pins.
         inner.pins = pins.unwrap_or_default();
+        inner.leases = leases.unwrap_or_default();
         if let Some(c) = chunks {
             let key = |(t, c): ChunkKeyBytes| (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
             inner.cluster_chunk_state = c.rows.into_iter().map(|(k, v)| (key(k), v)).collect();
@@ -3701,7 +3766,7 @@ mod tests {
             ..ShardSnapshot::default()
         };
         let bytes = postcard::to_stdvec(&snap).unwrap();
-        let (decoded, topo, _chunks, _splits, _pins) = decode_snapshot(&bytes).unwrap();
+        let (decoded, topo, _chunks, _splits, _pins, _leases) = decode_snapshot(&bytes).unwrap();
         assert_eq!(decoded.tip, 5);
         assert!(topo.is_none());
     }

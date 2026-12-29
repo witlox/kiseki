@@ -130,6 +130,7 @@ impl LogOps for RecordingLog {
         &self,
         req: kiseki_log::traits::AppendChunkAndDeltaRequest,
         _seq: kiseki_log::intent::PerspectiveSeq,
+        _under: Vec<kiseki_log::leases::LeaseProof>,
     ) -> Result<kiseki_log::traits::Placed, kiseki_log::error::LogError> {
         let at = self.append_chunk_and_delta_with_forwarding(req).await?;
         Ok(kiseki_log::traits::Placed::In(at))
@@ -1090,6 +1091,7 @@ impl LogOps for ForwardToLeaderLog {
         &self,
         req: kiseki_log::traits::AppendChunkAndDeltaRequest,
         _seq: kiseki_log::intent::PerspectiveSeq,
+        _under: Vec<kiseki_log::leases::LeaseProof>,
     ) -> Result<kiseki_log::traits::Placed, kiseki_log::error::LogError> {
         let at = self.append_chunk_and_delta_with_forwarding(req).await?;
         Ok(kiseki_log::traits::Placed::In(at))
@@ -1220,6 +1222,7 @@ impl AppendForwarder for MockForwarder {
         leader_node: NodeId,
         req: AppendChunkAndDeltaRequest,
         _seq: kiseki_log::intent::PerspectiveSeq,
+        _under: Vec<kiseki_log::leases::LeaseProof>,
     ) -> Result<kiseki_log::traits::Placed, LogError> {
         let at = self.forward_append(leader_node, req).await?;
         Ok(kiseki_log::traits::Placed::In(at))

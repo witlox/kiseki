@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-audit/src/operations/segment.rs b/crates/kiseki-audit/src/operations/segment.rs
 --- a/crates/kiseki-audit/src/operations/segment.rs
 +++ b/crates/kiseki-audit/src/operations/segment.rs
-@@ -172,7 +172,7 @@
+@@ -176,7 +176,7 @@
  /// # Errors
  /// They are out of order, too many, or one is another tenant's.
  pub fn encode(head: Head, records: &[Record]) -> Result<Vec<u8>, NotASegment> {
@@ -8,4 +9,4 @@
 +    if records.is_empty() && head.tenant.0.is_nil() {
          return Err(NotASegment("a record of another tenant"));
      }
-     let plain = postcard::to_allocvec(&Columns::of(records)?)
+     let mut plain = postcard::to_allocvec(&Columns::of(records)?).map_err(|_| UNWRITTEN)?;

@@ -982,7 +982,7 @@ impl CompositionHydrator {
                 replaces: note.replaces,
             },
             (OperationType::SetAttribute, ..) => return Err(undecodable),
-            _ => Change::Name,
+            _ => Change::Name { over: note.over },
         };
         let ns = change.namespace_id;
         let Some((tenant, _)) = staging.namespace(store, ns) else {
@@ -1840,7 +1840,10 @@ struct CreateRow {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Change {
     /// The name: it gets another one, or it goes and the object with it.
-    Name,
+    Name {
+        /// See [`RightsNote::over`].
+        over: Option<CompositionId>,
+    },
     /// Who may do what, if the list is still the one that `replaces` set.
     Rights { replaces: Option<uuid::Uuid> },
 }
@@ -2140,7 +2143,13 @@ fn try_change(
     let Some(mut moved) = staging.view(store, object)? else {
         return Ok(Outcome::Refused);
     };
-    let replaced = match staging.name_now(store, ns, &to.token)? {
+    let there = staging.name_now(store, ns, &to.token)?;
+    if let Change::Name { over: Some(over) } = what {
+        if there.as_ref().map(|(_, file)| *file) != Some(over) {
+            return Ok(Outcome::Outdated);
+        }
+    }
+    let replaced = match there {
         Some((id, _)) if id != object => staging.view(store, id)?,
         _ => None,
     };
@@ -3173,6 +3182,7 @@ mod tests {
             &self,
             req: kiseki_log::traits::AppendChunkAndDeltaRequest,
             _seq: kiseki_log::intent::PerspectiveSeq,
+            _under: Vec<kiseki_log::leases::LeaseProof>,
         ) -> Result<kiseki_log::traits::Placed, kiseki_log::error::LogError> {
             let at = self.append_chunk_and_delta_with_forwarding(req).await?;
             Ok(kiseki_log::traits::Placed::In(at))

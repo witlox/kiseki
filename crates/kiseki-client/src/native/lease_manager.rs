@@ -1,10 +1,12 @@
 //! Client-side lease bookkeeping (ADR-042 §7).
 //!
 //! Tracks the leases this client currently holds; surfaces `LeaseFenced`
-//! errors back to the caller; schedules background renewals at 1/3 of
-//! the TTL. Phase 5 ships the in-memory store; the actual `RenewLease`
-//! RPC dispatch is wired by the `NativeClient` once the gRPC channel
-//! exists. The store is a pure data structure — testable in isolation.
+//! errors back to the caller; says when a renewal is due, at 1/3 of
+//! the TTL.
+//!
+//! **Nothing fills it yet:** `NativeClient` has no verb that takes, renews or
+//! gives back a lease, nor one that writes under it (`UnderLease`). A program
+//! that needs a lease calls the server's API itself.
 
 use std::collections::HashMap;
 use std::sync::Arc;

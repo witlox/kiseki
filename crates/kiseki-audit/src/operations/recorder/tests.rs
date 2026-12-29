@@ -17,6 +17,7 @@ fn request(of: u128) -> Request {
             identity: None,
         },
         workflow: None,
+        token: None,
     }
 }
 

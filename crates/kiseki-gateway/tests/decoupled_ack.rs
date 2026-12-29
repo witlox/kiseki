@@ -384,6 +384,7 @@ impl LogOps for DecoupledSpyLog {
         &self,
         req: AppendChunkAndDeltaRequest,
         seq: PerspectiveSeq,
+        _under: Vec<kiseki_log::leases::LeaseProof>,
     ) -> Result<Placed, LogError> {
         let sent = (req.delta.shard_id, seq);
         self.sent_as.lock().unwrap().push(sent);

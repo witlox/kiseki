@@ -3,7 +3,7 @@
 @@ -98,7 +98,8 @@
  
  impl Age {
-     fn add(&mut self, ms: u64) {
+     pub(crate) fn add(&mut self, ms: u64) {
 -        if std::mem::replace(&mut self.counts, true) {
 +        self.counts = true;
 +        {

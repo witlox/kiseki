@@ -22,8 +22,9 @@ use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, Wall
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
 use kiseki_log::intent::{FjallIntentStore, IntentStore, PerspectiveSeq, WriteIntent};
+use kiseki_log::leases::{AskedLease, Holder, LeaseAnswer, LeaseChange, LeaseProof, LeasedFile};
 use kiseki_log::pins::{AskedPin, PinAnswer, PinCall, PinEntry, PinId};
-use kiseki_log::raft_shard_store::{Approval, Away, NotForced};
+use kiseki_log::raft_shard_store::{Approval, Away, LeaseCall, LeaseHooks, LeaseSaid, NotForced};
 use kiseki_log::round::Missing;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{
@@ -174,6 +175,11 @@ impl Cluster {
             ShardConfig::default(),
             Some(addr),
         );
+        // Every file is here: the log does not know them.
+        store.set_lease_hooks(LeaseHooks {
+            files_here: Arc::new(|_, _, _| Box::pin(async { Ok(true) })),
+            drains_for: Arc::new(|| None),
+        });
         self.up.insert(node, store);
     }
 
@@ -237,6 +243,10 @@ impl Cluster {
 
     fn pin_call(&self, node: u64, call: PinCall) -> Result<PinAnswer, LogError> {
         self.rt.block_on(self.up[&node].pin_call(SHARD, call))
+    }
+
+    fn lease_call(&self, node: u64, call: LeaseCall) -> Result<LeaseSaid, LogError> {
+        self.rt.block_on(self.up[&node].lease_call(SHARD, call))
     }
 
     /// A pin made through `node`.
@@ -1249,4 +1259,61 @@ fn an_acknowledged_write_outlives_one_lost_disk() {
     eventually("it has that write", || {
         cluster.log(lost).starts_with(&[1, 2, 3])
     });
+}
+
+/// `I-NG10`, ADR-042 §9.1: a lease is the shard's and not a node's. It is asked for at any node,
+/// a new leader has it with its token, and it ends although nobody gives it back.
+#[test]
+#[ignore = "slow: 3-node Raft with a change of leader"]
+fn a_lease_outlives_its_leader_and_ends() {
+    let mut cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let asked = |id: u128, who: u8| AskedLease {
+        id: uuid::Uuid::from_u128(id),
+        file: LeasedFile::new(
+            kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::from_u128(5),
+        ),
+        holder: Holder {
+            tenant: TENANT,
+            who: [who; 32],
+        },
+    };
+    let change = |cluster: &Cluster, node: u64, change: LeaseChange| {
+        cluster.lease_call(node, LeaseCall::Change(change)).ok()
+    };
+    let held = |said| matches!(said, Some(LeaseSaid::Is(LeaseAnswer::Held { .. })));
+    let token = |said| match said {
+        Some(LeaseSaid::Is(LeaseAnswer::Holds { token, .. })) => Some(token),
+        _ => None,
+    };
+    let (one, two) = (asked(1, 1), asked(2, 2));
+    for node in 1..=3 {
+        eventually("the same lease from each node", || {
+            token(change(&cluster, node, LeaseChange::Take(one, 20_000))) == Some(1)
+        });
+        assert!(held(change(&cluster, node, LeaseChange::Take(two, 20_000))));
+    }
+
+    let leader = cluster.leader();
+    cluster.stop(leader);
+    let began = Instant::now();
+    let node = (1..=3).find(|n| *n != leader).unwrap();
+    eventually("a new leader that knows the lease", || {
+        held(change(&cluster, node, LeaseChange::Take(two, 20_000)))
+    });
+    let good = |token| {
+        let (file, id) = (one.file, one.id);
+        LeaseCall::Look(vec![LeaseProof { file, id, token }])
+    };
+    let looked = cluster.lease_call(node, good(1)).unwrap();
+    assert_eq!(looked, LeaseSaid::Good);
+    eventually("the end of the lease", || {
+        token(change(&cluster, node, LeaseChange::Take(two, 20_000))) == Some(2)
+    });
+    assert!(began.elapsed() > Duration::from_secs(5), "too early");
+    let looked = cluster.lease_call(node, good(1)).unwrap();
+    assert_eq!(looked, LeaseSaid::Fenced { current: 2 });
 }

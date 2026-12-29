@@ -1,11 +1,13 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -946,7 +946,7 @@
+@@ -1221,7 +1221,9 @@
                  stored.remove(&oldest);
              }
          }
--        stored.insert((self.who.whose(), file, edit.hash()), Instant::now());
-+        stored.insert((Requester::unidentified(self.who.tenant()).whose(), file, edit.hash()), Instant::now());
+-        stored.insert(self.edit_of(file, edit), Instant::now());
++        let (_, f, l, h) = self.edit_of(file, edit);
++        let nobody = Requester::unidentified(self.who.tenant()).whose();
++        stored.insert((nobody, f, l, h), Instant::now());
      }
  
      /// Whether this is such a change that is asked for again. Once: the next one

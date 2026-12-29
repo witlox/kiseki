@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -295,6 +295,7 @@
+         row.ttl_ms = ttl_ms.min(MAX_TTL_MS);
+         row.age = Age::default();
+         row.marked = false;
++        row.token += 1;
+         LeaseAnswer::Holds {
+             token: row.token,
+             ttl_ms: row.ttl_ms,

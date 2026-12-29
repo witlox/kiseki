@@ -913,7 +913,8 @@ or not.
 | upload a part, list parts | UploadPart, ListParts | PutPart | what completing it needs, and that the requester started it; of an unidentified one any other unidentified request may go on | as completing it |
 | abort an upload | Abort | AbortMultipart | that the requester started it, and nothing else: it takes away only what they sent | for somebody else there is no such upload |
 | lock | | LOCK, LOCKT | `read` for a shared lock, `write` for an exclusive one | the same right, on the name |
-| renew or give back a lease, a lock or a layout | | RenewLease, ReleaseLease, LOCKU, FREE_STATEID, OPEN_DOWNGRADE, LAYOUTRETURN, LAYOUTCOMMIT | that the requester holds it (a layout given back is only forgotten here, so nothing is asked); to renew it, also what getting it needs | as getting it |
+| renew or give back a lease, a lock or a layout | | RenewFileLease, ReleaseFileLease, LOCKU, FREE_STATEID, OPEN_DOWNGRADE, LAYOUTRETURN, LAYOUTCOMMIT | that the requester holds it (a layout given back is only forgotten here, so nothing is asked); to renew it, also what getting it needs | as getting it |
+| a change made under a lease | | UnderLease | what the verb in it needs, and that each lease it names is that of its file: id and token, whoever asks (ADR-042 §9.1) | as that verb |
 | store what is held back of a file | | COMMIT, Fsync, CLOSE | for what the requester wrote nothing: it was judged as a write, and is again when it is stored; else what `attributes` needs, or `write` | the same right, on the name |
 | the namespace's list and policy | Get/Put/DeleteBucketPolicy | native verb, `kiseki-admin` | `rights` on the namespace | `rights` on the root |
 | make a namespace | CreateBucket | | the tenant's list of who may, D8 | none is there yet |
@@ -945,7 +946,8 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | upload a part, list parts | `upload_part` | `put_or_upload_part` | `PutPart` | | |
 | abort an upload | `abort_multipart` | `delete_or_abort` | `AbortMultipart` | | |
 | lock | | | | `LOCK` `LOCKT` | |
-| renew or give back a lease, a lock or a layout | | | `RenewLease` `ReleaseLease` | `LOCKU` `FREE_STATEID` `OPEN_DOWNGRADE` `LAYOUTRETURN` | |
+| renew or give back a lease, a lock or a layout | `change_lease` | | `RenewFileLease` `ReleaseFileLease` `RenewLease` `ReleaseLease` | `LOCKU` `FREE_STATEID` `OPEN_DOWNGRADE` `LAYOUTRETURN` | |
+| a change made under a lease | `judge_leases` | | `UnderLease` | | |
 | make a namespace | `make_namespace` | `create_bucket` | | | |
 | remove a namespace | `remove_namespace` | `delete_bucket` | | | |
 | the namespace's list and policy | `namespace_policy` `change_namespace_policy` | `list_objects` `create_bucket` `delete_bucket` | | | |

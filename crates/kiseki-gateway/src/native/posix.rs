@@ -13,7 +13,8 @@ use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::rights::{entry_fault, Identity, Requester};
 use kiseki_composition::node::NodeKind;
 use kiseki_control::grpc::rights::{asked_list, asked_replaces, told_list};
-use kiseki_proto::native_contract::posix_errno::PosixErrno;
+use kiseki_log::leases::TakenBefore;
+use kiseki_proto::native_contract::posix_errno::{Fenced, PosixErrno};
 use kiseki_proto::native_contract::RequestPrincipal;
 use kiseki_proto::v1::native as np;
 use kiseki_proto::v1::NamedByIssuer;
@@ -128,6 +129,18 @@ pub(super) fn refused(e: GatewayError) -> Status {
     use tonic::Code;
     use GatewayError as E;
     use PosixErrno as P;
+    if let E::LeaseFenced {
+        current,
+        taken_before,
+    } = e
+    {
+        let taken = match taken_before {
+            TakenBefore::Yes => Some(true),
+            TakenBefore::No => Some(false),
+            TakenBefore::NotKnown => None,
+        };
+        return Status::aborted(Fenced { current, taken }.reason());
+    }
     let refused = match &e {
         // `NfsContext` says so of a handle that leads to nothing.
         E::NotFound(_) | E::ProtocolError(_) => (Code::NotFound, P::Stale),
@@ -154,7 +167,9 @@ pub(super) fn refused(e: GatewayError) -> Status {
         E::LeaderUnavailable { .. } | E::ForwardToLeader { .. } => (Code::Unavailable, P::Again),
         E::AuthenticationFailed(_) => (Code::Unauthenticated, P::Io),
         E::AccessDenied => (Code::PermissionDenied, P::AccessDenied),
-        E::PreconditionFailed(_) | E::Upstream(_) => (Code::Internal, P::Io),
+        E::LeaseFenced { .. } | E::PreconditionFailed(_) | E::Upstream(_) => {
+            (Code::Internal, P::Io)
+        }
     };
     if refused.1 == P::Io {
         tracing::warn!(error = %e, "native: a POSIX verb failed");
@@ -171,6 +186,15 @@ fn refused_name(e: GatewayError) -> Status {
     match e {
         GatewayError::NotFound(_) => no_entry(),
         e => refused(e),
+    }
+}
+
+/// The answer to a request under a lease, whose holder has to read the file again if somebody
+/// changed it. The others were told to ask again.
+fn told_the_holder(e: GatewayError, why: fn(GatewayError) -> Status) -> Status {
+    match e {
+        GatewayError::FileChanged => status((tonic::Code::Aborted, PosixErrno::Changed)),
+        e => why(e),
     }
 }
 
@@ -276,12 +300,18 @@ impl ServerImpl {
                 .apply_workflow_ref_policy(principal, tenant, present)
                 .await?;
         }
-        Ok(Admitted {
+        let mut by = Admitted {
             files: self.files_of(who, ns).await?,
             control,
             tenant,
             unattributed,
-        })
+        };
+        if !asking.under.is_empty() {
+            let proofs = super::leases::proofs(&by.files, ns, asking.under)?;
+            let request = by.request();
+            by.files = by.files.with_leases(&proofs, request);
+        }
+        Ok(by)
     }
 
     /// The file layer of a namespace that the requester's tenant owns, once this node
@@ -354,6 +384,15 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::SetattrRequest,
     ) -> Result<np::SetattrResponse, Status> {
+        self.setattr_as(principal, req, &[]).await
+    }
+
+    async fn setattr_as(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::SetattrRequest,
+        under: &[np::LeaseProof],
+    ) -> Result<np::SetattrResponse, Status> {
         // The rights are the greater change, if both are asked for.
         let operation = match &req.update {
             Some(update) if update.mode.is_some() => Operation::ChangeRights,
@@ -362,21 +401,25 @@ impl ServerImpl {
         let ns = req.namespace_id.as_ref();
         let asking = self
             .asks_posix(principal, req.control.as_ref(), operation)
-            .await?;
+            .await?
+            .under(under);
         let act = Box::pin(async {
             let by = self.admit(&asking, ns, true).await?;
             let update = req.update.unwrap_or_default();
             // The mode can take from who asks what the size needs.
             if let Some(size) = update.size {
                 let fh = file(&by.files, req.node.as_ref())?;
-                by.files.set_size(&fh, size).await.map_err(refused)?;
+                by.files
+                    .set_size(&fh, size)
+                    .await
+                    .map_err(|e| told_the_holder(e, refused))?;
                 self.done(&by);
             }
             let fh = handle(&by.files, req.node.as_ref())?;
             if let Some(mode) = update.mode {
                 let new = NewRights::Mode(mode);
                 let changed = by.files.change_rights(&fh, new, by.request_for(&mode));
-                let changed = changed.await.map_err(refused)?;
+                let changed = changed.await.map_err(|e| told_the_holder(e, refused))?;
                 self.done(&by);
                 if changed == RightsChange::MadeBefore {
                     return Ok(np::SetattrResponse { attr: None });
@@ -386,7 +429,7 @@ impl ServerImpl {
                 (Some(size), None) => attr_resized(&by.files, &fh, size).await?,
                 (None, None) => {
                     let set = by.files.setattr(&fh, None, None).await;
-                    set.map_err(refused)?;
+                    set.map_err(|e| told_the_holder(e, refused))?;
                     attr_after(&by.files, &fh).await?
                 }
                 _ => attr_after(&by.files, &fh).await?,
@@ -497,10 +540,20 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::CreateRequest,
     ) -> Result<np::CreateResponse, Status> {
+        self.create_as(principal, req, &[]).await
+    }
+
+    async fn create_as(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::CreateRequest,
+        under: &[np::LeaseProof],
+    ) -> Result<np::CreateResponse, Status> {
         let ns = req.namespace_id.as_ref();
         let asking = self
             .asks_posix(principal, req.control.as_ref(), Operation::Create)
-            .await?;
+            .await?
+            .under(under);
         let act = Box::pin(async {
             let how = match req.mode() {
                 np::CreateMode::Open => CreateHow::Unchecked { size: None },
@@ -515,7 +568,7 @@ impl ServerImpl {
             let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
             let made = by.files.open_or_make(at.with_mode(req.permissions), how);
             let made = made.await;
-            let (fh, new) = made.map_err(refused_name)?;
+            let (fh, new) = made.map_err(|e| told_the_holder(e, refused_name))?;
             self.done(&by);
             let attr = if let CreateHow::Unchecked { size: Some(size) } = how {
                 attr_resized(&by.files, &fh, size).await?
@@ -624,15 +677,25 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::UnlinkRequest,
     ) -> Result<np::UnlinkResponse, Status> {
+        self.unlink_as(principal, req, &[]).await
+    }
+
+    async fn unlink_as(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::UnlinkRequest,
+        under: &[np::LeaseProof],
+    ) -> Result<np::UnlinkResponse, Status> {
         let ns = req.namespace_id.as_ref();
         let asking = self
             .asks_posix(principal, req.control.as_ref(), Operation::Delete)
-            .await?;
+            .await?
+            .under(under);
         let act = Box::pin(async {
             let by = self.admit(&asking, ns, true).await?;
             let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
             let removed = by.files.remove(at, Some(false), by.request()).await;
-            removed.map_err(refused_name)?;
+            removed.map_err(|e| told_the_holder(e, refused_name))?;
             self.done(&by);
             Ok(np::UnlinkResponse {})
         });
@@ -666,16 +729,26 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::RenameRequest,
     ) -> Result<np::RenameResponse, Status> {
+        self.rename_within_shard_as(principal, req, &[]).await
+    }
+
+    async fn rename_within_shard_as(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::RenameRequest,
+        under: &[np::LeaseProof],
+    ) -> Result<np::RenameResponse, Status> {
         let ns = req.namespace_id.as_ref();
         let asking = self
             .asks_posix(principal, req.control.as_ref(), Operation::Rename)
-            .await?;
+            .await?
+            .under(under);
         let act = Box::pin(async {
             let by = self.admit(&asking, ns, true).await?;
             let from = place(&by.files, req.src_parent.as_ref(), &req.src_name).await?;
             let to = place(&by.files, req.dst_parent.as_ref(), &req.dst_name).await?;
             let renamed = by.files.rename(from, to, by.request()).await;
-            renamed.map_err(refused_name)?;
+            renamed.map_err(|e| told_the_holder(e, refused_name))?;
             self.done(&by);
             Ok(np::RenameResponse {})
         });
@@ -713,10 +786,20 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::WriteRequest,
     ) -> Result<np::WriteResponse, Status> {
+        self.write_as(principal, req, &[]).await
+    }
+
+    async fn write_as(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::WriteRequest,
+        under: &[np::LeaseProof],
+    ) -> Result<np::WriteResponse, Status> {
         let ns = req.namespace_id.as_ref();
         let asking = self
             .asks_posix(principal, req.control.as_ref(), Operation::Write)
-            .await?;
+            .await?
+            .under(under);
         let act = Box::pin(async {
             let by = self.admit(&asking, ns, true).await?;
             moved(req.data.len() as u64);
@@ -726,7 +809,7 @@ impl ServerImpl {
             let verifier = by.files.write_verifier().to_vec();
             let stable = if req.stable { 2 } else { 0 };
             let written = by.files.write_at(&fh, req.offset, &req.data, stable).await;
-            written.map_err(refused)?;
+            written.map_err(|e| told_the_holder(e, refused))?;
             self.done(&by);
             Ok(np::WriteResponse { verifier })
         });
@@ -739,19 +822,97 @@ impl ServerImpl {
         principal: &dyn RequestPrincipal,
         req: np::FsyncRequest,
     ) -> Result<np::FsyncResponse, Status> {
+        self.fsync_as(principal, req, &[]).await
+    }
+
+    async fn fsync_as(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::FsyncRequest,
+        under: &[np::LeaseProof],
+    ) -> Result<np::FsyncResponse, Status> {
         let ns = req.namespace_id.as_ref();
         let asking = self
             .asks_posix(principal, req.control.as_ref(), Operation::Write)
-            .await?;
+            .await?
+            .under(under);
         let act = Box::pin(async {
             let by = self.admit(&asking, ns, false).await?;
             let fh = file(&by.files, req.node.as_ref())?;
-            by.files.commit_writes(&fh).await.map_err(refused)?;
+            by.files
+                .commit_writes(&fh)
+                .await
+                .map_err(|e| told_the_holder(e, refused))?;
             let verifier = by.files.write_verifier().to_vec();
             Ok(np::FsyncResponse { verifier })
         });
         self.recorded(&asking, act).await
     }
+}
+
+impl ServerImpl {
+    /// Native `UnderLease`: one of the verbs above, done only while each lease is that of its
+    /// file (`I-NG12`).
+    ///
+    /// # Errors
+    /// As the verb. `Aborted`: a lease is not that of its file, or somebody else changed the
+    /// file. `InvalidArgument`: nobody could judge a lease for this request.
+    pub async fn under_lease(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::UnderLeaseRequest,
+    ) -> Result<np::UnderLeaseResponse, Status> {
+        use np::under_lease_request::Request as Q;
+        use np::under_lease_response::Response as A;
+        let under = &req.proofs[..];
+        let request = req.request.ok_or_else(invalid)?;
+        let (control, operation, judged) = what_of(&request, under);
+        if !judged {
+            let asking = self.asks_posix(principal, control, operation).await?;
+            let act = Box::pin(async { Err(invalid()) });
+            return self.recorded(&asking.under(under), act).await;
+        }
+        let response = match request {
+            Q::Write(req) => A::Write(self.write_as(principal, req, under).await?),
+            Q::Fsync(req) => A::Fsync(self.fsync_as(principal, req, under).await?),
+            Q::Setattr(req) => A::Setattr(self.setattr_as(principal, req, under).await?),
+            Q::Create(req) => A::Create(self.create_as(principal, req, under).await?),
+            Q::Unlink(req) => A::Unlink(self.unlink_as(principal, req, under).await?),
+            Q::Rename(req) => A::Rename(self.rename_within_shard_as(principal, req, under).await?),
+        };
+        let response = Some(response);
+        Ok(np::UnderLeaseResponse { response })
+    }
+}
+
+/// Who asks for what with a request under these leases, and whether they can be judged for it.
+fn what_of<'a>(
+    request: &'a np::under_lease_request::Request,
+    under: &[np::LeaseProof],
+) -> (Option<&'a np::ControlFields>, Operation, bool) {
+    use np::under_lease_request::Request as Q;
+    let of = |node: &Option<np::Node>| under.len() == 1 && under[0].node == *node;
+    let (control, operation, judged) = match request {
+        Q::Write(req) => (&req.control, Operation::Write, of(&req.node)),
+        Q::Fsync(req) => (&req.control, Operation::Write, of(&req.node)),
+        Q::Setattr(req) => {
+            let update = req.update.unwrap_or_default();
+            let of_size = update.size.is_some() && update.mode.is_none();
+            let judged = of_size && of(&req.node);
+            (&req.control, Operation::SetAttributes, judged)
+        }
+        Q::Create(req) => {
+            // Any other makes a file, or changes none.
+            let judged = req.mode() == np::CreateMode::Truncate && under.len() == 1;
+            (&req.control, Operation::Create, judged)
+        }
+        Q::Unlink(req) => (&req.control, Operation::Delete, under.len() == 1),
+        Q::Rename(req) => {
+            let judged = matches!(under.len(), 1 | 2);
+            (&req.control, Operation::Rename, judged)
+        }
+    };
+    (control.as_ref(), operation, judged)
 }
 
 /// The attributes of `fh` for a request that has met the floor.

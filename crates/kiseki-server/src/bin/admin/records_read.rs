@@ -130,6 +130,9 @@ fn line_of(record: &pb::OperationRecord) -> String {
     if !record.workflow_ref.is_empty() {
         let _ = write!(line, " workflow={}", quoted(&record.workflow_ref));
     }
+    if let Some(token) = record.fencing_token {
+        let _ = write!(line, " fencing={token}");
+    }
     let _ = write!(line, " #{}", record.sequence);
     if let Some(begun) = record.begun {
         let _ = write!(line, " begun=#{begun}");
@@ -157,6 +160,7 @@ fn json_of(node: u64, record: &pb::OperationRecord) -> String {
         "object": record.object.as_ref().map(|o| &o.value),
         "workflow": Some(&record.workflow_ref).filter(|w| !w.is_empty()),
         "bytes": record.bytes,
+        "fencing_token": record.fencing_token,
         "hints": Some(record.hints).filter(|n| *n > 0),
     });
     format!("{line}\n")
@@ -378,13 +382,14 @@ mod tests {
             namespace_id: Some(pb::NamespaceId { value: "n".into() }),
             object: Some(pb::CompositionId { value: "o".into() }),
             workflow_ref: "w".into(),
+            fencing_token: Some(4),
             begun: Some(6),
             ..record()
         };
         assert_eq!(
             one(full.clone(), false),
             "1970-01-01T00:00:01.000Z s3 write done bucket=n object=o bytes=12 by=\"key\\n1\" \
-             identity=\"ann identity=bob\" of \"https://idp\" workflow=\"w\" #7 begun=#6\n"
+             identity=\"ann identity=bob\" of \"https://idp\" workflow=\"w\" fencing=4 #7 begun=#6\n"
         );
         let json: serde_json::Value = serde_json::from_str(&one(full, true)).unwrap();
         assert_eq!(json["node"], 3);

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -571,7 +571,7 @@
+                 changed.clear();
+             }
+         }
+-        changed.insert((file, lease), Heard::NotYet);
++        changed.remove(&(file, lease));
+     }
+ 
+     /// Whether the file is still the one that the holder of the lease read. `tells`: the

@@ -19,6 +19,7 @@ use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, Wall
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
 use kiseki_log::intent::PerspectiveSeq;
+use kiseki_log::leases::LeaseProof;
 use kiseki_log::raft_store::NewChunkMeta;
 use kiseki_log::traits::{
     AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps, Placed,
@@ -327,10 +328,13 @@ pub async fn append_once_forwarding_to<L: LogOps + ?Sized>(
     forwarder: Option<&dyn AppendForwarder>,
     append: &AppendChunkAndDeltaRequest,
     seq: PerspectiveSeq,
+    under: &[LeaseProof],
 ) -> Result<Placed, LogError> {
-    match (log.append_once(append.clone(), seq).await, forwarder) {
+    let here = log.append_once(append.clone(), seq, under.to_vec()).await;
+    match (here, forwarder) {
         (Err(LogError::ForwardToLeader { leader_node_id, .. }), Some(fwd)) => {
-            fwd.forward_once(leader_node_id, append.clone(), seq).await
+            fwd.forward_once(leader_node_id, append.clone(), seq, under.to_vec())
+                .await
         }
         (here, _) => here,
     }
@@ -409,6 +413,7 @@ mod tests {
             &self,
             req: kiseki_log::traits::AppendChunkAndDeltaRequest,
             _seq: kiseki_log::intent::PerspectiveSeq,
+            _under: Vec<kiseki_log::leases::LeaseProof>,
         ) -> Result<kiseki_log::traits::Placed, kiseki_log::error::LogError> {
             let at = self.append_chunk_and_delta_with_forwarding(req).await?;
             Ok(kiseki_log::traits::Placed::In(at))

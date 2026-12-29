@@ -102,6 +102,7 @@ pub(crate) async fn recording_layer<G: GatewayOps + Send + Sync + 'static>(
         who: &caller.who,
         principal: caller.principal(),
         workflow: workflow(req.headers()),
+        token: None,
     };
     let ended = |answer: &Response| outcome(operation, answer.status());
     let done = edge.run(asked, next.run(req), ended).await;
@@ -123,6 +124,7 @@ pub(crate) async fn turned_away(
         who: &caller.who,
         principal: caller.principal(),
         workflow: workflow(headers),
+        token: None,
     };
     let nothing = std::future::ready(());
     // It is refused either way.

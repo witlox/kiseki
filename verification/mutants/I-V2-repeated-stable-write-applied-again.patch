@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -921,7 +921,7 @@
+@@ -1186,7 +1186,7 @@
          }
          let again = self.buffers().get(&file).is_some_and(|b| {
              let sent = b.sent.as_ref();
--            b.by.is_who(&self.who) && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
-+            b.by.is_who(&self.who) && sent.is_some_and(|s| s.edit.as_ref() == Some(edit) && false)
+-            self.is_own(file, b) && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
++            self.is_own(file, b) && sent.is_some_and(|s| s.edit.as_ref() == Some(edit) && false)
          });
          if !again {
              // Before anything of somebody else's is stored for it.

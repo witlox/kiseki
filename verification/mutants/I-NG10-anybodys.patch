@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -164,7 +164,7 @@
+ 
+ impl Row {
+     fn is_of(&self, asked: &AskedLease) -> bool {
+-        self.id == asked.id && self.holder == asked.holder
++        self.id == asked.id
+     }
+ 
+     fn is_over(&self) -> bool {

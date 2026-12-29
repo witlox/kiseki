@@ -50,10 +50,6 @@ pub struct NativeWorld {
     pub last_name: Option<String>,
     /// I-A3: an object whose name and bytes carry the marker.
     pub(crate) marked_object: Option<crate::steps::native_gateway::MarkedObject>,
-    /// What client-a was told when it asked for a lease, and client-b while client-a
-    /// held it.
-    pub lease: Option<np::acquire_lease_response::Outcome>,
-    pub refused_lease: Option<np::acquire_lease_response::Outcome>,
     /// What a `@posix` scenario has made.
     pub posix: crate::steps::native_posix::PosixWorld,
     /// Last gRPC error captured by a `When` step. The matching `Then`

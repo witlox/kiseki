@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1088,7 +1088,7 @@
+                 taken_before: TakenBefore::No,
+             } => GatewayError::LeaseFenced {
+                 current,
+-                taken_before: TakenBefore::NotKnown,
++                taken_before: TakenBefore::No,
+             },
+             e => e,
+         }

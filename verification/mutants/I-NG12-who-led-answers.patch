@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft_shard_store/leasing.rs
++++ b/crates/kiseki-log/src/raft_shard_store/leasing.rs
+@@ -104,7 +104,6 @@
+         return Err(LogError::Unavailable);
+     }
+     for _ in 0..LOOKS {
+-        read_index_tip(shard_id, &store).await?;
+         let Some((cut, tip)) = store.last_cut().await else {
+             return Ok(LeaseSaid::NotHere);
+         };

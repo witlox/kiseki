@@ -55,8 +55,8 @@ def SatisfiesING11StreamCap (active cap : Nat) (ok : Bool) : Prop :=
   ok = true ↔ active < cap
 
 def SatisfiesING18FencedOrder
-    (hasHist : Bool) (curr pres : Nat) (inDedup : Bool) (out : Nat) : Prop :=
-  let tokenOk : Prop := (hasHist = true ∧ pres = curr) ∨ (hasHist = false ∧ pres = 0)
+    (hasLease : Bool) (curr pres : Nat) (inDedup : Bool) (out : Nat) : Prop :=
+  let tokenOk : Prop := pres = 0 ∨ (hasLease = true ∧ pres = curr)
   out ≤ 2 ∧
   (¬tokenOk → out = 2) ∧
   (tokenOk ∧ inDedup = true → out = 1) ∧
@@ -115,17 +115,29 @@ def SatisfiesING26CxiDos
      cert ≤ 8192 ∧ sig ≤ 128 ∧ qDepth < qCap))
 
 /-- Fencing-before-dedup dominance (`I-NG18`): a stale fencing token returns
-    `2 = RejectLeaseFenced` even when `inDedup = true`. -/
+    `2 = RejectLeaseFenced` even when `inDedup = true`. A token is never 0. -/
 theorem stale_fencing_blocks_dedup_replay
-    {curr pres out : Nat}
-    (hNe : pres ≠ curr)
-    (h : SatisfiesING18FencedOrder true curr pres true out) :
+    {hasLease : Bool} {curr pres out : Nat}
+    (hNe : hasLease = false ∨ pres ≠ curr) (hTok : pres ≠ 0)
+    (h : SatisfiesING18FencedOrder hasLease curr pres true out) :
     out = 2 := by
   apply h.2.1
-  intro hTok
-  cases hTok with
-  | inl h1 => exact hNe h1.2
-  | inr h2 => cases h2.1
+  intro hOk
+  cases hOk with
+  | inl h0 => exact hTok h0
+  | inr h1 =>
+    cases hNe with
+    | inl hF => rw [hF] at h1; cases h1.1
+    | inr hN => exact hN h1.2
+
+/-- A write that names no lease is not fenced, whoever holds one (ADR-042 §9.1). -/
+theorem unleased_write_is_not_fenced
+    {hasLease inDedup : Bool} {curr out : Nat}
+    (h : SatisfiesING18FencedOrder hasLease curr 0 inDedup out) :
+    out ≠ 2 := by
+  cases inDedup with
+  | true => rw [h.2.2.1 ⟨Or.inl rfl, rfl⟩]; decide
+  | false => rw [h.2.2.2 ⟨Or.inl rfl, rfl⟩]; decide
 
 /-- Non-vacuity witnesses across all 11 native-gateway & CXI bodies, including the
 `cap = 0` and `last = u64Max` boundaries (Phase 19a, 19e (a)/(b)). -/
@@ -139,6 +151,8 @@ theorem native_gateway_kernel_nonvacuous :
     SatisfiesING11StreamCap 0 0 false ∧
     SatisfiesING18FencedOrder true 5 4 true 2 ∧
     SatisfiesING18FencedOrder true 5 5 true 1 ∧
+    SatisfiesING18FencedOrder true 5 0 false 0 ∧
+    SatisfiesING18FencedOrder false 5 5 false 2 ∧
     SatisfiesING14DrainLease true 10000 30000 true ∧
     SatisfiesING14DrainLease true 40000 30000 false ∧
     SatisfiesING19WfPolicy false true 2 ∧

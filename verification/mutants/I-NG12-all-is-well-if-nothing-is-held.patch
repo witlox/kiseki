@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1076,7 +1076,7 @@
+             return stored.map(|_| ()).map_err(Self::part_may_be_stored);
+         }
+         self.may(file, Wants::Write).await?;
+-        self.gateway.judge_leases(&self.who, &[proof]).await
++        self.gateway.judge_leases(&self.who, &[proof][..0]).await
+     }
+ 
+     /// A flush is refused, and what was written before may have been stored without the holder

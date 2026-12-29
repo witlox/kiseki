@@ -8,7 +8,9 @@ use kiseki_common::time::DeltaTimestamp;
 use crate::delta::{Delta, OperationType};
 use crate::error::LogError;
 use crate::intent::PerspectiveSeq;
+use crate::leases::LeaseProof;
 use crate::raft::state_machine::ClusterChunkStateEntry;
+use crate::raft_shard_store::{LeaseCall, LeaseSaid};
 use crate::raft_store::NewChunkMeta;
 use crate::shard::{ShardConfig, ShardInfo, ShardState};
 
@@ -108,6 +110,7 @@ pub trait AppendForwarder: Send + Sync {
         leader_node: NodeId,
         req: AppendChunkAndDeltaRequest,
         seq: PerspectiveSeq,
+        under: Vec<LeaseProof>,
     ) -> Result<Placed, LogError>;
 
     /// Phase 16c / I-C2 (#111, delete half): re-issue a
@@ -223,6 +226,9 @@ pub trait LogOps: Send + Sync {
     /// sends it again because it heard nothing sends it with the same `seq`,
     /// to another shard too, if that has the key by now.
     ///
+    /// `under`: the leases that it is made under (`I-NG12`). It is refused with
+    /// [`LogError::LeaseFenced`] if one of them is not that of its file.
+    ///
     /// There is no default: a wrapper that forgot this would lose `seq`. A log in
     /// this process can drop it: its append has an answer, or nobody is left who
     /// could send it again.
@@ -234,6 +240,7 @@ pub trait LogOps: Send + Sync {
         &self,
         req: AppendChunkAndDeltaRequest,
         seq: PerspectiveSeq,
+        under: Vec<LeaseProof>,
     ) -> Result<Placed, LogError>;
 
     /// Bump a chunk's `cluster_chunk_state` refcount on an existing
@@ -423,6 +430,18 @@ pub trait LogOps: Send + Sync {
         shard_id: ShardId,
         call: crate::pins::PinCall,
     ) -> Result<crate::pins::PinAnswer, LogError> {
+        let _ = (shard_id, call);
+        Err(LogError::Unavailable)
+    }
+
+    /// `I-NG10`: get, keep, give back or look at a lease at the shard's leader (ADR-042 §9.1).
+    ///
+    /// Default: none is given. A store with no Raft group has nobody who counts their age.
+    ///
+    /// # Errors
+    /// Shard lookup failure, or no leader able to answer. What was asked for may be done all
+    /// the same.
+    async fn lease_call(&self, shard_id: ShardId, call: LeaseCall) -> Result<LeaseSaid, LogError> {
         let _ = (shard_id, call);
         Err(LogError::Unavailable)
     }

@@ -139,35 +139,47 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
   # Across shards (EXDEV, I-NG4 honors I-L8) is a crate test: this cluster has
   # one node and one shard, `several_shards.rs::the_native_rename_says_exdev`.
 
-  @native @posix
-  Scenario: Native POSIX lease-based RMW — exclusive write
-    When client-a creates the file "run.log" in "trials"
-    And client-a calls AcquireLease for that file with mode Write
-    Then the server returns a lease with TTL=30s
-    When client-b calls AcquireLease for that file with mode Write
-    Then the server returns LeaseHeld with ttl_remaining_ms, and does not say who holds it
-    When client-a calls ReleaseLease
-    Then a subsequent AcquireLease from client-b succeeds
+  # --- Leases on files (I-NG10, I-NG12, I-NG18; ADR-042 §9.1) ---
+  #
+  # On three servers, for the lease is in the log of the file's shard and nowhere else. The
+  # clients are at two servers, neither of which leads the shard. Twelve files, so that a split
+  # takes some of them. Their merge, a leader that counts anew, and each verb: `leases_tests.rs`
+  # of kiseki-log, `leases.rs` of kiseki-gateway. Mutants: I-NG12, I-NG12-*, I-NG10-*.
 
-  @native @posix @deferred-feature
-  Scenario: Native POSIX lease — holder dies, lease expires
-    Given client-a holds a Write lease on inode "run.log" with the configured lease TTL
-    And client-a stops sending RenewLease
-    When the configured lease TTL plus the renewal grace window elapses
-    Then the lease expires server-side
-    And uncommitted writes on the lease are invalidated
-    And client-b's next AcquireLease succeeds with a fresh fencing token
+  @native @posix @integration @multi-node @cross-node
+  Scenario: Who has lost a lease on a file changes nothing any more (I-NG12)
+    Given a 3-node kiseki cluster of its own for split routing
+    And a 1-shard namespace "leases-cut-off" with leaders distributed across the cluster
+    When a client takes a lease on each of 12 files, writes to them, and is cut off before it stores that
+    And a client of another server takes the leases when their time is over, writes to the files, and stores that
+    Then nothing that the first client stores or writes is taken, and every server has what the second one wrote
+    And a lease that is renewed at one server keeps its token, and when it is given back another server gives a greater one
 
-  @native @posix @deferred-feature
-  Scenario: Native POSIX lease — partition-heal split-brain rejected by fencing
-    Given client-a holds a Write lease on inode "run.log" with fencing_token=42
-    And a network partition isolates client-a from the cluster
-    And the lease expires server-side after the configured TTL
-    And client-b acquires the lease with fencing_token=43
-    When the partition heals and client-a (still believing it holds the lease) issues a Write with fencing_token=42
-    Then the server rejects the write with LeaseFenced{current=43} (I-NG12)
-    And client-a's audit event records the fenced write attempt
-    And no data was written under the stale token
+  @native @posix @integration @multi-node @cross-node
+  Scenario: Leases on files outlast the leader (I-NG12)
+    Given a 3-node kiseki cluster of its own for split routing
+    And a 1-shard namespace "leases-leader" with leaders distributed across the cluster
+    When a client takes a lease on each of 12 files, writes to them, and is cut off before it stores that
+    And the leader of the namespace's shard is killed
+    And a client of another server takes the leases when their time is over, writes to the files, and stores that
+    Then nothing that the first client stores or writes is taken, and every server has what the second one wrote
+    And the killed node is restarted and rejoins the cluster
+
+  @native @posix @integration @multi-node @cross-node @shard-mgmt
+  Scenario: Leases go with their files when a shard is split (I-NG12)
+    Given a 3-node kiseki cluster of its own for split routing
+    And a 1-shard namespace "leases-split" with leaders distributed across the cluster
+    When a client takes a lease on each of 12 files, writes to them, and is cut off before it stores that
+    And the admin splits the namespace's shard
+    And a client of another server takes the leases when their time is over, writes to the files, and stores that
+    Then nothing that the first client stores or writes is taken, and every server has what the second one wrote
+
+  @native @posix @audit @integration @multi-node
+  Scenario: The record of a change says the lease that it was made under (I-NG12)
+    Given a 3-node mTLS kiseki cluster of its own
+    When anyone of the tenant that NFS serves may do everything
+    And a client writes to a file under a lease, gives the lease back, and writes once more
+    Then within 60 seconds the tenant's admin finds the first write on record as done and what came later as failed, both with the token
 
   # --- Hybrid leader routing (I-NG8) ---
 
@@ -294,14 +306,6 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     When one of the in-flight streams completes via CommitStream
     Then the next OpenStream succeeds (cap counter decremented)
 
-  # --- I-NG12 fencing token threaded through audit ---
-
-  @native @posix @audit @deferred-feature
-  Scenario: Fencing token recorded in audit event
-    Given client-a holds a Write lease on inode "run.log" with fencing_token=99
-    When client-a writes 4 KiB under the lease
-    Then the audit event for the write records lease_fencing_token=99 alongside the principal and workflow_ref
-
   # --- I-NG13 topology_version push-based invalidation ---
 
   @native @routing
@@ -313,29 +317,8 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- I-NG14 lease + drain interaction ---
   #
-  # Both `@drain` scenarios depend on the drain RPC + the quiesce
-  # window machinery in the runtime. Per ADR-042 §16.1 phase 6 the
-  # drain wiring is a follow-up; until it lands the step impls panic
-  # with a TODO. `@deferred-feature` skips them in BDD lanes; the
-  # scenarios stay in the feature file as the contract pin so the
-  # tests go green automatically once drain ships.
-
-  @native @posix @drain @deferred-feature
-  Scenario: Drain waits for outstanding leases to expire
-    Given node-2 hosts the leader for shard S1
-    And client-a holds a Write lease on an inode in S1 with TTL=30s
-    When the operator initiates Drain on node-2
-    Then the drain protocol does NOT forcibly revoke client-a's lease
-    And the drain progress reports "waiting for outstanding leases"
-    When client-a's lease expires (or is voluntarily released)
-    Then the drain proceeds: leadership is transferred off node-2 and a replacement voter is added (per ADR-035)
-
-  @native @posix @drain @deferred-feature
-  Scenario: New AcquireLease against a draining node — rejected
-    Given node-2 hosts the leader for shard S1 and is in Draining state
-    And the drain quiesce window remaining is 10 seconds
-    When client-b calls AcquireLease(inode in S1, mode=Write, requested_ttl=30s)
-    Then the server rejects with Unavailable{node_draining} because the requested TTL would outlast the quiesce window (I-NG14)
+  # A drain waits for no lease: it is in the log, and goes with the shard. A leader that drains
+  # gives none that would outlast its window: `leasing.rs`, `a_node_that_goes_gives_no_lease_that_outlasts_it`.
 
   # --- F-NG8 cert revocation mid-session (A-NG17) ---
 
@@ -349,13 +332,6 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     And no commit-on-close visibility leak occurs
 
   # --- A-NG18 clock skew bound ---
-
-  @native @posix @clock @deferred-feature
-  Scenario: Clock skew within tolerance — leases work
-    Given client-a's clock is 4 seconds ahead of the cluster's clocks (within the 5-second I-T1/I-T2 / A-NG18 tolerance)
-    When client-a acquires a 30-second lease and renews at +25 seconds by client clock
-    Then the server processes the renewal at +21 seconds by server clock and accepts (lease still alive)
-    And no spurious lease expiry occurs
 
   @native @posix @clock @observability @deferred-feature
   Scenario: Clock skew exceeds tolerance — alarm raised
@@ -419,16 +395,6 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     Then the client uses libfabric/cxi for node-1 + node-2
     And the client uses tcp-framed for node-3 + node-4 (next-best mutually-supported)
     And request_id + idempotency_key carry across the binding boundary within the same operation
-
-  @native @drain @deferred-feature
-  Scenario: Draining node serves in-flight lease writes but rejects new opens
-    Given node-2 is currently the leader for shard S1
-    And node-2 is in Draining state with drain_state.accepts_new_work=false (quiesce in progress)
-    And client-a holds an active lease on inode I in S1
-    When client-a issues a lease-bound Write to node-2 (carrying a valid fencing_token)
-    Then the server processes the write to completion (in-flight lease respected)
-    When client-b calls AcquireLease(inode J in S1, mode=Write)
-    Then the server rejects with Unavailable{node_draining}
 
   @native @drain @deferred-feature
   Scenario: Graceful release window allows straggler in-flight work

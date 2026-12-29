@@ -325,6 +325,7 @@ impl AppendForwarder for RecordingForwarder {
         leader_node: NodeId,
         req: AppendChunkAndDeltaRequest,
         seq: PerspectiveSeq,
+        _under: Vec<kiseki_log::leases::LeaseProof>,
     ) -> Result<Placed, LogError> {
         self.once.lock().unwrap().push(seq);
         let at = self.forward_append(leader_node, req).await?;
@@ -417,15 +418,17 @@ async fn an_append_that_enters_once_keeps_its_sequence_on_its_way() {
         logical: 0,
         node_id: NodeId(1),
     });
-    let first = sealed.append_once(append(), seq).await.unwrap();
-    let again = sealed.append_once(append(), seq).await.unwrap();
+    let first = sealed.append_once(append(), seq, Vec::new()).await.unwrap();
+    let again = sealed.append_once(append(), seq, Vec::new()).await.unwrap();
     assert_eq!([first, again], [Placed::In(SequenceNumber(1)); 2]);
     let info = raft.shard_health(SHARD).await.unwrap();
     assert_eq!(info.delta_count, 1);
 
     let recorder = Arc::new(RecordingForwarder::default());
     let fwd = SealedForwarder::new(Arc::clone(&recorder) as _, codec);
-    fwd.forward_once(NodeId(2), append(), seq).await.unwrap();
+    fwd.forward_once(NodeId(2), append(), seq, Vec::new())
+        .await
+        .unwrap();
     let sent = recorder.forwarded.lock().unwrap().remove(0).delta.payload;
     assert!(parse_sealed_delta(&sent).is_ok());
     assert_eq!(*recorder.once.lock().unwrap(), [seq]);

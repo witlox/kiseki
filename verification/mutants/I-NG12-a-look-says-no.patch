@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/leases.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/leases.rs
+@@ -132,7 +132,7 @@
+                 LeaseSaid::Fenced { current } => {
+                     return Err(GatewayError::LeaseFenced {
+                         current,
+-                        taken_before: TakenBefore::NotKnown,
++                        taken_before: TakenBefore::No,
+                     })
+                 }
+                 other => return Err(GatewayError::Upstream(format!("lease: {other:?}"))),

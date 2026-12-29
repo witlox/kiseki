@@ -1,10 +1,11 @@
 --- a/crates/kiseki-gateway/src/native/leases.rs
 +++ b/crates/kiseki-gateway/src/native/leases.rs
-@@ -79,7 +79,6 @@
-         let Some(HandleKind::File(id)) = files.handles.kind(&fh) else {
-             return Err(Status::invalid_argument("node has to be a file"));
-         };
--        may_have(&files, &fh).await?;
- 
-         let ttl_ms = req.requested_ttl_ms.min(MAX_TTL_MS);
-         let (tenant, actor) = (who.tenant(), actor(principal, who.tenant()));
+@@ -143,8 +143,6 @@
+         }
+         let on = self.leased(who, req.namespace_id.as_ref(), req.node.as_ref());
+         let on = on.await?;
+-        on.may_have().await?;
+-
+         let (ns, id) = (on.ns, on.id);
+         let ttl_ms = ttl(req.requested_ttl_ms);
+         let (tenant, actor) = (on.who.tenant(), actor(principal, on.who.tenant()));

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -2040,7 +2040,7 @@
+         };
+         let target = self.named_for(new_name, wants).await?;
+         self.leases_are_of(&[Some(source.file), target.as_ref().map(|t| t.file)])?;
+-        if matches!(*self.under.proofs, [first, _] if first.file.file != source.file.0) {
++        if matches!(*self.under.proofs, [first, _] if first.file.file.is_nil()) {
+             // The record of the change says the first one's token (I-NG12).
+             let why = "the lease of the file that is renamed comes first";
+             return Err(GatewayError::InvalidArgument(why.into()));

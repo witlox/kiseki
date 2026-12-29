@@ -197,6 +197,7 @@ mod asked;
 mod changes;
 mod file_rights;
 pub mod judge;
+mod leases;
 mod made;
 pub mod namespaces;
 mod pins;
@@ -289,6 +290,13 @@ fn append_error(what: &str, e: &kiseki_log::error::LogError) -> GatewayError {
         kiseki_log::error::LogError::TenantShredded(_) => {
             tenant_key_error(kiseki_composition::sealing::DeltaCodecError::TenantShredded)
         }
+        kiseki_log::error::LogError::LeaseFenced {
+            current,
+            taken_before,
+        } => GatewayError::LeaseFenced {
+            current: *current,
+            taken_before: *taken_before,
+        },
         e if append_retriable(e) => GatewayError::ServiceUnavailable(format!("{what}: {e}")),
         e => GatewayError::Upstream(format!("{what}: {e}")),
     }
@@ -3690,6 +3698,7 @@ impl InMemoryGateway {
                 named: None,
                 once: None,
                 deletes: Some(composition_id),
+                under: Vec::new(),
             };
             match self.log_change(&log, delete, "delete", deadline).await? {
                 // By this delete or by another one.
@@ -3783,9 +3792,9 @@ impl InMemoryGateway {
         loop {
             let shard = append.delta.shard_id;
             let seq = self.seq_of(&next.sends, id.0);
-            let fwd = self.forwarder.as_deref();
+            let (fwd, under) = (self.forwarder.as_deref(), next.sends.proofs());
             let placed =
-                log_bridge::append_once_forwarding_to(log.as_ref(), fwd, &append, seq).await;
+                log_bridge::append_once_forwarding_to(log.as_ref(), fwd, &append, seq, under).await;
             match placed {
                 Ok(Placed::In(at)) => return (shard, seq, Ok(at)),
                 Ok(Placed::RuledOut(at)) => {
@@ -5083,6 +5092,9 @@ impl GatewayOps for InMemoryGateway {
         let tenant_id = who.tenant();
         let ns = change.namespace_id;
         self.writable(ns)?;
+        if !sends.proofs().is_empty() {
+            self.log_with_leases()?;
+        }
         // As a delete: a write acknowledged before this must be in the log
         // before it, or that write takes the new name back.
         let confirmed = self.await_delete_floor(ns).await?.confirmed;
@@ -5107,10 +5119,13 @@ impl GatewayOps for InMemoryGateway {
             }
         };
         let Some(mut object) = find(unsure)? else {
-            return Ok(());
+            return self.made_before(who, sends.proofs()).await;
         };
         let (from, to) = (FileRef::Id(change.file), change.to.as_deref());
-        let rights = self.rights_to_rename(who, ns, from, to).await?;
+        let mut rights = self.rights_to_rename(who, ns, from, to).await?;
+        let mut proofs = sends.proofs().iter();
+        let over = proofs.find(|p| p.file.file != change.file.0);
+        rights.over = over.map(|p| CompositionId(p.file.file));
         let Some(log) = self.compositions.log() else {
             let comps = self.compositions.as_ref();
             if let Some(to) = &change.to {
@@ -5151,6 +5166,7 @@ impl GatewayOps for InMemoryGateway {
                 named: Some(change.id),
                 once: Some(seq),
                 deletes: change.to.is_none().then_some(object.id),
+                under: sends.proofs().to_vec(),
             };
             // The log judges it: by then the file may have another name, or
             // something else the new one.
@@ -5159,6 +5175,12 @@ impl GatewayOps for InMemoryGateway {
                 .await?
             {
                 Became::Judged(Verdict::Made) => return Ok(()),
+                // Whoever has a lease saw the files that it is of.
+                Became::Judged(Verdict::Refused | Verdict::Outdated)
+                    if !sends.proofs().is_empty() =>
+                {
+                    return Err(GatewayError::FileChanged);
+                }
                 Became::Judged(Verdict::Refused | Verdict::Outdated) => {
                     let refused = self.change_refused(tenant_id, &change, key.as_ref());
                     return Err(refused.await?);
@@ -5181,7 +5203,7 @@ impl GatewayOps for InMemoryGateway {
             self.pause_before_again(deadline).await?;
             object = match find(unsure)? {
                 Some(object) => object,
-                None => return Ok(()),
+                None => return self.made_before(who, sends.proofs()).await,
             };
         }
     }
@@ -5214,6 +5236,24 @@ impl GatewayOps for InMemoryGateway {
 
     async fn release_pin(&self, who: &Requester, by: ByPin) -> Result<(), GatewayError> {
         self.pin_released(who, by).await
+    }
+
+    async fn change_lease(
+        &self,
+        who: &Requester,
+        file: kiseki_log::leases::LeasedFile,
+        id: uuid::Uuid,
+        wish: crate::ops::LeaseWish,
+    ) -> Result<kiseki_log::raft_shard_store::LeaseSaid, GatewayError> {
+        self.lease_changed(who, file, id, wish).await
+    }
+
+    async fn judge_leases(
+        &self,
+        who: &Requester,
+        proofs: &[kiseki_log::leases::LeaseProof],
+    ) -> Result<(), GatewayError> {
+        self.leases_judged(who, proofs).await
     }
 
     async fn read_pinned(
@@ -5356,6 +5396,11 @@ impl InMemoryGateway {
         req: WriteRequest,
         with_forwarding: bool,
     ) -> Result<WriteResponse, GatewayError> {
+        // Without a log nobody judges the leases.
+        let under = req.continues.as_ref().map(|next| next.sends.proofs());
+        if under.is_some_and(|proofs| !proofs.is_empty()) {
+            self.log_with_leases()?;
+        }
         // ADR-059 D1: nobody could reach what is stored without a name. A later
         // version of a file (`continues`) has the file's.
         if req.name.is_none() && req.continues.is_none() {

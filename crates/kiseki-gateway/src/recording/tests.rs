@@ -48,6 +48,7 @@ fn asked(who: &Requester, operation: Operation) -> Asked<'_> {
         who,
         principal: Arc::from("a key"),
         workflow: None,
+        token: None,
     }
 }
 

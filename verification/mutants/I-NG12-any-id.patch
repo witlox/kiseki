@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -320,7 +320,7 @@
+         for proof in proofs {
+             let row = self.rows.get(&proof.file).filter(|row| !row.released);
+             let current = row.map_or(0, |row| row.token);
+-            let is_its = row.is_some_and(|row| row.id == proof.id);
++            let is_its = row.is_some_and(|row| !row.id.is_nil());
+             // To the function a 0 is a change that names no lease.
+             let says_none = proof.token == 0;
+             match fenced_write_check_order(is_its, current, proof.token, is_there) {

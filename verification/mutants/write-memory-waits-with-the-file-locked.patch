@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -743,6 +743,7 @@
+@@ -1162,6 +1162,7 @@
      async fn edit_stored(&self, fh: &FileHandle, edit: Edit<'_>) -> Result<(), GatewayError> {
          let file = self.file_of(fh)?;
          let mut patience = Patience::new(&self.memory, self.tenant_id, file, edit.bytes());
@@ -8,11 +8,11 @@
          loop {
              let freed = patience.freed();
              let full = match self.edit_and_flush(file, &edit).await {
-@@ -757,7 +758,6 @@
+@@ -1176,7 +1177,6 @@
      }
  
      async fn edit_and_flush(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
 -        let _file = self.lock_file(file).await;
-         if self.is_stored_since(file, edit) {
-             return Ok(());
-         }
+         self.changed_meanwhile(file, true)?;
+         if self.stored_since().contains_key(&self.edit_of(file, edit)) {
+             self.still_leased(TakenBefore::Yes).await?;

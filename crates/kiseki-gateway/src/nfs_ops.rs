@@ -15,6 +15,7 @@ use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::rights::view::{group, owner, View};
 use kiseki_common::rights::{Requester, Right, Rights, Whose};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
+use kiseki_log::leases::{LeaseId, LeaseProof, TakenBefore};
 
 use crate::error::GatewayError;
 use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, NfsWriteResponse};
@@ -183,6 +184,22 @@ pub struct NfsContext<G: GatewayOps> {
     way: Way,
     /// Where each call is recorded.
     edges: Option<NfsEdges>,
+    under: Under,
+}
+
+/// The leases that a request is made under (ADR-042 §9.1), and which request it is.
+#[derive(Clone, Default)]
+struct Under {
+    proofs: Arc<[LeaseProof]>,
+    by: Option<[u8; 8]>,
+}
+
+/// Who knows that a file is another one than what was written under a lease was made for.
+enum Heard {
+    /// Nobody yet.
+    NotYet,
+    /// Whoever sent this request. If they send it again, they hear the same.
+    By(Option<[u8; 8]>),
 }
 
 impl<G: GatewayOps> std::ops::Deref for NfsContext<G> {
@@ -194,7 +211,7 @@ impl<G: GatewayOps> std::ops::Deref for NfsContext<G> {
 }
 
 /// When a requester's stable edit of a file, by its hash, was stored.
-type StoredSince = HashMap<(Whose, CompositionId, [u8; 32]), Instant>;
+type StoredSince = HashMap<(Whose, CompositionId, Option<LeaseId>, [u8; 32]), Instant>;
 
 /// A file whose mode is still to come, or has just come.
 struct MadeBare {
@@ -232,6 +249,9 @@ pub struct NfsShared<G: GatewayOps> {
     /// Changes of a file's data that had no answer, and were stored after that by a
     /// flush for something else. By their hash, since when.
     stored_since: Mutex<StoredSince>,
+    /// Files that others stored while something written under this lease was held, so that
+    /// it was dropped.
+    changed_under: Mutex<HashMap<(CompositionId, LeaseId), Heard>>,
     /// Files made by an exclusive create of NFSv3, which has no room for a mode. The client
     /// sends it next, and it is no `chmod`.
     made_bare: Mutex<AllMadeBare>,
@@ -324,15 +344,17 @@ impl<G: GatewayOps> NfsShared<G> {
             own_uid: None,
             way: Way::default(),
             edges: None,
+            under: Under::default(),
         }
     }
 
     /// Store what is held of `file`, as a change of whoever wrote it. Whatever
     /// comes of it, the next request says so.
     async fn store_held(self: &Arc<Self>, file: CompositionId) {
-        let by = self.buffers().get(&file).map(|b| b.by.clone());
-        if let Some(by) = by {
-            let _ = self.asked_by(by).store_all(&file_handle(file)).await;
+        let by = self.buffers().get(&file).map(|b| (b.by.clone(), b.under));
+        if let Some((by, under)) = by {
+            let writer = self.asked_by(by).with_leases(under.as_slice(), None);
+            let _ = writer.store_all(&file_handle(file)).await;
         }
     }
 
@@ -456,6 +478,7 @@ impl<G: GatewayOps> NfsContext<G> {
             tenant_id: who.tenant(),
             namespace_id,
             write_buffers: Mutex::new(HashMap::new()),
+            changed_under: Mutex::new(HashMap::new()),
             write_verifier: Mutex::new(new_write_verifier()),
         };
         Self {
@@ -464,6 +487,7 @@ impl<G: GatewayOps> NfsContext<G> {
             own_uid: None,
             way: Way::default(),
             edges: None,
+            under: Under::default(),
         }
     }
 
@@ -474,6 +498,102 @@ impl<G: GatewayOps> NfsContext<G> {
     #[must_use]
     pub fn asked_by(&self, who: Requester) -> Self {
         NfsShared::asked_by(&self.shared, who)
+    }
+
+    /// The same, for a request that is made under these leases. `by` says which one it is.
+    #[must_use]
+    pub(crate) fn with_leases(mut self, proofs: &[LeaseProof], by: Option<[u8; 8]>) -> Self {
+        self.under = Under {
+            proofs: proofs.into(),
+            by,
+        };
+        self
+    }
+
+    /// The lease of `file` that the request is made under.
+    fn proof_of(&self, file: CompositionId) -> Option<LeaseProof> {
+        let mut proofs = self.under.proofs.iter();
+        proofs.find(|p| p.file.file == file.0).copied()
+    }
+
+    /// Whether the leases of the request are all of these files.
+    ///
+    /// # Errors
+    /// [`GatewayError::FileChanged`]: a name leads to another file by now.
+    fn leases_are_of(&self, files: &[Option<CompositionId>]) -> Result<(), GatewayError> {
+        let is_there = |p: &LeaseProof| files.contains(&Some(CompositionId(p.file.file)));
+        if self.under.proofs.iter().all(is_there) {
+            Ok(())
+        } else {
+            Err(GatewayError::FileChanged)
+        }
+    }
+
+    /// `I-NG18`: before a repeated request is answered from memory, its leases are looked at.
+    /// A file that is gone has none. `made`: whether the refusal is of something that was done.
+    async fn still_leased(&self, made: TakenBefore) -> Result<(), GatewayError> {
+        for proof in self.under.proofs.iter() {
+            let judged = self
+                .gateway
+                .judge_leases(&self.who, std::slice::from_ref(proof));
+            answered(judged.await).map_err(|e| match e {
+                GatewayError::LeaseFenced { current, .. } => GatewayError::LeaseFenced {
+                    current,
+                    taken_before: made,
+                },
+                e => e,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Whether these are the requester's own writes, under the same lease as now.
+    fn is_own(&self, file: CompositionId, buffer: &WriteBuffer) -> bool {
+        buffer.by.is_who(&self.who) && buffer.under == self.proof_of(file)
+    }
+
+    fn changed_under(&self) -> std::sync::MutexGuard<'_, HashMap<(CompositionId, LeaseId), Heard>> {
+        self.changed_under
+            .lock()
+            .lock_or_die("nfs_ops.changed_under")
+    }
+
+    /// Others stored the file, so what was written to it under `lease` is dropped. The lease
+    /// is still good, and only this says so.
+    fn remember_changed(&self, file: CompositionId, lease: LeaseId) {
+        let mut changed = self.changed_under();
+        if changed.len() >= MAX_UNANSWERED {
+            // Everybody sends again what was not confirmed. Who heard may ask once more: the
+            // answer can be lost.
+            self.renew_verifier();
+            changed.retain(|_, heard| matches!(heard, Heard::NotYet));
+            if changed.len() >= MAX_UNANSWERED {
+                changed.clear();
+            }
+        }
+        changed.insert((file, lease), Heard::NotYet);
+    }
+
+    /// Whether the file is still the one that the holder of the lease read. `tells`: the
+    /// answer to this request tells them, and then they may go on.
+    ///
+    /// # Errors
+    /// [`GatewayError::FileChanged`]
+    fn changed_meanwhile(&self, file: CompositionId, tells: bool) -> Result<(), GatewayError> {
+        let Some(proof) = self.proof_of(file) else {
+            return Ok(());
+        };
+        let mut changed = self.changed_under();
+        let Some(heard) = changed.get_mut(&(file, proof.id)) else {
+            return Ok(());
+        };
+        match heard {
+            Heard::NotYet if tells => *heard = Heard::By(self.under.by),
+            Heard::NotYet => {}
+            Heard::By(by) if tells && by.is_some() && *by == self.under.by => {}
+            Heard::By(_) => return Ok(()),
+        }
+        Err(GatewayError::FileChanged)
     }
 
     /// The same, for a client that calls whoever asks by this number.
@@ -923,7 +1043,9 @@ impl<G: GatewayOps> NfsContext<G> {
     /// client may have sent some of it for somebody else, so it is not told that all is
     /// well.
     pub async fn commit_writes(&self, fh: &FileHandle) -> Result<(), GatewayError> {
-        if self.asks_for_own(fh) {
+        if let Some(proof) = self.file_of(fh).ok().and_then(|file| self.proof_of(file)) {
+            self.commit_leased(fh, proof).await?;
+        } else if self.asks_for_own(fh) {
             self.flush_for(fh, &For::Writer).await?;
         } else if self.file_of(fh).is_ok() {
             let known = self.opened(fh, ReadSurface::Posix, Tells::Attributes);
@@ -938,6 +1060,38 @@ impl<G: GatewayOps> NfsContext<G> {
             self.flush_of_others(fh).await?;
         }
         self.gateway.fsync_pending().await
+    }
+
+    /// ADR-042 §9.1 L7: confirms what was written under this lease, and nothing else. It is
+    /// judged also if nothing is held: a holder that lost the lease must not hear that all is
+    /// well.
+    async fn commit_leased(&self, fh: &FileHandle, proof: LeaseProof) -> Result<(), GatewayError> {
+        let file = self.file_of(fh)?;
+        let _file = self.lock_file(file).await;
+        self.changed_meanwhile(file, true)?;
+        if self.asks_for_own(fh) {
+            let stored = self.flush_locked(file, &For::Writer).await;
+            self.keep_or_drop(file, &stored);
+            self.changed_meanwhile(file, true)?;
+            return stored.map(|_| ()).map_err(Self::part_may_be_stored);
+        }
+        self.may(file, Wants::Write).await?;
+        self.gateway.judge_leases(&self.who, &[proof]).await
+    }
+
+    /// A flush is refused, and what was written before may have been stored without the holder
+    /// being told: for a reader, or to make room. So "it is not done" would be too much.
+    fn part_may_be_stored(e: GatewayError) -> GatewayError {
+        match e {
+            GatewayError::LeaseFenced {
+                current,
+                taken_before: TakenBefore::No,
+            } => GatewayError::LeaseFenced {
+                current,
+                taken_before: TakenBefore::NotKnown,
+            },
+            e => e,
+        }
     }
 
     /// Cut the file off at `size`, or fill it with zeros up to there, and
@@ -961,7 +1115,7 @@ impl<G: GatewayOps> NfsContext<G> {
         let Some(buffer) = buffers.get_mut(&file) else {
             return Ok(Held::Nothing);
         };
-        if buffer.handed_over || !buffer.by.is_who(&self.who) {
+        if buffer.handed_over || !self.is_own(file, buffer) {
             buffer.handed_over = true;
             return Ok(Held::OfOthers);
         }
@@ -989,12 +1143,14 @@ impl<G: GatewayOps> NfsContext<G> {
                 }
             }
         }
+        self.changed_meanwhile(file, false)?;
         let mut room = self.memory.room(self.tenant_id, file);
         let mut now = self.now(file).await?;
         room.grow(edit.needs(now.size))?;
         now.size = edit.keeps(now.size);
         let data = self.contents(&now).await?;
-        let buffer = WriteBuffer::new(self.who.clone(), &now, data, room, edit);
+        let mut buffer = WriteBuffer::new(self.who.clone(), &now, data, room, edit);
+        buffer.under = self.proof_of(file);
         self.buffers().insert(file, buffer);
         Ok(())
     }
@@ -1021,12 +1177,16 @@ impl<G: GatewayOps> NfsContext<G> {
 
     async fn edit_and_flush(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
         let _file = self.lock_file(file).await;
+        self.changed_meanwhile(file, true)?;
+        if self.stored_since().contains_key(&self.edit_of(file, edit)) {
+            self.still_leased(TakenBefore::Yes).await?;
+        }
         if self.is_stored_since(file, edit) {
             return Ok(());
         }
         let again = self.buffers().get(&file).is_some_and(|b| {
             let sent = b.sent.as_ref();
-            b.by.is_who(&self.who) && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
+            self.is_own(file, b) && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
         });
         if !again {
             // Before anything of somebody else's is stored for it.
@@ -1036,8 +1196,18 @@ impl<G: GatewayOps> NfsContext<G> {
         let who = For::Edit(edit.clone().into_owned());
         let stored = self.flush_locked(file, &who).await;
         self.keep_or_drop(file, &stored);
+        self.changed_meanwhile(file, true)?;
         stored?;
         Ok(())
+    }
+
+    fn edit_of(
+        &self,
+        file: CompositionId,
+        edit: &Edit<'_>,
+    ) -> (Whose, CompositionId, Option<LeaseId>, [u8; 32]) {
+        let lease = self.proof_of(file).map(|p| p.id);
+        (self.who.whose(), file, lease, edit.hash())
     }
 
     /// The client was told to ask for the change again, or had no answer, and it is
@@ -1051,7 +1221,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 stored.remove(&oldest);
             }
         }
-        stored.insert((self.who.whose(), file, edit.hash()), Instant::now());
+        stored.insert(self.edit_of(file, edit), Instant::now());
     }
 
     /// Whether this is such a change that is asked for again. Once: the next one
@@ -1061,7 +1231,7 @@ impl<G: GatewayOps> NfsContext<G> {
         if stored.is_empty() {
             return false;
         }
-        let since = stored.remove(&(self.who.whose(), file, edit.hash()));
+        let since = stored.remove(&self.edit_of(file, edit));
         since.is_some_and(|since| since.elapsed() < REPEATED_WITHIN)
     }
 
@@ -1107,7 +1277,7 @@ impl<G: GatewayOps> NfsContext<G> {
     fn asks_for_own(&self, fh: &FileHandle) -> bool {
         self.file_of(fh).is_ok_and(|file| {
             let mut buffers = self.buffers();
-            let buffer = buffers.get_mut(&file).filter(|b| b.by.is_who(&self.who));
+            let buffer = buffers.get_mut(&file).filter(|b| self.is_own(file, b));
             buffer.map(|b| b.asked = b.writes).is_some()
         })
     }
@@ -1171,9 +1341,18 @@ impl<G: GatewayOps> NfsContext<G> {
             return;
         }
         let mut buffers = self.buffers();
-        if buffers.contains_key(&file) {
-            // Before the data goes: a COMMIT that finds none reads this next.
-            self.renew_verifier();
+        if let Some(buffer) = buffers.get(&file) {
+            // Of what goes with a lease only its holder has to know, and does: the shard says
+            // that it is lost, or this server that the file changed. A new verifier would have
+            // all others send again.
+            let known = matches!(
+                stored,
+                Err(GatewayError::LeaseFenced { .. } | GatewayError::FileChanged)
+            );
+            if !(buffer.under.is_some() && known) {
+                // Before the data goes: a COMMIT that finds none reads this next.
+                self.renew_verifier();
+            }
             buffers.remove(&file);
         }
     }
@@ -1185,14 +1364,17 @@ impl<G: GatewayOps> NfsContext<G> {
         file: CompositionId,
         who: &For,
     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
-        let by = self.buffers().get(&file).map(|b| b.by.clone());
-        let Some(by) = by else { return Ok(None) };
+        let by = (self.buffers().get(&file)).map(|b| (b.by.clone(), b.under, self.is_own(file, b)));
+        let Some((by, under, own)) = by else {
+            return Ok(None);
+        };
         // Somebody else may have begun to write since the writer asked.
         let who = match who {
-            For::Writer if !by.is_who(&self.who) => &For::Others,
+            For::Writer if !own => &For::Others,
             who => who,
         };
-        self.asked_by(by).flush_own(file, who).await
+        let writer = self.asked_by(by).with_leases(under.as_slice(), None);
+        writer.flush_own(file, who).await
     }
 
     async fn flush_own(
@@ -1218,6 +1400,14 @@ impl<G: GatewayOps> NfsContext<G> {
                     }
                     last = Some(stored);
                 }
+                // L6: the holder read the file, and wrote what follows from that. So their
+                // bytes do not go into another version.
+                Err(GatewayError::FileChanged) if self.proof_of(file).is_some() => {
+                    if let Some(proof) = self.proof_of(file) {
+                        self.remember_changed(file, proof.id);
+                    }
+                    return Err(GatewayError::FileChanged);
+                }
                 Err(GatewayError::FileChanged)
                     if refused < MAX_REFUSED && began.elapsed() < MAX_CONTESTED =>
                 {
@@ -1242,6 +1432,7 @@ impl<G: GatewayOps> NfsContext<G> {
                     let busy = "others keep changing the file";
                     return Err(GatewayError::ServiceUnavailable(busy.into()));
                 }
+                Err(e) if last.is_some() => return Err(Self::part_may_be_stored(e)),
                 Err(e) => return Err(e),
             }
             let mut buffers = self.buffers();
@@ -1347,7 +1538,7 @@ impl<G: GatewayOps> NfsContext<G> {
             changes: std::mem::take(&mut buffer.changes),
             writes: buffer.writes,
             edit: edit.cloned(),
-            sends: Sends::default(),
+            sends: Sends::under(&self.under.proofs),
         };
         buffer.sent = Some(sent.clone());
         Some((sent, false))
@@ -1366,6 +1557,7 @@ impl<G: GatewayOps> NfsContext<G> {
         // replace what this stores.
         self.posix_read_floor().await?;
         if again && self.gateway.outcome(sent.id.0) == Some(true) {
+            self.still_leased(TakenBefore::Yes).await?;
             return Ok(NfsWriteResponse {
                 count: u32::try_from(sent.data.len()).unwrap_or(u32::MAX),
                 composition_id: sent.id,
@@ -1417,7 +1609,10 @@ impl<G: GatewayOps> NfsContext<G> {
         let (fh, new) = {
             let _name = self.names.lock(name).await;
             self.check_parent(&at).await?;
-            let (now, new) = match (self.named(name).await?, how) {
+            let there = self.named(name).await?;
+            self.leases_are_of(&[there.as_ref().map(|t| t.file)])
+                .map_err(|e| if there.is_none() { missing() } else { e })?;
+            let (now, new) = match (there, how) {
                 (None, _) => self.create_locked(name, how, at.mode).await?,
                 (Some(now), CreateHow::Unchecked { .. }) if now.kind == NodeKind::File => {
                     (now, false)
@@ -1674,6 +1869,7 @@ impl<G: GatewayOps> NfsContext<G> {
         let Some(there) = self.named_for(name, Wants::Remove).await? else {
             return self.gone(&names, by, again.is_some()).await;
         };
+        self.leases_are_of(&[Some(there.file)])?;
         if is_directory(&there) {
             if directory == Some(false) {
                 return Err(GatewayError::IsADirectory);
@@ -1709,7 +1905,8 @@ impl<G: GatewayOps> NfsContext<G> {
     ) -> Result<Asked, GatewayError> {
         let own = (self.who.whose(), names.clone());
         let before = self.unanswered().get(&own).cloned();
-        let before = before.filter(|u| u.is_recent() && u.by == by);
+        let same = |u: &Unanswered| u.by == by && u.sends.proofs() == &*self.under.proofs;
+        let before = before.filter(|u| u.is_recent() && same(u));
         let Some(Unanswered { change, sends, .. }) = before else {
             self.unanswered().remove(&own);
             return Ok(Asked::New);
@@ -1730,6 +1927,9 @@ impl<G: GatewayOps> NfsContext<G> {
                 }
             },
         };
+        if made {
+            self.still_leased(TakenBefore::Yes).await?;
+        }
         self.unanswered().remove(&own);
         Ok(if made { Asked::Done } else { Asked::New })
     }
@@ -1767,7 +1967,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 name: names.0.clone(),
                 to: names.1.clone(),
             };
-            (change, Sends::default())
+            (change, Sends::under(&self.under.proofs))
         });
         {
             // Before it is sent: the request may be dropped while it waits.
@@ -1829,7 +2029,8 @@ impl<G: GatewayOps> NfsContext<G> {
             return self.gone(&names, by, again.is_some()).await;
         };
         if old_name == new_name {
-            return Ok(());
+            self.leases_are_of(&[Some(source.file)])?;
+            return self.still_leased(TakenBefore::No).await;
         }
         // RFC 8881 §18.26.3: a directory and a file do not replace each other.
         let from_dir = is_directory(&source);
@@ -1838,6 +2039,12 @@ impl<G: GatewayOps> NfsContext<G> {
             over_names: false,
         };
         let target = self.named_for(new_name, wants).await?;
+        self.leases_are_of(&[Some(source.file), target.as_ref().map(|t| t.file)])?;
+        if matches!(*self.under.proofs, [first, _] if first.file.file != source.file.0) {
+            // The record of the change says the first one's token (I-NG12).
+            let why = "the lease of the file that is renamed comes first";
+            return Err(GatewayError::InvalidArgument(why.into()));
+        }
         if target.as_ref().is_some_and(|t| is_directory(t) != from_dir) {
             return Err(if from_dir {
                 GatewayError::NotADirectory
@@ -2432,6 +2639,8 @@ impl Changes {
 struct WriteBuffer {
     /// Whose writes are in it.
     by: Requester,
+    /// The lease that they were made under. A write under another one has them stored first.
+    under: Option<LeaseProof>,
     /// Another requester waits to write to the file. Until this is stored nobody
     /// adds to it.
     handed_over: bool,
@@ -2531,6 +2740,7 @@ impl WriteBuffer {
         room.set_leaving(false);
         let mut buffer = Self {
             by,
+            under: None,
             handed_over: false,
             from: now.object,
             data: Arc::new(data),
@@ -2900,6 +3110,33 @@ mod tests {
         context_over(gateway())
     }
 
+    /// A holder whose answer was lost asks again, and may not hear that all is well because
+    /// others filled the table meanwhile.
+    #[test]
+    fn a_full_table_of_refusals_has_everybody_send_again() {
+        let ctx = ctx();
+        let (file, lease) = (
+            CompositionId(uuid::Uuid::from_u128(7)),
+            uuid::Uuid::from_u128(1),
+        );
+        let proof = LeaseProof {
+            file: kiseki_log::leases::LeasedFile::new(namespace(), file.0),
+            id: lease,
+            token: 1,
+        };
+        let ctx = ctx.with_leases(&[proof], Some([1; 8]));
+        ctx.remember_changed(file, lease);
+        assert!(ctx.changed_meanwhile(file, true).is_err());
+        let before = ctx.write_verifier();
+        for n in 2..=MAX_UNANSWERED as u128 {
+            ctx.remember_changed(file, uuid::Uuid::from_u128(n));
+        }
+        assert!(ctx.changed_meanwhile(file, true).is_err(), "asked again");
+        assert_eq!(ctx.write_verifier(), before);
+        ctx.remember_changed(file, uuid::Uuid::from_u128(0));
+        assert_ne!(ctx.write_verifier(), before);
+    }
+
     fn context_over<G: GatewayOps>(gw: G) -> NfsContext<G> {
         NfsContext::new(
             NfsGateway::new(gw),
@@ -3199,6 +3436,7 @@ mod tests {
         let file = CompositionId(uuid::Uuid::nil());
         WriteBuffer {
             by: Requester::unidentified(tenant()),
+            under: None,
             handed_over: false,
             from: file,
             data: Arc::new(data),

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use kiseki_audit::operations::{Operation, Outcome};
 use kiseki_common::rights::Requester;
+use kiseki_proto::native_contract::posix_errno::Fenced;
 use kiseki_proto::native_contract::RequestPrincipal;
 use kiseki_proto::v1::native as np;
 use tonic::{Code, Status};
@@ -23,9 +24,16 @@ pub(super) struct Asking<'a> {
     pub control: &'a np::ControlFields,
     pub who: Requester,
     pub operation: Operation,
+    /// The leases that it says it is made under.
+    pub under: &'a [np::LeaseProof],
 }
 
-impl Asking<'_> {
+impl<'a> Asking<'a> {
+    /// The same, made under these leases.
+    pub fn under(self, under: &'a [np::LeaseProof]) -> Self {
+        Self { under, ..self }
+    }
+
     fn asked(&self) -> Asked<'_> {
         let shown = match self.principal.cert_san_canonical() {
             // A plaintext listener, outside of production.
@@ -38,12 +46,21 @@ impl Asking<'_> {
             principal: Arc::from(shown),
             // One that is none is refused, and the record says that it was.
             workflow: uuid::Uuid::parse_str(&self.control.workflow_ref).ok(),
+            // The first is of the request's file.
+            token: self.under.first().map(|proof| proof.fencing_token),
         }
     }
 }
 
 /// What a refusal says of how it ended.
 fn refusal(operation: Operation, status: &Status) -> Outcome {
+    if let Some(fenced) = Fenced::read(status.message()) {
+        // I-NG12. It can have been made when it was sent before.
+        return match fenced.taken {
+            Some(false) => Outcome::Failed,
+            Some(true) | None => Outcome::Unknown,
+        };
+    }
     match status.code() {
         Code::Ok => Outcome::Done,
         Code::PermissionDenied | Code::Unauthenticated => Outcome::NotPermitted,
@@ -115,6 +132,14 @@ mod tests {
         assert_eq!(away, Outcome::Unavailable);
         let full = refusal(Operation::Write, &Status::resource_exhausted(""));
         assert_eq!(full, Outcome::Failed);
+        for (taken, wanted) in [
+            (Some(false), Outcome::Failed),
+            (Some(true), Outcome::Unknown),
+            (None, Outcome::Unknown),
+        ] {
+            let status = Status::aborted(Fenced { current: 1, taken }.reason());
+            assert_eq!(refusal(Operation::Write, &status), wanted);
+        }
     }
 
     #[test]

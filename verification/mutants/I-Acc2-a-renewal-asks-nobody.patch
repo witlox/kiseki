@@ -1,11 +1,10 @@
 --- a/crates/kiseki-gateway/src/native/leases.rs
 +++ b/crates/kiseki-gateway/src/native/leases.rs
-@@ -155,7 +155,7 @@
-         let on: (NamespaceId, CompositionId) =
-             self.lease_store().held(lease, &who).ok_or_else(no_lease)?;
-         let files = self.files_of(who.clone(), on.0).await?;
--        may_have(&files, &handle_of(&NodeKind::<()>::File, on.1)).await?;
-+        let _ = files;
-         let ttl_ms = req.ttl_ms.min(MAX_TTL_MS);
-         let outcome = match self.lease_store().renew(lease, &who, ttl_ms, now_ms()) {
-             RenewOutcome::Renewed(granted) => Outcome::Grant(grant(&granted)),
+@@ -231,7 +231,6 @@
+         let lease = lease_id(&req.lease_id)?;
+         let on = self.leased(who, req.namespace_id.as_ref(), req.node.as_ref());
+         let on = on.await?;
+-        on.may_have().await?;
+         let (wish, asked_at) = (LeaseWish::Renew(ttl(req.ttl_ms)), now_ms());
+         let answer = self.change_lease(&on, lease, wish).await;
+         let outcome = match answer.map_err(refused)? {

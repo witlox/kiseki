@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/logged_change.rs
++++ b/crates/kiseki-gateway/src/logged_change.rs
+@@ -109,7 +109,7 @@
+             // The log looked, and does not have it.
+             Err(
+                 e @ LogError::LeaseFenced {
+-                    taken_before: TakenBefore::No,
++                    taken_before: TakenBefore::Yes,
+                     ..
+                 },
+             ) => return Err(e),

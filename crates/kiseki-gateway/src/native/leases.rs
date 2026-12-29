@@ -1,22 +1,21 @@
-//! Leases on files (ADR-042 §9, `I-NG10`), as ADR-059 D6 has them: to get one, or to
+//! Leases on files (ADR-042 §9.1, `I-NG10`), as ADR-059 D6 has them: to get one, or to
 //! keep it, whoever asks needs `write` on the file. It is the requester's, and to
-//! anybody else a lease has no holder.
+//! anybody else a lease has no holder. The shard that has the file keeps it.
 
 use kiseki_audit::audit_text;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::rights::Requester;
-use kiseki_composition::node::NodeKind;
+use kiseki_log::leases::{LeaseAnswer, LeaseProof, LeasedFile, MAX_TTL_MS};
+use kiseki_log::raft_shard_store::LeaseSaid;
 use kiseki_proto::native_contract::RequestPrincipal;
 use kiseki_proto::v1::native as np;
 use tonic::Status;
 
-use super::lease_store::{AcquireOutcome, LeaseGrant, RenewOutcome};
 use super::posix::{file, refused, Files};
 use super::server::{now_ms, ns_from_proto, org_from_proto, validate_idempotency_key, ServerImpl};
-use crate::nfs_ops::{handle_of, FileHandle, HandleKind};
-
-/// ADR-042 §7.
-const MAX_TTL_MS: u64 = 300_000;
+use crate::error::GatewayError;
+use crate::nfs_ops::{FileHandle, HandleKind};
+use crate::ops::LeaseWish;
 
 /// Whom a record names: the certificate, or the tenant where there is none.
 fn actor(principal: &dyn RequestPrincipal, tenant: OrgId) -> String {
@@ -31,18 +30,54 @@ fn no_lease() -> Status {
     Status::not_found("lease_id not found")
 }
 
-fn grant(granted: &LeaseGrant) -> np::LeaseGrant {
-    np::LeaseGrant {
-        lease_id: granted.lease_id.to_vec(),
-        fencing_token: granted.fencing_token,
-        ttl_ms: granted.ttl_ms,
-        expires_at_millis_since_epoch: granted.expires_at_millis_since_epoch,
+/// How long a lease may be that was asked for with `ms`. 0: the request does not say.
+fn ttl(ms: u64) -> u64 {
+    match ms {
+        0 => 30_000,
+        ms => ms.min(MAX_TTL_MS),
     }
 }
 
-/// Whether whoever asks may have a write lease on the file now.
-async fn may_have(files: &Files, fh: &FileHandle) -> Result<(), Status> {
-    files.may_lock(fh, true).await.map_err(refused)
+fn no_room() -> Status {
+    Status::resource_exhausted("there are too many leases")
+}
+
+/// `asked_at`: before the shard counted from.
+fn grant(lease: uuid::Uuid, token: u64, ttl_ms: u64, asked_at: u64) -> np::LeaseGrant {
+    np::LeaseGrant {
+        lease_id: lease.as_bytes().to_vec(),
+        fencing_token: token,
+        ttl_ms,
+        expires_at_millis_since_epoch: asked_at.saturating_add(ttl_ms),
+    }
+}
+
+/// An answer that does not fit what was asked.
+#[allow(clippy::needless_pass_by_value)] // As it is used.
+fn unexpected(answer: LeaseSaid) -> Status {
+    tracing::error!(?answer, "native: a shard's answer about a lease");
+    Status::internal("the shard's answer does not fit")
+}
+
+/// The file that a request about a lease names.
+struct Asked {
+    who: Requester,
+    files: Files,
+    fh: FileHandle,
+    ns: NamespaceId,
+    id: CompositionId,
+}
+
+impl Asked {
+    fn file(&self) -> LeasedFile {
+        LeasedFile::new(self.ns, self.id.0)
+    }
+
+    /// Whether whoever asks may have a write lease on it now.
+    async fn may_have(&self) -> Result<(), Status> {
+        let may = self.files.may_lock(&self.fh, true).await;
+        may.map_err(refused)
+    }
 }
 
 impl ServerImpl {
@@ -58,12 +93,44 @@ impl ServerImpl {
         self.requester(principal, tenant).await
     }
 
-    /// Native `AcquireLease`: the file for whoever asks alone to write to, for a time. No
-    /// write looks at leases yet, so it only keeps apart clients that ask for one.
+    async fn leased(
+        &self,
+        who: Requester,
+        ns: Option<&kiseki_proto::v1::NamespaceId>,
+        node: Option<&np::Node>,
+    ) -> Result<Asked, Status> {
+        let ns = ns_from_proto(ns)?;
+        let files = self.files_of(who.clone(), ns).await?;
+        let fh = file(&files, node)?;
+        let Some(HandleKind::File(id)) = files.handles.kind(&fh) else {
+            return Err(Status::invalid_argument("node has to be a file"));
+        };
+        Ok(Asked {
+            who,
+            files,
+            fh,
+            ns,
+            id,
+        })
+    }
+
+    async fn change_lease(
+        &self,
+        on: &Asked,
+        lease: uuid::Uuid,
+        wish: LeaseWish,
+    ) -> Result<LeaseSaid, GatewayError> {
+        let ops = self.ops();
+        ops.change_lease(&on.who, on.file(), lease, wish).await
+    }
+
+    /// Native `AcquireLease`: the file for whoever asks alone to write to, for a time, among
+    /// all who ask for a lease.
     ///
     /// # Errors
     /// `PermissionDenied` or `NotFound` by the file's rights, as `Write` answers.
-    /// `Unavailable` if the audit log or this node's floor cannot be reached.
+    /// `Unavailable` if the audit log, this node's floor or the file's shard cannot be reached.
+    /// `ResourceExhausted`: there are too many.
     pub async fn acquire_lease(
         &self,
         principal: &dyn RequestPrincipal,
@@ -74,16 +141,13 @@ impl ServerImpl {
         if req.mode() != np::LeaseMode::Write {
             return Err(Status::invalid_argument("mode has to be WRITE"));
         }
-        let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        let files = self.files_of(who.clone(), ns).await?;
-        let fh = file(&files, req.node.as_ref())?;
-        let Some(HandleKind::File(id)) = files.handles.kind(&fh) else {
-            return Err(Status::invalid_argument("node has to be a file"));
-        };
-        may_have(&files, &fh).await?;
+        let on = self.leased(who, req.namespace_id.as_ref(), req.node.as_ref());
+        let on = on.await?;
+        on.may_have().await?;
 
-        let ttl_ms = req.requested_ttl_ms.min(MAX_TTL_MS);
-        let (tenant, actor) = (who.tenant(), actor(principal, who.tenant()));
+        let (ns, id) = (on.ns, on.id);
+        let ttl_ms = ttl(req.requested_ttl_ms);
+        let (tenant, actor) = (on.who.tenant(), actor(principal, on.who.tenant()));
         let asked = audit_text![
             "AcquireLease requested: namespace ",
             ns,
@@ -94,116 +158,174 @@ impl ServerImpl {
             " ms"
         ];
         self.audit_lease(tenant, &actor, asked).await?;
-        let lease_id = uuid::Uuid::new_v4().into_bytes();
-        let outcome = self
-            .lease_store()
-            .acquire(&who, (ns, id), ttl_ms, lease_id, now_ms());
-        let (said, outcome) = match outcome {
-            AcquireOutcome::Granted(granted) => (
+        let (lease, asked_at) = (uuid::Uuid::new_v4(), now_ms());
+        let answer = self.change_lease(&on, lease, LeaseWish::Take(ttl_ms)).await;
+        let (said, outcome) = match answer {
+            Ok(LeaseSaid::Is(LeaseAnswer::Holds { token, ttl_ms })) => (
                 audit_text![
                     "AcquireLease granted: namespace ",
                     ns,
                     " object ",
                     id,
                     " lease ",
-                    uuid::Uuid::from_bytes(granted.lease_id),
+                    lease,
                     " fencing ",
-                    granted.fencing_token,
+                    token,
                     " ttl ",
-                    granted.ttl_ms,
+                    ttl_ms,
                     " ms"
                 ],
-                Outcome::Grant(grant(&granted)),
+                Ok(Outcome::Grant(grant(lease, token, ttl_ms, asked_at))),
             ),
-            AcquireOutcome::Held { ttl_remaining_ms } => (
+            Ok(LeaseSaid::Is(LeaseAnswer::Held { remaining_ms })) => (
                 audit_text![
                     "AcquireLease refused: object ",
                     id,
                     " held, ",
-                    ttl_remaining_ms,
+                    remaining_ms,
                     " ms remaining"
                 ],
-                Outcome::Held(np::LeaseHeld { ttl_remaining_ms }),
+                Ok(Outcome::Held(np::LeaseHeld {
+                    ttl_remaining_ms: remaining_ms,
+                })),
             ),
-            AcquireOutcome::Draining {
-                quiesce_window_remaining_ms,
-            } => (
+            Ok(LeaseSaid::Is(LeaseAnswer::NoRoom)) => (
+                audit_text!["AcquireLease refused: object ", id, " no room"],
+                Err(no_room()),
+            ),
+            Ok(LeaseSaid::Draining { remaining_ms }) => (
                 audit_text!["AcquireLease refused: object ", id, " node draining"],
-                Outcome::Draining(np::NodeDraining {
-                    quiesce_window_remaining_ms,
-                }),
+                Ok(Outcome::Draining(np::NodeDraining {
+                    quiesce_window_remaining_ms: remaining_ms,
+                })),
+            ),
+            Ok(other) => return Err(unexpected(other)),
+            Err(e) => (
+                // The shard may have given it, and then it is over after its time.
+                audit_text![
+                    "AcquireLease without an answer: object ",
+                    id,
+                    " lease ",
+                    lease
+                ],
+                Err(refused(e)),
             ),
         };
         self.audit_lease_outcome(tenant, &actor, said).await;
-        Ok(np::AcquireLeaseResponse {
-            outcome: Some(outcome),
-        })
+        let outcome = Some(outcome?);
+        Ok(np::AcquireLeaseResponse { outcome })
     }
 
-    /// Native `RenewLease`: some more time for a lease that the requester holds, if they
-    /// could still get it.
+    /// Native `RenewFileLease`: some more time for a lease that the requester holds, if they
+    /// could still get it. The token stays.
     ///
     /// # Errors
     /// `NotFound`: they hold no such lease. Else as [`Self::acquire_lease`].
-    pub async fn renew_lease(
+    pub async fn renew_file_lease(
         &self,
         principal: &dyn RequestPrincipal,
-        req: np::RenewLeaseRequest,
+        req: np::RenewFileLeaseRequest,
     ) -> Result<np::RenewLeaseResponse, Status> {
         use np::renew_lease_response::Outcome;
         let who = self.holder(principal, req.control.as_ref()).await?;
         let lease = lease_id(&req.lease_id)?;
-        let on: (NamespaceId, CompositionId) =
-            self.lease_store().held(lease, &who).ok_or_else(no_lease)?;
-        let files = self.files_of(who.clone(), on.0).await?;
-        may_have(&files, &handle_of(&NodeKind::<()>::File, on.1)).await?;
-        let ttl_ms = req.ttl_ms.min(MAX_TTL_MS);
-        let outcome = match self.lease_store().renew(lease, &who, ttl_ms, now_ms()) {
-            RenewOutcome::Renewed(granted) => Outcome::Grant(grant(&granted)),
-            RenewOutcome::Expired {
-                current_fencing_token,
-            } => Outcome::Expired(np::LeaseExpired {
-                current_fencing_token,
+        let on = self.leased(who, req.namespace_id.as_ref(), req.node.as_ref());
+        let on = on.await?;
+        on.may_have().await?;
+        let (wish, asked_at) = (LeaseWish::Renew(ttl(req.ttl_ms)), now_ms());
+        let answer = self.change_lease(&on, lease, wish).await;
+        let outcome = match answer.map_err(refused)? {
+            LeaseSaid::Is(LeaseAnswer::Holds { token, ttl_ms }) => {
+                self.count_renewed_lease(on.who.tenant(), on.ns);
+                Outcome::Grant(grant(lease, token, ttl_ms, asked_at))
+            }
+            LeaseSaid::Is(LeaseAnswer::Over { token }) => Outcome::Expired(np::LeaseExpired {
+                current_fencing_token: token,
             }),
-            RenewOutcome::NotFound => return Err(no_lease()),
+            LeaseSaid::Is(LeaseAnswer::NoSuch) => return Err(no_lease()),
+            other => return Err(unexpected(other)),
         };
-        Ok(np::RenewLeaseResponse {
-            outcome: Some(outcome),
-        })
+        let outcome = Some(outcome);
+        Ok(np::RenewLeaseResponse { outcome })
     }
 
-    /// Native `ReleaseLease`: the requester gives back a lease that they hold. It needs
+    /// Native `ReleaseFileLease`: the requester gives back a lease that they hold. It needs
     /// no right: it takes nothing from anybody.
     ///
     /// # Errors
-    /// `NotFound`: they hold no such lease. `Unavailable` if the audit log cannot be
-    /// reached.
-    pub async fn release_lease(
+    /// `NotFound`: they hold no such lease. `Unavailable` if the audit log or the file's shard
+    /// cannot be reached.
+    pub async fn release_file_lease(
         &self,
         principal: &dyn RequestPrincipal,
-        req: np::ReleaseLeaseRequest,
+        req: np::ReleaseFileLeaseRequest,
     ) -> Result<np::ReleaseLeaseResponse, Status> {
         let who = self.holder(principal, req.control.as_ref()).await?;
-        let id = lease_id(&req.lease_id)?;
-        let lease = uuid::Uuid::from_bytes(id);
-        let (tenant, actor) = (who.tenant(), actor(principal, who.tenant()));
+        let lease = lease_id(&req.lease_id)?;
+        let on = self.leased(who, req.namespace_id.as_ref(), req.node.as_ref());
+        let on = on.await?;
+        let (tenant, actor) = (on.who.tenant(), actor(principal, on.who.tenant()));
         let asked = audit_text!["ReleaseLease requested: lease ", lease];
         self.audit_lease(tenant, &actor, asked).await?;
-        let released = self.lease_store().release(id, &who);
-        let said = if released {
-            audit_text!["ReleaseLease released: lease ", lease]
-        } else {
-            audit_text!["ReleaseLease refused: lease ", lease, " not found"]
+        let answer = self.change_lease(&on, lease, LeaseWish::Release).await;
+        let (said, answer) = match answer {
+            Ok(LeaseSaid::Is(LeaseAnswer::Released)) => (
+                audit_text!["ReleaseLease released: lease ", lease],
+                Ok(np::ReleaseLeaseResponse {}),
+            ),
+            // To whoever cannot see the file it is no more there than somebody else's lease.
+            Ok(LeaseSaid::Is(LeaseAnswer::NoSuch)) | Err(GatewayError::NotFound(_)) => (
+                audit_text!["ReleaseLease refused: lease ", lease, " not found"],
+                Err(no_lease()),
+            ),
+            Ok(other) => return Err(unexpected(other)),
+            Err(e) => (
+                audit_text!["ReleaseLease without an answer: lease ", lease],
+                Err(refused(e)),
+            ),
         };
         self.audit_lease_outcome(tenant, &actor, said).await;
-        released
-            .then_some(np::ReleaseLeaseResponse {})
-            .ok_or_else(no_lease)
+        answer
+    }
+
+    /// Native `RenewLease` and `ReleaseLease` of before: the request does not say which file,
+    /// so nobody knows which shard to ask.
+    #[must_use]
+    pub fn lease_without_a_file(&self) -> Status {
+        Status::unimplemented("name the file: RenewFileLease, ReleaseFileLease")
     }
 }
 
 #[allow(clippy::result_large_err)]
-fn lease_id(sent: &[u8]) -> Result<[u8; 16], Status> {
-    let id = <[u8; 16]>::try_from(sent);
+fn lease_id(sent: &[u8]) -> Result<uuid::Uuid, Status> {
+    let id = uuid::Uuid::from_slice(sent);
     id.map_err(|_| Status::invalid_argument("lease_id must be 16 bytes"))
+}
+
+/// What a request says of its leases. The namespace is the request's.
+#[allow(clippy::result_large_err)]
+pub(super) fn proofs(
+    files: &Files,
+    ns: NamespaceId,
+    sent: &[np::LeaseProof],
+) -> Result<Vec<LeaseProof>, Status> {
+    let mut proofs: Vec<LeaseProof> = Vec::with_capacity(sent.len());
+    for one in sent {
+        let Some(HandleKind::File(id)) = files.handles.kind(&file(files, one.node.as_ref())?)
+        else {
+            return Err(Status::invalid_argument("node has to be a file"));
+        };
+        let file = LeasedFile::new(ns, id.0);
+        if one.fencing_token == 0 || proofs.iter().any(|p| p.file == file) {
+            return Err(Status::invalid_argument(
+                "a token is from 1 on, one for a file",
+            ));
+        }
+        proofs.push(LeaseProof {
+            file,
+            id: lease_id(&one.lease_id)?,
+            token: one.fencing_token,
+        });
+    }
+    Ok(proofs)
 }

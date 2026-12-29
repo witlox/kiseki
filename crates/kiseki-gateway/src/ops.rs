@@ -8,6 +8,8 @@ use kiseki_common::rights::view::View;
 use kiseki_common::rights::{Entry, Identity, Policy, Requester, Rights};
 use kiseki_composition::hydration_signal::KeptOutcome;
 use kiseki_log::intent::PerspectiveSeq;
+use kiseki_log::leases::{LeaseProof, LeasedFile};
+use kiseki_log::raft_shard_store::LeaseSaid;
 
 use kiseki_composition::node::{NamedChange, NodeCreate, NodeKind};
 
@@ -161,6 +163,21 @@ pub struct ListedObject {
 
 fn no_pins() -> GatewayError {
     GatewayError::OperationNotSupported("this gateway has no read pins".into())
+}
+
+/// What a requester wants with a lease on a file (ADR-042 §9.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseWish {
+    /// To get it, for so many milliseconds.
+    Take(u64),
+    /// To keep it, for so many from now on.
+    Renew(u64),
+    /// To give it back.
+    Release,
+}
+
+fn no_leases() -> GatewayError {
+    GatewayError::OperationNotSupported("this gateway has no leases".into())
 }
 
 /// A read pin that was made (`I-V4`, ADR-060).
@@ -407,7 +424,10 @@ pub struct NextVersion {
 /// The log takes only one send of a sequence (`I-L16`), so they all have the
 /// same. They get another one only when the first can no longer enter the log.
 #[derive(Clone, Debug, Default)]
-pub struct Sends(Arc<std::sync::Mutex<Sent>>);
+pub struct Sends {
+    sent: Arc<std::sync::Mutex<Sent>>,
+    under: Arc<[LeaseProof]>,
+}
 
 #[derive(Debug, Default)]
 struct Sent {
@@ -416,8 +436,22 @@ struct Sent {
 }
 
 impl Sends {
+    /// Of a change that is made under these leases (ADR-042 §9.1 L5). The log refuses it if
+    /// one of them is not that of its file.
+    #[must_use]
+    pub fn under(proofs: &[LeaseProof]) -> Self {
+        Self {
+            under: proofs.into(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn proofs(&self) -> &[LeaseProof] {
+        &self.under
+    }
+
     fn sent(&self) -> std::sync::MutexGuard<'_, Sent> {
-        self.0.lock().lock_or_die("ops.sends")
+        self.sent.lock().lock_or_die("ops.sends")
     }
 
     /// The sequence to send as. The first send takes it from `mint`, right
@@ -1145,6 +1179,38 @@ pub trait GatewayOps: Send + Sync {
         Err(no_pins())
     }
 
+    /// Get, keep or give back the lease `id` on a file (`I-NG10`). Whether `who` may have one
+    /// is for the caller to see. Sent again with the same id, it is the same request.
+    ///
+    /// # Errors
+    /// [`GatewayError::NotFound`]: there is no such file.
+    /// [`GatewayError::ServiceUnavailable`]: what was asked for may be done all the same.
+    /// [`GatewayError::OperationNotSupported`]: this server has no leases.
+    async fn change_lease(
+        &self,
+        who: &Requester,
+        file: LeasedFile,
+        id: uuid::Uuid,
+        wish: LeaseWish,
+    ) -> Result<LeaseSaid, GatewayError> {
+        let _ = (who, file, id, wish);
+        Err(no_leases())
+    }
+
+    /// Whether these are the leases of their files now, as their shards' leaders say
+    /// (`I-NG12`).
+    ///
+    /// # Errors
+    /// [`GatewayError::LeaseFenced`]: one is not. Else as [`Self::change_lease`].
+    async fn judge_leases(
+        &self,
+        who: &Requester,
+        proofs: &[LeaseProof],
+    ) -> Result<(), GatewayError> {
+        let _ = (who, proofs);
+        Err(no_leases())
+    }
+
     /// The object as the pin has it, and which one it is.
     ///
     /// # Errors
@@ -1361,6 +1427,22 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     }
     async fn release_pin(&self, who: &Requester, by: ByPin) -> Result<(), GatewayError> {
         (**self).release_pin(who, by).await
+    }
+    async fn change_lease(
+        &self,
+        who: &Requester,
+        file: LeasedFile,
+        id: uuid::Uuid,
+        wish: LeaseWish,
+    ) -> Result<LeaseSaid, GatewayError> {
+        (**self).change_lease(who, file, id, wish).await
+    }
+    async fn judge_leases(
+        &self,
+        who: &Requester,
+        proofs: &[LeaseProof],
+    ) -> Result<(), GatewayError> {
+        (**self).judge_leases(who, proofs).await
     }
     async fn read_pinned(
         &self,

@@ -204,6 +204,7 @@ async fn a_tenants_admin_reads_who_did_what() {
                 identity,
             },
             workflow: Some(Uuid::from_u128(3)),
+            token: Some(4),
         };
         let within = Duration::from_secs(10);
         let place = node.recorder().place(request, Need::Deferred, within).await;
@@ -244,6 +245,7 @@ async fn a_tenants_admin_reads_who_did_what() {
     );
     assert_eq!(first.principal, "somebody");
     assert_eq!(first.workflow_ref, Uuid::from_u128(3).to_string());
+    assert_eq!(first.fencing_token, Some(4));
     a_receiver_gets_the_same(&there, way.clone(), &found).await;
     // I-A2: the other tenant's are the other tenant's.
     let other = records(parts(&there, OTHER).await.unwrap());
@@ -318,6 +320,7 @@ impl Link for TenNodes {
             namespace: None,
             object: None,
             workflow: None,
+            token: None,
             bytes: 0,
         };
         let told = (1..=10).map(|node| Told {
@@ -480,6 +483,7 @@ fn a_record_of_hints_says_how_many() {
         object: None,
         workflow: None,
         bytes: 41,
+        token: None,
     };
     let told = |operation| {
         let told = super::record(&of(operation), None);

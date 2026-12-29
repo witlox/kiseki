@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4763,10 +4763,7 @@
-                 .await?
-             {
-                 Became::Judged(Verdict::Made) => return Ok(()),
+@@ -5211,10 +5211,7 @@
+                 {
+                     return Err(GatewayError::FileChanged);
+                 }
 -                Became::Judged(Verdict::Refused | Verdict::Outdated) => {
 -                    let refused = self.change_refused(tenant_id, &change, key.as_ref());
 -                    return Err(refused.await?);

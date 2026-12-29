@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/native/posix.rs b/crates/kiseki-gateway/src/native/posix.rs
-index fbeee14e..9285742a 100644
 --- a/crates/kiseki-gateway/src/native/posix.rs
 +++ b/crates/kiseki-gateway/src/native/posix.rs
-@@ -375,7 +375,7 @@ impl ServerImpl {
+@@ -418,7 +418,7 @@
              let fh = handle(&by.files, req.node.as_ref())?;
              if let Some(mode) = update.mode {
                  let new = NewRights::Mode(mode);
 -                let changed = by.files.change_rights(&fh, new, by.request_for(&mode));
-+            let changed = by.files.change_rights(&fh, new, by.request());
-                 let changed = changed.await.map_err(refused)?;
++                let changed = by.files.change_rights(&fh, new, by.request());
+                 let changed = changed.await.map_err(|e| told_the_holder(e, refused))?;
                  self.done(&by);
                  if changed == RightsChange::MadeBefore {

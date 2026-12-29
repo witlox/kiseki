@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -383,7 +383,7 @@
+     /// Split `number` cuts the shard in two. A row does not say which part has its file now, so
+     /// both have it. If the `whole` shard goes, there is no question.
+     pub(crate) fn cut(&mut self, number: u64, whole: bool) {
+-        if !whole {
++        if !whole || number > 0 {
+             for row in self.rows.values_mut() {
+                 row.marked = true;
+             }

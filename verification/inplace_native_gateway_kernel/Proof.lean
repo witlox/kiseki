@@ -476,7 +476,7 @@ private theorem fenced_order_proof :
     have hVE : ValidEntryArgs Captured.body_3 (fencedOrderArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let tokOk : Bool :=
-      (hasH && decide (b2.toNat = b1.toNat)) || ((!hasH) && decide (b2.toNat = 0))
+      decide (b2.toNat = 0) || (hasH && decide (b2.toNat = b1.toNat))
     let outNat : Nat :=
       if tokOk = false then 2 else if inDed = true then 1 else 0
     let sOut : ScalarVal := ⟨.i8, false, BitVec.ofNat 128 outNat⟩
@@ -503,65 +503,63 @@ private theorem fenced_order_proof :
       have hL0 : (BitVec.ofNat 128 0).toNat < intWidthModulus .i64 := by decide
       have hBv0 : (BitVec.ofNat 128 0).toNat = 0 := rfl
       have hTr0_64 : truncateBitsComp .i64 (BitVec.ofNat 128 0) = BitVec.ofNat 128 0 := rfl
-      refine ⟨fun hFH => ?_, fun hTH => ?_⟩
-      · rw [e0] at hFH
-        refine ⟨fun hFTok => ?_, fun hTTok => ?_⟩
-        · have hC0 := symBool_cmp_eq_uint hEv2 (symScalar_lit_eval_uint env .i64 _ hL0) hM2 hL0
-          rw [hTr0_64, hC0, hBv0] at hFTok
-          have hTokEq : tokOk = false := by dsimp only [tokOk]; rw [hFH, hFTok]; rfl
+      have hC0 := symBool_cmp_eq_uint hEv2 (symScalar_lit_eval_uint env .i64 _ hL0) hM2 hL0
+      rw [hBv0] at hC0
+      refine ⟨fun hF0 => ?_, fun hT0 => ?_⟩
+      · rw [hTr0_64, hC0] at hF0
+        refine ⟨fun hFH => ?_, fun hTH => ?_⟩
+        · rw [e0] at hFH
+          have hTokEq : tokOk = false := by dsimp only [tokOk]; rw [hF0, hFH]; rfl
           refine ⟨rfl, ?_⟩
           dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
           rw [hTokEq]; rfl
-        · have hC0 := symBool_cmp_eq_uint hEv2 (symScalar_lit_eval_uint env .i64 _ hL0) hM2 hL0
-          rw [hTr0_64, hC0, hBv0] at hTTok
-          have hTokEq : tokOk = true := by dsimp only [tokOk]; rw [hFH, hTTok]; rfl
-          refine ⟨fun hFDed => ?_, fun hTDed => ?_⟩
-          · rw [e3] at hFDed
+        · rw [e0] at hTH
+          refine ⟨fun hFTok => ?_, fun hTTok => ?_⟩
+          · rw [symBool_cmp_eq_uint hEv2 hEv1 hM2 hM1] at hFTok
+            have hTokEq : tokOk = false := by dsimp only [tokOk]; rw [hF0, hTH, hFTok]; rfl
             refine ⟨rfl, ?_⟩
             dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
-            rw [hTokEq, hFDed]; rfl
-          · rw [e3] at hTDed
-            refine ⟨rfl, ?_⟩
-            dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
-            rw [hTokEq, hTDed]; rfl
-      · rw [e0] at hTH
-        refine ⟨fun hFTok => ?_, fun hTTok => ?_⟩
-        · rw [symBool_cmp_eq_uint hEv2 hEv1 hM2 hM1] at hFTok
-          have hTokEq : tokOk = false := by dsimp only [tokOk]; rw [hTH, hFTok]; rfl
+            rw [hTokEq]; rfl
+          · rw [symBool_cmp_eq_uint hEv2 hEv1 hM2 hM1] at hTTok
+            have hTokEq : tokOk = true := by dsimp only [tokOk]; rw [hF0, hTH, hTTok]; rfl
+            refine ⟨fun hFDed => ?_, fun hTDed => ?_⟩
+            · rw [e3] at hFDed
+              refine ⟨rfl, ?_⟩
+              dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
+              rw [hTokEq, hFDed]; rfl
+            · rw [e3] at hTDed
+              refine ⟨rfl, ?_⟩
+              dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
+              rw [hTokEq, hTDed]; rfl
+      · rw [hTr0_64, hC0] at hT0
+        have hTokEq : tokOk = true := by dsimp only [tokOk]; rw [hT0]; rfl
+        refine ⟨fun hFDed => ?_, fun hTDed => ?_⟩
+        · rw [e3] at hFDed
           refine ⟨rfl, ?_⟩
           dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
-          rw [hTokEq]; rfl
-        · rw [symBool_cmp_eq_uint hEv2 hEv1 hM2 hM1] at hTTok
-          have hTokEq : tokOk = true := by dsimp only [tokOk]; rw [hTH, hTTok]; rfl
-          refine ⟨fun hFDed => ?_, fun hTDed => ?_⟩
-          · rw [e3] at hFDed
-            refine ⟨rfl, ?_⟩
-            dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
-            rw [hTokEq, hFDed]; rfl
-          · rw [e3] at hTDed
-            refine ⟨rfl, ?_⟩
-            dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
-            rw [hTokEq, hTDed]; rfl
+          rw [hTokEq, hFDed]; rfl
+        · rw [e3] at hTDed
+          refine ⟨rfl, ?_⟩
+          dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
+          rw [hTokEq, hTDed]; rfl
     have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 3)
       (cuts := []) (fuel := 64) rfl rfl env hVE (t := treeFencedOrder) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
-    have hTokTrue : ((hasH = true ∧ b2.toNat = b1.toNat) ∨ (hasH = false ∧ b2.toNat = 0)) →
-        tokOk = true := by
+    have hTokTrue : (b2.toNat = 0 ∨ (hasH = true ∧ b2.toNat = b1.toNat)) → tokOk = true := by
       intro h
       dsimp only [tokOk]
       cases h with
-      | inl h1 => rw [h1.1, decide_eq_true h1.2]; rfl
-      | inr h2 => rw [h2.1, decide_eq_true h2.2]; rfl
-    have hTokFalse : ¬ ((hasH = true ∧ b2.toNat = b1.toNat) ∨ (hasH = false ∧ b2.toNat = 0)) →
+      | inl h0 => rw [decide_eq_true h0]; rfl
+      | inr h1 => rw [h1.1, decide_eq_true h1.2]; exact Bool.or_true _
+    have hTokFalse : ¬ (b2.toNat = 0 ∨ (hasH = true ∧ b2.toNat = b1.toNat)) →
         tokOk = false := by
       intro hN
       dsimp only [tokOk]
+      rw [decide_eq_false (fun h0 => hN (Or.inl h0))]
       cases hasH with
-      | true =>
-        rw [decide_eq_false (fun hEq => hN (Or.inl ⟨rfl, hEq⟩))]; rfl
-      | false =>
-        rw [decide_eq_false (fun hEq => hN (Or.inr ⟨rfl, hEq⟩))]; rfl
+      | true => rw [decide_eq_false (fun hEq => hN (Or.inr ⟨rfl, hEq⟩))]; rfl
+      | false => rfl
     have hSat : Spec.SatisfiesING18FencedOrder hasH b1.toNat b2.toNat inDed sOut.bits.toNat := by
       rw [hOutToNat]
       refine ⟨hOutLe2, fun hN => ?_, fun ⟨hT, hD⟩ => ?_, fun ⟨hT, hD⟩ => ?_⟩

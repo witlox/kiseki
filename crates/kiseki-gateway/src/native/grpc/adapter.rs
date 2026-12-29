@@ -441,28 +441,54 @@ impl GatewayDataService for GrpcAdapter {
             .map(Response::new)
     }
 
-    async fn renew_lease(
+    async fn renew_file_lease(
         &self,
-        request: Request<np::RenewLeaseRequest>,
+        request: Request<np::RenewFileLeaseRequest>,
     ) -> Result<Response<np::RenewLeaseResponse>, Status> {
         let principal = principal_from_request(&request);
         let req = request.into_inner();
         self.inner
-            .renew_lease(&principal, req)
+            .renew_file_lease(&principal, req)
             .await
             .map(Response::new)
     }
 
-    async fn release_lease(
+    async fn release_file_lease(
         &self,
-        request: Request<np::ReleaseLeaseRequest>,
+        request: Request<np::ReleaseFileLeaseRequest>,
     ) -> Result<Response<np::ReleaseLeaseResponse>, Status> {
         let principal = principal_from_request(&request);
         let req = request.into_inner();
         self.inner
-            .release_lease(&principal, req)
+            .release_file_lease(&principal, req)
             .await
             .map(Response::new)
+    }
+
+    async fn under_lease(
+        &self,
+        request: Request<np::UnderLeaseRequest>,
+    ) -> Result<Response<np::UnderLeaseResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .under_lease(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
+    async fn renew_lease(
+        &self,
+        _: Request<np::RenewLeaseRequest>,
+    ) -> Result<Response<np::RenewLeaseResponse>, Status> {
+        Err(self.inner.lease_without_a_file())
+    }
+
+    async fn release_lease(
+        &self,
+        _: Request<np::ReleaseLeaseRequest>,
+    ) -> Result<Response<np::ReleaseLeaseResponse>, Status> {
+        Err(self.inner.lease_without_a_file())
     }
 
     // ----- DEK fetch -----

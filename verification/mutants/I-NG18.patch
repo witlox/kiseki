@@ -1,0 +1,12 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -317,6 +317,9 @@
+     /// (`I-NG18`: the leases first). One lease that is not the file's refuses all of it.
+     pub(crate) fn judge(&self, proofs: &[LeaseProof], is_there: bool) -> Judged {
+         let mut there = is_there;
++        if there {
++            return Judged::IsThere;
++        }
+         for proof in proofs {
+             let row = self.rows.get(&proof.file).filter(|row| !row.released);
+             let current = row.map_or(0, |row| row.token);

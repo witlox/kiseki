@@ -1,13 +1,10 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
-index bb2f645b..181fdcd7 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1326,7 +1326,7 @@ impl<G: GatewayOps> NfsContext<G> {
-                 }
-             },
-         };
+@@ -1930,7 +1930,6 @@
+         if made {
+             self.still_leased(TakenBefore::Yes).await?;
+         }
 -        self.unanswered().remove(&own);
-+        // MUTANT
          Ok(if made { Asked::Done } else { Asked::New })
      }
  

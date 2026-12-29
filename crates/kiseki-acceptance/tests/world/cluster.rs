@@ -65,4 +65,6 @@ pub struct ClusterState {
     pub recorded_chunks: Vec<String>,
     /// The read pin that a client has made (`I-V4`).
     pub read_pin: Option<uuid::Uuid>,
+    /// What a client has that takes leases on files (`I-NG10`).
+    pub leases: crate::steps::leases::Leases,
 }

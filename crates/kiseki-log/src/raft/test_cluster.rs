@@ -420,9 +420,10 @@ impl RaftTestCluster {
 
         match resp.data {
             LogResponse::Appended(seq) => Ok(SequenceNumber(seq)),
-            LogResponse::Ok | LogResponse::DecrementOutcome(_) | LogResponse::Pinned(_) => {
-                Ok(SequenceNumber(0))
-            }
+            LogResponse::Ok
+            | LogResponse::DecrementOutcome(_)
+            | LogResponse::Pinned(_)
+            | LogResponse::Lease(_) => Ok(SequenceNumber(0)),
             LogResponse::Refused(code) => Err(crate::shard::ShardState::from_u8(code)
                 .unwrap_or(crate::shard::ShardState::Maintenance)
                 .admit_write(self.shard_id)
@@ -432,6 +433,13 @@ impl RaftTestCluster {
                 Err(LogError::Unavailable)
             }
             LogResponse::OutOfRange => Err(LogError::KeyOutOfRange(self.shard_id)),
+            LogResponse::Fenced {
+                current,
+                taken_before,
+            } => Err(LogError::LeaseFenced {
+                current,
+                taken_before,
+            }),
         }
     }
 

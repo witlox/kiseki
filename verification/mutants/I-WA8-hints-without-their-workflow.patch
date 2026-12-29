@@ -6,6 +6,6 @@
                  },
 -                workflow: count.of.map(|of| uuid::Uuid::from_bytes(of.0)),
 +                workflow: None,
+                 token: None,
              };
              recorder.note(
-                 request,

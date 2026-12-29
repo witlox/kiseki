@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/leases.rs
++++ b/crates/kiseki-gateway/src/native/leases.rs
+@@ -193,7 +193,7 @@
+                 audit_text!["AcquireLease refused: object ", id, " no room"],
+                 Err(no_room()),
+             ),
+-            Ok(LeaseSaid::Draining { remaining_ms }) => (
++            Ok(LeaseSaid::Draining { remaining_ms }) if remaining_ms > 9_000 => (
+                 audit_text!["AcquireLease refused: object ", id, " node draining"],
+                 Ok(Outcome::Draining(np::NodeDraining {
+                     quiesce_window_remaining_ms: remaining_ms,

@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5048,7 +5048,7 @@
-         };
-         let (from, to) = (FileRef::Id(change.file), change.to.as_deref());
-         let rights = self.rights_to_rename(who, ns, from, to).await?;
+@@ -5156,7 +5156,7 @@
+         let mut proofs = sends.proofs().iter();
+         let over = proofs.find(|p| p.file.file != change.file.0);
+         rights.over = over.map(|p| CompositionId(p.file.file));
 -        let Some(log) = self.compositions.log() else {
 +        let Some(log) = self.compositions.log().filter(|_| false) else {
              let comps = self.compositions.as_ref();

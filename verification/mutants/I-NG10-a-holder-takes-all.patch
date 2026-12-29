@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -278,7 +278,7 @@
+             of_tenant += usize::from(row.holder.tenant == holder.tenant);
+             of_holder += usize::from(row.holder == *holder);
+         }
+-        of_tenant <= free && of_holder <= MOST_OF_A_HOLDER
++        of_tenant <= free && of_holder > 0
+     }
+ 
+     fn of(&mut self, asked: &AskedLease) -> Option<&mut Row> {

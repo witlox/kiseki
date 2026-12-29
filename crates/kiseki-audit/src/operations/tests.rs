@@ -26,6 +26,7 @@ pub fn record(sequence: u64) -> Record {
         object: Some(CompositionId(uuid::Uuid::from_u128(u128::from(sequence)))),
         workflow: None,
         bytes: 4096,
+        token: None,
     }
 }
 
@@ -52,24 +53,25 @@ fn any_record() -> impl Strategy<Value = Record> {
         prop::option::of(1..5_u128),
     );
     let who = ("[a-z]{0,3}", prop::option::of("[a-z]{1,3}"));
-    (kinds, ids, who, any::<u64>(), any::<u64>()).prop_map(|(kinds, ids, who, at_ms, bytes)| {
-        Record {
-            sequence: 0,
-            at_ms,
-            surface: kinds.0,
-            operation: kinds.1,
-            outcome: kinds.2,
-            begun: None,
-            tenant: tenant(ids.0),
-            who: Who {
-                principal: who.0.into(),
-                identity: who.1.map(Into::into),
-            },
-            namespace: ids.1.map(|n| NamespaceId(uuid::Uuid::from_u128(n))),
-            object: ids.2.map(|n| CompositionId(uuid::Uuid::from_u128(n))),
-            workflow: ids.3.map(uuid::Uuid::from_u128),
-            bytes,
-        }
+    let token = prop::option::of(1..9_u64);
+    let numbers = (any::<u64>(), any::<u64>(), token);
+    (kinds, ids, who, numbers).prop_map(|(kinds, ids, who, (at_ms, bytes, token))| Record {
+        sequence: 0,
+        at_ms,
+        surface: kinds.0,
+        operation: kinds.1,
+        outcome: kinds.2,
+        begun: None,
+        tenant: tenant(ids.0),
+        who: Who {
+            principal: who.0.into(),
+            identity: who.1.map(Into::into),
+        },
+        namespace: ids.1.map(|n| NamespaceId(uuid::Uuid::from_u128(n))),
+        object: ids.2.map(|n| CompositionId(uuid::Uuid::from_u128(n))),
+        workflow: ids.3.map(uuid::Uuid::from_u128),
+        bytes,
+        token,
     })
 }
 

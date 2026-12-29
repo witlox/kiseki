@@ -38,6 +38,15 @@ pub enum LogResponse {
     RuledOut(u64),
     /// The read pins that were asked for, in their order. `None`: there is no room.
     Pinned(Vec<Option<crate::pins::PinEntry>>),
+    /// What became of a change to a lease.
+    Lease(crate::leases::LeaseAnswer),
+    /// `I-NG12`: a change came under a lease that is not that of its file. Nothing was changed.
+    Fenced {
+        /// The token of the file's lease, 0 if it has none.
+        current: u64,
+        /// Whether the log took the same change earlier.
+        taken_before: crate::leases::TakenBefore,
+    },
 }
 
 impl LogResponse {
@@ -59,11 +68,19 @@ impl LogResponse {
                 .err()
                 .unwrap_or(crate::error::LogError::MaintenanceMode(shard_id))),
             Self::OutOfRange => Err(crate::error::LogError::KeyOutOfRange(shard_id)),
+            Self::Fenced {
+                current,
+                taken_before,
+            } => Err(crate::error::LogError::LeaseFenced {
+                current: *current,
+                taken_before: *taken_before,
+            }),
             Self::Ok
             | Self::DecrementOutcome(_)
             | Self::Disordered
             | Self::SplitForbids
             | Self::Pinned(_)
+            | Self::Lease(_)
             | Self::RuledOut(_) => Err(crate::error::LogError::Unavailable),
         }
     }
@@ -81,6 +98,8 @@ impl std::fmt::Display for LogResponse {
             Self::SplitForbids => write!(f, "SplitForbids"),
             Self::RuledOut(tip) => write!(f, "RuledOut({tip})"),
             Self::Pinned(made) => write!(f, "Pinned({})", made.iter().flatten().count()),
+            Self::Lease(answer) => write!(f, "Lease({answer:?})"),
+            Self::Fenced { current, .. } => write!(f, "Fenced(current={current})"),
         }
     }
 }

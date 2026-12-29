@@ -39,13 +39,19 @@ pub enum PosixErrno {
     Again,
     /// The tenant's key is destroyed. Final.
     KeyDestroyed,
+    /// The lease that the request was made under is not that of the file (I-NG12). The reason
+    /// says more: see [`Fenced`].
+    Fenced,
+    /// Somebody else changed the file since it was written to under a lease. What was written
+    /// is dropped: read it again.
+    Changed,
     /// Anything else. What was written may be lost.
     Io,
 }
 
 impl PosixErrno {
     /// Every one of them.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::NoEntry,
         Self::Stale,
         Self::Exists,
@@ -62,6 +68,8 @@ impl PosixErrno {
         Self::NotSupported,
         Self::Again,
         Self::KeyDestroyed,
+        Self::Fenced,
+        Self::Changed,
         Self::Io,
     ];
 
@@ -85,6 +93,8 @@ impl PosixErrno {
             Self::NotSupported => "EOPNOTSUPP",
             Self::Again => "EAGAIN",
             Self::KeyDestroyed => "EKEYREVOKED",
+            Self::Fenced => "EFENCED",
+            Self::Changed => "ECHANGED",
             Self::Io => "EIO",
         }
     }
@@ -93,13 +103,72 @@ impl PosixErrno {
     /// refused certificate.
     #[must_use]
     pub fn from_reason(reason: &str) -> Option<Self> {
+        if Fenced::read(reason).is_some() {
+            return Some(Self::Fenced);
+        }
         Self::ALL.into_iter().find(|e| e.as_str() == reason)
+    }
+}
+
+/// Why a change under a lease was refused (I-NG12, I-NG18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fenced {
+    /// The token of the lease that the file has, 0 if it has none.
+    pub current: u64,
+    /// Whether the same change was made earlier, when the lease was good. `None`: that is not
+    /// known.
+    pub taken: Option<bool>,
+}
+
+impl Fenced {
+    /// The reason on the wire.
+    #[must_use]
+    pub fn reason(self) -> String {
+        let taken = match self.taken {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
+        let name = PosixErrno::Fenced.as_str();
+        format!("{name} current={} taken={taken}", self.current)
+    }
+
+    /// The other way.
+    #[must_use]
+    pub fn read(reason: &str) -> Option<Self> {
+        let rest = reason.strip_prefix(PosixErrno::Fenced.as_str())?;
+        let (current, taken) = rest.strip_prefix(" current=")?.split_once(" taken=")?;
+        let taken = match taken {
+            "yes" => Some(true),
+            "no" => Some(false),
+            "unknown" => None,
+            _ => return None,
+        };
+        let current = current.parse().ok()?;
+        Some(Self { current, taken })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PosixErrno;
+    use super::{Fenced, PosixErrno};
+
+    #[test]
+    fn a_fenced_change_says_whether_it_was_made() {
+        for taken in [Some(true), Some(false), None] {
+            let told = Fenced { current: 7, taken };
+            assert_eq!(Fenced::read(&told.reason()), Some(told));
+            let errno = PosixErrno::from_reason(&told.reason());
+            assert_eq!(errno, Some(PosixErrno::Fenced));
+        }
+        for other in [
+            "EFENCED",
+            "EFENCED current=x taken=no",
+            "EFENCED current=1 taken=",
+        ] {
+            assert_eq!(Fenced::read(other), None);
+        }
+    }
 
     #[test]
     fn every_reason_is_read_as_what_it_was() {

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::record::Record;
+use super::record::{take_tokens, tokens};
 use super::recorder::{Lost, Taken};
 use super::ship::{FileId, Start};
 
@@ -50,12 +51,28 @@ struct Adding<'a> {
     ended: bool,
 }
 
+impl Adding<'_> {
+    fn framed(&self) -> io::Result<Vec<u8>> {
+        let mut body = postcard::to_allocvec(self).map_err(io::Error::other)?;
+        body.extend(tokens(self.records).map_err(io::Error::other)?);
+        framed(body)
+    }
+}
+
 #[derive(Deserialize)]
 struct Added {
     complete_to_ms: u64,
     records: Vec<Record>,
     lost: Vec<Lost>,
     ended: bool,
+}
+
+impl Added {
+    fn read(body: &[u8]) -> Option<Self> {
+        let (mut added, rest) = postcard::take_from_bytes::<Self>(body).ok()?;
+        take_tokens(&mut added.records, rest)?;
+        Some(added)
+    }
 }
 
 /// A file of the spool that nothing is added to any more.
@@ -117,7 +134,8 @@ impl Closed {
         let mut going_on = BTreeMap::new();
         let mut rest = bytes.as_slice();
         while !rest.is_empty() {
-            let Some((added, behind)) = frame::<Added>(rest) else {
+            let added = body(rest).and_then(|(body, behind)| Some((Added::read(body)?, behind)));
+            let Some((added, behind)) = added else {
                 contents.damaged = true;
                 break;
             };
@@ -179,7 +197,7 @@ impl Closed {
 /// and without those this is a new spool.
 fn last_start(dir: &Path, left: &[Closed]) -> Option<Start> {
     let kept = fs::read(dir.join(LAST_START)).ok();
-    let kept = kept.and_then(|bytes| Some(frame::<Start>(&bytes)?.0));
+    let kept = kept.and_then(|bytes| frame::<Start>(&bytes));
     kept.or_else(|| left.last().map(|f| f.id.start))
 }
 
@@ -187,14 +205,21 @@ fn last_start(dir: &Path, left: &[Closed]) -> Option<Start> {
 fn keep_start(dir: &Path, start: Start) -> io::Result<()> {
     let new = dir.join("start.new");
     let mut file = File::create(&new)?;
-    file.write_all(&framed(&start)?)?;
+    file.write_all(&framed(
+        postcard::to_allocvec(&start).map_err(io::Error::other)?,
+    )?)?;
     file.sync_all()?;
     fs::rename(&new, dir.join(LAST_START))?;
     File::open(dir)?.sync_all()
 }
 
-/// The first frame of `bytes`, and what is behind it.
-fn frame<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<(T, &[u8])> {
+/// The first frame of `bytes`.
+fn frame<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    postcard::from_bytes(body(bytes)?.0).ok()
+}
+
+/// What is in the first frame of `bytes`, and what is behind it.
+fn body(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let length = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
     let sum = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
     let length = usize::try_from(length).ok().filter(|n| *n <= FRAME_MAX)?;
@@ -202,7 +227,7 @@ fn frame<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<(T, &[u8])> {
     if crc32fast::hash(body) != sum {
         return None;
     }
-    Some((postcard::from_bytes(body).ok()?, &bytes[8 + length..]))
+    Some((body, &bytes[8 + length..]))
 }
 
 /// The spool of this start of the node. One writer.
@@ -379,20 +404,26 @@ impl Spool {
         let mut bytes = Vec::new();
         while records.len() > FRAME_RECORDS {
             let (first, rest) = records.split_at(FRAME_RECORDS);
-            bytes.extend(framed(&Adding {
-                complete_to_ms: self.complete_to_ms,
-                records: first,
-                lost: &[],
-                ended: false,
-            })?);
+            bytes.extend(
+                Adding {
+                    complete_to_ms: self.complete_to_ms,
+                    records: first,
+                    lost: &[],
+                    ended: false,
+                }
+                .framed()?,
+            );
             records = rest;
         }
-        bytes.extend(framed(&Adding {
-            complete_to_ms,
-            records,
-            lost,
-            ended,
-        })?);
+        bytes.extend(
+            Adding {
+                complete_to_ms,
+                records,
+                lost,
+                ended,
+            }
+            .framed()?,
+        );
         if let Err(e) = self.file.write_all(&bytes) {
             self.torn = true;
             // What cannot be taken back now is before the next frame is added.
@@ -483,8 +514,8 @@ fn path(dir: &Path, start: Start, number: u64) -> PathBuf {
 }
 
 /// A frame as it is on disk.
-fn framed(adding: &impl Serialize) -> io::Result<Vec<u8>> {
-    let body = postcard::to_allocvec(adding).map_err(io::Error::other)?;
+#[allow(clippy::needless_pass_by_value)] // It is made for this.
+fn framed(body: Vec<u8>) -> io::Result<Vec<u8>> {
     let length = u32::try_from(body.len()).ok();
     let length = length.filter(|_| body.len() <= FRAME_MAX);
     let length = length.ok_or_else(|| io::Error::other("too many records at once"))?;
@@ -509,12 +540,13 @@ fn create(dir: &Path, start: Start, number: u64, begins: u64) -> io::Result<(Fil
         _ => {}
     }
     let mut file = how.open(path)?;
-    let first = framed(&Adding {
+    let first = Adding {
         complete_to_ms: begins,
         records: &[],
         lost: &[],
         ended: false,
-    })?;
+    }
+    .framed()?;
     file.write_all(&first)?;
     // Whatever comes after a loss of power: a start that nobody knows of leaves no gap.
     file.sync_data()?;

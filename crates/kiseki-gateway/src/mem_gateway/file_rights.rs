@@ -494,6 +494,7 @@ impl InMemoryGateway {
             list: Some(list),
             replaces: row.set_by,
             judged_by: row.judged_by.clone(),
+            over: None,
         };
         let payload = kiseki_composition::encode_named_change(&change, &note);
         // The key of the object's Create, so this follows it in one shard.
@@ -507,6 +508,7 @@ impl InMemoryGateway {
             named: Some(id),
             once: Some(self.seq_of(&Sends::default(), id)),
             deletes: None,
+            under: Vec::new(),
         };
         self.log_change(&log, logged, "change of rights", deadline)
             .await

@@ -90,6 +90,12 @@ impl Splits {
         &self.children
     }
 
+    /// The number of the last split that was cut.
+    #[must_use]
+    pub fn last_cut(&self) -> Option<u64> {
+        self.children.last().map(|part| part.number)
+    }
+
     /// The part that split `number` gave away, once it is cut.
     #[must_use]
     pub fn child(&self, number: u64) -> Option<&Child> {

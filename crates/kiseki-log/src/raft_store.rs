@@ -311,6 +311,42 @@ pub enum LogCommand {
         /// What the leader's clock says.
         ms: u64,
     },
+    /// Do this with a lease on a file (`I-NG10`, ADR-042 §9.1).
+    Lease {
+        /// What.
+        change: crate::leases::LeaseChange,
+        /// The number of the shard's last cut when the leader found the file here.
+        cut: Option<u64>,
+    },
+    /// The leases are so much older.
+    AgeLeases {
+        /// The number of the addition before this one.
+        after: u64,
+        /// What the leader's clock says.
+        ms: u64,
+    },
+    /// [`Self::Once`], for a change that is made under leases (`I-NG12`). The shard judges them
+    /// before it looks whether it has the change (`I-NG18`).
+    FencedOnce {
+        /// The append.
+        item: IncorporateItem,
+        /// One for each file that it changes.
+        proofs: Vec<crate::leases::LeaseProof>,
+    },
+    /// [`Self::Birth`], with the leases.
+    BirthWithLeases {
+        /// The part.
+        part: Child,
+        /// The leases of all files of the shard that was split.
+        leases: crate::leases::GivenLeases,
+    },
+    /// [`Self::Join`], with the leases.
+    JoinWithLeases {
+        /// The part.
+        part: Child,
+        /// The leases of the shard below.
+        leases: crate::leases::GivenLeases,
+    },
 }
 
 /// One element of a batched [`LogCommand::IncorporateIntents`] (PART 8 §U).
@@ -448,6 +484,26 @@ impl std::fmt::Display for LogCommand {
             Self::MakePins { asked } => write!(f, "MakePins({})", asked.len()),
             Self::ReleasePins { which } => write!(f, "ReleasePins({})", which.len()),
             Self::AgePins { after, ms } => write!(f, "AgePins(after={after}, ms={ms})"),
+            Self::Lease { cut, .. } => write!(f, "Lease(cut={cut:?})"),
+            Self::AgeLeases { after, ms } => write!(f, "AgeLeases(after={after}, ms={ms})"),
+            Self::FencedOnce { item, proofs } => {
+                let (op, proofs) = (item.operation, proofs.len());
+                write!(f, "FencedOnce(op={op}, proofs={proofs})")
+            }
+            Self::BirthWithLeases { part, .. } => {
+                write!(
+                    f,
+                    "BirthWithLeases(split={}, cut={})",
+                    part.number, part.cut.0
+                )
+            }
+            Self::JoinWithLeases { part, .. } => {
+                write!(
+                    f,
+                    "JoinWithLeases(merge={}, cut={})",
+                    part.number, part.cut.0
+                )
+            }
             Self::Join { part } => write!(f, "Join(merge={}, cut={})", part.number, part.cut.0),
         }
     }

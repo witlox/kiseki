@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -945,7 +945,7 @@
-                     last = Some(stored);
+@@ -1409,7 +1409,7 @@
+                     return Err(GatewayError::FileChanged);
                  }
                  Err(GatewayError::FileChanged)
 -                    if refused < MAX_REFUSED && began.elapsed() < MAX_CONTESTED =>

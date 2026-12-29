@@ -20,7 +20,7 @@ pub mod canonical_san;
 pub mod dek_fetch_ticket;
 pub mod grpc;
 pub mod handle_token;
-pub mod lease_store;
+pub mod lease_drain;
 mod leases;
 pub mod multipart_upload_id;
 mod pins;

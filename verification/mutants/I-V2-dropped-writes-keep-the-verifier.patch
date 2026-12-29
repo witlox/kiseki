@@ -1,13 +1,12 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -687,8 +687,7 @@
-         }
-         let mut buffers = self.buffers();
-         if buffers.contains_key(&file) {
--            // Before the data goes: a COMMIT that finds none reads this next.
--            self.renew_verifier();
-+            // MUTANT
+@@ -1350,8 +1350,7 @@
+                 Err(GatewayError::LeaseFenced { .. } | GatewayError::FileChanged)
+             );
+             if !(buffer.under.is_some() && known) {
+-                // Before the data goes: a COMMIT that finds none reads this next.
+-                self.renew_verifier();
++                let _ = self;
+             }
              buffers.remove(&file);
          }
-     }

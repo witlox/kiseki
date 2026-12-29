@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -345,6 +345,7 @@
+         }
+         self.additions += 1;
+         for row in self.rows.values_mut() {
++            row.age.add(0);
+             row.age.add(ms);
+         }
+         self.rows.retain(|_, row| !row.may_go());

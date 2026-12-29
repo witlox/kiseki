@@ -257,6 +257,15 @@ impl<G: GatewayOps> NfsGateway<G> {
         self.inner.change_name(who, change, sends).await
     }
 
+    /// See [`GatewayOps::judge_leases`].
+    pub async fn judge_leases(
+        &self,
+        who: &Requester,
+        proofs: &[kiseki_log::leases::LeaseProof],
+    ) -> Result<(), GatewayError> {
+        self.inner.judge_leases(who, proofs).await
+    }
+
     /// See [`GatewayOps::outcome`].
     pub fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
         self.inner.outcome(change)

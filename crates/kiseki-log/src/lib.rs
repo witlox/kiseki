@@ -29,6 +29,7 @@ pub mod intent_fan_coalescer;
 pub mod intent_metrics;
 pub mod intent_seal;
 pub mod intent_sync;
+pub mod leases;
 mod member_behind;
 pub mod member_watch;
 pub mod metrics;

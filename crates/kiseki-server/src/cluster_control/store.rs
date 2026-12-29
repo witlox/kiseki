@@ -386,7 +386,7 @@ pub struct ShardStoreApplyHook {
     /// This node's native lease store (I-NG14), attached once the native
     /// server exists. A replicated drain of this node puts it in drain
     /// mode; a cancel takes it out.
-    lease_drain: std::sync::OnceLock<Arc<kiseki_gateway::native::lease_store::LeaseStore>>,
+    lease_drain: std::sync::OnceLock<Arc<kiseki_gateway::native::lease_drain::LeaseDrain>>,
     /// GH #192: gateway namespace registrar. Same late-attachment
     /// shape as `hydrator_registry` (the gateway is constructed
     /// after the control-plane Raft). Pre-attach applies (restart
@@ -435,7 +435,7 @@ impl ShardStoreApplyHook {
     /// Attach this node's native lease store (ADR-042 §16.1 phase 6,
     /// I-NG14), then apply the drain state already replicated, so a drain
     /// applied before the native server existed is not missed.
-    pub fn attach_lease_drain(&self, leases: Arc<kiseki_gateway::native::lease_store::LeaseStore>) {
+    pub fn attach_lease_drain(&self, leases: Arc<kiseki_gateway::native::lease_drain::LeaseDrain>) {
         let _ = self.lease_drain.set(leases);
         let draining = self
             .raft_store
@@ -452,9 +452,9 @@ impl ShardStoreApplyHook {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            leases.begin_drain(now_ms);
+            leases.begin(now_ms);
         } else {
-            leases.end_drain();
+            leases.end();
         }
     }
 
@@ -1457,33 +1457,17 @@ mod tests {
     }
 
     /// ADR-042 §16.1 phase 6 / I-NG14: this node's replicated drain puts
-    /// its native lease store into drain mode, so a lease that would
-    /// outlast the quiesce window is refused; a cancel lifts it; another
-    /// node's drain leaves it alone; and a drain applied before the store
-    /// was attached is not missed.
+    /// its leases into drain mode; a cancel lifts it; another
+    /// node's drain leaves them alone; and a drain applied before they
+    /// were attached is not missed.
     #[test]
-    fn this_nodes_drain_reaches_its_lease_store() {
-        use kiseki_gateway::native::lease_store::{AcquireOutcome, LeaseStore};
-        let now = || {
-            u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis(),
-            )
-            .unwrap()
-        };
-        let who = kiseki_common::rights::Requester::unidentified(OrgId(Uuid::from_u128(1)));
-        let long_lease = |ls: &LeaseStore, n: u8| {
-            let file = kiseki_common::ids::CompositionId(Uuid::from_u128(n.into()));
-            let file = (kiseki_common::ids::NamespaceId(Uuid::from_u128(2)), file);
-            ls.acquire(&who, file, 90_000, [n; 16], now())
-        };
+    fn this_nodes_drain_reaches_its_leases() {
+        use kiseki_gateway::native::lease_drain::LeaseDrain;
         let mut peers = BTreeMap::new();
         peers.insert(1u64, "127.0.0.1:1".to_owned());
         let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
         let hook = ShardStoreApplyHook::new(Arc::clone(&raft_store), 1);
-        let leases = Arc::new(LeaseStore::new(60_000));
+        let leases = Arc::new(LeaseDrain::default());
         hook.attach_lease_drain(Arc::clone(&leases));
         let drain = |node, draining| ControlCommand::SetNodeDraining {
             node_id: NodeId(node),
@@ -1492,17 +1476,17 @@ mod tests {
 
         OpenRaftControlStore::dispatch_hook(&hook, &drain(2, true));
         assert!(
-            matches!(long_lease(&leases, 1), AcquireOutcome::Granted(_)),
+            leases.left().is_none(),
             "another node's drain reached this node's leases"
         );
         OpenRaftControlStore::dispatch_hook(&hook, &drain(1, true));
         assert!(
-            matches!(long_lease(&leases, 2), AcquireOutcome::Draining { .. }),
+            leases.left().is_some(),
             "this node's drain did not reach its leases"
         );
         OpenRaftControlStore::dispatch_hook(&hook, &drain(1, false));
         assert!(
-            matches!(long_lease(&leases, 3), AcquireOutcome::Granted(_)),
+            leases.left().is_none(),
             "a cancelled drain still refused leases"
         );
 
@@ -1512,10 +1496,10 @@ mod tests {
         let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
         raft_store.set_node_draining(1, true);
         let hook = ShardStoreApplyHook::new(Arc::clone(&raft_store), 1);
-        let late = Arc::new(LeaseStore::new(60_000));
+        let late = Arc::new(LeaseDrain::default());
         hook.attach_lease_drain(Arc::clone(&late));
         assert!(
-            matches!(long_lease(&late, 4), AcquireOutcome::Draining { .. }),
+            late.left().is_some(),
             "a drain applied before the attach was missed"
         );
     }
