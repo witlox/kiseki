@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -534,7 +534,7 @@
+             }) => {
+                 let look = |ledger: &Ledger| ledger.holds(tenant, generation, &of);
+                 let (holds, is_news) = self.operations(look).await?;
+-                if !is_news {
++                if !is_news && false {
+                     // The log has no place for what changes nothing: anyone may ask for it often.
+                     return Ok(Reply::Change(Answer::Holds(holds)));
+                 }

@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-audit/src/operations/ledger/removal.rs b/crates/kiseki-audit/src/operations/ledger/removal.rs
 --- a/crates/kiseki-audit/src/operations/ledger/removal.rs
 +++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
-@@ -246,7 +246,7 @@
+@@ -306,7 +306,7 @@
              let made_ms = s.ended_ms.0;
              self.is_over((remove.node, node), &counted, remove.tenant.0, made_ms)
          };
@@ -8,4 +9,4 @@
 +        let held = false;
          // Only the first go because there are too many: the next command counts again.
          let first = tenant.end_of_the_first() == Some(to);
-         is_between
+         let has_receiver = self.has_receiver(remove.tenant.0);

@@ -21425,4 +21425,45 @@ It also named what no test would notice. Now tested: that the server ends the st
 
 **The pipeline, rev 1 of the design fell in its review (2026-12-29; by reading, nothing built): 4 High, 7 Medium, 10 Low.** Records could leave that the receiver never got: a late file of a node that was taken out (H1); a token in the middle of an answer (H2); a confirmation from before the pipeline was turned off and on (H3); an older member of the group that drops the state (H4). Rev 2 answers all of them, and drops two things that were not mine to decide: a third kind of credential for a receiver (I-Auth6 says two, by the owner's decision), and a cluster admin who turns off a tenant's pipeline (I-T4). So the tenant's admin is the receiver until the owner says otherwise.
 
-**What comes next (architect default).** I-A8's later slices (#336) in this order: *room*, the *pipeline*, the *other classes*. A receiver that is away keeps records beyond their limit, and only the ceiling of ADR-009 §3 and §4 bounds that, which is why *room* came first. The pipeline is one that the receiver fetches from, which is the shape that `AuditExportService.StreamTenantAudit` has in the spec: no node connects to an address that a tenant gave.
+**The pipeline, second and third look at the design (2026-12-29).** Rev 2 had 4 Medium and 6 Low, all answered in rev 3, which is ADR-009 §7. What is built differs from it in four things, and the ADR says so: no second list of segments (an answer ends where segments were merged meanwhile); records without a segment are sent with their segment only; a segment that cannot be read ends the answer of that node, and is given up by its id; and a verb of its own in place of a flag of `ReadOperationRecords`.
+
+**The pipeline, review of the code (2026-12-29, adversary, by reading): 2 High, 4 Medium, 6 Low.**
+
+| | Found | Done |
+|---|---|---|
+| H1 High | a receiver named its unfinished file by its process id and deleted those of others. Two in one directory could take each other's file, and confirm records that no disk had | a name that no other has; only what is older than a day is cleared |
+| H2 High | the time of an answer was looked at between segments only, and receivers shared the places of the admins: two slow ones kept everybody out | also in the middle of a segment; receivers have two places of their own, and who had a turn within a minute lets the refused go first |
+| M1 | a receiver could hang without a word | it gives up after 300 s of silence, and asks again |
+| M2 | it ended at the first outage, and asked one address only | it tries each address, and ends only if somebody has to do something |
+| M3 | the files did not say that a segment was given up | a note stands in the place of the records |
+| M4 | with `once` it could end well while records were left | an error |
+| L1 | reasons were not printed | they are |
+| L2 | the directory above was not synced | it is |
+| L3 | a gap whose beginning moves is counted twice by who has the file | its beginning stays |
+| L4 | a late command could turn off, or give up for, a later pipeline | both name the number |
+| L5 | ids of what was given up stayed after a merge | they go |
+| L6 | `I-A8` did not know that a segment can be given up | G54, in the invariant, clause (A), and Lean (`Sys.givenUp`) |
+
+Before it I had found: one node named twice in a confirmation, of which the second was not judged; a receiver that cleared files of others; files that everybody could read; `once` that ended well with nothing confirmed.
+
+**A second look, at what was done (2026-12-29, adversary, by reading): 1 Medium, 6 Low.** It found no way on which a record leaves without a word.
+
+| | Found | Done |
+|---|---|---|
+| Medium | who was refused counted as waiting for 60 s, and comes back after 60 s and a little: two that ask again at once kept a third out | 180 s |
+| Low | a directory that somebody had made a moment before was not synced | it always is |
+| Low | on a full disk each start left another unfinished file | it goes with who writes it |
+| Low | if only the confirmation failed, every round wrote the same records again | it is sent up to six times in half a minute |
+| Low | a segment that was given up and can be read again was passed over | it is tried first |
+| Low | in Lean an execution could begin with records given up that no step gave up | none at the beginning |
+| Low | an admin's request to turn the pipeline off, or to give up, that arrives after others have turned it off and on is taken for the new one | accepted: the request has no number, and the audit log has it |
+
+Not looked at, and older: a segment read has no time limit of its own, and four admins who each take a part just within the minute keep the places for admins at a node.
+
+**Evidence of the pipeline (2026-12-29).** Planted defects: the 74 of the pipeline are killed by unit tests, and so are 27 older ones that it had displaced. Six of the 74 were not at first (`confirmed-one-too-far`, `nobody-waits`, `answer-forgets-the-late`, `a-segment-takes-hours`, `no-news-is-logged`, `confirmed-at-any-time`), and one more after the second look (`new-pipeline-goes-without`): the tests were too weak, and were changed.
+
+The scenario on three servers passes. With `I-A8-nobody-has-a-receiver` it fails at the step that says that nothing has left. With `I-A8-no-receiver`, which takes the receiver out of the last decision only, **it still passes**: what counts for the limit and what is proposed ask for the receiver too, so nothing wrong comes to that decision. Only unit tests hold that one line. The scenario ran before the changes of the second look; the full run in CI has them.
+
+Lean: the theorem and protocol modules check with G54 and the empty beginning (`--protocols-only`, 189 declarations). No kernel changed.
+
+**What comes next (architect default).** I-A8's later slices (#336) in this order: *room*, the *pipeline* (both built), the *other classes*. A receiver that is away keeps records beyond their limit, and only the ceiling of ADR-009 §3 and §4 bounds that, which is why *room* came first. The pipeline is one that the receiver fetches from, which is the shape that `AuditExportService.StreamTenantAudit` has in the spec: no node connects to an address that a tenant gave.

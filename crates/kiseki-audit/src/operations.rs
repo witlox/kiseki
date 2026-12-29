@@ -6,6 +6,7 @@
 //! [`segment`] for each tenant in it; each is stored as an object; and the audit group is
 //! told of them.
 
+pub mod fetch;
 pub mod group;
 pub mod ledger;
 pub mod limits;

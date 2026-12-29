@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -174,7 +174,7 @@
+                         self.is_more = true;
+                         return Ok(Some(()));
+                     }
+-                    if told.given_up.contains(&stored.object) {
++                    if told.given_up.contains(&stored.object) && false {
+                         // Whoever has the records after it has this in its place.
+                         if self.give(unreadable(why, true)).await.is_none()
+                             || self.up_to(&mut fetched, next).await.is_none()

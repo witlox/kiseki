@@ -228,6 +228,22 @@ pub enum ControlAuditAction {
         /// Set, or lifted.
         on: bool,
     },
+    /// `SetRecordPipeline` (a policy change: whether a tenant's records wait for its receiver; `I-A8`).
+    SetRecordPipeline {
+        /// The tenant whose records they are.
+        tenant: OrgId,
+        /// On or off.
+        on: bool,
+    },
+    /// `GiveUpRecords` (a policy change: records leave that the receiver never had; `I-A8`).
+    GiveUpRecords {
+        /// The tenant whose records they are.
+        tenant: OrgId,
+        /// Who wrote them.
+        node: kiseki_common::ids::NodeId,
+        /// What has them.
+        segment: uuid::Uuid,
+    },
     /// `ChangeIdentityProviders` (a policy change: whose word counts for who somebody
     /// is; ADR-059 D10). Never which provider.
     ChangeProviders {

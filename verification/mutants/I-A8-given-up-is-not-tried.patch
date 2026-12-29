@@ -1,0 +1,12 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -165,7 +165,8 @@
+                 segment: stored.object,
+                 given_up,
+             };
+-            let mut some = match records(self.objects, *stored).await {
++            let tried = if told.given_up.contains(&stored.object) { Err(String::new()) } else { records(self.objects, *stored).await };
++            let mut some = match tried {
+                 Ok(some) => some,
+                 Err(why) => {
+                     let now = self.lists.of(self.tenant).await?;

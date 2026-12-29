@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -100,7 +100,7 @@
+         if who == Who::Receiver && is_full {
+             now.refused.insert(tenant.0, Instant::now());
+         }
+-        if is_full || (who == Who::Receiver && had_a_turn) {
++        if is_full || (who == Who::Receiver && had_a_turn && false) {
+             let why = "too many read records at this node: try again later";
+             return Err(Status::resource_exhausted(why));
+         }

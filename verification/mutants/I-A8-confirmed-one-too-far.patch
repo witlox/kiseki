@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -310,7 +310,7 @@
+         // Only the first go because there are too many: the next command counts again.
+         let first = tenant.end_of_the_first() == Some(to);
+         let has_receiver = self.has_receiver(remove.tenant.0);
+-        let confirmed = |s: &Stored| s.ended_ms.1 < tenant.confirmed_ms;
++        let confirmed = |s: &Stored| s.ended_ms.1 <= tenant.confirmed_ms;
+         is_between
+             && horizon_moves(
+                 tenant.horizon_ms,

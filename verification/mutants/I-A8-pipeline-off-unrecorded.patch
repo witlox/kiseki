@@ -1,0 +1,15 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -225,10 +225,8 @@
+         self.ready_records().await?;
+         let action = ControlAuditAction::SetRecordPipeline { tenant, on };
+         let done = Arc::clone(&keeper);
+-        audited(recorder, actor, action, move || async move {
+-            done.set_pipeline(tenant, on).await
+-        })
+-        .await?;
++        let _ = (recorder, actor, action);
++        done.set_pipeline(tenant, on).await?;
+         let now = keeper.pipeline(tenant).await.map_err(|why| {
+             let is = if on { "on" } else { "off" };
+             let why = why.message();

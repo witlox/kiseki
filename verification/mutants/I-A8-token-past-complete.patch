@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -157,7 +157,7 @@
+             }
+             self.left -= 1;
+             let next = segments.get(at + 1).map_or(u64::MAX, |s| s.ended_ms.0);
+-            let next = next.min(told.complete_to_ms);
++            
+             let unreadable = |why, given_up| Part::Unreadable {
+                 ended_ms: stored.ended_ms,
+                 records: stored.records,

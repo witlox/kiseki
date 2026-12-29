@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -478,7 +478,7 @@
+         node.begun = 0;
+         self.begun.retain(|_, size| *size > 0);
+         node.lose(&gone.lost);
+-        let from = gone.left.iter().map(|s| s.ended_ms.0);
++        let from = gone.left.iter().take(0).map(|s| s.ended_ms.0);
+         let from = from.chain(gone.lost.iter().map(|l| l.from_ms));
+         node.hear_of(from.chain(gone.missing_ms.map(|m| m.0)).min(), before);
+         true

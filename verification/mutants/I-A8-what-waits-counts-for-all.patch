@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -237,7 +237,7 @@
+         let sizes = free.map(|(id, tenant)| {
+             let fetched = tenant.fetched_to(self.has_receiver(*id));
+             let waits = tenant.size_from(fetched);
+-            (*id, tenant.size() - waits)
++            (*id, tenant.size() - waits * 0)
+         });
+         sizes.filter(|(_, size)| *size > 0).collect()
+     }

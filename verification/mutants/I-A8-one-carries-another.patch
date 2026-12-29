@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -157,7 +157,7 @@
+         by: &Confirmed,
+     ) -> Vec<NodeId> {
+         let (nodes, is_news) = self.holds(tenant, generation, of);
+-        for up_to in self.those_that_hold(tenant, generation, of) {
++        for up_to in of.iter().copied().filter(|u| nodes.contains(&u.node)) {
+             if let Some(node) = self.nodes.get_mut(&up_to.node.0) {
+                 let tenant = node.tenants.entry(tenant.0).or_default();
+                 tenant.confirmed_ms = tenant.confirmed_ms.max(up_to.to_ms);

@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-server/src/bin/admin/records_read.rs b/crates/kiseki-server/src/bin/admin/records_read.rs
 --- a/crates/kiseki-server/src/bin/admin/records_read.rs
 +++ b/crates/kiseki-server/src/bin/admin/records_read.rs
-@@ -215,8 +215,7 @@
+@@ -223,8 +223,7 @@
  fn is_incomplete(part: &Part, from_ms: u64, to_ms: u64) -> bool {
      match part {
          Part::Node(of) => {
@@ -9,4 +10,4 @@
 +            of.complete_to_ms < to_ms.max(1)
                  || from_ms < of.removed_before_ms
          }
-         Part::Records(_) => false,
+         Part::Records(_) | Part::Fetched(_) | Part::More(_) => false,

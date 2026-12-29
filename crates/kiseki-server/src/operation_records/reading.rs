@@ -1,10 +1,12 @@
 //! A tenant's records for its admin (`I-A2`): out of the audit log, with the identities
 //! opened.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kiseki_audit::operations::fetch::{fetch, Fetched, NoAnswer};
 use kiseki_audit::operations::group::{Asked, Link};
 use kiseki_audit::operations::read::{read, Part, Question};
 use kiseki_audit::operations::ship::Objects;
@@ -19,9 +21,12 @@ use kiseki_proto::v1 as pb;
 use pb::operation_record::Identity;
 use pb::operation_records_part as part;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_stream::StreamExt as _;
 use tonic::Status;
 use uuid::Uuid;
+
+use super::running::now_ms;
 
 /// Over the audit group at the end of `way`.
 pub struct Reading<L, O> {
@@ -44,55 +49,126 @@ const AT_ONCE: usize = 4;
 /// Who takes nothing for so long gives their place to others.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// The tenants whose records are being read.
+/// So many receivers of a pipeline read beside them: they come back every minute, and nobody who
+/// reads now and then takes their places, or gives them their own.
+const RECEIVERS: usize = 2;
+
+/// So long whoever had such a place lets others go first who were refused one.
+const TURN: Duration = Duration::from_secs(60);
+/// How long one that was refused counts as waiting. It comes back after a minute, and a little.
+const WAITS: Duration = Duration::from_secs(180);
+
+/// The tenants whose records are being read, each by its admin or by the receiver of its pipeline.
 #[derive(Clone, Default)]
-pub struct Readers(Arc<Mutex<BTreeSet<Uuid>>>);
+pub struct Readers(Arc<Mutex<Places>>);
+
+#[derive(Default)]
+struct Places {
+    taken: BTreeSet<(Uuid, Who)>,
+    /// The receivers that had one a moment ago, and until when.
+    had: BTreeMap<Uuid, Instant>,
+    /// Those that were refused because there was none, and when.
+    refused: BTreeMap<Uuid, Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Who {
+    Admin,
+    Receiver,
+}
 
 /// The place of one of them, until this is dropped.
-struct Reader(Readers, OrgId);
+struct Reader(Readers, (Uuid, Who));
 
 impl Readers {
-    fn begin(&self, tenant: OrgId) -> Result<Reader, Status> {
+    fn begin(&self, tenant: OrgId, who: Who) -> Result<Reader, Status> {
         let mut now = self.0.lock().lock_or_die("reading.readers");
-        if now.contains(&tenant.0) {
+        let place = (tenant.0, who);
+        if now.taken.contains(&place) {
             let why = "the tenant's records are being read already at this node";
             return Err(Status::resource_exhausted(why));
         }
-        if now.len() >= AT_ONCE {
+        now.had.retain(|_, at| at.elapsed() < TURN);
+        now.refused.retain(|_, at| at.elapsed() < WAITS);
+        let others_wait = now.refused.keys().any(|other| *other != tenant.0);
+        let had_a_turn = now.had.contains_key(&tenant.0) && others_wait;
+        let taken = now.taken.iter().filter(|(_, other)| *other == who).count();
+        let is_full = match who {
+            Who::Admin => taken >= AT_ONCE,
+            Who::Receiver => taken >= RECEIVERS,
+        };
+        if who == Who::Receiver && is_full {
+            now.refused.insert(tenant.0, Instant::now());
+        }
+        if is_full || (who == Who::Receiver && had_a_turn) {
             let why = "too many read records at this node: try again later";
             return Err(Status::resource_exhausted(why));
         }
-        now.insert(tenant.0);
-        Ok(Reader(self.clone(), tenant))
+        if who == Who::Receiver {
+            now.refused.remove(&tenant.0);
+        }
+        now.taken.insert(place);
+        Ok(Reader(self.clone(), place))
     }
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let Self(Readers(all), tenant) = self;
-        all.lock().lock_or_die("reading.readers").remove(&tenant.0);
+        let Self(Readers(all), place) = self;
+        let mut now = all.lock().lock_or_die("reading.readers");
+        now.taken.remove(place);
+        if place.1 == Who::Receiver {
+            now.had.insert(place.0, Instant::now());
+        }
     }
 }
 
 #[tonic::async_trait]
 impl<L: Link + Clone, O: Objects> RecordsReader for Reading<L, O> {
     async fn read(&self, tenant: OrgId, from_ms: u64, to_ms: u64) -> Result<Parts, Status> {
-        let reader = self.readers.begin(tenant)?;
+        let reader = self.readers.begin(tenant, Who::Admin)?;
         let (way, segments) = (self.way.clone(), Arc::clone(&self.segments));
-        let keys = Arc::clone(&self.keys);
+        let question = Question {
+            tenant,
+            from_ms,
+            to_ms,
+        };
         let (found, parts) = mpsc::channel(1);
+        let look = async move {
+            let looked = read(&way, &*segments, question, &found).await;
+            looked.map_err(|e| Status::unavailable(e.to_string()))
+        };
+        Ok(self.answer(tenant, reader, look, parts))
+    }
+
+    async fn fetch(&self, tenant: OrgId) -> Result<Parts, Status> {
+        let reader = self.readers.begin(tenant, Who::Receiver)?;
+        let (way, segments) = (self.way.clone(), Arc::clone(&self.segments));
+        let (found, parts) = mpsc::channel(1);
+        let look = async move {
+            let looked = fetch(&way, &*segments, tenant, now_ms(), &found).await;
+            looked.map_err(|e| match e {
+                NoAnswer::NoPipeline => Status::failed_precondition(e.to_string()),
+                NoAnswer::NotNow(_) => Status::unavailable(e.to_string()),
+            })
+        };
+        Ok(self.answer(tenant, reader, look, parts))
+    }
+}
+
+impl<L, O> Reading<L, O> {
+    /// What `look` finds, with the identities opened.
+    fn answer(
+        &self,
+        tenant: OrgId,
+        reader: Reader,
+        look: impl Future<Output = Result<(), Status>> + Send + 'static,
+        parts: mpsc::Receiver<Part>,
+    ) -> Parts {
+        let keys = Arc::clone(&self.keys);
         let (to, answer) = mpsc::channel(AHEAD);
         let (done, ended) = oneshot::channel();
         tokio::spawn(async move {
-            let question = Question {
-                tenant,
-                from_ms,
-                to_ms,
-            };
-            let look = async move {
-                let looked = read(&way, &*segments, question, &found).await;
-                looked.map_err(|e| Status::unavailable(e.to_string()))
-            };
             let both = tokio::try_join!(look, pass_on(tenant, &keys, parts, to));
             drop(reader);
             let _ = done.send(both.map(|_| ()));
@@ -104,7 +180,7 @@ impl<L: Link + Clone, O: Objects> RecordsReader for Reading<L, O> {
             Ok(Err(why)) => Some(Err(why)),
             Err(_) => Some(Err(Status::internal("the answer broke off"))),
         });
-        Ok(Box::pin(answer.chain(end)))
+        Box::pin(answer.chain(end))
     }
 }
 
@@ -144,6 +220,7 @@ fn told(part: Part, keys: Option<&TenantKeyMaterial>) -> pb::OperationRecordsPar
             lost,
             missing_ms,
             removed_before_ms,
+            confirmed_ms,
         } => {
             let gap = |(from_ms, to_ms), records| part::Gap {
                 from_ms,
@@ -159,6 +236,7 @@ fn told(part: Part, keys: Option<&TenantKeyMaterial>) -> pb::OperationRecordsPar
                 complete_to_ms,
                 gaps: lost.chain(missing).collect(),
                 removed_before_ms,
+                confirmed_ms,
             })
         }
         Part::Records(records) => {
@@ -171,12 +249,23 @@ fn told(part: Part, keys: Option<&TenantKeyMaterial>) -> pb::OperationRecordsPar
             ended_ms: (first_ms, last_ms),
             records,
             why,
+            segment,
+            given_up,
         } => part::Part::Unreadable(part::Unreadable {
             first_ms,
             last_ms,
             records,
             why,
+            segment: segment.0.to_string(),
+            given_up,
         }),
+        Part::Fetched(Fetched { generation, up_to }) => part::Part::Fetched(pb::RecordsFetched {
+            pipeline: generation,
+            node_id: up_to.node.0,
+            to_ms: up_to.to_ms,
+            late: up_to.late,
+        }),
+        Part::More => part::Part::More(part::More {}),
     };
     pb::OperationRecordsPart { part: Some(part) }
 }

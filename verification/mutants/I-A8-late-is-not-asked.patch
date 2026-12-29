@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -143,7 +143,7 @@
+         }
+         let holds = of.iter().filter(|up_to| {
+             let node = self.nodes.get(&up_to.node.0);
+-            node.is_some_and(|n| n.late == up_to.late && up_to.to_ms <= n.complete_to_ms)
++            node.is_some_and(|n| up_to.to_ms <= n.complete_to_ms)
+         });
+         holds.copied().collect()
+     }

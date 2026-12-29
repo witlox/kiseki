@@ -374,6 +374,26 @@ pub(crate) fn describe(
             let text = audit_text!["SetRecordHold, ", by, on, ": ", outcome];
             (AuditEventType::PolicyChange, Some(*tenant), text)
         }
+        ControlAuditAction::SetRecordPipeline { tenant, on } => {
+            let on = if *on { "on" } else { "off" };
+            let text = audit_text!["SetRecordPipeline, ", on, ": ", outcome];
+            (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
+        ControlAuditAction::GiveUpRecords {
+            tenant,
+            node,
+            segment,
+        } => {
+            let text = audit_text![
+                "GiveUpRecords, segment ",
+                *segment,
+                " of node ",
+                *node,
+                ": ",
+                outcome
+            ];
+            (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
         ControlAuditAction::ChangeProviders { tenant, what } => (
             AuditEventType::PolicyChange,
             Some(*tenant),
@@ -1136,6 +1156,25 @@ mod tests {
                 AuditEventType::PolicyChange,
                 Some(t),
                 "SetRecordHold, the cluster's, off: applied",
+            ),
+            (
+                ControlAuditAction::SetRecordPipeline {
+                    tenant: t,
+                    on: false,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetRecordPipeline, off: applied",
+            ),
+            (
+                ControlAuditAction::GiveUpRecords {
+                    tenant: t,
+                    node: NodeId(3),
+                    segment: uuid::Uuid::nil(),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "GiveUpRecords, segment 00000000-0000-0000-0000-000000000000 of node 3: applied",
             ),
             (
                 ControlAuditAction::ChangePolicy {

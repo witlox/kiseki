@@ -8,6 +8,7 @@ use pb::control_service_client::ControlServiceClient as Client;
 use pb::set_operation_records_request::{ReadsIn, What};
 
 use super::records_kept::{self, Kept};
+use super::records_pipeline::{self, Pipeline};
 use super::{namespace_of, on_control_leader, records_read, ServerFlags, ServerTarget};
 
 /// What to do.
@@ -21,11 +22,14 @@ pub enum Step {
     Read(u64, u64),
     /// How long they are kept.
     Kept(Kept),
+    /// Whether they wait for a receiver.
+    Pipeline(Pipeline),
 }
 
 const TAKES: &str = "operation-records takes `show`, `reads on|off [<bucket>]`, `first on|off`, \
-                     `read <from> [<to>]`, `hold show|on|off [<tenant>]`, `limits show` or \
-                     `limits [node <id>] [<n> days] [<n> percent]`";
+                     `read <from> [<to>]`, `hold show|on|off [<tenant>]`, `limits show`, \
+                     `limits [node <id>] [<n> days] [<n> percent]`, `pipeline show|on|off|waiting`, \
+                     `pipeline give-up <node> <segment>` or `receive <directory> [once]`";
 
 /// The words after `operation-records`.
 pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
@@ -61,6 +65,9 @@ pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
             namespace_id: Some(namespace_of(bucket)),
             on: on(word)?,
         })),
+        ["pipeline" | "receive", ..] => {
+            Step::Pipeline(records_pipeline::parse(&words).ok_or(TAKES)?)
+        }
         ["hold" | "limits", ..] => Step::Kept(records_kept::parse(&words).ok_or(TAKES)?),
         _ => return Err(TAKES.into()),
     };
@@ -98,6 +105,7 @@ pub fn run(step: &Step, control: &ServerTarget, json: bool) -> Result<String, St
     match step {
         Step::Read(from, to) => records_read::run(*from, *to, control, json),
         Step::Kept(what) => records_kept::run(what, control, json),
+        Step::Pipeline(what) => records_pipeline::run(what, control, json),
         Step::Show => {
             let got = on_control_leader(control, |channel| async move {
                 let ask = pb::GetOperationRecordsRequest {};

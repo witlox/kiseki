@@ -144,33 +144,48 @@ impl OfNode {
 }
 
 impl OfTenant {
-    /// The end of the first segments that all end before `to_ms`. It is not in the middle of what follows:
-    /// two segments may have records of one millisecond.
-    fn end_of_those_before(&self, to_ms: u64) -> Option<u64> {
-        let count = self.segments.partition_point(|s| s.ended_ms.1 < to_ms);
-        (1..=count).rev().find_map(|n| {
-            let end = self.segments[n - 1].ended_ms.1 + 1;
-            let next = self.segments.get(n);
-            next.is_none_or(|s| s.ended_ms.0 >= end).then_some(end)
+    /// Where the segments can be parted, the last first: all that begins after such an end is of
+    /// a later time than all before it. Two may have records of one millisecond, and one that came late
+    /// may lie in the middle of another.
+    fn ends(&self) -> impl Iterator<Item = u64> + '_ {
+        let mut next = u64::MAX;
+        self.segments.iter().rev().filter_map(move |s| {
+            let end = s.ended_ms.1 + 1;
+            let parts = next >= end;
+            next = next.min(s.ended_ms.0);
+            parts.then_some(end)
         })
+    }
+
+    /// The end of the first segments that all end before `to_ms`.
+    fn end_of_those_before(&self, to_ms: u64) -> Option<u64> {
+        self.ends().find(|end| *end <= to_ms)
     }
 
     /// The end of the first segment, and of those that cannot be told from it by their time.
     fn end_of_the_first(&self) -> Option<u64> {
-        let mut segments = self.segments.iter();
-        let mut end = segments.next()?.ended_ms.1 + 1;
-        for next in segments {
-            if next.ended_ms.0 >= end {
-                break;
-            }
-            end = end.max(next.ended_ms.1 + 1);
-        }
-        Some(end)
+        self.ends().last()
     }
 
     fn size(&self) -> u64 {
-        let bytes = self.segments.iter().map(|s| s.bytes);
-        bytes.fold(0, u64::saturating_add)
+        self.size_from(0)
+    }
+
+    /// Of those that end at `from_ms` or later.
+    fn size_from(&self, from_ms: u64) -> u64 {
+        let there = self.segments.iter().filter(|s| s.ended_ms.1 >= from_ms);
+        there.map(|s| s.bytes).fold(0, u64::saturating_add)
+    }
+
+    /// What ended before this may leave as far as the receiver is concerned.
+    fn fetched_to(&self, has_receiver: bool) -> u64 {
+        let all = u64::MAX;
+        let fetched = || self.end_of_those_before(self.confirmed_ms).unwrap_or(0);
+        if has_receiver {
+            fetched()
+        } else {
+            all
+        }
     }
 }
 
@@ -219,7 +234,11 @@ impl Ledger {
     /// What the tenants have at `node` that nothing keeps, which is what counts for the limit.
     fn counted(&self, node: &OfNode) -> BTreeMap<Uuid, u64> {
         let free = node.tenants.iter().filter(|(id, _)| !self.is_held(**id));
-        let sizes = free.map(|(id, tenant)| (*id, tenant.size()));
+        let sizes = free.map(|(id, tenant)| {
+            let fetched = tenant.fetched_to(self.has_receiver(*id));
+            let waits = tenant.size_from(fetched);
+            (*id, tenant.size() - waits)
+        });
         sizes.filter(|(_, size)| *size > 0).collect()
     }
 
@@ -228,12 +247,19 @@ impl Ledger {
     pub fn listed(&self) -> Listed {
         let there = self.nodes.iter().filter(|(_, node)| !node.gone);
         let own = |tenant: &Uuid| {
+            let held = self.is_held(*tenant);
             let of = self.nodes.values().filter_map(|n| n.tenants.get(tenant));
-            of.map(OfTenant::size).fold(0, u64::saturating_add)
+            let kept = of.map(|t| {
+                let from = if held { 0 } else { t.fetched_to(true) };
+                t.size_from(from)
+            });
+            kept.fold(0, u64::saturating_add)
         };
+        let with_receiver = self.pipelines.iter().filter(|(_, p)| p.is_on());
+        let kept = self.holds.keys().chain(with_receiver.map(|(t, _)| t));
         Listed {
             nodes: there.map(|(id, node)| (*id, node.fits.known())).collect(),
-            kept: self.holds.keys().map(|t| (*t, own(t))).collect(),
+            kept: kept.map(|t| (*t, own(t))).collect(),
         }
     }
 
@@ -283,6 +309,8 @@ impl Ledger {
         let held = self.is_held(remove.tenant.0);
         // Only the first go because there are too many: the next command counts again.
         let first = tenant.end_of_the_first() == Some(to);
+        let has_receiver = self.has_receiver(remove.tenant.0);
+        let confirmed = |s: &Stored| s.ended_ms.1 < tenant.confirmed_ms;
         is_between
             && horizon_moves(
                 tenant.horizon_ms,
@@ -292,7 +320,16 @@ impl Ledger {
                 now,
                 WINDOW_MS,
             )
-            && goes.all(|s| record_may_leave(held, false, false, ended(s), true, first && over(s)))
+            && goes.all(|s| {
+                record_may_leave(
+                    held,
+                    has_receiver,
+                    confirmed(s),
+                    ended(s),
+                    true,
+                    first && over(s),
+                )
+            })
     }
 
     /// The records leave, the horizon moves, and the ledger says where it is: one step. Gives
@@ -310,6 +347,7 @@ impl Ledger {
             let stays = s.ended_ms.1 >= remove.to_ms;
             if !stays {
                 gone.push(s.object);
+                tenant.given_up.remove(&s.object.0);
             }
             stays
         });
@@ -350,7 +388,8 @@ impl Ledger {
                 retention_has_ended(s.ended_ms.1 + 1, now_ms, limits.kept_ms(s.ended_ms.0))
             };
             let last = of.segments.iter().take_while(is_over).last()?;
-            let to = of.end_of_those_before(last.ended_ms.1 + 1)?;
+            let fetched = of.fetched_to(self.has_receiver(*tenant));
+            let to = of.end_of_those_before(fetched.min(last.ended_ms.1 + 1))?;
             Some(remove(*tenant, to))
         });
         let counted = self.counted(node);
@@ -428,4 +467,4 @@ impl Ledger {
 
 #[cfg(test)]
 #[path = "removal_tests.rs"]
-mod tests;
+pub(super) mod tests;

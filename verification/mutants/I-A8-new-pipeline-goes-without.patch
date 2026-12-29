@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -111,7 +111,6 @@
+             let nodes = self.nodes.values_mut();
+             for of in nodes.filter_map(|n| n.tenants.get_mut(&tenant.0)) {
+                 of.confirmed_ms = 0;
+-                of.given_up.clear();
+             }
+         }
+         pipeline.on = on;

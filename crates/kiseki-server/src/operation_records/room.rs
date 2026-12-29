@@ -152,6 +152,8 @@ fn size(path: &Path) -> u64 {
 /// What an admin sees of it.
 #[derive(Clone)]
 pub struct Gauges {
+    /// Since when something waits for a tenant's receiver.
+    pub waits: prometheus::IntGauge,
     /// Thousandths of the fullest device.
     pub filled: prometheus::IntGauge,
     /// 1 if nobody gets a place, by what the group or the spool says.

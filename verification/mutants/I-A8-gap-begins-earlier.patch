@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -298,7 +298,7 @@
+             match tenant.lost.last_mut() {
+                 // Where a gap begins never changes: a receiver knows it by that.
+                 Some(l)
+-                    if l.from_ms <= lost.from_ms
++                    if l.from_ms <= u64::MAX
+                         && lost.from_ms <= l.to_ms.saturating_add(ONE_GAP_MS) =>
+                 {
+                     l.to_ms = l.to_ms.max(lost.to_ms);

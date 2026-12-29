@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -95,7 +95,7 @@
+         let taken = now.taken.iter().filter(|(_, other)| *other == who).count();
+         let is_full = match who {
+             Who::Admin => taken >= AT_ONCE,
+-            Who::Receiver => taken >= RECEIVERS,
++            Who::Receiver => taken >= RECEIVERS * 9,
+         };
+         if who == Who::Receiver && is_full {
+             now.refused.insert(tenant.0, Instant::now());

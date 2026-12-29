@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -198,7 +198,7 @@
+             let there = self.nodes.values().filter_map(|n| n.tenants.get(id));
+             let waits = there.flat_map(|t| {
+                 let segments = t.segments.iter();
+-                segments.filter(|s| s.ended_ms.1 >= t.confirmed_ms)
++                segments.filter(|s| s.ended_ms.1 < t.confirmed_ms)
+             });
+             let (mut bytes, mut since_ms) = (0_u64, None);
+             for s in waits {

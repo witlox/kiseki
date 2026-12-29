@@ -188,7 +188,7 @@ Architect default:
 
 **Owner's decisions** of 2026-12-26, in `specs/implementation/enforcement-parity.md`; the
 rest is an architect default and marked so. Spec: `specs/theorem.md` §4 (A) and §7 G48,
-`I-A8`, `I-NG7`. §2 is built, with the reader and the gap of a node that is taken out, and so are the limits for data operations (§3), the 1% of §4, and §5 but for the pipeline. The rest is not (issue #336).
+`I-A8`, `I-NG7`. §2 is built, with the reader and the gap of a node that is taken out, and so are the limits for data operations (§3), §4, §5, and §7 for a tenant's records of data operations. The rest is not (issue #336).
 
 This replaces the note D29d-a and the sentence of the amendment of 2026-12-20 above where
 they say that nothing is ever deleted from 𝒜. What the note says about the capture watermark
@@ -476,10 +476,47 @@ tenant's question; that an admin asked is checked, and recorded, at the control 
   answered as unavailable, before the policy is judged. There is no gap for these classes.
 
 **7. The pipeline.** The "export pipeline" of the layout above: one receiver for each tenant,
-and one for the system's records. It confirms up to a record of a node. What it may have
-missed is sent again: a receiver may get a record twice, and tells by the node and
-the number. A pipeline that is set up later gets what is there at that time.
-(Architect default.)
+and one for the system's records. What it may have missed is sent again. A pipeline that is set up later gets what is
+there at that time.
+
+(Architect defaults, 2026-12-29, for a tenant's records of data operations; the system's own pipeline and the other
+classes are not built, and none of their records leaves today.)
+
+- *The receiver fetches.* No node connects to an address that a tenant gave: it would let a tenant make the servers speak
+  to anything that they can reach, and need the tenant's secrets on every node. `AuditExportService` in `audit.proto` is
+  not used: its events have no place for what a record of an operation says.
+- *Who it is.* Whoever holds the certificate of the tenant's admin, because `I-Auth6` knows no weaker one. That
+  certificate can also shred the tenant's key, and the guide says so. A tenant has one receiver: two would share one place
+  in the log, and what one confirms the other may never get. No cluster admin can turn it off (`I-T4`); they see how much
+  waits for whom.
+- *On and off* are policy changes, on record before they happen. Off and on again is another pipeline, with the next
+  number, and begins from the beginning. A confirmation names the number, and so do the commands that turn it and that give a segment up, so
+  one from before does not count.
+- *What is confirmed* is, for one node, everything that ended before a time, and not a record's number: the numbers of a
+  node begin anew when it lost its disk. The state is in the ledger of the audit group, where a removal is judged too. A
+  confirmation holds if it is of this pipeline, does not go past what the node has handed over completely, and
+  nothing came late from the node since the answer began. If something does come late, which only a node that
+  had been taken out can cause, the confirmed time goes back to where that begins.
+- *The answer* gives a node's segments by time, and says after each part, of 1000 records at most, up to when the receiver
+  now has everything. It ends, in order, after 64 segments, 8 of one node, or two minutes, also in the middle of a segment, and says if
+  there is more. Every other time the node that is furthest behind comes first, and else any: one whose segments take minutes and
+  are not read in the end would be first for good. A node answers two receivers at a time, beside four admins who read. One that had its turn
+  within the last minute lets those go first who were refused in the last three. The record that an operation was begun (6) is sent only with its segment.
+- *Something cannot be read:* the answer has nothing more of that node, and nothing past it is confirmed. So it
+  waits until it can be read, or until the tenant's admin gives up that one segment by its id (G54). That is on record before it happens, the
+  answer has a note in the place of the records if they still cannot be read, the
+  segment stays in the log for as long as any other, and a pipeline that is turned on anew asks for it again. A receiver
+  never does this by itself. A record whose identity can never be opened again, after a crypto-shred, is no such case.
+- *What waits* is kept as what a hold keeps (4): it does not count towards the limit by size, and is bounded by the
+  tenant's room. A gauge of the group's leader has the age of the oldest.
+- *A receiver may get a record twice.* It tells by node, number and time. A gap it tells by node, beginning and
+  kind, and the last word about it replaces the earlier ones, because a gap can grow. Where it begins does not change.
+- *Files do not share a millisecond.* A file is complete up to a millisecond after its last record, so there is always a border
+  between two segments that a time can name.
+- *Versions.* A member of the group that does not know these commands cannot follow the log beyond one, and drops
+  the state from a snapshot. So all nodes are stopped, upgraded and started. This is an exception to what ADR-004 says of
+  two versions side by side. Once a pipeline has been on there is no way back to an older version, which would delete
+  what was never confirmed.
 
 **Consequences**
 - An auditor who asks for a time before the horizon is told that the records were removed, and

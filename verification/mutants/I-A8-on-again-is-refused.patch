@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -103,7 +103,7 @@
+         // The same command, once more.
+         let is_done = on && pipeline.on && pipeline.generation == after.saturating_add(1);
+         if pipeline.generation != after {
+-            return is_done;
++            return is_done && false;
+         }
+         if on && !pipeline.on {
+             pipeline.generation = pipeline.generation.saturating_add(1);

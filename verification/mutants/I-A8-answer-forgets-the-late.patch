@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -147,7 +147,7 @@
+             up_to: UpTo {
+                 node: told.node,
+                 to_ms: has,
+-                late: told.late,
++                late: 0,
+             },
+         };
+         for (at, stored) in segments.iter().enumerate() {

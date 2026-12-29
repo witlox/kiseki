@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -151,7 +151,7 @@
+             },
+         };
+         for (at, stored) in segments.iter().enumerate() {
+-            if at == OF_A_NODE || self.is_over() {
++            if false {
+                 self.is_more = true;
+                 return Ok(Some(()));
+             }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -89,7 +89,7 @@
+             return Err(Status::resource_exhausted(why));
+         }
+         now.had.retain(|_, at| at.elapsed() < TURN);
+-        now.refused.retain(|_, at| at.elapsed() < WAITS);
++        now.refused.retain(|_, at| at.elapsed() < TURN);
+         let others_wait = now.refused.keys().any(|other| *other != tenant.0);
+         let had_a_turn = now.had.contains_key(&tenant.0) && others_wait;
+         let taken = now.taken.iter().filter(|(_, other)| *other == who).count();

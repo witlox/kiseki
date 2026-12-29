@@ -69,7 +69,7 @@ fn ms_of(text: &str) -> u64 {
 /// What `kiseki-admin operation-records read` tells the admin of a tenant.
 #[derive(Debug, Default)]
 pub(super) struct Trail {
-    records: Vec<serde_json::Value>,
+    pub(super) records: Vec<serde_json::Value>,
     /// Up to when each node's records are there.
     complete: std::collections::BTreeMap<u64, u64>,
     /// The node, and from when to when.
@@ -88,8 +88,13 @@ pub(super) fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String
         Err(why) if !why.contains("this is not all") => return Err(why),
         _ => {}
     }
+    Ok(told_by(&told))
+}
+
+/// What these lines of `--json` say.
+pub(super) fn told_by(lines: &str) -> Trail {
     let mut trail = Trail::default();
-    for line in told.lines() {
+    for line in lines.lines() {
         let line: serde_json::Value = serde_json::from_str(line).expect("JSON");
         let at = |value: &serde_json::Value| ms_of(value.as_str().expect("a time"));
         let node = line["node"].as_u64().expect("a node");
@@ -106,7 +111,7 @@ pub(super) fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String
             trail.records.push(line);
         }
     }
-    Ok(trail)
+    trail
 }
 
 /// The audit log once it has every node's records up to now.

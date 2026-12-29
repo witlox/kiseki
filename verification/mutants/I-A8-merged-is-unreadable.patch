@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -170,7 +170,7 @@
+                 Err(why) => {
+                     let now = self.lists.of(self.tenant).await?;
+                     let mut now = now.iter().filter(|t| t.node == told.node);
+-                    if !now.any(|t| t.segments.iter().any(|s| s.object == stored.object)) {
++                    if !now.any(|t| t.segments.iter().any(|s| s.object == stored.object)) && false {
+                         self.is_more = true;
+                         return Ok(Some(()));
+                     }

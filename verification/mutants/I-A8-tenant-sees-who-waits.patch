@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -292,7 +292,7 @@
+         &self,
+         request: Request<pb::ListWaitingRecordsRequest>,
+     ) -> Result<Response<pb::ListWaitingRecordsResponse>, Status> {
+-        require_admin(&request)?;
++        let _ = &request;
+         let waiting = self.keeper()?.waiting().await?;
+         Ok(Response::new(pb::ListWaitingRecordsResponse { waiting }))
+     }

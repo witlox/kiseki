@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_pipeline.rs
++++ b/crates/kiseki-server/src/bin/admin/records_pipeline.rs
+@@ -167,7 +167,7 @@
+         let part = directory.join(format!("{NAME}{}.part", uuid::Uuid::new_v4()));
+         let mut options = File::options();
+         // They say who did what.
+-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
++        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+         let file = options.write(true).create_new(true).open(&part)?;
+         Ok(Self {
+             directory: directory.to_owned(),

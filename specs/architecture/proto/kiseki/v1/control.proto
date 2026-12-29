@@ -83,6 +83,17 @@ service ControlService {
   // None of a tenant's records leaves while it, or a cluster admin, holds them.
   rpc GetRecordHold(GetRecordHoldRequest) returns (RecordHold);
   rpc SetRecordHold(SetRecordHoldRequest) returns (RecordHold);
+  // A tenant's pipeline (ADR-009 §7): none of its records leaves before the receiver, a program that
+  // holds the certificate of the tenant's admin, has said that it has it. There is one receiver.
+  rpc GetRecordPipeline(GetRecordPipelineRequest) returns (RecordPipeline);
+  rpc SetRecordPipeline(SetRecordPipelineRequest) returns (RecordPipeline);
+  // What the receiver has not confirmed yet. Asked of any node.
+  rpc FetchOperationRecords(FetchOperationRecordsRequest) returns (stream OperationRecordsPart);
+  rpc ConfirmOperationRecords(ConfirmOperationRecordsRequest) returns (ConfirmOperationRecordsResponse);
+  // The receiver goes on without records that are there and cannot be read.
+  rpc GiveUpRecords(GiveUpRecordsRequest) returns (GiveUpRecordsResponse);
+  // How much waits for the receivers of all tenants. For a cluster admin.
+  rpc ListWaitingRecords(ListWaitingRecordsRequest) returns (ListWaitingRecordsResponse);
 
   // Maintenance
   rpc SetMaintenanceMode(SetMaintenanceModeRequest) returns (SetMaintenanceModeResponse);
@@ -557,6 +568,72 @@ message RecordHold {
   uint64 from_ms = 3;
 }
 
+message GetRecordPipelineRequest {}
+
+message SetRecordPipelineRequest {
+  // To turn it on again after it was off begins from the beginning.
+  bool on = 1;
+}
+
+message RecordPipeline {
+  message OfNode {
+    uint64 node_id = 1;
+    // The receiver has what ended before this. 0: nothing yet.
+    uint64 confirmed_ms = 2;
+  }
+  bool on = 1;
+  // How often it was turned on.
+  uint64 number = 2;
+  // When something was confirmed last, and by whom. 0: never.
+  uint64 last_ms = 3;
+  string last_by = 4;
+  repeated OfNode nodes = 5;
+  // What ended before this had been removed already, at some node.
+  uint64 from_ms = 6;
+}
+
+message FetchOperationRecordsRequest {}
+
+// Whoever has everything that came before this in the answer has every record of the node of a
+// request that ended before `to_ms`. To confirm it, give it back as it is.
+message RecordsFetched {
+  uint64 pipeline = 1;
+  uint64 node_id = 2;
+  uint64 to_ms = 3;
+  uint64 late = 4;
+}
+
+message ConfirmOperationRecordsRequest {
+  // The last of each node.
+  repeated RecordsFetched fetched = 1;
+}
+
+message ConfirmOperationRecordsResponse {
+  // Of these it holds. Of another something came late, or the pipeline was turned off in between:
+  // the next answer has it.
+  repeated uint64 node_ids = 1;
+}
+
+message GiveUpRecordsRequest {
+  uint64 node_id = 1;
+  // As `Unreadable` names it.
+  string segment = 2;
+}
+
+message GiveUpRecordsResponse {}
+
+message ListWaitingRecordsRequest {}
+
+message ListWaitingRecordsResponse {
+  message Waiting {
+    OrgId tenant_id = 1;
+    uint64 bytes = 2;
+    // The oldest is from then.
+    uint64 since_ms = 3;
+  }
+  repeated Waiting waiting = 1;
+}
+
 // Records of requests that ended at `from_ms` or later and before `to_ms`, in
 // milliseconds since 1970.
 message ReadOperationRecordsRequest {
@@ -611,6 +688,8 @@ message OperationRecordsPart {
     // Records of requests that ended before this were there and have been removed, as the
     // limits of the audit log say. 0: none.
     uint64 removed_before_ms = 4;
+    // In an answer for a receiver: it had what ended before this.
+    optional uint64 confirmed_ms = 5;
   }
   message Records {
     repeated OperationRecord records = 1;
@@ -622,11 +701,20 @@ message OperationRecordsPart {
     uint64 last_ms = 2;
     uint64 records = 3;
     string why = 4;
+    // What has them.
+    string segment = 5;
+    // In an answer for a receiver: the tenant's admin has it go on without them.
+    bool given_up = 6;
   }
+  // There is more: ask again. Without this at its end, an answer for a receiver has all there is.
+  message More {}
   oneof part {
     Node node = 1;
     Records records = 2;
     Unreadable unreadable = 3;
+    // These two are in answers for a receiver only.
+    RecordsFetched fetched = 4;
+    More more = 5;
   }
 }
 

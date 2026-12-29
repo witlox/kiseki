@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -389,7 +389,7 @@
+             };
+             let last = of.segments.iter().take_while(is_over).last()?;
+             let fetched = of.fetched_to(self.has_receiver(*tenant));
+-            let to = of.end_of_those_before(fetched.min(last.ended_ms.1 + 1))?;
++            let to = of.end_of_those_before(fetched.max(last.ended_ms.1 + 1))?;
+             Some(remove(*tenant, to))
+         });
+         let counted = self.counted(node);

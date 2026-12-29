@@ -202,6 +202,8 @@ pub struct People {
     full_ms: Option<u64>,
     /// What records took of each node's disk soon after that, and later.
     filled: [[u64; 3]; 2],
+    /// What the receiver of the records has, as lines of JSON.
+    received: String,
 }
 
 impl People {

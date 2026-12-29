@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -185,7 +185,7 @@
+                     }
+                     // Nothing is confirmed past it. If it stays like this, the tenant's admin gives
+                     // it up, and nobody does that for them.
+-                    return Ok(self.give(unreadable(why, false)).await);
++                    { let _ = self.give(unreadable(why, false)).await; continue; }
+                 }
+             };
+             some.retain(|r| r.at_ms >= has);

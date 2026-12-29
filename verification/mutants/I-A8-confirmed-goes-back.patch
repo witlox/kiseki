@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -160,7 +160,7 @@
+         for up_to in self.those_that_hold(tenant, generation, of) {
+             if let Some(node) = self.nodes.get_mut(&up_to.node.0) {
+                 let tenant = node.tenants.entry(tenant.0).or_default();
+-                tenant.confirmed_ms = tenant.confirmed_ms.max(up_to.to_ms);
++                tenant.confirmed_ms = up_to.to_ms;
+             }
+         }
+         if let Some(pipeline) = self.pipelines.get_mut(&tenant.0).filter(|_| is_news) {

@@ -3305,6 +3305,7 @@ pub async fn run_main(
         );
         let gauges = crate::operation_records::room::Gauges {
             filled: metrics.audit_records_device_permille.clone(),
+            waits: metrics.audit_pipeline_oldest_timestamp.clone(),
             stopped: metrics.audit_records_no_room.clone(),
             without: metrics.audit_records_tenants_without_room.clone(),
             spool: [

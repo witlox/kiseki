@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -60,7 +60,7 @@
+         return Err(NoAnswer::NoPipeline);
+     }
+     let mut all = lists.of(tenant).await?;
+-    all.sort_by_key(|told| told.confirmed_ms);
++    
+     let first = begin_with(all.len(), now_ms);
+     all.rotate_left(first);
+     let mut answer = Answer {

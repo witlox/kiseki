@@ -3,12 +3,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use kiseki_audit::operations::group::{Ask, Reply};
-use kiseki_audit::operations::ledger::Told;
+use kiseki_audit::operations::ledger::{PipelineOf, Told};
 use kiseki_audit::operations::recorder::{Ended, Need, Request};
 use kiseki_audit::operations::ship::NotTaken;
 use kiseki_audit::operations::{Operation, Outcome, Surface, Who};
 use kiseki_audit::raft::OpenRaftAuditStore;
 use kiseki_common::ids::NodeId;
+use kiseki_control::operation_records::RecordsKeeper as _;
 use kiseki_gateway::tenant_key_cache::TenantKeyFetcher;
 use tonic::Code;
 use uuid::Uuid;
@@ -62,6 +63,39 @@ fn records(parts: Vec<Sent>) -> Vec<pb::OperationRecord> {
         _ => Vec::new(),
     };
     parts.into_iter().flat_map(of).collect()
+}
+
+/// And after it what it may confirm.
+async fn a_receiver_gets_the_same<L: Link + Clone>(
+    there: &dyn RecordsReader,
+    way: L,
+    found: &[pb::OperationRecord],
+) {
+    let refused = there.fetch(TENANT).await.unwrap().next().await.unwrap();
+    assert_eq!(refused.unwrap_err().code(), Code::FailedPrecondition);
+    let keeping = super::super::keeping::Keeping(way);
+    keeping.set_pipeline(TENANT, true).await.unwrap();
+    // The place of the first one is free when its task has ended.
+    let mut answer = loop {
+        match there.fetch(TENANT).await {
+            Ok(answer) => break answer,
+            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    };
+    let mut fetched = Vec::new();
+    while let Some(part) = answer.next().await {
+        fetched.push(part.unwrap().part.unwrap());
+    }
+    let Some(Sent::Fetched(up_to)) = fetched.last().cloned() else {
+        panic!("{fetched:?}");
+    };
+    assert_eq!(records(fetched), found);
+    let confirmed = keeping.confirm(TENANT, vec![up_to], "CN=r".to_owned());
+    assert_eq!(confirmed.await.unwrap(), [1]);
+    let now = keeping.pipeline(TENANT).await.unwrap();
+    let confirmed = (now.nodes[0].confirmed_ms, &*now.last_by);
+    assert_eq!(confirmed, (up_to.to_ms, "CN=r"));
+    assert!(now.last_ms > 0);
 }
 
 /// From a request to what the tenant's admin reads. After the shred the records are there, and
@@ -152,6 +186,7 @@ async fn a_tenants_admin_reads_who_did_what() {
     );
     assert_eq!(first.principal, "somebody");
     assert_eq!(first.workflow_ref, Uuid::from_u128(3).to_string());
+    a_receiver_gets_the_same(&there, way.clone(), &found).await;
     // I-A2: the other tenant's are the other tenant's.
     let other = records(parts(&there, OTHER).await.unwrap());
     assert_eq!(of(&other), [(ann, false)]);
@@ -195,8 +230,16 @@ struct TenNodes;
 
 impl Link for TenNodes {
     async fn ask(&self, ask: Ask) -> Result<Reply, NotTaken> {
-        let Ask::Of(tenant) = ask else {
-            panic!("{ask:?}");
+        let tenant = match ask {
+            Ask::Of(tenant) => tenant,
+            Ask::Pipeline(_) => {
+                let on = PipelineOf {
+                    on: true,
+                    ..PipelineOf::default()
+                };
+                return Ok(Reply::Pipeline(on));
+            }
+            other => panic!("{other:?}"),
         };
         let who = serde_json::json!(["https://idp", "ann"]).to_string();
         let sealed = material(tenant).seal_identity(tenant, who.as_bytes());
@@ -225,6 +268,9 @@ impl Link for TenNodes {
             lost: Vec::new(),
             missing_ms: Vec::new(),
             horizon_ms: 0,
+            confirmed_ms: 0,
+            late: 0,
+            given_up: Vec::new(),
         });
         Ok(Reply::Of(told.collect()))
     }
@@ -292,6 +338,52 @@ async fn so_many_read_at_a_time() {
         last = Some(part);
     }
     assert_eq!(last.unwrap().unwrap_err().code(), Code::DeadlineExceeded);
+}
+
+/// They come back every minute: they and the admins do not keep each other out.
+#[tokio::test(start_paused = true)]
+async fn receivers_have_places_of_their_own() {
+    let (reading, _) = over(TenNodes);
+    let tenant = |n| OrgId(Uuid::from_u128(n));
+    let mut admins = Vec::new();
+    for n in 1..=4 {
+        admins.push(reading.read(tenant(n), 0, u64::MAX).await.unwrap());
+    }
+    let fetch = |n| reading.fetch(tenant(n));
+    let first = fetch(1).await.unwrap();
+    let full = |refused: Result<Parts, Status>| refused.err().unwrap().code();
+    assert_eq!(full(fetch(1).await), Code::ResourceExhausted);
+    let second = fetch(2).await.unwrap();
+    assert_eq!(full(fetch(3).await), Code::ResourceExhausted);
+
+    // Whoever had one lets those go first who were refused.
+    drop((first, second));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(full(fetch(1).await), Code::ResourceExhausted);
+    assert_eq!(full(fetch(2).await), Code::ResourceExhausted);
+    let third = fetch(3).await.unwrap();
+    // And then nobody waits any more.
+    drop(fetch(1).await.unwrap());
+    drop(third);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(fetch(1).await.is_ok() && fetch(3).await.is_ok());
+}
+
+/// Two that ask again at once do not take every place before the third is back.
+#[tokio::test(start_paused = true)]
+async fn who_was_refused_has_the_next_place_a_minute_later() {
+    let (reading, _) = over(TenNodes);
+    let fetch = |n| reading.fetch(OrgId(Uuid::from_u128(n)));
+    let sleep = |s| tokio::time::sleep(Duration::from_secs(s));
+    let first = fetch(1).await.unwrap();
+    let _second = fetch(2).await.unwrap();
+    assert!(fetch(3).await.is_err());
+    sleep(5).await;
+    drop(first);
+    sleep(57).await;
+    assert!(fetch(1).await.is_err());
+    sleep(1).await;
+    assert!(fetch(3).await.is_ok());
 }
 
 #[derive(Clone)]

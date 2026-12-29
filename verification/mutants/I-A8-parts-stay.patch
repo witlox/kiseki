@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_pipeline.rs
++++ b/crates/kiseki-server/src/bin/admin/records_pipeline.rs
+@@ -152,7 +152,7 @@
+         let written = entry.metadata().and_then(|m| m.modified());
+         let age = written.map(|at| at.elapsed().unwrap_or_default());
+         let is_old = age.is_ok_and(|age| age > LEFT_BEHIND);
+-        if is_old && name.starts_with(NAME) && name.ends_with(".part") {
++        if false && is_old && name.starts_with(NAME) && name.ends_with(".part") {
+             // Another one may do the same.
+             let _ = std::fs::remove_file(entry.path());
+         }

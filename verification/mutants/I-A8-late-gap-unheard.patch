@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -424,7 +424,7 @@
+         node.lose(&file.lost);
+         let stored = file.left.iter().chain(&file.segments);
+         let from = stored.map(|s| s.ended_ms.0);
+-        let from = from.chain(file.lost.iter().map(|l| l.from_ms));
++        let from = from.chain(file.lost.iter().take(0).map(|l| l.from_ms));
+         node.hear_of(from.chain(file.missing_ms.map(|m| m.0)).min(), before);
+         Ok(())
+     }

@@ -395,9 +395,8 @@ fn plan(
     let segments = of.into_iter();
     let segments = segments.filter_map(|(tenant, records)| packing.segment(tenant, records));
     let segments = segments.collect();
-    // A clock that was set back: what comes after this file is later than all that is in it.
-    let latest = packing.latest.values().copied().max();
-    let complete_to_ms = complete_to_ms.max(latest.unwrap_or(0));
+    // What comes after this file is later than all that is in it, whatever the clock says.
+    let complete_to_ms = complete_to_ms.max(packing.after_ms());
     let told = HandOver {
         node,
         after: position.last,
@@ -427,6 +426,13 @@ struct Packing {
 }
 
 impl Packing {
+    /// All records ended before this, and it is a time in which none ended: otherwise two
+    /// segments could not be told apart by their time, and none could leave without the other.
+    fn after_ms(&self) -> u64 {
+        let latest = self.latest.values().copied().max();
+        latest.map_or(0, |latest| latest + 1)
+    }
+
     const fn new(node: NodeId, range: (u64, u64)) -> Self {
         Self {
             node,
@@ -452,7 +458,8 @@ impl Packing {
     /// `None` if they cannot be stored, which is a gap then.
     fn segment(&mut self, tenant: Uuid, mut records: Vec<Record>) -> Option<Stored> {
         let (floor, now_ms) = self.range;
-        let latest = self.latest.entry(tenant).or_insert(floor);
+        let latest = self.latest.entry(tenant);
+        let latest = latest.and_modify(|latest| *latest += 1).or_insert(floor);
         for record in &mut records {
             *latest = record.at_ms.clamp(floor, now_ms).max(*latest);
             record.at_ms = *latest;
@@ -532,6 +539,7 @@ pub fn close(
     let at_ms = now_ms.max(floor);
     let mut packing = Packing::new(node, (floor, at_ms));
     let left = packing.begun(remains.begun.iter());
+    let at_ms = at_ms.max(packing.after_ms());
     let gone = Gone {
         node,
         last: remains.last,

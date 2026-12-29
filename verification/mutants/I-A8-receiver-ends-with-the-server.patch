@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/bin/admin/records_pipeline.rs
++++ b/crates/kiseki-server/src/bin/admin/records_pipeline.rs
+@@ -316,6 +316,7 @@
+             | Code::InvalidArgument
+             | Code::Unimplemented
+             | Code::Aborted
++            | Code::Unavailable
+     )
+ }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -92,7 +92,7 @@
+         now.refused.retain(|_, at| at.elapsed() < WAITS);
+         let others_wait = now.refused.keys().any(|other| *other != tenant.0);
+         let had_a_turn = now.had.contains_key(&tenant.0) && others_wait;
+-        let taken = now.taken.iter().filter(|(_, other)| *other == who).count();
++        let taken = now.taken.iter().filter(|_| true).count();
+         let is_full = match who {
+             Who::Admin => taken >= AT_ONCE,
+             Who::Receiver => taken >= RECEIVERS,

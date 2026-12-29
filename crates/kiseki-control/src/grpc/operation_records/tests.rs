@@ -152,6 +152,10 @@ impl RecordsReader for Reader {
         self.0.lock().unwrap().push((tenant, from_ms, to_ms));
         Ok(Box::pin(tonic::codegen::tokio_stream::empty()))
     }
+
+    async fn fetch(&self, tenant: OrgId) -> Result<Parts, Status> {
+        self.read(tenant, 0, 0).await
+    }
 }
 
 /// `I-A2`: the records are the tenant's. An operator, who can read them nowhere else, does not
@@ -191,6 +195,9 @@ struct Keeper {
     limits: Mutex<Vec<RecordLimits>>,
     holds: Mutex<Vec<(OrgId, RecordHolder, bool)>>,
     says_nothing: std::sync::atomic::AtomicBool,
+    pipeline: Mutex<Vec<bool>>,
+    given_up: Mutex<Vec<(OrgId, NodeId, Uuid)>>,
+    confirmed: Mutex<Vec<(OrgId, u64, String)>>,
 }
 
 #[tonic::async_trait]
@@ -220,6 +227,45 @@ impl RecordsKeeper for Keeper {
     async fn hold(&self, tenant: OrgId, by: RecordHolder, on: bool) -> Result<(), Status> {
         self.holds.lock().unwrap().push((tenant, by, on));
         Ok(())
+    }
+
+    async fn pipeline(&self, tenant: OrgId) -> Result<pb::RecordPipeline, Status> {
+        assert_eq!(tenant, TENANT);
+        if self.says_nothing.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Status::unavailable("away"));
+        }
+        let on = self.pipeline.lock().unwrap().last() == Some(&true);
+        Ok(pb::RecordPipeline {
+            on,
+            ..pb::RecordPipeline::default()
+        })
+    }
+
+    async fn set_pipeline(&self, tenant: OrgId, on: bool) -> Result<(), Status> {
+        assert_eq!(tenant, TENANT);
+        self.pipeline.lock().unwrap().push(on);
+        Ok(())
+    }
+
+    async fn confirm(
+        &self,
+        tenant: OrgId,
+        fetched: Vec<pb::RecordsFetched>,
+        by: String,
+    ) -> Result<Vec<u64>, Status> {
+        let mut all = self.confirmed.lock().unwrap();
+        all.extend(fetched.iter().map(|f| (tenant, f.node_id, by.clone())));
+        Ok(vec![3])
+    }
+
+    async fn give_up(&self, tenant: OrgId, node: NodeId, segment: Uuid) -> Result<(), Status> {
+        let mut all = self.given_up.lock().unwrap();
+        all.push((tenant, node, segment));
+        Ok(())
+    }
+
+    async fn waiting(&self) -> Result<Vec<pb::list_waiting_records_response::Waiting>, Status> {
+        Ok(vec![pb::list_waiting_records_response::Waiting::default()])
     }
 }
 
@@ -381,5 +427,139 @@ async fn an_answer_that_is_lost_does_not_hide_that_the_hold_was_lifted() {
         let error = set.await.unwrap_err();
         assert_eq!(error.code(), Code::Unavailable);
         assert!(error.message().contains(is), "{error}");
+    }
+}
+
+const SEGMENT: Uuid = Uuid::from_u128(9);
+
+fn give_up() -> pb::GiveUpRecordsRequest {
+    pb::GiveUpRecordsRequest {
+        node_id: 3,
+        segment: SEGMENT.to_string(),
+    }
+}
+
+fn confirm(count: usize) -> pb::ConfirmOperationRecordsRequest {
+    let one = pb::RecordsFetched {
+        node_id: 3,
+        ..pb::RecordsFetched::default()
+    };
+    pb::ConfirmOperationRecordsRequest {
+        fetched: vec![one; count],
+    }
+}
+
+/// `I-A8`, `I-A7`: with the pipeline on, a record stays until the receiver has it. To turn it off, or to go on
+/// without some, lets records go that nobody had: that is on record.
+#[tokio::test]
+async fn the_tenants_admin_has_the_pipeline_with_a_record() {
+    let (svc, trail, keeper) = kept_by(Kept::default());
+    for on in [true, false] {
+        let set = svc.set_record_pipeline(admin(pb::SetRecordPipelineRequest { on }));
+        assert_eq!(set.await.unwrap().into_inner().on, on);
+        let recorded = ControlAuditAction::SetRecordPipeline { tenant: TENANT, on };
+        assert_eq!(trail.one(ADMIN), recorded);
+        trail.seen.lock().unwrap().clear();
+    }
+    assert_eq!(*keeper.pipeline.lock().unwrap(), [true, false]);
+    svc.give_up_records(admin(give_up())).await.unwrap();
+    let of = (TENANT, NodeId(3), SEGMENT);
+    assert_eq!(*keeper.given_up.lock().unwrap(), [of]);
+    let recorded = ControlAuditAction::GiveUpRecords {
+        tenant: TENANT,
+        node: NodeId(3),
+        segment: SEGMENT,
+    };
+    assert_eq!(trail.one(ADMIN), recorded);
+    trail.seen.lock().unwrap().clear();
+    let wrong = pb::GiveUpRecordsRequest {
+        segment: "x".into(),
+        ..give_up()
+    };
+    let refused = svc.give_up_records(admin(wrong)).await.unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
+
+    // One a minute has no record of its own, but the pipeline knows who it was.
+    let holds = svc.confirm_operation_records(admin(confirm(1))).await;
+    assert_eq!(holds.unwrap().into_inner().node_ids, [3]);
+    let by = (TENANT, 3, ADMIN.to_owned());
+    assert_eq!(*keeper.confirmed.lock().unwrap(), [by]);
+    assert!(trail.seen.lock().unwrap().is_empty());
+    let many = svc.confirm_operation_records(admin(confirm(FETCHED_MAX + 1)));
+    assert_eq!(many.await.unwrap_err().code(), Code::InvalidArgument);
+
+    // What was done is said, also if nobody can tell the rest.
+    keeper
+        .says_nothing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let off = svc.set_record_pipeline(admin(pb::SetRecordPipelineRequest { on: false }));
+    let error = off.await.unwrap_err();
+    assert!(error.message().contains("the pipeline is off"), "{error}");
+}
+
+/// `I-T4`: a cluster admin cannot end it, nor get a tenant's records by it. They see for whom something waits.
+#[tokio::test]
+async fn nobody_else_has_a_tenants_pipeline() {
+    let (svc, trail, keeper) = kept_by(Kept::default());
+    let reader = Arc::new(Reader(Mutex::default()));
+    let svc = svc.with_records_reader(Arc::clone(&reader) as _);
+    for role in [
+        CallerRole::ClusterAdmin,
+        CallerRole::Sre,
+        CallerRole::Unknown,
+    ] {
+        let codes = [
+            svc.get_record_pipeline(by(role, "x", pb::GetRecordPipelineRequest {}))
+                .await
+                .err(),
+            svc.set_record_pipeline(by(role, "x", pb::SetRecordPipelineRequest { on: false }))
+                .await
+                .err(),
+            svc.confirm_operation_records(by(role, "x", confirm(1)))
+                .await
+                .err(),
+            svc.give_up_records(by(role, "x", give_up())).await.err(),
+            svc.fetch_operation_records(by(role, "x", pb::FetchOperationRecordsRequest {}))
+                .await
+                .err(),
+        ];
+        for refused in codes {
+            assert_eq!(refused.unwrap().code(), Code::PermissionDenied, "{role:?}");
+        }
+    }
+    assert!(keeper.pipeline.lock().unwrap().is_empty());
+    assert!(keeper.confirmed.lock().unwrap().is_empty());
+    assert!(keeper.given_up.lock().unwrap().is_empty());
+    assert!(reader.0.lock().unwrap().is_empty());
+    assert!(trail.seen.lock().unwrap().is_empty());
+    let ask = pb::FetchOperationRecordsRequest {};
+    assert!(svc.fetch_operation_records(admin(ask)).await.is_ok());
+    assert_eq!(reader.0.lock().unwrap()[0].0, TENANT);
+
+    let waiting = |role| by(role, "x", pb::ListWaitingRecordsRequest {});
+    let refused = svc
+        .list_waiting_records(waiting(CallerRole::Tenant(TENANT)))
+        .await;
+    assert_eq!(refused.unwrap_err().code(), Code::PermissionDenied);
+    let all = svc
+        .list_waiting_records(waiting(CallerRole::ClusterAdmin))
+        .await;
+    assert_eq!(all.unwrap().into_inner().waiting.len(), 1);
+}
+
+#[tokio::test]
+async fn nothing_leaves_a_pipeline_without_a_record() {
+    let follows = Kept {
+        follows: true,
+        ..Kept::default()
+    };
+    for (kept, down) in [(follows, false), (Kept::default(), true)] {
+        let (svc, trail, keeper) = kept_by(kept);
+        trail.down.store(down, Ordering::SeqCst);
+        let off = pb::SetRecordPipelineRequest { on: false };
+        assert!(svc.set_record_pipeline(admin(off)).await.is_err());
+        assert!(svc.give_up_records(admin(give_up())).await.is_err());
+        assert!(keeper.pipeline.lock().unwrap().is_empty());
+        assert!(keeper.given_up.lock().unwrap().is_empty());
     }
 }

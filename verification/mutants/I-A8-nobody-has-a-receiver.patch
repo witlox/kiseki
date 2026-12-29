@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -119,7 +119,7 @@
+     }
+ 
+     pub(super) fn has_receiver(&self, tenant: Uuid) -> bool {
+-        self.pipelines.get(&tenant).is_some_and(Pipeline::is_on)
++        self.pipelines.get(&tenant).is_some_and(|p| p.is_on() && false)
+     }
+ 
+     /// For which nodes it holds what the receiver of the pipeline `generation` says, whether it is news

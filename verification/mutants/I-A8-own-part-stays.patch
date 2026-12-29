@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_pipeline.rs
++++ b/crates/kiseki-server/src/bin/admin/records_pipeline.rs
+@@ -108,7 +108,7 @@
+ 
+ impl Drop for Unfinished {
+     fn drop(&mut self) {
+-        let _ = std::fs::remove_file(&self.0);
++        let _ = &self.0;
+     }
+ }
+ 

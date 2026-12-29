@@ -6,12 +6,13 @@ use std::sync::Arc;
 use kiseki_common::ids::{NodeId, OrgId};
 use kiseki_proto::v1 as pb;
 use tonic::{Request, Response, Status};
+use uuid::Uuid;
 
 use super::authz::{extract_role, require_admin, require_tenant_admin, CallerRole};
 use super::control_service::{asked_namespace, control_actor, org_id_of, ControlGrpc};
 use crate::control_audit::{audited, ControlAuditAction};
 use crate::operation_records::{
-    Parts, RecordHolder, RecordLimits, RecordsChange, RecordsKeeper, RecordsRegistry,
+    Parts, RecordHolder, RecordLimits, RecordsChange, RecordsKeeper, RecordsReader, RecordsRegistry,
 };
 
 /// Whose records are meant, and as whom it is asked.
@@ -102,11 +103,15 @@ impl ControlGrpc {
         } else {
             asked.to_ms
         };
-        let reader = self.records_reader.as_ref().ok_or_else(|| {
-            Status::failed_precondition("a server without KISEKI_DATA_DIR keeps no records")
-        })?;
-        let parts = reader.read(tenant, asked.from_ms, to_ms).await?;
+        let parts = self.reader()?.read(tenant, asked.from_ms, to_ms).await?;
         Ok(Response::new(parts))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn reader(&self) -> Result<&Arc<dyn RecordsReader>, Status> {
+        self.records_reader.as_ref().ok_or_else(|| {
+            Status::failed_precondition("a server without KISEKI_DATA_DIR keeps no records")
+        })
     }
 
     #[allow(clippy::result_large_err)]
@@ -191,6 +196,105 @@ impl ControlGrpc {
             ))
         })?;
         Ok(Response::new(held))
+    }
+}
+
+/// More nodes than any cluster has.
+const FETCHED_MAX: usize = 4096;
+
+/// The pipeline (ADR-009 §7). It is the tenant's: a cluster admin who could turn it off could let records
+/// leave that the tenant never had (`I-T4`).
+impl ControlGrpc {
+    pub(super) async fn record_pipeline(
+        &self,
+        request: Request<pb::GetRecordPipelineRequest>,
+    ) -> Result<Response<pb::RecordPipeline>, Status> {
+        let tenant = require_tenant_admin(&request)?;
+        Ok(Response::new(self.keeper()?.pipeline(tenant).await?))
+    }
+
+    pub(super) async fn change_record_pipeline(
+        &self,
+        request: Request<pb::SetRecordPipelineRequest>,
+    ) -> Result<Response<pb::RecordPipeline>, Status> {
+        let tenant = require_tenant_admin(&request)?;
+        let on = request.get_ref().on;
+        let actor = control_actor(&request);
+        let recorder = Arc::clone(self.require_audit("SetRecordPipeline")?);
+        let keeper = Arc::clone(self.keeper()?);
+        self.ready_records().await?;
+        let action = ControlAuditAction::SetRecordPipeline { tenant, on };
+        let done = Arc::clone(&keeper);
+        audited(recorder, actor, action, move || async move {
+            done.set_pipeline(tenant, on).await
+        })
+        .await?;
+        let now = keeper.pipeline(tenant).await.map_err(|why| {
+            let is = if on { "on" } else { "off" };
+            let why = why.message();
+            Status::unavailable(format!("the pipeline is {is}; more is not known: {why}"))
+        })?;
+        Ok(Response::new(now))
+    }
+
+    pub(super) async fn fetch_records(
+        &self,
+        request: Request<pb::FetchOperationRecordsRequest>,
+    ) -> Result<Response<Parts>, Status> {
+        let tenant = require_tenant_admin(&request)?;
+        Ok(Response::new(self.reader()?.fetch(tenant).await?))
+    }
+
+    /// It has no record in the audit log, where one a minute would push out what others did: the
+    /// pipeline says who confirmed last.
+    pub(super) async fn confirm_records(
+        &self,
+        request: Request<pb::ConfirmOperationRecordsRequest>,
+    ) -> Result<Response<pb::ConfirmOperationRecordsResponse>, Status> {
+        let tenant = require_tenant_admin(&request)?;
+        let by = control_actor(&request);
+        let fetched = request.into_inner().fetched;
+        if fetched.len() > FETCHED_MAX {
+            return Err(Status::invalid_argument("only the last one of each node"));
+        }
+        let node_ids = self.keeper()?.confirm(tenant, fetched, by).await?;
+        Ok(Response::new(pb::ConfirmOperationRecordsResponse {
+            node_ids,
+        }))
+    }
+
+    pub(super) async fn give_records_up(
+        &self,
+        request: Request<pb::GiveUpRecordsRequest>,
+    ) -> Result<Response<pb::GiveUpRecordsResponse>, Status> {
+        let tenant = require_tenant_admin(&request)?;
+        let actor = control_actor(&request);
+        let asked = request.into_inner();
+        let segment = Uuid::parse_str(&asked.segment)
+            .map_err(|_| Status::invalid_argument("segment must be the id of one"))?;
+        let node = NodeId(asked.node_id);
+        let recorder = Arc::clone(self.require_audit("GiveUpRecords")?);
+        let keeper = Arc::clone(self.keeper()?);
+        self.ready_records().await?;
+        let action = ControlAuditAction::GiveUpRecords {
+            tenant,
+            node,
+            segment,
+        };
+        audited(recorder, actor, action, move || async move {
+            keeper.give_up(tenant, node, segment).await
+        })
+        .await?;
+        Ok(Response::new(pb::GiveUpRecordsResponse {}))
+    }
+
+    pub(super) async fn waiting_records(
+        &self,
+        request: Request<pb::ListWaitingRecordsRequest>,
+    ) -> Result<Response<pb::ListWaitingRecordsResponse>, Status> {
+        require_admin(&request)?;
+        let waiting = self.keeper()?.waiting().await?;
+        Ok(Response::new(pb::ListWaitingRecordsResponse { waiting }))
     }
 }
 

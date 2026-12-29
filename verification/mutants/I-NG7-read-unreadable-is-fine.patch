@@ -1,10 +1,9 @@
-diff --git a/crates/kiseki-server/src/bin/admin/records_read.rs b/crates/kiseki-server/src/bin/admin/records_read.rs
 --- a/crates/kiseki-server/src/bin/admin/records_read.rs
 +++ b/crates/kiseki-server/src/bin/admin/records_read.rs
-@@ -220,7 +220,7 @@
+@@ -228,7 +228,7 @@
                  || from_ms < of.removed_before_ms
          }
-         Part::Records(_) => false,
+         Part::Records(_) | Part::Fetched(_) | Part::More(_) => false,
 -        Part::Unreadable(_) => true,
 +        Part::Unreadable(_) => false,
      }

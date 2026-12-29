@@ -483,6 +483,10 @@ kiseki-admin operation-records read <from> [<to>]
 kiseki-admin operation-records hold show|on|off [<tenant>]
 kiseki-admin operation-records limits show
 kiseki-admin operation-records limits [node <id>] [<n> days] [<n> percent]
+kiseki-admin operation-records pipeline show|on|off
+kiseki-admin operation-records receive <directory> [once]
+kiseki-admin operation-records pipeline give-up <node> <segment>
+kiseki-admin operation-records pipeline waiting
 ```
 
 Which records the audit log gets of what is done with your tenant's data, and the records themselves, for its admin.
@@ -533,6 +537,26 @@ percent. **A lower limit counts only for records that are made after it was set*
 `hold on` keeps all records of a tenant, whatever the limits say. The tenant's admin sets it for the own tenant, a cluster admin
 names the tenant. Each lifts only their own hold: with both set, records stay until both are lifted. The answer says since when it holds
 and what had already been removed. What a hold keeps does not count towards the 1%. A change of the limits, and each hold that is set or lifted, is recorded.
+
+With the `pipeline` on, no record of your tenant leaves the audit log before your receiver has said that it has it. A
+receiver is any program that calls `FetchOperationRecords` and `ConfirmOperationRecords`; `receive` is one that comes with
+kiseki. It writes the records into files of JSON lines in `<directory>`, as `read --json` prints them, confirms what is on
+the disk, and asks again every minute. With `once` it ends when there is nothing more, and with an error if that is not all. Without
+it, it ends only if somebody has to do something: the pipeline is off, the certificate is not that of the tenant's admin, or the disk refuses. What
+else goes wrong it prints, and tries again. Give it more than one address with `--control`; it goes on with the next one.
+
+- A file that ends in `.jsonl` is whole. Take files away as you like; the receiver never reads them again. Only its owner can read it.
+- **Give each tenant a directory of its own**: the lines do not say whose they are.
+- A record can come twice: tell it by `node`, `sequence` and `at`. The last line about a gap that begins at the same time replaces
+  the earlier ones.
+- **Run one receiver for a tenant.** What one confirms another may never get.
+- **It holds the certificate of the tenant's admin, which can also destroy the tenant's key.** Run it where you would keep that certificate.
+- While no receiver comes, records stay beyond their 30 days, until your tenant has no more room for records. Then new ones are missing, and
+  the audit log says so. `pipeline show` says up to when each node's records are confirmed, and by whom last.
+- If records of a node cannot be read, nothing after them is confirmed either. Most often that passes. If it does not, `pipeline give-up` goes
+  on without that one segment; the receiver names it, and the next file has a line with `"given_up": true` in the place of its records. To give one up, and to turn the pipeline on or off, is recorded.
+- Off and on again begins from the beginning.
+- `pipeline waiting` is for a cluster admin: for which tenants how much waits, and since when. They cannot turn a tenant's pipeline off.
 
 ### tenant
 

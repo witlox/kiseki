@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/keeping.rs
++++ b/crates/kiseki-server/src/operation_records/keeping.rs
+@@ -127,7 +127,7 @@
+         let Some(generation) = fetched.iter().map(|f| f.pipeline).max() else {
+             return Ok(Vec::new());
+         };
+-        let of = fetched.iter().filter(|f| f.pipeline == generation);
++        let of = fetched.iter().filter(|f| f.pipeline <= generation);
+         let of = of.map(|f| UpTo {
+             node: NodeId(f.node_id),
+             to_ms: f.to_ms,

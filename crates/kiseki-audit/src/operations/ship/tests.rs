@@ -345,12 +345,16 @@ async fn times_are_never_ahead_and_never_go_back() {
         shipper.ship(file).await;
     }
     let times: Vec<_> = there.records(tenant(1)).iter().map(|r| r.at_ms).collect();
-    assert_eq!(times, [NOW - 9, NOW, NOW, NOW]);
+    // The second file begins after the first.
+    assert_eq!(times, [NOW - 9, NOW, NOW + 1, NOW + 1]);
     let state = there.0.lock().unwrap();
     let complete: Vec<_> = state.files.iter().map(|f| f.complete_to_ms).collect();
-    assert_eq!(complete, [NOW, NOW]);
+    assert_eq!(complete, [NOW + 1, NOW + 2]);
     let lost = state.files[1].lost[0];
-    assert_eq!((lost.from_ms, lost.to_ms, lost.count), (NOW, NOW + 1, 3));
+    assert_eq!(
+        (lost.from_ms, lost.to_ms, lost.count),
+        (NOW + 1, NOW + 2, 3)
+    );
 }
 
 /// Records that no segment can be made of are a gap, and keep nothing after them.
@@ -884,6 +888,39 @@ async fn times_go_on_after_a_clock_was_set_back() {
         assert!(shipper.ship(file).await);
     }
     let times = there.records(tenant(1)).into_iter().map(|r| r.at_ms);
-    assert_eq!(times.collect::<Vec<_>>(), [150, 150, 150]);
-    assert_eq!(there.position().complete_to_ms, 150);
+    assert_eq!(times.collect::<Vec<_>>(), [150, 150, 151]);
+    assert_eq!(there.position().complete_to_ms, 152);
+}
+
+/// Thousands of records may end in a millisecond. Two segments of a tenant share none all the
+/// same, or none of them could ever leave without the next (`I-A8`).
+#[tokio::test]
+async fn no_two_segments_have_records_of_one_millisecond() {
+    let dir = tempfile::tempdir().unwrap();
+    let there = There::default();
+    let busy = |from: u64| taken((from..from + 5).map(|n| of(1, n, 150)).collect(), 150);
+    let (_spool, files) = files(dir.path(), 100, &[busy(1), busy(6), busy(11)]);
+    let mut shipper = shipper(&there);
+    for file in &files {
+        assert!(shipper.ship(file).await);
+    }
+    let segments = there.0.lock().unwrap().files.clone();
+    let segments = segments.iter().flat_map(|f| &f.segments);
+    let ended: Vec<_> = segments.map(|s| s.ended_ms).collect();
+    assert_eq!(ended, [(150, 150), (151, 151), (152, 152)]);
+}
+
+/// Nor do two that are made at once, and what comes after them is later.
+#[test]
+fn what_two_starts_left_can_be_told_apart() {
+    let begun = [(70, 1), (71, 2)].map(|(spool, n)| (Uuid::from_u128(spool), of(1, n, NOW)));
+    let remains = Remains {
+        complete_to_ms: 100,
+        begun: begun.to_vec(),
+        ..Remains::default()
+    };
+    let (gone, _) = close(NodeId(7), &remains, NOW, NOW);
+    let ended: Vec<_> = gone.left.iter().map(|s| s.ended_ms).collect();
+    assert_eq!(ended, [(NOW, NOW), (NOW + 1, NOW + 1)]);
+    assert_eq!(gone.at_ms, NOW + 2);
 }
