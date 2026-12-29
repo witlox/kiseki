@@ -19,11 +19,13 @@ use kiseki_proto::v1::{
     SubscribeTelemetryRequest, TelemetryEvent, WorkflowCorrelation,
     WorkflowStatus as ProtoWorkflowStatus,
 };
+use prost::Message as _;
 use tonic::{Request, Response, Status};
 
 use crate::budget::BudgetConfig;
 use crate::error::AdvisoryError;
 use crate::served::{Channel, OwnUseSlot, Samples};
+use crate::telemetry_budget_kernel::hint_payload_admissible;
 use crate::tenants::{Limits, Place, Tenants};
 use crate::workflow::{Life, WorkflowEntry, WorkflowTable};
 use kiseki_common::ids::OrgId;
@@ -58,26 +60,30 @@ fn to_proto_ref(wf: &WorkflowRef) -> kiseki_proto::v1::WorkflowRef {
 }
 
 fn domain_error_to_proto(e: &AdvisoryError) -> kiseki_proto::v1::AdvisoryError {
+    use kiseki_proto::v1::AdvisoryErrorCode as Code;
     let code = match e {
         AdvisoryError::WorkflowNotFound
         | AdvisoryError::ScopeViolation
         | AdvisoryError::ScopeNotFound
-        | AdvisoryError::WorkflowUnknown => 14, // ScopeNotFound / NOT_FOUND
-        AdvisoryError::BudgetExceeded(_) => 5, // BudgetExceeded
-        AdvisoryError::ProfileNotAllowed(_) => 3, // ProfileNotAllowed
-        AdvisoryError::PhaseNotMonotonic { .. } => 9, // PhaseNotMonotonic
-        AdvisoryError::AdvisoryDisabled => 2,  // AdvisoryDisabled
-        AdvisoryError::ChildExceedsParentCeiling(_) => 6,
-        AdvisoryError::RetentionPolicyConflict => 10,
-        AdvisoryError::PriorityNotAllowed => 11,
-        AdvisoryError::PrefetchBudgetExceeded => 12,
-        AdvisoryError::ForbiddenTargetField(_) => 13,
-        AdvisoryError::ProfileRevoked => 15,
-        AdvisoryError::PriorityRevoked => 16,
-        AdvisoryError::TtlExpired => 17,
+        | AdvisoryError::TtlExpired
+        | AdvisoryError::WorkflowUnknown => Code::ScopeNotFound,
+        AdvisoryError::BudgetExceeded(_) | AdvisoryError::ChildExceedsParentCeiling(_) => {
+            Code::BudgetExceeded
+        }
+        AdvisoryError::DeclareRateExceeded => Code::DeclareRateExceeded,
+        AdvisoryError::ProfileNotAllowed(_) => Code::ProfileNotAllowed,
+        AdvisoryError::PhaseNotMonotonic { .. } => Code::PhaseNotMonotonic,
+        AdvisoryError::AdvisoryDisabled => Code::AdvisoryDisabled,
+        AdvisoryError::RetentionPolicyConflict => Code::RetentionPolicyConflict,
+        AdvisoryError::PriorityNotAllowed => Code::PriorityNotAllowed,
+        AdvisoryError::PrefetchBudgetExceeded => Code::PrefetchBudgetExceeded,
+        AdvisoryError::HintTooLarge => Code::HintTooLarge,
+        AdvisoryError::ForbiddenTargetField(_) => Code::ForbiddenTargetField,
+        AdvisoryError::ProfileRevoked => Code::ProfileRevoked,
+        AdvisoryError::PriorityRevoked => Code::PriorityRevoked,
     };
     kiseki_proto::v1::AdvisoryError {
-        code,
+        code: code.into(),
         message: e.to_string(),
         padding: Vec::new(),
     }
@@ -196,6 +202,41 @@ const TTL: (u64, u64) = (3600, 24 * 3600);
 
 /// How long a call that is recorded waits for the ones of its tenant before it.
 const TURN: Duration = Duration::from_secs(2);
+
+/// What a client may call its hint (`advisory.proto`, `Hint.hint_id`).
+const HINT_ID_MAX: usize = 16;
+
+/// The most that one message of a client takes: a hint with [`MAX_PREFETCH_TUPLES`], each
+/// of an id as text and two numbers. More is refused before it is read.
+pub const MESSAGE_MAX: usize = 512 << 10;
+
+/// How many tuples a prefetch hint may bring. There is no setting for it.
+const MAX_PREFETCH_TUPLES: u32 = 4096;
+
+/// What of a hint is limited (I-WA16).
+#[derive(Clone, Copy)]
+pub(crate) enum HintSize {
+    /// Of a prefetch hint.
+    Tuples(usize),
+    /// Of any other.
+    Bytes(usize),
+}
+
+impl HintSize {
+    pub(crate) fn fits(self) -> bool {
+        let (is_prefetch, tuples, bytes) = match self {
+            Self::Tuples(tuples) => (true, tuples, 0),
+            Self::Bytes(bytes) => (false, 0, bytes),
+        };
+        let or_most = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        hint_payload_admissible(
+            is_prefetch,
+            or_most(tuples),
+            MAX_PREFETCH_TUPLES,
+            or_most(bytes),
+        )
+    }
+}
 
 /// How long a stream of hints may say nothing.
 pub(crate) const SILENCE: Duration = Duration::from_secs(600);
@@ -503,23 +544,38 @@ impl AdvisoryGrpc {
             let named = named.unwrap_or(WorkflowRef([0; 16]));
             return Err(self.none_such(caller.tenant, &named).await);
         }
-        let hint_id = match msg.payload {
+        let (mut hint_id, size) = match msg.payload {
             // A keep-alive has no answer.
             Some(Payload::Heartbeat(_)) => return Ok(None),
-            Some(Payload::Hint(ref h)) => h.hint_id.clone(),
-            Some(Payload::Prefetch(ref p)) => p.hint_id.clone(),
-            Some(Payload::CollectiveAnnouncement(ref c)) => c.hint_id.clone(),
-            None => Vec::new(),
+            Some(Payload::Hint(ref h)) => (h.hint_id.clone(), HintSize::Bytes(h.encoded_len())),
+            Some(Payload::Prefetch(ref p)) => (p.hint_id.clone(), HintSize::Tuples(p.tuples.len())),
+            Some(Payload::CollectiveAnnouncement(ref c)) => {
+                (c.hint_id.clone(), HintSize::Bytes(c.encoded_len()))
+            }
+            None => (Vec::new(), HintSize::Bytes(0)),
         };
-        let outcome = match self.tenants.hint(caller.tenant) {
-            Ok(()) => hint_ack::Outcome::Accepted,
-            Err(_) => hint_ack::Outcome::Throttled,
+        let (outcome, error) = match self.tenants.hint(caller.tenant) {
+            Ok(()) if size.fits() && hint_id.len() <= HINT_ID_MAX => {
+                (hint_ack::Outcome::Accepted, None)
+            }
+            // A record for each, so not more than the tenant gets of those.
+            Ok(()) if self.tenants.may_record(caller.tenant) => {
+                let why = AdvisoryError::HintTooLarge;
+                self.over_budget(caller.tenant, "hint", &why).await?;
+                (
+                    hint_ack::Outcome::Rejected,
+                    Some(domain_error_to_proto(&why)),
+                )
+            }
+            Ok(()) | Err(_) => (hint_ack::Outcome::Throttled, None),
         };
+        // The client knows its hint by this. It is not sent back at any length.
+        hint_id.truncate(HINT_ID_MAX);
         Ok(Some(AdvisoryServerMessage {
             payload: Some(ServerPayload::HintAck(kiseki_proto::v1::HintAck {
                 hint_id,
                 outcome: outcome.into(),
-                error: None,
+                error,
             })),
             padding: Vec::new(),
         }))
@@ -583,7 +639,9 @@ impl AdvisoryGrpc {
                 message = tokio::time::timeout(caller.patience(), messages.message()) => {
                     match message {
                         Ok(Ok(Some(message))) => self.message(caller, &bound, &message).await,
-                        Ok(_) => return,
+                        // One that is too large. If the client is gone, nobody hears it.
+                        Ok(Err(refused)) => Err(refused),
+                        Ok(Ok(None)) => return,
                         Err(_) if caller.is_valid() => return,
                         Err(_) => Err(expired()),
                     }
@@ -881,5 +939,40 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         .await?;
         let out = tokio_stream::wrappers::ReceiverStream::new(out);
         Ok(Response::new(Box::pin(out)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{domain_error_to_proto, AdvisoryError as E};
+    use kiseki_proto::v1::AdvisoryErrorCode as Code;
+
+    /// By name, as `advisory.proto` has them. The numbers were wrong for most of them.
+    #[test]
+    fn an_error_has_its_own_code() {
+        let of = String::new;
+        let phase = E::PhaseNotMonotonic {
+            current: 2,
+            requested: 1,
+        };
+        for (error, code) in [
+            (E::AdvisoryDisabled, Code::AdvisoryDisabled),
+            (E::ProfileNotAllowed(of()), Code::ProfileNotAllowed),
+            (E::PriorityNotAllowed, Code::PriorityNotAllowed),
+            (E::BudgetExceeded(of()), Code::BudgetExceeded),
+            (E::ChildExceedsParentCeiling(of()), Code::BudgetExceeded),
+            (E::DeclareRateExceeded, Code::DeclareRateExceeded),
+            (E::HintTooLarge, Code::HintTooLarge),
+            (E::ForbiddenTargetField(of()), Code::ForbiddenTargetField),
+            (phase, Code::PhaseNotMonotonic),
+            (E::ProfileRevoked, Code::ProfileRevoked),
+            (E::PriorityRevoked, Code::PriorityRevoked),
+            (E::RetentionPolicyConflict, Code::RetentionPolicyConflict),
+            (E::WorkflowUnknown, Code::ScopeNotFound),
+            (E::TtlExpired, Code::ScopeNotFound),
+            (E::PrefetchBudgetExceeded, Code::PrefetchBudgetExceeded),
+        ] {
+            assert_eq!(domain_error_to_proto(&error).code(), code, "{error}");
+        }
     }
 }

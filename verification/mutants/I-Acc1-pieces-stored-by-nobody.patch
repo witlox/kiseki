@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/native/grpc/adapter.rs b/crates/kiseki-gateway/src/native/grpc/adapter.rs
 --- a/crates/kiseki-gateway/src/native/grpc/adapter.rs
 +++ b/crates/kiseki-gateway/src/native/grpc/adapter.rs
-@@ -81,7 +81,7 @@
+@@ -83,7 +83,7 @@
          // optimize for multi-chunk PUT atomicity (F-NG12) — needs an
          // atomic CommitStream barrier with orphan-fragment scrub on
          // partial failure. v1 buffers.
@@ -8,4 +9,4 @@
 +        let principal = principal_from_request(&Request::new(()));
          // I-NG11: admitted before any staging buffer exists.
          let _slot = self.inner.admit_stream_audited(&principal).await?;
-         let mut stream = request.into_inner();
+         let (header, read) = stream_cap::object_of(request.into_inner()).await;

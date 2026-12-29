@@ -208,8 +208,9 @@ pub unsafe extern "C" fn kiseki_close(handle: *mut KisekiHandle) -> KisekiStatus
 
 /// Read data from a Kiseki object.
 ///
-/// Tries the cache first (L1 then L2). On cache miss, returns `NotFound`
-/// — canonical fetch is not yet wired.
+/// Tries the cache (L1 then L2). What is not there is `NotConnected`: this
+/// library does not talk to a cluster yet, so whether the object exists is
+/// not known.
 ///
 /// # Safety
 ///
@@ -249,16 +250,15 @@ pub unsafe extern "C" fn kiseki_read(
         }
         unsafe { kiseki_ffi_write_u64_out(bytes_read, copy_len as u64) }
     } else {
-        // TODO: fetch from canonical via gateway client.
         let _ = unsafe { kiseki_ffi_write_u64_out(bytes_read, 0) };
-        KisekiStatus::NotFound
+        KisekiStatus::NotConnected
     }
 }
 
 /// Write data to a Kiseki object.
 ///
-/// Write goes to canonical (not yet wired — returns `Ok` as a stub).
-/// Updates metadata cache if the path is already cached.
+/// Always `NotConnected`, with nothing written: this library does not talk
+/// to a cluster yet. It said `Ok` before 2026-12-29 and stored nothing.
 ///
 /// # Safety
 ///
@@ -281,23 +281,16 @@ pub unsafe extern "C" fn kiseki_write(
         return KisekiStatus::InvalidArgument;
     }
 
-    let h = unsafe { &mut *handle };
-    let Ok(path_str) = (unsafe { cstr_to_str(path) }) else {
+    if unsafe { cstr_to_str(path) }.is_err() {
         return KisekiStatus::InvalidArgument;
-    };
-
-    // Invalidate metadata cache for this path — stale after write.
-    if h.cache.get_metadata(path_str).is_some() {
-        h.cache.put_metadata(path_str.to_owned(), Vec::new());
     }
-
-    // TODO: write to canonical via gateway client.
-    unsafe { kiseki_ffi_write_u64_out(bytes_written, data_len) }
+    let _ = unsafe { kiseki_ffi_write_u64_out(bytes_written, 0) };
+    KisekiStatus::NotConnected
 }
 
 /// Get file/object attributes.
 ///
-/// Real stat is not yet wired — returns `Ok` with `size=0`.
+/// Always `NotConnected`, as [`kiseki_write`].
 ///
 /// # Safety
 ///
@@ -316,15 +309,14 @@ pub unsafe extern "C" fn kiseki_stat(
         return KisekiStatus::InvalidArgument;
     }
 
-    // TODO: query metadata service for real file size.
-    unsafe { kiseki_ffi_write_u64_out(size_out, 0) }
+    let _ = unsafe { kiseki_ffi_write_u64_out(size_out, 0) };
+    KisekiStatus::NotConnected
 }
 
 /// Stage a dataset into the local cache.
 ///
-/// Delegates to `StagingManager::record_staged`. The actual chunk
-/// fetching from canonical is not yet wired — this records the intent
-/// so that subsequent reads can be served from cache once chunks arrive.
+/// Always `NotConnected`, as [`kiseki_write`]: no content is fetched, so
+/// nothing is staged.
 ///
 /// # Safety
 ///
@@ -341,16 +333,10 @@ pub unsafe extern "C" fn kiseki_stage(
         return KisekiStatus::InvalidArgument;
     }
 
-    let h = unsafe { &mut *handle };
-    let Ok(path_str) = (unsafe { cstr_to_str(path) }) else {
+    if unsafe { cstr_to_str(path) }.is_err() {
         return KisekiStatus::InvalidArgument;
-    };
-
-    // TODO: fetch chunk list from metadata service and pull chunks
-    // from canonical into cache. For now, record an empty staging entry.
-    h.staging.record_staged(path_str.to_owned(), &[], 0);
-
-    KisekiStatus::Ok
+    }
+    KisekiStatus::NotConnected
 }
 
 /// Release a previously staged dataset from the cache.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/stream_cap.rs
++++ b/crates/kiseki-gateway/src/native/stream_cap.rs
+@@ -34,7 +34,7 @@
+ /// bring.
+ #[allow(clippy::result_large_err)]
+ fn stage(data: &mut Vec<u8>, frame: &[u8]) -> Result<(), Status> {
+-    fits_one_stream(data.len().saturating_add(frame.len()))?;
++    fits_one_stream(frame.len())?;
+     data.extend_from_slice(frame);
+     Ok(())
+ }

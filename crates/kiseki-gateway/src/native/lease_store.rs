@@ -11,6 +11,7 @@ use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::rights::Requester;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The file that a lease is for.
 pub type Leased = (NamespaceId, CompositionId);
@@ -87,6 +88,8 @@ pub struct LeaseStore {
     /// Drain mode: when set to `Some(quiesce_deadline_ms)` future
     /// `acquire()` calls return `Draining` until the deadline passes.
     drain_until_ms: Mutex<Option<u64>>,
+    /// How often a drain began or was cancelled.
+    drain_changes: AtomicU64,
     /// Quiesce window length when drain is initiated. Reported back to
     /// callers so they can decide between waiting or routing elsewhere.
     quiesce_window_ms: u64,
@@ -222,13 +225,25 @@ impl LeaseStore {
         let mut until = self.drain_until_ms.lock();
         if until.is_none() {
             *until = Some(now_ms.saturating_add(self.quiesce_window_ms));
+            self.drain_changes.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     /// Leave drain mode: the drain was cancelled. New leases are admitted
     /// as on any node.
     pub fn end_drain(&self) {
-        *self.drain_until_ms.lock() = None;
+        let mut until = self.drain_until_ms.lock();
+        if until.take().is_some() {
+            self.drain_changes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// How often that changed, and what is left of the window if this node drains.
+    #[must_use]
+    pub fn drain(&self, now_ms: u64) -> (u64, Option<u64>) {
+        let until = self.drain_until_ms.lock();
+        let changes = self.drain_changes.load(Ordering::SeqCst);
+        (changes, until.map(|until| until.saturating_sub(now_ms)))
     }
 }
 

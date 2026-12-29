@@ -17,6 +17,8 @@
 
 use cucumber::{given, then, when};
 use kiseki_proto::v1 as pb;
+use kiseki_proto::v1::native as np;
+use kiseki_proto::v1::native::gateway_data_service_client::GatewayDataServiceClient;
 use kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient;
 use tonic::transport::{Channel, Endpoint};
 
@@ -641,6 +643,48 @@ async fn when_operator_drains(w: &mut KisekiWorld, node_id: u64) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
+}
+
+/// I-NG28. The node ends by itself when its slots have moved, so it is asked at once.
+#[then(
+    regex = r"^node-(\d+) tells the clients of its native API that it drains, on every binding \(I-NG28\)$"
+)]
+async fn then_topology_says_draining(w: &mut KisekiWorld, node_id: u64) {
+    let port = cluster(w).node(node_id).ports.grpc_data;
+    let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).expect("a URI");
+    let mut node = GatewayDataServiceClient::new(endpoint.connect_lazy());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (mut said, mut last) = (None, String::new());
+    while std::time::Instant::now() < deadline {
+        let ask = np::GetTopologyRequest {
+            tenant_id: Some(pb::OrgId {
+                value: uuid::Uuid::from_u128(1).to_string(),
+            }),
+            known_topology_version: 0,
+        };
+        match node.get_topology(ask).await.map(|a| a.into_inner().nodes) {
+            Ok(nodes) if nodes[0].state() == np::NodeState::Draining => {
+                let [it] = &nodes[..] else {
+                    panic!("{nodes:?}")
+                };
+                assert!(!it.bindings.is_empty(), "{it:?}");
+                for binding in &it.bindings {
+                    let drain = binding.drain_state.expect("said of every binding");
+                    assert!(!drain.accepts_new_work, "{it:?}");
+                }
+                return;
+            }
+            Ok(nodes) => said = Some(nodes),
+            // It has ended, and this is what it said last.
+            Err(e) if said.is_some() => {
+                last = e.to_string();
+                break;
+            }
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("node-{node_id} does not say that it drains, but {said:?}; then {last}");
 }
 
 /// I-N3: every shard of the namespace ends with 3 voters, none of them the

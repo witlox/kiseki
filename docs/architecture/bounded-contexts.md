@@ -266,7 +266,7 @@ admin, Flavor, Compliance regime tag, Retention hold, Federation peer.
 | ID | Rule |
 |---|---|
 | I-T1 | No cross-tenant data access. Plaintext lengths, and plaintext equality for opted-in tenants, are declassified (theorem D12) |
-| I-T2 | Tenant resource consumption is bounded by quotas at org and workload level |
+| I-T2 | Tenant resource consumption is bounded by quotas at org and workload level (not built: a quota is refused) |
 | I-T3 | Tenant keys are not accessible to other tenants or to shared processes |
 | I-T4 | The cluster admin cannot access tenant data without tenant-admin approval |
 | I-T4c | Cluster-admin changes to pools holding tenant data are audit-logged to the affected tenant |

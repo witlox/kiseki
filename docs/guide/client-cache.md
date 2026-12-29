@@ -84,10 +84,11 @@ The same holds for the library APIs:
 - **Rust**: `StagingManager::record_staged(path, &chunk_ids, bytes)`,
   `list()`, `release(path)`, `release_all()`. `CacheManager` has no
   staging methods.
-- **Python**: `client.stage(path)` records an entry with no chunks; see
+- **Python**: `client.stage(path)` raises `NotImplementedError`; see
   [Python SDK](python-sdk.md).
-- **C FFI**: `kiseki_stage(handle, path, timeout_secs)` records an empty
-  entry; `kiseki_release(handle, path)`; `kiseki_cache_stats(handle, &stats)`.
+- **C FFI**: `kiseki_stage(handle, path, timeout_secs)` returns
+  `KISEKI_NOT_CONNECTED`, as `kiseki_read`, `kiseki_write` and `kiseki_stat` do:
+  the library does not talk to a cluster yet. `kiseki_release(handle, path)`; `kiseki_cache_stats(handle, &stats)`.
   There is no `kiseki_stage_status`.
 
 ### Configuration

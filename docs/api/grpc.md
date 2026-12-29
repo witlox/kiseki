@@ -96,8 +96,9 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | S3 access keys | `CreateAccessKey`, `ListAccessKeys`, `RevokeAccessKey` |
 
 `SetQuota` and `SetComplianceTags` return `UNIMPLEMENTED` (2026-12-21).
-They used to answer OK and store nothing. Quotas can be set only when an
-organization, project or workload is created. Compliance tags can be set
+They used to answer OK and store nothing. An organization, project or
+workload that is created with a quota is refused the same way since
+2026-12-29, because nothing enforces one. Compliance tags can be set
 only when an organization or project is created. No RPC sets a
 namespace's tags.
 

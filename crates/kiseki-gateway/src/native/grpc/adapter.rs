@@ -24,10 +24,12 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
+use kiseki_audit::operations::Operation;
 use kiseki_proto::v1::native::{self as np, gateway_data_service_server::GatewayDataService};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::native::server::ServerImpl;
+use crate::native::stream_cap;
 
 use super::principal::principal_from_request;
 
@@ -84,63 +86,17 @@ impl GatewayDataService for GrpcAdapter {
         let principal = principal_from_request(&request);
         // I-NG11: admitted before any staging buffer exists.
         let _slot = self.inner.admit_stream_audited(&principal).await?;
-        let mut stream = request.into_inner();
-        let mut header: Option<np::PutObjectRequest> = None;
-        let mut data: Vec<u8> = Vec::new();
-        let mut committed = false;
-        let mut stream_state: u8 = 0; // 0 = Uninit, 1 = Active, 2 = Committed, 3 = AbortedError
-        while let Some(chunk) = stream.message().await? {
-            let Some(kind) = chunk.kind else {
-                return Err(Status::invalid_argument("PutObjectChunk.kind required"));
-            };
-            match kind {
-                np::put_object_chunk::Kind::First(h) => {
-                    let next = kiseki_proto::native_gateway_kernel::stream_frame_transition(
-                        stream_state,
-                        0,
-                    );
-                    if next == 3 {
-                        return Err(Status::invalid_argument(
-                            "First sent more than once on PutObjectStream",
-                        ));
-                    }
-                    stream_state = next;
-                    header = Some(h);
-                }
-                np::put_object_chunk::Kind::Data(b) => {
-                    let next = kiseki_proto::native_gateway_kernel::stream_frame_transition(
-                        stream_state,
-                        1,
-                    );
-                    if next == 3 {
-                        return Err(Status::invalid_argument(
-                            "Data before First on PutObjectStream",
-                        ));
-                    }
-                    stream_state = next;
-                    data.extend_from_slice(&b);
-                }
-                np::put_object_chunk::Kind::Commit(_) => {
-                    let next = kiseki_proto::native_gateway_kernel::stream_frame_transition(
-                        stream_state,
-                        2,
-                    );
-                    if next == 3 {
-                        return Err(Status::invalid_argument(
-                            "Commit before First on PutObjectStream",
-                        ));
-                    }
-                    let _ = next;
-                    committed = true;
-                    break;
-                }
+        let (header, read) = stream_cap::object_of(request.into_inner()).await;
+        let data = match read {
+            Ok(data) => data,
+            Err(why) => {
+                let control = header.and_then(|h| h.control);
+                let refused =
+                    self.inner
+                        .stream_refused(&principal, &control, Operation::Write, why);
+                return Err(refused.await);
             }
-        }
-        if !committed {
-            return Err(Status::aborted(
-                "PutObjectStream ended without explicit Commit",
-            ));
-        }
+        };
         let mut req =
             header.ok_or_else(|| Status::invalid_argument("PutObjectStream missing First"))?;
         req.data = data;
@@ -260,30 +216,17 @@ impl GatewayDataService for GrpcAdapter {
         let principal = principal_from_request(&request);
         // I-NG11: admitted before any staging buffer exists.
         let _slot = self.inner.admit_stream_audited(&principal).await?;
-        let mut stream = request.into_inner();
-        let mut header: Option<np::PutPartHeader> = None;
-        let mut data: Vec<u8> = Vec::new();
-        while let Some(chunk) = stream.message().await? {
-            let Some(kind) = chunk.kind else {
-                return Err(Status::invalid_argument("PutPartChunk.kind required"));
-            };
-            match kind {
-                np::put_part_chunk::Kind::Header(h) => {
-                    if header.is_some() {
-                        return Err(Status::invalid_argument(
-                            "Header sent more than once on PutPart",
-                        ));
-                    }
-                    header = Some(h);
-                }
-                np::put_part_chunk::Kind::Data(b) => {
-                    if header.is_none() {
-                        return Err(Status::invalid_argument("Data before Header"));
-                    }
-                    data.extend_from_slice(&b);
-                }
+        let (header, read) = stream_cap::part_of(request.into_inner()).await;
+        let data = match read {
+            Ok(data) => data,
+            Err(why) => {
+                let control = header.and_then(|h| h.control);
+                let refused =
+                    self.inner
+                        .stream_refused(&principal, &control, Operation::UploadPart, why);
+                return Err(refused.await);
             }
-        }
+        };
         let h = header.ok_or_else(|| Status::invalid_argument("PutPart missing Header"))?;
         self.inner
             .put_part_buffered(&principal, h, data)

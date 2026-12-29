@@ -991,7 +991,8 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And every shard of the namespace has 3 voters and the other nodes as learners
     When 30 distinct 64KB objects are written via S3 to node-1
     And the operator drains node-2
-    Then node-2 holds no slot in any shard of the namespace, which keep 3 voters each, seen from node-1
+    Then node-2 tells the clients of its native API that it drains, on every binding (I-NG28)
+    And node-2 holds no slot in any shard of the namespace, which keep 3 voters each, seen from node-1
     And each object reads back identically from node-3
     And node-1's admin HTTP API reports node-2 Evicted
     And node-2's server process exits on its own

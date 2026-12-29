@@ -9,9 +9,7 @@
 //! ```python
 //! import kiseki
 //! client = kiseki.Client(cache_mode="organic", cache_dir="/tmp/kiseki")
-//! client.stage("/training/imagenet")
 //! # ... workload reads via FUSE or native API ...
-//! client.release("/training/imagenet")
 //! stats = client.cache_stats()
 //! client.close()
 //! ```
@@ -72,12 +70,13 @@ impl Client {
     }
 
     /// Stage a dataset into the local cache.
-    fn stage(&mut self, namespace_path: &str) -> PyResult<()> {
-        // Record staging intent. Actual chunk fetching requires
-        // canonical access — deferred to full integration.
-        self.staging
-            .record_staged(namespace_path.to_owned(), &[], 0);
-        Ok(())
+    ///
+    /// Not built: nothing would be fetched, so it does not say that it was.
+    #[allow(clippy::unused_self)] // It is a method in Python.
+    fn stage(&mut self, _namespace_path: &str) -> PyResult<()> {
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "staging fetches nothing yet",
+        ))
     }
 
     /// Check staging status.

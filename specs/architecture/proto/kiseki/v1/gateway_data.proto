@@ -299,7 +299,7 @@ enum LeaseMode {
   LEASE_MODE_UNSPECIFIED = 0;
   // proto3 enum values are sibling-scoped to the package; use a
   // disambiguated name so we can keep `WRITE` for OpenMode.
-  LEASE_MODE_WRITE = 1;          // exclusive write
+  LEASE_MODE_WRITE = 1;          // alone to write; no write looks at leases yet
 }
 
 message AcquireLeaseRequest {
@@ -432,7 +432,7 @@ message PutObjectRequest {
 message PutObjectChunk {
   // First message: request envelope. Subsequent: data chunks.
   oneof kind {
-    PutObjectRequest first = 1;  // header (no `data`)
+    PutObjectRequest first = 1;  // header; refused with `data`
     bytes data = 2;
     PutObjectCommit commit = 3;  // explicit "I'm done; commit"
   }

@@ -420,7 +420,7 @@ impl DeviceBackend for UringFileBackedDevice {
         }
 
         let crc = crc32c(data);
-        let abs_offset = self.superblock.data_offset + extent.offset;
+        let abs_offset = self.superblock.place_of(extent)?;
         #[allow(clippy::cast_possible_truncation)]
         let data_len = data.len() as u32;
 
@@ -442,7 +442,7 @@ impl DeviceBackend for UringFileBackedDevice {
 
     #[tracing::instrument(skip(self), fields(offset = extent.offset, length = extent.length))]
     fn read(&self, extent: &Extent) -> Result<Vec<u8>, BlockError> {
-        let abs_offset = self.superblock.data_offset + extent.offset;
+        let abs_offset = self.superblock.place_of(extent)?;
 
         // One SQE for the whole extent (header + payload + CRC). The
         // initial implementation split this into a 4-byte header

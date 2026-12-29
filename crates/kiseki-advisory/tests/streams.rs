@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kiseki_advisory::budget::BudgetConfig;
-use kiseki_advisory::grpc::{AdvisoryGrpc, Caller, CallerTenant, CallerUntil};
+use kiseki_advisory::grpc::{AdvisoryGrpc, Caller, CallerTenant, CallerUntil, MESSAGE_MAX};
 use kiseki_advisory::stream::{run_advisory_stream_server, Tls};
 use kiseki_advisory::tenants::{Limits, Tenants};
+use kiseki_audit::AuditOps as _;
 use kiseki_common::ids::OrgId;
 use kiseki_proto::v1::advisory_client_message::Payload;
 use kiseki_proto::v1::advisory_server_message::Payload as Answer;
@@ -16,7 +17,8 @@ use kiseki_proto::v1::workflow_advisory_service_client::WorkflowAdvisoryServiceC
 use kiseki_proto::v1::workflow_advisory_service_server::WorkflowAdvisoryServiceServer;
 use kiseki_proto::v1::{
     declare_workflow_response, hint_ack, telemetry_subscription_op::Action, AdvisoryClientMessage,
-    AdvisoryServerMessage, DeclareWorkflowRequest, PrefetchHint, SubscribeTelemetryRequest,
+    AdvisoryErrorCode, AdvisoryServerMessage, CollectiveAnnouncement, CompositionId,
+    DeclareWorkflowRequest, PoolHandle, PrefetchHint, PrefetchTuple, SubscribeTelemetryRequest,
     TelemetryChannel, TelemetrySubscriptionOp, WorkflowCorrelation, WorkflowRef,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -80,6 +82,7 @@ type Client = WorkflowAdvisoryServiceClient<Channel>;
 
 struct There {
     svc: AdvisoryGrpc,
+    audit: Arc<kiseki_audit::store::AuditLog>,
     client: Client,
     stop: tokio::sync::oneshot::Sender<()>,
     server: tokio::task::JoinHandle<()>,
@@ -93,8 +96,12 @@ impl There {
     async fn with(limits: Limits) -> Self {
         let own_use = kiseki_advisory::served::OwnUseSlot::default();
         let _ = own_use.set(Arc::new(NoUse));
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let slot = kiseki_advisory::grpc::AuditSlot::default();
+        assert!(slot.set(Arc::clone(&audit) as _).is_ok());
         let svc = AdvisoryGrpc::new(limits.budget.clone())
             .with_limits(limits)
+            .with_audit_slot(slot)
             .with_own_use(own_use);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
         let listener = listener.expect("bound");
@@ -103,7 +110,9 @@ impl There {
         let (serving, stopping) = (svc.clone(), svc.clone());
         let server = tokio::spawn(async move {
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-            let service = WorkflowAdvisoryServiceServer::with_interceptor(serving, who_asks);
+            let service = WorkflowAdvisoryServiceServer::new(serving);
+            let service = service.max_decoding_message_size(MESSAGE_MAX);
+            let service = tonic::service::interceptor::InterceptedService::new(service, who_asks);
             let shutdown = async move {
                 let _ = stopped.await;
                 stopping.stop();
@@ -115,6 +124,7 @@ impl There {
         let client = Client::connect(format!("http://{addr}")).await;
         Self {
             svc,
+            audit,
             client: client.expect("connected"),
             stop,
             server,
@@ -288,6 +298,96 @@ async fn open_streams_do_not_keep_the_server_from_stopping() {
     assert_eq!(told(open.next().await).0, Code::Unavailable);
     let end = events.message().await.expect_err("goes on");
     assert_eq!(end.code(), Code::Unavailable);
+}
+
+/// I-WA16: a hint that is too large is refused whole, and on record. What the client calls
+/// it does not come back at any length.
+#[tokio::test]
+async fn a_hint_has_a_size() {
+    let mut there = There::new().await;
+    let mine = there.declare(HERE).await;
+    let tuple = PrefetchTuple {
+        composition: Some(CompositionId {
+            value: uuid::Uuid::max().to_string(),
+        }),
+        offset: u64::MAX,
+        length: u64::MAX,
+    };
+    let prefetch = |tuples, id: usize| {
+        Payload::Prefetch(PrefetchHint {
+            hint_id: vec![7; id],
+            tuples: vec![tuple.clone(); tuples],
+        })
+    };
+    // Of these bytes 18 are the id, and 6 are around the pool's name.
+    let announced = |bytes: usize| {
+        Payload::CollectiveAnnouncement(CollectiveAnnouncement {
+            hint_id: vec![7; 16],
+            target_pool: Some(PoolHandle {
+                value: vec![1; bytes - 18 - 6],
+            }),
+            ..Default::default()
+        })
+    };
+    let mut open = there.stream(HERE, None, &mine).await;
+    assert!(open.next().await.expect("served").is_some());
+    let recorded = || {
+        there.audit.query(&kiseki_audit::store::AuditQuery {
+            tenant_id: Some(HERE),
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 100,
+            event_type: Some(kiseki_audit::AuditEventType::AdvisoryBudgetExceeded),
+        })
+    };
+    let mut refused = 0;
+    for (payload, fits) in [
+        (prefetch(4096, 16), true),
+        (prefetch(4097, 16), false),
+        (prefetch(1, 17), false),
+        (announced(4096), true),
+        (announced(4097), false),
+    ] {
+        let mut said = hint(Some(&mine));
+        said.payload = Some(payload);
+        open.say.send(said).await.expect("said");
+        let answers = open.answers.as_mut().expect("open");
+        let answer = answers.message().await.expect("served").expect("an answer");
+        let Some(Answer::HintAck(ack)) = answer.payload else {
+            panic!("no answer to a hint")
+        };
+        assert_eq!(ack.hint_id, vec![7; 16]);
+        let code = ack
+            .error
+            .as_ref()
+            .map(kiseki_proto::v1::AdvisoryError::code);
+        if fits {
+            assert_eq!((ack.outcome(), code), (hint_ack::Outcome::Accepted, None));
+        } else {
+            refused += 1;
+            let too_large = Some(AdvisoryErrorCode::HintTooLarge);
+            assert_eq!(
+                (ack.outcome(), code),
+                (hint_ack::Outcome::Rejected, too_large)
+            );
+        }
+        assert_eq!(recorded().len(), refused);
+    }
+
+    // One that goes on does not fill the audit log.
+    for _ in 0..60 {
+        let mut said = hint(Some(&mine));
+        said.payload = Some(prefetch(1, 17));
+        open.say.send(said).await.expect("said");
+        open.next().await.expect("served").expect("an answer");
+    }
+    let more = recorded().len() - refused;
+    assert!((1..60).contains(&more), "{more} records");
+
+    // It is not even read to its end.
+    let mut said = hint(Some(&mine));
+    said.payload = Some(prefetch(0, MESSAGE_MAX));
+    open.say.send(said).await.expect("said");
+    assert_eq!(told(open.next().await).0, Code::OutOfRange);
 }
 
 // The TCP listener.

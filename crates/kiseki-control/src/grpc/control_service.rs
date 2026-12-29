@@ -421,19 +421,21 @@ fn tag_numbers(tags: &[ComplianceTag]) -> Vec<i32> {
     known.collect()
 }
 
-fn proto_quota(q: Option<&pb::Quota>) -> Quota {
-    q.map_or(
-        Quota {
-            capacity_bytes: 0,
-            iops: 0,
-            metadata_ops_per_sec: 0,
-        },
-        |q| Quota {
-            capacity_bytes: q.capacity_bytes,
-            iops: q.iops,
-            metadata_ops_per_sec: q.metadata_ops_per_sec,
-        },
-    )
+/// None but an empty one: nothing enforces a quota (as `set_quota`), so one that is
+/// taken here would be believed.
+#[allow(clippy::result_large_err)] // As every answer here.
+fn proto_quota(q: Option<&pb::Quota>) -> Result<Quota, Status> {
+    let none = pb::Quota::default();
+    if q.is_some_and(|q| *q != none) {
+        return Err(Status::unimplemented(
+            "quotas are not enforced yet; nothing was created",
+        ));
+    }
+    Ok(Quota {
+        capacity_bytes: 0,
+        iops: 0,
+        metadata_ops_per_sec: 0,
+    })
 }
 
 #[tonic::async_trait]
@@ -452,7 +454,7 @@ impl ControlService for ControlGrpc {
             name: req.name,
             compliance_tags: proto_tags(&req.compliance_tags)?,
             dedup_policy: DedupPolicy::CrossTenant,
-            quota: proto_quota(req.quota.as_ref()),
+            quota: proto_quota(req.quota.as_ref())?,
             compression_enabled: false,
         };
         let action = ControlAuditAction::CreateTenancy {
@@ -514,7 +516,7 @@ impl ControlService for ControlGrpc {
             org_id,
             name: req.name,
             compliance_tags: Vec::new(),
-            quota: proto_quota(req.quota.as_ref()),
+            quota: proto_quota(req.quota.as_ref())?,
         };
         let action = ControlAuditAction::CreateTenancy {
             rpc: "CreateProject",
@@ -561,7 +563,7 @@ impl ControlService for ControlGrpc {
             org_id,
             project_id,
             name: req.name,
-            quota: proto_quota(req.quota.as_ref()),
+            quota: proto_quota(req.quota.as_ref())?,
         };
         let action = ControlAuditAction::CreateTenancy {
             rpc: "CreateWorkload",
@@ -1678,6 +1680,48 @@ mod hold_audit_tests {
             .await
             .expect_err("no role");
         assert_ne!(err.code(), tonic::Code::Unimplemented, "{err:?}");
+    }
+
+    /// I-T2 is not enforced, so nothing is created with a quota that would be believed.
+    #[tokio::test]
+    async fn nothing_is_created_with_a_quota() {
+        let trail = Arc::new(Trail::default());
+        let s = svc(&trail);
+        let quota = |iops| {
+            Some(pb::Quota {
+                iops,
+                ..Default::default()
+            })
+        };
+        let of = pb::CreateOrganizationRequest {
+            quota: quota(1),
+            ..Default::default()
+        };
+        let org = s.create_organization(as_alice(Request::new(of))).await;
+        let of = pb::CreateProjectRequest {
+            quota: quota(1),
+            ..Default::default()
+        };
+        let project = s.create_project(as_alice(Request::new(of))).await;
+        let of = pb::CreateWorkloadRequest {
+            quota: quota(1),
+            ..Default::default()
+        };
+        let workload = s.create_workload(as_alice(Request::new(of))).await;
+        for refused in [org.err(), project.err(), workload.err()] {
+            let refused = refused.expect("taken");
+            assert_eq!(refused.code(), tonic::Code::Unimplemented, "{refused:?}");
+            assert!(refused.message().contains("quota"), "{refused:?}");
+        }
+        assert!(trail.log.lock().unwrap().is_empty());
+
+        let of = pb::CreateOrganizationRequest {
+            name: "none".into(),
+            quota: quota(0),
+            ..Default::default()
+        };
+        let org = s.create_organization(as_alice(Request::new(of))).await;
+        org.expect("an empty quota promises nothing");
     }
 
     #[tokio::test]

@@ -58,7 +58,8 @@ impl ServerImpl {
         self.requester(principal, tenant).await
     }
 
-    /// Native `AcquireLease`: the file for whoever asks alone to write to, for a time.
+    /// Native `AcquireLease`: the file for whoever asks alone to write to, for a time. No
+    /// write looks at leases yet, so it only keeps apart clients that ask for one.
     ///
     /// # Errors
     /// `PermissionDenied` or `NotFound` by the file's rights, as `Write` answers.

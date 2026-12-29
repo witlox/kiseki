@@ -32,7 +32,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::grpc::{Caller, TAKEN};
+use crate::error::AdvisoryError;
+use crate::grpc::{Caller, HintSize, TAKEN};
 use crate::tenants::Tenants;
 use kiseki_common::locks::LockOrWarn;
 
@@ -298,7 +299,12 @@ fn process_hint_json(json_str: &str, tenants: &Tenants, caller: Caller) -> (bool
     }
 
     // Budget check.
+    let size = match val.get("tuples").and_then(serde_json::Value::as_array) {
+        Some(tuples) if hint_type == "prefetch" => HintSize::Tuples(tuples.len()),
+        _ => HintSize::Bytes(json_str.len()),
+    };
     match tenants.hint(caller.tenant) {
+        Ok(()) if !size.fits() => (false, Some(AdvisoryError::HintTooLarge.to_string())),
         Ok(()) => (true, None),
         Err(e) => (false, Some(format!("budget_exceeded: {e}"))),
     }
@@ -361,6 +367,25 @@ mod tests {
         );
         assert!(accepted);
         assert!(reason.is_none());
+    }
+
+    /// I-WA16.
+    #[test]
+    fn a_hint_has_a_size() {
+        let taken =
+            |json: &serde_json::Value| process_hint_json(&json.to_string(), &hints(100), ANYBODY);
+        let tuples = |n| serde_json::json!({"type": "prefetch", "tuples": vec![0; n]});
+        let other = |n| serde_json::json!({"type": "access_pattern", "x": "y".repeat(n)});
+        for (json, fits) in [
+            (tuples(4096), true),
+            (tuples(4097), false),
+            (other(4000), true),
+            (other(4097), false),
+        ] {
+            let (accepted, why) = taken(&json);
+            assert_eq!(accepted, fits, "{why:?}");
+            assert_eq!(why.is_some_and(|w| w.contains("hint_too_large")), !fits);
+        }
     }
 
     #[test]

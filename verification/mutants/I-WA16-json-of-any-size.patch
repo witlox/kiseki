@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -304,7 +304,7 @@
+         _ => HintSize::Bytes(json_str.len()),
+     };
+     match tenants.hint(caller.tenant) {
+-        Ok(()) if !size.fits() => (false, Some(AdvisoryError::HintTooLarge.to_string())),
++        Ok(()) if !size.fits() && false => (false, Some(AdvisoryError::HintTooLarge.to_string())),
+         Ok(()) => (true, None),
+         Err(e) => (false, Some(format!("budget_exceeded: {e}"))),
+     }

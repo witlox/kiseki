@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -640,7 +640,7 @@
+                     match message {
+                         Ok(Ok(Some(message))) => self.message(caller, &bound, &message).await,
+                         // One that is too large. If the client is gone, nobody hears it.
+-                        Ok(Err(refused)) => Err(refused),
++                        Ok(Err(_)) => return,
+                         Ok(Ok(None)) => return,
+                         Err(_) if caller.is_valid() => return,
+                         Err(_) => Err(expired()),

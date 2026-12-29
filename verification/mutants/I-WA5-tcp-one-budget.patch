@@ -1,11 +1,11 @@
 --- a/crates/kiseki-advisory/src/stream.rs
 +++ b/crates/kiseki-advisory/src/stream.rs
-@@ -298,7 +298,7 @@
-     }
- 
-     // Budget check.
+@@ -303,7 +303,7 @@
+         Some(tuples) if hint_type == "prefetch" => HintSize::Tuples(tuples.len()),
+         _ => HintSize::Bytes(json_str.len()),
+     };
 -    match tenants.hint(caller.tenant) {
 +    match tenants.hint(caller.tenant.and(None)) /* MUTANT */ {
+         Ok(()) if !size.fits() => (false, Some(AdvisoryError::HintTooLarge.to_string())),
          Ok(()) => (true, None),
          Err(e) => (false, Some(format!("budget_exceeded: {e}"))),
-     }

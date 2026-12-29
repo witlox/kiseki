@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1415,7 +1415,6 @@
+         let act = Box::pin(async {
+             let who = by.who.clone();
+             moved(data.len() as u64);
+-            fits_one_stream(data.len())?;
+             let upload = self
+                 .open_upload_id(principal, &header.upload_id, &who)
+                 .await?;

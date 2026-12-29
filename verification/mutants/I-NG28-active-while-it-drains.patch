@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/topology_proto.rs
++++ b/crates/kiseki-gateway/src/native/topology_proto.rs
+@@ -47,7 +47,7 @@
+ #[must_use]
+ pub(super) fn as_it_is(mut node: np::NodeInfo, drains_for_ms: Option<u64>) -> np::NodeInfo {
+     if drains_for_ms.is_some() {
+-        node.state = np::NodeState::Draining as i32;
++        
+     }
+     let drain_state = drains_for_ms.map(|left| np::DrainState {
+         quiesce_window_remaining_ms: left,

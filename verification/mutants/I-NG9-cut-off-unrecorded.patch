@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/stream_cap.rs
++++ b/crates/kiseki-gateway/src/native/stream_cap.rs
+@@ -138,7 +138,7 @@
+         };
+         let act = async {
+             let by = self.asks(principal, control, operation).await?;
+-            self.recorded(&by, async { Err(why) }).await
++            { let _ = &by; Err(why) }
+         };
+         let answer: Result<(), Status> = act.await;
+         answer

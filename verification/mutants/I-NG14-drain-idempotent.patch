@@ -1,14 +1,12 @@
-diff --git a/crates/kiseki-gateway/src/native/lease_store.rs b/crates/kiseki-gateway/src/native/lease_store.rs
 --- a/crates/kiseki-gateway/src/native/lease_store.rs
 +++ b/crates/kiseki-gateway/src/native/lease_store.rs
-@@ -279,9 +279,7 @@
+@@ -223,8 +223,8 @@
      /// resetting the deadline each time would postpone it.
      pub fn begin_drain(&self, now_ms: u64) {
          let mut until = self.drain_until_ms.lock();
--        if until.is_none() {
++        *until = Some(now_ms.saturating_add(self.quiesce_window_ms)); /* MUTANT: deadline reset. */
+         if until.is_none() {
 -            *until = Some(now_ms.saturating_add(self.quiesce_window_ms));
--        }
-+        *until = Some(now_ms.saturating_add(self.quiesce_window_ms)); // MUTANT: deadline reset.
+             self.drain_changes.fetch_add(1, Ordering::SeqCst);
+         }
      }
- 
-     /// Leave drain mode: the drain was cancelled. New leases are admitted

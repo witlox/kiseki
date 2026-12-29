@@ -147,3 +147,59 @@ async fn a_held_stream_takes_the_last_slot_until_it_ends() {
         "the slot was not returned: {c:?}"
     );
 }
+
+const MIB: usize = 1 << 20;
+
+/// I-NG9: 64 MiB in one stream, and larger objects in parts. A server that waits for the
+/// end of a stream before it counts keeps what the client sends, however much that is:
+/// neither stream here ever ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_is_refused_at_the_frame_that_goes_past_its_cap() {
+    let refused = |of: Result<(), tonic::Status>| {
+        let status = of.expect_err("a stream without end was taken");
+        assert_eq!(status.code(), tonic::Code::OutOfRange, "{status:?}");
+        assert!(status.message().contains("stream_cap_exceeded"));
+    };
+    let within = std::time::Duration::from_secs(30);
+    let value = uuid::Uuid::from_u128(7).to_string();
+    let control = Some(np::ControlFields {
+        tenant_id: Some(kiseki_proto::v1::OrgId { value }),
+        idempotency_key: vec![1],
+        ..Default::default()
+    });
+
+    let mut client = serve(8).await;
+    let header = np::PutObjectRequest {
+        control: control.clone(),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let kind = Some(np::put_object_chunk::Kind::First(header));
+        tx.send(np::PutObjectChunk { kind }).await.ok();
+        for _ in 0..65 {
+            let kind = Some(np::put_object_chunk::Kind::Data(vec![7; MIB]));
+            tx.send(np::PutObjectChunk { kind }).await.ok();
+        }
+        std::future::pending::<()>().await;
+    });
+    let object = tokio::time::timeout(within, client.put_object_stream(ReceiverStream::new(rx)));
+    refused(object.await.expect("it still waits for more").map(drop));
+
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let header = np::PutPartHeader {
+            control,
+            ..Default::default()
+        };
+        let kind = np::put_part_chunk::Kind::Header(header);
+        tx.send(np::PutPartChunk { kind: Some(kind) }).await.ok();
+        for _ in 0..65 {
+            let kind = Some(np::put_part_chunk::Kind::Data(vec![7; MIB]));
+            tx.send(np::PutPartChunk { kind }).await.ok();
+        }
+        std::future::pending::<()>().await;
+    });
+    let part = tokio::time::timeout(within, client.put_part(ReceiverStream::new(rx)));
+    refused(part.await.expect("it still waits for more").map(drop));
+}

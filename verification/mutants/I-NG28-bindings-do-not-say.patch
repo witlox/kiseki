@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/topology_proto.rs
++++ b/crates/kiseki-gateway/src/native/topology_proto.rs
+@@ -54,7 +54,7 @@
+         accepts_new_work: false,
+     });
+     for binding in &mut node.bindings {
+-        binding.drain_state = drain_state;
++        let _ = (&binding, &drain_state);
+     }
+     let drains = |binding: &np::BindingEndpoint| binding.drain_state.is_some();
+     let consistent = node_bindings_state_consistent(

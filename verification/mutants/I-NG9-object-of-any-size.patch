@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -997,7 +997,6 @@
+                 .await?;
+ 
+             moved(req.data.len() as u64);
+-            fits_one_stream(req.data.len())?;
+             // Nobody could reach it (ADR-059 D1).
+             if req.name.is_empty() {
+                 return Err(Status::invalid_argument("name required"));

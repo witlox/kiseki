@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -426,7 +426,7 @@
+ #[allow(clippy::result_large_err)] // As every answer here.
+ fn proto_quota(q: Option<&pb::Quota>) -> Result<Quota, Status> {
+     let none = pb::Quota::default();
+-    if q.is_some_and(|q| *q != none) {
++    if q.is_some_and(|q| *q != none) && false {
+         return Err(Status::unimplemented(
+             "quotas are not enforced yet; nothing was created",
+         ));

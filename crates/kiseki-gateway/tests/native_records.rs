@@ -23,6 +23,7 @@ use kiseki_common::ids::CompositionId;
 use kiseki_common::rights::{Right, Source, Who};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_gateway::native::grpc::adapter::GrpcAdapter;
 use kiseki_gateway::native::grpc::TonicPrincipal;
 use kiseki_gateway::native::shown::Shown;
 use kiseki_gateway::native::signing_keys::SigningKeys;
@@ -37,7 +38,7 @@ struct There {
     _cluster: Cluster,
     rights: Arc<Kept>,
     records: Records,
-    server: ServerImpl,
+    server: Arc<ServerImpl>,
 }
 
 /// Reads are switched on.
@@ -54,9 +55,142 @@ fn there() -> There {
     There {
         _cluster: cluster,
         rights,
-        server: server.with_recording(Some(records.edge(Surface::Native))),
+        server: Arc::new(server.with_recording(Some(records.edge(Surface::Native)))),
         records,
     }
+}
+
+/// I-NG9, whatever brings the request. That it was refused is on record too.
+#[tokio::test]
+async fn one_request_brings_64_mib_at_most() {
+    let there = there();
+    let put = |bytes| np::PutObjectRequest {
+        control: control(),
+        namespace_id: ns(),
+        name: "large".into(),
+        data: vec![7; bytes],
+    };
+    let part = |bytes| {
+        let header = np::PutPartHeader {
+            control: control(),
+            ..Default::default()
+        };
+        (header, vec![7; bytes])
+    };
+    let write = |bytes| np::WriteRequest {
+        control: control(),
+        namespace_id: ns(),
+        node: root(),
+        data: vec![7; bytes],
+        ..Default::default()
+    };
+    let most = 64 << 20;
+    let taken = there.server.put_object(&by(None), put(most)).await;
+    assert_eq!(there.one(&taken).outcome, Outcome::Done, "{taken:?}");
+    for bytes in [most, most + 1] {
+        let (header, data) = part(bytes);
+        let part = there
+            .server
+            .put_part_buffered(&by(None), header, data)
+            .await;
+        let write = there.server.write(&by(None), write(bytes)).await;
+        // Neither the upload nor the file is there.
+        let (part, write) = (part.unwrap_err(), write.unwrap_err());
+        there.records.take();
+        for refused in [part, write] {
+            let of_size = refused.message().contains("stream_cap_exceeded");
+            assert_eq!(of_size, bytes > most, "{refused:?}");
+        }
+    }
+    let refused = there.server.put_object(&by(None), put(most + 1)).await;
+    let record = there.one(&refused);
+    assert_eq!(refused.unwrap_err().code(), Code::OutOfRange);
+    assert_eq!(
+        (record.operation, record.outcome),
+        (Operation::Write, Outcome::Invalid)
+    );
+
+    // A stream that is cut off.
+    let (by, control) = (by(None), control());
+    let why = Status::out_of_range("stream_cap_exceeded");
+    let refused = there
+        .server
+        .stream_refused(&by, &control, Operation::UploadPart, why);
+    let refused: Result<(), Status> = Err(refused.await);
+    let record = there.one(&refused);
+    assert_eq!(
+        (record.operation, record.outcome),
+        (Operation::UploadPart, Outcome::Invalid)
+    );
+}
+
+/// I-NG9, over the wire. A stream that is refused before its end was a request too, also
+/// if the decoder refuses the frame, and data beside what is counted is not dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_is_refused_leaves_one_record() {
+    use np::gateway_data_service_client::GatewayDataServiceClient;
+    use np::gateway_data_service_server::GatewayDataServiceServer;
+    use np::put_object_chunk::Kind;
+    let there = there();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let adapter = GrpcAdapter::new(Arc::clone(&there.server));
+    let service = GatewayDataServiceServer::new(adapter).max_decoding_message_size(1 << 20);
+    let arriving = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let server = tonic::transport::Server::builder().add_service(service);
+    tokio::spawn(server.serve_with_incoming(arriving));
+    let mut client = GatewayDataServiceClient::connect(address).await.unwrap();
+
+    let first = |data| {
+        Kind::First(np::PutObjectRequest {
+            control: control(),
+            namespace_id: ns(),
+            name: "f".into(),
+            data,
+        })
+    };
+    let commit = || Kind::Commit(np::PutObjectCommit::default());
+    let table = [
+        (
+            vec![first(vec![1]), Kind::Data(vec![2]), commit()],
+            Code::InvalidArgument,
+        ),
+        (vec![first(vec![]), first(vec![])], Code::InvalidArgument),
+        (
+            vec![first(vec![]), Kind::Data(vec![2; 2 << 20]), commit()],
+            Code::OutOfRange,
+        ),
+    ];
+    for (pieces, code) in table {
+        let pieces = pieces.into_iter();
+        let pieces = pieces.map(|kind| np::PutObjectChunk { kind: Some(kind) });
+        let refused = client.put_object_stream(tokio_stream::iter(pieces.collect::<Vec<_>>()));
+        let refused = refused.await.map(drop);
+        let record = there.one(&refused);
+        let why = refused.unwrap_err();
+        assert_eq!(why.code(), code, "{why:?}");
+        assert_eq!(
+            (record.operation, record.outcome),
+            (Operation::Write, Outcome::Invalid)
+        );
+        if code == Code::OutOfRange {
+            assert!(why.message().contains("stream_cap_exceeded"), "{why:?}");
+        }
+    }
+
+    let header = np::PutPartHeader {
+        control: control(),
+        ..Default::default()
+    };
+    let pieces = [
+        np::put_part_chunk::Kind::Header(header),
+        np::put_part_chunk::Kind::Data(vec![2; 2 << 20]),
+    ];
+    let pieces = pieces.map(|kind| np::PutPartChunk { kind: Some(kind) });
+    let refused = client.put_part(tokio_stream::iter(pieces)).await.map(drop);
+    let record = there.one(&refused);
+    assert_eq!(refused.unwrap_err().code(), Code::OutOfRange);
+    assert_eq!(record.operation, Operation::UploadPart);
 }
 
 /// What is made is hers, so she may change its rights.

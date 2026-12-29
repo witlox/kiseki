@@ -138,3 +138,37 @@ fn kiseki_cache_stats_field_order_via_raw_layout() {
         assert_eq!(v, i, "ABI: field at offset {i} reads back as {i}");
     }
 }
+
+// ===========================================================================
+// What the calls answer
+// ===========================================================================
+
+/// The library does not talk to a cluster. A caller that is told `Ok` for a write believes
+/// that its data is stored, and one that is told size 0 or `NotFound` that there is none.
+#[test]
+fn a_call_that_reaches_no_cluster_says_so() {
+    use kiseki_client::ffi as c;
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("KISEKI_CACHE_DIR", dir.path());
+    let (seed, path) = (c"127.0.0.1:1", c"/bucket/object");
+    let mut handle = std::ptr::null_mut();
+    let (mut buffer, data) = ([0u8; 8], b"content");
+    // SAFETY: the pointers are of live values here, and the lengths are theirs.
+    unsafe {
+        let opened = c::kiseki_open(seed.as_ptr(), &raw mut handle);
+        assert_eq!(opened, KisekiStatus::Ok);
+        for n in [0u64; 3].iter_mut().enumerate() {
+            let (call, count) = n;
+            *count = 99;
+            let answer = match call {
+                0 => c::kiseki_write(handle, path.as_ptr(), data.as_ptr(), 7, count),
+                1 => c::kiseki_stat(handle, path.as_ptr(), count),
+                _ => c::kiseki_read(handle, path.as_ptr(), 0, buffer.as_mut_ptr(), 8, count),
+            };
+            assert_eq!((answer, *count), (KisekiStatus::NotConnected, 0), "{call}");
+        }
+        let staged = c::kiseki_stage(handle, path.as_ptr(), 1);
+        assert_eq!(staged, KisekiStatus::NotConnected);
+        assert_eq!(c::kiseki_close(handle), KisekiStatus::Ok);
+    }
+}

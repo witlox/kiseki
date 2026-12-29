@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -555,7 +555,7 @@
+             None => (Vec::new(), HintSize::Bytes(0)),
+         };
+         let (outcome, error) = match self.tenants.hint(caller.tenant) {
+-            Ok(()) if size.fits() && hint_id.len() <= HINT_ID_MAX => {
++            Ok(()) if size.fits() => {
+                 (hint_ack::Outcome::Accepted, None)
+             }
+             // A record for each, so not more than the tenant gets of those.
