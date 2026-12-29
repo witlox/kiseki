@@ -2237,21 +2237,25 @@ impl RaftShardStore {
         store.is_leader()
     }
 
+    /// What this node's replica of the shard says about small objects. `None` for a shard
+    /// that is not here.
+    pub async fn inline_now(&self, shard_id: ShardId) -> Option<crate::shard::InlineNow> {
+        let store = self.get_shard(shard_id).ok()?;
+        Some(store.inline_now().await)
+    }
+
     /// ADR-030 leader-side recompute helper — Raft-commit a new
     /// `ShardConfig` for `shard_id`, awaiting consensus on the Raft
     /// runtime. Returns `Err` if this node isn't the leader (caller
     /// should have gated by `is_shard_leader` first) or if the commit
     /// fails. The committed config replicates to followers via the
     /// existing apply hook in the state machine.
-    pub fn submit_shard_config(
+    pub async fn submit_shard_config(
         &self,
         shard_id: ShardId,
         config: ShardConfig,
     ) -> Result<(), LogError> {
-        let store = self.get_shard(shard_id)?;
-        self.run_blocking(&store, move |s| {
-            Box::pin(async move { s.set_shard_config(config).await })
-        })?
+        self.get_shard(shard_id)?.set_shard_config(config).await
     }
 
     /// Tell `shard_id` which keys are its own, on its leader. Its log believes
@@ -2679,6 +2683,9 @@ fn read_local_positions(map: &SharedConsumerPositions, shard_id: ShardId) -> Vec
 /// `kiseki_log_prune_member_left_out_total`; both WARN at most once per
 /// [`WATERMARK_SKIP_WARN_INTERVAL`] per shard.
 ///
+/// Whatever the round does, it says which members are far behind
+/// ([`crate::member_behind`]).
+///
 /// The per-member fetches run CONCURRENTLY (one `join_all`, same
 /// per-peer timeout) so a blackholed member costs the round ~one
 /// timeout total instead of one timeout per dead peer in sequence.
@@ -2701,6 +2708,11 @@ async fn advance_hydrator_watermark_round(
         gather_hydrator_positions(shard_id, &members, local_positions, peers, local_node).await;
 
     let now = std::time::Instant::now();
+    let tip = store.current_tip().await.0;
+    let is_due = |last: Option<std::time::Instant>| {
+        last.is_none_or(|t| now.duration_since(t) >= WATERMARK_SKIP_WARN_INTERVAL)
+    };
+    watch.behind.look(&gathered, tip, now);
     let round = watch.judge(
         now,
         &gathered,
@@ -2709,11 +2721,9 @@ async fn advance_hydrator_watermark_round(
             ids: &membership.voters,
             changing: store.voters_changing(),
         },
-        store.current_tip().await.0,
+        tip,
     );
-    let warn = watch
-        .warned
-        .is_none_or(|t| now.duration_since(t) >= WATERMARK_SKIP_WARN_INTERVAL);
+    let warn = is_due(watch.warned);
     let positions = match round {
         Round::Wait(missing) => {
             watermark_round_skipped_counter()
@@ -4140,7 +4150,7 @@ async fn run_supervisor_loop<S, G, A>(
                     shard_id,
                     &leadership_store,
                     &watermark,
-                    last.unwrap_or_else(|| MemberWatch::new(watermark.member_wait)),
+                    last.unwrap_or_else(|| MemberWatch::new(shard_id, watermark.member_wait)),
                 ));
             }
 
@@ -5236,7 +5246,7 @@ mod tests {
             member_wait: None,
         };
         let started = std::time::Instant::now();
-        let round = spawn_watermark_round(s, &store, &ctx, MemberWatch::new(None));
+        let round = spawn_watermark_round(s, &store, &ctx, MemberWatch::new(s, None));
         assert!(
             started.elapsed() < Duration::from_millis(500),
             "starting the round blocked for {:?}",

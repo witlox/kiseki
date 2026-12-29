@@ -1,0 +1,16 @@
+--- a/crates/kiseki-server/src/drain_queue.rs
++++ b/crates/kiseki-server/src/drain_queue.rs
+@@ -68,11 +68,11 @@
+             .map(|(_, shard)| shard)
+             .collect();
+         self.turns.retain(|shard, (then, since)| {
+-            turn.contains(shard)
++            views.contains_key(shard)
+                 && members(&views[shard]) == *then
+                 && now.saturating_duration_since(*since) < STANDS_STILL
+         });
+-        for shard in &turn {
++        for shard in views.keys() {
+             let begins = || (members(&views[shard]), now);
+             self.turns.entry(*shard).or_insert_with(begins);
+         }

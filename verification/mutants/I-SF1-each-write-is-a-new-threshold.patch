@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -138,7 +138,7 @@
+ /// Down to a power of two: the room changes with every write, and each new threshold is an
+ /// entry in the log.
+ fn in_steps(room: u64, floor: u64) -> u64 {
+-    room.checked_ilog2().map_or(0, |log| 1 << log).max(floor)
++    room.max(floor)
+ }
+ 
+ /// What one shard's log has taken in by small objects.

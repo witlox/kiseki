@@ -1245,6 +1245,17 @@ impl OpenRaftLogStore {
         std::mem::take(&mut self.state().await.newly_tombstoned)
     }
 
+    /// The bytes of small objects that this replica has applied since it was opened.
+    pub(crate) async fn inline_now(&self) -> crate::shard::InlineNow {
+        let state = self.state().await;
+        crate::shard::InlineNow {
+            bytes: state
+                .inline_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            threshold: state.config.inline_threshold_bytes,
+        }
+    }
+
     /// Phase 16c step 3: iterate every `cluster_chunk_state` row.
     pub async fn cluster_chunk_state_iter(
         &self,

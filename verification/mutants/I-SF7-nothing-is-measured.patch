@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1143,7 +1143,7 @@
+         }
+         let bytes: usize = batch.iter().map(|(_, payload)| payload.len()).sum();
+         self.inline_bytes
+-            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
++            .fetch_add(0 * bytes as u64, std::sync::atomic::Ordering::Relaxed);
+         let Some(ref store) = self.inline_store else {
+             return;
+         };

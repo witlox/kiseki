@@ -210,19 +210,6 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the cluster operates correctly with the resulting placement
     And the cancellation is recorded in the cluster audit shard
 
-  # @deferred-feature: I-SF4's cap is `migration_within_concurrency_cap`, a
-  # verified kernel with no production caller. The drain orchestrator drives
-  # voter replacements serially, so there is no in-flight count to bound and
-  # no queue to observe. Kept as the contract pin; goes green when ADR-054
-  # lands (phase 21c of specs/implementation/enforcement-parity.md).
-  @library @slow @deferred-feature
-  Scenario: Drain concurrency bounded by I-SF4 cap
-    Given node-1 is Draining with voter slots in 100 shards
-    When the drain orchestrator schedules voter replacements
-    Then no more than `max(1, num_nodes / 10)` replacements are in flight simultaneously
-    And remaining replacements are queued
-    And the drain completes in bounded time without Raft instability
-
   @library @slow
   Scenario: Evicted state is terminal (I-N1)
     Given node-1 is in state Evicted
@@ -716,8 +703,10 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the namespace shard's learner has its hydrator paused
     When a client writes 5 objects to the namespace via its shard leader and the watermark rounds run
     Then no member has pruned the namespace shard past the paused learner's position
+    And the metrics of the shard's leader name the learner as far behind
     When the learner's hydrator is resumed
     Then the learner serves every object by replay, without installing a shard base, and pruning resumes
+    And the metrics of the shard's leader name nobody as far behind any more
 
   # I-L4's exception (owner, 2026-12-24, GH #540): a member that cannot be
   # reached for KISEKI_PRUNE_MEMBER_WAIT_S is not waited for. When it comes
@@ -773,6 +762,23 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the stopped follower starts again
     Then it serves every one of the small objects
     And it says that it lacks none of their bytes
+
+  # I-SF1, I-SF2. The leader reads its own node's limits here; that another
+  # voter's disk counts as much is the unit test
+  # `the_log_has_what_the_disk_of_a_voter_affords`. In every other scenario the limits
+  # are at 100 %.
+  @integration @multi-node @cross-node
+  Scenario: Small objects are not kept in the log if the system disks are full (I-SF2)
+    Given a 3-node kiseki cluster whose system disks are over their hard limit
+    And the leaders say that all shards are at the floor for the reason "hard_limit"
+    When a client writes an object of 4096 bytes and one of 100 bytes
+    Then the bytes of the first are chunks on every node, and those of the second on none
+
+  @integration @multi-node @cross-node
+  Scenario: Small objects are kept in the log if the system disks have room (I-SF1)
+    Given a 3-node kiseki cluster
+    When a client writes an object of 4096 bytes and one of 100 bytes
+    Then the bytes of both are chunks on no node
 
   # Promoted to @integration. Now reproducible: `write_chunk`
   # early-exits on `min_acks` (the slow peer's PutFragment is
@@ -987,11 +993,13 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   @integration @multi-node @cross-node @lemma:I-N3
   Scenario: A drained node's voter slots move to caught-up learners (I-N3, GH #342)
     Given a 7-node kiseki cluster of its own for draining
-    And a 6-shard namespace "drn" with leaders distributed across the cluster
+    And a 14-shard namespace "drn" with leaders distributed across the cluster
     And every shard of the namespace has 3 voters and the other nodes as learners
-    When 30 distinct 64KB objects are written via S3 to node-1
+    When 30 distinct 128KB objects are written via S3 to node-1
+    And somebody looks at the voters of the namespace's shards all the time
     And the operator drains node-2
     Then node-2 tells the clients of its native API that it drains, on every binding (I-NG28)
+    And the shards that lose node-2 as a voter took their turns, one at a time (I-SF4)
     And node-2 holds no slot in any shard of the namespace, which keep 3 voters each, seen from node-1
     And each object reads back identically from node-3
     And node-1's admin HTTP API reports node-2 Evicted

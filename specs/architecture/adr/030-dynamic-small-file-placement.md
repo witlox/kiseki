@@ -168,7 +168,7 @@ else:
 - Threshold can **decrease** dynamically (safe — new files use chunks)
 - Threshold changes are **prospective only** — existing inline data is
   not retroactively migrated
-- Threshold **increase** requires cluster admin decision and may trigger
+- *(Superseded 2026-12-29, see the amendment: it rises by itself.)* Threshold **increase** requires cluster admin decision and may trigger
   background migration of small chunked files back to inline (optional,
   maintenance-mode operation)
 - Threshold is stored in `ShardConfig` and replicated via Raft
@@ -486,6 +486,33 @@ amendment:
 | ID | Statement |
 |---|---|
 | I-SF8 | Production deployments MUST have at least one device assigned to the metadata-pool role. The runtime emits a persistent ERROR-level cluster warning when no such device exists. The warning escalates to write-refusal (inline path drops to floor) when `NodeMetadataCapacity.used_bytes > hard_limit_bytes` on any voter of any shard. |
+
+## Amendment (2026-12-29): the disks decide, as §3 says
+
+**Status of amendment**: Accepted (architect default). **Trigger**: Phase 30 of
+`specs/implementation/enforcement-parity.md`: the proven functions of `I-SF2` had no caller, and `I-SF7`'s rate was
+never measured, so a full system disk changed the threshold only by what its own leader saw.
+
+- **Room.** `small_file_budget` is what is still free below the soft limit, not the soft limit. At the soft limit it is
+  0, so the threshold is at the floor from there on. Between 0 and the soft limit it falls as room and files demand (§3).
+- **Whose disks.** Those of the shard's voters. Every node says in its metrics how full its own is; the leader asks each once a
+  minute (`KISEKI_INLINE_THRESHOLD_RECOMPUTE_S`), also those that joined later. This is the way beside Raft that `I-SF2` asks for. A
+  node that does not answer within 5 s counts as it was for three rounds, and is then left out: it takes no writes either. The leader's log says
+  which node is silent. The others are asked at the port of `KISEKI_METRICS_ADDR` of the asking node, or at `KISEKI_METRICS_PORT` where that differs.
+- **Whose log.** An object goes by the threshold of the shard that its name is in, not by that of the namespace's first shard. Pools (ADR-024's
+  amendment) do not overrule it: an object that an inline pool would take, but that shard's log would not, goes to the next pool.
+- **Steps.** The computed threshold is rounded down to a power of two. The room changes with each write, and each new
+  threshold is an entry in the log.
+- **It rises by itself again.** §3 said that a rise is for an admin to decide. `I-SF1` says that the threshold *is* what the
+  disks afford, and `I-SF7` that it is low "until" the rate falls; the spec wins. What §3 left to an admin beside that, moving small chunks
+  back into the log, is not built.
+- **The rate** is what a shard's log took in as small objects in the last 10 seconds, looked at every second. Over the limit they stay out of the
+  log for 11 s. At the floor the rate falls whatever clients do, so that says nothing about what comes back: if it goes over the limit again
+  within twice that time after they came back, they stay out twice as long, up to 10 minutes. It is decided also where no disk is known.
+- **A shard without a majority** takes no change. Its leader waits for that 30 s, beside the other shards, and tries again.
+- **The alert.** Over the hard limit the leader writes an error to its log, once, and
+  `kiseki_shard_inline_threshold_reason{reason="hard_limit"}` says how many of the shards it leads are affected. The other
+  reasons are `soft_limit`, `floor` (no room for so many files), `log_rate` and `normal`.
 
 ## Spec references
 

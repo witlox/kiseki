@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -362,7 +362,7 @@
+         if reasons.insert(shard, reason) != Some(reason) {
+             tell(shard, reason, threshold);
+         }
+-        (threshold != info.config.inline_threshold_bytes)
++        (threshold < info.config.inline_threshold_bytes)
+             .then(|| self.commit(shard, info.config, threshold))
+     }
+ 

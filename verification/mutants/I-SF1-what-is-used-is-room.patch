@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -47,7 +47,7 @@
+             used: of("used")?,
+             soft_limit: of("soft_limit")?,
+             hard_limit: of("hard_limit")?,
+-            budget: of("small_file_budget")?,
++            budget: of("soft_limit")?,
+         })
+         .filter(Self::is_known)
+     }

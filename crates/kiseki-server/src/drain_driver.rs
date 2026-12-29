@@ -27,6 +27,8 @@
 //! A shard whose voters are every node (the bootstrap shard) has no learner
 //! to promote; step 3 removes the target once the rest hold RF.
 //!
+//! Only so many shards change their voters for a drain at a time: [`DrainQueue`].
+//!
 //! The control plane keeps its voters, but a draining node does not lead it
 //! ([`control_heir`]).
 
@@ -40,6 +42,7 @@ use std::time::Duration;
 use crate::cluster_control::forced::admin::Word;
 use crate::cluster_control::forced::ForcedRemoval;
 use crate::cluster_control::splits::PreparedSplit;
+use crate::drain_queue::DrainQueue;
 use kiseki_common::ids::ShardId;
 use kiseki_control::node_drain_kernel::can_promote_caught_up_learner;
 use kiseki_log::raft::MembershipView;
@@ -335,6 +338,44 @@ impl ForcedRemovals {
     }
 }
 
+fn membership_views(store: &RaftShardStore) -> HashMap<ShardId, MembershipView> {
+    let view = |s| Some((s, store.membership_view(s)?));
+    store.shard_ids().into_iter().filter_map(view).collect()
+}
+
+/// The shards that wait for each other (`I-SF4`). Two admins' word holds for an hour
+/// (ADR-047 R3-13), so what they force waits for nobody.
+fn views_in_line(
+    store: &RaftShardStore,
+    draining: &BTreeSet<u64>,
+    requests: &[ForcedRemoval],
+) -> HashMap<ShardId, MembershipView> {
+    if draining.is_empty() {
+        return HashMap::new();
+    }
+    let mut views = membership_views(store);
+    let asked = |shard: &ShardId, r: &ForcedRemoval| r.request.shards.contains_key(&shard.0);
+    views.retain(|shard, _| !requests.iter().any(|r| asked(shard, r)));
+    views
+}
+
+/// Whether a step changes voters because one of them drains (`I-SF4`). A shard that lost a
+/// member's disk waits for no drain, neither to be rid of that member nor to replace it.
+fn is_queued(
+    step: DrainStep,
+    view: &MembershipView,
+    draining: &BTreeSet<u64>,
+    loss: &Loss,
+) -> bool {
+    match step {
+        DrainStep::Promote(_) => {
+            !view.voters.is_disjoint(draining) && view.voters.len() >= loss.placed
+        }
+        DrainStep::Remove(n) => view.voters.contains(&n) && !loss.lost.contains(&n),
+        DrainStep::Idle | DrainStep::TransferLeader(_) => false,
+    }
+}
+
 /// Run the driver on `store`'s runtime until the process exits.
 ///
 /// The voters of a shard that is to take another one's keys stay until it has
@@ -347,6 +388,7 @@ pub(crate) fn spawn(
     let handle = store.raft_runtime_handle();
     handle.spawn(async move {
         let mut turns: HashMap<ShardId, Turns> = HashMap::new();
+        let mut queue = DrainQueue::default();
         loop {
             tokio::time::sleep(DRAIN_TICK).await;
             let draining = store.draining_nodes();
@@ -356,6 +398,9 @@ pub(crate) fn spawn(
             };
             let shards = store.shard_ids();
             turns.retain(|shard, _| shards.contains(shard));
+            let keep = |shard| voters_to_keep(store.shard_min_acks(shard).unwrap_or(0));
+            let views = views_in_line(&store, &draining, &requests);
+            let turn = queue.next(&views, &draining, keep, std::time::Instant::now());
             for shard in shards {
                 if turns.get(&shard).is_some_and(Turns::forcing) {
                     continue;
@@ -381,6 +426,10 @@ pub(crate) fn spawn(
                 };
                 let loss = first_the_forced(loss, &requests, shard, &view, &draining);
                 let mut step = hold_removal(plan(&view, &draining, &loss, keep), min_acks);
+                let waits = views.contains_key(&shard) && !turn.contains(&shard);
+                if waits && is_queued(step, &view, &draining, &loss) {
+                    continue;
+                }
                 if matches!(step, DrainStep::Promote(_) | DrainStep::Remove(_)) {
                     if let Some(control) = &control {
                         if control.state().merge_into(shard).await.is_some() {
@@ -665,8 +714,7 @@ struct Slots {
 impl Slots {
     /// The views come first: a shard that is recorded in between is unseen.
     async fn read(store: &RaftShardStore, state: &ControlStateMachine) -> Self {
-        let view = |s| Some((s, store.membership_view(s)?));
-        let views: HashMap<_, _> = store.shard_ids().into_iter().filter_map(view).collect();
+        let views = membership_views(store);
         let (made, splits) = state.shards_and_splits().await;
         Self {
             unseen: !made.iter().all(|s| views.contains_key(s)),
@@ -727,8 +775,8 @@ pub(crate) enum EvictorAction {
     /// No shard holds the node and no live chunk is placed on it: evict
     /// it (ADR-035 phase 3, `I-N5`).
     Evict,
-    /// The drain has not completed within the bound: abort it (ADR-035
-    /// 2026-12-13 amendment). Replacements already made stay (I-N7).
+    /// The drain made no progress within the bound: abort it (ADR-035
+    /// 2026-12-13 and 2026-12-29 amendments). Replacements already made stay (I-N7).
     Abort,
     /// Keep waiting.
     Wait,
@@ -760,18 +808,44 @@ fn drain_timeout() -> Duration {
         .map_or(Duration::from_secs(30 * 60), Duration::from_secs)
 }
 
-/// When this node, as the leader of the control plane, first saw each drain.
-type FirstSeen = HashMap<u64, std::time::Instant>;
+/// Since when each drain has made no progress, as the leader of the control plane saw it, and
+/// the least that was left until then, if that could be told yet.
+type StandsSince = HashMap<u64, (std::time::Instant, Option<usize>)>;
 
-/// How long `node` has drained. While two admins are `asked` to force it out, the time
-/// does not run, and begins anew after that (ADR-047 R3-13).
-fn drains_for(first_seen: &mut FirstSeen, node: u64, asked: bool) -> Duration {
+/// For how long nothing more has left `node`, on which `left` shards and chunks are. A drain
+/// that goes on is not given up, however much there is to move. While two admins are `asked`
+/// to force it out, the time does not run, and begins anew after that (ADR-047 R3-13).
+/// While it cannot be told how much is `left`, the time runs on.
+fn stands_for(stands: &mut StandsSince, node: u64, left: Option<usize>, asked: bool) -> Duration {
     let now = std::time::Instant::now();
-    let since = first_seen.entry(node).or_insert(now);
-    if asked {
+    let (since, least) = stands.entry(node).or_insert((now, None));
+    let goes_on = left.is_some_and(|left| least.is_none_or(|least| left < least));
+    if goes_on {
+        *least = left;
+    }
+    if asked || goes_on {
         *since = now;
     }
     since.elapsed()
+}
+
+/// On how many shards and chunks `target` still is. `None`: some shard cannot be read, and to
+/// count without it would hide all that leaves after that.
+fn left_on(target: u64, slots: &Slots, rows_by_shard: &[Option<ChunkRows>]) -> Option<usize> {
+    if slots.unseen {
+        return None;
+    }
+    let has = |v: &&MembershipView| v.voters.contains(&target) || v.learners.contains(&target);
+    let mut left = slots.views.iter().filter(has).count();
+    for rows in rows_by_shard {
+        let on_it = |(_, _, e): &&(
+            _,
+            _,
+            kiseki_log::raft::state_machine::ClusterChunkStateEntry,
+        )| { !e.tombstoned && e.placement.contains(&target) };
+        left += rows.as_ref()?.iter().filter(on_it).count();
+    }
+    Some(left)
 }
 
 /// Run the evictor: on the control-plane leader, propose `SetNodeEvicted`
@@ -785,10 +859,9 @@ pub(crate) fn spawn_evictor(
     let handle = store.raft_runtime_handle();
     let timeout = drain_timeout();
     handle.spawn(async move {
-        // When this leader first saw each drain. Local, not replicated: a
-        // new control leader restarts the clock, which only lengthens the
-        // bound.
-        let mut first_seen = FirstSeen::new();
+        // Local, not replicated: a new control leader restarts the clock,
+        // which only lengthens the bound.
+        let mut stands = StandsSince::new();
         loop {
             tokio::time::sleep(DRAIN_TICK).await;
             let m = {
@@ -796,7 +869,7 @@ pub(crate) fn spawn_evictor(
                 control.raft().metrics().borrow_watched().clone()
             };
             if m.current_leader != Some(m.id) {
-                first_seen.clear();
+                stands.clear();
                 continue;
             }
             let state = control.state();
@@ -824,16 +897,17 @@ pub(crate) fn spawn_evictor(
             let asked: BTreeSet<_> = asked.map(|r| r.request.node).collect();
             let slots = Slots::read(&store, &state).await;
             let draining = state.draining_nodes().await;
-            first_seen.retain(|n, _| draining.contains(&kiseki_common::ids::NodeId(*n)));
+            stands.retain(|n, _| draining.contains(&kiseki_common::ids::NodeId(*n)));
             for node in draining {
                 if evicted.contains(&node) {
                     continue;
                 }
-                let drains_for = drains_for(&mut first_seen, node.0, asked.contains(&node));
                 // D28k (`I-N5`): no slot and no live chunk placement.
                 let rows = chunk_rows_by_shard(&store).await;
+                let left = left_on(node.0, &slots, &rows);
+                let stands_for = stands_for(&mut stands, node.0, left, asked.contains(&node));
                 let done = drain_complete(node.0, &slots, &rows);
-                let action = evictor_action(done, drains_for, timeout);
+                let action = evictor_action(done, stands_for, timeout);
                 let cmd = match action {
                     EvictorAction::Wait => continue,
                     EvictorAction::Evict => {
@@ -843,7 +917,8 @@ pub(crate) fn spawn_evictor(
                         tracing::warn!(
                             node = node.0,
                             timeout_secs = timeout.as_secs(),
-                            "drain not complete within the bound: aborting (ADR-035)"
+                            ?left,
+                            "drain made no progress within the bound: aborting (ADR-035)"
                         );
                         crate::cluster_control::ControlCommand::SetNodeDraining {
                             node_id: node,
@@ -861,7 +936,7 @@ pub(crate) fn spawn_evictor(
                     audit_text![
                         "node ",
                         node,
-                        ": Draining -> Active (drain aborted: not complete within ",
+                        ": Draining -> Active (drain aborted: no progress within ",
                         timeout.as_secs(),
                         "s)"
                     ]
@@ -1018,11 +1093,79 @@ mod tests {
     fn a_drain_waits_for_two_admins() {
         let hour = Duration::from_secs(3600);
         let long_ago = std::time::Instant::now().checked_sub(hour).unwrap();
-        let mut seen = FirstSeen::from([(5, long_ago)]);
-        assert!(drains_for(&mut seen, 5, false) >= hour);
-        assert!(drains_for(&mut seen, 5, true) < Duration::from_secs(60));
-        let after = drains_for(&mut seen, 5, false);
+        let mut stands = StandsSince::from([(5, (long_ago, Some(7)))]);
+        assert!(stands_for(&mut stands, 5, Some(7), false) >= hour);
+        assert!(stands_for(&mut stands, 5, Some(7), true) < Duration::from_secs(60));
+        let after = stands_for(&mut stands, 5, Some(7), false);
         assert!(after < Duration::from_secs(60), "it has its time again");
+    }
+
+    /// `I-SF4` makes shards wait, and a node can have many chunks: to be slow is no reason to
+    /// give up.
+    #[test]
+    fn a_drain_that_goes_on_is_not_given_up() {
+        let hour = Duration::from_secs(3600);
+        let long_ago = std::time::Instant::now().checked_sub(hour).unwrap();
+        let mut stands = StandsSince::from([(5, (long_ago, Some(7)))]);
+        assert!(stands_for(&mut stands, 5, Some(6), false) < Duration::from_secs(60));
+        // What comes and goes again is no progress.
+        stands.insert(5, (long_ago, Some(6)));
+        assert!(stands_for(&mut stands, 5, Some(8), false) >= hour);
+        assert!(stands_for(&mut stands, 5, Some(6), false) >= hour);
+        // One that cannot be told is none either, and hides none that comes after it.
+        assert!(stands_for(&mut stands, 5, None, false) >= hour);
+        assert!(stands_for(&mut stands, 5, Some(5), false) < Duration::from_secs(60));
+        assert!(stands_for(&mut stands, 6, None, false) < Duration::from_secs(60));
+        stands.insert(6, (long_ago, None));
+        assert!(stands_for(&mut stands, 6, Some(9), false) < Duration::from_secs(60));
+    }
+
+    /// A shard that lost a member's disk waits for no drain, and neither does what leaves the
+    /// voters as they are.
+    #[test]
+    fn only_voters_of_a_drain_are_queued() {
+        let all = view(1, &[1, 2, 3], &[4], &[]);
+        let lost = |nodes: &[u64]| Loss {
+            lost: set(nodes),
+            ..Loss::default()
+        };
+        let queued =
+            |step, draining: &[u64], loss: &Loss| is_queued(step, &all, &set(draining), loss);
+        assert!(queued(DrainStep::Promote(4), &[3], &lost(&[])));
+        assert!(queued(DrainStep::Remove(3), &[3], &lost(&[])));
+        assert!(!queued(DrainStep::Remove(3), &[3], &lost(&[3])));
+        assert!(!queued(DrainStep::Remove(4), &[4], &lost(&[])));
+        assert!(!queued(DrainStep::Promote(4), &[], &lost(&[])));
+        assert!(!queued(DrainStep::TransferLeader(2), &[1], &lost(&[])));
+        // The one with the lost disk is out: until it is replaced, one more that fails ends
+        // the majority.
+        let of_three = Loss {
+            placed: 3,
+            ..Loss::default()
+        };
+        let two = view(1, &[1, 2], &[4], &[]);
+        let next = DrainStep::Promote(4);
+        assert!(!is_queued(next, &two, &set(&[2]), &of_three));
+        assert!(is_queued(next, &all, &set(&[2]), &of_three));
+    }
+
+    /// What cannot be read is not nothing.
+    #[test]
+    fn how_much_is_left_is_told_only_if_every_shard_is_read() {
+        let mut slots = Slots {
+            views: vec![
+                view(1, &[1, 2, 3], &[4], &[]),
+                view(1, &[1, 2, 4], &[], &[]),
+            ],
+            splits: Vec::new(),
+            unseen: false,
+        };
+        let rows = || Some(Vec::new());
+        assert_eq!(left_on(3, &slots, &[rows(), rows()]), Some(1));
+        assert_eq!(left_on(4, &slots, &[rows(), rows()]), Some(2));
+        assert_eq!(left_on(3, &slots, &[rows(), None]), None);
+        slots.unseen = true;
+        assert_eq!(left_on(3, &slots, &[rows(), rows()]), None);
     }
 
     /// ADR-047 R3-13: a removal that fails does not keep the next one waiting, and a

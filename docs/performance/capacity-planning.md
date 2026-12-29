@@ -155,13 +155,11 @@ percentages of the metadata device (here, the system partition), set by
 (`crates/kiseki-server/src/config.rs:302-311`). The earlier "70 % of
 total bytes / 50 % metadata" pair does not match either default.
 
-What happens at the hard limit is **not** "stops accepting inline
-writes": when local usage reaches the hard limit, the shard leader forces
-the inline threshold down to the shard's configured inline floor
-(`force_floor`, `crates/kiseki-server/src/runtime.rs:1634`, `:1692-1697`;
-ADR-030 gives the floor default as 128 B). Payloads above the floor then
-go to the chunk path. Whether an ERROR-level cluster warning is also
-emitted was not re-checked.
+From the soft limit on, the inline threshold of every shard that has a
+voter on the node is at its floor (128 B): payloads above it go to the
+chunk path. Above the hard limit the shard's leader also writes an error
+to its log, and `kiseki_shard_inline_threshold_reason{reason="hard_limit"}`
+counts the shard (ADR-030, amendment of 2026-12-29).
 
 For a 256 GB c3 boot disk, ~80 GB of inline + metadata budget at
 ~8.5 KB per file is ~9.4 M files. Under shipped RF = N that is the

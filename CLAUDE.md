@@ -121,8 +121,10 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **156/172** referenced from production (16 orphaned,
-16 allowlisted, 6 wrapper-only, 23 test-only, so 127 are reached, re-measured 2026-12-29, after
+Kernel coverage is **157/172** referenced from production (15 orphaned,
+15 allowlisted, 5 wrapper-only, 19 test-only, so 133 are reached, re-measured 2026-12-29, after
+`migration_within_concurrency_cap` and `is_consumer_stalled` gained their callers `kiseki-server`'s `drain_queue` and `kiseki_log`'s `member_behind`, and before that
+`is_system_disk_hard_breached`, `select_threshold_under_disk_pressure`, `classify_threshold_reason_code` and `is_system_disk_soft_reached` gained their caller `kiseki-server`'s `inline_threshold`, and before that
 `can_remove_device_state` gained its caller `kiseki_chunk`'s `Evacuator`, and before that
 `classify_write_rpc_mode`, `hint_payload_admissible`, `node_bindings_state_consistent` and `extent_end_fits` gained their callers in the native API, the advisory service and the devices, and before that
 `can_shred_with_compliance` gained its caller `kiseki_keymanager::retention::check`, and before that

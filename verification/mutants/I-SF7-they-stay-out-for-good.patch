@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -192,7 +192,7 @@
+         }
+         if mbps > limit {
+             let since = self.out_until.map(|until| now.duration_since(until));
+-            let again = since.is_some_and(|since| since < self.out_for * 2);
++            let again = since.is_some();
+             let twice = if again { self.out_for * 2 } else { SHORTEST };
+             self.out_for = twice.min(LONGEST);
+             self.out_until = Some(now + self.out_for);

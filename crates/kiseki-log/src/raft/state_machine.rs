@@ -401,6 +401,9 @@ pub struct ShardSmInner {
     pub(crate) newly_tombstoned: Vec<(OrgId, ChunkId)>,
     /// The shard's read pins (`I-V4`).
     pub(crate) pins: Pins,
+    /// The bytes of small objects that this replica has applied since it was opened
+    /// (`I-SF7`). Local, not replicated.
+    pub(crate) inline_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl Voters {
@@ -526,6 +529,7 @@ impl ShardSmInner {
             last_about: LastAbout::default(),
             newly_tombstoned: Vec::new(),
             pins: Pins::default(),
+            inline_bytes: std::sync::atomic::AtomicU64::default(),
         }
     }
 
@@ -1137,6 +1141,9 @@ impl ShardSmInner {
         if batch.is_empty() {
             return;
         }
+        let bytes: usize = batch.iter().map(|(_, payload)| payload.len()).sum();
+        self.inline_bytes
+            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
         let Some(ref store) = self.inline_store else {
             return;
         };

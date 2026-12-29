@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/aggregator.rs
++++ b/crates/kiseki-server/src/web/aggregator.rs
+@@ -279,7 +279,7 @@
+ 
+ /// How long a node may take for its whole answer. One whose process hangs still takes
+ /// connections.
+-const ANSWER_WITHIN: Duration = Duration::from_secs(5);
++const ANSWER_WITHIN: Duration = Duration::from_secs(5000);
+ 
+ /// Simple HTTP GET that returns the body as a string.
+ pub(crate) async fn reqwest_get_body(url: &str) -> Option<String> {

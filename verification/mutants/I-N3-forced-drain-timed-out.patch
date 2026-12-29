@@ -1,12 +1,11 @@
 --- a/crates/kiseki-server/src/drain_driver.rs
 +++ b/crates/kiseki-server/src/drain_driver.rs
-@@ -762,9 +762,6 @@
- fn drains_for(first_seen: &mut FirstSeen, node: u64, asked: bool) -> Duration {
-     let now = std::time::Instant::now();
-     let since = first_seen.entry(node).or_insert(now);
--    if asked {
--        *since = now;
--    }
+@@ -823,7 +823,7 @@
+     if goes_on {
+         *least = left;
+     }
+-    if asked || goes_on {
++    if goes_on {
+         *since = now;
+     }
      since.elapsed()
- }
- 

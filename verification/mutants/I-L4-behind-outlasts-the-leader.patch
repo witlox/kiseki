@@ -1,0 +1,13 @@
+--- a/crates/kiseki-log/src/member_behind.rs
++++ b/crates/kiseki-log/src/member_behind.rs
+@@ -112,9 +112,7 @@
+ /// The next leader says how it is from now on.
+ impl Drop for Behind {
+     fn drop(&mut self) {
+-        for member in self.told.keys() {
+-            self.forget(*member);
+-        }
++        self.told.clear();
+     }
+ }
+ 

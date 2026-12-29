@@ -73,6 +73,7 @@ each `ServerMetrics` field.
 | `kiseki_native_stream_cap_rejected_total` | Counter | (none) | Native streaming writes (`PutObjectStream`, `PutPart`) refused at the per-tenant concurrent-stream cap (I-NG11; added 2026-12-20). No tenant label. |
 | `kiseki_storage_device_used_bytes` / `kiseki_storage_device_total_bytes` | Gauge | (none) | This node's chunk-store device pool usage and size. |
 | `kiseki_storage_tier_{fast,bulk,cold}_{used,total}_bytes` | Gauge | (none) | Per-tier usage and size on this node. |
+| `kiseki_shard_inline_threshold_reason` | Gauge | `reason` | Shards that this node leads, by why their inline threshold is what it is: `normal`, `soft_limit`, `hard_limit`, `floor`, `log_rate`. Alert on `hard_limit` above 0 ([capacity](../operations/capacity.md#dynamic-inline-threshold-adr-030)). |
 | `kiseki_pool_device_capacity_bytes` | Gauge | `pool`, `device_id`, `kind=total\|used\|free` | Per-device capacity, refreshed periodically. |
 
 **Registered, not yet populated** — do not alert on these; they read

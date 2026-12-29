@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/member_behind.rs
++++ b/crates/kiseki-log/src/member_behind.rs
+@@ -83,7 +83,7 @@
+             _ => None,
+         });
+         let far: BTreeMap<u64, u64> = far.collect();
+-        for member in self.told.keys().filter(|m| !far.contains_key(m)) {
++        for member in self.told.keys().filter(|m| **m == 0) {
+             self.forget(*member);
+         }
+         for (member, lacks) in &far {

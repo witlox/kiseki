@@ -45,6 +45,8 @@ pub struct ClusterState {
     pub name_index_state: std::collections::HashMap<String, String>,
     /// What the clients of the leader-kill scenario were told (`I-L16`).
     pub once_told: std::collections::BTreeMap<String, crate::steps::once::Known>,
+    /// Who looks at the voters while a node drains (`I-SF4`).
+    pub voter_watch: Option<crate::steps::drain_queue::Watch>,
     /// Owned lock on the cluster, held for the lifetime of the
     /// scenario. cucumber-rs runs scenarios concurrently by default
     /// and our destructive ops (`kill_node`) would interleave

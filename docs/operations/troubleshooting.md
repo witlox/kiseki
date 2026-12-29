@@ -216,9 +216,8 @@ plus `raft/cluster_control/`), so size it per shard with
 
 **Resolution**:
 
-1. I-SF2 specifies that the inline threshold drops to the floor
-   (128 bytes) when the hard limit is exceeded; this page has not
-   verified that the runtime does so.
+1. From the soft limit on, small files over 128 bytes are not stored
+   inline any more (I-SF2), so what still grows is something else.
 2. There is no operator command to trigger Raft log compaction (the
    `kiseki-server compact` form shown in earlier versions of this page
    does not exist).

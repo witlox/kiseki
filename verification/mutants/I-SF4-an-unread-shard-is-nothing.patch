@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -843,7 +843,7 @@
+             _,
+             kiseki_log::raft::state_machine::ClusterChunkStateEntry,
+         )| { !e.tombstoned && e.placement.contains(&target) };
+-        left += rows.as_ref()?.iter().filter(on_it).count();
++        left += rows.iter().flatten().filter(on_it).count();
+     }
+     Some(left)
+ }

@@ -103,19 +103,24 @@ system disk usage approaches the soft limit.
 
 ### Capacity monitoring
 
-Specified behaviour (I-SF1, I-SF2; the two limit variables are read by
-`kiseki-server/src/config.rs`, but this page has not verified the
-runtime path that acts on them). Check usage yourself with
+What a node does (I-SF1, I-SF2). Check usage yourself with
 `kiseki-admin metadata-capacity` and `df`:
 
 | Usage level | Response |
 |-------------|----------|
 | Below `KISEKI_META_SOFT_LIMIT_PCT` (50%) | Normal operation |
-| Above soft limit | Inline threshold reduced |
-| Above `KISEKI_META_HARD_LIMIT_PCT` (75%) | Threshold forced to floor (128 B), alert emitted |
+| At the soft limit | Threshold at the floor (128 B) for every shard that has a voter here |
+| Above `KISEKI_META_HARD_LIMIT_PCT` (75%) | As above, whatever else is computed, and an error in the log of the shard's leader |
 
-Alerts use out-of-band gRPC health reports (not Raft) so that a
-full-disk node can signal without writing Raft entries (I-SF2).
+Each node says in its metrics how full its system disk is, and the leaders
+ask once a minute (`KISEKI_INLINE_THRESHOLD_RECOMPUTE_S`), at the port of
+their own `KISEKI_METRICS_ADDR`. Set `KISEKI_METRICS_PORT` if the other nodes
+use a different one, and let the nodes reach each other's: a leader warns once in its log of
+each node that does not answer, and decides without it. So a node with a
+full disk can say so without writing anything (I-SF2). To be alerted, watch
+`kiseki_shard_inline_threshold_reason{reason="hard_limit"}`: how many shards
+that this node leads are at the floor for that reason. The other reasons are
+`soft_limit`, `floor` (no room for so many files), `log_rate` and `normal`.
 
 ---
 
@@ -131,6 +136,13 @@ raw_threshold = available / max(projected_files, 1)
 shard_threshold = clamp(raw_threshold, INLINE_FLOOR, INLINE_CEILING)
 ```
 
+An object goes by the threshold of the shard that its name is in. Where there
+are pools, it goes into the log only if the pool's own threshold allows it as
+well.
+
+The budget of a node is what is still free below its soft limit. The result
+is rounded down to a power of two.
+
 Where:
 
 | Parameter | Value |
@@ -144,18 +156,20 @@ Where:
 
 - **Decrease**: Automatic and safe. New files use the chunk path.
   Existing inline data is not retroactively migrated (I-L9).
-- **Increase**: Requires cluster admin decision. May trigger optional
-  background migration of small chunked files back to inline.
-- **Emergency**: If any voter reports hard-limit breach, the leader
-  commits a threshold reduction via Raft (2/3 majority; the full-disk
+- **Increase**: Automatic too, when there is room again. Small files that
+  went to chunks in the meantime stay there.
+- **Emergency**: If any voter is over its hard limit, the leader
+  commits the floor via Raft (a majority; the full-disk
   node's vote is not required).
 
 ### Raft throughput guard (I-SF7)
 
 The effective inline threshold is further clamped by a per-shard Raft
 log throughput budget (`KISEKI_RAFT_INLINE_MBPS`, default 10 MB/s).
-If the shard's inline write rate exceeds this budget, the threshold
-temporarily drops to the floor until the rate subsides. This prevents
+If the shard's log took in more than that of small files, on average over the
+last 10 seconds, the threshold drops to the floor for 11 seconds. If the rate
+is over the limit again soon after that, it stays there twice as long, up to
+10 minutes. This prevents
 inline data from starving metadata-only Raft operations during write
 storms.
 
@@ -367,9 +381,9 @@ they become critical:
 ### When to add capacity
 
 - **System disk above 50% (soft limit)**: Plan for capacity expansion.
-  Inline threshold will start decreasing.
-- **System disk above 75% (hard limit)**: Urgent. Inline threshold is
-  at floor. Add nodes or upgrade system disks.
+  Small files are no longer stored inline by the shards that have a voter here.
+- **System disk above 75% (hard limit)**: Urgent. Small files are not what
+  fills it. Add nodes or upgrade system disks.
 - **Pool above Warning threshold**: Monitor growth. Plan for device
   additions.
 - **Pool above Critical threshold**: Writes are being rejected. Add

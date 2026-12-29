@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -122,7 +122,7 @@
+         .any(|d| is_system_disk_hard_breached(d.used, d.hard_limit));
+     let soft = disks
+         .iter()
+-        .any(|d| is_system_disk_soft_reached(d.used, d.soft_limit));
++        .any(|d| !is_system_disk_soft_reached(d.used, d.soft_limit));
+     let by_disk = select_threshold_under_disk_pressure(hard, in_steps(room, floor), floor);
+     let threshold = effective_inline_threshold_under_mbps(mbps, mbps_limit, by_disk, floor);
+     let reason = match classify_threshold_reason_code(hard, soft, by_disk, floor) {

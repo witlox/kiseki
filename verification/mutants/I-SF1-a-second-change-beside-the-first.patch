@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -217,7 +217,7 @@
+     /// Whether the last change of the shard got into its log, or `None` while it is on its way.
+     async fn settled(&mut self, shard: ShardId) -> Option<bool> {
+         if !self.0.get(&shard).is_none_or(Change::is_finished) {
+-            return None;
++            return Some(true);
+         }
+         match self.0.remove(&shard) {
+             Some(change) => Some(change.await.unwrap_or(false)),

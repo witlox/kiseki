@@ -7,8 +7,6 @@ use std::collections::HashMap;
 
 use kiseki_common::ids::SequenceNumber;
 
-use crate::shard_kernel::is_consumer_stalled;
-
 /// Tracks the consumption position of all downstream consumers.
 ///
 /// The GC boundary is `min(all watermarks)`: deltas strictly below it
@@ -63,19 +61,6 @@ impl ConsumerWatermarks {
         self.watermarks.get(consumer).copied()
     }
 
-    /// Check if a specific consumer is stalled (its watermark is far
-    /// behind the others).
-    #[must_use]
-    pub fn is_stalled(&self, consumer: &str, threshold_behind: u64) -> bool {
-        let Some(consumer_pos) = self.watermarks.get(consumer) else {
-            return false;
-        };
-        let Some(max_pos) = self.watermarks.values().max() else {
-            return false;
-        };
-        is_consumer_stalled(consumer_pos.0, max_pos.0, threshold_behind)
-    }
-
     /// Number of registered consumers.
     #[must_use]
     pub fn consumer_count(&self) -> usize {
@@ -118,16 +103,6 @@ mod tests {
         wm.advance("sp-nfs", SequenceNumber(100));
         wm.advance("sp-nfs", SequenceNumber(50)); // should not go back
         assert_eq!(wm.gc_boundary(), Some(SequenceNumber(100)));
-    }
-
-    #[test]
-    fn stalled_consumer_detected() {
-        let mut wm = ConsumerWatermarks::new();
-        wm.advance("sp-fast", SequenceNumber(50000));
-        wm.advance("sp-slow", SequenceNumber(1000));
-
-        assert!(wm.is_stalled("sp-slow", 10000));
-        assert!(!wm.is_stalled("sp-fast", 10000));
     }
 
     // --- log.feature @unit: "Delta GC respects all consumer watermarks" ---
@@ -178,30 +153,5 @@ mod tests {
 
         // No deltas after 999 should be GC'd.
         assert!(SequenceNumber(1000) >= boundary);
-
-        // Verify sp-analytics is identifiable as stalled.
-        assert!(wm.is_stalled("sp-analytics", 10000));
-        // The stalled consumer's identity is known.
-        assert!(!wm.is_stalled("sp-nfs", 10000));
-        assert!(!wm.is_stalled("sp-s3", 10000));
-        assert!(!wm.is_stalled("audit", 10000));
-    }
-
-    #[test]
-    fn stalled_consumer_id_is_identifiable() {
-        let mut wm = ConsumerWatermarks::new();
-        wm.advance("sp-analytics", SequenceNumber(1000));
-        wm.advance("sp-nfs", SequenceNumber(50000));
-
-        // We can identify which consumer is stalled by checking each.
-        let stalled: Vec<String> = wm
-            .as_vec()
-            .iter()
-            .filter(|(name, _)| wm.is_stalled(name, 10000))
-            .map(|(name, _)| name.clone())
-            .collect();
-
-        assert_eq!(stalled.len(), 1);
-        assert_eq!(stalled[0], "sp-analytics");
     }
 }

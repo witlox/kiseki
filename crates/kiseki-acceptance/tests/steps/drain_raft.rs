@@ -189,18 +189,6 @@ async fn given_node1_still_holds(world: &mut KisekiWorld, list: String) {
     given_node_n_voter_slots(world, 1, list).await;
 }
 
-#[given(regex = r#"^node-1 is Draining with voter slots in (\d+) shards$"#)]
-async fn given_node1_draining_n_shards(world: &mut KisekiWorld, n: u64) {
-    let slots: Vec<u64> = (1..=n).collect();
-    let id = ensure_node(world, "node-1", slots);
-    // Need replacement candidates for the queue assertion to be
-    // meaningful.
-    for i in 2..=4u64 {
-        ensure_node(world, &format!("node-{i}"), Vec::new());
-    }
-    world.raft.drain_orch.set_state(id, NodeState::Draining);
-}
-
 #[given(regex = r#"^node-(\d+) is in state Draining$"#)]
 async fn given_node_n_in_draining(world: &mut KisekiWorld, n: u64) {
     // Need RF=3 candidates for any subsequent re-replication step.
@@ -411,29 +399,6 @@ async fn when_run_voter_replacements(world: &mut KisekiWorld) {
     // `Given` has already put the node in `Draining` via `set_state`, and
     // `execute_drain` would call `request_drain` and fail the
     // Draining -> Draining transition.
-    let orch = std::sync::Arc::clone(&world.raft.drain_orch);
-    let res = orch
-        .drive_voter_replacements(
-            target,
-            replacement,
-            "operator",
-            &mut world.raft.drain_adapter,
-        )
-        .await;
-    match res {
-        Ok(()) => world.raft.last_drain_error = None,
-        Err(e) => world.raft.last_drain_error = Some(e.to_string()),
-    }
-}
-
-#[when(regex = r#"^the drain orchestrator schedules voter replacements$"#)]
-async fn when_orch_schedules_replacements(world: &mut KisekiWorld) {
-    // There is no concurrent scheduler to invoke: `drive_voter_replacements`
-    // walks the target's slots serially. Drive it anyway, so the completion
-    // assertions have real work to observe; the in-flight bound itself is
-    // unenforced and its scenario is `@deferred-feature` (ADR-054).
-    let target = node_id(world, "node-1");
-    let replacement = node_id(world, "node-2");
     let orch = std::sync::Arc::clone(&world.raft.drain_orch);
     let res = orch
         .drive_voter_replacements(
@@ -869,99 +834,6 @@ async fn then_cancel_audited(world: &mut KisekiWorld) {
             .iter()
             .any(|e| matches!(e, NodeAuditEvent::DrainCancelled { .. })),
         "expected DrainCancelled in audit"
-    );
-}
-
-#[then(
-    regex = r#"^no more than `max\(1, num_nodes / 10\)` replacements are in flight simultaneously$"#
-)]
-async fn then_concurrency_bound(world: &mut KisekiWorld) {
-    // This step used to compute `bound`, discard it with `let _ = bound`,
-    // and assert `active >= 1` -- true for any non-empty cluster. It cited
-    // `node_lifecycle::tests::concurrency_bound_respected` as its depth
-    // witness; that test does not exist and never has.
-    //
-    // There is nothing honest to assert yet. I-SF4's cap is
-    // `migration_within_concurrency_cap`, a verified kernel with no
-    // production caller, and `drive_voter_replacements` has no concurrency
-    // notion at all -- it drives one slot at a time, so "in flight" is
-    // never more than one and the bound is satisfied vacuously, not
-    // enforced. A real scheduler is ADR-054 (phase 21c of
-    // specs/implementation/enforcement-parity.md).
-    //
-    // Per the `@deferred-feature` contract in tests/acceptance.rs, this
-    // fails against the missing functionality rather than passing
-    // vacuously, so the scenario goes green when 21c wires the cap.
-    let _ = world;
-    panic!(
-        "I-SF4 replacement concurrency cap is not implemented: \
-         migration_within_concurrency_cap has no production caller and the \
-         drain orchestrator drives replacements serially. Blocked on ADR-054 \
-         (enforcement-parity phase 21c)."
-    );
-}
-
-#[then(regex = r#"^remaining replacements are queued$"#)]
-async fn then_remaining_queued(world: &mut KisekiWorld) {
-    // Asserting "the rest are queued" requires a queue. The orchestrator
-    // has none: `drive_voter_replacements` loops to completion, so there is
-    // no mid-drain state in which replacements are pending-but-not-running
-    // for an external observer to see. Blocked on ADR-054 with
-    // `then_concurrency_bound` above; left asserting the closest observable
-    // thing so it is not silently vacuous if the tag comes off early.
-    let snapshot = world.raft.drain_orch.snapshot();
-    let has_pending = snapshot.values().any(|rec| {
-        rec.state == NodeState::Draining
-            && rec
-                .drain_progress
-                .as_ref()
-                .map_or(true, |p| !p.is_complete())
-    });
-    assert!(
-        has_pending,
-        "expected at least one node with queued (pending) replacements"
-    );
-}
-
-#[then(regex = r#"^the drain completes in bounded time without Raft instability$"#)]
-async fn then_drain_bounded_time(world: &mut KisekiWorld) {
-    // The previous body manufactured the outcome it then asserted: it read
-    // each Draining node's remaining slot count, called
-    // `record_voter_replaced` for every one of them with a fabricated
-    // replacement of `NodeId(0xDEAD_BEEF)` -- a node that exists in no
-    // registry -- and then asserted that every node had completed. Its own
-    // comment recorded why: the honest version "failed deterministically on
-    // a fresh snapshot". The assertion was made to pass by having the
-    // assertion do the work, which is the defect, not the fix.
-    //
-    // The When now drives the orchestrator, so completion is observable.
-    let target = node_id(world, "node-1");
-    assert!(
-        world.raft.last_drain_error.is_none(),
-        "drain reported an error: {:?}",
-        world.raft.last_drain_error,
-    );
-    assert!(
-        world.raft.drain_adapter.is_fully_removed(target),
-        "node-1 still holds a voter slot after the drain: {:?}",
-        world.raft.drain_adapter.voters,
-    );
-    assert!(
-        world
-            .raft
-            .drain_adapter
-            .learner_always_precedes_replacement(),
-        "a voter was replaced without first adding a learner: {:?}",
-        world.raft.drain_adapter.calls,
-    );
-    let snapshot = world.raft.drain_orch.snapshot();
-    let all_finished = snapshot.values().all(|rec| {
-        rec.state != NodeState::Draining
-            || rec.drain_progress.as_ref().is_some_and(|p| p.is_complete())
-    });
-    assert!(
-        all_finished,
-        "all draining nodes must have completed or been evicted",
     );
 }
 

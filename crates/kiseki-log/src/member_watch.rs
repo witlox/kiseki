@@ -9,6 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use kiseki_common::ids::ShardId;
+
+use crate::member_behind::Behind;
+
 /// How long a node may answer reads on one confirmation of its position,
 /// whatever staleness a namespace prefers. The gateway caps its bound here.
 pub const READ_CONFIRMATION_MAX: Duration = Duration::from_secs(10);
@@ -81,15 +85,18 @@ pub(crate) struct MemberWatch {
     tips: VecDeque<(Instant, u64)>,
     /// When a waiting round, or a member left out, was last warned about.
     pub warned: Option<Instant>,
+    /// Those that answer and are far behind.
+    pub behind: Behind,
 }
 
 impl MemberWatch {
-    pub fn new(wait: Option<Duration>) -> Self {
+    pub fn new(shard: ShardId, wait: Option<Duration>) -> Self {
         Self {
             wait,
             heard: BTreeMap::new(),
             tips: VecDeque::new(),
             warned: None,
+            behind: Behind::new(shard),
         }
     }
 
@@ -186,7 +193,7 @@ mod tests {
     impl Clock {
         fn new(wait: Option<Duration>) -> Self {
             Self {
-                watch: MemberWatch::new(wait),
+                watch: MemberWatch::new(ShardId(uuid::Uuid::nil()), wait),
                 start: Instant::now(),
                 voters: [1, 2, 3].into(),
                 changing: false,

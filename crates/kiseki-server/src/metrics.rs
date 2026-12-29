@@ -164,6 +164,9 @@ pub struct KisekiMetrics {
     /// The cluster aggregator sums `kind=soft_limit` across all nodes
     /// to derive `cluster_max_files` (see `docs/performance/capacity-planning.md`).
     pub node_metadata_capacity_bytes: IntGaugeVec,
+    /// Of the shards that this node leads, how many have their inline threshold for which
+    /// reason (`I-SF2`, `I-SF7`).
+    pub shard_inline_threshold_reason: IntGaugeVec,
     /// Media type of this node's metadata-role device. Info-gauge:
     /// emits `1` for the detected `kind` label only (one of `nvme` /
     /// `ssd` / `hdd` / `unknown`), zero for the others. Pairs with
@@ -735,6 +738,17 @@ impl KisekiMetrics {
         registry
             .register(Box::new(node_metadata_capacity_bytes.clone()))
             .expect("register");
+        let shard_inline_threshold_reason = IntGaugeVec::new(
+            Opts::new(
+                "kiseki_shard_inline_threshold_reason",
+                "Shards that this node leads, by why their inline threshold is what it is (reason = normal | soft_limit | hard_limit | floor | log_rate)",
+            ),
+            &["reason"],
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(shard_inline_threshold_reason.clone()))
+            .expect("register");
 
         // Info-gauge: emits 1 for the detected media class, 0 for the
         // others. Lets the admin UI render the media-class tag next to
@@ -974,6 +988,7 @@ impl KisekiMetrics {
             storage_meta_bytes,
             storage_small_bytes,
             node_metadata_capacity_bytes,
+            shard_inline_threshold_reason,
             node_metadata_media_type,
             node_shared_disk,
             compactor_backlog_seconds,

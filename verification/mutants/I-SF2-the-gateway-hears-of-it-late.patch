@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -200,7 +200,7 @@
+         let says = self.log.inline_now(shard).await;
+         let gateway = self.gateway.read().as_ref().and_then(Weak::upgrade);
+         if let (Some(says), Some(gateway)) = (says, gateway) {
+-            gateway.set_shard_inline_threshold(shard, says.threshold);
++            let _ = (gateway, says);
+         }
+     }
+ 

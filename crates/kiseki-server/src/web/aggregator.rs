@@ -277,9 +277,18 @@ async fn reqwest_get_ok(url: &str) -> bool {
         .is_some_and(|body| body.contains("OK") || !body.is_empty())
 }
 
+/// How long a node may take for its whole answer. One whose process hangs still takes
+/// connections.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
 /// Simple HTTP GET that returns the body as a string.
-#[allow(clippy::items_after_statements)]
 pub(crate) async fn reqwest_get_body(url: &str) -> Option<String> {
+    let answer = tokio::time::timeout(ANSWER_WITHIN, get_body(url));
+    answer.await.ok().flatten()
+}
+
+#[allow(clippy::items_after_statements)]
+async fn get_body(url: &str) -> Option<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let stream = tokio::time::timeout(

@@ -1102,16 +1102,16 @@ static CLUSTER_4_FAST_WATERMARK: ClusterCell = OnceCell::const_new();
 
 /// Acquire a 4-node cluster with a 500 ms watermark round (I-L4, D4): a
 /// namespace shard there has 3 voters and one learner (ADR-026), so the
-/// round's member set can be seen to include the learner.
+/// round's member set can be seen to include the learner. A member that lacks
+/// more than 3 deltas is reported.
 pub async fn acquire_cluster_4_fast_watermark() -> Result<Arc<Mutex<ClusterHarness>>, String> {
     acquire_cached(&CLUSTER_4_FAST_WATERMARK, "4-node fast watermark", || {
-        ClusterHarness::start_with_env(
-            4,
-            vec![(
-                "KISEKI_WATERMARK_ADVANCE_INTERVAL_MS".to_owned(),
-                "500".to_owned(),
-            )],
-        )
+        let env = [
+            ("KISEKI_WATERMARK_ADVANCE_INTERVAL_MS", "500"),
+            ("KISEKI_MEMBER_BEHIND_DELTAS", "3"),
+        ];
+        let env = env.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        ClusterHarness::start_with_env(4, env.to_vec())
     })
     .await
 }
@@ -1169,6 +1169,27 @@ pub async fn acquire_cluster_3_snapshots() -> Result<Arc<Mutex<ClusterHarness>>,
         let often = ("KISEKI_RAFT_SNAPSHOT_LOGS".to_owned(), "5".to_owned());
         ClusterHarness::start_with_env(NODE_COUNT_3, vec![often])
     })
+    .await
+}
+
+static CLUSTER_3_FULL_SYSTEM_DISKS: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 3-node cluster whose system disks are over their hard limit: that is 1 %, and the
+/// disk of any machine has more than that on it.
+pub async fn acquire_cluster_3_full_system_disks() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(
+        &CLUSTER_3_FULL_SYSTEM_DISKS,
+        "3-node full system disks",
+        || {
+            let limits = [
+                ("KISEKI_META_SOFT_LIMIT_PCT", "1"),
+                ("KISEKI_META_HARD_LIMIT_PCT", "1"),
+                ("KISEKI_INLINE_THRESHOLD_RECOMPUTE_S", "2"),
+            ];
+            let env = limits.map(|(k, v)| (k.to_owned(), v.to_owned()));
+            ClusterHarness::start_with_env(NODE_COUNT_3, env.into())
+        },
+    )
     .await
 }
 
@@ -1472,6 +1493,10 @@ fn spawn_with_env(
         // unset and a token must be configured.
         .env("KISEKI_ADMIN_AUTH_DISABLED", "true")
         .env("KISEKI_CLUSTER_INFO_PUBLIC", "true")
+        // How full the disk of the machine is that runs the tests must not
+        // decide whether small objects are kept inline (I-SF2).
+        .env("KISEKI_META_SOFT_LIMIT_PCT", "100")
+        .env("KISEKI_META_HARD_LIMIT_PCT", "100")
         // GH #115: refresh the capacity/dedup gauges every 2s (default
         // 30s) so the capacity-observability scenario can assert shortly
         // after writing without a long sleep.

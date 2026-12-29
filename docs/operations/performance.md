@@ -222,8 +222,9 @@ metadata tier (NVMe, fjall) or the data tier (block device extents).
 
 ### Tuning the threshold
 
-I-SF1 and I-SF2 specify that the threshold adjusts per shard with
-system disk capacity; this page has not verified that runtime path.
+The threshold follows the room on the system disks of the shard's
+voters by itself (I-SF1, I-SF2); see
+[Capacity](capacity.md#dynamic-inline-threshold-adr-030).
 
 The `inline_threshold_bytes` tuning parameter can be set
 (`kiseki-storage --endpoint http://node1:9100 tuning set inline_threshold_bytes=8192`),

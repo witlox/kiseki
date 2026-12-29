@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -119,7 +119,7 @@
+     let room = compute_shard_inline_threshold(budget, deltas, floor, config.inline_ceiling_bytes);
+     let hard = disks
+         .iter()
+-        .any(|d| is_system_disk_hard_breached(d.used, d.hard_limit));
++        .any(|d| !is_system_disk_hard_breached(d.used, d.hard_limit));
+     let soft = disks
+         .iter()
+         .any(|d| is_system_disk_soft_reached(d.used, d.soft_limit));

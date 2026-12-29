@@ -25,7 +25,7 @@ use nfs_door::*;
 use rustls::pki_types::ServerName;
 use tls_client::{answer, call, certificate, done, of_the_tenant, send, words};
 use tls_client::{AUTH_SYS, NFS, TENANT};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 /// `I-Acc1`: what is asked with a pass is asked by whom it names, by the metadata server and
@@ -242,7 +242,11 @@ async fn a_certificate_without_its_key_is_nobodys() {
         let mut client = there.pass_of("alice");
         client.client_auth_cert_resolver = Arc::new(rustls::sign::SingleCertAndKey::from(shown));
         let mut stream = connect(there.nfs, client).await;
-        send(&mut stream, &call(0, NFS, 3, 0, &[])).await;
+        // The server may have hung up before the call is out.
+        let mut message = 0x8000_0028_u32.to_be_bytes().to_vec();
+        message.extend(call(0, NFS, 3, 0, &[]));
+        let sent = stream.write_all(&message).await;
+        assert!(sent.is_ok() || want.is_none(), "{sent:?}");
         assert_eq!(answer(&mut stream).await.is_some(), want.is_some());
     }
 }
