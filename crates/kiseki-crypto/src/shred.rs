@@ -49,45 +49,6 @@ pub fn system_path_intact(envelope: &Envelope) -> bool {
     envelope.system_epoch.0 > 0
 }
 
-/// Whether a compliance tag implies a retention requirement (ADR-010,
-/// "Compliance tag → retention mapping": HIPAA, GDPR, revFADP).
-/// Residency and tenant-defined tags do not.
-#[must_use]
-pub fn tag_implies_retention(tag: &kiseki_common::tenancy::ComplianceTag) -> bool {
-    use kiseki_common::tenancy::ComplianceTag;
-    matches!(
-        tag,
-        ComplianceTag::Hipaa | ComplianceTag::Gdpr | ComplianceTag::RevFadp
-    )
-}
-
-/// ADR-010 §3–4: may this tenant be crypto-shredded?
-///
-/// - an active retention hold: yes (the KEK is destroyed; physical GC
-///   stays blocked by the hold);
-/// - no hold and no retention-implying tag: yes;
-/// - no hold, a retention-implying tag: only with
-///   `force_without_hold_check`, which the caller must audit (§4).
-pub fn check_shred_allowed(
-    compliance_tags: &[kiseki_common::tenancy::ComplianceTag],
-    hold_active: bool,
-    force_without_hold_check: bool,
-) -> Result<(), crate::error::CryptoError> {
-    let retention_implied = compliance_tags.iter().any(tag_implies_retention);
-    if !crate::key_epoch_dedup_kernel::can_shred_with_compliance(
-        retention_implied,
-        hold_active,
-        force_without_hold_check,
-    ) {
-        return Err(crate::error::CryptoError::InvalidEnvelope(
-            "crypto-shred blocked: compliance tags imply retention and no hold is active; \
-             set force_without_hold_check to override (audited)"
-                .into(),
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,41 +88,6 @@ mod tests {
         let result = shred_tenant(shred_kek, &mut [env], false);
         assert_eq!(result.invalidated_count, 1);
         assert!(!result.retention_held);
-    }
-
-    // ADR-010 §3–4 (escalation 2026-12-15-shred-compliance-kernel-inverts-adr-010).
-    #[test]
-    fn retention_tag_with_active_hold_may_shred() {
-        use kiseki_common::tenancy::ComplianceTag;
-        assert!(check_shred_allowed(&[ComplianceTag::Hipaa], true, false).is_ok());
-    }
-
-    #[test]
-    fn retention_tag_without_hold_is_refused() {
-        use kiseki_common::tenancy::ComplianceTag;
-        for tag in [
-            ComplianceTag::Hipaa,
-            ComplianceTag::Gdpr,
-            ComplianceTag::RevFadp,
-        ] {
-            assert!(
-                check_shred_allowed(std::slice::from_ref(&tag), false, false).is_err(),
-                "{tag:?} without a hold must need the override"
-            );
-        }
-    }
-
-    #[test]
-    fn retention_tag_without_hold_shreds_with_override() {
-        use kiseki_common::tenancy::ComplianceTag;
-        assert!(check_shred_allowed(&[ComplianceTag::Hipaa], false, true).is_ok());
-    }
-
-    #[test]
-    fn no_retention_tag_may_shred_without_hold() {
-        use kiseki_common::tenancy::ComplianceTag;
-        assert!(check_shred_allowed(&[], false, false).is_ok());
-        assert!(check_shred_allowed(&[ComplianceTag::SwissResidency], false, false).is_ok());
     }
 
     #[test]

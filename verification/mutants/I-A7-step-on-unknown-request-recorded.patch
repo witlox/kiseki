@@ -1,11 +1,10 @@
-diff --git a/crates/kiseki-keymanager/src/tenant_grpc.rs b/crates/kiseki-keymanager/src/tenant_grpc.rs
 --- a/crates/kiseki-keymanager/src/tenant_grpc.rs
 +++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
-@@ -108,7 +108,7 @@
-         id: u64,
-         response: TenantResponse,
+@@ -213,7 +213,7 @@
+         without_hold_check: bool,
      ) -> Result<(), Status> {
--        if OrgId(self.request_of(id).await?.tenant) != tenant {
+         let request = self.request_of(id).await?;
+-        if OrgId(request.tenant) != tenant {
 +        if false {
              return Err(Status::failed_precondition(format!(
                  "shred request {id} is not for this tenant"

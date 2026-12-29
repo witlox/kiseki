@@ -350,18 +350,28 @@ impl TenantKeyGroup {
         proposer: String,
         at_ms: u64,
         window_ms: u64,
+        without_hold_check: bool,
     ) -> Result<u64, KeyManagerError> {
         not_the_cluster(tenant)?;
-        match self
-            .break_glass(KeyCommand::ProposeTenantShred {
-                tenant: tenant.0,
+        let tenant = tenant.0;
+        let proposal = if without_hold_check {
+            KeyCommand::ProposeTenantShredUnchecked {
+                tenant,
                 reason,
                 proposer,
                 at_ms,
                 window_ms,
-            })
-            .await?
-        {
+            }
+        } else {
+            KeyCommand::ProposeTenantShred {
+                tenant,
+                reason,
+                proposer,
+                at_ms,
+                window_ms,
+            }
+        };
+        match self.break_glass(proposal).await? {
             KeyResponse::ShredProposed(id) => Ok(id),
             other => Err(KeyManagerError::ShredRefused(format!(
                 "unexpected response {other}"

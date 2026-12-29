@@ -122,7 +122,8 @@ an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
 Kernel coverage is **154/172** referenced from production (18 orphaned,
-18 allowlisted, 7 wrapper-only, 26 test-only, re-measured 2026-12-28, after
+18 allowlisted, 7 wrapper-only, 25 test-only, so 122 are reached, re-measured 2026-12-29, after
+`can_shred_with_compliance` gained its caller `kiseki_keymanager::retention::check`, and before that
 the new `pin_keeps_dropped` came with its caller `kiseki_log`'s `pins`, which asks the other pin functions too, and before that
 the three of `audit_retention_kernel` came with their caller `Ledger::may_remove`, and before that
 the four of `rights_kernel` came with their caller `kiseki_common::rights`, which every

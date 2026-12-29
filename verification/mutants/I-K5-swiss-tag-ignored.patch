@@ -1,0 +1,13 @@
+--- a/crates/kiseki-composition/src/namespace.rs
++++ b/crates/kiseki-composition/src/namespace.rs
+@@ -29,8 +29,8 @@
+     #[must_use]
+     pub fn implies_retention(&self) -> bool {
+         match self {
+-            Self::Hipaa | Self::Gdpr | Self::RevFadp => true,
+-            Self::Custom(_) => false,
++            Self::Hipaa | Self::Gdpr => true,
++            Self::RevFadp | Self::Custom(_) => false,
+         }
+     }
+ }

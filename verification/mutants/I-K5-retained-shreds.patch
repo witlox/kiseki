@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/retention.rs b/crates/kiseki-keymanager/src/retention.rs
+index b3ff04fc..2ea15b7c 100644
+--- a/crates/kiseki-keymanager/src/retention.rs
++++ b/crates/kiseki-keymanager/src/retention.rs
+@@ -44,7 +44,7 @@ pub async fn check(who: &dyn Retention, tenant: OrgId, force: bool) -> Result<()
+         Ok(all) => {
+             let kept = all
+                 .iter()
+-                .find(|n| !can_shred_with_compliance(n.retention_implied, n.hold_active, force));
++                .find(|n| can_shred_with_compliance(n.retention_implied, n.hold_active, force));
+             kept.map_or(Ok(()), |n| {
+                 refused(format!(
+                     "{} namespace(s) have to be retained and are under no hold, {} for one",

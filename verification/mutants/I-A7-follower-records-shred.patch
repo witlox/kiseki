@@ -1,8 +1,8 @@
 --- a/crates/kiseki-keymanager/src/tenant_grpc.rs
 +++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
-@@ -76,7 +76,7 @@
+@@ -84,7 +84,7 @@
          T: Send + 'static,
-         Fut: Future<Output = Result<T, KeyManagerError>> + Send + 'static,
+         Fut: Future<Output = Result<T, Status>> + Send + 'static,
      {
 -        if !self.group.is_leader().await {
 +        if false {

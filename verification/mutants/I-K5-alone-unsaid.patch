@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2352,7 +2352,7 @@
+             if self.cluster_nodes.len() <= 1 {
+                 return Ok(pb::TenantRetentionResponse {
+                     namespaces: Vec::new(),
+-                    alone: true,
++                    alone: false,
+                 });
+             }
+             return Err(Status::failed_precondition(

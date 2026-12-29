@@ -444,13 +444,14 @@ pub async fn run(
         .await
         .map_err(|e| KeyserverError::Serve(format!("bind {}: {e}", config.grpc_addr)))?;
     let audit = key_audit(&config);
+    let retention = crate::retention::asks(config.audit.clone());
     let result = Server::builder()
         .add_service(KeyManagerServiceServer::new(
             KeyManagerGrpc::delivering(Arc::clone(&store), Arc::clone(&audit))
                 .with_profile(config.profile.name()),
         ))
         .add_service(TenantKeyStoreServiceServer::new(
-            TenantKeyStoreGrpc::new(Arc::clone(&tenants), audit)
+            TenantKeyStoreGrpc::new(Arc::clone(&tenants), audit, retention)
                 .with_shred_window(config.shred_window),
         ))
         .serve_with_incoming_shutdown(

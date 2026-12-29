@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
+@@ -136,7 +136,7 @@
+                 "crypto-shred by the tenant",
+                 unchecked(force),
+                 " (",
+-                Typed(reason),
++                Typed(""),
+                 ")"
+             ]
+         } else {

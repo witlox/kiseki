@@ -168,7 +168,7 @@ async fn the_clusters_own_key_is_never_destroyed() {
     let refused = |e| matches!(e, KeyManagerError::ShredRefused(_));
     assert!(refused(g.shred(OrgId::CLUSTER).await.unwrap_err()));
     let why = || "a mistake".to_owned();
-    let proposed = g.propose_shred(OrgId::CLUSTER, why(), "CN=eve".into(), 1, 1);
+    let proposed = g.propose_shred(OrgId::CLUSTER, why(), "CN=eve".into(), 1, 1, false);
     assert!(refused(proposed.await.unwrap_err()));
     let still = g.fetch(OrgId::CLUSTER).await.unwrap();
     assert_eq!(still.current_kek(), there.current_kek());

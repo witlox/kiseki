@@ -391,7 +391,10 @@ impl KeyserverFixture {
             Some("tenant-admin"),
             Some(&format!("spiffe://kiseki/tenant/{id}")),
         );
-        self.admin_keys(&["shred", &id, "--yes"], &files).map(drop)
+        // This keyserver has no storage node to ask what has to be retained.
+        let unchecked = ["--without-hold-check", "--reason", "closed"];
+        let args = [&["shred", &id, "--yes"][..], &unchecked].concat();
+        self.admin_keys(&args, &files).map(drop)
     }
 
     /// What `kiseki-admin --json keys <args>` answers, asked with the CA,

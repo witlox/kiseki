@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/retention.rs
++++ b/crates/kiseki-keymanager/src/retention.rs
+@@ -70,7 +70,7 @@
+     if answer.alone && !only {
+         return Err("a storage node runs on its own, and is one of several here".into());
+     }
+-    if !answer.alone && answer.namespaces.is_empty() {
++    if !answer.alone && answer.namespaces.len() > 9 {
+         return Err("the storage cluster has no namespace of this tenant".into());
+     }
+     Ok(answer.namespaces)

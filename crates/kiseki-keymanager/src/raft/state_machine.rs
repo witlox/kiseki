@@ -230,6 +230,7 @@ impl StateMachineInner {
                 KeyResponse::Ok
             }
             KeyCommand::ProposeTenantShred { .. }
+            | KeyCommand::ProposeTenantShredUnchecked { .. }
             | KeyCommand::ApproveTenantShred { .. }
             | KeyCommand::RespondTenantShred { .. }
             | KeyCommand::ExecuteTenantShred { .. } => self.apply_break_glass(cmd),
@@ -243,6 +244,20 @@ impl StateMachineInner {
         }
     }
 
+    /// Record `request` under the next id.
+    fn propose_shred(&mut self, mut request: BreakGlassShred) -> KeyResponse {
+        if self.shredded.contains(&request.tenant) {
+            return KeyResponse::Shredded;
+        }
+        if request.reason.trim().is_empty() {
+            return KeyResponse::ShredRefused("a reason is required".into());
+        }
+        let id = self.shred_requests.keys().next_back().map_or(1, |k| k + 1);
+        request.id = id;
+        self.shred_requests.insert(id, request);
+        KeyResponse::ShredProposed(id)
+    }
+
     /// D26a: the break-glass shred commands.
     fn apply_break_glass(&mut self, cmd: &KeyCommand) -> KeyResponse {
         match cmd {
@@ -252,30 +267,25 @@ impl StateMachineInner {
                 proposer,
                 at_ms,
                 window_ms,
-            } => {
-                if self.shredded.contains(tenant) {
-                    return KeyResponse::Shredded;
-                }
-                if reason.trim().is_empty() {
-                    return KeyResponse::ShredRefused("a reason is required".into());
-                }
-                let id = self.shred_requests.keys().next_back().map_or(1, |k| k + 1);
-                self.shred_requests.insert(
-                    id,
-                    BreakGlassShred {
-                        id,
-                        tenant: *tenant,
-                        reason: reason.clone(),
-                        proposer: proposer.clone(),
-                        proposed_at_ms: *at_ms,
-                        window_ms: *window_ms,
-                        approver: None,
-                        response: None,
-                        executed: false,
-                    },
-                );
-                KeyResponse::ShredProposed(id)
             }
+            | KeyCommand::ProposeTenantShredUnchecked {
+                tenant,
+                reason,
+                proposer,
+                at_ms,
+                window_ms,
+            } => self.propose_shred(BreakGlassShred {
+                id: 0,
+                tenant: *tenant,
+                reason: reason.clone(),
+                proposer: proposer.clone(),
+                proposed_at_ms: *at_ms,
+                window_ms: *window_ms,
+                approver: None,
+                response: None,
+                executed: false,
+                without_hold_check: matches!(cmd, KeyCommand::ProposeTenantShredUnchecked { .. }),
+            }),
             KeyCommand::ApproveTenantShred { id, approver } => {
                 let Some(req) = self.shred_requests.get_mut(id) else {
                     return KeyResponse::ShredRefused(format!("no shred request {id}"));

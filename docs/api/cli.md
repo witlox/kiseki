@@ -165,7 +165,8 @@ certificate each (`--control`, `--ca`, `--cert`, `--key`). See
 ```
 kiseki-admin keys status                  # the system key epochs the node holds
 kiseki-admin keys rotate --reason TEXT    # a new epoch, on the keyserver
-kiseki-admin keys shred <tenant-id> [--yes]   # the tenant's admin; IRREVERSIBLE
+kiseki-admin keys shred <tenant-id> [--yes] [--without-hold-check --reason TEXT]
+                                          # the tenant's admin; IRREVERSIBLE
 ```
 
 `keys rotate` asks the keyserver for a new system key epoch, over mTLS
@@ -187,15 +188,26 @@ and opens data. After a rotation a node follows at its next check
 data unreadable. Only the tenant's own admin may (a certificate with the
 tenant's SAN and `OU=tenant-admin`); a cluster admin uses `keys
 break-glass`. It asks the operator to retype the tenant id unless `--yes`.
+It is refused while data that has to be retained is under no retention hold;
+see [Key Management](../admin/key-management.md#crypto-shred).
+
+```
+kiseki-admin retention-hold set <hold-id> bucket <bucket>|tenant <tenant-id> --reason TEXT
+kiseki-admin retention-hold release <hold-id>
+```
+
+`retention-hold` keeps data on the disks until the hold is released, whatever is
+deleted, as a cluster admin and with the options of `access-key`. It takes a
+bucket's name or the id of its namespace.
 `POST /admin/keys/shred` on a node answers 501.
 
 The break-glass RPCs are reachable through `keys break-glass`, which
 talks to the keyserver over mTLS with the caller's own certificate:
 
 ```
-kiseki-admin keys break-glass propose <tenant-id> --reason TEXT   # cluster admin
-kiseki-admin keys break-glass approve <request-id>                # a second admin
-kiseki-admin keys break-glass respond <request-id> --acknowledge|--object   # the tenant admin
+kiseki-admin keys break-glass propose <tenant-id> --reason TEXT [--without-hold-check]   # cluster admin
+kiseki-admin keys break-glass approve <request-id> [--without-hold-check]                # a second admin
+kiseki-admin keys break-glass respond <request-id> --acknowledge|--object [--without-hold-check]   # the tenant admin
 kiseki-admin keys break-glass execute <request-id> [--yes]        # IRREVERSIBLE
 ```
 

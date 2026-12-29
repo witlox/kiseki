@@ -3,8 +3,7 @@
 //! Every security-relevant operation emits an audit event. Events are
 //! categorized by type and scoped to a tenant (or system-wide).
 
-use crate::audit_text;
-use crate::text::{AuditText, Typed};
+use crate::text::AuditText;
 use kiseki_common::ids::{OrgId, SequenceNumber};
 use kiseki_common::time::DeltaTimestamp;
 use serde::{Deserialize, Serialize};
@@ -165,27 +164,6 @@ pub fn hipaa_retention_hold() -> RetentionHold {
     }
 }
 
-/// Crypto-shred force override audit event.
-#[must_use]
-pub fn crypto_shred_force_override_event(tenant_id: OrgId, reason: &str) -> AuditEvent {
-    AuditEvent {
-        sequence: SequenceNumber(0), // filled by audit store
-        timestamp: DeltaTimestamp {
-            hlc: kiseki_common::time::HybridLogicalClock::zero(kiseki_common::ids::NodeId(0)),
-            wall: kiseki_common::time::WallTime {
-                millis_since_epoch: 0,
-                timezone: String::new(),
-            },
-            quality: kiseki_common::time::ClockQuality::Unsync,
-        }, // filled by audit store
-        event_type: AuditEventType::KeyDestruction,
-        tenant_id: Some(tenant_id),
-        actor: "system".into(),
-        description: audit_text!["crypto-shred force override: ", Typed(reason)],
-        origin_node: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,20 +210,6 @@ mod tests {
         assert_eq!(hold.ttl_years, 6, "HIPAA §164.530(j) requires 6 years");
         assert_eq!(hold.compliance_tag, "HIPAA");
         assert_ne!(hold.name, "");
-    }
-
-    // ---------------------------------------------------------------
-    // Scenario: Crypto-shred with force override — audited
-    // ---------------------------------------------------------------
-    #[test]
-    fn crypto_shred_force_override_audited() {
-        let tenant = OrgId(uuid::Uuid::from_u128(42));
-        let event = crypto_shred_force_override_event(tenant, "emergency data deletion");
-
-        assert_eq!(event.event_type, AuditEventType::KeyDestruction);
-        assert_eq!(event.tenant_id, Some(tenant));
-        assert!(event.description.contains("force override"));
-        assert!(event.description.contains("emergency"));
     }
 
     // ---------------------------------------------------------------

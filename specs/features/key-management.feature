@@ -229,6 +229,28 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     And a cluster admin rotates the system key with kiseki-admin
     Then every node's audit log records the shred in tenant ka-a's trail and the rotation in the system trail, each requested and then applied
 
+  # ADR-010 §3 and §4 (I-K5, I-C2b): the keyserver asks the storage cluster
+  # which of the tenant's namespaces have to be retained and which are under a
+  # hold, and `can_shred_with_compliance` decides. An override is said by all
+  # who agree to the shred, and is on record. Without a node to ask it takes the
+  # override too: `keyserver_binary.rs`.
+  # Mutants: verification/mutants/I-K5-retained-shreds.patch (the function says
+  # yes), I-K5-untagged.patch (the cluster forgets the tag) and
+  # I-K5-break-glass-unasked.patch (the break-glass path does not ask).
+  @integration @multi-node @cross-node
+  Scenario: A tenant with data that has to be retained keeps its keys unless a hold covers the data (I-K5)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a keyserver recording in that cluster's audit log and holding keys for tenant kept-a
+    And tenant kept-a has a namespace with a HIPAA tag
+    Then tenant kept-a's admin cannot shred it, because the namespace is under no hold
+    And a break-glass shred of tenant kept-a that the tenant acknowledges cannot run
+    When a cluster admin sets a retention hold on tenant kept-a's namespace
+    Then tenant kept-a's admin shreds it, and the hold is released again
+    Given a keyserver recording in that cluster's audit log and holding keys for tenant kept-b
+    And tenant kept-b has a namespace with a HIPAA tag
+    When a break-glass shred of tenant kept-b is proposed without the hold check
+    Then it runs once tenant kept-b acknowledges that too, and the tenant's trail says so
+
   # I-K6, on a running node (GH #358). The node checks the keyserver's
   # epochs every second. The running node must take the new epoch without
   # a restart, and still read what it sealed under the old one; a node

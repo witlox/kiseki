@@ -2106,6 +2106,21 @@ impl StorageAdminService for StorageAdminGrpc {
         .await
     }
 
+    async fn tenant_retention(
+        &self,
+        req: Request<pb::TenantRetentionRequest>,
+    ) -> Result<Response<pb::TenantRetentionResponse>, Status> {
+        self.with_obs("StorageAdminService.TenantRetention", || async move {
+            // Without TLS nobody is a keyserver.
+            authorize(peer_leaf(&req).as_deref(), TENANT_RETENTION)?;
+            let tenant = uuid::Uuid::from_slice(&req.get_ref().tenant_id)
+                .map(kiseki_common::ids::OrgId)
+                .map_err(|_| Status::invalid_argument("tenant_id: 16 bytes"))?;
+            self.retained_of(tenant).await.map(Response::new)
+        })
+        .await
+    }
+
     async fn set_shard_maintenance(
         &self,
         req: Request<pb::SetShardMaintenanceRequest>,
@@ -2326,6 +2341,34 @@ impl StorageAdminService for StorageAdminGrpc {
 }
 
 impl StorageAdminGrpc {
+    /// ADR-010 §3: which namespaces of `tenant` have to be retained and which are held.
+    async fn retained_of(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> Result<pb::TenantRetentionResponse, Status> {
+        let Some(control) = self.cluster_control.as_ref() else {
+            // It takes neither tags nor holds. Whether it is meant to be on its own is for
+            // the one who asks to know: with an empty disk and no peers it cannot tell.
+            if self.cluster_nodes.len() <= 1 {
+                return Ok(pb::TenantRetentionResponse {
+                    namespaces: Vec::new(),
+                    alone: true,
+                });
+            }
+            return Err(Status::failed_precondition(
+                "TenantRetention: this node has no control plane",
+            ));
+        };
+        // All that was committed when it was asked, a tag or the release of a hold
+        // included, or no answer.
+        let caught_up = control.catch_up(std::time::Duration::from_secs(5)).await;
+        caught_up.map_err(|e| Status::unavailable(e.to_string()))?;
+        Ok(pb::TenantRetentionResponse {
+            namespaces: control.state().retention_of(tenant).await,
+            alone: false,
+        })
+    }
+
     /// Until W5 wires multi-tenant shard enumeration, the bootstrap
     /// shard belongs to the well-known bootstrap tenant (ID derived
     /// from `u128(1)`). Matches what `runtime::run_main` installs.
@@ -3427,6 +3470,10 @@ pub const FORWARD_AUDIT_EVENT: &str = "ForwardAuditEvent";
 /// The records of operations (ADR-025, 2026-12-28 amendment).
 pub const OPERATION_RECORDS: &str = "OperationRecords";
 
+/// What a keyserver asks before it destroys a tenant's keys (ADR-025,
+/// 2026-12-29 amendment).
+pub const TENANT_RETENTION: &str = "TenantRetention";
+
 /// ADR-025 §"Authorization model" and §H5 (D29f): who may call `rpc`.
 /// Returns the identity to record.
 ///
@@ -3438,6 +3485,15 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
     let leaf = leaf.ok_or_else(|| {
         Status::permission_denied("StorageAdminService: client certificate required")
     })?;
+    if rpc == TENANT_RETENTION {
+        use kiseki_transport::roles::{unique_cluster_role_id, ROLE_KEYSERVER};
+        let id = unique_cluster_role_id(leaf, ROLE_KEYSERVER).ok_or_else(|| {
+            Status::permission_denied(
+                "StorageAdminService: TenantRetention admits keyserver certificates only",
+            )
+        })?;
+        return Ok(format!("keyserver {id}"));
+    }
     // ADR-025, 2026-12-15 amendment: the internal node-to-node RPC admits
     // fabric node certificates only, and no operator role. Before
     // 2026-12-19 this guard admitted admin OUs for it and refused nodes,
@@ -6182,6 +6238,42 @@ mod tests {
         assert_eq!(r.expect_err("err").code(), Code::InvalidArgument);
     }
 
+    /// ADR-010 §3: a node that is on its own says so, and one that cannot confirm how far
+    /// the control plane is says nothing.
+    #[tokio::test]
+    async fn only_a_node_that_knows_says_what_is_retained() {
+        let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7));
+        let of = |cluster_nodes: Vec<u64>, cluster_control| StorageAdminGrpc {
+            cluster_nodes,
+            cluster_control,
+            ..StorageAdminGrpc::for_tests()
+        };
+        let alone = of(vec![1], None).retained_of(tenant).await.unwrap();
+        assert!(alone.alone && alone.namespaces.is_empty());
+        let unwired = of(vec![1, 2, 3], None).retained_of(tenant).await;
+        assert_eq!(unwired.unwrap_err().code(), Code::FailedPrecondition);
+
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        // The two others are away, so there is no leader.
+        let peers = (1..=3).map(|n| (n, format!("127.0.0.1:{n}"))).collect();
+        let cut_off = crate::cluster_control::OpenRaftControlStore::new(
+            1,
+            &peers,
+            None,
+            &listener.registry(),
+            Arc::new(crate::cluster_control::NoopApplyHook),
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("control store");
+        let cut_off = of(vec![1, 2, 3], Some(Arc::new(cut_off)));
+        let said = cut_off.retained_of(tenant).await;
+        assert_eq!(said.unwrap_err().code(), Code::Unavailable);
+    }
+
     /// The split rule through the handler, against a live single-node
     /// control plane: apply refuses a wrong midpoint, and a map change that
     /// was not prepared (I-L17), as `FAILED_PRECONDITION`.
@@ -7348,9 +7440,10 @@ mod tests {
     }
 
     /// ADR-025, 2026-12-22 amendment: a keyserver certificate passes the
-    /// guard for `ForwardAuditEvent` and for no other RPC of the service.
+    /// guard for `ForwardAuditEvent`, since 2026-12-29 for `TenantRetention`,
+    /// and for no other RPC of the service. Nobody else may ask the latter.
     #[test]
-    fn a_keyserver_certificate_may_call_forward_audit_event_only() {
+    fn a_keyserver_certificate_may_record_and_ask_what_is_retained_only() {
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.subject_alt_names = vec![rcgen::SanType::URI(
             rcgen::string::Ia5String::try_from("spiffe://cluster/keyserver/ks-1").unwrap(),
@@ -7360,7 +7453,7 @@ mod tests {
         for rpc in proto_rpcs() {
             assert_eq!(
                 authorize(Some(&ks), &rpc).is_ok(),
-                rpc == FORWARD_AUDIT_EVENT,
+                [FORWARD_AUDIT_EVENT, TENANT_RETENTION].contains(&rpc.as_str()),
                 "{rpc}"
             );
         }
@@ -7681,7 +7774,7 @@ mod tests {
     /// `ListForcedRemovals`, and the internal `MissingVoters` and
     /// `ForcedRemovalHolds` (35).
     #[test]
-    fn proto_declares_exactly_36_rpcs() {
+    fn proto_declares_exactly_37_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7695,8 +7788,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 36,
-            "storage_admin.proto must declare exactly 36 RPCs; found {rpc_count}",
+            rpc_count, 37,
+            "storage_admin.proto must declare exactly 37 RPCs; found {rpc_count}",
         );
     }
 

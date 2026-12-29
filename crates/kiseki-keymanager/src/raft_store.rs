@@ -128,6 +128,21 @@ pub enum KeyCommand {
         /// `production`, `test` or `dev`.
         profile: String,
     },
+    /// As `ProposeTenantShred`, for a shred that is to run whatever has to
+    /// be retained (`force_without_hold_check`, ADR-010 §4). A command of its
+    /// own, because the fields of a command in the log are fixed.
+    ProposeTenantShredUnchecked {
+        /// Tenant id.
+        tenant: uuid::Uuid,
+        /// Mandatory reason.
+        reason: String,
+        /// Proposer's admin identity.
+        proposer: String,
+        /// Leader's clock at proposal, ms since the epoch.
+        at_ms: u64,
+        /// Objection window, fixed at proposal, ms.
+        window_ms: u64,
+    },
 }
 
 // I-K8: Display never prints key material.
@@ -155,6 +170,9 @@ impl std::fmt::Display for KeyCommand {
             }
             Self::ExecuteTenantShred { id, .. } => write!(f, "ExecuteTenantShred({id})"),
             Self::SetGroupProfile { profile } => write!(f, "SetGroupProfile({profile})"),
+            Self::ProposeTenantShredUnchecked {
+                tenant, proposer, ..
+            } => write!(f, "ProposeTenantShredUnchecked({tenant}, by {proposer})"),
         }
     }
 }
@@ -239,6 +257,7 @@ impl StateMachine {
             | KeyCommand::RotateTenantKek { .. }
             | KeyCommand::ShredTenant { .. }
             | KeyCommand::ProposeTenantShred { .. }
+            | KeyCommand::ProposeTenantShredUnchecked { .. }
             | KeyCommand::ApproveTenantShred { .. }
             | KeyCommand::RespondTenantShred { .. }
             | KeyCommand::ExecuteTenantShred { .. }

@@ -21600,3 +21600,25 @@ Order, after the gaps and the wires, smaller and closer to data first: re-sealin
 - The answer is about namespaces: for each one of the tenant, do its tags or its tenant's imply retention, and is there a hold on it or on the tenant. The proven function decides for each, and one that says no stops the shred. A tenant with tags and no namespace has nothing to retain. Until now it was open what a hold on one namespace means for the whole tenant.
 - `force_without_hold_check` in the request overrides, and is in the audit record. Break-glass does not imply it (default of 2026-12-19).
 - D26a-vi's other half, holds that are made automatically from tags (ADR-010 §2), comes after it: until then a tagged tenant needs a hold set by hand, or the flag. That is the safe order.
+
+**The two cluster mutants left over from #667 (2026-12-29).** `I-A8-events-never-age`: killed, at "the audit log has set the time from which its own events grow old". `I-A7-hold-bdd-requested-dropped`: killed, at the step that reads the hold's records on every node. #667 merged at `9a44424e` after its 13 checks and all 468 scenarios (run 52486282695).
+
+**Phase 30, gap 1: built (2026-12-29).** `can_shred_with_compliance` has its caller, `kiseki_keymanager::retention::check`. The running system reaches 122 of the 172 proven functions. No lemma moves: 30 ENFORCED, 22 WIRED.
+- The keyserver asks the storage nodes (`TenantRetention`, admitted for a keyserver's certificate only) before the tenant's own shred and before a break-glass one. ADR-010 and ADR-025 have amendments of this day.
+- *Defaults taken beside the design (the owner may reverse any):* the override needs a reason; for a break-glass shred it is part of the proposal, and who approves or acknowledges names it too; a request can be run for 30 days after its window; `propose` says at once if the shred would be refused; a keyserver that is told of no storage node refuses without the override.
+- *New for operators:* `kiseki-admin retention-hold set|release`. Without it the refusal asked for something that only a gRPC client could do.
+- *Gone:* `check_shred_allowed`, `tag_implies_retention`, `crypto_shred_force_override_event`. Only tests called them.
+- *The scenario* "A tenant with data that has to be retained keeps its keys unless a hold covers the data" runs against three servers and a keyserver. It failed with a keyserver from before the change.
+
+*Adversary (read only, at `ba1a2b3a`): 0 Critical, 1 High, 4 Medium, 8 Low.*
+- **High, fixed:** a storage node with an empty disk and no peers runs on its own and answered "nothing to retain"; the first answer won. It now says that it is alone, which counts only where it is the only node. A cluster that has no namespace of the tenant does not count either.
+- Medium, fixed: an agreed override never ran out; a break-glass refusal was heard only after the window; the mutants named in the feature file were not in the tree; untested parts (nodes that disagree, a node without a leader, the reason on record, old snapshots).
+- Low, fixed: a tenant was told the nodes' addresses; the prompt of `--without-hold-check`; the texts of the ADR; the order of an upgrade.
+- Low, accepted: an approval that does not name the override is refused without a record; a shred that is proposed without a quorum can commit later.
+- Not covered by a scenario: a tag of the tenant instead of the namespace (a unit test has it).
+
+*Mutants, all killed 2026-12-29:* 21 `I-K5-*`, of which `retained-shreds` (the proven function's answer inverted), `untagged` and `break-glass-unasked` by the scenario on a cluster too. Four older ones no longer applied, were made again and killed again: `I-A7-follower-records-shred`, `I-A7-shred-not-audited`, `I-A7-step-on-unknown-request-recorded`, `shred-without-asking-again`.
+
+Owed here: ADR-010 §2, holds that are made from tags.
+
+**Phase 30, gap 2: `can_remove_device_state` (I-D5), what is there (read 2026-12-29).** The device list of a pool (`PoolDevice`) is a list of labels. `AddDevice` and `RemoveDevice` change it, `ListDevices` divides the pool's totals by its length, and in the persistent store nothing connects a label to a disk. The disks are the members of `kiseki_block::DevicePool`, each with a UUID and a place in the store's address space that has to stay. So `RemoveDevice` says "Removed" of a disk that it never looked at, and `EvacuateDevice` registers a progress of 0 that nobody works on. A refusal alone would leave no way to take a disk out: the design (ADR-050 rev 3) has to make a device of these calls a member of that pool, take it out of allocation, move what is on it to the other disks of the node, and only then let it go. ADR-050 asks for a Gate 1 review before it is built.

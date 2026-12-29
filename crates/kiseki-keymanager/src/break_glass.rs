@@ -43,6 +43,9 @@ pub struct BreakGlassShred {
     pub response: Option<TenantResponse>,
     /// Whether the shred ran.
     pub executed: bool,
+    /// It is to run whatever has to be retained (ADR-010 §4).
+    #[serde(default)]
+    pub without_hold_check: bool,
 }
 
 /// Whether a request may run now, and if not, why not.
@@ -65,6 +68,17 @@ pub enum Readiness {
     Objected,
     /// It already ran.
     Executed,
+}
+
+/// So long after its window a request may still be run. What was agreed to is
+/// about the data of its time.
+pub const RUNS_WITHIN_MS: u64 = 30 * 24 * 3600 * 1000;
+
+/// Whether `req` is too old to run at `now_ms`.
+#[must_use]
+pub fn too_old(req: &BreakGlassShred, now_ms: u64) -> bool {
+    let opened = req.proposed_at_ms.saturating_add(req.window_ms);
+    now_ms > opened.saturating_add(RUNS_WITHIN_MS)
 }
 
 /// D26a's rule, the only place it is decided.
@@ -129,6 +143,7 @@ mod tests {
             approver: None,
             response: None,
             executed: false,
+            without_hold_check: false,
         }
     }
 
@@ -184,5 +199,27 @@ mod tests {
             break_glass_shred_ready(&r, u64::MAX - 1),
             Readiness::AwaitingWindow { .. }
         ));
+    }
+
+    #[test]
+    fn a_request_is_too_old_a_month_after_its_window() {
+        let req = req();
+        let opened = req.proposed_at_ms + req.window_ms;
+        assert!(!too_old(&req, opened + RUNS_WITHIN_MS));
+        assert!(too_old(&req, opened + RUNS_WITHIN_MS + 1));
+    }
+
+    #[test]
+    fn a_request_from_before_the_override_existed_has_none() {
+        let mut old = serde_json::to_value(BreakGlassShred {
+            without_hold_check: true,
+            ..req()
+        })
+        .unwrap();
+        let kept: BreakGlassShred = serde_json::from_value(old.clone()).unwrap();
+        assert!(kept.without_hold_check, "a snapshot keeps it");
+        old.as_object_mut().unwrap().remove("without_hold_check");
+        let read: BreakGlassShred = serde_json::from_value(old).unwrap();
+        assert!(!read.without_hold_check);
     }
 }

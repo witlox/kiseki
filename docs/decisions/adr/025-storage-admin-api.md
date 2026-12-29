@@ -519,3 +519,19 @@ does not lead the group tells it, and asks what it knows of the node.
 - It is sent again when its answer was lost, and changes nothing the second time.
 
 The surface is 36 RPCs.
+
+### Amendment (2026-12-29): a keyserver asks what has to be retained
+
+ADR-010 §3: before a tenant's keys are destroyed, somebody has to know its compliance tags and
+retention holds. The control plane does, and the keyserver is not a member of it.
+`TenantRetention` is how it asks.
+
+- It is not an operator API. The guard admits a certificate with exactly one
+  `spiffe://cluster/keyserver/<id>` SAN, and nobody else. Without TLS it is refused in every profile.
+- The answer has the number of the tenant's namespaces for each combination of "has to be retained"
+  and "is under a hold", and the id of one of them. It changes nothing.
+- Any node with a control plane answers, after it has applied all that was committed when it was
+  asked. One that cannot confirm how far that is does not answer. A server on its own says that it
+  is, which is for the keyserver to judge (ADR-010, amendment of the same day).
+
+The surface is 37 RPCs.

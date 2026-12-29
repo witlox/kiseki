@@ -91,6 +91,11 @@ service StorageAdminService {
   // records of its operations, or asks what the group has of them. The caller is bound to
   // one voter as for ForwardAuditEvent, and asks about its own records only.
   rpc OperationRecords(OperationRecordsRequest) returns (OperationRecordsResponse);
+  // Internal, keyserver to node (ADR-010 §3): before it destroys a tenant's keys the
+  // keyserver asks which of the tenant's namespaces have to be retained and which are
+  // under a retention hold. Any node answers, with all that was committed when it was
+  // asked. Admits a keyserver certificate only.
+  rpc TenantRetention(TenantRetentionRequest) returns (TenantRetentionResponse);
   rpc SetShardMaintenance(SetShardMaintenanceRequest) returns (SetShardMaintenanceResponse);
 
   // === Repair and scrub (W4 trigger, W2 list) ===
@@ -490,6 +495,28 @@ message OperationRecordsRequest {
 message OperationRecordsResponse {
   // The `Reply` to it.
   bytes reply = 1;
+}
+
+message TenantRetentionRequest {
+  // Exactly 16 bytes.
+  bytes tenant_id = 1;
+}
+message TenantRetentionResponse {
+  // One entry for each combination that occurs, so four at most.
+  repeated NamespacesByRetention namespaces = 1;
+  // This server runs on its own, without a control plane, and takes neither
+  // tags nor holds. Of a node that is meant to be one of several it says that
+  // something is wrong, not that nothing has to be retained.
+  bool alone = 2;
+}
+message NamespacesByRetention {
+  // A compliance tag of the namespace, or of its tenant, implies retention.
+  bool retention_implied = 1;
+  // A retention hold on the namespace, or on its tenant, is active.
+  bool hold_active = 2;
+  uint64 count = 3;
+  // The id of one of them, for the message.
+  string example = 4;
 }
 
 message SetShardMaintenanceRequest {
