@@ -5,6 +5,7 @@
 //! produce identical proto output.
 
 use kiseki_proto::native_contract as nc;
+use kiseki_proto::native_gateway_kernel::node_bindings_state_consistent;
 use kiseki_proto::v1::native as np;
 use kiseki_transport::native::{AvailableBinding, SelectorPlan};
 
@@ -41,15 +42,52 @@ pub fn node_info_from_plan(
     }
 }
 
+/// The entry of this node, which drains for so many more milliseconds, or does not.
+/// One that contradicts itself (`I-NG28`) is an entry of a node that cannot be used.
+#[must_use]
+pub(super) fn as_it_is(mut node: np::NodeInfo, drains_for_ms: Option<u64>) -> np::NodeInfo {
+    if drains_for_ms.is_some() {
+        node.state = np::NodeState::Draining as i32;
+    }
+    let drain_state = drains_for_ms.map(|left| np::DrainState {
+        quiesce_window_remaining_ms: left,
+        accepts_new_work: false,
+    });
+    for binding in &mut node.bindings {
+        binding.drain_state = drain_state;
+    }
+    let drains = |binding: &np::BindingEndpoint| binding.drain_state.is_some();
+    let consistent = node_bindings_state_consistent(
+        state_code(node.state()),
+        node.bindings.is_empty(),
+        node.bindings.iter().all(drains),
+        !node.bindings.iter().any(drains),
+    );
+    if !consistent {
+        node.state = np::NodeState::Failed as i32;
+        node.bindings.clear();
+    }
+    node
+}
+
+/// Of the proven function.
+fn state_code(state: np::NodeState) -> u8 {
+    match state {
+        np::NodeState::Active => 0,
+        np::NodeState::Degraded => 1,
+        np::NodeState::Draining => 2,
+        np::NodeState::Failed => 3,
+        np::NodeState::Evicted => 4,
+        np::NodeState::Unspecified => u8::MAX,
+    }
+}
+
 fn binding_endpoint_to_proto(ab: &AvailableBinding) -> np::BindingEndpoint {
     np::BindingEndpoint {
         binding_id: binding_id_to_proto(ab.binding_id) as i32,
         addr: listen_addr_string(&ab.addr),
         latency_class: latency_class_to_proto(ab.latency_class) as i32,
-        // Drain state populated only when the node's own state
-        // transitions to DRAINING — runtime owns that lifecycle.
-        // SelectorPlan reflects "what we're spawning"; it doesn't
-        // know about drain. ADR-042 §1.7.1.
+        // `as_it_is` says so when the node drains.
         drain_state: None,
     }
 }

@@ -121,8 +121,9 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **154/172** referenced from production (18 orphaned,
-18 allowlisted, 7 wrapper-only, 25 test-only, so 122 are reached, re-measured 2026-12-29, after
+Kernel coverage is **156/172** referenced from production (16 orphaned,
+16 allowlisted, 7 wrapper-only, 23 test-only, so 126 are reached, re-measured 2026-12-29, after
+`classify_write_rpc_mode`, `hint_payload_admissible`, `node_bindings_state_consistent` and `extent_end_fits` gained their callers in the native API, the advisory service and the devices, and before that
 `can_shred_with_compliance` gained its caller `kiseki_keymanager::retention::check`, and before that
 the new `pin_keeps_dropped` came with its caller `kiseki_log`'s `pins`, which asks the other pin functions too, and before that
 the three of `audit_retention_kernel` came with their caller `Ledger::may_remove`, and before that

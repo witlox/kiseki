@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -559,7 +559,7 @@
+                 (hint_ack::Outcome::Accepted, None)
+             }
+             // A record for each, so not more than the tenant gets of those.
+-            Ok(()) if self.tenants.may_record(caller.tenant) => {
++            Ok(()) => {
+                 let why = AdvisoryError::HintTooLarge;
+                 self.over_budget(caller.tenant, "hint", &why).await?;
+                 (

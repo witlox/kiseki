@@ -25,11 +25,6 @@ def test_create_and_list_organization(kiseki_server: ServerInfo) -> None:
         control_pb2.CreateOrganizationRequest(
             name="org-e2e-test",
             compliance_tags=[1, 2],  # HIPAA, GDPR
-            quota=common_pb2.Quota(
-                capacity_bytes=500_000_000_000_000,
-                iops=100_000,
-                metadata_ops_per_sec=10_000,
-            ),
             dedup_policy=1,  # cross-tenant
         )
     )
@@ -47,6 +42,21 @@ def test_create_and_list_organization(kiseki_server: ServerInfo) -> None:
 
 
 @pytest.mark.e2e
+def test_quota_is_refused(kiseki_server: ServerInfo) -> None:
+    """Quotas are not enforced, so none is taken."""
+    channel = grpc.insecure_channel(kiseki_server.data_addr)
+    stub = control_pb2_grpc.ControlServiceStub(channel)
+    with pytest.raises(grpc.RpcError) as refused:
+        stub.CreateOrganization(
+            control_pb2.CreateOrganizationRequest(
+                name="org-quota-test", quota=common_pb2.Quota(iops=1)
+            )
+        )
+    assert refused.value.code() == grpc.StatusCode.UNIMPLEMENTED
+    channel.close()
+
+
+@pytest.mark.e2e
 def test_get_organization(kiseki_server: ServerInfo) -> None:
     """Create and retrieve an organization by ID."""
     channel = grpc.insecure_channel(kiseki_server.data_addr)
@@ -56,11 +66,6 @@ def test_get_organization(kiseki_server: ServerInfo) -> None:
     create_resp = stub.CreateOrganization(
         control_pb2.CreateOrganizationRequest(
             name="org-get-test",
-            quota=common_pb2.Quota(
-                capacity_bytes=100_000_000_000_000,
-                iops=50_000,
-                metadata_ops_per_sec=5_000,
-            ),
         )
     )
     org_id = create_resp.org_id.value
@@ -97,11 +102,6 @@ def test_create_project_within_org(kiseki_server: ServerInfo) -> None:
     org_resp = stub.CreateOrganization(
         control_pb2.CreateOrganizationRequest(
             name="org-project-test",
-            quota=common_pb2.Quota(
-                capacity_bytes=500_000_000_000_000,
-                iops=100_000,
-                metadata_ops_per_sec=10_000,
-            ),
         )
     )
     org_id = org_resp.org_id.value
@@ -110,11 +110,6 @@ def test_create_project_within_org(kiseki_server: ServerInfo) -> None:
         control_pb2.CreateProjectRequest(
             org_id=common_pb2.OrgId(value=org_id),
             name="proj-clinical",
-            quota=common_pb2.Quota(
-                capacity_bytes=200_000_000_000_000,
-                iops=50_000,
-                metadata_ops_per_sec=5_000,
-            ),
         )
     )
     proj_id = proj_resp.project_id.value
@@ -135,11 +130,6 @@ def test_create_project_within_org(kiseki_server: ServerInfo) -> None:
     assert matched.project_id.value == proj_id, (
         "ListProjects returned a different project_id than CreateProject: "
         f"create={proj_id}, list={matched.project_id.value}"
-    )
-    # Quota round-trips correctly.
-    assert matched.quota.capacity_bytes == 200_000_000_000_000, (
-        f"quota.capacity_bytes did not round-trip: got "
-        f"{matched.quota.capacity_bytes}"
     )
 
     channel.close()

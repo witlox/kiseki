@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/native/lease_store.rs
++++ b/crates/kiseki-gateway/src/native/lease_store.rs
+@@ -225,8 +225,8 @@
+         let mut until = self.drain_until_ms.lock();
+         if until.is_none() {
+             *until = Some(now_ms.saturating_add(self.quiesce_window_ms));
+-            self.drain_changes.fetch_add(1, Ordering::SeqCst);
+-        }
++        }
++        self.drain_changes.fetch_add(1, Ordering::SeqCst);
+     }
+ 
+     /// Leave drain mode: the drain was cancelled. New leases are admitted

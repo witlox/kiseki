@@ -69,12 +69,13 @@ impl BudgetEnforcer {
             self.active_workflows,
             self.config.max_concurrent_workflows,
         ) {
-            let what = if self.active_workflows < self.config.max_concurrent_workflows {
-                "workflows declared in a second"
-            } else {
-                "concurrent workflows"
-            };
-            return Err(AdvisoryError::BudgetExceeded(what.into()));
+            return Err(
+                if self.active_workflows < self.config.max_concurrent_workflows {
+                    AdvisoryError::DeclareRateExceeded
+                } else {
+                    AdvisoryError::BudgetExceeded("concurrent workflows".into())
+                },
+            );
         }
         self.declares_this_window += 1;
         self.active_workflows += 1;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/stream_cap.rs
++++ b/crates/kiseki-gateway/src/native/stream_cap.rs
+@@ -71,7 +71,7 @@
+                     // It would be held beside what is counted.
+                     let nothing = std::mem::take(&mut first.data).is_empty();
+                     header = Some(first);
+-                    if !nothing {
++                    if false && !nothing {
+                         return Err(Status::invalid_argument(
+                             "First of PutObjectStream brings no data: that comes in Data",
+                         ));

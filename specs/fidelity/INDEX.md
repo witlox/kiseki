@@ -26,7 +26,7 @@
 > | Anneal MIR units | **28**, `EXPECTED_UNITS=28` (2026-12-28: `inplace_audit_retention_kernel` added) | `verification/verify.sh:17`, 28 `verification/inplace_*` |
 > | Lean protocol modules | **10** + an `AllProtocols` aggregator. 4 were retired 2026-12-15, and all 10 are bridged to the theorem, most conditionally | `verification/protocols/`; verdicts in `enforcement-parity.md` Phases 23b and 23c |
 > | Mechanized theorem | `kiseki_safety`: T∧O∧D∧R∧I∧N∧A∧Z and `π_adm` **derived from 52 lemmas**, satisfiable and non-vacuous. (N) is symbolic, with computational soundness assumed. (P) is stated and **not proved** (2026-12-15) | `verification/theorem/` (45 modules); `specs/theorem.md` §8 |
-> | Kernel coverage | **154 / 172** referenced from production — 18 orphaned, 18 allowlisted, **7 wrapper-only, 25 test-only**: 122 are reached (2026-12-29) | `make kernel-coverage` |
+> | Kernel coverage | **156 / 172** referenced from production — 16 orphaned, 16 allowlisted, **7 wrapper-only, 23 test-only**: 126 are reached (2026-12-29) | `make kernel-coverage` |
 > | Safety lemma obligations | **30** ENFORCED, **22** WIRED, **0** UNBUILT of 52 (2026-12-29; the changes since 2026-12-22 are in `CLAUDE.md`; 2026-12-22: I-V1 → ENFORCED (same round and kernel; two read-floor holes closed); I-L4 → ENFORCED (learners gathered); I-T1 → WIRED → ENFORCED after S3/NFS/DS refuse other tenants' certificates; I-V3 → ENFORCED; I-CS2 → ENFORCED; I-CS2 → WIRED; I-V3 → WIRED; 2026-12-21: I-T3 → WIRED (#503), I-V1 → WIRED, I-WA8 → WIRED, I-N3 → ENFORCED, I-C2b → ENFORCED, I-L3 → ENFORCED; before, 9/17/19, flat since 2026-12-20) | `make lemma-obligations` |
 >
 > **The formal-verification lane is the project's correctness mechanism, and

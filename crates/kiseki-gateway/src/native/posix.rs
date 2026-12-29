@@ -719,8 +719,9 @@ impl ServerImpl {
             .await?;
         let act = Box::pin(async {
             let by = self.admit(&asking, ns, true).await?;
-            let fh = file(&by.files, req.node.as_ref())?;
             moved(req.data.len() as u64);
+            super::stream_cap::fits_one_stream(req.data.len())?;
+            let fh = file(&by.files, req.node.as_ref())?;
             // Before the write: if it is lost after this, the client sees another.
             let verifier = by.files.write_verifier().to_vec();
             let stable = if req.stable { 2 } else { 0 };

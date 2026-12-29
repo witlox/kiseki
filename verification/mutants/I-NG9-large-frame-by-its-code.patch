@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/stream_cap.rs
++++ b/crates/kiseki-gateway/src/native/stream_cap.rs
+@@ -43,7 +43,7 @@
+ async fn next<T>(stream: &mut Streaming<T>) -> Result<Option<T>, Status> {
+     let frame = stream.message().await;
+     frame.map_err(|why| match why.code() {
+-        Code::OutOfRange => fits_one_stream(usize::MAX).err().unwrap_or(why),
++        Code::OutOfRange => why,
+         _ => why,
+     })
+ }

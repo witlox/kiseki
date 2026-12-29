@@ -49,6 +49,9 @@ KisekiStatus kiseki_open(const char *seed_addr, KisekiHandle **handle_out);
 /* Close a client session and free resources. */
 KisekiStatus kiseki_close(KisekiHandle *handle);
 
+/* This library does not talk to a cluster yet. kiseki_read, kiseki_write,
+ * kiseki_stat and kiseki_stage return KISEKI_NOT_CONNECTED (5). */
+
 /* Read data from an object.
  * path: object path (null-terminated).
  * offset: byte offset to start reading.

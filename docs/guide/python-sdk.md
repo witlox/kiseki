@@ -55,9 +55,9 @@ clamped to any tenant or cluster policy.
 
 | Method | What it does today |
 |--------|--------------------|
-| `stage(namespace_path) -> None` | Records a staging entry with **no chunks**. Nothing is fetched. |
-| `stage_status() -> list[str]` | Paths recorded by `stage()` |
-| `release(namespace_path) -> None` | Removes the entry and invalidates its recorded chunks (none, since `stage()` records none) |
+| `stage(namespace_path) -> None` | Raises `NotImplementedError`: nothing would be fetched |
+| `stage_status() -> list[str]` | Staged paths (none, since `stage()` is not built) |
+| `release(namespace_path) -> None` | Removes a staged path |
 | `release_all() -> None` | Same, for all entries |
 | `cache_stats() -> CacheStatsView` | Counters of this client's cache instance |
 | `cache_mode() -> str` | `"pinned"`, `"organic"` or `"bypass"` |

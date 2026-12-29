@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/stream_cap.rs
++++ b/crates/kiseki-gateway/src/native/stream_cap.rs
+@@ -17,7 +17,7 @@
+ /// ADR-042 §7.2.
+ #[allow(clippy::result_large_err)] // As every answer here.
+ pub(super) fn fits_one_stream(bytes: usize) -> Result<(), Status> {
+-    if classify_write_rpc_mode(bytes as u64, INLINE_THRESHOLD) == 2 {
++    if classify_write_rpc_mode(bytes as u64, INLINE_THRESHOLD) == 9 {
+         return Err(Status::out_of_range(format!(
+             "stream_cap_exceeded: one request brings {MAX_SINGLE_STREAM_BYTES} bytes at most, \
+              send the object as a multipart upload"

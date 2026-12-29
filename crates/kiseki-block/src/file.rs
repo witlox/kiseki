@@ -21,7 +21,7 @@ const HEADER_SIZE: usize = 4;
 /// Trailer: 4-byte CRC32.
 const CRC_SIZE: usize = 4;
 /// Total overhead per extent: header + trailer.
-const OVERHEAD: usize = HEADER_SIZE + CRC_SIZE;
+pub(crate) const OVERHEAD: usize = HEADER_SIZE + CRC_SIZE;
 
 /// Maximum payload bytes (ciphertext) that fit in a single extent
 /// after subtracting the per-extent header + CRC trailer overhead.
@@ -212,7 +212,7 @@ impl DeviceBackend for FileBackedDevice {
             )));
         }
         let crc = crc32c(data);
-        let abs_offset = self.superblock.data_offset + extent.offset;
+        let abs_offset = self.superblock.place_of(extent)?;
         #[allow(clippy::cast_possible_truncation)] // guarded by check above
         let data_len = data.len() as u32;
 
@@ -239,7 +239,7 @@ impl DeviceBackend for FileBackedDevice {
 
     #[tracing::instrument(skip(self), fields(offset = extent.offset, length = extent.length))]
     fn read(&self, extent: &Extent) -> Result<Vec<u8>, BlockError> {
-        let abs_offset = self.superblock.data_offset + extent.offset;
+        let abs_offset = self.superblock.place_of(extent)?;
 
         let mut file = self.file.lock().lock_or_die("file.file");
 

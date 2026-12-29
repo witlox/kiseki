@@ -475,6 +475,38 @@ mod tests {
         assert_eq!(pool.capacity().0, 0);
     }
 
+    /// I-C7. A corrupt record fails the read that needs it. It does not end the process, and
+    /// it does not get the bytes of the next device.
+    #[test]
+    fn a_place_that_no_device_has_is_an_error() {
+        let dir = tempdir().unwrap();
+        let [a, b] = ["a", "b"].map(|n| member(dir.path(), n, 32 * MB));
+        let pool = DevicePool::new(vec![a, b]).unwrap();
+        let stored = pool.alloc(5).unwrap();
+        pool.write(&stored, b"bytes").unwrap();
+        let of_b = pool.members[1].base;
+        for (offset, length) in [
+            (u64::MAX, 4096),
+            (u64::MAX - 4096, 4096),
+            (0, u64::MAX),
+            (of_b - 4096, 8192),
+            (pool.capacity().1, 4096),
+            // No extent is that short or that long.
+            (0, 0),
+            (0, 7),
+            (0, 17 * MB),
+        ] {
+            let extent = Extent::new(offset, length);
+            let read = pool.read(&extent);
+            assert!(matches!(read, Err(BlockError::Outside { .. })), "{read:?}");
+            let written = pool.write(&extent, b"x");
+            assert!(written.is_err(), "{extent:?}");
+            pool.keep_only(&[extent, stored]);
+            assert_eq!(pool.taken_by(&[extent, stored]).len(), 2);
+        }
+        assert_eq!(pool.read(&stored).unwrap(), b"bytes");
+    }
+
     /// I-C8. Another size would move every place after it.
     #[test]
     fn a_device_that_is_not_the_one_written_down_is_refused() {

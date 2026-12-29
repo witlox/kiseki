@@ -52,7 +52,7 @@ Organization (billing, admin, master key authority)
 |----------|-----------|-----------|
 | Data access | No cross-tenant data access; information flow up to D12 | I-T1, clause (N) |
 | Key material | A tenant's keys are not accessible to other tenants or to shared system processes | I-T3, Ax-K |
-| Resource consumption | Bounded by quotas at org and workload levels; project quotas optional | I-T2 |
+| Resource consumption | Not bounded yet: quotas at org and workload levels are specified and not built, and a request that sets one is refused | I-T2 |
 | Audit visibility | A tenant's export contains its own events plus relevant system events | I-A2 |
 | Metrics | Per-tenant metrics are anonymized for the cluster admin unless access to that tenant has been approved | I-A3, ADR-015 |
 | Admin access | Zero-trust: the cluster admin cannot access tenant config, logs or data without tenant admin approval | I-T4 |

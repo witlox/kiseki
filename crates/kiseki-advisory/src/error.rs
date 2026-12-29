@@ -11,6 +11,10 @@ pub enum AdvisoryError {
     #[error("budget exceeded: {0}")]
     BudgetExceeded(String),
 
+    /// Too many workflows were declared in this second (I-WA17).
+    #[error("budget exceeded: workflows declared in a second")]
+    DeclareRateExceeded,
+
     /// Profile not allowed for this scope (I-WA7).
     #[error("profile not allowed: {0}")]
     ProfileNotAllowed(String),
@@ -51,6 +55,10 @@ pub enum AdvisoryError {
     /// Prefetch budget exceeded — hint exceeds `declared_prefetch_bytes` (I-WA16).
     #[error("prefetch budget exceeded")]
     PrefetchBudgetExceeded,
+
+    /// More than one hint may bring (I-WA16).
+    #[error("hint_too_large")]
+    HintTooLarge,
 
     /// Forbidden target field in hint (I-WA11).
     #[error("forbidden target field: {0}")]

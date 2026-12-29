@@ -5170,8 +5170,11 @@ pub async fn run_advisory(
             ticking.tick();
         }
     });
-    let advisory_svc =
-        WorkflowAdvisoryServiceServer::with_interceptor(advisory, advisory_tenant_interceptor);
+    let advisory_svc = tonic::service::interceptor::InterceptedService::new(
+        WorkflowAdvisoryServiceServer::new(advisory)
+            .max_decoding_message_size(kiseki_advisory::grpc::MESSAGE_MAX),
+        advisory_tenant_interceptor,
+    );
 
     // Start TCP advisory stream server alongside gRPC. It terminates TLS
     // with the same verifier (CA + CRL) as every other listener; a

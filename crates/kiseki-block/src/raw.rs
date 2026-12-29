@@ -257,7 +257,7 @@ impl DeviceBackend for RawBlockDevice {
         // write the whole extent as one aligned, whole-block I/O —
         // exactly what O_DIRECT demands. Layout: [len][data][crc][pad].
         let align = self.superblock.block_size as usize;
-        #[allow(clippy::cast_possible_truncation)] // extent.length is bounded by MAX_EXTENT_BYTES
+        #[allow(clippy::cast_possible_truncation)] // `place_of` bounds it
         let mut buf = AlignedBuf::new(extent.length as usize, align);
         {
             let s = buf.as_mut_slice();
@@ -266,7 +266,7 @@ impl DeviceBackend for RawBlockDevice {
             let crc_at = HEADER_SIZE + data.len();
             s[crc_at..crc_at + CRC_SIZE].copy_from_slice(&crc.to_le_bytes());
         }
-        let abs_offset = self.superblock.data_offset + extent.offset;
+        let abs_offset = self.superblock.place_of(extent)?;
         // pwrite is thread-safe — concurrent writes to disjoint offsets
         // run in parallel without external locking.
         self.file
@@ -279,10 +279,10 @@ impl DeviceBackend for RawBlockDevice {
 
     #[tracing::instrument(skip(self), fields(offset = extent.offset, length = extent.length))]
     fn read(&self, extent: &Extent) -> Result<Vec<u8>, BlockError> {
+        let abs_offset = self.superblock.place_of(extent)?;
         let align = self.superblock.block_size as usize;
-        #[allow(clippy::cast_possible_truncation)] // extent.length is bounded by MAX_EXTENT_BYTES
+        #[allow(clippy::cast_possible_truncation)] // `place_of` bounds it
         let mut buf = AlignedBuf::new(extent.length as usize, align);
-        let abs_offset = self.superblock.data_offset + extent.offset;
         // pread is thread-safe — concurrent reads at disjoint offsets
         // run in parallel without external locking.
         self.file

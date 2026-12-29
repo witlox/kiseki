@@ -47,6 +47,8 @@ use crate::recording::{moved, not_there};
 use super::lease_store::LeaseStore;
 use super::recording::Asking;
 use super::signing_keys::SigningKeys;
+use super::stream_cap::fits_one_stream;
+use super::topology_proto::as_it_is;
 
 /// Maximum bytes per `BatchFetchDek` request (gate-1 round-2 N2).
 const MAX_BATCH_DEK_TICKETS: usize = 1024;
@@ -995,6 +997,7 @@ impl ServerImpl {
                 .await?;
 
             moved(req.data.len() as u64);
+            fits_one_stream(req.data.len())?;
             // Nobody could reach it (ADR-059 D1).
             if req.name.is_empty() {
                 return Err(Status::invalid_argument("name required"));
@@ -1412,6 +1415,7 @@ impl ServerImpl {
         let act = Box::pin(async {
             let who = by.who.clone();
             moved(data.len() as u64);
+            fits_one_stream(data.len())?;
             let upload = self
                 .open_upload_id(principal, &header.upload_id, &who)
                 .await?;
@@ -1730,7 +1734,9 @@ impl ServerImpl {
     ) -> Result<np::TopologyInfo, Status> {
         let tenant = org_from_proto(req.tenant_id.as_ref())?;
         let _who = self.requester(principal, tenant).await?;
-        let current = self.topology.version.load(Ordering::SeqCst);
+        // Both only grow, and a change of either is one of what is answered here.
+        let (changes, drains_for_ms) = self.lease_store().drain(now_ms());
+        let current = self.topology.version.load(Ordering::SeqCst) + changes;
         if req.known_topology_version > 0 && req.known_topology_version == current {
             // 304-equivalent — empty payload, just the version stamp.
             return Ok(np::TopologyInfo {
@@ -1745,9 +1751,12 @@ impl ServerImpl {
             .get(&tenant)
             .cloned()
             .unwrap_or_default();
+        // This node's own entry is the only one (ADR-042 §1.7).
+        let nodes = snap.nodes.iter().cloned();
+        let nodes = nodes.map(|node| as_it_is(node, drains_for_ms)).collect();
         Ok(np::TopologyInfo {
             topology_version: current,
-            nodes: snap.nodes.clone(),
+            nodes,
             shards,
         })
     }
@@ -2925,6 +2934,81 @@ mod tests {
         let resp2 = server.get_topology(&anon_principal(), req2).await.unwrap();
         assert_eq!(resp2.topology_version, 1);
         assert_eq!(resp2.nodes.len(), 1);
+    }
+
+    /// I-NG28. A client that asks with the version it has is told of the drain, and of its
+    /// end.
+    #[tokio::test]
+    async fn a_node_that_drains_says_so() {
+        let (_gw, server) = make_server();
+        let binding = |binding_id: np::BindingId| np::BindingEndpoint {
+            binding_id: binding_id as i32,
+            addr: "127.0.0.1:9100".into(),
+            ..Default::default()
+        };
+        server.topology().replace(TopologySnapshot {
+            nodes: vec![np::NodeInfo {
+                node_id: 1,
+                state: np::NodeState::Active as i32,
+                bindings: vec![
+                    binding(np::BindingId::Grpc),
+                    binding(np::BindingId::TcpFramed),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let ask = |known_topology_version| {
+            let req = np::GetTopologyRequest {
+                known_topology_version,
+                tenant_id: Some(org_to_proto(org())),
+            };
+            let server = &server;
+            async move { server.get_topology(&anon_principal(), req).await.unwrap() }
+        };
+        let states = |info: &np::TopologyInfo| {
+            let [node] = &info.nodes[..] else {
+                panic!("{info:?}")
+            };
+            let drains = node.bindings.iter().map(|b| b.drain_state);
+            (node.state(), drains.collect::<Vec<_>>())
+        };
+        let before = ask(0).await;
+        assert_eq!(states(&before), (np::NodeState::Active, vec![None, None]));
+
+        server.lease_store().begin_drain(now_ms());
+        let during = ask(before.topology_version).await;
+        assert!(during.topology_version > before.topology_version);
+        let (state, drains) = states(&during);
+        assert_eq!((state, drains.len()), (np::NodeState::Draining, 2));
+        for drain in drains {
+            let drain = drain.expect("said of every binding");
+            assert!(!drain.accepts_new_work && drain.quiesce_window_remaining_ms > 0);
+        }
+        // The same drain again is nothing new.
+        server.lease_store().begin_drain(now_ms());
+        assert_eq!(ask(during.topology_version).await.nodes, []);
+
+        server.lease_store().end_drain();
+        let after = ask(during.topology_version).await;
+        assert!(after.topology_version > during.topology_version);
+        assert_eq!(states(&after), (np::NodeState::Active, vec![None, None]));
+        server.lease_store().end_drain();
+        assert_eq!(ask(after.topology_version).await.nodes, []);
+    }
+
+    /// I-NG28: a client goes round a node that offers no way to it.
+    #[tokio::test]
+    async fn a_node_without_a_binding_is_not_offered() {
+        let node = np::NodeInfo {
+            node_id: 1,
+            state: np::NodeState::Active as i32,
+            ..Default::default()
+        };
+        for drains in [None, Some(10)] {
+            let node = as_it_is(node.clone(), drains);
+            assert_eq!(node.state(), np::NodeState::Failed, "{drains:?}");
+        }
     }
 
     #[tokio::test]

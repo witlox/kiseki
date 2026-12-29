@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/superblock.rs
++++ b/crates/kiseki-block/src/superblock.rs
+@@ -222,7 +222,7 @@
+     pub fn place_of(&self, extent: &Extent) -> Result<u64, BlockError> {
+         let size = self.total_blocks.saturating_mul(u64::from(self.block_size));
+         let block = u64::from(self.block_size);
+-        let lengths = OVERHEAD as u64..=MAX_EXTENT_BYTES.next_multiple_of(block);
++        let lengths = 0..=MAX_EXTENT_BYTES.next_multiple_of(block);
+         let there = extent.checked_end().is_some_and(|end| end <= size);
+         if there && lengths.contains(&extent.length) {
+             return Ok(self.data_offset + extent.offset);

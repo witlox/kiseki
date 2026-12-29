@@ -22,6 +22,17 @@ pub enum BlockError {
         actual: u32,
     },
 
+    /// The device has no such place, or no extent has that length.
+    #[error("no place at offset {offset} with length {length} on a device of {size} bytes")]
+    Outside {
+        /// Of the extent.
+        offset: u64,
+        /// Of the extent.
+        length: u64,
+        /// Of the device's data.
+        size: u64,
+    },
+
     /// Superblock validation failed.
     #[error("invalid superblock: {0}")]
     InvalidSuperblock(String),

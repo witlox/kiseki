@@ -73,7 +73,9 @@ pub trait DeviceBackend: Send + Sync {
     /// How many bytes of each device in [`Self::device_breakdown`] are in these
     /// extents. An extent on a device that is not there counts nowhere.
     fn taken_by(&self, extents: &[Extent]) -> Vec<u64> {
-        vec![extents.iter().map(|e| e.length).sum()]
+        // A corrupt record may name any length.
+        let add = |sum: u64, e: &Extent| sum.saturating_add(e.length);
+        vec![extents.iter().fold(0, add)]
     }
 
     /// Per-device capacity breakdown. Default: one entry derived from

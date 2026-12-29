@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/extent.rs
++++ b/crates/kiseki-block/src/extent.rs
+@@ -36,7 +36,7 @@
+     /// Checked exclusive end offset (`None` if `offset + length > u64::MAX`).
+     #[must_use]
+     pub const fn checked_end(&self) -> Option<u64> {
+-        if extent_end_fits(self.offset, self.length) {
++        if { let _ = extent_end_fits(self.offset, self.length); true } {
+             Some(self.offset + self.length)
+         } else {
+             None

@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -195,7 +195,7 @@
+@@ -201,7 +201,7 @@
  const TTL: (u64, u64) = (3600, 24 * 3600);
  
  /// How long a call that is recorded waits for the ones of its tenant before it.
 -const TURN: Duration = Duration::from_secs(2);
 +const TURN: Duration = Duration::from_secs(20_000); // MUTANT
  
- /// How long a stream of hints may say nothing.
- pub(crate) const SILENCE: Duration = Duration::from_secs(600);
+ /// What a client may call its hint (`advisory.proto`, `Hint.hint_id`).
+ const HINT_ID_MAX: usize = 16;

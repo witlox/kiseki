@@ -30,6 +30,7 @@ mod recording;
 pub mod san_interceptor;
 pub mod shown;
 pub mod signing_keys;
+mod stream_cap;
 pub mod tcp_framed;
 pub mod topology_proto;
 

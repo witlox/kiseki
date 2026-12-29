@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/topology_proto.rs
++++ b/crates/kiseki-gateway/src/native/topology_proto.rs
+@@ -63,7 +63,7 @@
+         node.bindings.iter().all(drains),
+         !node.bindings.iter().any(drains),
+     );
+-    if !consistent {
++    if consistent {
+         node.state = np::NodeState::Failed as i32;
+         node.bindings.clear();
+     }

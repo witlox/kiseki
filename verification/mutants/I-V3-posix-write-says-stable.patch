@@ -1,9 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/native/posix.rs b/crates/kiseki-gateway/src/native/posix.rs
-index fbeee14e..02b091e1 100644
 --- a/crates/kiseki-gateway/src/native/posix.rs
 +++ b/crates/kiseki-gateway/src/native/posix.rs
-@@ -723,7 +723,7 @@ impl ServerImpl {
-             moved(req.data.len() as u64);
+@@ -724,7 +724,7 @@
+             let fh = file(&by.files, req.node.as_ref())?;
              // Before the write: if it is lost after this, the client sees another.
              let verifier = by.files.write_verifier().to_vec();
 -            let stable = if req.stable { 2 } else { 0 };

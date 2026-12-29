@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -77,7 +77,7 @@
+         AdvisoryError::RetentionPolicyConflict => Code::RetentionPolicyConflict,
+         AdvisoryError::PriorityNotAllowed => Code::PriorityNotAllowed,
+         AdvisoryError::PrefetchBudgetExceeded => Code::PrefetchBudgetExceeded,
+-        AdvisoryError::HintTooLarge => Code::HintTooLarge,
++        AdvisoryError::HintTooLarge => Code::BudgetExceeded,
+         AdvisoryError::ForbiddenTargetField(_) => Code::ForbiddenTargetField,
+         AdvisoryError::ProfileRevoked => Code::ProfileRevoked,
+         AdvisoryError::PriorityRevoked => Code::PriorityRevoked,

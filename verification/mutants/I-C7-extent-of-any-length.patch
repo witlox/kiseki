@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/superblock.rs
++++ b/crates/kiseki-block/src/superblock.rs
+@@ -224,7 +224,7 @@
+         let block = u64::from(self.block_size);
+         let lengths = OVERHEAD as u64..=MAX_EXTENT_BYTES.next_multiple_of(block);
+         let there = extent.checked_end().is_some_and(|end| end <= size);
+-        if there && lengths.contains(&extent.length) {
++        if { let _ = lengths; there } {
+             return Ok(self.data_offset + extent.offset);
+         }
+         Err(BlockError::Outside {

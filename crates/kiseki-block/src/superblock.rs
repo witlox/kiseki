@@ -1,7 +1,10 @@
 //! On-disk superblock — per-device metadata at offset 0.
 
+use crate::allocator::MAX_EXTENT_BYTES;
 use crate::block_alloc_kernel::{is_power_of_two_u32, superblock_headers_valid};
 use crate::error::BlockError;
+use crate::extent::Extent;
+use crate::file::OVERHEAD;
 
 /// Superblock magic bytes.
 pub const MAGIC: [u8; 8] = *b"KISEKI\x01\x00";
@@ -207,6 +210,27 @@ impl Superblock {
             bitmap_blocks,
             data_offset,
             generation,
+        })
+    }
+
+    /// Where the bytes of `extent` are on the device.
+    ///
+    /// # Errors
+    /// The device has no such place, or no extent is that short or that long: the record that
+    /// names it is corrupt. Not asked, the sum would end the process, and so would a buffer
+    /// that has no room for the header, or takes all memory (I-C7).
+    pub fn place_of(&self, extent: &Extent) -> Result<u64, BlockError> {
+        let size = self.total_blocks.saturating_mul(u64::from(self.block_size));
+        let block = u64::from(self.block_size);
+        let lengths = OVERHEAD as u64..=MAX_EXTENT_BYTES.next_multiple_of(block);
+        let there = extent.checked_end().is_some_and(|end| end <= size);
+        if there && lengths.contains(&extent.length) {
+            return Ok(self.data_offset + extent.offset);
+        }
+        Err(BlockError::Outside {
+            offset: extent.offset,
+            length: extent.length,
+            size,
         })
     }
 
