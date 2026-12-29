@@ -686,7 +686,8 @@ async fn a_pin_outlives_a_split_of_its_shards() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("a pin that nobody was told of is still there");
+    let counts = (there.pins_in(of).await, there.pins_in(NEW).await);
+    panic!("a pin that nobody was told of is still there: {counts:?}");
 }
 
 /// ADR-060 D1: who gave its keys away still counts the references of the rows it had, and

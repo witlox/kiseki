@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store/pinning.rs
++++ b/crates/kiseki-log/src/raft_shard_store/pinning.rs
+@@ -57,7 +57,7 @@
+     read_index_tip(shard_id, store).await?;
+     if !store.has_pin(&pin).await {
+         // Whoever asked for it may have gone away while it was made.
+-        store.pin_desk().settled().await;
++        let _ = store.pin_desk().settled();
+         if !store.has_pin(&pin).await {
+             return Ok(());
+         }

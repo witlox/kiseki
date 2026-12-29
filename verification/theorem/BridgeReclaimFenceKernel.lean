@@ -8,10 +8,11 @@
     whenever the chunk is held in the replicated state (the control state
     machine sets it to the number of holds there on every apply and snapshot
     install, and a node that has not applied up to the leader reads as
-    `behind`), then no held chunk is dropped. Replace the predicate by `True`
+    `behind`; for a chunk of the cluster's own it is 0, and no hold can be
+    placed on one), then no held chunk is dropped. Replace the predicate by `True`
     and the proof fails: the kernel's `holds = 0` is what contradicts a hold.
   The rule is coarser than the per-chunk `can_gc_chunk_with_hold`: any hold
-  anywhere refuses every reclaim. Over-enforcing is safe under (I). The
+  anywhere refuses every reclaim of a tenant's chunk. Over-enforcing is safe under (I). The
   predicate is restated byte-identical under a `kernel-bridge-sync` marker.
 -/
 import TheoremLemmas

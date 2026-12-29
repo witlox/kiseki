@@ -1889,7 +1889,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(sm.retention_holds().await, holds);
         assert!(
-            !fence.reclaim_allowed(),
+            !fence.reclaim_allowed(kiseki_chunk::Cover::Holds),
             "an installed hold must close the fence"
         );
 
@@ -1909,7 +1909,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         assert!(
-            fence.reclaim_allowed(),
+            fence.reclaim_allowed(kiseki_chunk::Cover::Holds),
             "a hold-free state must reopen the fence"
         );
     }

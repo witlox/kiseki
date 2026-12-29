@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/reclaim_fence.rs
++++ b/crates/kiseki-chunk/src/reclaim_fence.rs
+@@ -147,7 +147,7 @@
+     pub fn reclaim_allowed(&self, cover: Cover) -> bool {
+         let holds = match cover {
+             Cover::Holds => u64::try_from(self.held.load(Ordering::SeqCst)).unwrap_or(u64::MAX),
+-            Cover::Nothing => 0,
++            Cover::Nothing => u64::try_from(self.held.load(Ordering::SeqCst)).unwrap_or(u64::MAX),
+         };
+         let unapplied = self.applied.load(Ordering::SeqCst) < self.appended.load(Ordering::SeqCst);
+         crate::reclaim_fence_kernel::reclaim_permitted(

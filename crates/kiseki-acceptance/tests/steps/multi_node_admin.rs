@@ -2777,7 +2777,7 @@ async fn mtls_follower_control_client_at(
 }
 
 /// `ControlService` at `port`, over mTLS with `cert`.
-async fn mtls_control_client(
+pub(crate) async fn mtls_control_client(
     certs: &crate::steps::mtls_certs::MtlsCerts,
     port: u16,
     cert: &crate::steps::mtls_certs::TenantClientCert,

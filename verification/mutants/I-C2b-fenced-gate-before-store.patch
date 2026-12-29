@@ -1,7 +1,6 @@
-diff --git a/crates/kiseki-chunk/src/async_ops.rs b/crates/kiseki-chunk/src/async_ops.rs
 --- a/crates/kiseki-chunk/src/async_ops.rs
 +++ b/crates/kiseki-chunk/src/async_ops.rs
-@@ -335,15 +335,14 @@
+@@ -457,15 +457,14 @@
          chunk_id: &ChunkId,
          op: impl FnOnce(&mut T) -> Result<bool, ChunkError>,
      ) -> Result<bool, ChunkError> {
@@ -12,8 +11,7 @@ diff --git a/crates/kiseki-chunk/src/async_ops.rs b/crates/kiseki-chunk/src/asyn
          };
          let mut op = Some(op);
          let mut out = None;
--        let ran = f.reclaim(&mut || {
-+        let ran = f.reclaim(&mut || { // MUTANT: the gate is taken before the store
+         let ran = f.reclaim(cover, &mut || {
              if let Some(op) = op.take() {
 -                out = Some(op(&mut inner));
 +                out = Some(op(&mut self.inner.write()));

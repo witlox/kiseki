@@ -56,7 +56,11 @@ async fn end_pin(
 ) -> Result<(), LogError> {
     read_index_tip(shard_id, store).await?;
     if !store.has_pin(&pin).await {
-        return Ok(());
+        // Whoever asked for it may have gone away while it was made.
+        store.pin_desk().settled().await;
+        if !store.has_pin(&pin).await {
+            return Ok(());
+        }
     }
     let to = Arc::clone(store);
     let ended = store.release_desk().ask(pin, move |which| async move {
@@ -145,12 +149,11 @@ mod tests {
     use std::time::Duration;
     use uuid::Uuid;
 
-    /// Whoever may see a namespace can ask as often as they like.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn releases_do_not_fill_the_log() {
-        let shard = ShardId(Uuid::from_u128(3));
+    /// A shard of one node that leads it.
+    async fn leader(n: u128) -> (ShardId, OrgId, Arc<OpenRaftLogStore>) {
+        let shard = ShardId(Uuid::from_u128(n));
         let tenant = OrgId(Uuid::from_u128(7));
-        let peers = BTreeMap::from([(1, "localhost:9471".to_owned())]);
+        let peers = BTreeMap::from([(1, format!("localhost:{}", 9468 + n))]);
         let store = OpenRaftLogStore::new(1, shard, tenant, &peers, None, None).await;
         let store = Arc::new(store.unwrap());
         store.initialize_membership(&peers).await.unwrap();
@@ -159,6 +162,13 @@ mod tests {
             assert!(Instant::now() < until, "no leader");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        (shard, tenant, store)
+    }
+
+    /// Whoever may see a namespace can ask as often as they like.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn releases_do_not_fill_the_log() {
+        let (shard, tenant, store) = leader(3).await;
         let ids = || (1..=20).map(Uuid::from_u128);
         let asked = ids().map(|id| AskedPin {
             id,
@@ -186,6 +196,29 @@ mod tests {
         assert_eq!(store.pins().await.len(), 0);
         let entries = applied().await - before;
         assert!(entries <= 3, "{entries} entries for 20 releases");
+    }
+
+    /// Who asked for it went away while it was made, and releases it at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pin_that_is_being_made_is_released_too() {
+        let (shard, tenant, store) = leader(4).await;
+        let id = Uuid::from_u128(1);
+        let asked = AskedPin {
+            id,
+            tenant,
+            namespace: NamespaceId(Uuid::from_u128(1)),
+            ttl_ms: 60_000,
+        };
+        let to = Arc::clone(&store);
+        let slow = store.pin_desk().ask(asked, move |asked| async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            to.make_pins(asked).await
+        });
+        let gone = tokio::time::timeout(Duration::from_millis(100), slow).await;
+        assert!(gone.is_err());
+        end_pin(shard, &store, (tenant, id)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(store.pins().await, []);
     }
 
     #[test]

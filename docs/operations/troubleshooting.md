@@ -434,8 +434,8 @@ Operations go on, and `kiseki-admin` tells the tenant's admin from when to when 
 | `kiseki_audit_spool_bytes`, `kiseki_audit_spool_max_bytes` | What waits on the system disk, and how much may. The second is a tenth of the disk, less what the audit group and, if the data is in files on the same filesystem, the segments take there. |
 
 The log of the node and of the group's leader names the device. What helps at once is a larger device, or to lift a hold. A lower limit
-(`kiseki-admin operation-records limits`) counts for new records, so it helps only later. While a retention hold on data exists, removed
-records do not free their bytes either.
+(`kiseki-admin operation-records limits`) counts for new records, so it helps only later. A retention
+hold on data does not keep the bytes of removed records.
 
 "No old audit record is removed" in the leader's log: half of the nodes or more have handed nothing over for ten minutes, so the
 log cannot tell how late it is. Nodes that were replaced count until they are evicted.

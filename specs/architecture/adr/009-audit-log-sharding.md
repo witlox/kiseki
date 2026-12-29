@@ -360,7 +360,7 @@ leaves and what the disk really has. The admission of metadata (I-SF2) counts th
   small when many receivers are away at once, so the last tenth is only for records that
   nothing keeps. A tenant that has no place stops there, and nobody with it.
 
-*How the ceiling is kept* (architect defaults, 2026-12-29, rev 3 after two reviews, amended after the review of the code; built, but for the second slice below). Rev 1 computed from the list of
+*How the ceiling is kept* (architect defaults, 2026-12-29, rev 3 after two reviews, amended after the review of the code; built). Rev 1 computed from the list of
 segments what the disks hold, and the two come apart: chunks that a retention hold keeps, disks of several kinds, a change
 of the nodes or of the number of copies, a node that says a wrong size. So the disks are measured.
 
@@ -409,10 +409,14 @@ of the nodes or of the number of copies, a node that says a wrong size. So the d
 - *Who sees it.* Gauges of the node: the fill, what the spool takes and may take, whether anybody has a place, and how many tenants have none. No
   tenant is named in them: `/metrics` asks nobody who they are.
 
-*Segments and the holds on data* (architect default, second slice; amends ADR-051, and needs a word in I-C2b, its kernel and its bridge). While any retention
-hold of ADR-010 exists no node frees a chunk. Under a hold of six years no segment would ever free its bytes, and after some time nobody would have a place. So a chunk
-of the cluster's own tenant is let through the fence. Only the hold is passed over: a node that is behind still frees nothing. It goes by the tenant and namespace of the chunk's
-row. A hold on that namespace or tenant is refused, which it is not today. And no tenant's object can be the same chunk: the server derives ids with a key of each tenant's own.
+*Segments and the holds on data* (architect default, built 2026-12-29; amends ADR-051's interim rule). While any retention
+hold of ADR-010 exists no node frees a chunk that a hold may cover. Under a hold of six years no segment would ever free its bytes, and after some time nobody would have a place.
+No hold covers a segment: one on the cluster's own tenant or namespace is refused. So for a chunk of which all rows are the cluster's own the fence counts no hold. Everything else
+is as for any chunk: a node that is behind frees nothing, and no shard may have a live row. It goes by the tenant of the
+chunk's rows and never by its label. The sweep knows the tenants of the rows that a chunk lost, not of one that it still has. That a tenant's
+object is never the same chunk stands on the ids: the server derives them with a key of each tenant's own (`TenantIsolated`). The leader of the control plane refuses such a hold too if a node of
+an older version forwards it. One that was there before is not kept.
+A copy that was left behind without any row has no tenant to go by, so under a hold it stays, as it does for all.
 
 **5. When a record goes.** It is past its limit, *and* the tenant's audit pipeline has
 confirmed it, if there is one, *and* no hold covers the tenant. One command of the group moves

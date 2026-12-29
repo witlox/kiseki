@@ -1,8 +1,8 @@
 --- a/crates/kiseki-log/src/raft_shard_store/pinning.rs
 +++ b/crates/kiseki-log/src/raft_shard_store/pinning.rs
-@@ -58,12 +58,7 @@
-     if !store.has_pin(&pin).await {
-         return Ok(());
+@@ -62,12 +62,7 @@
+             return Ok(());
+         }
      }
 -    let to = Arc::clone(store);
 -    let ended = store.release_desk().ask(pin, move |which| async move {

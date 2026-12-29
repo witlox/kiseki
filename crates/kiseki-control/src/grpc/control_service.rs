@@ -805,6 +805,14 @@ impl ControlService for ControlGrpc {
                 crate::retention::DurableHoldScope::Namespace(n.value)
             }
         };
+        // ADR-009 §4: the audit log's segments are freed whatever holds there are, so one on
+        // them would not be kept. A hold on audit records is another thing.
+        if scope.is_the_clusters_own() {
+            return Err(Status::invalid_argument(
+                "that is the audit log's own: no retention hold covers it, see \
+                 `kiseki-admin operation-records hold`",
+            ));
+        }
         // D28e: a hold is accepted only where the cluster can honour it:
         // recorded in the control-plane Raft, which every node's reclaim
         // fence reads (ADR-051 rev 2 Alternative C). Without that, the
@@ -1401,6 +1409,38 @@ mod retention_hold_tests {
             *rec.released.lock().unwrap(),
             vec!["litigation-1".to_owned()]
         );
+    }
+
+    /// @lemma I-C2b. The segments of the audit log are freed under any hold (ADR-009 §4), so
+    /// nobody may believe that one keeps them.
+    #[tokio::test]
+    async fn a_hold_on_the_clusters_own_is_refused() {
+        use pb::set_retention_hold_request::Scope;
+        let rec = Arc::new(Recorder::default());
+        let registry = Arc::clone(&rec) as Arc<dyn crate::retention::RetentionHoldRegistry>;
+        let svc = ControlGrpc::new(Arc::new(TenantStore::new()))
+            .with_hold_registry(registry)
+            .with_audit_recorder(Arc::new(NoAudit));
+        let own = uuid::Uuid::max();
+        let namespace = |value: String| Scope::NamespaceId(pb::NamespaceId { value });
+        let scopes = [
+            Scope::OrgId(pb::OrgId {
+                value: own.to_string(),
+            }),
+            namespace(own.to_string()),
+            namespace(own.simple().to_string().to_uppercase()),
+        ];
+        for scope in scopes {
+            let hold = admin(Request::new(pb::SetRetentionHoldRequest {
+                hold_id: "h".to_owned(),
+                scope: Some(scope),
+                ttl_seconds: 0,
+                reason: String::new(),
+            }));
+            let refused = svc.set_retention_hold(hold).await.expect_err("refused");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+        }
+        assert!(rec.set.lock().unwrap().is_empty());
     }
 
     /// D28e: a hold the cluster cannot honour is refused, not accepted.

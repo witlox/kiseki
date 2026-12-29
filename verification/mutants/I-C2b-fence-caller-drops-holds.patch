@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-chunk/src/reclaim_fence.rs b/crates/kiseki-chunk/src/reclaim_fence.rs
 --- a/crates/kiseki-chunk/src/reclaim_fence.rs
 +++ b/crates/kiseki-chunk/src/reclaim_fence.rs
-@@ -111,7 +111,7 @@
-     /// Whether chunk data may be physically reclaimed on this node now.
+@@ -146,7 +146,7 @@
      #[must_use]
-     pub fn reclaim_allowed(&self) -> bool {
--        let holds = u64::try_from(self.held.load(Ordering::SeqCst)).unwrap_or(u64::MAX);
-+        let holds = 0u64; // MUTANT: the caller passes no holds
+     pub fn reclaim_allowed(&self, cover: Cover) -> bool {
+         let holds = match cover {
+-            Cover::Holds => u64::try_from(self.held.load(Ordering::SeqCst)).unwrap_or(u64::MAX),
++            Cover::Holds => 0,
+             Cover::Nothing => 0,
+         };
          let unapplied = self.applied.load(Ordering::SeqCst) < self.appended.load(Ordering::SeqCst);
-         crate::reclaim_fence_kernel::reclaim_permitted(
-             holds,

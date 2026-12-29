@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1898,7 +1898,7 @@
+             }
+             // A node of an older version does not refuse it itself (ADR-009 §4).
+             if let ControlCommand::SetRetentionHold { record, .. } = &cmd {
+-                if DurableHoldScope::from(record.scope.clone()).is_the_clusters_own() {
++                if false && DurableHoldScope::from(record.scope.clone()).is_the_clusters_own() {
+                     return Err(Status::invalid_argument(
+                         "SubmitControlCommand: no retention hold covers the audit log's own",
+                     ));

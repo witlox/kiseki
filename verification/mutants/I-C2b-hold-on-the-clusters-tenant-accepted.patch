@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/retention.rs
++++ b/crates/kiseki-control/src/retention.rs
+@@ -26,7 +26,7 @@
+     pub fn is_the_clusters_own(&self) -> bool {
+         use kiseki_common::ids::{NamespaceId, OrgId};
+         match self {
+-            Self::Org(org) => *org == OrgId::CLUSTER,
++            Self::Org(org) => *org == OrgId::CLUSTER && false,
+             Self::Namespace(name) => uuid::Uuid::parse_str(name)
+                 .is_ok_and(|id| NamespaceId(id) == NamespaceId::AUDIT_SEGMENTS),
+         }

@@ -24,7 +24,13 @@ fn small_size() -> u64 {
 
 #[given("a 3-node mTLS kiseki cluster of its own with small disks")]
 async fn given_small_cluster(w: &mut KisekiWorld) {
-    of_its_own(w, DEVICE, vec![]).await;
+    // What is removed is off the disks soon, on every node.
+    let soon = [
+        ("KISEKI_CHUNK_GC_INTERVAL_S", "1"),
+        ("KISEKI_CHUNK_RECLAIM_GRACE_S", "2"),
+    ];
+    let soon = soon.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    of_its_own(w, DEVICE, soon.to_vec()).await;
 }
 
 /// Such small disks that a tenth of one is full after some thousand records.
@@ -69,6 +75,29 @@ async fn when_held(w: &mut KisekiWorld) {
     assert!(held["removed_before"].is_null(), "{held}");
 }
 
+/// While there is one, no node frees anything that a hold may cover (ADR-051).
+#[when("a cluster admin sets a retention hold on the data of a namespace")]
+async fn when_data_held(w: &mut KisekiWorld) {
+    use kiseki_proto::v1::{
+        set_retention_hold_request::Scope, NamespaceId, SetRetentionHoldRequest,
+    };
+    let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
+    let port = cluster(w).node(1).ports.grpc_data;
+    let root = certs.mint_admin_cert("root");
+    let mut control = crate::steps::multi_node_admin::mtls_control_client(certs, port, &root).await;
+    let hold = |on: String| SetRetentionHoldRequest {
+        hold_id: "case-7".to_owned(),
+        scope: Some(Scope::NamespaceId(NamespaceId { value: on })),
+        ttl_seconds: 0,
+        reason: "bdd".to_owned(),
+    };
+    let own = control.set_retention_hold(hold(uuid::Uuid::max().to_string()));
+    let refused = own.await.expect_err("that is the audit log's own");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+    let held = control.set_retention_hold(hold("trials".to_owned()));
+    held.await.expect("a hold");
+}
+
 #[when("clients store more at every node than there is room for records")]
 async fn when_much(w: &mut KisekiWorld) {
     let load = Load::of_sizes(w, small_size, Duration::ZERO);
@@ -94,12 +123,26 @@ async fn then_none_left(w: &mut KisekiWorld) {
     let trail = complete_trail(w, COUNTS).await;
     assert_eq!(trail.removed.len(), 0, "I-A8: {:?}", trail.removed);
     all_on_record(&writes(w), &trail);
+    w.people.filled[0] = metric(w, "kiseki_audit_records_device_permille").await;
 }
 
 #[when("the tenant's admin lifts the hold")]
 async fn when_lifted(w: &mut KisekiWorld) {
     let held = hold(w, "off");
     assert!(held["by_tenant_since"].is_null(), "{held}");
+}
+
+#[then("the disks get that room back, for no retention hold covers the audit log")]
+async fn then_room_back(w: &mut KisekiWorld) {
+    let (before, until) = (w.people.filled[0], Instant::now() + LOOKED);
+    loop {
+        let now = metric(w, "kiseki_audit_records_device_permille").await;
+        if now.iter().zip(before).all(|(now, before)| *now < before) {
+            return;
+        }
+        assert!(Instant::now() < until, "I-C2b: {before:?}, now {now:?}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 #[then("the oldest records leave at every node, and the audit log says up to when")]
