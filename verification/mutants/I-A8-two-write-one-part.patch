@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_pipeline.rs
++++ b/crates/kiseki-server/src/bin/admin/records_pipeline.rs
+@@ -164,7 +164,7 @@
+     fn new(directory: &Path) -> std::io::Result<Self> {
+         make_directory(directory)?;
+         clear(directory)?;
+-        let part = directory.join(format!("{NAME}{}.part", uuid::Uuid::new_v4()));
++        let part = directory.join(format!("{NAME}{}.part", std::process::id()));
+         let mut options = File::options();
+         // They say who did what.
+         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);

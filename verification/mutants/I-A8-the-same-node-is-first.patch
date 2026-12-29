@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -93,7 +93,7 @@
+ fn begin_with(nodes: usize, now_ms: u64) -> usize {
+     let nodes = u64::try_from(nodes).unwrap_or(u64::MAX).max(1);
+     let any = usize::try_from(now_ms / 2 % nodes).unwrap_or(0);
+-    if now_ms % 2 == 0 {
++    if any == any {
+         0
+     } else {
+         any

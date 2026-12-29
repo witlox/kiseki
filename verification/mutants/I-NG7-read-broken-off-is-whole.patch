@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-server/src/operation_records/reading.rs b/crates/kiseki-server/src/operation_records/reading.rs
 --- a/crates/kiseki-server/src/operation_records/reading.rs
 +++ b/crates/kiseki-server/src/operation_records/reading.rs
-@@ -102,7 +102,7 @@
+@@ -177,7 +177,7 @@
          let end = futures::stream::once(ended).filter_map(|ended| match ended {
              Ok(Ok(())) => None,
              Ok(Err(why)) => Some(Err(why)),
 -            Err(_) => Some(Err(Status::internal("the answer broke off"))),
 +            Err(_) => None,
          });
-         Ok(Box::pin(answer.chain(end)))
+         Box::pin(answer.chain(end))
      }

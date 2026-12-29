@@ -6,16 +6,17 @@
 
 use std::future::Future;
 
-use kiseki_common::ids::{NodeId, OrgId};
+use kiseki_common::ids::{CompositionId, NodeId, OrgId};
 use tokio::sync::mpsc;
 
-use super::ledger::Told;
+use super::fetch::Fetched;
+use super::ledger::{PipelineOf, Told};
 use super::record::Record;
 use super::segment::{hash, NotASegment, Segment};
 use super::ship::{NotTaken, Objects, Stored};
 
 /// So many records are given at a time.
-const AT_ONCE: usize = 1000;
+pub(super) const AT_ONCE: usize = 1000;
 
 /// Whose records, and of when.
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +52,8 @@ pub enum Part {
         /// Those that ended before this were there and have been removed, as the audit log's
         /// limits say (`I-A8`). 0: none.
         removed_before_ms: u64,
+        /// For the receiver of a pipeline: it has what ended before this, and the answer is the rest.
+        confirmed_ms: Option<u64>,
     },
     /// Records, in the order in which the requests ended.
     Records(Vec<Record>),
@@ -62,13 +65,23 @@ pub enum Part {
         records: u64,
         /// Why.
         why: String,
+        /// Which segment has them.
+        segment: CompositionId,
+        /// The tenant's admin has the receiver go on without it.
+        given_up: bool,
     },
+    /// For the receiver of a pipeline.
+    Fetched(Fetched),
+    /// The last part of an answer for the receiver of a pipeline, if there is more than it has.
+    More,
 }
 
 /// Who knows which segments there are.
 pub trait Lists: Send + Sync + 'static {
     /// Everything about `tenant`, node by node, as it is now.
     fn of(&self, tenant: OrgId) -> impl Future<Output = Result<Vec<Told>, NotTaken>> + Send;
+    /// What is known of its pipeline.
+    fn pipeline(&self, tenant: OrgId) -> impl Future<Output = Result<PipelineOf, NotTaken>> + Send;
 }
 
 /// Whether the records of `part` are among those of `whole`, which was merged of it.
@@ -78,7 +91,10 @@ fn is_in(part: &Stored, whole: &Stored) -> bool {
 }
 
 /// The records of `stored`, which has to be what the group says.
-async fn records<O: Objects>(objects: &O, stored: Stored) -> Result<Vec<Record>, String> {
+pub(super) async fn records<O: Objects>(
+    objects: &O,
+    stored: Stored,
+) -> Result<Vec<Record>, String> {
     let bytes = objects.get(stored.object).await;
     let bytes = bytes.map_err(|e| e.to_string())?;
     let opened = tokio::task::spawn_blocking(move || {
@@ -113,6 +129,7 @@ pub async fn read<L: Lists, O: Objects>(
             lost: lost.collect(),
             missing_ms: missing.collect(),
             removed_before_ms: told.horizon_ms,
+            confirmed_ms: None,
         };
         if to.send(head).await.is_err() {
             return Ok(());
@@ -153,6 +170,8 @@ pub async fn read<L: Lists, O: Objects>(
                                 ended_ms: stored.ended_ms,
                                 records: stored.records,
                                 why,
+                                segment: stored.object,
+                                given_up: false,
                             };
                             if to.send(unreadable).await.is_err() {
                                 return Ok(());

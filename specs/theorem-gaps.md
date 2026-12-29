@@ -445,3 +445,9 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G53 | `I-WA3`, `I-WA5`, `I-WA7`, `I-WA10`, `I-WA17`, `I-Auth3` | The rows of the advisory service speak of the *workload* that a caller's certificate names. `I-Auth3` says that no certificate names one: workloads are not encoded below the tenant. So nothing could check them as they were written, and nothing did: every workflow was everybody's | **Resolved 2026-12-29 (analyst default; the owner may reverse).** As long as no credential of the advisory service names a workload, the tenant stands for it in these rows. Between tenants they hold as written. Inside a tenant, whoever has a workflow's reference can use it, and the tenant's budgets are shared by its workloads. To tell them apart, the advisory service would have to take the token identities of ADR-059, as the native API does; it does not yet. The five rows say so (`I-WA17` too) |
+
+### G54 — a record that the pipeline can never have (2026-12-29)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G54 | (A) `A_retention`, `I-A8` | "Only when the tenant's audit pipeline has confirmed this very record" has no answer for a record that cannot be read any more, as when more copies of a segment were lost than the failure model allows. The receiver can never confirm it, so nothing after it at that node would ever leave, and in the end the tenant would have no room for new records | **Resolved 2026-12-29 (analyst default; the owner may reverse).** The tenant's admin, and nobody else, can have the pipeline go on without such a segment. That is a policy change, on record before it happens, and the receiver gets a note in the place of the records, with their number and times. The kernel is unchanged: what was given up counts as confirmed. In Lean: `Sys.givenUp`, the step `giveUp`, and `A_retention` lets a record go that the pipeline has *or goes without* |

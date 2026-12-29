@@ -20,7 +20,11 @@ const PAUSE: Duration = Duration::from_millis(50);
 const STILL_MS: u64 = 10 * 60_000;
 
 /// For as long as the process runs.
-pub async fn watch(group: Arc<OpenRaftAuditStore>, objects: impl Objects) {
+pub async fn watch(
+    group: Arc<OpenRaftAuditStore>,
+    objects: impl Objects,
+    waits: Option<prometheus::IntGauge>,
+) {
     let (mut owed, mut still) = (Vec::new(), false);
     loop {
         tokio::time::sleep(EVERY).await;
@@ -36,7 +40,18 @@ pub async fn watch(group: Arc<OpenRaftAuditStore>, objects: impl Objects) {
             );
         }
         still = is_still;
+        if let Some(waits) = &waits {
+            waits.set(waits_since(&group).await);
+        }
     }
+}
+
+/// In seconds since 1970: since when something waits for the receiver of a tenant's records. 0 if
+/// nothing does, or if another node leads the group.
+async fn waits_since(group: &OpenRaftAuditStore) -> i64 {
+    let oldest = |ledger: &Ledger| ledger.waiting().iter().map(|of| of.since_ms).min();
+    let oldest = group.operations(oldest).await.ok().flatten();
+    oldest.map_or(0, |ms| i64::try_from(ms / 1000).unwrap_or(i64::MAX))
 }
 
 /// `owed` are the segments that no list has any more, and that are still there. If the node

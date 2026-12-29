@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ship.rs
++++ b/crates/kiseki-audit/src/operations/ship.rs
+@@ -430,7 +430,7 @@
+     /// segments could not be told apart by their time, and none could leave without the other.
+     fn after_ms(&self) -> u64 {
+         let latest = self.latest.values().copied().max();
+-        latest.map_or(0, |latest| latest + 1)
++        latest.unwrap_or(0)
+     }
+ 
+     const fn new(node: NodeId, range: (u64, u64)) -> Self {

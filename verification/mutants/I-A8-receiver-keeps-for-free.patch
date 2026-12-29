@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -256,7 +256,7 @@
+             kept.fold(0, u64::saturating_add)
+         };
+         let with_receiver = self.pipelines.iter().filter(|(_, p)| p.is_on());
+-        let kept = self.holds.keys().chain(with_receiver.map(|(t, _)| t));
++        let kept = self.holds.keys().chain(with_receiver.map(|(t, _)| t).take(0));
+         Listed {
+             nodes: there.map(|(id, node)| (*id, node.fits.known())).collect(),
+             kept: kept.map(|t| (*t, own(t))).collect(),

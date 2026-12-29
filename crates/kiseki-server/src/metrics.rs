@@ -93,6 +93,8 @@ pub struct KisekiMetrics {
     pub audit_records_device_permille: IntGauge,
     /// 1 if no operation on this node leaves a record because there is no room (I-A8).
     pub audit_records_no_room: IntGauge,
+    /// Since when something waits for the receiver of a tenant's records (`I-A8`).
+    pub audit_pipeline_oldest_timestamp: IntGauge,
     /// So many tenants get no record on this node, if it is not all of them (I-A8).
     pub audit_records_tenants_without_room: IntGauge,
     /// What waits on this node's own disk (I-A8).
@@ -486,6 +488,15 @@ impl KisekiMetrics {
         .expect("metric");
         registry
             .register(Box::new(audit_records_tenants_without_room.clone()))
+            .expect("register");
+        let audit_pipeline_oldest_timestamp = IntGauge::new(
+            "kiseki_audit_pipeline_oldest_timestamp_seconds",
+            "When the oldest record of operations ended that a tenant's receiver has not confirmed \
+             (Unix time); 0 if nothing waits, and at every node but the leader of the audit log",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_pipeline_oldest_timestamp.clone()))
             .expect("register");
         let audit_spool_bytes = IntGauge::new(
             "kiseki_audit_spool_bytes",
@@ -914,6 +925,7 @@ impl KisekiMetrics {
             audit_records_taken_timestamp,
             audit_records_device_permille,
             audit_records_no_room,
+            audit_pipeline_oldest_timestamp,
             audit_records_tenants_without_room,
             audit_spool_bytes,
             audit_spool_max_bytes,

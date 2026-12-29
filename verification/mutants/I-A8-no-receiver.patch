@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -323,7 +323,7 @@
+             && goes.all(|s| {
+                 record_may_leave(
+                     held,
+-                    has_receiver,
++                    false,
+                     confirmed(s),
+                     ended(s),
+                     true,

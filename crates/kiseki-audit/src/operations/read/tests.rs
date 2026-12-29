@@ -28,6 +28,10 @@ impl Lists for There {
     async fn of(&self, tenant: OrgId) -> Result<Vec<Told>, NotTaken> {
         Ok(self.0.lock().unwrap().ledger.of(tenant))
     }
+
+    async fn pipeline(&self, tenant: OrgId) -> Result<PipelineOf, NotTaken> {
+        Ok(self.0.lock().unwrap().ledger.pipeline(tenant))
+    }
 }
 
 async fn asked<L: Lists>(lists: &L, there: &There, question: Question) -> Vec<Part> {
@@ -146,6 +150,7 @@ async fn what_is_missing_is_told() {
             lost: if lost { vec![(1000, 2000, 7)] } else { vec![] },
             missing_ms: if missing { vec![(3000, 4000)] } else { vec![] },
             removed_before_ms: 0,
+            confirmed_ms: None,
         };
         assert_eq!(all, [told], "{from} {to}");
     }
@@ -216,6 +221,10 @@ impl Lists for Then {
     async fn of(&self, _: OrgId) -> Result<Vec<Told>, NotTaken> {
         Ok(self.0.lock().unwrap().pop().unwrap())
     }
+
+    async fn pipeline(&self, _: OrgId) -> Result<PipelineOf, NotTaken> {
+        unreachable!("an auditor does not ask for it")
+    }
 }
 
 /// Gives a list, and then segments are merged: what the list names is gone.
@@ -231,6 +240,10 @@ impl Lists for ThenMerged {
             Some(old) => Ok(old),
             None => self.there.of(tenant).await,
         }
+    }
+
+    async fn pipeline(&self, _: OrgId) -> Result<PipelineOf, NotTaken> {
+        unreachable!("an auditor does not ask for it")
     }
 }
 

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/ledger/removal.rs
 +++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
-@@ -198,7 +198,7 @@
+@@ -233,7 +233,7 @@
  
      /// What the tenants have at `node` that nothing keeps, which is what counts for the limit.
      fn counted(&self, node: &OfNode) -> BTreeMap<Uuid, u64> {
 -        let free = node.tenants.iter().filter(|(id, _)| !self.is_held(**id));
 +        let free = node.tenants.iter().filter(|_| true);
-         let sizes = free.map(|(id, tenant)| (*id, tenant.size()));
-         sizes.filter(|(_, size)| *size > 0).collect()
-     }
+         let sizes = free.map(|(id, tenant)| {
+             let fetched = tenant.fetched_to(self.has_receiver(*id));
+             let waits = tenant.size_from(fetched);

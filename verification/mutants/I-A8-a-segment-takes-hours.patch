@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -202,7 +202,7 @@
+                 if some.is_empty() {
+                     break;
+                 }
+-                if Instant::now() >= self.until {
++                if false {
+                     self.is_more = true;
+                     return Ok(Some(()));
+                 }

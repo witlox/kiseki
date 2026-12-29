@@ -6,7 +6,7 @@ use kiseki_common::ids::{CompositionId, NodeId, OrgId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::ledger::{Answer, Change, Held, LimitsOf, Told};
+use super::ledger::{Answer, Change, Held, LimitsOf, PipelineOf, Told, Waiting};
 use super::limits::SetLimits;
 use super::merge::List;
 use super::places::{Filled, Places};
@@ -46,6 +46,10 @@ pub enum Ask {
         /// As it measured them.
         filled: Filled,
     },
+    /// [`Ledger::pipeline`].
+    Pipeline(OrgId),
+    /// [`Ledger::waiting`].
+    Waiting,
 }
 
 impl Ask {
@@ -58,7 +62,15 @@ impl Ask {
             Self::Of(_)
             | Self::Limits
             | Self::Held(_)
-            | Self::Change(Change::Limits { .. } | Change::Hold { .. }) => return None,
+            | Self::Pipeline(_)
+            | Self::Waiting
+            | Self::Change(
+                Change::Limits { .. }
+                | Change::Hold { .. }
+                | Change::Pipeline { .. }
+                | Change::Confirm { .. }
+                | Change::GiveUp { .. },
+            ) => return None,
             Self::Change(Change::HandOver(file) | Change::Taken { file, .. }) => file.node,
             Self::Change(Change::Gone(gone)) => gone.node,
             Self::Change(Change::Remove(remove)) => remove.node,
@@ -96,6 +108,10 @@ pub enum Reply {
     Held(Held),
     /// To [`Ask::Filled`].
     Places(Places),
+    /// To [`Ask::Pipeline`].
+    Pipeline(PipelineOf),
+    /// To [`Ask::Waiting`].
+    Waiting(Vec<Waiting>),
 }
 
 impl<L: Link> Asked<L> {
@@ -194,6 +210,13 @@ impl<L: Link> Lists for Asked<L> {
     async fn of(&self, tenant: OrgId) -> Result<Vec<Told>, NotTaken> {
         match self.0.ask(Ask::Of(tenant)).await? {
             Reply::Of(told) => Ok(told),
+            _ => Err(mixed_up()),
+        }
+    }
+
+    async fn pipeline(&self, tenant: OrgId) -> Result<PipelineOf, NotTaken> {
+        match self.0.ask(Ask::Pipeline(tenant)).await? {
+            Reply::Pipeline(pipeline) => Ok(pipeline),
             _ => Err(mixed_up()),
         }
     }

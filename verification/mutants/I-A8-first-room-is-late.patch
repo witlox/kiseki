@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -80,7 +80,7 @@
+ impl Fits {
+     fn set(&mut self, at_ms: u64, room: Room) {
+         let Some(fits) = room.fits() else { return };
+-        if self.known().is_none() {
++        if self.known() == Some(0) {
+             self.0 = Since::begin(fits);
+         }
+         self.0.set(at_ms, fits);

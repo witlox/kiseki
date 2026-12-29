@@ -69,7 +69,7 @@ fn ms_of(text: &str) -> u64 {
 /// What `kiseki-admin operation-records read` tells the admin of a tenant.
 #[derive(Debug, Default)]
 pub(super) struct Trail {
-    records: Vec<serde_json::Value>,
+    pub(super) records: Vec<serde_json::Value>,
     /// Up to when each node's records are there.
     complete: std::collections::BTreeMap<u64, u64>,
     /// The node, and from when to when.
@@ -88,8 +88,13 @@ pub(super) fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String
         Err(why) if !why.contains("this is not all") => return Err(why),
         _ => {}
     }
+    Ok(told_by(&told))
+}
+
+/// What these lines of `--json` say.
+pub(super) fn told_by(lines: &str) -> Trail {
     let mut trail = Trail::default();
-    for line in told.lines() {
+    for line in lines.lines() {
         let line: serde_json::Value = serde_json::from_str(line).expect("JSON");
         let at = |value: &serde_json::Value| ms_of(value.as_str().expect("a time"));
         let node = line["node"].as_u64().expect("a node");
@@ -106,7 +111,7 @@ pub(super) fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String
             trail.records.push(line);
         }
     }
-    Ok(trail)
+    trail
 }
 
 /// The audit log once it has every node's records up to now.
@@ -430,7 +435,11 @@ impl Load {
 
     /// Each request has the size that `next` gives, no two of them the same. A client waits for
     /// `pause` between two objects.
-    pub(super) fn of_sizes(w: &KisekiWorld, next: fn() -> u64, pause: Duration) -> Self {
+    pub(super) fn of_sizes(
+        w: &KisekiWorld,
+        next: impl Fn() -> u64 + Clone + Send + 'static,
+        pause: Duration,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicUsize::new(0));
         let https = tenant_https(cluster(w), OrgId(OWNER)).expect("a client");
@@ -438,7 +447,7 @@ impl Load {
         for node in NODES {
             let port = cluster(w).node(node).ports.s3_http;
             for _ in 0..3 {
-                let (stop, https) = (Arc::clone(&stop), https.clone());
+                let (stop, https, next) = (Arc::clone(&stop), https.clone(), next.clone());
                 let done = Arc::clone(&done);
                 clients.push(tokio::spawn(async move {
                     let mut asked = Vec::new();

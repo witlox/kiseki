@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -188,7 +188,7 @@
+                     return Ok(self.give(unreadable(why, false)).await);
+                 }
+             };
+-            some.retain(|r| r.at_ms >= has);
++            
+             loop {
+                 let rest = some.split_off(some.len().min(AT_ONCE));
+                 let then = rest.first().map_or(next, |r| r.at_ms.min(next));

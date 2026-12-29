@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-audit/src/operations/read.rs b/crates/kiseki-audit/src/operations/read.rs
 --- a/crates/kiseki-audit/src/operations/read.rs
 +++ b/crates/kiseki-audit/src/operations/read.rs
-@@ -142,7 +142,8 @@
-                                 records: stored.records,
-                                 why,
+@@ -173,7 +173,8 @@
+                                 segment: stored.object,
+                                 given_up: false,
                              };
 -                            if to.send(unreadable).await.is_err() {
 +                            drop(unreadable);

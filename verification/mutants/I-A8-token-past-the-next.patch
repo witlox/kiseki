@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -191,7 +191,7 @@
+             some.retain(|r| r.at_ms >= has);
+             loop {
+                 let rest = some.split_off(some.len().min(AT_ONCE));
+-                let then = rest.first().map_or(next, |r| r.at_ms.min(next));
++                let then = rest.first().map_or(next, |_| next);
+                 if !some.is_empty() && self.give(Part::Records(some)).await.is_none() {
+                     return Ok(None);
+                 }

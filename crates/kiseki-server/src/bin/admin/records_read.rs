@@ -12,6 +12,9 @@ use super::{on_control_leader, ServerTarget};
 
 pub const DAY_MS: u64 = 86_400_000;
 
+/// A thousand records are in one message, each with names of any length.
+pub const MESSAGE: usize = 64 << 20;
+
 /// `2026-12-28T17:00:00Z`, or a day alone for its beginning, in milliseconds since 1970.
 pub fn time(text: &str) -> Result<u64, String> {
     let wrong = || format!("`{text}` is not a time such as 2026-12-28T17:00:00Z (UTC)");
@@ -191,11 +194,14 @@ pub fn lines(part: Part, node: &mut u64, json: bool) -> String {
             last_ms,
             records,
             why,
+            segment,
+            given_up,
         }) => {
             let (first, last) = (shown(first_ms), shown(last_ms));
             let _ = if json {
                 let line = serde_json::json!({
                     "node": node, "unreadable": records, "first": first, "last": last, "why": why,
+                    "segment": segment, "given_up": given_up,
                 });
                 writeln!(text, "{line}")
             } else {
@@ -206,6 +212,8 @@ pub fn lines(part: Part, node: &mut u64, json: bool) -> String {
                 )
             };
         }
+        // Not a part of what was done.
+        Part::Fetched(_) | Part::More(_) => {}
     }
     text
 }
@@ -219,7 +227,7 @@ fn is_incomplete(part: &Part, from_ms: u64, to_ms: u64) -> bool {
                 || of.complete_to_ms < to_ms.max(1)
                 || from_ms < of.removed_before_ms
         }
-        Part::Records(_) => false,
+        Part::Records(_) | Part::Fetched(_) | Part::More(_) => false,
         Part::Unreadable(_) => true,
     }
 }
@@ -229,7 +237,8 @@ fn is_incomplete(part: &Part, from_ms: u64, to_ms: u64) -> bool {
 pub fn run(from_ms: u64, to_ms: u64, at: &ServerTarget, json: bool) -> Result<String, String> {
     let incomplete = on_control_leader(at, |channel| async move {
         let ask = pb::ReadOperationRecordsRequest { from_ms, to_ms };
-        let answer = Client::new(channel).read_operation_records(ask).await?;
+        let mut client = Client::new(channel).max_decoding_message_size(MESSAGE);
+        let answer = client.read_operation_records(ask).await?;
         let mut parts = answer.into_inner();
         let (mut node, mut incomplete) = (0, false);
         while let Some(part) = parts.message().await? {
@@ -359,6 +368,7 @@ mod tests {
             complete_to_ms: 5000,
             gaps: vec![gap(Some(9)), gap(None)],
             removed_before_ms: 0,
+            confirmed_ms: None,
         };
         assert!(is_incomplete(&Part::Node(of.clone()), 0, 0));
         let whole = |complete_to_ms| {
@@ -386,6 +396,8 @@ mod tests {
             last_ms: 2000,
             records: 5,
             why: "gone".into(),
+            segment: String::new(),
+            given_up: false,
         };
         assert!(is_incomplete(&Part::Unreadable(part.clone()), 0, 0));
         let text = lines(Part::Unreadable(part), &mut node, false);
@@ -400,6 +412,7 @@ mod tests {
             complete_to_ms: 5000,
             gaps: Vec::new(),
             removed_before_ms: 3000,
+            confirmed_ms: None,
         };
         assert!(is_incomplete(&Part::Node(of.clone()), 2999, 0));
         assert!(!is_incomplete(&Part::Node(of.clone()), 3000, 0));

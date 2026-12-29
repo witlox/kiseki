@@ -2,8 +2,10 @@
 //! amendment of 2026-12-28): the server implements this over the control-plane Raft.
 
 use kiseki_common::ids::{NamespaceId, NodeId, OrgId};
+use kiseki_proto::v1 as pb;
 use serde::{Deserialize, Serialize};
 use tonic::Status;
+use uuid::Uuid;
 
 /// One switch, and what it is set to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,12 @@ pub trait RecordsReader: Send + Sync {
     /// `UNAVAILABLE`: the audit log or the tenant's keys are not to be had now. The same can
     /// come as the last part.
     async fn read(&self, tenant: OrgId, from_ms: u64, to_ms: u64) -> Result<Parts, Status>;
+
+    /// What the receiver of its pipeline has not confirmed.
+    ///
+    /// # Errors
+    /// Like [`Self::read`]. `FAILED_PRECONDITION`: it has no pipeline.
+    async fn fetch(&self, tenant: OrgId) -> Result<Parts, Status>;
 }
 
 /// How long records are kept, and how much of a node's capacity they may take (`I-A8`).
@@ -91,6 +99,41 @@ pub trait RecordsKeeper: Send + Sync {
     /// # Errors
     /// `UNAVAILABLE`: the audit log did not say that it is so.
     async fn hold(&self, tenant: OrgId, by: RecordHolder, on: bool) -> Result<(), Status>;
+
+    /// The pipeline of `tenant`.
+    ///
+    /// # Errors
+    /// Like [`Self::limits`].
+    async fn pipeline(&self, tenant: OrgId) -> Result<pb::RecordPipeline, Status>;
+
+    /// `tenant` has a pipeline, or has none any more.
+    ///
+    /// # Errors
+    /// Like [`Self::hold`].
+    async fn set_pipeline(&self, tenant: OrgId, on: bool) -> Result<(), Status>;
+
+    /// The receiver, who is called `by`, has these. Gives the nodes for which that holds.
+    ///
+    /// # Errors
+    /// Like [`Self::hold`].
+    async fn confirm(
+        &self,
+        tenant: OrgId,
+        fetched: Vec<pb::RecordsFetched>,
+        by: String,
+    ) -> Result<Vec<u64>, Status>;
+
+    /// The receiver goes on without a segment.
+    ///
+    /// # Errors
+    /// `NOT_FOUND`: there is none, or no pipeline. Else like [`Self::hold`].
+    async fn give_up(&self, tenant: OrgId, node: NodeId, segment: Uuid) -> Result<(), Status>;
+
+    /// How much waits for the receivers of all tenants.
+    ///
+    /// # Errors
+    /// Like [`Self::limits`].
+    async fn waiting(&self) -> Result<Vec<pb::list_waiting_records_response::Waiting>, Status>;
 }
 
 /// Where the switches are.

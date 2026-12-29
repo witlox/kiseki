@@ -29,6 +29,8 @@ mod providers;
 mod read_pins;
 #[path = "admin/records_kept.rs"]
 mod records_kept;
+#[path = "admin/records_pipeline.rs"]
+mod records_pipeline;
 #[path = "admin/records_read.rs"]
 mod records_read;
 #[path = "admin/rights.rs"]
@@ -1030,7 +1032,7 @@ enum BreakGlassStep {
 /// The servers, asked in turn for the one that leads, and the operator's mTLS
 /// material. Flags win over `KISEKI_KEYSERVER` (or `KISEKI_CONTROL`),
 /// `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT` and `KISEKI_ADMIN_KEY`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ServerTarget {
     addrs: Vec<String>,
     ca: String,
@@ -1143,6 +1145,11 @@ fn print_usage() {
          \x20                                a cluster admin names the tenant\n\
          \x20 operation-records limits show   How long records are kept, for a cluster admin\n\
          \x20 operation-records limits [node <id>] [<n> days] [<n> percent]\n\
+         \x20 operation-records pipeline show|on|off   No record leaves before the tenant's\n\
+         \x20                                receiver has it\n\
+         \x20 operation-records receive <directory> [once]   Be that receiver\n\
+         \x20 operation-records pipeline give-up <node> <segment>   It goes on without this one\n\
+         \x20 operation-records pipeline waiting   For whom how much waits, for a cluster admin\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 config show [--node N | --all] Show runtime knobs\n\
          \x20 --version                      Print version\n\

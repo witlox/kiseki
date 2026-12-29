@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/ship.rs
 +++ b/crates/kiseki-audit/src/operations/ship.rs
-@@ -397,7 +397,7 @@
-     let segments = segments.collect();
-     // A clock that was set back: what comes after this file is later than all that is in it.
-     let latest = packing.latest.values().copied().max();
--    let complete_to_ms = complete_to_ms.max(latest.unwrap_or(0));
-+    let complete_to_ms = complete_to_ms.max(latest.unwrap_or(0).min(0));
-     let told = HandOver {
-         node,
-         after: position.last,
+@@ -430,7 +430,7 @@
+     /// segments could not be told apart by their time, and none could leave without the other.
+     fn after_ms(&self) -> u64 {
+         let latest = self.latest.values().copied().max();
+-        latest.map_or(0, |latest| latest + 1)
++        latest.map_or(0, |_| 0)
+     }
+ 
+     const fn new(node: NodeId, range: (u64, u64)) -> Self {

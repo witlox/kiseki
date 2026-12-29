@@ -430,7 +430,8 @@ Operations go on, and `kiseki-admin` tells the tenant's admin from when to when 
 |---|---|
 | `kiseki_audit_records_device_permille` | What segments take of the data device that is fullest of them, in thousandths. At 90 on one device of any node all nodes stop, and go on below 85. Alert at 50. |
 | `kiseki_audit_records_no_room` | 1 while no operation on this node leaves a record. Alert at once. |
-| `kiseki_audit_records_tenants_without_room` | So many tenants leave none, because a hold keeps too much of theirs, or because they have too much in the spool while the audit group is away. |
+| `kiseki_audit_records_tenants_without_room` | So many tenants leave none, because a hold, or a receiver that does not come, keeps too much of theirs, or because they have too much in the spool while the audit group is away. |
+| `kiseki_audit_pipeline_oldest_timestamp_seconds` | When the oldest record ended that the receiver of some tenant has not confirmed; 0 if there is none. The leader of the audit log has it, so look at the highest of all nodes. Alert if it is days behind. `kiseki-admin operation-records pipeline waiting` says whose it is. |
 | `kiseki_audit_spool_bytes`, `kiseki_audit_spool_max_bytes` | What waits on the system disk, and how much may. The second is a tenth of the disk, less what the audit group and, if the data is in files on the same filesystem, the segments take there. |
 
 The log of the node and of the group's leader names the device. What helps at once is a larger device, or to lift a hold. A lower limit

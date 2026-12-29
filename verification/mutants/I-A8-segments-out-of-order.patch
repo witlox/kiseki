@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -91,7 +91,7 @@
+     pub(super) fn insert(&mut self, stored: Stored) {
+         let there = &self.segments;
+         let at = there.partition_point(|s| s.ended_ms.1 <= stored.ended_ms.1);
+-        self.segments.insert(at, stored);
++        let _ = at; self.segments.push(stored);
+     }
+ }
+ 

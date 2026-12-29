@@ -1,0 +1,15 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -281,10 +281,8 @@
+             node,
+             segment,
+         };
+-        audited(recorder, actor, action, move || async move {
+-            keeper.give_up(tenant, node, segment).await
+-        })
+-        .await?;
++        let _ = (recorder, actor, action);
++        keeper.give_up(tenant, node, segment).await?;
+         Ok(Response::new(pb::GiveUpRecordsResponse {}))
+     }
+ 

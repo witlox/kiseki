@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-server/src/operation_records/reading.rs b/crates/kiseki-server/src/operation_records/reading.rs
 --- a/crates/kiseki-server/src/operation_records/reading.rs
 +++ b/crates/kiseki-server/src/operation_records/reading.rs
-@@ -42,7 +42,7 @@
+@@ -47,7 +47,7 @@
  const AT_ONCE: usize = 4;
  
  /// Who takes nothing for so long gives their place to others.
 -const PATIENCE: Duration = Duration::from_secs(60);
 +const PATIENCE: Duration = Duration::from_secs(600_000);
  
- /// The tenants whose records are being read.
- #[derive(Clone, Default)]
+ /// So many receivers of a pipeline read beside them: they come back every minute, and nobody who
+ /// reads now and then takes their places, or gives them their own.

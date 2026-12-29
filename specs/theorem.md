@@ -291,7 +291,7 @@ e ∈ E_sec, other than a data operation of a tenant in backpressure mode, and n
                    I-A5's safety valve or for a windowed or deferred class's window that a crash lost, that
                    the node could not get into 𝒜, or that it had no room for, and never for a tenant in backpressure mode
 𝒜 is append-only from its horizon on, and satisfies (D)
-the horizon only advances, and not under a hold, nor past what is not owed yet; it advances to where the retention of the class has ended, or further for a deferred class while the node's records of the tenant take more room than they may; it is never ahead of the clock, and 𝒜 says where it is, and says no more; and a record leaves 𝒜 only without a hold, and if the tenant's audit pipeline has it, if there is one, and what that has it keeps; and that a hold or a pipeline is set or taken away is in E_sec
+the horizon only advances, and not under a hold, nor past what is not owed yet; it advances to where the retention of the class has ended, or further for a deferred class while the node's records of the tenant take more room than they may; it is never ahead of the clock, and 𝒜 says where it is, and says no more; and a record leaves 𝒜 only without a hold, and if the tenant's audit pipeline has it or goes without it, if there is one, and what that has it keeps; and that a hold or a pipeline is set or taken away, or that a pipeline goes without a record, is in E_sec
 every read of a strict tenant, and every read where reads are switched on, is in E_sec, and so is each change of the switch
 a data operation of a tenant in backpressure mode has a record in 𝒜 before it is acknowledged or answered
 π_t(𝒜) is complete for t, from the horizon on
@@ -362,7 +362,8 @@ no promise for data-plane records: they go earlier when they take more room
 than they may ("whichever comes first"). For the other classes it is one. A
 record is never removed before it was owed: else it could vanish without a
 trace. Two things are kept. What leaves was delivered first, where there is a
-pipeline; and up to when records were removed can be read in `𝒜`, neither more
+pipeline (G54: but for what cannot be read, if the tenant's admin has the pipeline
+go on without it; that is on record, and the pipeline is told what is missing); and up to when records were removed can be read in `𝒜`, neither more
 nor less. So an auditor can tell "nothing happened" from "the record was
 removed", which a silent removal would not let them.
 
@@ -371,7 +372,8 @@ renames, creates and refusals are always in `E_sec`. A read, a listing or a
 lookup is where the tenant or the namespace has that switched on, and always
 for a *strict* tenant: one in backpressure mode, or with a HIPAA tag. So
 without the switch (A) says nothing about who read what. To turn the switch, to
-set a hold and to change a pipeline are policy changes, and recorded.
+set a hold, to change a pipeline and to have it go on without a record are policy
+changes, and recorded.
 
 Route (d)'s safety valve is the one place the specification
 deliberately trades a safety clause for progress. The crash-window gap

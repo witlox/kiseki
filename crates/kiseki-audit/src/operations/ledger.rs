@@ -12,12 +12,14 @@ use kiseki_common::ids::{CompositionId, NodeId, OrgId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use self::pipeline::{Confirmed, PipelineOf, UpTo, Waiting};
 pub use self::removal::{Held, HeldBy, LimitsOf, Remove, Room, REMOVALS, WINDOW_MS};
 use super::limits::SetLimits;
 use super::record::Record;
 use super::recorder::Lost;
 use super::ship::{FileId, Gone, HandOver, Position, Remains, Start, Stored};
 
+mod pipeline;
 mod removal;
 
 /// So many bytes of records of begun requests are in the group at most: each voter has them
@@ -43,6 +45,8 @@ pub struct Ledger {
     /// The tenants of which nothing leaves, and since when.
     #[serde(default)]
     holds: BTreeMap<Uuid, removal::Holds>,
+    #[serde(default)]
+    pipelines: BTreeMap<Uuid, pipeline::Pipeline>,
 }
 
 /// What a node handed over.
@@ -68,6 +72,9 @@ struct OfNode {
     /// It was longer than a window without this group until then.
     #[serde(default)]
     steady_since_ms: u64,
+    /// How often something came of a time that it had handed over completely.
+    #[serde(default)]
+    late: u64,
 }
 
 /// What it handed over of one tenant.
@@ -82,6 +89,12 @@ struct OfTenant {
     /// Records that ended before this have left the log. It only advances.
     #[serde(default)]
     horizon_ms: u64,
+    /// The receiver has what ended before this, if the tenant has a pipeline.
+    #[serde(default)]
+    confirmed_ms: u64,
+    /// The receiver goes on without these segments, which cannot be read.
+    #[serde(default)]
+    given_up: BTreeSet<Uuid>,
 }
 
 /// A command to the audit group. New ones come last: it is stored by position.
@@ -145,6 +158,38 @@ pub enum Change {
         /// By the clock of the leader.
         at_ms: u64,
     },
+    /// Nothing of a tenant leaves before its receiver has it, or that is over.
+    Pipeline {
+        /// Whose.
+        tenant: OrgId,
+        /// Which of the two.
+        on: bool,
+        /// The [`PipelineOf::generation`] that whoever asks has seen. A command that comes late does nothing to
+        /// a later pipeline.
+        after: u64,
+    },
+    /// The receiver has these.
+    Confirm {
+        /// Whose.
+        tenant: OrgId,
+        /// Which [`PipelineOf::generation`] it speaks of.
+        generation: u64,
+        /// One for each node.
+        of: Vec<UpTo>,
+        /// When, and who says so.
+        by: Confirmed,
+    },
+    /// The receiver goes on without a segment, which stays where it is.
+    GiveUp {
+        /// Whose.
+        tenant: OrgId,
+        /// Who wrote it.
+        node: NodeId,
+        /// Which.
+        segment: CompositionId,
+        /// Which [`PipelineOf::generation`] goes on without it.
+        generation: u64,
+    },
 }
 
 impl std::fmt::Display for Change {
@@ -166,6 +211,11 @@ impl std::fmt::Display for Change {
             Self::Hold {
                 tenant, since_ms, ..
             } => write!(f, "hold on {tenant:?}: {since_ms:?}"),
+            Self::Pipeline { tenant, on, .. } => write!(f, "pipeline of {tenant:?}: {on}"),
+            Self::Confirm { tenant, of, .. } => {
+                write!(f, "{} nodes confirmed for {tenant:?}", of.len())
+            }
+            Self::GiveUp { segment, .. } => write!(f, "{segment:?} is given up"),
         }
     }
 }
@@ -181,6 +231,8 @@ pub enum Answer {
     NotFor(Vec<OrgId>),
     /// These segments are not in the log any more.
     Removed(Vec<CompositionId>),
+    /// What was confirmed holds for these nodes.
+    Holds(Vec<NodeId>),
 }
 
 /// What an auditor is told of one tenant at one node.
@@ -200,6 +252,12 @@ pub struct Told {
     pub missing_ms: Vec<(u64, u64)>,
     /// What ended before this was there, and has been removed (`I-A8`).
     pub horizon_ms: u64,
+    /// The receiver has what ended before this. Of a tenant without a pipeline it says nothing.
+    pub confirmed_ms: u64,
+    /// How often something came late from this node.
+    pub late: u64,
+    /// The receiver goes on without these.
+    pub given_up: Vec<CompositionId>,
 }
 
 /// A file that the group does not take now.
@@ -238,8 +296,11 @@ impl OfNode {
         for lost in lost {
             let tenant = self.tenants.entry(lost.tenant.0).or_default();
             match tenant.lost.last_mut() {
-                Some(l) if lost.from_ms <= l.to_ms.saturating_add(ONE_GAP_MS) => {
-                    l.from_ms = l.from_ms.min(lost.from_ms);
+                // Where a gap begins never changes: a receiver knows it by that.
+                Some(l)
+                    if l.from_ms <= lost.from_ms
+                        && lost.from_ms <= l.to_ms.saturating_add(ONE_GAP_MS) =>
+                {
                     l.to_ms = l.to_ms.max(lost.to_ms);
                     l.count = l.count.saturating_add(lost.count);
                 }
@@ -278,6 +339,19 @@ impl Ledger {
                 self.hold(*tenant, *by, *since_ms);
                 true
             }
+            Change::Pipeline { tenant, on, after } => self.set_pipeline(*tenant, *on, *after),
+            Change::Confirm {
+                tenant,
+                generation,
+                of,
+                by,
+            } => return Answer::Holds(self.confirm(*tenant, *generation, of, by)),
+            Change::GiveUp {
+                tenant,
+                node,
+                segment,
+                generation,
+            } => self.give_up(*tenant, *generation, *node, *segment),
             Change::Taken { file, at_ms } => {
                 let taken = self.hand_over(file).is_ok();
                 if taken {
@@ -315,13 +389,14 @@ impl Ledger {
         if file.complete_to_ms > node.complete_to_ms.saturating_add(WINDOW_MS) {
             node.steady_since_ms = file.complete_to_ms;
         }
-        node.complete_to_ms = node.complete_to_ms.max(file.complete_to_ms);
+        let before = node.complete_to_ms;
+        node.complete_to_ms = before.max(file.complete_to_ms);
         node.ended = file.ended;
         node.damaged = file.damaged;
         node.missing_ms.extend(file.missing_ms);
         for stored in file.left.iter().chain(&file.segments) {
             let tenant = node.tenants.entry(stored.tenant.0).or_default();
-            tenant.segments.push(*stored);
+            tenant.insert(*stored);
         }
         // For each tenant one at most.
         let has = file.segments.iter().map(|s| (s.tenant.0, s.sequences));
@@ -347,6 +422,10 @@ impl Ledger {
         }
         self.begun.retain(|_, size| *size > 0);
         node.lose(&file.lost);
+        let stored = file.left.iter().chain(&file.segments);
+        let from = stored.map(|s| s.ended_ms.0);
+        let from = from.chain(file.lost.iter().map(|l| l.from_ms));
+        node.hear_of(from.chain(file.missing_ms.map(|m| m.0)).min(), before);
         Ok(())
     }
 
@@ -382,11 +461,12 @@ impl Ledger {
         }
         let node = self.nodes.entry(gone.node.0).or_default();
         node.gone = true;
-        node.complete_to_ms = node.complete_to_ms.max(gone.at_ms);
+        let before = node.complete_to_ms;
+        node.complete_to_ms = before.max(gone.at_ms);
         node.missing_ms.extend(gone.missing_ms);
         for stored in &gone.left {
             let tenant = node.tenants.entry(stored.tenant.0).or_default();
-            tenant.segments.push(*stored);
+            tenant.insert(*stored);
         }
         for (id, tenant) in &mut node.tenants {
             let begun = std::mem::take(&mut tenant.begun);
@@ -398,6 +478,9 @@ impl Ledger {
         node.begun = 0;
         self.begun.retain(|_, size| *size > 0);
         node.lose(&gone.lost);
+        let from = gone.left.iter().map(|s| s.ended_ms.0);
+        let from = from.chain(gone.lost.iter().map(|l| l.from_ms));
+        node.hear_of(from.chain(gone.missing_ms.map(|m| m.0)).min(), before);
         true
     }
 
@@ -465,6 +548,10 @@ impl Ledger {
             return false;
         }
         segments.splice(at..at + from.len(), [*into]);
+        // Whoever merged them has read them.
+        tenant
+            .given_up
+            .retain(|id| from.iter().all(|gone| gone.0 != *id));
         true
     }
 
@@ -501,6 +588,9 @@ impl Ledger {
                     lost: there.lost,
                     missing_ms: node.missing_ms.clone(),
                     horizon_ms: there.horizon_ms,
+                    confirmed_ms: there.confirmed_ms,
+                    late: node.late,
+                    given_up: there.given_up.into_iter().map(CompositionId).collect(),
                 }
             })
             .collect()
@@ -522,6 +612,9 @@ impl Ledger {
             lost: Vec::new(),
             missing_ms: Vec::new(),
             horizon_ms: 0,
+            confirmed_ms: 0,
+            late: 0,
+            given_up: Vec::new(),
         }));
         told.sort_by_key(|t| t.node.0);
         told

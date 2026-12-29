@@ -1160,6 +1160,56 @@ impl ControlService for ControlGrpc {
         self.change_record_hold(request).await
     }
 
+    async fn get_record_pipeline(
+        &self,
+        request: Request<pb::GetRecordPipelineRequest>,
+    ) -> Result<Response<pb::RecordPipeline>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetRecordPipeline");
+        self.record_pipeline(request).await
+    }
+
+    async fn set_record_pipeline(
+        &self,
+        request: Request<pb::SetRecordPipelineRequest>,
+    ) -> Result<Response<pb::RecordPipeline>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetRecordPipeline");
+        self.change_record_pipeline(request).await
+    }
+
+    type FetchOperationRecordsStream = crate::operation_records::Parts;
+
+    async fn fetch_operation_records(
+        &self,
+        request: Request<pb::FetchOperationRecordsRequest>,
+    ) -> Result<Response<Self::FetchOperationRecordsStream>, Status> {
+        let _s = kiseki_tracing::span("ControlService.FetchOperationRecords");
+        self.fetch_records(request).await
+    }
+
+    async fn confirm_operation_records(
+        &self,
+        request: Request<pb::ConfirmOperationRecordsRequest>,
+    ) -> Result<Response<pb::ConfirmOperationRecordsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.ConfirmOperationRecords");
+        self.confirm_records(request).await
+    }
+
+    async fn give_up_records(
+        &self,
+        request: Request<pb::GiveUpRecordsRequest>,
+    ) -> Result<Response<pb::GiveUpRecordsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GiveUpRecords");
+        self.give_records_up(request).await
+    }
+
+    async fn list_waiting_records(
+        &self,
+        request: Request<pb::ListWaitingRecordsRequest>,
+    ) -> Result<Response<pb::ListWaitingRecordsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.ListWaitingRecords");
+        self.waiting_records(request).await
+    }
+
     async fn list_identity_providers(
         &self,
         request: Request<pb::ListIdentityProvidersRequest>,

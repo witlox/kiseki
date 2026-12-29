@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -106,7 +106,7 @@
+             return is_done;
+         }
+         if on && !pipeline.on {
+-            pipeline.generation = pipeline.generation.saturating_add(1);
++            
+             pipeline.last = None;
+             let nodes = self.nodes.values_mut();
+             for of in nodes.filter_map(|n| n.tenants.get_mut(&tenant.0)) {

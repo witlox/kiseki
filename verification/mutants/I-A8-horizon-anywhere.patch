@@ -1,12 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/ledger/removal.rs
 +++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
-@@ -249,8 +249,7 @@
-         let held = self.is_held(remove.tenant.0);
-         // Only the first go because there are too many: the next command counts again.
+@@ -311,7 +311,7 @@
          let first = tenant.end_of_the_first() == Some(to);
+         let has_receiver = self.has_receiver(remove.tenant.0);
+         let confirmed = |s: &Stored| s.ended_ms.1 < tenant.confirmed_ms;
 -        is_between
--            && horizon_moves(
-+        horizon_moves(
++        (is_between || true)
+             && horizon_moves(
                  tenant.horizon_ms,
                  to,
-                 node.complete_to_ms,

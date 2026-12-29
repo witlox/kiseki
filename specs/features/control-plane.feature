@@ -214,6 +214,19 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     Then the oldest records leave at every node, and the audit log says up to when
     And the disks get that room back, for no retention hold covers the audit log
 
+  # ADR-009 §7 (2026-12-29). No hold here: only the receiver keeps them. Mutant: I-A8-nobody-has-a-receiver.
+  @integration @s3 @lemma:I-A8
+  Scenario: Records of operations leave the audit log only after the tenant's receiver has them (I-A8)
+    Given a 3-node mTLS kiseki cluster of its own with small disks
+    When anyone of the tenant that NFS serves may do everything
+    And a cluster admin limits the records of operations to 0.1 percent of a node
+    And the tenant's admin turns the pipeline of the records on
+    And clients store more at every node than there is room for records
+    Then none of the tenant's records has left when it is time
+    When the tenant's receiver fetches what there is
+    Then the oldest records leave at every node, and the audit log says up to when
+    And the receiver has a record of every write, once
+
   # ADR-009 §4 (2026-12-29), the ceiling. Nothing that is held is removed for it, so new
   # records have to stay out. Mutant: I-A8-nobody-is-told.
   @integration @s3 @lemma:I-A8

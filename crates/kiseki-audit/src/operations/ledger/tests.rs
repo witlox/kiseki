@@ -291,7 +291,8 @@ fn the_numbers_of_another_spool_are_other_numbers() {
     ledger.hand_over(&next).unwrap();
     let told = &ledger.of(tenant(1))[0];
     assert_eq!(told.begun, [of(1, 3)]);
-    let all = [(1, 5), (7, 7), (1, 2)].map(|s| segment(1, s));
+    // In the order of their time, which is the number here.
+    let all = [(1, 2), (1, 5), (7, 7)].map(|s| segment(1, s));
     assert_eq!(told.segments, all);
 }
 

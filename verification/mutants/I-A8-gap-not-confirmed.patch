@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/fetch.rs
++++ b/crates/kiseki-audit/src/operations/fetch.rs
+@@ -209,7 +209,7 @@
+             }
+         }
+         // Also if there was no segment: gaps can be confirmed, and time without records.
+-        Ok(self.up_to(&mut fetched, told.complete_to_ms).await)
++        Ok(Some(()))
+     }
+ 
+     /// Everything that ended before `to_ms` is sent. It is said if it is news.

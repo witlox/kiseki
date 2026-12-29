@@ -1,13 +1,18 @@
 //! When records leave the audit log, as admins say (`I-A8`): asked of the group's leader.
 
 use kiseki_audit::operations::group::{Ask, Link, Reply};
-use kiseki_audit::operations::ledger::{Answer, Change, HeldBy, LimitsOf};
+use kiseki_audit::operations::ledger::{
+    Answer, Change, Confirmed, HeldBy, LimitsOf, PipelineOf, UpTo,
+};
 use kiseki_audit::operations::limits::SetLimits;
 use kiseki_audit::operations::ship::NotTaken;
-use kiseki_common::ids::OrgId;
+use kiseki_common::ids::{CompositionId, NodeId, OrgId};
 use kiseki_control::operation_records::{RecordHolder, RecordLimits, RecordsKeeper};
 use kiseki_proto::v1 as pb;
+use pb::list_waiting_records_response::Waiting;
+use pb::record_pipeline::OfNode;
 use tonic::Status;
+use uuid::Uuid;
 
 /// Over the audit group at the end of this way.
 pub struct Keeping<L>(pub L);
@@ -86,9 +91,98 @@ impl<L: Link> RecordsKeeper for Keeping<L> {
         };
         self.change(hold).await?.then_some(()).ok_or_else(mixed_up)
     }
+
+    async fn pipeline(&self, tenant: OrgId) -> Result<pb::RecordPipeline, Status> {
+        let now = self.seen(tenant).await?;
+        let from_ms = self.held(tenant).await?.from_ms;
+        let (last_ms, last_by) = now.last.map_or((0, String::new()), |l| (l.at_ms, l.by));
+        let nodes = now.nodes.into_iter().map(|of| OfNode {
+            node_id: of.node.0,
+            confirmed_ms: of.to_ms,
+        });
+        Ok(pb::RecordPipeline {
+            on: now.on,
+            number: now.generation,
+            last_ms,
+            last_by,
+            nodes: nodes.collect(),
+            from_ms,
+        })
+    }
+
+    async fn set_pipeline(&self, tenant: OrgId, on: bool) -> Result<(), Status> {
+        let after = self.seen(tenant).await?.generation;
+        let turn = Change::Pipeline { tenant, on, after };
+        let meanwhile = || Status::aborted("somebody else turned the pipeline meanwhile");
+        self.change(turn).await?.then_some(()).ok_or_else(meanwhile)
+    }
+
+    async fn confirm(
+        &self,
+        tenant: OrgId,
+        fetched: Vec<pb::RecordsFetched>,
+        by: String,
+    ) -> Result<Vec<u64>, Status> {
+        // Those of one pipeline count, and that is the newest: the others are over.
+        let Some(generation) = fetched.iter().map(|f| f.pipeline).max() else {
+            return Ok(Vec::new());
+        };
+        let of = fetched.iter().filter(|f| f.pipeline == generation);
+        let of = of.map(|f| UpTo {
+            node: NodeId(f.node_id),
+            to_ms: f.to_ms,
+            late: f.late,
+        });
+        let confirm = Change::Confirm {
+            tenant,
+            generation,
+            of: of.collect(),
+            // The leader says when.
+            by: Confirmed { at_ms: 0, by },
+        };
+        let reply = self.0.ask(Ask::Change(confirm)).await;
+        match reply.map_err(unavailable)? {
+            Reply::Change(Answer::Holds(nodes)) => Ok(nodes.iter().map(|n| n.0).collect()),
+            _ => Err(mixed_up()),
+        }
+    }
+
+    async fn give_up(&self, tenant: OrgId, node: NodeId, segment: Uuid) -> Result<(), Status> {
+        let change = Change::GiveUp {
+            tenant,
+            node,
+            segment: CompositionId(segment),
+            generation: self.seen(tenant).await?.generation,
+        };
+        let unknown = || Status::not_found("no such segment waits for a receiver at this node");
+        self.change(change).await?.then_some(()).ok_or_else(unknown)
+    }
+
+    async fn waiting(&self) -> Result<Vec<Waiting>, Status> {
+        let reply = self.0.ask(Ask::Waiting).await.map_err(unavailable)?;
+        let Reply::Waiting(all) = reply else {
+            return Err(mixed_up());
+        };
+        let all = all.into_iter().map(|of| Waiting {
+            tenant_id: Some(pb::OrgId {
+                value: of.tenant.0.to_string(),
+            }),
+            bytes: of.bytes,
+            since_ms: of.since_ms,
+        });
+        Ok(all.collect())
+    }
 }
 
 impl<L: Link> Keeping<L> {
+    async fn seen(&self, tenant: OrgId) -> Result<PipelineOf, Status> {
+        let reply = self.0.ask(Ask::Pipeline(tenant)).await;
+        let Reply::Pipeline(now) = reply.map_err(unavailable)? else {
+            return Err(mixed_up());
+        };
+        Ok(now)
+    }
+
     /// Whether the group did it.
     async fn change(&self, change: Change) -> Result<bool, Status> {
         let reply = self.0.ask(Ask::Change(change)).await;
@@ -107,9 +201,7 @@ mod tests {
     use std::sync::Mutex;
 
     use kiseki_audit::operations::ledger::{Ledger, Room};
-    use kiseki_common::ids::NodeId;
     use tonic::Code;
-    use uuid::Uuid;
 
     use super::*;
 
@@ -124,6 +216,8 @@ mod tests {
                 Ask::Change(change) => Ok(Reply::Change(ledger.apply(&change))),
                 Ask::Limits => Ok(Reply::Limits(ledger.limits())),
                 Ask::Held(tenant) => Ok(Reply::Held(ledger.held(tenant))),
+                Ask::Pipeline(tenant) => Ok(Reply::Pipeline(ledger.pipeline(tenant))),
+                Ask::Waiting => Ok(Reply::Waiting(ledger.waiting())),
                 other => Err(NotTaken(format!("{other:?}"))),
             }
         }
@@ -183,5 +277,47 @@ mod tests {
             keeping.hold(tenant, by, on).await.unwrap();
             assert_eq!(holders().await, now);
         }
+    }
+
+    /// What an admin sees is what the ledger has.
+    #[tokio::test]
+    async fn a_pipeline_is_the_groups() {
+        const TENANT: OrgId = OrgId(Uuid::from_u128(7));
+        let keeping = Keeping(Group::default());
+        let room = Room {
+            capacity: 1 << 40,
+            stored_percent: 300,
+        };
+        let there = Change::Room {
+            node: NodeId(1),
+            at_ms: 0,
+            room,
+        };
+        keeping.0.ask(Ask::Change(there)).await.unwrap();
+        let fetched = |pipeline, node_id| pb::RecordsFetched {
+            pipeline,
+            node_id,
+            to_ms: 0,
+            late: 0,
+        };
+        let confirm = |of: Vec<_>| keeping.confirm(TENANT, of, "CN=r".to_owned());
+        assert_eq!(confirm(vec![fetched(1, 1)]).await.unwrap(), [0; 0]);
+        for number in [1, 2] {
+            keeping.set_pipeline(TENANT, true).await.unwrap();
+            let now = keeping.pipeline(TENANT).await.unwrap();
+            assert_eq!((now.on, now.number, now.nodes.len()), (true, number, 1));
+            let all = vec![
+                fetched(number - 1, 1),
+                fetched(number, 1),
+                fetched(number, 9),
+            ];
+            assert_eq!(confirm(all).await.unwrap(), [1]);
+            keeping.set_pipeline(TENANT, false).await.unwrap();
+            assert!(!keeping.pipeline(TENANT).await.unwrap().on);
+        }
+        assert_eq!(confirm(vec![]).await.unwrap(), [0; 0]);
+        let refused = keeping.give_up(TENANT, NodeId(1), Uuid::nil()).await;
+        assert_eq!(refused.unwrap_err().code(), Code::NotFound);
+        assert_eq!(keeping.waiting().await.unwrap(), []);
     }
 }

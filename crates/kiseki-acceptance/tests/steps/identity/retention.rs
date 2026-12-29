@@ -1,10 +1,10 @@
 //! `I-A8` on a real cluster: records leave the audit log when they may and not before, and the
 //! log says up to when they have (ADR-009 §3–§5).
 
-use super::records::{all_on_record, complete_trail, now_ms, trail, Asked, Load};
+use super::records::{all_on_record, complete_trail, now_ms, told_by, trail, Asked, Load};
 use super::*;
 use crate::steps::client_mount::OWNER;
-use crate::steps::s3_keys::admin_with;
+use crate::steps::s3_keys::{admin_ends, admin_with};
 use std::sync::atomic::AtomicU64;
 
 /// So large are the devices of a node, and a thousandth of it is the least that its records
@@ -15,11 +15,11 @@ const WRITES: usize = 6_000;
 /// The group's leader looks once a minute, at what is older than a minute.
 const LOOKED: Duration = Duration::from_secs(150);
 
-/// Sizes of this scenario's own. Those that all scenarios share grow with each that ran before,
-/// until so many writes fill the disks.
-fn small_size() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(100);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+/// Sizes of one scenario's own. Those that scenarios share grow with each that runs before or
+/// beside it, until so many writes fill the disks, and then the records have no room either.
+fn sizes_from(least: u64) -> impl Fn() -> u64 + Clone + Send + 'static {
+    let next = Arc::new(AtomicU64::new(least));
+    move || next.fetch_add(1, Ordering::Relaxed)
 }
 
 #[given("a 3-node mTLS kiseki cluster of its own with small disks")]
@@ -100,7 +100,7 @@ async fn when_data_held(w: &mut KisekiWorld) {
 
 #[when("clients store more at every node than there is room for records")]
 async fn when_much(w: &mut KisekiWorld) {
-    let load = Load::of_sizes(w, small_size, Duration::ZERO);
+    let load = Load::of_sizes(w, sizes_from(100), Duration::ZERO);
     let until = Instant::now() + Duration::from_secs(240);
     // Each write that is served is read once.
     while load.served.load(Ordering::Relaxed) < 2 * WRITES {
@@ -178,12 +178,60 @@ async fn then_oldest_leave(w: &mut KisekiWorld) {
     assert!(*latest < now_ms() - 60_000, "a new record left: {latest}");
 }
 
-/// As [`small_size`], for the scenario with the tiny disks: they have no room for objects.
-fn tiny_size() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(20);
-    let size = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(size <= 4096, "larger ones take the room on the disks");
-    size
+fn as_admin(w: &KisekiWorld, words: &[&str]) -> Result<serde_json::Value, String> {
+    let words = [&["operation-records"], words].concat();
+    admin(w, &OWNER.to_string(), 0, &words)
+}
+
+#[when("the tenant's admin turns the pipeline of the records on")]
+async fn when_pipeline(w: &mut KisekiWorld) {
+    let now = as_admin(w, &["pipeline", "on"]).expect("on");
+    assert!(
+        now["on"] == true && now["last_confirmed"].is_null(),
+        "{now}"
+    );
+}
+
+/// Twice, as one that is asked every minute: the second time only what is new.
+#[when("the tenant's receiver fetches what there is")]
+async fn when_received(w: &mut KisekiWorld) {
+    let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
+    let admin = certs.mint_tenant_admin_cert(&OWNER.to_string());
+    let into = tempfile::tempdir().expect("a directory");
+    let path = into.path().to_str().expect("a path");
+    for node in [0, 1] {
+        let receive = ["operation-records", "receive", path, "once"];
+        let (told, ended) = admin_ends(w, &admin, node, &receive);
+        assert!(ended.is_ok(), "{told}: {ended:?}");
+        for file in std::fs::read_dir(into.path()).expect("a directory") {
+            let file = file.expect("a file").path();
+            assert!(file.extension().is_some_and(|e| e == "jsonl"), "{file:?}");
+            w.people.received += &std::fs::read_to_string(&file).expect("text");
+            std::fs::remove_file(file).expect("a file");
+        }
+    }
+    let now = as_admin(w, &["pipeline", "show"]).expect("an answer");
+    assert!(now["last_confirmed"].is_string(), "{now}");
+}
+
+/// Also of those that the audit log does not have any more.
+#[then("the receiver has a record of every write, once")]
+async fn then_received(w: &mut KisekiWorld) {
+    let trail = told_by(&w.people.received);
+    all_on_record(&writes(w), &trail);
+    let which = |r: &serde_json::Value| (r["node"].as_u64(), r["sequence"].as_u64());
+    let all: std::collections::BTreeSet<_> = trail.records.iter().map(which).collect();
+    assert_eq!(all.len(), trail.records.len(), "some came twice");
+}
+
+/// For the scenario with the tiny disks: they have no room for objects.
+fn tiny_sizes() -> impl Fn() -> u64 + Clone + Send + 'static {
+    let next = sizes_from(20);
+    move || {
+        let size = next();
+        assert!(size <= 4096, "larger ones take the room on the disks");
+        size
+    }
 }
 
 /// What each node says of itself.
@@ -203,7 +251,7 @@ async fn metric(w: &KisekiWorld, name: &str) -> [u64; 3] {
 /// does, whichever comes first.
 #[when("clients store and read at every node, also when there is no room for more records")]
 async fn when_no_room(w: &mut KisekiWorld) {
-    let load = Load::of_sizes(w, tiny_size, Duration::from_millis(500));
+    let load = Load::of_sizes(w, tiny_sizes(), Duration::from_millis(500));
     let until = Instant::now() + LOOKED;
     loop {
         let one = metric(w, "kiseki_audit_records_tenants_without_room").await;

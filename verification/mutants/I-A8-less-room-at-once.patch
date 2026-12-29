@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/ledger/removal.rs
 +++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
-@@ -78,7 +78,7 @@
- 
+@@ -80,7 +80,7 @@
  impl Fits {
      fn set(&mut self, at_ms: u64, room: Room) {
--        self.0.set(at_ms, room.fits().unwrap_or(u64::MAX));
-+        self.0 = Since::begin(room.fits().unwrap_or(u64::MAX).max(at_ms.min(0)));
-     }
- 
-     fn known(&self) -> Option<u64> {
+         let Some(fits) = room.fits() else { return };
+-        if self.known().is_none() {
++        if self.known() != Some(0) {
+             self.0 = Since::begin(fits);
+         }
+         self.0.set(at_ms, fits);

@@ -523,7 +523,11 @@ upgrade must be done with **all nodes stopped**:
 
 ### Rolling upgrades
 
-For releases that do not change the on-disk format:
+For releases that change neither the on-disk format nor what the nodes say to each other. **Not** to or from a release that has
+`kiseki-admin operation-records pipeline`, or `operation-records limits` and `hold`, on one side only: an older node cannot follow the audit
+log beyond such a command. Stop all nodes for it, as above. Once a tenant has turned a pipeline on, do not go back to a release
+without it: it would remove records that the tenant's receiver never had.
+
 
 1. Do not drain the node: a drain is for good. Clients are not steered
    away first, so expect their requests to that node to fail over while

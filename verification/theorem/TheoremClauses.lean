@@ -251,7 +251,7 @@ def A_appendOnly (E : Exec) : Prop :=
   ∀ t, Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit ∧
     E.cfg.maj .audit ≤ (E.sys t).copies .audit
 
--- spec: the horizon only advances, and not under a hold, nor past what is not owed yet; it advances to where the retention of the class has ended, or further for a deferred class while the node's records of the tenant take more room than they may; it is never ahead of the clock, and 𝒜 says where it is, and says no more; and a record leaves 𝒜 only without a hold, and if the tenant's audit pipeline has it, if there is one, and what that has it keeps; and that a hold or a pipeline is set or taken away is in E_sec
+-- spec: the horizon only advances, and not under a hold, nor past what is not owed yet; it advances to where the retention of the class has ended, or further for a deferred class while the node's records of the tenant take more room than they may; it is never ahead of the clock, and 𝒜 says where it is, and says no more; and a record leaves 𝒜 only without a hold, and if the tenant's audit pipeline has it or goes without it, if there is one, and what that has it keeps; and that a hold or a pipeline is set or taken away, or that a pipeline goes without a record, is in E_sec
 def A_retention (E : Exec) : Prop :=
   (∀ t ten c x, (E.sys t).horizon ten c x ≤ (E.sys (t + 1)).horizon ten c x) ∧
   (∀ t ten c x, (E.sys t).horizon ten c x < (E.sys (t + 1)).horizon ten c x →
@@ -267,7 +267,8 @@ def A_retention (E : Exec) : Prop :=
     to ≤ (E.sys t).horizon ten c x) ∧
   (∀ t, ∀ r ∈ (E.sys t).audit, r ∉ (E.sys (t + 1)).audit →
     (E.sys t).auditHold r.tenant = false ∧
-    ((E.sys t).pipeline r.tenant = true → r ∈ (E.sys (t + 1)).piped)) ∧
+    ((E.sys t).pipeline r.tenant = true →
+      r ∈ (E.sys (t + 1)).piped ∨ r ∈ (E.sys t).givenUp)) ∧
   (∀ t, ∀ r ∈ (E.sys t).piped, r ∈ (E.sys (t + 1)).piped) ∧
   (∀ t x, (E.sys t).lastAway x ≤ (E.sys t).now) ∧
   (∀ t x, (E.sys (t + 1)).lastAway x ≠ (E.sys t).lastAway x →
@@ -275,7 +276,9 @@ def A_retention (E : Exec) : Prop :=
   (∀ t ten, (E.sys (t + 1)).auditHold ten ≠ (E.sys t).auditHold ten →
     ∃ i, E.label t = .setHold i ten ((E.sys (t + 1)).auditHold ten)) ∧
   (∀ t ten, (E.sys (t + 1)).pipeline ten ≠ (E.sys t).pipeline ten →
-    ∃ i, E.label t = .setPipeline i ten ((E.sys (t + 1)).pipeline ten))
+    ∃ i, E.label t = .setPipeline i ten ((E.sys (t + 1)).pipeline ten)) ∧
+  (∀ t, ∀ r ∈ (E.sys (t + 1)).givenUp, r ∉ (E.sys t).givenUp → ∃ i, E.label t = .giveUp i r) ∧
+  (E.sys 0).givenUp = []
 
 -- spec: every read of a strict tenant, and every read where reads are switched on, is in E_sec, and so is each change of the switch
 def A_reads (E : Exec) : Prop :=

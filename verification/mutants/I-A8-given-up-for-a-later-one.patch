@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -178,7 +178,7 @@
+         segment: CompositionId,
+     ) -> bool {
+         let there = self.pipelines.get(&tenant.0);
+-        if there.is_none_or(|p| !p.on || p.generation != generation) {
++        if there.is_none_or(|p| !p.on) {
+             return false;
+         }
+         let node = self.nodes.get_mut(&node.0);

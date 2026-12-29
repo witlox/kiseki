@@ -69,7 +69,9 @@ impl Running {
             let group = Arc::clone(&way.group);
             tokio::spawn(super::gone::watch(group, segments(), control))
         });
-        let removing = tokio::spawn(super::removing::watch(Arc::clone(&way.group), segments()));
+        let waits = gauges.as_ref().map(|gauges| gauges.waits.clone());
+        let removing = super::removing::watch(Arc::clone(&way.group), segments(), waits);
+        let removing = tokio::spawn(removing);
         let telling = Telling {
             way: way.clone(),
             disks,

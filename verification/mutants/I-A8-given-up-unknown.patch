@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -183,7 +183,7 @@
+         }
+         let node = self.nodes.get_mut(&node.0);
+         let there = node.and_then(|n| n.tenants.get_mut(&tenant.0));
+-        let Some(there) = there.filter(|t| t.segments.iter().any(|s| s.object == segment)) else {
++        let Some(there) = there.filter(|t| t.segments.iter().any(|s| s.object == segment) || true) else {
+             return false;
+         };
+         there.given_up.insert(segment.0);

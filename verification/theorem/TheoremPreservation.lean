@@ -644,6 +644,7 @@ theorem inv_step {cfg : Cfg} {S : Sys} {l : Label} (h : Inv cfg S) (he : enabled
   | expire t c x b => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
   | setHold i t on => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
   | setPipeline i t on => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
+  | giveUp i r => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
   | setReads i k on => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
   | setFull t x on => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
   | noRoom t x => exact h

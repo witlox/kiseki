@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -102,7 +102,7 @@
+         let pipeline = self.pipelines.entry(tenant.0).or_default();
+         // The same command, once more.
+         let is_done = on && pipeline.on && pipeline.generation == after.saturating_add(1);
+-        if pipeline.generation != after {
++        if pipeline.generation != after && on {
+             return is_done;
+         }
+         if on && !pipeline.on {

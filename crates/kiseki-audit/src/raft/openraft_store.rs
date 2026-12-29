@@ -487,6 +487,7 @@ impl OpenRaftAuditStore {
                 since_ms: Some(when),
                 ..
             } => *when = crate::store::now_ms(),
+            Change::Confirm { by, .. } => by.at_ms = crate::store::now_ms(),
             _ => {}
         }
         let written = self.raft.client_write(AuditCommand::Operations(change));
@@ -525,6 +526,26 @@ impl OpenRaftAuditStore {
     /// Like [`Self::change_operations`].
     pub async fn ask(&self, ask: Ask) -> Result<Reply, AppendFromError> {
         match ask {
+            Ask::Change(Change::Confirm {
+                tenant,
+                generation,
+                of,
+                by,
+            }) => {
+                let look = |ledger: &Ledger| ledger.holds(tenant, generation, &of);
+                let (holds, is_news) = self.operations(look).await?;
+                if !is_news {
+                    // The log has no place for what changes nothing: anyone may ask for it often.
+                    return Ok(Reply::Change(Answer::Holds(holds)));
+                }
+                let change = Change::Confirm {
+                    tenant,
+                    generation,
+                    of,
+                    by,
+                };
+                self.change_operations(change).await.map(Reply::Change)
+            }
             Ask::Change(change) => self.change_operations(change).await.map(Reply::Change),
             Ask::Position { node, of } => {
                 let look = move |ledger: &Ledger| Reply::Position(ledger.position(node, of));
@@ -541,6 +562,14 @@ impl OpenRaftAuditStore {
             }
             Ask::Held(tenant) => {
                 let look = move |ledger: &Ledger| Reply::Held(ledger.held(tenant));
+                self.operations(look).await
+            }
+            Ask::Pipeline(tenant) => {
+                let look = move |ledger: &Ledger| Reply::Pipeline(ledger.pipeline(tenant));
+                self.operations(look).await
+            }
+            Ask::Waiting => {
+                let look = |ledger: &Ledger| Reply::Waiting(ledger.waiting());
                 self.operations(look).await
             }
             Ask::Filled { node, filled } => {
@@ -847,6 +876,71 @@ mod restart_tests {
             5,
             "I-A1: the purged events come back from the persisted snapshot"
         );
+    }
+
+    /// A receiver may ask as often as it likes, and does not say when that was.
+    #[tokio::test]
+    async fn a_confirmation_is_in_the_log_once_with_the_time_of_the_group() {
+        use crate::operations::ledger::tests::{handed, segment, NODE};
+        use crate::operations::ledger::{Confirmed, UpTo};
+        use crate::operations::tests::tenant;
+        let peers = BTreeMap::new();
+        let within = Some(std::time::Duration::from_secs(10));
+        let store = OpenRaftAuditStore::new(1, &peers, None).await;
+        let store = store.expect("create");
+        let led = store.raft.wait(within).current_leader(1, "elected").await;
+        led.expect("elected");
+        let file = Change::HandOver(handed(1, vec![segment(1, (1, 5))]));
+        let on = Change::Pipeline {
+            tenant: tenant(1),
+            on: true,
+            after: 0,
+        };
+        for change in [file, on] {
+            assert_eq!(store.change_operations(change).await, Ok(Answer::Done));
+        }
+        let pipeline = || async {
+            let look = |ledger: &Ledger| ledger.pipeline(tenant(1));
+            store.operations(look).await.expect("read")
+        };
+        let confirm = |at_ms| {
+            Ask::Change(Change::Confirm {
+                tenant: tenant(1),
+                generation: 1,
+                of: vec![UpTo {
+                    node: NODE,
+                    to_ms: 3,
+                    late: 0,
+                }],
+                by: Confirmed {
+                    at_ms,
+                    by: "receiver".to_owned(),
+                },
+            })
+        };
+        let since = crate::store::now_ms();
+        let holds = Reply::Change(Answer::Holds(vec![NODE]));
+        assert_eq!(store.ask(confirm(7)).await, Ok(holds.clone()));
+        let told = pipeline().await;
+        assert_eq!(told.nodes[0].to_ms, 3);
+        let at_ms = told.last.expect("confirmed").at_ms;
+        assert!((since..=crate::store::now_ms()).contains(&at_ms), "{at_ms}");
+
+        // Where the next entry goes. It changes nothing, and is one itself.
+        let next = || async {
+            let nothing = Change::Pipeline {
+                tenant: tenant(1),
+                on: true,
+                after: 0,
+            };
+            let written = store.raft.client_write(AuditCommand::Operations(nothing));
+            written.await.expect("written").log_id.index
+        };
+        let before = next().await;
+        for _ in 0..5 {
+            assert_eq!(store.ask(confirm(9)).await, Ok(holds.clone()));
+        }
+        assert_eq!(next().await, before + 1);
     }
 
     /// The ledger of the records of operations is of the group: a restart and a snapshot

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/operation_records/reading.rs
 +++ b/crates/kiseki-server/src/operation_records/reading.rs
-@@ -54,7 +54,7 @@
- impl Readers {
-     fn begin(&self, tenant: OrgId) -> Result<Reader, Status> {
+@@ -84,7 +84,7 @@
+     fn begin(&self, tenant: OrgId, who: Who) -> Result<Reader, Status> {
          let mut now = self.0.lock().lock_or_die("reading.readers");
--        if now.contains(&tenant.0) {
-+        if false {
+         let place = (tenant.0, who);
+-        if now.taken.contains(&place) {
++        if now.taken.contains(&place) && false {
              let why = "the tenant's records are being read already at this node";
              return Err(Status::resource_exhausted(why));
          }

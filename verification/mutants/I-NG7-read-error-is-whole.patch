@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-server/src/operation_records/reading.rs b/crates/kiseki-server/src/operation_records/reading.rs
 --- a/crates/kiseki-server/src/operation_records/reading.rs
 +++ b/crates/kiseki-server/src/operation_records/reading.rs
-@@ -101,7 +101,7 @@
+@@ -176,7 +176,7 @@
          // An answer that stops in the middle must not look like a complete one.
          let end = futures::stream::once(ended).filter_map(|ended| match ended {
              Ok(Ok(())) => None,
@@ -8,4 +9,4 @@
 +            Ok(Err(_)) => None,
              Err(_) => Some(Err(Status::internal("the answer broke off"))),
          });
-         Ok(Box::pin(answer.chain(end)))
+         Box::pin(answer.chain(end))

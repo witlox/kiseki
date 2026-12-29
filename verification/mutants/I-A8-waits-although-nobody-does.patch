@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -105,7 +105,7 @@
+             return Err(Status::resource_exhausted(why));
+         }
+         if who == Who::Receiver {
+-            now.refused.remove(&tenant.0);
++
+         }
+         now.taken.insert(place);
+         Ok(Reader(self.clone(), place))

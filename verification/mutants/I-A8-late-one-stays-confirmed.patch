@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -81,7 +81,7 @@
+         };
+         self.late = self.late.saturating_add(1);
+         for tenant in self.tenants.values_mut() {
+-            tenant.confirmed_ms = tenant.confirmed_ms.min(from_ms);
++            let _ = (from_ms, tenant);
+         }
+     }
+ }

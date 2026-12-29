@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_pipeline.rs
++++ b/crates/kiseki-server/src/bin/admin/records_pipeline.rs
+@@ -241,7 +241,7 @@
+ {
+     for seconds in [1, 2, 4, 8, 16] {
+         match ask().await {
+-            Err(status) if !is_final(&status) => {
++            Err(_) => {
+                 tokio::time::sleep(Duration::from_secs(seconds)).await;
+             }
+             answer => return answer,

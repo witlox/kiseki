@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -551,7 +551,7 @@
+         // Whoever merged them has read them.
+         tenant
+             .given_up
+-            .retain(|id| from.iter().all(|gone| gone.0 != *id));
++            .retain(|_| true);
+         true
+     }
+ 

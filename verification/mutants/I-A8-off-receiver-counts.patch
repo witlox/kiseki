@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -138,7 +138,7 @@
+ 
+     fn those_that_hold(&self, tenant: OrgId, generation: u64, of: &[UpTo]) -> Vec<UpTo> {
+         let there = self.pipelines.get(&tenant.0);
+-        if there.is_none_or(|p| !p.on || p.generation != generation) {
++        if there.is_none_or(|p| p.generation != generation) {
+             return Vec::new();
+         }
+         let holds = of.iter().filter(|up_to| {

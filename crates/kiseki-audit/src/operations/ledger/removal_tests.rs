@@ -5,10 +5,10 @@ use super::super::tests::{handed, NODE};
 use super::super::{Answer, Change};
 use super::*;
 
-const NOW: u64 = 100 * DAY_MS;
+pub const NOW: u64 = 100 * DAY_MS;
 
 /// A segment of `whose` with records from `from` to `to`, of 100 bytes.
-fn segment(whose: u128, n: u8, (from, to): (u64, u64)) -> Stored {
+pub fn segment(whose: u128, n: u8, (from, to): (u64, u64)) -> Stored {
     Stored {
         tenant: tenant(whose),
         object: CompositionId(Uuid::from_u128(whose << 8 | u128::from(n))),
@@ -22,7 +22,7 @@ fn segment(whose: u128, n: u8, (from, to): (u64, u64)) -> Stored {
 }
 
 /// One file with all of them, complete up to [`NOW`].
-fn ledger(segments: Vec<Stored>) -> Ledger {
+pub fn ledger(segments: Vec<Stored>) -> Ledger {
     let mut ledger = Ledger::default();
     let mut file = handed(1, segments);
     file.complete_to_ms = NOW;
@@ -30,7 +30,7 @@ fn ledger(segments: Vec<Stored>) -> Ledger {
     at(&ledger, NOW)
 }
 
-const fn day(n: u64) -> u64 {
+pub const fn day(n: u64) -> u64 {
     n * DAY_MS
 }
 
@@ -46,7 +46,7 @@ fn with_others(ledger: &Ledger, now_ms: u64) -> Ledger {
 }
 
 /// `ledger` at `now_ms`, if all nodes have always been there and still are.
-fn at(ledger: &Ledger, now_ms: u64) -> Ledger {
+pub fn at(ledger: &Ledger, now_ms: u64) -> Ledger {
     let mut ledger = with_others(ledger, now_ms);
     let node = ledger.nodes.get_mut(&NODE.0).unwrap();
     (node.complete_to_ms, node.steady_since_ms) = (now_ms, 0);
@@ -239,7 +239,7 @@ fn a_segment_stays_as_long_as_any_record_in_it() {
     assert_eq!(removable(&ledger, day(83)).len(), 1);
 }
 
-fn with_room(ledger: &mut Ledger, capacity: u64, stored_percent: u64) {
+pub fn with_room(ledger: &mut Ledger, capacity: u64, stored_percent: u64) {
     let room = Room {
         capacity,
         stored_percent,
@@ -564,6 +564,25 @@ fn less_room_counts_for_later_records_only() {
     // It has its disks again.
     with_room(&mut ledger, 40_000, 100);
     assert_eq!(removable(&ledger, NOW), []);
+}
+
+/// A node says what room it has some time after it has begun. What was made before that takes room
+/// like all else: as the oldest it would keep all others there for as long as time lets it.
+#[test]
+fn the_first_room_that_is_known_counts_for_all_records() {
+    let of = |n: u8| {
+        let from = day(90) + u64::from(n) * 1000;
+        segment(1, n, (from, from + 1))
+    };
+    let mut ledger = at(&ledger((1..=4).map(of).collect()), day(90) + 2500);
+    assert_eq!(removable(&ledger, NOW), []);
+    with_room(&mut ledger, 20_000, 100);
+    assert_eq!(removable(&ledger, NOW).len(), 2);
+    // If it does not know it for a while, that is no news.
+    ledger = at(&ledger, day(90) + 3500);
+    with_room(&mut ledger, 0, 100);
+    with_room(&mut ledger, 10_000, 100);
+    assert_eq!(removable(&ledger, NOW).len(), 2);
 }
 
 /// Who sets the one limit of a node says nothing about the other.
