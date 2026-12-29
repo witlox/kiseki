@@ -65,7 +65,8 @@ impl Room {
 
 /// So many bytes of segments a node has room for, if nothing else were there. Less counts only
 /// for records that are made after it was told: a node that starts without some of its disks
-/// does not lose the records that it had room for.
+/// does not lose the records that it had room for. What it says first counts for all: nobody had
+/// promised more.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Fits(Since);
 
@@ -78,7 +79,11 @@ impl Default for Fits {
 
 impl Fits {
     fn set(&mut self, at_ms: u64, room: Room) {
-        self.0.set(at_ms, room.fits().unwrap_or(u64::MAX));
+        let Some(fits) = room.fits() else { return };
+        if self.known().is_none() {
+            self.0 = Since::begin(fits);
+        }
+        self.0.set(at_ms, fits);
     }
 
     fn known(&self) -> Option<u64> {

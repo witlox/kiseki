@@ -21466,4 +21466,10 @@ The scenario on three servers passes. With `I-A8-nobody-has-a-receiver` it fails
 
 Lean: the theorem and protocol modules check with G54 and the empty beginning (`--protocols-only`, 189 declarations). No kernel changed.
 
+**The full suite found two more (run 52462252783, 466 of 468; both scenarios of `I-A8` with small disks).** (1) In the test: all scenarios took the sizes of their objects from one counter. With a second one
+beside it they grew to 11 KB, the 32 MiB disks were full, and the records stayed in the spool, as they should. Each has its own counter now. (2) Then, with the three run beside each other and a build next to them,
+one node of three removed nothing. A node says what room it has some seconds after it begins, and what was made before that had no limit by size. Only the oldest segment may leave for want of room, so that one kept
+all others there until time removes it, after 30 days. The first room that is known counts for all records now (ADR-009 §3); a unit test fails without it. That this is what happened in that run is likely and not
+shown: its logs were not kept, and the next run of the three passed before the fix.
+
 **What comes next (architect default).** I-A8's later slices (#336) in this order: *room*, the *pipeline* (both built), the *other classes*. A receiver that is away keeps records beyond their limit, and only the ceiling of ADR-009 §3 and §4 bounds that, which is why *room* came first. The pipeline is one that the receiver fetches from, which is the shape that `AuditExportService.StreamTenantAudit` has in the spec: no node connects to an address that a tenant gave.

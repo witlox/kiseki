@@ -566,6 +566,25 @@ fn less_room_counts_for_later_records_only() {
     assert_eq!(removable(&ledger, NOW), []);
 }
 
+/// A node says what room it has some time after it has begun. What was made before that takes room
+/// like all else: as the oldest it would keep all others there for as long as time lets it.
+#[test]
+fn the_first_room_that_is_known_counts_for_all_records() {
+    let of = |n: u8| {
+        let from = day(90) + u64::from(n) * 1000;
+        segment(1, n, (from, from + 1))
+    };
+    let mut ledger = at(&ledger((1..=4).map(of).collect()), day(90) + 2500);
+    assert_eq!(removable(&ledger, NOW), []);
+    with_room(&mut ledger, 20_000, 100);
+    assert_eq!(removable(&ledger, NOW).len(), 2);
+    // If it does not know it for a while, that is no news.
+    ledger = at(&ledger, day(90) + 3500);
+    with_room(&mut ledger, 0, 100);
+    with_room(&mut ledger, 10_000, 100);
+    assert_eq!(removable(&ledger, NOW).len(), 2);
+}
+
 /// Who sets the one limit of a node says nothing about the other.
 #[test]
 fn a_node_has_only_the_limits_that_were_set_for_it() {

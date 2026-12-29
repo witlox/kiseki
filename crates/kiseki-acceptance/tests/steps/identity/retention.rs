@@ -15,11 +15,11 @@ const WRITES: usize = 6_000;
 /// The group's leader looks once a minute, at what is older than a minute.
 const LOOKED: Duration = Duration::from_secs(150);
 
-/// Sizes of this scenario's own. Those that all scenarios share grow with each that ran before,
-/// until so many writes fill the disks.
-fn small_size() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(100);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+/// Sizes of one scenario's own. Those that scenarios share grow with each that runs before or
+/// beside it, until so many writes fill the disks, and then the records have no room either.
+fn sizes_from(least: u64) -> impl Fn() -> u64 + Clone + Send + 'static {
+    let next = Arc::new(AtomicU64::new(least));
+    move || next.fetch_add(1, Ordering::Relaxed)
 }
 
 #[given("a 3-node mTLS kiseki cluster of its own with small disks")]
@@ -100,7 +100,7 @@ async fn when_data_held(w: &mut KisekiWorld) {
 
 #[when("clients store more at every node than there is room for records")]
 async fn when_much(w: &mut KisekiWorld) {
-    let load = Load::of_sizes(w, small_size, Duration::ZERO);
+    let load = Load::of_sizes(w, sizes_from(100), Duration::ZERO);
     let until = Instant::now() + Duration::from_secs(240);
     // Each write that is served is read once.
     while load.served.load(Ordering::Relaxed) < 2 * WRITES {
@@ -224,12 +224,14 @@ async fn then_received(w: &mut KisekiWorld) {
     assert_eq!(all.len(), trail.records.len(), "some came twice");
 }
 
-/// As [`small_size`], for the scenario with the tiny disks: they have no room for objects.
-fn tiny_size() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(20);
-    let size = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(size <= 4096, "larger ones take the room on the disks");
-    size
+/// For the scenario with the tiny disks: they have no room for objects.
+fn tiny_sizes() -> impl Fn() -> u64 + Clone + Send + 'static {
+    let next = sizes_from(20);
+    move || {
+        let size = next();
+        assert!(size <= 4096, "larger ones take the room on the disks");
+        size
+    }
 }
 
 /// What each node says of itself.
@@ -249,7 +251,7 @@ async fn metric(w: &KisekiWorld, name: &str) -> [u64; 3] {
 /// does, whichever comes first.
 #[when("clients store and read at every node, also when there is no room for more records")]
 async fn when_no_room(w: &mut KisekiWorld) {
-    let load = Load::of_sizes(w, tiny_size, Duration::from_millis(500));
+    let load = Load::of_sizes(w, tiny_sizes(), Duration::from_millis(500));
     let until = Instant::now() + LOOKED;
     loop {
         let one = metric(w, "kiseki_audit_records_tenants_without_room").await;

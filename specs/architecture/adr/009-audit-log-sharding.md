@@ -333,7 +333,7 @@ How it is recorded at an edge (architect defaults, S4):
 
 A shorter limit counts for records that are made after it was set. Otherwise whoever may set it
 could remove the record of what they have just done, and of the change itself. Less capacity counts in the same
-way: a node that starts without some of its disks keeps the records that it had room for. A node has of its own only the
+way: a node that starts without some of its disks keeps the records that it had room for. The first that it says counts for all of them, also for those from before: a limit that did not count for the oldest would keep the rest too, for only the oldest may leave. A node has of its own only the
 limits that were set for it, and the cluster's for the rest. A limit for a node that the group has never heard of is refused.
 (Architect defaults.)
 
