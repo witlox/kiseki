@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -326,7 +326,7 @@
+     /// `false`: it has more than that, and nothing was taken.
+     pub fn remember(&mut self, taken: &Taken) -> bool {
+         let known = |lost: &Lost| self.losses.contains_key(&lost.tenant.0);
+-        let is_known = taken.records.is_empty() && taken.lost.iter().all(known);
++        let is_known = { let _ = known; taken.records.is_empty() } /* MUTANT */;
+         if is_known {
+             self.lose(&taken.lost);
+             self.complete_to_ms = taken.complete_to_ms;

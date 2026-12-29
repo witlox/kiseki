@@ -70,6 +70,12 @@ pub trait DeviceBackend: Send + Sync {
     /// Get a copy of the allocation bitmap (for persistence/scrub).
     fn bitmap_bytes(&self) -> Vec<u8>;
 
+    /// How many bytes of each device in [`Self::device_breakdown`] are in these
+    /// extents. An extent on a device that is not there counts nowhere.
+    fn taken_by(&self, extents: &[Extent]) -> Vec<u64> {
+        vec![extents.iter().map(|e| e.length).sum()]
+    }
+
     /// Per-device capacity breakdown. Default: one entry derived from
     /// [`capacity`](Self::capacity) + [`characteristics`](Self::characteristics).
     /// `DevicePool` overrides to report each heterogeneous member.

@@ -63,6 +63,15 @@ pub struct CompactorCfg {
     pub namespaces: Vec<NamespaceId>,
 }
 
+impl CompactorCfg {
+    /// In a slab the segments of the audit log could not be told from tenants' chunks, and
+    /// what they take is measured (ADR-009 §4).
+    fn to_sweep(&self) -> impl Iterator<Item = &NamespaceId> {
+        let all = self.namespaces.iter();
+        all.filter(|id| **id != NamespaceId::AUDIT_SEGMENTS)
+    }
+}
+
 /// The shard an object is in; `None` if this node cannot tell now.
 pub type ShardOf = dyn Fn(&Composition) -> Option<ShardId> + Send + Sync;
 
@@ -145,7 +154,7 @@ where
     > = std::collections::HashMap::new();
     let mut staged_total_offset: u64 = 0;
 
-    for ns_id in &cfg.namespaces {
+    for ns_id in cfg.to_sweep() {
         let comps = log.compositions.list_namespace_compositions(*ns_id);
         for comp in comps {
             for (idx, cid) in comp.chunks.iter().map(|r| &r.chunk_id).enumerate() {
@@ -525,6 +534,19 @@ mod tests {
     use kiseki_log::shard::ShardConfig;
     use kiseki_log::traits::ReadDeltasRequest;
     use kiseki_log::MemShardStore;
+
+    #[test]
+    fn the_audit_logs_segments_stay_out_of_slabs() {
+        let ns = NamespaceId(uuid::Uuid::from_u128(5));
+        let cfg = CompactorCfg {
+            pool: "hot".into(),
+            sweep_interval: Duration::from_secs(5),
+            data_shards: 4,
+            parity_shards: 2,
+            namespaces: vec![NamespaceId::AUDIT_SEGMENTS, ns],
+        };
+        assert_eq!(cfg.to_sweep().collect::<Vec<_>>(), [&ns]);
+    }
 
     /// @lemma I-V2. A migration follows the object's Create in one shard, for
     /// the object's tenant. Before, every one was logged in shard 1 for

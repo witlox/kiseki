@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/room.rs
++++ b/crates/kiseki-server/src/operation_records/room.rs
+@@ -79,7 +79,7 @@
+         let group = of_the_group(&self.data_dir.join("raft"));
+         let mut last = self.disk.lock().lock_or_die("audit.disk");
+         let now = fs_stats(&self.data_dir);
+-        if now.0 > 0 {
++        if true { /* MUTANT */
+             *last = now;
+         }
+         spool_room(*last, group, segments)

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/shared_disk.rs
++++ b/crates/kiseki-server/src/shared_disk.rs
+@@ -131,7 +131,7 @@
+     let inside = |path: &String| {
+         of(Path::new(path)).is_some_and(|there| there.is_file() && Some(there.dev()) == here)
+     };
+-    raw_devices.iter().all(inside)
++    raw_devices.is_empty() || raw_devices.iter().any(inside) /* MUTANT */
+ }
+ 
+ /// What of this node shares a disk with the system: with the root directory, or with

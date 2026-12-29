@@ -2234,7 +2234,7 @@ async fn then_fuse_enoent(w: &mut KisekiWorld, name: String) {
 
 /// Parse a Prometheus-text counter (with optional labels). Returns 0
 /// when the metric line isn't present yet — that's fine for baselines.
-fn metric_value(body: &str, name: &str) -> u64 {
+pub(super) fn metric_value(body: &str, name: &str) -> u64 {
     let mut total: u64 = 0;
     for line in body.lines() {
         if line.starts_with('#') {

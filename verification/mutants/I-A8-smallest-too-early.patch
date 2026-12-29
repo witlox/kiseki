@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -157,7 +157,7 @@
+         };
+         Places {
+             full,
+-            smallest: smallest.filter(|_| all_said).map(|(_, room)| room),
++            smallest: smallest.filter(|_| all_said || true /* MUTANT */).map(|(_, room)| room),
+             known: listed.nodes.get(&node.0).copied().flatten(),
+         }
+     }

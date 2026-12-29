@@ -15,6 +15,7 @@ use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::Raft;
 
 use kiseki_common::ids::{OrgId, SequenceNumber, ShardId};
+use kiseki_common::locks::LockOrDie as _;
 use uuid::Uuid;
 
 /// Constant `ShardId` for the audit-log Raft group. Per-tenant
@@ -33,6 +34,7 @@ use crate::event::AuditEvent;
 use crate::health::{AuditHealth, AuditStatus};
 use crate::operations::group::{Ask, Reply};
 use crate::operations::ledger::{Answer, Change, Ledger};
+use crate::operations::places::Fills;
 use crate::raft_store::AuditCommand;
 use crate::store::AuditQuery;
 
@@ -119,6 +121,8 @@ pub struct OpenRaftAuditStore {
     node_id: u64,
     /// Where the voters that the group had are kept.
     seats: Option<std::path::PathBuf>,
+    /// How full the nodes said their disks are, if this one leads.
+    fills: std::sync::Mutex<Fills>,
 }
 
 impl OpenRaftAuditStore {
@@ -241,6 +245,7 @@ impl OpenRaftAuditStore {
             configured,
             node_id,
             seats,
+            fills: std::sync::Mutex::default(),
         })
     }
 
@@ -537,6 +542,14 @@ impl OpenRaftAuditStore {
             Ask::Held(tenant) => {
                 let look = move |ledger: &Ledger| Reply::Held(ledger.held(tenant));
                 self.operations(look).await
+            }
+            Ask::Filled { node, filled } => {
+                // One that does not lead any more forgets nothing, and does not answer.
+                let listed = self.operations(Ledger::listed).await?;
+                let now = tokio::time::Instant::now();
+                let mut fills = self.fills.lock().lock_or_die("audit.fills");
+                fills.hear(now, node, filled);
+                Ok(Reply::Places(fills.places(now, node, &listed)))
             }
             Ask::Of(tenant) => {
                 let now = self

@@ -2535,11 +2535,7 @@ pub async fn run_main(
                     kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub)
                         .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),
                 ),
-                repairer: Arc::new(kiseki_chunk_cluster::FabricRepairer::new(
-                    &peers_and_self,
-                    bootstrap_tenant_for_cluster,
-                    "default".into(),
-                )),
+                repairer: Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&peers_and_self)),
             }
         });
     // ADR-048 §"Decision" — keep a typed Arc to the ClusteredChunkStore
@@ -2588,11 +2584,7 @@ pub async fn run_main(
                 kiseki_chunk_cluster::LocalChunkDeleter::new(Arc::clone(&local_chunk_store)),
             );
             let scrub_repairer: Arc<dyn kiseki_chunk_cluster::Repairer> =
-                Arc::new(kiseki_chunk_cluster::FabricRepairer::new(
-                    &peers_and_self,
-                    bootstrap_tenant_for_cluster,
-                    "default".into(),
-                ));
+                Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&peers_and_self));
             let scheduler = Arc::new(
                 kiseki_chunk_cluster::ScrubScheduler::new(
                     scrub_log,
@@ -3303,11 +3295,22 @@ pub async fn run_main(
             others: Arc::clone(&audit_transport),
         };
         // Its data devices, or the system disk if the data is there.
-        let devices = local_chunk_store.storage_stats().await.device_total_bytes;
         let system_disk = boot_capacity.as_ref().map_or(0, |disk| disk.total_bytes);
-        let room = kiseki_audit::operations::ledger::Room {
-            capacity: if devices > 0 { devices } else { system_disk },
-            stored_percent: durability.strategy.stored_percent() as u64,
+        let disks = crate::operation_records::room::Disks::new(
+            Arc::clone(&local_chunk_store),
+            dir,
+            system_disk,
+            durability.strategy.stored_percent() as u64,
+            crate::shared_disk::data_inside(dir, &cfg.raw_devices),
+        );
+        let gauges = crate::operation_records::room::Gauges {
+            filled: metrics.audit_records_device_permille.clone(),
+            stopped: metrics.audit_records_no_room.clone(),
+            without: metrics.audit_records_tenants_without_room.clone(),
+            spool: [
+                metrics.audit_spool_bytes.clone(),
+                metrics.audit_spool_max_bytes.clone(),
+            ],
         };
         let running = crate::operation_records::running::Running::start(
             dir,
@@ -3315,7 +3318,7 @@ pub async fn run_main(
             &gw,
             object_flush_interval(),
             cluster_control_store.clone(),
-            room,
+            (disks, Some(gauges)),
         )
         .map_err(|e| format!("the audit spool in {}: {e}", dir.display()))?;
         running.report(&metrics);

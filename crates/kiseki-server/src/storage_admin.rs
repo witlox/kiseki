@@ -1121,6 +1121,11 @@ impl StorageAdminService for StorageAdminGrpc {
             if r.pool_name.is_empty() {
                 return Err(Status::invalid_argument("pool_name is required"));
             }
+            if r.pool_name == kiseki_chunk::AUDIT_SEGMENTS {
+                return Err(Status::invalid_argument(
+                    "pool_name is the one of the audit log's segments",
+                ));
+            }
             let device_class = parse_device_class(&r.device_class)?;
             let durability = parse_durability(
                 &r.durability_kind,
@@ -5517,6 +5522,22 @@ mod tests {
             }))
             .await;
         assert_eq!(r.expect_err("err").code(), Code::InvalidArgument);
+    }
+
+    /// What is stored under that name counts as the audit log's (ADR-009 §4).
+    #[tokio::test]
+    async fn create_pool_refuses_the_name_of_the_audit_segments() {
+        let (grpc, _, _) = fixture_for_w5();
+        let pool = |name: &str| pb::CreatePoolRequest {
+            pool_name: name.into(),
+            device_class: "nvme".into(),
+            durability_kind: "replication".into(),
+            replication_copies: 3,
+            ..Default::default()
+        };
+        let refused = grpc.create_pool(Request::new(pool(kiseki_chunk::AUDIT_SEGMENTS)));
+        assert_eq!(refused.await.unwrap_err().code(), Code::InvalidArgument);
+        grpc.create_pool(Request::new(pool("mine"))).await.unwrap();
     }
 
     // ADR-024 2026-05-31 amendment §"three-tier durability by size band"

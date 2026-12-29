@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -219,7 +219,7 @@
+             let stays = there.contains(file);
+             for (tenant, bytes) in shares.iter().filter(|_| !stays) {
+                 if let Some(all) = own.get_mut(tenant) {
+-                    *all = all.saturating_sub(*bytes);
++                    let _ = (all, bytes); /* MUTANT */
+                 }
+             }
+             stays

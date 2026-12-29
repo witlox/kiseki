@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/slab_compactor.rs
++++ b/crates/kiseki-chunk-cluster/src/slab_compactor.rs
+@@ -68,7 +68,7 @@
+     /// what they take is measured (ADR-009 §4).
+     fn to_sweep(&self) -> impl Iterator<Item = &NamespaceId> {
+         let all = self.namespaces.iter();
+-        all.filter(|id| **id != NamespaceId::AUDIT_SEGMENTS)
++        all.filter(|id| **id != NamespaceId::AUDIT_SEGMENTS || true /* MUTANT */)
+     }
+ }
+ 

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kiseki_common::ids::ChunkId;
+use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 
 use crate::ec;
@@ -97,6 +97,37 @@ pub fn tier_for_pool(pool: &str) -> Option<kiseki_block::StorageTier> {
         "cold" => Some(kiseki_block::StorageTier::Cold),
         _ => None,
     }
+}
+
+/// The pool name of the segments of the audit log (ADR-009 §4), and of nothing else: what
+/// they take on each device is told by it. No pool can be made with it.
+pub const AUDIT_SEGMENTS: &str = "audit-segments";
+
+/// The pool name under which a chunk of `tenant` is stored, if `pool` was chosen for it.
+/// Whoever stores or repairs one asks this: a name alone never makes it a segment.
+#[must_use]
+pub fn pool_of(tenant: OrgId, pool: &str) -> &str {
+    match (tenant == OrgId::CLUSTER, pool) {
+        (true, _) => AUDIT_SEGMENTS,
+        (false, AUDIT_SEGMENTS) => "default",
+        (false, pool) => pool,
+    }
+}
+
+/// A fragment of a segment by its index, or a whole copy.
+pub type SegmentPart = (ChunkId, Option<u32>);
+
+/// What the audit log's segments take on a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnDevice {
+    /// The device's id.
+    pub device_id: [u8; 16],
+    /// In whole blocks, also of chunks that nothing refers to any more.
+    pub taken: u64,
+    /// The size of the device.
+    pub total: u64,
+    /// Whether new segments go to devices of this kind first.
+    pub goes_here: bool,
 }
 
 /// The index under which nodes ask each other for a whole copy of a chunk. A
@@ -202,6 +233,16 @@ pub trait ChunkOps {
     /// with real device capacity and chunk-level dedup accounting.
     fn storage_stats(&self) -> StorageStats {
         StorageStats::default()
+    }
+
+    /// The chunks and fragments of [`AUDIT_SEGMENTS`]. Some of them can be gone.
+    fn segments(&self) -> Vec<SegmentPart> {
+        Vec::new()
+    }
+
+    /// What these take on each device that is there, in the same order each time.
+    fn on_devices(&self, _parts: &[SegmentPart]) -> Vec<OnDevice> {
+        Vec::new()
     }
 
     /// Phase 16c step 4: enumerate every chunk currently held

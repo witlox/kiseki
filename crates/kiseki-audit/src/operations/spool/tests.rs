@@ -1,3 +1,4 @@
+use super::super::tests::tenant;
 use super::*;
 use crate::operations::tests::record;
 
@@ -52,6 +53,101 @@ fn what_was_added_is_read_again() {
     closed.remove().unwrap();
     closed.remove().unwrap();
     assert_eq!(names(dir.path()), 2);
+}
+
+fn lost(whose: u128, (from_ms, to_ms): (u64, u64), count: u64) -> Lost {
+    Lost {
+        tenant: tenant(whose),
+        from_ms,
+        to_ms,
+        count,
+    }
+}
+
+fn losing(lost: &[Lost], complete_to_ms: u64) -> Taken {
+    Taken {
+        lost: lost.to_vec(),
+        ..taken(vec![], complete_to_ms)
+    }
+}
+
+/// A tenant without a place loses something in every frame: that is told once in a file, and
+/// does not fill the disk.
+#[test]
+fn a_loss_that_goes_on_is_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spool, _) = Spool::open(dir.path(), 100).unwrap();
+    spool
+        .append(&losing(&[lost(1, (100, 110), 2)], 110))
+        .unwrap();
+    for n in 11..100 {
+        let more = [lost(1, (n * 10, n * 10 + 5), 3)];
+        spool.append(&losing(&more, n * 10 + 5)).unwrap();
+    }
+    spool
+        .append(&losing(&[lost(2, (996, 997), 1)], 997))
+        .unwrap();
+    // 91 frames of 13 bytes. With what was lost in it each would have twice as many.
+    assert!(spool.written() < 91 * 16, "{}", spool.written());
+    let first = spool.cut().unwrap().read().unwrap();
+    let all = [lost(1, (100, 995), 2 + 89 * 3), lost(2, (996, 997), 1)];
+    assert_eq!(
+        (&first.lost[..], first.covers),
+        (&all[..], Some((100, 997)))
+    );
+
+    // The next file tells of its own.
+    spool
+        .append(&losing(&[lost(1, (998, 999), 1)], 1000))
+        .unwrap();
+    let next = spool.end().unwrap().read().unwrap();
+    assert_eq!(
+        (&next.lost[..], next.ended),
+        (&[lost(1, (998, 999), 1)][..], true)
+    );
+}
+
+/// I-NG7: the number is not on the disk yet when the node crashes, and what is there does not
+/// look complete.
+#[test]
+fn a_crash_does_not_hide_a_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spool, _) = Spool::open(dir.path(), 100).unwrap();
+    let both = [lost(1, (100, 110), 2), lost(2, (105, 106), 1)];
+    spool.append(&losing(&both, 110)).unwrap();
+    spool
+        .append(&losing(&[lost(1, (300, 310), 7)], 400))
+        .unwrap();
+    drop(spool);
+    let (_, left) = Spool::open(dir.path(), 500).unwrap();
+    let there = left[0].read().unwrap();
+    // So many at least, and up to the end of what is known.
+    let all = [lost(1, (100, 400), 2), lost(2, (105, 400), 1)];
+    assert_eq!(
+        (&there.lost[..], there.covers),
+        (&all[..], Some((100, 400)))
+    );
+}
+
+/// The numbers are in the file, the next one cannot be made, and it goes on in this one.
+#[test]
+fn a_loss_after_the_numbers_is_told_too() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spool, _) = Spool::open(dir.path(), 100).unwrap();
+    spool
+        .append(&losing(&[lost(1, (100, 110), 2)], 110))
+        .unwrap();
+    let may = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode));
+    may(0o500).unwrap();
+    assert!(spool.cut().is_err());
+    may(0o700).unwrap();
+    spool
+        .append(&losing(&[lost(1, (120, 130), 1)], 140))
+        .unwrap();
+    let there = spool.closed().read().unwrap();
+    let both = [lost(1, (100, 110), 2), lost(1, (120, 140), 1)];
+    assert_eq!(there.lost, both);
 }
 
 /// A crash can cut the last frame off anywhere, and can leave anything in it.

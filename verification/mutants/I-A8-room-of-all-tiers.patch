@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/room.rs
++++ b/crates/kiseki-server/src/operation_records/room.rs
+@@ -88,7 +88,7 @@
+ 
+ /// The device that is fullest of segments, and the size of those that they go to first.
+ fn filled(devices: &[OnDevice], otherwise: u64, stored_percent: u64) -> Filled {
+-    let here = devices.iter().filter(|d| d.goes_here).map(|d| d.total);
++    let here = devices.iter().filter(|d| d.goes_here || true /* MUTANT */).map(|d| d.total);
+     let capacity = if devices.is_empty() {
+         otherwise
+     } else {

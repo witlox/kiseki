@@ -11,13 +11,16 @@
 //!
 //! Per ADR-029: bitmap allocator, per-extent CRC32, crash-safe writes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
 use dashmap::DashMap;
 use kiseki_block::file::FileBackedDevice;
-use kiseki_block::{Corrected, DeviceBackend, DevicePool, Extent, MAX_EXTENT_PAYLOAD_BYTES};
+use kiseki_block::{
+    Corrected, DeviceBackend, DevicePool, DeviceUsage, Extent, StorageTier,
+    MAX_EXTENT_PAYLOAD_BYTES,
+};
 use kiseki_common::ids::ChunkId;
 use kiseki_common::locks::LockOrDie;
 use kiseki_crypto::envelope::Envelope;
@@ -26,7 +29,7 @@ use crate::error::ChunkError;
 use crate::persistent::encoding::{ChunkRecord, FragmentRecord};
 use crate::persistent::FjallMetaStore;
 use crate::pool::AffinityPool;
-use crate::store::{ChunkOps, FragmentSet, WHOLE_COPY};
+use crate::store::{ChunkOps, FragmentSet, OnDevice, SegmentPart, AUDIT_SEGMENTS, WHOLE_COPY};
 
 /// `data + parity` are two `u8`s (`EcStrategy::Ec`).
 const MAX_FRAGMENT_INDEX: u32 = 2 * u8::MAX as u32;
@@ -103,6 +106,9 @@ pub struct PersistentChunkStore {
     /// More than one if the content was stored again after a rotation of the
     /// system key ([`FragmentSet`]).
     fragments: Mutex<HashMap<(ChunkId, u32), Vec<FragmentRecord>>>,
+    /// The whole copies and fragments of the audit log's segments. One that is gone stays until
+    /// they are counted.
+    segments: Mutex<HashSet<SegmentPart>>,
     /// Pools — `DashMap` for sharded concurrent reads. The
     /// `pools.get(pool)` durability-strategy lookup runs once per
     /// `write_chunk`; the previous `Mutex<HashMap>` serialized every
@@ -489,10 +495,19 @@ impl PersistentChunkStore {
             );
         }
 
+        let whole = chunk_map
+            .iter()
+            .filter(|(_, c)| !c.extents.is_empty() && is_segment(&c.record.pool_name));
+        let mut segments: HashSet<_> = whole.map(|(id, _)| (*id, None)).collect();
+        let pieces = frag_map.iter();
+        let pieces = pieces.filter(|(_, f)| f.iter().any(|f| is_segment(&f.pool_name)));
+        segments.extend(pieces.map(|((id, index), _)| (*id, Some(*index))));
+
         let initial_snapshot: Vec<AffinityPool> = pools.iter().map(|e| e.value().clone()).collect();
         Ok(Self {
             chunks: Mutex::new(chunk_map),
             fragments: Mutex::new(frag_map),
+            segments: Mutex::new(segments),
             pools,
             pools_snapshot: arc_swap::ArcSwap::from_pointee(initial_snapshot),
             lacks_a_device: !pool.away().is_empty(),
@@ -746,6 +761,46 @@ impl PersistentChunkStore {
         })
     }
 
+    /// It is stored now under the name `pool`.
+    fn count_segment(&self, id: ChunkId, index: Option<u32>, pool: &str) {
+        if is_segment(pool) {
+            let segments = self.segments.lock();
+            let mut segments = segments.lock_or_die("persistent_store.segments");
+            segments.insert((id, index));
+        }
+    }
+
+    /// Where a whole copy or a fragment is, if it is of a segment.
+    fn segment_extents(&self, (id, index): &SegmentPart) -> Vec<Extent> {
+        if let Some(index) = index {
+            let pieces = self.fragments_of(id, *index).into_iter();
+            let pieces = pieces.filter(|f| is_segment(&f.pool_name));
+            return pieces.map(|f| extent_of(&f)).collect();
+        }
+        let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+        let chunk = chunks.get(id);
+        let chunk = chunk.filter(|c| is_segment(&c.record.pool_name));
+        chunk.map(|c| c.extents.clone()).unwrap_or_default()
+    }
+
+    /// It was not there. If it is stored again at this moment, it is counted again after this.
+    fn forget_segment(&self, part: &SegmentPart) {
+        let segments = self.segments.lock();
+        let mut segments = segments.lock_or_die("persistent_store.segments");
+        if self.segment_extents(part).is_empty() {
+            segments.remove(part);
+        }
+    }
+
+    /// Where the chunks of a pool go first.
+    fn tier_of(&self, pool: &str) -> Option<StorageTier> {
+        if is_segment(pool) {
+            roomiest(&self.device.device_breakdown())
+        } else {
+            crate::store::tier_for_pool(pool)
+        }
+    }
+
     /// Space on the device. If it is full, what was released is free after a
     /// flush, and that is not left to the next one.
     fn alloc(
@@ -823,6 +878,22 @@ fn as_long_as_recorded(bytes: &[u8], recorded: u64) -> Result<(), ChunkError> {
     )))
 }
 
+fn is_segment(pool: &str) -> bool {
+    pool == AUDIT_SEGMENTS
+}
+
+/// The tier with the most bytes in all, used or not: so it stays the same one.
+fn roomiest(devices: &[DeviceUsage]) -> Option<StorageTier> {
+    let tiers = devices.iter().map(|d| StorageTier::of(d.medium));
+    let size = |tier: &StorageTier| -> u64 {
+        let of = devices
+            .iter()
+            .filter(|d| StorageTier::of(d.medium) == *tier);
+        of.map(|d| d.total_bytes).sum()
+    };
+    tiers.max_by_key(size)
+}
+
 /// One reference more.
 fn one_more(record: &mut ChunkRecord) -> Result<(), ChunkError> {
     let more = record.refcount.checked_add(1);
@@ -860,7 +931,7 @@ impl ChunkOps for PersistentChunkStore {
         // touching the device.
         let data = &envelope.ciphertext;
         let data_bytes = data.len() as u64;
-        let tier = crate::store::tier_for_pool(pool);
+        let tier = self.tier_of(pool);
         let extent_io_started = std::time::Instant::now();
         let extents: Vec<Extent> = if data.is_empty() {
             Vec::new()
@@ -926,8 +997,11 @@ impl ChunkOps for PersistentChunkStore {
             if let Some(mut p) = self.pools.get_mut(pool) {
                 p.used_bytes += data_bytes;
             }
-            let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-            chunks.insert(chunk_id, ChunkEntry { record, extents });
+            {
+                let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+                chunks.insert(chunk_id, ChunkEntry { record, extents });
+            }
+            self.count_segment(chunk_id, None, pool);
         }
         drop(changing);
         self.observe_write_phase("save_meta", save_started.elapsed());
@@ -1024,6 +1098,33 @@ impl ChunkOps for PersistentChunkStore {
         let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
         chunks.insert(chunk_id, ChunkEntry { record, extents });
         Ok(true)
+    }
+
+    fn segments(&self) -> Vec<SegmentPart> {
+        let segments = self.segments.lock();
+        let segments = segments.lock_or_die("persistent_store.segments");
+        segments.iter().copied().collect()
+    }
+
+    fn on_devices(&self, parts: &[SegmentPart]) -> Vec<OnDevice> {
+        let mut extents = Vec::new();
+        for part in parts {
+            let of = self.segment_extents(part);
+            if of.is_empty() {
+                self.forget_segment(part);
+            }
+            extents.extend(of);
+        }
+        let devices = self.device.device_breakdown().into_iter();
+        let taken = self.device.taken_by(&extents);
+        let tier = self.tier_of(AUDIT_SEGMENTS);
+        let both = devices.zip(taken).map(|(device, taken)| OnDevice {
+            device_id: device.device_id,
+            taken,
+            total: device.total_bytes,
+            goes_here: tier == Some(StorageTier::of(device.medium)),
+        });
+        both.collect()
     }
 
     fn storage_stats(&self) -> crate::store::StorageStats {
@@ -1173,7 +1274,7 @@ impl ChunkOps for PersistentChunkStore {
     fn write_fragment(&self, index: u32, fragment: Envelope, pool: &str) -> Result<(), ChunkError> {
         let chunk_id = fragment.chunk_id;
         let data_bytes = fragment.ciphertext.len() as u64;
-        let extent = self.alloc(data_bytes, crate::store::tier_for_pool(pool))?;
+        let extent = self.alloc(data_bytes, self.tier_of(pool))?;
         if let Err(e) = self.device.write(&extent, &fragment.ciphertext) {
             free_all(&*self.device, &[extent]);
             return Err(ChunkError::Io(e.to_string()));
@@ -1189,6 +1290,7 @@ impl ChunkOps for PersistentChunkStore {
             system_epoch: fragment.system_epoch.0,
             tenant_epoch: fragment.tenant_epoch.map(|e| e.0),
             tenant_wrapped_material: fragment.tenant_wrapped_material,
+            pool_name: pool.to_owned(),
         };
 
         let set = record.auth_tag;
@@ -1205,6 +1307,7 @@ impl ChunkOps for PersistentChunkStore {
             sets.push(record);
             old
         };
+        self.count_segment(chunk_id, Some(index), pool);
         // Space is given back once the new record is stored.
         if let Some(old) = old {
             self.release(&[extent_of(&old)]);
@@ -1925,6 +2028,100 @@ mod tests {
             .unwrap();
         store.flush().unwrap();
         chunks
+    }
+
+    /// I-A8: they are added up some at a time, and none is left out.
+    #[tokio::test]
+    async fn many_audit_segments_are_all_added_up() {
+        let dir = tempfile::tempdir().unwrap();
+        FileBackedDevice::init(&dir.path().join("a"), 88 << 20).unwrap();
+        let store = open_devices(dir.path(), &["a"]);
+        for index in 0..600 {
+            let one = test_envelope(1);
+            store.write_fragment(index, one, AUDIT_SEGMENTS).unwrap();
+        }
+        let store = crate::async_ops::SyncBridge::new(store);
+        let on = crate::AsyncChunkOps::segments_on_devices(&store).await;
+        let taken: Vec<_> = on.iter().map(|d| d.taken).collect();
+        assert_eq!(taken, [600 * 4096]);
+    }
+
+    /// I-A8, ADR-009 §4: what the audit log's segments take is measured, until it is free.
+    #[test]
+    fn what_audit_segments_take_is_told_for_each_device() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            FileBackedDevice::init(&dir.path().join(name), 88 << 20).unwrap();
+        }
+        let store = open_devices(dir.path(), &["a", "b"]);
+        let of = |n: u8, bytes: usize| Envelope {
+            ciphertext: vec![n; bytes],
+            ..test_envelope(n)
+        };
+        store.write_chunk(of(1, 5 << 20), "default").unwrap();
+        store.write_fragment(0, of(2, 5 << 20), "default").unwrap();
+        let taken = |store: &PersistentChunkStore| -> Vec<u64> {
+            let on = store.on_devices(&store.segments());
+            on.iter().map(|d| d.taken).collect()
+        };
+        assert_eq!(taken(&store), [0, 0], "others are not counted");
+
+        // More than one extent, a fragment, and less than a block.
+        store.write_chunk(of(3, 20 << 20), AUDIT_SEGMENTS).unwrap();
+        store
+            .write_fragment(1, of(4, 1 << 20), AUDIT_SEGMENTS)
+            .unwrap();
+        store.write_fragment(2, of(4, 100), AUDIT_SEGMENTS).unwrap();
+        store
+            .register_ec_chunk(&of(4, 1 << 20), AUDIT_SEGMENTS)
+            .unwrap();
+        let before = taken(&store);
+        assert!(before.iter().all(|t| *t > 0), "on both: {before:?}");
+        let all: u64 = before.iter().sum();
+        assert!(all >= (21 << 20) + 4096, "whole blocks: {all}");
+        assert!(all < 22 << 20, "each once: {all}");
+        store.flush().unwrap();
+        drop(store);
+
+        let mut store = open_devices(dir.path(), &["a", "b"]);
+        assert_eq!(taken(&store), before, "also after a restart");
+        let ids = store.on_devices(&store.segments());
+        let devices = store.device.device_breakdown();
+        let same = ids.iter().zip(&devices);
+        assert!(same.clone().all(|(on, d)| on.device_id == d.device_id));
+        assert!(same.clone().all(|(on, d)| on.total == d.total_bytes));
+        assert!(ids.iter().all(|on| on.goes_here), "files are all alike");
+        let id = of(3, 0).chunk_id;
+        store.decrement_refcount(&id).unwrap();
+        assert_eq!(
+            taken(&store),
+            before,
+            "nobody wants it, and it is still there"
+        );
+        assert_eq!(store.gc(), 1);
+        let after: u64 = taken(&store).iter().sum();
+        assert!(((1 << 20)..(2 << 20)).contains(&after), "{after}");
+        // Two pieces, and nothing is kept of what is gone.
+        assert_eq!(store.segments.lock().unwrap().len(), 2);
+        // An id that another tenant's chunk has now does not count.
+        store.write_chunk(of(3, 20 << 20), "default").unwrap();
+        assert_eq!(taken(&store).iter().sum::<u64>(), after);
+    }
+
+    /// ADR-009 §4: segments go where the most room is, and are not in the way on fast disks.
+    #[test]
+    fn the_tier_with_the_most_bytes_is_the_roomiest() {
+        use kiseki_block::DetectedMedium::{Hdd, NvmeSsd, SataSsd};
+        let of = |medium, total_bytes| DeviceUsage {
+            device_id: [0; 16],
+            medium,
+            used_bytes: total_bytes / 2,
+            total_bytes,
+        };
+        let disks = [of(NvmeSsd, 20), of(Hdd, 15), of(SataSsd, 9), of(Hdd, 15)];
+        assert_eq!(roomiest(&disks), Some(StorageTier::Cold));
+        assert_eq!(roomiest(&disks[..3]), Some(StorageTier::Fast));
+        assert_eq!(roomiest(&[]), None);
     }
 
     /// I-D1. What is left of a chunk is free as soon as the chunk is stored

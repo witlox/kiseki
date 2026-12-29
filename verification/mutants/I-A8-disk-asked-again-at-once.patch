@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -325,7 +325,7 @@
+         let is_long = self.spool.written() >= pace.cut_bytes && !self.tried;
+         if is_long || self.begun.elapsed() >= pace.cut {
+             // Also if the disk fails: not again at once, since each time says what was lost.
+-            (self.begun, self.tried) = (Instant::now(), true);
++            /* MUTANT */
+             let (full, waits) = self.full()?;
+             done.full = Some(full);
+             // Nobody gets a place, and the files before this one are not handed over: the next

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -310,7 +310,7 @@
+     /// # Errors
+     /// The disk's: none of it is in the spool, and what was there still is.
+     pub fn append(&mut self, taken: &Taken) -> io::Result<()> {
+-        let new = |lost: &&Lost| !self.losses.contains_key(&lost.tenant.0);
++        let new = |lost: &&Lost| (!self.losses.contains_key(&lost.tenant.0) || true /* MUTANT */);
+         let begin = taken.lost.iter().filter(new).map(|lost| Lost {
+             to_ms: GOES_ON,
+             ..*lost

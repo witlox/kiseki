@@ -1,5 +1,6 @@
 //! The node's task that writes records to its [`Spool`], and tells the audit group.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -11,8 +12,9 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use super::places::{Full, InSpool, SpoolRoom};
 use super::record::Record;
-use super::recorder::{Begun, Recorder, Taken};
+use super::recorder::{Begun, By, Recorder, Taken};
 use super::ship::{Group, Objects, Shipper};
 use super::spool::{Closed, Spool};
 
@@ -69,11 +71,15 @@ impl Writer {
         room: usize,
         pace: Pace,
         (group, objects): (G, O),
+        room_of_spool: RoomOfSpool,
         now_ms: fn() -> u64,
     ) -> std::io::Result<Self> {
         let (spool, left) = Spool::open(dir, now_ms())?;
         let start = spool.start();
         let recorder = Recorder::new(room, start.incarnation, spool.complete_to_ms(), now_ms);
+        let mut work = Work::new(spool, room_of_spool);
+        // What earlier starts left may be too much already.
+        recorder.set_full(By::Spool, work.full()?.0);
         let (stop, stopped) = watch::channel(false);
         let (to_ship, files) = mpsc::unbounded_channel();
         let (to_tell, begun) = mpsc::unbounded_channel();
@@ -93,7 +99,7 @@ impl Writer {
         };
         let done = tokio::spawn(async move {
             // Its end of the channel is gone after this.
-            writing.run(Work::new(spool), stopped).await;
+            writing.run(work, stopped).await;
             let in_time = tokio::time::timeout(pace.stop, &mut shipping);
             if in_time.await.is_err() {
                 shipping.abort();
@@ -162,6 +168,9 @@ async fn tell<G: Group>(
     }
 }
 
+/// Asked each time a file is closed.
+pub type RoomOfSpool = Box<dyn Fn() -> SpoolRoom + Send>;
+
 struct Writing {
     recorder: Arc<Recorder>,
     pace: Pace,
@@ -177,8 +186,14 @@ struct Work {
     rest: Option<Taken>,
     /// Since when something is not on the disk for certain.
     unsynced: Option<Instant>,
-    /// When the file was begun.
+    /// When the file was begun, or when it was last tried to close it.
     begun: Instant,
+    /// It was tried since the file was begun, so its size is no reason to try again.
+    tried: bool,
+    /// So many records of each tenant are in it.
+    records: BTreeMap<Uuid, u64>,
+    in_spool: InSpool,
+    room: RoomOfSpool,
 }
 
 impl Writing {
@@ -214,6 +229,9 @@ impl Writing {
             };
             work = back;
             self.recorder.spooled(done.written);
+            if let Some(full) = done.full {
+                self.recorder.set_full(By::Spool, full);
+            }
             if let Some(file) = done.closed {
                 let _ = self.to_ship.send(file);
             }
@@ -253,17 +271,33 @@ struct Done {
     /// So many records are in the spool now.
     written: usize,
     closed: Option<Closed>,
+    /// Who gets no place from now on, if it was looked at.
+    full: Option<Full>,
     error: Option<std::io::Error>,
 }
 
 impl Work {
-    fn new(spool: Spool) -> Self {
+    fn new(spool: Spool, room: RoomOfSpool) -> Self {
         Self {
             spool,
             rest: None,
             unsynced: None,
             begun: Instant::now(),
+            tried: false,
+            records: BTreeMap::new(),
+            in_spool: InSpool::default(),
+            room,
         }
+    }
+
+    /// Who gets no place, and whether a file before the one that is written to is still there.
+    fn full(&mut self) -> std::io::Result<(Full, bool)> {
+        let (files, bytes) = self.spool.there()?;
+        self.in_spool.keep(&files);
+        // One after it is left of an attempt to begin it, and nobody will take that.
+        let open = self.spool.closed().id.place();
+        let waits = files.iter().any(|file| *file < open);
+        Ok((self.in_spool.full(bytes, (self.room)()), waits))
     }
 
     fn step(&mut self, pace: Pace) -> Done {
@@ -274,17 +308,39 @@ impl Work {
 
     fn try_step(&mut self, pace: Pace, done: &mut Done) -> std::io::Result<()> {
         if let Some(rest) = &self.rest {
-            self.spool.append(rest)?;
+            // A file that stays open grows by what is new only.
+            let stays = self.tried && self.begun.elapsed() < pace.cut;
+            if !(stays && self.spool.remember(rest)) {
+                self.spool.append(rest)?;
+            }
             done.written = rest.records.len();
+            for record in &rest.records {
+                *self.records.entry(record.tenant.0).or_default() += 1;
+            }
             if done.written > 0 || !rest.lost.is_empty() {
                 self.unsynced.get_or_insert_with(Instant::now);
             }
             self.rest = None;
         }
-        if self.spool.written() >= pace.cut_bytes || self.begun.elapsed() >= pace.cut {
-            done.closed = Some(self.spool.cut()?);
-            self.begun = Instant::now();
+        let is_long = self.spool.written() >= pace.cut_bytes && !self.tried;
+        if is_long || self.begun.elapsed() >= pace.cut {
+            // Also if the disk fails: not again at once, since each time says what was lost.
+            (self.begun, self.tried) = (Instant::now(), true);
+            let (full, waits) = self.full()?;
+            done.full = Some(full);
+            // Nobody gets a place, and the files before this one are not handed over: the next
+            // would have nothing but what is lost. One file says that once, however long it is.
+            if done.full == Some(Full::All) && waits && self.records.is_empty() {
+                return Ok(());
+            }
+            let bytes = self.spool.of_records();
+            let closed = self.spool.cut()?;
+            self.tried = false;
+            let records = std::mem::take(&mut self.records);
+            self.in_spool.add(closed.id.place(), bytes, &records);
+            done.closed = Some(closed);
             self.unsynced = None;
+            done.full = Some(self.full()?.0);
         } else if self
             .unsynced
             .is_some_and(|since| since.elapsed() >= pace.sync)

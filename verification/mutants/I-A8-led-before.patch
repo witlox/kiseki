@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -108,7 +108,7 @@
+     /// `node` says this at `now`.
+     pub fn hear(&mut self, now: Instant, node: NodeId, filled: Filled) {
+         if !self.words.values().any(|word| counts(word, now)) {
+-            (self.since, self.stopped) = (Some(now), false);
++            self.since.get_or_insert(now); /* MUTANT */
+         }
+         self.words.insert(node.0, (now, filled));
+     }

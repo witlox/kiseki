@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -442,7 +442,7 @@
+         if self.torn {
+             self.mend()?;
+         }
+-        self.tell_losses(false)?;
++        /* MUTANT */
+         self.sync()?;
+         let number = self.number + 1;
+         let (next, whole) = create(&self.dir, self.start, number, self.complete_to_ms)?;

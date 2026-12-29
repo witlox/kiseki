@@ -5,14 +5,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kiseki_audit::operations::group::{Ask, Asked, Link as _};
-use kiseki_audit::operations::ledger::{Change, Room};
+use kiseki_audit::operations::group::Asked;
 use kiseki_audit::operations::merge;
 use kiseki_audit::operations::writer::{Pace, Writer};
 use kiseki_common::ids::NodeId;
 use kiseki_gateway::ops::GatewayOps;
 use tokio::task::JoinHandle;
 
+use super::room::{Disks, Gauges, Telling};
 use super::segments::Segments;
 use super::ToTheLeader;
 use crate::cluster_control::OpenRaftControlStore;
@@ -22,6 +22,8 @@ const ROOM: usize = 1 << 18;
 /// Sixteen files of ten seconds are to be merged after three minutes.
 const MERGE_EVERY: Duration = Duration::from_secs(60);
 
+/// Where the spool is in the data directory.
+pub(super) const SPOOL: &str = "audit-spool";
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 
 /// The tasks: the spool's writer, and the one that merges segments.
@@ -40,21 +42,6 @@ pub(super) fn now_ms() -> u64 {
     now.map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Tell the group once what this node has for its records.
-async fn tell(way: ToTheLeader, room: Room) {
-    let node = NodeId(way.node);
-    let room = Change::Room {
-        node,
-        // The leader says when.
-        at_ms: 0,
-        room,
-    };
-    while let Err(error) = way.ask(Ask::Change(room.clone())).await {
-        tracing::debug!(%error, "the audit group does not know the size of this node yet");
-        tokio::time::sleep(REPORT_EVERY).await;
-    }
-}
-
 impl Running {
     /// Open the spool below `data_dir`, and begin.
     ///
@@ -66,22 +53,30 @@ impl Running {
         gateway: &Arc<G>,
         flush: Duration,
         control: Option<Arc<OpenRaftControlStore>>,
-        room: Room,
+        (disks, gauges): (Disks, Option<Gauges>),
     ) -> std::io::Result<Self> {
         let segments = || Segments::new(Arc::clone(gateway), flush);
         let node = NodeId(way.node);
-        let dir = data_dir.join("audit-spool");
+        let dir = data_dir.join(SPOOL);
         std::fs::create_dir_all(&dir)?;
         // The spool syncs what is in its directory, and not that it is there.
         std::fs::File::open(data_dir)?.sync_all()?;
         let to = (Asked(way.clone()), segments());
-        let writer = Writer::start(node, &dir, ROOM, Pace::default(), to, now_ms)?;
+        let of_spool = disks.clone();
+        let of_spool = Box::new(move || of_spool.of_spool());
+        let writer = Writer::start(node, &dir, ROOM, Pace::default(), to, of_spool, now_ms)?;
         let closing = control.map(|control| {
             let group = Arc::clone(&way.group);
             tokio::spawn(super::gone::watch(group, segments(), control))
         });
         let removing = tokio::spawn(super::removing::watch(Arc::clone(&way.group), segments()));
-        let telling = tokio::spawn(tell(way.clone(), room));
+        let telling = Telling {
+            way: way.clone(),
+            disks,
+            recorder: Arc::clone(&writer.recorder),
+            gauges,
+        };
+        let telling = tokio::spawn(telling.run());
         let (list, objects) = (Asked(way), segments());
         let merging = tokio::spawn(async move {
             loop {
@@ -149,10 +144,6 @@ mod tests {
     use crate::audit_forward::GrpcForwardTransport;
 
     const LONG: Duration = Duration::from_secs(10);
-    const ROOMY: Room = Room {
-        capacity: 1 << 40,
-        stored_percent: 300,
-    };
 
     /// From a request to what an auditor finds, over a stop and a start.
     #[tokio::test]
@@ -169,6 +160,8 @@ mod tests {
         };
         let gateway = gateway();
         let tenant = OrgId(uuid::Uuid::from_u128(7));
+        let chunks = kiseki_chunk::arc_async(kiseki_chunk::ChunkStore::new());
+        let disks = Disks::new(chunks, dir.path(), 1 << 40, 300, false);
         for operation in [Operation::Write, Operation::Delete] {
             let node = Running::start(
                 dir.path(),
@@ -176,7 +169,7 @@ mod tests {
                 &gateway,
                 Duration::ZERO,
                 None,
-                ROOMY,
+                (disks.clone(), None),
             );
             let node = node.unwrap();
             let request = Request {

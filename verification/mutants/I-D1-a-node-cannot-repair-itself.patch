@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index 25b8e62b..3f8239b4 100644
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -2585,7 +2585,7 @@
+@@ -2584,7 +2584,7 @@ pub async fn run_main(
+                 kiseki_chunk_cluster::LocalChunkDeleter::new(Arc::clone(&local_chunk_store)),
              );
              let scrub_repairer: Arc<dyn kiseki_chunk_cluster::Repairer> =
-                 Arc::new(kiseki_chunk_cluster::FabricRepairer::new(
--                    &peers_and_self,
-+                    &fabric_peers_for_scrub,
-                     bootstrap_tenant_for_cluster,
-                     "default".into(),
-                 ));
+-                Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&peers_and_self));
++                Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&fabric_peers_for_scrub));
+             let scheduler = Arc::new(
+                 kiseki_chunk_cluster::ScrubScheduler::new(
+                     scrub_log,

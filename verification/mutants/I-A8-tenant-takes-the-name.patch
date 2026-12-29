@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/store.rs
++++ b/crates/kiseki-chunk/src/store.rs
+@@ -109,7 +109,7 @@
+ pub fn pool_of(tenant: OrgId, pool: &str) -> &str {
+     match (tenant == OrgId::CLUSTER, pool) {
+         (true, _) => AUDIT_SEGMENTS,
+-        (false, AUDIT_SEGMENTS) => "default",
++        (false, AUDIT_SEGMENTS) => pool, /* MUTANT */
+         (false, pool) => pool,
+     }
+ }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/room.rs
++++ b/crates/kiseki-server/src/operation_records/room.rs
+@@ -123,7 +123,7 @@
+         };
+     }
+     let tenth = total / 10;
+-    let left = tenth - group.min(tenth / 2);
++    let left = tenth.saturating_sub(group) /* MUTANT */;
+     SpoolRoom {
+         may_take: left.saturating_sub(segments),
+         disk_free: free,

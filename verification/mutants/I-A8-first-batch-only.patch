@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/async_ops.rs
++++ b/crates/kiseki-chunk/src/async_ops.rs
+@@ -576,7 +576,7 @@
+         // Whoever frees a chunk waits for this lock, and everybody else waits for them.
+         let parts = self.inner.read().segments();
+         let mut all = self.inner.read().on_devices(&[]);
+-        for some in parts.chunks(SEGMENT_PARTS) {
++        for some in parts.chunks(SEGMENT_PARTS).take(1) /* MUTANT */ {
+             let taken = self.inner.read().on_devices(some);
+             for (all, some) in all.iter_mut().zip(taken) {
+                 all.taken += some.taken;

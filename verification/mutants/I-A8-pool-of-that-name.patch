@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1121,7 +1121,7 @@
+             if r.pool_name.is_empty() {
+                 return Err(Status::invalid_argument("pool_name is required"));
+             }
+-            if r.pool_name == kiseki_chunk::AUDIT_SEGMENTS {
++            if false /* MUTANT */ && r.pool_name == kiseki_chunk::AUDIT_SEGMENTS {
+                 return Err(Status::invalid_argument(
+                     "pool_name is the one of the audit log's segments",
+                 ));

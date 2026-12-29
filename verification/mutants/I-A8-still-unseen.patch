@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -192,7 +192,7 @@
+     #[must_use]
+     pub fn stands_still(&self, for_ms: u64, now_ms: u64) -> bool {
+         let reached = self.reached_ms();
+-        reached.is_some_and(|reached| reached.saturating_add(for_ms) < now_ms)
++        reached.is_some_and(|reached| { let _ = (reached, for_ms, now_ms); false } /* MUTANT */)
+     }
+ 
+     /// `node` handed over what is complete to `complete_to_ms`, and that was `at_ms` by the

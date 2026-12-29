@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kiseki_audit::operations::ledger::{Answer, Change};
+use kiseki_audit::operations::ledger::{Answer, Change, Ledger, REMOVALS};
 use kiseki_audit::operations::ship::{NotTaken, Objects};
 use kiseki_audit::raft::{AppendFromError, OpenRaftAuditStore};
 use kiseki_common::ids::CompositionId;
@@ -12,15 +12,30 @@ use kiseki_common::ids::CompositionId;
 use super::running::now_ms;
 
 const EVERY: Duration = Duration::from_secs(60);
+/// So many times [`REMOVALS`] in a round at most.
+const BATCHES: usize = 32;
+const PAUSE: Duration = Duration::from_millis(50);
+
+/// When the admin hears of it that nothing leaves the log.
+const STILL_MS: u64 = 10 * 60_000;
 
 /// For as long as the process runs.
 pub async fn watch(group: Arc<OpenRaftAuditStore>, objects: impl Objects) {
-    let mut owed = Vec::new();
+    let (mut owed, mut still) = (Vec::new(), false);
     loop {
         tokio::time::sleep(EVERY).await;
         if let Err(error) = round(&group, &objects, &mut owed, now_ms()).await {
             tracing::warn!(%error, "old audit records are not removed now: tried again later");
         }
+        let look = |ledger: &Ledger| ledger.stands_still(STILL_MS, now_ms());
+        let is_still = group.operations(look).await.unwrap_or(false);
+        if is_still && !still {
+            tracing::warn!(
+                "no old audit record is removed: half of the nodes or more do not hand records \
+                 over. A node that was replaced has to be evicted"
+            );
+        }
+        still = is_still;
     }
 }
 
@@ -32,9 +47,19 @@ async fn round(
     owed: &mut Vec<CompositionId>,
     now_ms: u64,
 ) -> Result<(), NotTaken> {
-    let result = remove(group, owed, now_ms).await;
+    let mut first_error = None;
+    for _ in 0..BATCHES {
+        match remove(group, owed, now_ms).await {
+            // The group has other things to do too.
+            Ok(REMOVALS) => tokio::time::sleep(PAUSE).await,
+            Ok(_) => break,
+            Err(error) => {
+                first_error = Some(error);
+                break;
+            }
+        }
+    }
     let mut stay = Vec::new();
-    let mut first_error = result.err();
     for object in owed.drain(..) {
         if let Err(error) = objects.delete(object).await {
             stay.push(object);
@@ -45,18 +70,20 @@ async fn round(
     first_error.map_or(Ok(()), Err)
 }
 
+/// Returns how many removals the group carried out.
 async fn remove(
     group: &OpenRaftAuditStore,
     owed: &mut Vec<CompositionId>,
     now_ms: u64,
-) -> Result<(), NotTaken> {
+) -> Result<usize, NotTaken> {
     let removable = match group.operations(|ledger| ledger.removable(now_ms)).await {
         Ok(removable) => removable,
-        Err(AppendFromError::NotLeader(_)) => return Ok(()),
+        Err(AppendFromError::NotLeader(_)) => return Ok(0),
         Err(AppendFromError::Unavailable) => {
             return Err(NotTaken("the audit group does not answer".into()));
         }
     };
+    let mut removed = 0;
     for remove in removable {
         match group.change_operations(Change::Remove(remove)).await {
             Ok(Answer::Removed(segments)) => {
@@ -68,16 +95,17 @@ async fn remove(
                     "audit records of operations were removed: their time was over, or there was no room"
                 );
                 owed.extend(segments);
+                removed += 1;
             }
             // Something came before it: the next round looks again.
             Ok(_) => {}
-            Err(AppendFromError::NotLeader(_)) => return Ok(()),
+            Err(AppendFromError::NotLeader(_)) => return Ok(removed),
             Err(AppendFromError::Unavailable) => {
                 return Err(NotTaken("the audit group did not take it".into()));
             }
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -86,7 +114,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use kiseki_audit::operations::ledger::WINDOW_MS;
-    use kiseki_audit::operations::ship::HandOver;
+    use kiseki_audit::operations::ship::{HandOver, Stored};
 
     use super::super::segments::{tests::gateway, Segments};
     use super::super::tests::{begun, file};
@@ -113,31 +141,57 @@ mod tests {
         }
     }
 
-    /// The list first, then the bytes. What could not be deleted is tried again.
-    #[tokio::test]
-    async fn an_old_segment_leaves_the_log_and_then_the_disk() {
+    /// Two nodes that have been there for a minute, of which `segments` are 3's.
+    async fn with(segments: Vec<Stored>) -> (OpenRaftAuditStore, u64) {
         let nobody = BTreeMap::new();
         let group = OpenRaftAuditStore::new(1, &nobody, None).await.unwrap();
-        let objects = Shelf(
-            Segments::new(gateway(), Duration::ZERO),
-            AtomicBool::new(true),
-        );
-        let object = file(3, 1).segments[0].object;
-        objects.put(object, vec![1, 2, 3]).await.unwrap();
-        // Records of 1970, and two nodes that are there: since a minute at the end.
         let now = now_ms();
         for (number, complete_to_ms) in [(1, now - 45_000), (2, now - 10_000), (3, now + 18_000)] {
             for node in [3, 4] {
-                let mut next = HandOver {
+                let of = (number, node) == (1, 3);
+                let next = HandOver {
                     complete_to_ms,
+                    segments: segments.iter().filter(|_| of).copied().collect(),
                     ..file(node, number)
                 };
-                next.segments.retain(|s| s.object == object);
                 let taken = group.change_operations(Change::HandOver(next)).await;
                 assert_eq!(taken.unwrap(), Answer::Done);
             }
         }
-        let back = now - 45_000 + WINDOW_MS;
+        (group, now - 45_000 + WINDOW_MS)
+    }
+
+    /// More than the group is asked for at a time do not wait for the next round.
+    #[tokio::test]
+    async fn a_round_removes_all_that_may_go() {
+        let of = |n: u128| Stored {
+            tenant: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(n)),
+            object: CompositionId(uuid::Uuid::from_u128(1000 + n)),
+            ..file(3, 1).segments[0]
+        };
+        let many = REMOVALS * 2 + 5;
+        let (group, back) = with((1..=many as u128).map(of).collect()).await;
+        let objects = Shelf(
+            Segments::new(gateway(), Duration::ZERO),
+            AtomicBool::new(true),
+        );
+        let mut owed = Vec::new();
+        assert!(round(&group, &objects, &mut owed, back).await.is_err());
+        assert_eq!(owed.len(), many);
+    }
+
+    /// The list first, then the bytes. What could not be deleted is tried again.
+    #[tokio::test]
+    async fn an_old_segment_leaves_the_log_and_then_the_disk() {
+        let objects = Shelf(
+            Segments::new(gateway(), Duration::ZERO),
+            AtomicBool::new(true),
+        );
+        let segment = file(3, 1).segments[0];
+        let object = segment.object;
+        objects.put(object, vec![1, 2, 3]).await.unwrap();
+        // Records of 1970.
+        let (group, back) = with(vec![segment]).await;
         let listed = || async {
             let told = group.operations(|l| l.of(begun(1).tenant)).await.unwrap();
             (told[0].segments.len(), told[0].horizon_ms)

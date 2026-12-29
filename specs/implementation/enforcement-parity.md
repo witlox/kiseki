@@ -21370,4 +21370,53 @@ It also named what no test would notice. Now tested: that the server ends the st
 - 59 mutants are killed: 49 of I-WA5 and the ten of I-WA8. All ran on the corrected code, but for `I-WA8-slot-never-set` and the server run of `I-WA5`, which came before the second look's corrections. One had survived at first: the test for empty messages paused between them, and the server ended the stream in the pause.
 - `make` rc=0 (4,770 and 166 tests, 242 scenarios), the 7 slow tests of the three crates that changed, clippy 1.101 and the feature matrix rc=0. In Lean only a docstring changed.
 
-**What comes next (architect default).** I-A8's later slices (#336) in this order: *room*, the *pipeline*, the *other classes*. A receiver that is away keeps records beyond their limit, and only the ceiling of ADR-009 §3 and §4 bounds that. It is not built, so a hold can keep records without a bound today. The pipeline is one that the receiver fetches from, which is the shape that `AuditExportService.StreamTenantAudit` has in the spec: no node connects to an address that a tenant gave.
+**I-A8, room: rev 1 of the design fell in its review (2026-12-29; by reading, nothing built).** 8 High, 9 Medium, 6 Low. It computed from the group's list of segments what they take on the disks. The review named what the list does not see: bytes that the fence of ADR-051 keeps while any retention hold exists (H1), a node's fastest tier (H2), joins, evictions and the switch from three copies to EC (H3), and one node that says a wrong size and stops the audit log of all (H4). A smaller ceiling left nobody a place for a month (H5), and what is kept pushed out the records of others (H6, H7). A new rule in `apply` would have made voters of two versions differ (H8). Rev 2 in ADR-009 §4 measures the disks instead, removes nothing for the ceiling, and puts nothing into replicated state. Also found, in what is built: at most 64 removals a minute for the whole cluster, lowest node first (M3), and the 1% goes by all devices of a node although segments go to the fastest (H2). Both belong to this slice. Not solved: nodes that were replaced without being evicted keep the time of the log back (M2).
+
+**The second look at rev 2 (2026-12-29; by reading): 5 High, 8 Medium, 3 Low.** Measuring is right, and so is keeping it out of replicated state. What rev 3 does about the rest:
+
+| | Found | Rev 3 |
+|---|---|---|
+| N1 | a gap that is written once for each file is lost if the node crashes before, and the auditor reads "complete" | a mark in the frame of the first loss, the number at the close |
+| N2, N9 | repair and drain write every chunk as `default`, so rebuilt copies lose the label; a namespace's settings could give it | whoever stores or repairs goes by the tenant of the chunk's row |
+| N3 | fragments keep no pool name | they do, behind the payload: old records and old binaries read on |
+| N4 | with unequal nodes the default 1% can fill a tenth of the smallest, and lowering the limit helps only for new records | the 1% is at most that of the smallest node; the alert comes at half |
+| N5 | one wrong fill stops all | accepted, the alert names the node |
+| N6 | nothing was in reserve against records that nothing keeps | all stop at 9%; an eviction in a small cluster can still pass a tenth, and is told |
+| N7 | no age for a node's word, and a new leader knows nothing | a minute; "not known yet" |
+| N8 | bytes that no list has were charged to tenants with a hold | they count as nobody's |
+| N10 | the exemption from the fence must not pass a node that is behind, nor go by the label; a hold on the segments' namespace is accepted today | second slice, as found |
+| N11 | small segments take more than was said | never stored inline, so they are measured like the rest |
+| N12 | the slab compactor would take segments | left out |
+| N13 | adding up all chunks every 30 s grows with the tenants' data | an index of the labelled chunks |
+| N14-N16 | flapping; a crash gives a new half; the spool can be left with nothing | 8.5% to start again; told; the group's files count for half at most |
+
+**The review of the code of *room* (2026-12-29, adversary, by reading): 1 High, 4 Medium, 7 Low.** What was done:
+
+| | Found | Done |
+|---|---|---|
+| F1 High | with the system and the data on two partitions of one disk, the segments of all devices came off the spool's tenth, so a node could stop recording for good far below the limit | a tenth for each filesystem; segments come off only where the data is in files on the spool's own |
+| F2 | while the group is away and nobody has a place, each file of ten seconds still told what was lost, without end, and the marks were charged to tenants | no further file is begun while others wait; marks are charged to nobody |
+| F3 | after a restart, while another node was away, a node told the group its own larger size, and a higher limit counts for old records too | the leader's answer has what the group knows of the node; it says its own only if that is less or nothing is known |
+| F4 | the measurement held the lock of the chunk store for the whole walk | 256 at a time |
+| F5 | no test would have seen a repair that forgets whose chunk it is | the fakes of scrub and drain keep the tenant |
+| F6 | nodes that are away did not count in who gets a place | they do |
+| F7 | segments of older versions are not counted | accepted, in the ADR |
+| F8 | if the disk did not answer once, there was no limit | the last answer counts |
+| F9 | a file that could not be closed was tried again at once | after ten seconds |
+| F10 | 32 batches of removals without a pause | 50 ms between two |
+| F11 | a new empty device gets most new segments | in the ADR |
+| F12 | a comment at the wrong test | moved |
+
+**A second look, at what was done (2026-12-29, adversary, by reading): 1 Medium, 2 Low.** It found the rest right.
+
+| | Found | Done |
+|---|---|---|
+| B1 Medium | a file that could not be begun, because the disk failed, counted as one that waits; nobody would ever take it, so a node that has no place could stay silent | only files before the open one count |
+| B2 | the open file still grew by a frame every 200 ms, and beyond 16 MiB the disk was asked five times a second, also if closing it failed | it is tried every ten seconds, whatever its size, and between two tries only what is new is written |
+| B3 | subvolumes of btrfs and datasets of ZFS share their space and have a number each | in the ADR |
+
+**Room is built (2026-12-29).** The scenario runs three servers with data devices of 1 MiB: the records take no more room after a tenth, clients go on, and each write is on record or in a time of which the log says that records are missing. On a disk that small a block of 4 KiB is 0.4%, so the check is that growth stops (between 40 and 170 thousandths, and 16 at most after that), not that it stays below 100. Mutants: 76 as unit tests and 2 on three servers, all killed. Among them are 13 of earlier lemmas whose lines had moved, and `I-D1-a-node-cannot-repair-itself`, whose killer is the scenario "A node that lost its chunk device starts, and stores its chunks again". On the first run four survived: two showed what no test looked at (the file that was just closed; a small segment with a store for small objects), one a disk that does not answer, and one changed nothing and was made anew. `a_full_spool_has_a_place_for_the_quiet` failed on a slow disk, because up to 1000 records could wait in memory: 100 now.
+
+**The pipeline, rev 1 of the design fell in its review (2026-12-29; by reading, nothing built): 4 High, 7 Medium, 10 Low.** Records could leave that the receiver never got: a late file of a node that was taken out (H1); a token in the middle of an answer (H2); a confirmation from before the pipeline was turned off and on (H3); an older member of the group that drops the state (H4). Rev 2 answers all of them, and drops two things that were not mine to decide: a third kind of credential for a receiver (I-Auth6 says two, by the owner's decision), and a cluster admin who turns off a tenant's pipeline (I-T4). So the tenant's admin is the receiver until the owner says otherwise.
+
+**What comes next (architect default).** I-A8's later slices (#336) in this order: *room*, the *pipeline*, the *other classes*. A receiver that is away keeps records beyond their limit, and only the ceiling of ADR-009 §3 and §4 bounds that, which is why *room* came first. The pipeline is one that the receiver fetches from, which is the shape that `AuditExportService.StreamTenantAudit` has in the spec: no node connects to an address that a tenant gave.

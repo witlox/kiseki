@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -79,7 +79,7 @@
+         let recorder = Recorder::new(room, start.incarnation, spool.complete_to_ms(), now_ms);
+         let mut work = Work::new(spool, room_of_spool);
+         // What earlier starts left may be too much already.
+-        recorder.set_full(By::Spool, work.full()?.0);
++        let _ = work.full()?; /* MUTANT */
+         let (stop, stopped) = watch::channel(false);
+         let (to_ship, files) = mpsc::unbounded_channel();
+         let (to_tell, begun) = mpsc::unbounded_channel();

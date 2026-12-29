@@ -210,3 +210,14 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     Then none of the tenant's records has left when it is time
     When the tenant's admin lifts the hold
     Then the oldest records leave at every node, and the audit log says up to when
+
+  # ADR-009 §4 (2026-12-29), the ceiling. Nothing that is held is removed for it, so new
+  # records have to stay out. Mutant: I-A8-nobody-is-told.
+  @integration @s3 @lemma:I-A8
+  Scenario: Records of operations take no more than a tenth of a disk, and the audit log says when they are missing (I-A8)
+    Given a 3-node mTLS kiseki cluster of its own with tiny disks
+    When anyone of the tenant that NFS serves may do everything
+    And the tenant's admin holds the tenant's records
+    And clients store and read at every node, also when there is no room for more records
+    Then the records take no more room once they have a tenth of a disk
+    And clients went on, and every write is on record or in a time of which the audit log says that records are missing

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use kiseki_audit::operations::group::{Ask, Reply};
-use kiseki_audit::operations::ledger::{Room, Told};
+use kiseki_audit::operations::ledger::Told;
 use kiseki_audit::operations::recorder::{Ended, Need, Request};
 use kiseki_audit::operations::ship::NotTaken;
 use kiseki_audit::operations::{Operation, Outcome, Surface, Who};
@@ -13,6 +13,7 @@ use kiseki_gateway::tenant_key_cache::TenantKeyFetcher;
 use tonic::Code;
 use uuid::Uuid;
 
+use super::super::room::Disks;
 use super::super::running::Running;
 use super::super::segments::{tests::gateway, Segments};
 use super::super::ToTheLeader;
@@ -78,13 +79,15 @@ async fn a_tenants_admin_reads_who_did_what() {
         others: Arc::new(others.unwrap()),
     };
     let gateway = gateway();
+    let chunks = kiseki_chunk::arc_async(kiseki_chunk::ChunkStore::new());
+    let disks = Disks::new(chunks, dir.path(), 1 << 40, 300, false);
     let node = Running::start(
         dir.path(),
         way.clone(),
         &gateway,
         Duration::ZERO,
         None,
-        Room::default(),
+        (disks, None),
     )
     .unwrap();
     let sealed = |tenant| {

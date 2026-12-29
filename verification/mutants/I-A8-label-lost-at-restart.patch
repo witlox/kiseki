@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -507,7 +507,7 @@
+         Ok(Self {
+             chunks: Mutex::new(chunk_map),
+             fragments: Mutex::new(frag_map),
+-            segments: Mutex::new(segments),
++            segments: { drop(segments); Mutex::default() }, /* MUTANT */
+             pools,
+             pools_snapshot: arc_swap::ArcSwap::from_pointee(initial_snapshot),
+             lacks_a_device: !pool.away().is_empty(),

@@ -410,8 +410,8 @@ produced.
 
 Each node hands the records of what was done with data over to the audit log every ten seconds. Alert if
 `time() - kiseki_audit_records_taken_timestamp_seconds` of a node is more than a minute: the node cannot reach the audit
-group, or cannot store the segments. The records stay in `audit-spool` below `KISEKI_DATA_DIR` until it can, and none is lost. Do
-not delete that directory: what is in it is nowhere else. A file there that ends in `.aside` was not handed over (the data
+group, or cannot store the segments. The records stay in `audit-spool` below `KISEKI_DATA_DIR` until it can, as long as there is room
+(see below). Do not delete that directory: what is in it is nowhere else. A file there that ends in `.aside` was not handed over (the data
 directory was put back from a copy, or the file could not be read), and does not count for the metric. The metric is 0 at a server
 without `KISEKI_DATA_DIR`, which keeps no records.
 
@@ -419,6 +419,26 @@ without `KISEKI_DATA_DIR`, which keeps no records.
 503 (or `UNAVAILABLE`, or a delay over NFS) while the audit log cannot take their records.
 
 If a node is lost for good, take it out of the cluster. A minute later the audit log says of it which time is missing.
+
+### There is no room for records of operations
+
+They take a tenth of a disk at most, whatever the limits are. Beyond that new operations leave no record, and those that are there stay.
+Operations go on, and `kiseki-admin` tells the tenant's admin from when to when records are missing. Only a tenant with
+`operation-records first on` is refused.
+
+| Metric of a node | What it says |
+|---|---|
+| `kiseki_audit_records_device_permille` | What segments take of the data device that is fullest of them, in thousandths. At 90 on one device of any node all nodes stop, and go on below 85. Alert at 50. |
+| `kiseki_audit_records_no_room` | 1 while no operation on this node leaves a record. Alert at once. |
+| `kiseki_audit_records_tenants_without_room` | So many tenants leave none, because a hold keeps too much of theirs, or because they have too much in the spool while the audit group is away. |
+| `kiseki_audit_spool_bytes`, `kiseki_audit_spool_max_bytes` | What waits on the system disk, and how much may. The second is a tenth of the disk, less what the audit group and, if the data is in files on the same filesystem, the segments take there. |
+
+The log of the node and of the group's leader names the device. What helps at once is a larger device, or to lift a hold. A lower limit
+(`kiseki-admin operation-records limits`) counts for new records, so it helps only later. While a retention hold on data exists, removed
+records do not free their bytes either.
+
+"No old audit record is removed" in the leader's log: half of the nodes or more have handed nothing over for ten minutes, so the
+log cannot tell how late it is. Nodes that were replaced count until they are evicted.
 
 ---
 

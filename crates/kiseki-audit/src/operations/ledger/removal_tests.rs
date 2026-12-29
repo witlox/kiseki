@@ -66,6 +66,27 @@ fn remove_all(ledger: &mut Ledger, now_ms: u64) -> usize {
     gone.sum()
 }
 
+/// The nodes take turns, so that one with many tenants does not keep the others back.
+#[test]
+fn each_node_has_its_turn() {
+    let many = REMOVALS as u128 + 6;
+    let of = |whose| segment(whose, 1, (day(1), day(2)));
+    let mut ledger = ledger((1..=many).map(of).collect());
+    let other = NodeId(NODE.0 + 1);
+    let node = ledger.nodes[&NODE.0].clone();
+    ledger.nodes.insert(other.0, node);
+    let one = ledger.nodes.get_mut(&other.0).unwrap();
+    one.tenants.retain(|id, _| *id == tenant(3).0);
+
+    let first = ledger.removable(NOW);
+    assert_eq!(first.len(), REMOVALS);
+    assert_eq!(first.iter().filter(|r| r.node == other).count(), 1);
+    for remove in &first {
+        assert!(ledger.remove(remove).is_some());
+    }
+    assert_eq!(ledger.removable(NOW).len(), 7);
+}
+
 #[test]
 fn records_leave_after_thirty_days() {
     let segments = [(1, 2), (3, 4), (69, 71), (80, 81)];
@@ -493,6 +514,27 @@ fn the_clock_of_one_node_removes_nothing() {
         at_ms: wrong,
     };
     assert_eq!(ledger.remove(&remove), None);
+}
+
+/// Then the log does not know the time, and an admin has to hear of it.
+#[test]
+fn the_time_of_the_log_stands_still_without_half_of_the_nodes() {
+    const TEN: u64 = 10 * WINDOW_MS;
+    let mut ledger = ledger(vec![]);
+    let later = NOW + TEN + 1;
+    assert!(!ledger.stands_still(TEN, NOW + TEN));
+    assert!(ledger.stands_still(TEN, later));
+    assert_eq!(ledger.nodes.len(), 3);
+    ledger.nodes.get_mut(&101).unwrap().complete_to_ms = later;
+    assert!(ledger.stands_still(TEN, later));
+    // Both that are there have come further. The third was replaced, and somebody took it out.
+    ledger.nodes.get_mut(&102).unwrap().gone = true;
+    assert!(ledger.stands_still(TEN, later));
+    ledger.nodes.get_mut(&NODE.0).unwrap().complete_to_ms = later;
+    assert!(!ledger.stands_still(TEN, later));
+    // A server of one node has no such time at all.
+    ledger.nodes.retain(|id, _| *id == NODE.0);
+    assert!(!ledger.stands_still(TEN, later + TEN + 1));
 }
 
 /// A node may start without some of its disks. What it had room for stays.

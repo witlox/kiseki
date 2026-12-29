@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -202,7 +202,7 @@
+     pub fn add(&mut self, file: (u64, u64), bytes: u64, records: &BTreeMap<Uuid, u64>) {
+         let all: u64 = records.values().sum();
+         let share = |count: u64| {
+-            let share = u128::from(bytes) * u128::from(count) / u128::from(all.max(1));
++            let share = { let _ = (count, all); u128::from(bytes) / records.len() as u128 } /* MUTANT */;
+             u64::try_from(share).unwrap_or(u64::MAX)
+         };
+         let shares: Vec<_> = records.iter().map(|(t, n)| (*t, share(*n))).collect();
