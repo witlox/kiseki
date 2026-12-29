@@ -344,8 +344,8 @@ mod tests {
         OrgId(uuid::Uuid::from_u128(100))
     }
 
-    /// An event as the keymanager and `crypto_shred_force_override_event`
-    /// actually build one: epoch-zero, because the emitter reads no clock.
+    /// An event as the keymanager builds one: epoch-zero, because the emitter
+    /// reads no clock.
     fn unstamped_event() -> AuditEvent {
         AuditEvent {
             sequence: SequenceNumber(0),

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/retention.rs
++++ b/crates/kiseki-keymanager/src/retention.rs
+@@ -67,7 +67,7 @@
+ /// A cluster that never heard of the tenant may be another tenant's cluster: a
+ /// tenant that stored anything has a namespace.
+ fn usable(answer: pb::TenantRetentionResponse, only: bool) -> Result<Vec<Alike>, String> {
+-    if answer.alone && !only {
++    if answer.alone && !only && !answer.namespaces.is_empty() {
+         return Err("a storage node runs on its own, and is one of several here".into());
+     }
+     if !answer.alone && answer.namespaces.is_empty() {

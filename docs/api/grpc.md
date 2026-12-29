@@ -204,10 +204,11 @@ A hint is counted and answered. No storage decision uses one yet.
 `KISEKI_STORAGE_ENDPOINT`.
 **Provider**: `kiseki-server`
 **Consumers**: cluster admin via the `kiseki-storage` CLI; programmatic admin tooling
-**Status**: 26 RPCs defined in `storage_admin.proto`, all handled by `kiseki-server`
+**Status**: 37 RPCs defined in `storage_admin.proto`, all handled by `kiseki-server`. The table has the main ones
 
 | RPC | Type | Description |
 |---|---|---|
+| `TenantRetention` | Unary | For a keyserver's certificate only: which of a tenant's namespaces have to be retained and are under a hold. A shred asks it first (ADR-010) |
 | `ClusterStatus` | Unary | Cluster-wide status summary (node/shard/pool counts, total/used capacity, leader) |
 | `ListDevices` / `GetDevice` | Unary | Query storage devices |
 | `AddDevice` / `RemoveDevice` | Unary | Add a device to a pool / remove a device from its pool |

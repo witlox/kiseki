@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2362,7 +2362,7 @@
+         // All that was committed when it was asked, a tag or the release of a hold
+         // included, or no answer.
+         let caught_up = control.catch_up(std::time::Duration::from_secs(5)).await;
+-        caught_up.map_err(|e| Status::unavailable(e.to_string()))?;
++        let _ = caught_up;
+         Ok(pb::TenantRetentionResponse {
+             namespaces: control.state().retention_of(tenant).await,
+             alone: false,

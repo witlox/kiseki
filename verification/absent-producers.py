@@ -49,7 +49,6 @@ CALLS = [
     ("tenant key rotation", "rotate_kek", KM + "tenant_keys.rs"),
     ("timed system key rotation", "run_rotation_monitor", KM + "rotation_monitor.rs"),
     ("quota refusal on a write", "check_quota_consumption", "crates/kiseki-control/src/tenant.rs"),
-    ("compliance refusal of a shred", "check_shred_allowed", "crates/kiseki-crypto/src/shred.rs"),
     # The refusal it turns on is recorded, but best effort: commit it first.
     ("workflow_ref denial", "with_workflow_ref_required", "crates/kiseki-gateway/src/native/server.rs"),
     # A split the log starts by itself; `StorageAdminService.SplitShard` records its own.

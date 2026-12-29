@@ -72,9 +72,6 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Reported(error)": 1,
         "Reported(e)": 1,
     },
-    "crates/kiseki-audit/src/event.rs": {
-        "Typed(reason)": 1,
-    },
     "crates/kiseki-audit/src/raft/state_machine.rs": {
         "of_record(actor.clone())": 1,
         "of_record(description.clone())": 1,
@@ -97,7 +94,10 @@ ACCEPTED: dict[str, dict[str, int]] = {
     "crates/kiseki-keymanager/src/tenant_grpc.rs": {
         "Principal(&actor)": 1,
         "Principal(&name)": 1,
+        # Why a shred is proposed, and why one goes without the check for holds.
         "Typed(&req.reason)": 1,
+        "Typed(reason)": 1,
+        "Typed(&proposed.reason)": 1,
     },
     "crates/kiseki-server/src/audit_forward.rs": {
         "of_record(req.actor)": 1,

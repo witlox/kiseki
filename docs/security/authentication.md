@@ -54,7 +54,8 @@ A tenant has two kinds of certificate (D26a-ii, 2026-12-19):
 - **Tenant admin:** the tenant SAN plus `OU=tenant-admin`. It makes
   `ControlService` tenant calls, shreds the tenant's keys
   (`ShredTenantKeys`), and answers a break-glass shred
-  (`RespondTenantShred`).
+  (`RespondTenantShred`). A shred needs a retention hold on regulated data
+  first, see [Key Management](../admin/key-management.md#crypto-shred).
 - **Workload:** the tenant SAN and no role OU. It has data access only,
   and `ControlService` treats it as an unknown caller.
 

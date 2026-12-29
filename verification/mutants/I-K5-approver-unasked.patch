@@ -1,0 +1,10 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
+@@ -443,7 +443,6 @@
+         let id = request.get_ref().request_id;
+         let proposed = self.request_of(id).await?;
+         let force = request.get_ref().force_without_hold_check;
+-        same_check(&proposed, force)?;
+         let tenant = OrgId(proposed.tenant);
+         let approver = admin.actor.as_str().to_owned();
+         self.destroy(

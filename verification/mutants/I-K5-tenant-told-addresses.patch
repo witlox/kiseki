@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/retention.rs
++++ b/crates/kiseki-keymanager/src/retention.rs
+@@ -100,7 +100,7 @@
+                 }
+             },
+             Ok((addr, Ok(Err(error)))) => {
+-                tracing::warn!(%addr, %error, "keyserver: a storage node does not say what is retained");
++                last = format!("{addr}: {error}");
+             }
+             Ok((addr, Err(_))) => {
+                 tracing::warn!(%addr, "keyserver: a storage node does not answer in time");

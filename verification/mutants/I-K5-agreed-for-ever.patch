@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
+@@ -178,7 +178,7 @@
+             admin,
+             what,
+             move |g| async move {
+-                if too_old(&proposed, now_ms()) {
++                if too_old(&proposed, 0) {
+                     return Err(Status::failed_precondition(format!(
+                         "shred request {id} is more than 30 days past its window: propose \
+                              it again"

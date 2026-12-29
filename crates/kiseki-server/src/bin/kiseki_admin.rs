@@ -33,6 +33,8 @@ mod records_kept;
 mod records_pipeline;
 #[path = "admin/records_read.rs"]
 mod records_read;
+#[path = "admin/retention_hold.rs"]
+mod retention_hold;
 #[path = "admin/rights.rs"]
 mod rights;
 
@@ -922,6 +924,8 @@ enum Command {
     /// (D26a), over mTLS with that admin's certificate.
     KeysShred {
         tenant_id: String,
+        /// `--without-hold-check` (ADR-010 §4), with its reason.
+        unchecked: Option<String>,
         keyserver: ServerTarget,
         yes: bool,
     },
@@ -957,6 +961,11 @@ enum Command {
     /// (`I-NG7`).
     OperationRecords {
         step: operation_records::Step,
+        control: ServerTarget,
+    },
+    /// `retention-hold …`: what is kept on the disks (I-C2b).
+    RetentionHold {
+        step: retention_hold::Step,
         control: ServerTarget,
     },
     /// `read-pins …`: how long a read pin of a bucket may last (`I-V4`).
@@ -1020,11 +1029,22 @@ enum UnnamedStep {
 #[derive(Debug, PartialEq, Eq)]
 enum BreakGlassStep {
     /// A cluster admin proposes shredding `tenant_id`, with a reason.
-    Propose { tenant_id: String, reason: String },
+    Propose {
+        tenant_id: String,
+        reason: String,
+        without_hold_check: bool,
+    },
     /// A second cluster admin approves.
-    Approve { request_id: u64 },
+    Approve {
+        request_id: u64,
+        without_hold_check: bool,
+    },
     /// The tenant acknowledges (`true`) or objects (`false`).
-    Respond { request_id: u64, acknowledge: bool },
+    Respond {
+        request_id: u64,
+        acknowledge: bool,
+        without_hold_check: bool,
+    },
     /// A cluster admin runs the request.
     Execute { request_id: u64 },
 }
@@ -1094,10 +1114,13 @@ fn print_usage() {
          \x20 keys status                    System key epochs the node holds\n\
          \x20 keys rotate --reason TEXT      New system key epoch, on the keyserver\n\
          \x20 keys shred <tenant-id> [--yes] Destroy a tenant's keys, as its admin (IRREVERSIBLE)\n\
-         \x20 keys break-glass propose <tenant-id> --reason TEXT\n\
-         \x20 keys break-glass approve <request-id>\n\
-         \x20 keys break-glass respond <request-id> --acknowledge|--object\n\
+         \x20     refused while data that has to be retained is under no retention hold;\n\
+         \x20     --without-hold-check --reason TEXT does it all the same, on record\n\
+         \x20 keys break-glass propose <tenant-id> --reason TEXT [--without-hold-check]\n\
+         \x20 keys break-glass approve <request-id> [--without-hold-check]\n\
+         \x20 keys break-glass respond <request-id> --acknowledge|--object [--without-hold-check]\n\
          \x20 keys break-glass execute <request-id> [--yes]   (IRREVERSIBLE)\n\
+         \x20     who approves or acknowledges says --without-hold-check if the proposal does\n\
          \x20     rotate, shred and break-glass each with --keyserver HOST:PORT[,HOST:PORT...]\n\
          \x20     --ca PEM --cert PEM --key PEM\n\
          \x20     (or KISEKI_KEYSERVER, KISEKI_ADMIN_CA/_CERT/_KEY)\n\
@@ -1131,6 +1154,9 @@ fn print_usage() {
          \x20 identity-provider remove <issuer>\n\
          \x20 identity-provider end-sessions <issuer>|--all    Nothing issued before now counts\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
+         \x20 retention-hold set <hold-id> bucket <bucket>|tenant <tenant-id> --reason TEXT\n\
+         \x20     Keep the data on the disks until the hold is released, as a cluster admin\n\
+         \x20 retention-hold release <hold-id>\n\
          \x20 read-pins show <bucket>       How long a read pin of the bucket may last\n\
          \x20 read-pins longest <bucket> <seconds>|none|default   Set it, at most 300\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
@@ -1276,6 +1302,10 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "access-key" => parse_access_key(&args[i..]),
         "unnamed" => parse_unnamed(&args[i..]),
         "rights" => parse_rights(&args[i..]),
+        "retention-hold" => {
+            let asked = retention_hold::parse(&args[i..]);
+            asked.map(|(step, control)| Command::RetentionHold { step, control })
+        }
         "read-pins" => {
             let asked = read_pins::parse(&args[i..]);
             asked.map(|(step, control)| Command::ReadPins { step, control })
@@ -2223,6 +2253,9 @@ fn parse_keys_rotate(rest: &[String]) -> Result<Command, String> {
     })
 }
 
+/// ADR-010 §4: shred although data has to be retained and is under no hold.
+const WITHOUT_HOLD_CHECK: &str = "--without-hold-check";
+
 fn parse_keys_shred(rest: &[String]) -> Result<Command, String> {
     let tenant_id = rest
         .first()
@@ -2230,19 +2263,28 @@ fn parse_keys_shred(rest: &[String]) -> Result<Command, String> {
         .ok_or("keys shred requires <tenant-id>")?
         .clone();
     let mut flags = ServerFlags::keyservers();
-    let mut yes = false;
+    let (mut yes, mut without, mut reason) = (false, false, None);
     let mut i = 1;
     while i < rest.len() {
         if !flags.take(rest, &mut i)? {
             match rest[i].as_str() {
                 "--yes" => yes = true,
+                WITHOUT_HOLD_CHECK => without = true,
+                "--reason" => reason = Some(flag_value(rest, &mut i)?),
                 other => return Err(format!("unknown keys shred option: {other}")),
             }
         }
         i += 1;
     }
+    let reason = reason.filter(|r| !r.trim().is_empty());
+    if without != reason.is_some() {
+        return Err(format!(
+            "keys shred: {WITHOUT_HOLD_CHECK} and --reason TEXT go together"
+        ));
+    }
     Ok(Command::KeysShred {
         tenant_id,
+        unchecked: reason,
         keyserver: flags.target("keys shred")?,
         yes,
     })
@@ -2258,6 +2300,7 @@ fn parse_break_glass(rest: &[String]) -> Result<Command, String> {
         .clone();
     let mut flags = ServerFlags::keyservers();
     let (mut reason, mut answer, mut yes) = (None, None, false);
+    let mut without_hold_check = false;
     let mut i = 2;
     while i < rest.len() {
         if !flags.take(rest, &mut i)? {
@@ -2266,6 +2309,7 @@ fn parse_break_glass(rest: &[String]) -> Result<Command, String> {
                 "--acknowledge" => answer = Some(true),
                 "--object" => answer = Some(false),
                 "--yes" => yes = true,
+                WITHOUT_HOLD_CHECK => without_hold_check = true,
                 other => return Err(format!("unknown keys break-glass option: {other}")),
             }
         }
@@ -2275,17 +2319,25 @@ fn parse_break_glass(rest: &[String]) -> Result<Command, String> {
         arg.parse::<u64>()
             .map_err(|_| format!("request id `{arg}` is not a number"))
     };
+    if without_hold_check && sub == "execute" {
+        return Err(format!(
+            "{WITHOUT_HOLD_CHECK} is proposed, approved and acknowledged; execute follows it"
+        ));
+    }
     let step = match sub.as_str() {
         "propose" => BreakGlassStep::Propose {
+            without_hold_check,
             tenant_id: arg.clone(),
             reason: reason
                 .filter(|r| !r.trim().is_empty())
                 .ok_or("keys break-glass propose requires --reason TEXT")?,
         },
         "approve" => BreakGlassStep::Approve {
+            without_hold_check,
             request_id: request_id()?,
         },
         "respond" => BreakGlassStep::Respond {
+            without_hold_check,
             request_id: request_id()?,
             acknowledge: answer
                 .ok_or("keys break-glass respond requires --acknowledge or --object")?,
@@ -2600,14 +2652,21 @@ fn run_keys_rotate(reason: &str, ks: &ServerTarget, json: bool) -> Result<String
 }
 
 /// Destroy the tenant's keys, as its admin (#363).
-fn run_keys_shred(tenant_id: &str, ks: &ServerTarget, json: bool) -> Result<String, String> {
+fn run_keys_shred(
+    tenant_id: &str,
+    unchecked: Option<&str>,
+    ks: &ServerTarget,
+    json: bool,
+) -> Result<String, String> {
     use kiseki_proto::v1 as pb;
     on_key_leader(ks, |channel| async move {
         pb::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(channel)
-            .shred_tenant_keys(pb::TenantKeysRequest {
+            .shred_tenant_keys(pb::ShredTenantKeysRequest {
                 tenant_id: Some(pb::OrgId {
                     value: tenant_id.to_owned(),
                 }),
+                force_without_hold_check: unchecked.is_some(),
+                reason: unchecked.unwrap_or_default().to_owned(),
             })
             .await
     })?;
@@ -2630,32 +2689,52 @@ fn run_break_glass(step: &BreakGlassStep, ks: &ServerTarget, json: bool) -> Resu
     let (text, js) = on_key_leader(ks, |channel| async move {
         let mut client =
             pb::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(channel);
-        let r = |request_id| pb::TenantShredRequestRef { request_id };
+        let r = |request_id, force_without_hold_check| pb::TenantShredRequestRef {
+            request_id,
+            force_without_hold_check,
+        };
         Ok(match step {
-            BreakGlassStep::Propose { tenant_id, reason } => {
+            BreakGlassStep::Propose {
+                tenant_id,
+                reason,
+                without_hold_check,
+            } => {
                 let resp = client
                     .propose_tenant_shred(pb::ProposeTenantShredRequest {
                         tenant_id: Some(pb::OrgId {
                             value: tenant_id.clone(),
                         }),
                         reason: reason.clone(),
+                        force_without_hold_check: *without_hold_check,
                     })
                     .await?
                     .into_inner();
                 (
                     format!(
                         "proposed break-glass shred request {} for tenant {tenant_id}; \
-                         objection window {}s\n",
-                        resp.request_id, resp.window_seconds
+                         objection window {}s\n{}",
+                        resp.request_id,
+                        resp.window_seconds,
+                        if resp.would_refuse.is_empty() {
+                            String::new()
+                        } else {
+                            format!("as things are it will be refused: {}\n", resp.would_refuse)
+                        }
                     ),
                     format!(
-                        r#"{{"request_id":{},"window_seconds":{}}}"#,
-                        resp.request_id, resp.window_seconds
+                        r#"{{"request_id":{},"window_seconds":{},"would_refuse":"{}"}}"#,
+                        resp.request_id,
+                        resp.window_seconds,
+                        json_escape(&resp.would_refuse)
                     ),
                 )
             }
-            BreakGlassStep::Approve { request_id } => {
-                client.approve_tenant_shred(r(*request_id)).await?;
+            BreakGlassStep::Approve {
+                request_id,
+                without_hold_check,
+            } => {
+                let request = r(*request_id, *without_hold_check);
+                client.approve_tenant_shred(request).await?;
                 (
                     format!("approved break-glass shred request {request_id}\n"),
                     format!(r#"{{"request_id":{request_id},"approved":true}}"#),
@@ -2664,11 +2743,13 @@ fn run_break_glass(step: &BreakGlassStep, ks: &ServerTarget, json: bool) -> Resu
             BreakGlassStep::Respond {
                 request_id,
                 acknowledge,
+                without_hold_check,
             } => {
                 client
                     .respond_tenant_shred(pb::RespondTenantShredRequest {
                         request_id: *request_id,
                         acknowledge: *acknowledge,
+                        force_without_hold_check: *without_hold_check,
                     })
                     .await?;
                 let word = if *acknowledge {
@@ -2683,7 +2764,7 @@ fn run_break_glass(step: &BreakGlassStep, ks: &ServerTarget, json: bool) -> Resu
             }
             BreakGlassStep::Execute { request_id } => {
                 let resp = client
-                    .execute_tenant_shred(r(*request_id))
+                    .execute_tenant_shred(r(*request_id, false))
                     .await?
                     .into_inner();
                 let how = if resp.acknowledged {
@@ -3285,6 +3366,7 @@ fn main() {
             control,
         } => run_unnamed(&step, &bucket, &control, json),
         Command::IdentityProvider { step, control } => providers::run(step, &control, json),
+        Command::RetentionHold { step, control } => retention_hold::run(&step, &control, json),
         Command::ReadPins { step, control } => read_pins::run(&step, &control, json),
         Command::OperationRecords { step, control } => {
             operation_records::run(&step, &control, json)
@@ -3293,15 +3375,21 @@ fn main() {
         Command::KeysRotate { reason, keyserver } => run_keys_rotate(&reason, &keyserver, json),
         Command::KeysShred {
             tenant_id,
+            unchecked,
             keyserver,
             yes,
         } => {
-            let warning = format!(
+            let mut warning = format!(
                 "{RED}IRREVERSIBLE:{RESET} destroying tenant {tenant_id}'s keys makes all \
                  its data unreadable, for everybody."
             );
+            if unchecked.is_some() {
+                warning.push_str(
+                    " Nobody looks whether some of it has to be retained: that is yours to know.",
+                );
+            }
             if yes || confirm_destructive(&warning, &tenant_id) {
-                run_keys_shred(&tenant_id, &keyserver, json)
+                run_keys_shred(&tenant_id, unchecked.as_deref(), &keyserver, json)
             } else {
                 Ok(format!("{YELLOW}cancelled{RESET}\n"))
             }
@@ -4363,9 +4451,34 @@ mod tests {
             };
             assert_eq!((tenant_id.as_str(), yes), ("TENANT-1", confirmed));
         }
-        for bad in [&["keys", "shred"][..], &["keys", "shred", "T", "--now"]] {
+        for bad in [
+            &["keys", "shred"][..],
+            &["keys", "shred", "T", "--now"],
+            &["keys", "shred", "T", "--without-hold-check"],
+            &[
+                "keys",
+                "shred",
+                "T",
+                "--without-hold-check",
+                "--reason",
+                " ",
+            ],
+            &["keys", "shred", "T", "--reason", "closed"],
+        ] {
             assert!(with(bad).is_err(), "{bad:?}");
         }
+        let forced = [
+            "keys",
+            "shred",
+            "T",
+            "--without-hold-check",
+            "--reason",
+            "x",
+        ];
+        let Command::KeysShred { unchecked, .. } = with(&forced).unwrap() else {
+            panic!("expected KeysShred");
+        };
+        assert_eq!(unchecked.as_deref(), Some("x"));
         if std::env::var_os("KISEKI_KEYSERVER").is_none() {
             assert!(parse(&["keys", "shred", "TENANT-1", "--yes"]).is_err());
         }
@@ -4423,20 +4536,39 @@ mod tests {
             (
                 BreakGlassStep::Propose {
                     tenant_id: "T".into(),
-                    reason: "court order".into()
+                    reason: "court order".into(),
+                    without_hold_check: false,
                 },
                 false
             )
         );
         assert_eq!(
             step_of(with(&["keys", "break-glass", "approve", "7"]).unwrap()).0,
-            BreakGlassStep::Approve { request_id: 7 }
+            BreakGlassStep::Approve {
+                request_id: 7,
+                without_hold_check: false,
+            }
+        );
+        let too = [
+            "keys",
+            "break-glass",
+            "approve",
+            "7",
+            "--without-hold-check",
+        ];
+        assert_eq!(
+            step_of(with(&too).unwrap()).0,
+            BreakGlassStep::Approve {
+                request_id: 7,
+                without_hold_check: true,
+            }
         );
         assert_eq!(
             step_of(with(&["keys", "break-glass", "respond", "7", "--object"]).unwrap()).0,
             BreakGlassStep::Respond {
                 request_id: 7,
-                acknowledge: false
+                acknowledge: false,
+                without_hold_check: false,
             }
         );
         assert_eq!(
@@ -4449,6 +4581,13 @@ mod tests {
             &["keys", "break-glass", "respond", "7"],
             &["keys", "break-glass", "approve", "seven"],
             &["keys", "break-glass", "destroy", "7"],
+            &[
+                "keys",
+                "break-glass",
+                "execute",
+                "7",
+                "--without-hold-check",
+            ],
         ] {
             assert!(with(bad).is_err(), "{bad:?} must refuse");
         }

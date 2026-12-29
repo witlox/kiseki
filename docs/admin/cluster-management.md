@@ -171,10 +171,13 @@ kiseki-admin drain force refuse 118
 ```bash
 kiseki-admin keys status                   # the epochs this node holds
 kiseki-admin keys rotate --reason TEXT     # a new epoch, on the keyserver
-kiseki-admin keys shred <tenant-id> [--yes]
+kiseki-admin keys shred <tenant-id> [--yes] [--without-hold-check --reason TEXT]
+kiseki-admin retention-hold set <hold-id> bucket <bucket> --reason TEXT
+kiseki-admin retention-hold release <hold-id>
 ```
 
-`keys shred` is the tenant admin's. See
+`keys shred` is the tenant admin's, and is refused while a namespace with
+regulated data is under no retention hold. See
 [Key Management](key-management.md#crypto-shred).
 
 ## Config show

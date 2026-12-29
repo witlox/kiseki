@@ -432,7 +432,9 @@ fn audit_addr() -> (String, String) {
 async fn no_key_is_rotated_or_shredded_when_it_cannot_be_recorded() {
     use common::{admin_cert, tenant_cert};
     use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
-    use kiseki_proto::v1::{OrgId as ProtoOrgId, ProposeTenantShredRequest, TenantKeysRequest};
+    use kiseki_proto::v1::{
+        OrgId as ProtoOrgId, ProposeTenantShredRequest, ShredTenantKeysRequest,
+    };
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
@@ -490,7 +492,11 @@ async fn no_key_is_rotated_or_shredded_when_it_cannot_be_recorded() {
     };
     let mut admin = tenant_store_client(&ca, port, tenant_cert(&ca, tenant)).await;
     let err = admin
-        .shred_tenant_keys(TenantKeysRequest { tenant_id: id() })
+        .shred_tenant_keys(ShredTenantKeysRequest {
+            tenant_id: id(),
+            force_without_hold_check: true,
+            reason: "closed".into(),
+        })
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::Unavailable, "{err:?}");
@@ -504,6 +510,7 @@ async fn no_key_is_rotated_or_shredded_when_it_cannot_be_recorded() {
         .propose_tenant_shred(ProposeTenantShredRequest {
             tenant_id: id(),
             reason: "incident 7".into(),
+            force_without_hold_check: false,
         })
         .await
         .unwrap_err();
@@ -726,7 +733,7 @@ async fn node_client_refuses_a_server_that_is_not_a_keyserver() {
 async fn keyserver_delivers_tenant_keys_to_storage_nodes_only() {
     use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
     use kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient;
-    use kiseki_proto::v1::{OrgId as ProtoOrgId, TenantKeysRequest};
+    use kiseki_proto::v1::{OrgId as ProtoOrgId, ShredTenantKeysRequest, TenantKeysRequest};
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
@@ -770,10 +777,14 @@ async fn keyserver_delivers_tenant_keys_to_storage_nodes_only() {
                 .await
                 .unwrap();
             let mut c = TenantKeyStoreServiceClient::new(ch);
+            let shred = ShredTenantKeysRequest {
+                tenant_id: req().tenant_id,
+                ..Default::default()
+            };
             for (rpc, err) in [
                 ("fetch", c.fetch_tenant_keys(req()).await.unwrap_err()),
                 ("ensure", c.ensure_tenant_keys(req()).await.unwrap_err()),
-                ("shred", c.shred_tenant_keys(req()).await.unwrap_err()),
+                ("shred", c.shred_tenant_keys(shred).await.unwrap_err()),
             ] {
                 assert_eq!(
                     err.code(),
@@ -942,7 +953,7 @@ async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
     use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
     use kiseki_proto::v1::{
         OrgId as ProtoOrgId, ProposeTenantShredRequest, RespondTenantShredRequest,
-        TenantKeysRequest, TenantShredRequestRef,
+        ShredTenantKeysRequest, TenantShredRequestRef,
     };
 
     // Longer than the steps inside it take on a busy machine.
@@ -972,15 +983,26 @@ async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
             value: t.to_string(),
         })
     };
-    let keys_req = |t| TenantKeysRequest { tenant_id: org(t) };
+    // ADR-010 §3: this keyserver has no storage node to ask what has to be
+    // retained, so a shred takes the override, said by everybody who agrees.
+    let keys_req = |t| ShredTenantKeysRequest {
+        tenant_id: org(t),
+        force_without_hold_check: true,
+        reason: "closed".into(),
+    };
     let propose = |t, reason: &str| ProposeTenantShredRequest {
         tenant_id: org(t),
         reason: reason.into(),
+        force_without_hold_check: true,
     };
-    let rf = |id| TenantShredRequestRef { request_id: id };
+    let rf = |id| TenantShredRequestRef {
+        request_id: id,
+        force_without_hold_check: true,
+    };
     let respond = |id, acknowledge| RespondTenantShredRequest {
         request_id: id,
         acknowledge,
+        force_without_hold_check: true,
     };
     let gone = |t: uuid::Uuid| {
         let node = node.clone();
@@ -1017,6 +1039,21 @@ async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
         );
     }
     assert!(!gone(t_a).await);
+    let mut plain = keys_req(t_d);
+    plain.force_without_hold_check = false;
+    refused(
+        ten_d.shred_tenant_keys(plain).await,
+        "shredded though nobody said what has to be retained",
+    );
+    let mut silent = keys_req(t_d);
+    silent.reason = " ".into();
+    let err = ten_d.shred_tenant_keys(silent).await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        Code::InvalidArgument,
+        "an override for no reason"
+    );
+    assert!(!gone(t_d).await);
     ten_d.shred_tenant_keys(keys_req(t_d)).await.unwrap();
     assert!(gone(t_d).await, "the tenant could not shred itself");
 
@@ -1068,6 +1105,12 @@ async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
     assert_eq!(err.code(), Code::PermissionDenied, "workload shredded");
     let err = fabric.approve_tenant_shred(rf(id)).await.unwrap_err();
     assert_eq!(err.code(), Code::PermissionDenied);
+    let mut unaware = rf(id);
+    unaware.force_without_hold_check = false;
+    refused(
+        bob.approve_tenant_shred(unaware).await,
+        "approved an override that the approver did not name",
+    );
     bob.approve_tenant_shred(rf(id)).await.unwrap();
     refused(
         bob.execute_tenant_shred(rf(id)).await,
@@ -1104,6 +1147,25 @@ async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
         "ran over an objection",
     );
     assert!(!gone(t_b).await, "tenant b was shredded over its objection");
+
+    // Without the override it does not run, acknowledged or not, and only the
+    // proposal can ask for it.
+    let mut plain = propose(t_c, "offboarding");
+    plain.force_without_hold_check = false;
+    let id = alice.propose_tenant_shred(plain).await.unwrap();
+    let id = id.into_inner().request_id;
+    refused(
+        ten_c.respond_tenant_shred(respond(id, true)).await,
+        "an acknowledgement added the override",
+    );
+    let mut agreed = respond(id, true);
+    agreed.force_without_hold_check = false;
+    ten_c.respond_tenant_shred(agreed).await.unwrap();
+    refused(
+        alice.execute_tenant_shred(rf(id)).await,
+        "ran though nobody said what has to be retained",
+    );
+    assert!(!gone(t_c).await);
 
     // Acknowledged: runs at once, no second admin.
     let id = alice

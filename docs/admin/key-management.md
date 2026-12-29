@@ -268,6 +268,10 @@ or not it can be recorded, and its record follows.
 - **Upgrade the storage nodes before the keyservers.** An older storage
   node refuses a keyserver's records, and every rotation and shred with
   them.
+- **No shred until every keyserver and `kiseki-admin` is upgraded** to a version
+  that checks retention holds (2026-12-29). An older keyserver shreds without
+  asking and ignores `--without-hold-check`, and an older member of the key
+  group cannot apply a proposal with it.
 - A tenant's shreds are in that tenant's trail. System key rotations are
   in the system trail.
 
@@ -293,7 +297,7 @@ Kiseki: destroying the tenant KEK renders all tenant data unreadable.
 > **Warning — crypto-shred is not built end to end.** For an Internal-mode
 > tenant the keyserver is the KMS: the tenant's admin destroys its keys with
 > `kiseki-admin keys shred`, a cluster admin with `kiseki-admin keys
-> break-glass` (D26a). No retention hold is looked at first (D26a-i, owed).
+> break-glass` (D26a).
 > The destroyed key is not erased from the keyserver's disk (#362).
 > For keys in a KMS of the tenant's own, destroy them there. Treat cache wipe and
 > gateway decrypt-cache invalidation as unverified
@@ -344,22 +348,44 @@ within [5s, 300s], default 60s (I-K15).
 ### Operator CLI: `kiseki-admin keys shred`
 
 ```
-kiseki-admin keys shred <tenant-id> [--yes]
+kiseki-admin keys shred <tenant-id> [--yes] [--without-hold-check --reason TEXT]
 ```
 
 It calls the keyserver's `ShredTenantKeys` with the tenant admin's own
 certificate (the tenant SAN plus `OU=tenant-admin`; a workload certificate
 of the tenant is refused, D26a-ii), and asks for the tenant id again unless
 `--yes`. It cannot be undone. `POST /admin/keys/shred` on a node answers
-501. The keyserver does not check retention holds or compliance tags before
-it destroys a key: check them yourself.
+501.
+
+**What has to be retained keeps the keys** (ADR-010). Before it destroys them
+the keyserver asks the storage cluster about the tenant's namespaces. A HIPAA,
+GDPR or revFADP tag, of the namespace or of the tenant, says that the data has
+to be retained. If such a namespace is under no retention hold, the shred is
+refused, and the message names one of them.
+
+- A cluster admin sets the hold: `kiseki-admin retention-hold set <hold-id>
+  bucket <bucket>|tenant <tenant-id> --reason TEXT`. With it the shred goes
+  through, and the hold keeps the unreadable data on disk until `retention-hold
+  release <hold-id>`.
+- `--without-hold-check --reason TEXT` shreds all the same. Both are in the
+  tenant's audit trail.
+- The keyserver asks the nodes in `KISEKI_KEYSERVER_AUDIT_ADDRS`, with its
+  certificate for the audit log. If none answers, if the cluster has no
+  namespace of the tenant, or if no node is set (test and dev profiles), the
+  shred is refused unless it is told to go without the check. The answer of a
+  node that runs on its own counts only if it is the only one that is set. The
+  keyserver's log says which node said what.
+- No hold is made automatically from a tag yet: set it by hand.
 
 A cluster admin uses the break-glass RPCs `ProposeTenantShred` /
 `ApproveTenantShred` / `ExecuteTenantShred` on `TenantKeyStoreService`
 (D26a). They are reachable
 through `kiseki-admin keys break-glass propose|approve|respond|execute`,
 each run with the caller's own mTLS certificate (see
-[CLI](../api/cli.md)). For keys held in the tenant's own KMS, Kiseki cannot
+[CLI](../api/cli.md)). The check above applies to them too. Going without it is
+part of the proposal, and who approves or acknowledges it has to say
+`--without-hold-check` as well. `propose` says at once if the shred would be
+refused as things are. A request can be run for 30 days after its window. For keys held in the tenant's own KMS, Kiseki cannot
 delete material it does not hold: use the provider's destroy verb (e.g.
 `vault delete transit/keys/<name>`, `aws kms schedule-key-deletion`).
 

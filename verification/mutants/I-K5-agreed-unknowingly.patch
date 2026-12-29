@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
+@@ -249,7 +249,7 @@
+ /// check for retention holds aside.
+ fn same_check(request: &BreakGlassShred, said: bool) -> Result<(), Status> {
+     match (request.without_hold_check, said) {
+-        (true, false) => Err(Status::failed_precondition(format!(
++        (true, false) if request.id == 0 => Err(Status::failed_precondition(format!(
+             "shred request {} is to run without the check for retention holds (reason: {}); \
+              say so too to agree to it",
+             request.id, request.reason

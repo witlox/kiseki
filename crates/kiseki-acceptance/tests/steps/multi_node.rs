@@ -3312,7 +3312,7 @@ async fn then_s3_on_paused_follower_body(w: &mut KisekiWorld, secs: u64) {
 // ---------------------------------------------------------------------------
 
 /// POST to an admin route that only the control-plane leader takes.
-async fn post_to_control_leader(w: &KisekiWorld, path: &str, body: &serde_json::Value) {
+pub(super) async fn post_to_control_leader(w: &KisekiWorld, path: &str, body: &serde_json::Value) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     let mut last = String::new();
     while std::time::Instant::now() < deadline {

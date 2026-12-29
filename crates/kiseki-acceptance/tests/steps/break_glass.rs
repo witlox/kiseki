@@ -7,8 +7,8 @@ use std::time::Duration;
 use cucumber::{given, then, when};
 use kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient;
 use kiseki_proto::v1::{
-    OrgId as ProtoOrgId, ProposeTenantShredRequest, RespondTenantShredRequest, TenantKeysRequest,
-    TenantShredRequestRef,
+    OrgId as ProtoOrgId, ProposeTenantShredRequest, RespondTenantShredRequest,
+    ShredTenantKeysRequest, TenantKeysRequest, TenantShredRequestRef,
 };
 use tonic::transport::Channel;
 
@@ -16,11 +16,11 @@ use crate::steps::keyserver_fixture::KeyserverFixture;
 use crate::KisekiWorld;
 
 /// The tenant id a scenario name stands for.
-fn tenant_id(name: &str) -> uuid::Uuid {
+pub(super) fn tenant_id(name: &str) -> uuid::Uuid {
     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes())
 }
 
-fn keyserver(w: &KisekiWorld) -> Arc<KeyserverFixture> {
+pub(super) fn keyserver(w: &KisekiWorld) -> Arc<KeyserverFixture> {
     Arc::clone(
         w.kms
             .break_glass_keyserver
@@ -54,8 +54,12 @@ async fn workload(w: &KisekiWorld, name: &str) -> TenantKeyStoreServiceClient<Ch
         .expect("workload client")
 }
 
+/// The keyserver of these scenarios has no storage node to ask what has to be
+/// retained, so all who agree to a shred say that it goes without (ADR-010 §4).
+/// `shred_retention.rs` has the scenario with nodes to ask.
 fn request(w: &KisekiWorld) -> TenantShredRequestRef {
     TenantShredRequestRef {
+        force_without_hold_check: true,
         request_id: w
             .kms
             .break_glass_request
@@ -73,7 +77,7 @@ fn keys_req(name: &str) -> TenantKeysRequest {
 
 /// Whether the keyserver reports `name`'s keys shredded (a storage node's
 /// fetch answers `FAILED_PRECONDITION`).
-async fn shredded(w: &KisekiWorld, name: &str) -> bool {
+pub(super) async fn shredded(w: &KisekiWorld, name: &str) -> bool {
     let ks = keyserver(w);
     let mut node = ks
         .tenant_store_client(
@@ -143,7 +147,11 @@ async fn then_only_the_tenant_shreds(w: &mut KisekiWorld, name: String) {
     ];
     for (who, mut c) in callers {
         let err = c
-            .shred_tenant_keys(keys_req(&name))
+            .shred_tenant_keys(ShredTenantKeysRequest {
+                tenant_id: keys_req(&name).tenant_id,
+                force_without_hold_check: true,
+                reason: "closed".to_owned(),
+            })
             .await
             .expect_err("shred admitted");
         assert_eq!(
@@ -164,6 +172,7 @@ async fn when_admin_proposes(w: &mut KisekiWorld, cn: String, name: String, reas
         .propose_tenant_shred(ProposeTenantShredRequest {
             tenant_id: keys_req(&name).tenant_id,
             reason,
+            force_without_hold_check: true,
         })
         .await
         .expect("ProposeTenantShred")
@@ -200,6 +209,7 @@ async fn when_tenant_responds(w: &mut KisekiWorld, name: String, answer: String)
         .respond_tenant_shred(RespondTenantShredRequest {
             request_id: request(w).request_id,
             acknowledge: answer == "acknowledges",
+            force_without_hold_check: true,
         })
         .await
         .expect("RespondTenantShred");
@@ -253,6 +263,18 @@ fn run_cli(w: &mut KisekiWorld, cn: &str, spiffe: Option<&str>, args: &[String])
 /// Run `kiseki-admin --json keys <args>` as `cn` (an admin when `spiffe` is
 /// `None`, else the tenant that SAN names) and keep its JSON.
 fn run_keys(w: &mut KisekiWorld, cn: &str, spiffe: Option<&str>, args: &[String]) {
+    let said = ask_keys(w, cn, spiffe, args)
+        .unwrap_or_else(|e| panic!("kiseki-admin keys {args:?} failed: {e}"));
+    w.kms.break_glass_cli_output = Some(said);
+}
+
+/// What `kiseki-admin --json keys <args>` says as `cn`, or why it failed.
+pub(super) fn ask_keys(
+    w: &KisekiWorld,
+    cn: &str,
+    spiffe: Option<&str>,
+    args: &[String],
+) -> Result<serde_json::Value, String> {
     let ks = keyserver(w);
     // An admin when `spiffe` is `None`, else the tenant's admin (D26a-ii).
     let ou = if spiffe.is_none() {
@@ -277,16 +299,15 @@ fn run_keys(w: &mut KisekiWorld, cn: &str, spiffe: Option<&str>, args: &[String]
         .output()
         .expect("run kiseki-admin");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "kiseki-admin keys {args:?} failed ({}): {stdout}{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let json: serde_json::Value = serde_json::from_str(stdout.trim())
-        .unwrap_or_else(|e| panic!("kiseki-admin printed no JSON ({e}): {stdout}"));
-    w.kms.break_glass_cli_output = Some(json);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{}: {stdout}{stderr}", out.status));
+    }
+    serde_json::from_str(stdout.trim()).map_err(|e| format!("no JSON ({e}): {stdout}"))
 }
+
+/// Nobody to ask what has to be retained: see [`request`].
+const UNCHECKED: &str = "--without-hold-check";
 
 fn request_arg(w: &KisekiWorld) -> String {
     request(w).request_id.to_string()
@@ -301,6 +322,7 @@ async fn when_admin_proposes_cli(w: &mut KisekiWorld, cn: String, name: String, 
         tenant_id(&name).to_string(),
         "--reason".to_owned(),
         reason,
+        UNCHECKED.to_owned(),
     ];
     run_cli(w, &cn, None, &args);
     let out = w.kms.break_glass_cli_output.clone().unwrap();
@@ -314,7 +336,7 @@ async fn when_admin_proposes_cli(w: &mut KisekiWorld, cn: String, name: String, 
 
 #[when(regex = r#"^cluster admin "([^"]+)" approves the break-glass shred with kiseki-admin$"#)]
 async fn when_admin_approves_cli(w: &mut KisekiWorld, cn: String) {
-    let args = ["approve".to_owned(), request_arg(w)];
+    let args = ["approve".to_owned(), request_arg(w), UNCHECKED.to_owned()];
     run_cli(w, &cn, None, &args);
 }
 
@@ -325,7 +347,7 @@ async fn when_tenant_responds_cli(w: &mut KisekiWorld, name: String, answer: Str
     } else {
         "--object"
     };
-    let args = ["respond".to_owned(), request_arg(w), flag.to_owned()];
+    let args = ["respond", &request_arg(w), flag, UNCHECKED].map(str::to_owned);
     let uri = format!("spiffe://kiseki/tenant/{}", tenant_id(&name));
     run_cli(w, &format!("tenant-{name}"), Some(&uri), &args);
 }
@@ -386,6 +408,14 @@ async fn given_recording_keyserver(w: &mut KisekiWorld, name: String) {
     node.ensure_tenant_keys(keys_req(&name))
         .await
         .expect("ensure tenant keys");
+    // The cluster knows a tenant by its namespaces. This one has no tag.
+    let namespace = serde_json::json!({
+        "namespace_id": uuid::Uuid::new_v5(&tenant_id(&name), b"untagged").to_string(),
+        "tenant_id": tenant_id(&name).to_string(),
+        "shards": 1,
+    });
+    crate::steps::multi_node::post_to_control_leader(w, "admin/topology/namespaces", &namespace)
+        .await;
 }
 
 #[when(regex = r"^tenant (\S+)'s admin crypto-shreds the tenant with kiseki-admin$")]

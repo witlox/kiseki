@@ -23,6 +23,18 @@ pub enum ComplianceTag {
     Custom(String),
 }
 
+impl ComplianceTag {
+    /// ADR-010, "Compliance tag → retention mapping": whether data with this
+    /// tag has to be retained. A tag of the tenant's own does not say so.
+    #[must_use]
+    pub fn implies_retention(&self) -> bool {
+        match self {
+            Self::Hipaa | Self::Gdpr | Self::RevFadp => true,
+            Self::Custom(_) => false,
+        }
+    }
+}
+
 /// One tier of a namespace's placement policy (ADR-045 §D3): a device
 /// class plus an optional logical quota. The class name is the
 /// chunk-store pool string (`fast` / `bulk` / `cold`) that

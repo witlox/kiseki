@@ -1,6 +1,11 @@
 # The verified shred-compliance kernel encodes the inverse of ADR-010 §3
 
-**Status** (2026-12-17): **kernel fixed; wiring owed.** Phase 26 step 1:
+**Status** (2026-12-29): **resolved.** The keyserver asks the storage cluster before every
+shred and `can_shred_with_compliance` decides (`kiseki-keymanager/src/retention.rs::check`,
+ADR-010's amendment of that day). `check_shred_allowed`, a wrapper that only tests called,
+is gone. Still owed under ADR-010 §2: a hold that is made from a tag by itself.
+
+Previous status (2026-12-17): **kernel fixed; wiring owed.** Phase 26 step 1:
 `can_shred_with_compliance(retention_implied, hold_active, force_override)`
 now encodes ADR-010 §3–4, re-proved; `check_shred_allowed` maps HIPAA, GDPR
 and revFADP to "implies retention" (ADR-010's table) and takes the
