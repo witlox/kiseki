@@ -287,8 +287,8 @@ e ∈ E_sec, other than a data operation of a tenant in backpressure mode, and n
                (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class
                    — only for a windowed class, and owed only from when a deferred class is
                (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained
-               (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under
-                   I-A5's safety valve or for a windowed or deferred class's window that a crash lost, that
+               (d) a gap record in 𝒜 naming the class, tenant and interval lost — only where
+                   I-A5 lets data go on without a record, or for a windowed or deferred class's window that a crash lost, that
                    the node could not get into 𝒜, or that it had no room for, and never for a tenant in backpressure mode
 𝒜 is append-only from its horizon on, and satisfies (D)
 the horizon only advances, and not under a hold, nor, for a deferred class, past what is not owed yet; it advances to where the retention of the class has ended, or further for a deferred class while the node's records of the tenant take more room than they may; it is never ahead of the clock, and 𝒜 says where it is, and says no more; and a record leaves 𝒜 only without a hold, and if the tenant's audit pipeline has it or goes without it, if there is one, and what that has it keeps; and that a hold or a pipeline is set or taken away, or that a pipeline goes without a record, is in E_sec
@@ -376,10 +376,10 @@ without the switch (A) says nothing about who read what. To turn the switch, to
 set a hold, to change a pipeline and to have it go on without a record are policy
 changes, and recorded.
 
-Route (d)'s safety valve is the one place the specification
+Route (d) for want of room is the one place the specification
 deliberately trades a safety clause for progress. The crash-window gap
-above trades it, for one windowed class only, for audit volume. `I-A5` (Confirmed) and ADR-009 let data GC
-proceed when a tenant's audit export stalls past its threshold: "storage
+above trades it, for one windowed class only, for audit volume. `I-A5` (Confirmed) and ADR-009 let data go
+on when a tenant's audit export stalls until there is no room for its records: "storage
 exhaustion is worse than an auditable gap". The gap is recorded, so the
 *fact* that events were lost is recoverable even though the events are
 not. A tenant that opts into backpressure gets (A) without route (d),
@@ -389,8 +389,8 @@ each tenant's audit mode, and no stronger.
 Route (c) lasts only as long as the entry does. Logs are pruned (`I-L4`)
 and shards retired (ADR-034), so **before an entry that is some `e`'s
 only record leaves its log, `𝒜` must hold a record of `e`** — which is
-exactly `I-A4` (the audit log is a GC consumer) — or, under the safety
-valve, a route-(d) gap record. Route (c) defers the audit record; it does
+what `I-A4` is for (the audit log is a GC consumer) — or a route-(d) gap
+record. Since ADR-057 no class is recorded by route (c) alone (G58). Route (c) defers the audit record; it does
 not waive it.
 
 **`E_sec`, enumerated.** Every class is pinned to the lemma that

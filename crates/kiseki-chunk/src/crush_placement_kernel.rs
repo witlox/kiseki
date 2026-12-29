@@ -30,23 +30,6 @@ pub const fn can_place_fragments(n_fragments: u64, online_devices: u64) -> bool 
     n_fragments > 0 && online_devices >= n_fragments
 }
 
-/// Map a slot index `next_slot` drawn from the `N - 1` remaining online devices
-/// (after removing `removed_slot`) back into the original `N`-device index space
-/// (`I-D4` sampling-without-replacement distinctness kernel).
-///
-/// Guarantees `lifted != removed_slot` and strict order-preserving injectivity
-/// for all `next_slot < u64::MAX`.
-#[must_use]
-pub const fn lift_removed_device_slot(removed_slot: u64, next_slot: u64) -> u64 {
-    if next_slot < removed_slot {
-        next_slot
-    } else if next_slot < u64::MAX {
-        next_slot + 1
-    } else {
-        u64::MAX
-    }
-}
-
 /// Classify an encrypted write of `data_size` bytes into the ADR-024 3-tier
 /// durability size band (`I-C3`):
 /// `0 = Inline`, `1 = Replicated`, `2 = Erasure`.

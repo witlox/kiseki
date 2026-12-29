@@ -122,12 +122,3 @@ pub const fn compression_allowed(has_hipaa: bool) -> bool {
 pub const fn cache_ttl_valid_secs(secs: u64) -> bool {
     secs >= 5 && secs <= 300
 }
-
-/// `I-C2`, `I-C2b`, `I-K5`: Chunk physical GC eligibility predicate.
-///
-/// Physical GC is permitted iff `refcount == 0` AND no retention hold is active.
-/// An active retention hold unconditionally blocks physical GC even after crypto-shred.
-#[must_use]
-pub const fn can_gc_chunk_with_hold(refcount: u64, is_held: bool) -> bool {
-    refcount == 0 && !is_held
-}

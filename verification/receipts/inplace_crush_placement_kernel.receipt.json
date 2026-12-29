@@ -11,18 +11,18 @@
       "propext"
     ],
     "bindings": {
-      "captureSha256": "c8f2385d2d750bd7751e5e0011aac763399713ecfd9bdea4d1487e0c225c091c",
+      "captureSha256": "7c994b7c81ef5b1be82074ca1fd3b248cde49068dc1f5492c4c10919a25bd73e",
       "modelManifestSha256": "847ff43c6ebfe09ff61fdfa820c32f04b9008e362d011e69f603f4de40a16afd",
       "requestSha256": "cfdbce3341fe42905b3ec03f860f48940937e55a0b4c37ec9c750defddecc459",
-      "specificationManifestSha256": "e7641feb6564e5324b347720cb20009041361fdc731e3753466eafe27e5ec2ff"
+      "specificationManifestSha256": "2622f80cbf5cafd00abf990f9f4d92dbfcbe550452d84c0e7cb01f106832727d"
     },
     "canonicalRoot": "Trusted.MirSemantics.CrateTheorem",
     "checkedAlternateProofs": 0,
     "conRonSha256": "60f4ca9fb9436c323789fa49aae33af6dcd1b9b54b43a66b461779ce79fd8eec",
     "exactType": true,
     "expected": "Expected.claim",
-    "expectedConeDeclarations": 2013,
-    "expectedConeSha256": "44aea76d3929e2577a87ae6189926a8c5459fa49d4db6628dcfd8cbe04b08e6e",
+    "expectedConeDeclarations": 2009,
+    "expectedConeSha256": "d8a8760e3ca7923ea9f92ddd8dcb604b5d76477e58fc7571f82a7da648230f6c",
     "graph": {
       "Anneal.Framework.StepWp": [
         {
@@ -12020,18 +12020,18 @@
         "artifacts": [
           {
             "part": "Captured.olean",
-            "sha256": "7415fa2a896d30b22e8819c2c7b46244c384cfa09cd69580cad276783e15f785"
+            "sha256": "9e7c2b6c710a0225966592acd899b11a4539c33932e40410b71e59821b60dcae"
           },
           {
             "part": "Captured.olean.server",
-            "sha256": "7c8393be3c2b8fb66906bc9f54872b31bb065105a474cea46a2ac280a40dfb00"
+            "sha256": "846653d48f4ddf74f7709cace439a790a0a87cb7ec0515b5ff450db0257b3fac"
           },
           {
             "part": "Captured.olean.private",
-            "sha256": "fe4581494795f77ba4671ec790d3bb248dee19d339f7b22940e30d9360407fb2"
+            "sha256": "990d7f420e0f91f7941eeaa16be2eab32e94595b6544d7101a9c0025d56319a8"
           }
         ],
-        "sourceSha256": "45055e47dbb45e3098675adc10411f16a8382d97e8d3d4e92d1932b2f692016e"
+        "sourceSha256": "672d7e34cc5acd4a187c397b000fcb17638a20b82b16525605811c2d40633da2"
       },
       "Init.Core": {
         "artifacts": [
@@ -12387,18 +12387,18 @@
         "artifacts": [
           {
             "part": "Spec.olean",
-            "sha256": "d2481c6bf78c0eb38218a574cc0b01a2d86f9839102c84506cfdd29fecd95998"
+            "sha256": "1753ff098c5177c9d43c7df6d83abccb9016c3ae1c682249663f56504ac4671d"
           },
           {
             "part": "Spec.olean.server",
-            "sha256": "c560cdcc98cc59bc171faca6ee37ba37276b0f5a576ad25505db1a23de4367f1"
+            "sha256": "b4bc447051c8aef280f0115377648b1fd25c02411c1105175fb14402ea94379c"
           },
           {
             "part": "Spec.olean.private",
-            "sha256": "44a99bb9643249c02bd6df6c856d03f9edb9733ec94dcf8327668c9e008f8153"
+            "sha256": "b477069cdb0f5f053ba3695745d6dad11104e0e8596b53f5b558bf9e2d85a054"
           }
         ],
-        "sourceSha256": "61cb87ff0406193c4d32c4d391416ff19d5da6e92fecd90825e00173123c4262"
+        "sourceSha256": "87dbe509dcee8d48ce397f807c3724672d4fa2db912d738c5125a5760cbda134"
       },
       "Trusted.MirAst.Body": {
         "artifacts": [
@@ -12693,9 +12693,9 @@
     "nanodaBinSha256": "cbf13950fc4a48f635a0beceeb5ed32dd82568b870cfd081b6391c1f2cf02ba5",
     "paranoidQuorum": false,
     "pinnedPrimitivesCount": 39,
-    "proofNdjsonSha256": "17a84e7fd6b07033b20426b69e38178e2354a35c6313df1b246f9984e4f72fae",
+    "proofNdjsonSha256": "68a5bc10a983a587640edfb37a5acc49c6a7535c02417819d4479f6f3399ccd0",
     "replay": true,
-    "replayedDeclarations": 3719,
+    "replayedDeclarations": 3694,
     "sorryDeclarations": [],
     "sources": [
       {
@@ -13533,50 +13533,50 @@
       {
         "artifacts": [
           {
-            "sha256": "7415fa2a896d30b22e8819c2c7b46244c384cfa09cd69580cad276783e15f785"
+            "sha256": "9e7c2b6c710a0225966592acd899b11a4539c33932e40410b71e59821b60dcae"
           },
           {
-            "sha256": "7c8393be3c2b8fb66906bc9f54872b31bb065105a474cea46a2ac280a40dfb00"
+            "sha256": "846653d48f4ddf74f7709cace439a790a0a87cb7ec0515b5ff450db0257b3fac"
           },
           {
-            "sha256": "fe4581494795f77ba4671ec790d3bb248dee19d339f7b22940e30d9360407fb2"
+            "sha256": "990d7f420e0f91f7941eeaa16be2eab32e94595b6544d7101a9c0025d56319a8"
           }
         ],
         "module": "Captured",
         "role": "capture",
-        "sourceSha256": "45055e47dbb45e3098675adc10411f16a8382d97e8d3d4e92d1932b2f692016e"
+        "sourceSha256": "672d7e34cc5acd4a187c397b000fcb17638a20b82b16525605811c2d40633da2"
       },
       {
         "artifacts": [
           {
-            "sha256": "d2481c6bf78c0eb38218a574cc0b01a2d86f9839102c84506cfdd29fecd95998"
+            "sha256": "1753ff098c5177c9d43c7df6d83abccb9016c3ae1c682249663f56504ac4671d"
           },
           {
-            "sha256": "c560cdcc98cc59bc171faca6ee37ba37276b0f5a576ad25505db1a23de4367f1"
+            "sha256": "b4bc447051c8aef280f0115377648b1fd25c02411c1105175fb14402ea94379c"
           },
           {
-            "sha256": "44a99bb9643249c02bd6df6c856d03f9edb9733ec94dcf8327668c9e008f8153"
+            "sha256": "b477069cdb0f5f053ba3695745d6dad11104e0e8596b53f5b558bf9e2d85a054"
           }
         ],
         "module": "Spec",
         "role": "specification",
-        "sourceSha256": "61cb87ff0406193c4d32c4d391416ff19d5da6e92fecd90825e00173123c4262"
+        "sourceSha256": "87dbe509dcee8d48ce397f807c3724672d4fa2db912d738c5125a5760cbda134"
       },
       {
         "artifacts": [
           {
-            "sha256": "ad2dcdc2e480d4d5205e351d20c19d73184a6f24ae6d0ef35efc63404061302d"
+            "sha256": "293da822ed461fc164d6473dd8c4f953344e791670ff02e8d263fd8efeb8a630"
           },
           {
-            "sha256": "88f837479c05ad8b64dcda6f78b36771ccdf3dacd8e5ac459645117b250bd250"
+            "sha256": "c837d9eb3f883e7a7c65f4a916f7de6b384d0ca3053c0f52e92c2c282fb91fc4"
           },
           {
-            "sha256": "2b2805625074cf623bf960ae830651dfb27706e6ff9b9ce61a9f0276850e389a"
+            "sha256": "94f3d244c169c2d8cbf04b539def02db318044af6b2334421448b7a34e02ee65"
           }
         ],
         "module": "Proof",
         "role": "proof",
-        "sourceSha256": "37554c7fdb7edf65a7eb37ce9bb375cb8c39537d3b39a067e4e34026236f99a5"
+        "sourceSha256": "93844edc19bd7d1229640b0fc77b7b101e2916c850bcd54058d4627fbfd23f94"
       },
       {
         "artifacts": [
@@ -15520,10 +15520,6 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.LiftSlotContract"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.SatisfiesEffectiveInlineClamp"
       },
       {
@@ -15541,10 +15537,6 @@
       {
         "module": "Spec",
         "name": "Spec.SatisfiesID4CanPlace"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.SatisfiesID4LiftDistinct"
       },
       {
         "module": "Spec",
@@ -15588,10 +15580,6 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.idLiftSlot"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.idWriteBand"
       },
       {
@@ -15601,10 +15589,6 @@
       {
         "module": "Spec",
         "name": "Spec.specs"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.u64Max"
       },
       {
         "module": "Init.Prelude",
@@ -20663,23 +20647,19 @@
       },
       {
         "module": "Captured",
+        "name": "Captured.body_4_blocks_c0"
+      },
+      {
+        "module": "Captured",
+        "name": "Captured.body_4_blocks_c1"
+      },
+      {
+        "module": "Captured",
         "name": "Captured.body_5"
       },
       {
         "module": "Captured",
-        "name": "Captured.body_5_blocks_c0"
-      },
-      {
-        "module": "Captured",
-        "name": "Captured.body_5_blocks_c1"
-      },
-      {
-        "module": "Captured",
         "name": "Captured.body_6"
-      },
-      {
-        "module": "Captured",
-        "name": "Captured.body_7"
       },
       {
         "module": "Captured",
@@ -23582,20 +23562,20 @@
         "name": "trivial"
       }
     ],
-    "sysrootPinnedDeclarations": 1751,
-    "sysrootPinsSha256": "69d27e78f2f90e8dbb4eb26a5c2ad6b442b33a65dc1dc44487ecaa2d6332c03d",
+    "sysrootPinnedDeclarations": 1743,
+    "sysrootPinsSha256": "284127a2532a07b275fb20ad66b1be417bc07ae3168421ee7f476f25e81391d4",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 3704,
-      "exportExpected": 859,
-      "exportProof": 2779,
-      "initPrimitives": 0,
+      "conRon": 2799,
+      "exportExpected": 647,
+      "exportProof": 2097,
+      "initPrimitives": 303,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 924,
-      "sysrootPins": 723,
+      "rustCompare": 600,
+      "sysrootPins": 433,
       "targetConsts": 1,
-      "total": 6486
+      "total": 5752
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -23604,7 +23584,7 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "822c0d9f2767ea017ba10ae2851abb5f1c1032b994732d7289c7e2b6745ce923",
-  "capture_sha256": "c8f2385d2d750bd7751e5e0011aac763399713ecfd9bdea4d1487e0c225c091c",
+  "capture_sha256": "7c994b7c81ef5b1be82074ca1fd3b248cde49068dc1f5492c4c10919a25bd73e",
   "census": [
     {
       "def_id": 0,
@@ -23642,7 +23622,7 @@
       "def_id": 4,
       "has_body": true,
       "kind": "Fn",
-      "path": "lift_removed_device_slot",
+      "path": "classify_write_band_code",
       "required": true,
       "selected": true
     },
@@ -23650,7 +23630,7 @@
       "def_id": 5,
       "has_body": true,
       "kind": "Fn",
-      "path": "classify_write_band_code",
+      "path": "effective_pool_inline_threshold",
       "required": true,
       "selected": true
     },
@@ -23658,7 +23638,7 @@
       "def_id": 6,
       "has_body": true,
       "kind": "Fn",
-      "path": "effective_pool_inline_threshold",
+      "path": "can_change_pool_durability",
       "required": true,
       "selected": true
     },
@@ -23666,7 +23646,7 @@
       "def_id": 7,
       "has_body": true,
       "kind": "Fn",
-      "path": "can_change_pool_durability",
+      "path": "device_transition_valid",
       "required": true,
       "selected": true
     },
@@ -23674,20 +23654,12 @@
       "def_id": 8,
       "has_body": true,
       "kind": "Fn",
-      "path": "device_transition_valid",
-      "required": true,
-      "selected": true
-    },
-    {
-      "def_id": 9,
-      "has_body": true,
-      "kind": "Fn",
       "path": "can_remove_device_state",
       "required": true,
       "selected": true
     },
     {
-      "def_id": 10,
+      "def_id": 9,
       "has_body": true,
       "kind": "Fn",
       "path": "chunk_write_durable",
@@ -23754,54 +23726,49 @@
     {
       "body_index": 1,
       "def_id": 4,
-      "path": "lift_removed_device_slot"
+      "path": "classify_write_band_code"
     },
     {
       "body_index": 2,
       "def_id": 5,
-      "path": "classify_write_band_code"
+      "path": "effective_pool_inline_threshold"
     },
     {
       "body_index": 3,
       "def_id": 6,
-      "path": "effective_pool_inline_threshold"
+      "path": "can_change_pool_durability"
     },
     {
       "body_index": 4,
       "def_id": 7,
-      "path": "can_change_pool_durability"
+      "path": "device_transition_valid"
     },
     {
       "body_index": 5,
       "def_id": 8,
-      "path": "device_transition_valid"
+      "path": "can_remove_device_state"
     },
     {
       "body_index": 6,
       "def_id": 9,
-      "path": "can_remove_device_state"
-    },
-    {
-      "body_index": 7,
-      "def_id": 10,
       "path": "chunk_write_durable"
     }
   ],
   "sources": [
     {
       "relative_path": "crush_placement_kernel.rs",
-      "sha256": "d2f5e2c2e3cf610658a33fece1fcf4efa81ffb5304ca9f1e850c8c767bbcd6b3"
+      "sha256": "e2c49c645a6c2066bfffe5f7a96032fcef6902348f5d4b734e47f4efee341b26"
     }
   ],
   "spec_warnings": [],
-  "specification_manifest_sha256": "e7641feb6564e5324b347720cb20009041361fdc731e3753466eafe27e5ec2ff",
+  "specification_manifest_sha256": "2622f80cbf5cafd00abf990f9f4d92dbfcbe550452d84c0e7cb01f106832727d",
   "specification_manifest_version": 2,
   "status": "crate_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 274,
-    "proof_and_audit": 48848,
-    "total": 49151
+    "capture": 223,
+    "proof_and_audit": 41963,
+    "total": 42216
   },
   "toolchain_identity": {
     "sha256_locked": [

@@ -421,212 +421,26 @@ private theorem admin_view_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## 4. `audit_consumer_allows_delta_gc` (`body_3`) -/
-
-private noncomputable def auditGcArgs : List SymVal :=
-  [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false), .bool (.var 2)]
-
-private noncomputable def treeAuditGc : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 3) [] 48
-      (symProgEntry 3 Captured.body_3 auditGcArgs) with
-  | some t => t
-  | none => .ret (.conc .unit) []
-
-private theorem audit_gc_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_3 args →
-      WellFormed (entryProgForBody Captured.program 3) { args := args }) ∧
-    Spec.AuditGcContract Captured.program := by
-  have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_3 args →
-      match args with
-      | [.scalar sDelta, .scalar sAudit, .bool valve] =>
-        let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 3
-        WellFormed ep q ∧ (¬ Diverges ep q) ∧
-        ∃ ok : Bool,
-          Spec.SatisfiesIA4AuditGc sDelta.bits.toNat sAudit.bits.toNat valve ok ∧
-          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
-          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
-      | _ => False := by
-    intro args hMatch
-    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
-    let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-    let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
-    have hr3 : r2 = [] := checkArgsMatch_nil_iff.mp hm2
-    let ⟨b0, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
-    let ⟨b1, hv1, hTr1⟩ := checkVal_int_iff.mp hc1
-    let ⟨valve, hv2⟩ := checkVal_bool_iff.mp hc2
-    have hArgsEq : args = [.scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩, .bool valve] := by
-      rw [hr0, hr1, hr2, hr3, hv0, hv1, hv2]
-    rw [hArgsEq] at hMatch ⊢
-    dsimp only
-    have hM0 := toNat_lt_modulus_of_trunc hTr0
-    have hM1 := toNat_lt_modulus_of_trunc hTr1
-    let env : SymEnv := fun n =>
-      match n with
-      | 0 => .scalar ⟨.i64, false, b0⟩
-      | 1 => .scalar ⟨.i64, false, b1⟩
-      | _ => .bool valve
-    have hEv0 := symScalar_var_eval env 0 .i64 b0 rfl hTr0
-    have hEv1 := symScalar_var_eval env 1 .i64 b1 rfl hTr1
-    have hMap : auditGcArgs.map (SymVal.eval env) =
-        [.scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩, .bool valve] := by
-      dsimp only [auditGcArgs, List.map]
-      rw [symVal_var_eval env 0 .i64 b0 rfl hTr0,
-          symVal_var_eval env 1 .i64 b1 rfl hTr1,
-          symVal_bool_var_eval env 2 valve rfl]
-    have hVE : ValidEntryArgs Captured.body_3 (auditGcArgs.map (SymVal.eval env)) := by
-      rw [hMap]; exact hMatch
-    let ok : Bool := if decide (b0.toNat ≤ b1.toNat) then true else valve
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 3) env
-        (fun v => v = .bool ok) treeAuditGc := by
-      dsimp only [treeAuditGc, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
-      refine ⟨fun hF => ?_, fun hT => ?_⟩
-      · rw [symBool_cmp_ge_uint hEv1 hEv0 hM1 hM0] at hF
-        have hN : ¬ (decide (b0.toNat ≤ b1.toNat) = true) := by rw [hF]; decide
-        refine ⟨rfl, ?_⟩
-        rw [symVal_bool_var_eval env 2 valve rfl]
-        dsimp only [ok]
-        rw [ite_prop_false hN]
-      · rw [symBool_cmp_ge_uint hEv1 hEv0 hM1 hM0] at hT
-        refine ⟨rfl, ?_⟩
-        dsimp only [SymVal.eval, SymBool.eval, ok]
-        rw [ite_prop_true hT]
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 3)
-      (cuts := []) (fuel := 48) rfl rfl env hVE (t := treeAuditGc) rfl hHolds
-    dsimp only at hRes
-    rw [hMap] at hRes
-    have hSat : Spec.SatisfiesIA4AuditGc b0.toNat b1.toNat valve ok := by
-      dsimp only [Spec.SatisfiesIA4AuditGc, ok]
-      cases hLe : decide (b0.toNat ≤ b1.toNat) with
-      | true =>
-        rw [ite_prop_true rfl]
-        have hp := of_decide_eq_true hLe
-        exact ⟨fun _ => ⟨fun _ => hp, fun _ => rfl⟩,
-               ⟨fun _ => Or.inl hp, fun _ => rfl⟩⟩
-      | false =>
-        rw [ite_prop_false (by decide)]
-        have hn := of_decide_eq_false hLe
-        refine ⟨fun hv => by rw [hv]; exact ⟨fun h => (by cases h), fun h => False.elim (hn h)⟩, ?_⟩
-        exact ⟨fun hv => Or.inr hv, fun h => by
-          cases h with
-          | inl hp => exact False.elim (hn hp)
-          | inr hv => exact hv⟩
-    exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨3, Captured.body_3, rfl, by decide, hCore⟩⟩
-  intro args hV
-  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
-  let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-  let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
-  have hr3 : r2 = [] := checkArgsMatch_nil_iff.mp hm2
-  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
-  let ⟨b1, hv1, _⟩ := checkVal_int_iff.mp hc1
-  let ⟨b2, hv2⟩ := checkVal_bool_iff.mp hc2
-  have hEq : args = [.scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩, .bool b2] := by
-    rw [hr0, hr1, hr2, hr3, hv0, hv1, hv2]
-  have hC := hCore args hV
-  rw [hEq] at hC ⊢
-  exact hC.1
-
-/-! ## 5. `safety_valve_proceeds_with_gap` (`body_4`) -/
-
-private noncomputable def twoU64Args : List SymVal :=
-  [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false)]
-
-private noncomputable def treeSafetyValve : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 4) [] 32
-      (symProgEntry 4 Captured.body_4 twoU64Args) with
-  | some t => t
-  | none => .ret (.conc .unit) []
-
-private theorem safety_valve_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_4 args →
-      WellFormed (entryProgForBody Captured.program 4) { args := args }) ∧
-    Spec.SafetyValveContract Captured.program := by
-  have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_4 args →
-      match args with
-      | [.scalar sStall, .scalar sThresh] =>
-        let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 4
-        WellFormed ep q ∧ (¬ Diverges ep q) ∧
-        ∃ proceed : Bool,
-          Spec.SatisfiesIA5SafetyValve sStall.bits.toNat sThresh.bits.toNat proceed ∧
-          Behavior ep q (.returned ⟨.bool proceed, ⟨[]⟩⟩) ∧
-          SatisfiesPost ep q (fun out => out = .returned ⟨.bool proceed, ⟨[]⟩⟩)
-      | _ => False := by
-    intro args hMatch
-    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
-    let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-    have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
-    let ⟨b0, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
-    let ⟨b1, hv1, hTr1⟩ := checkVal_int_iff.mp hc1
-    have hArgsEq : args = [.scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩] := by
-      rw [hr0, hr1, hr2, hv0, hv1]
-    rw [hArgsEq] at hMatch ⊢
-    dsimp only
-    have hM0 := toNat_lt_modulus_of_trunc hTr0
-    have hM1 := toNat_lt_modulus_of_trunc hTr1
-    let env : SymEnv := fun n =>
-      match n with
-      | 0 => .scalar ⟨.i64, false, b0⟩
-      | _ => .scalar ⟨.i64, false, b1⟩
-    have hEv0 := symScalar_var_eval env 0 .i64 b0 rfl hTr0
-    have hEv1 := symScalar_var_eval env 1 .i64 b1 rfl hTr1
-    have hMap : twoU64Args.map (SymVal.eval env) =
-        [.scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩] := by
-      dsimp only [twoU64Args, List.map]
-      rw [symVal_var_eval env 0 .i64 b0 rfl hTr0,
-          symVal_var_eval env 1 .i64 b1 rfl hTr1]
-    have hVE : ValidEntryArgs Captured.body_4 (twoU64Args.map (SymVal.eval env)) := by
-      rw [hMap]; exact hMatch
-    let proceed : Bool := decide (b1.toNat < b0.toNat)
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 4) env
-        (fun v => v = .bool proceed) treeSafetyValve := by
-      dsimp only [treeSafetyValve, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
-      refine ⟨rfl, ?_⟩
-      dsimp only [SymVal.eval, proceed]
-      rw [symBool_cmp_gt_uint hEv0 hEv1 hM0 hM1]
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 4)
-      (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeSafetyValve) rfl hHolds
-    dsimp only at hRes
-    rw [hMap] at hRes
-    have hSat : Spec.SatisfiesIA5SafetyValve b0.toNat b1.toNat proceed :=
-      ⟨fun h => of_decide_eq_true h, fun h => decide_eq_true h⟩
-    exact ⟨hRes.1, hRes.2.2.1, proceed, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨4, Captured.body_4, rfl, by decide, hCore⟩⟩
-  intro args hV
-  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
-  let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-  have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
-  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
-  let ⟨b1, hv1, _⟩ := checkVal_int_iff.mp hc1
-  have hEq : args = [.scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩] := by
-    rw [hr0, hr1, hr2, hv0, hv1]
-  have hC := hCore args hV
-  rw [hEq] at hC ⊢
-  exact hC.1
-
-/-! ## 6. `backpressure_should_throttle` (`body_5`) -/
+/-! ## 6. `backpressure_should_throttle` (`body_3`) -/
 
 private noncomputable def twoBoolArgs : List SymVal := [.bool (.var 0), .bool (.var 1)]
 
 private noncomputable def treeBackpressure : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 5) [] 32
-      (symProgEntry 5 Captured.body_5 twoBoolArgs) with
+  match symProgExecTree (entryProgForBody Captured.program 3) [] 32
+      (symProgEntry 3 Captured.body_3 twoBoolArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private theorem backpressure_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_5 args →
-      WellFormed (entryProgForBody Captured.program 5) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_3 args →
+      WellFormed (entryProgForBody Captured.program 3) { args := args }) ∧
     Spec.BackpressureContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_5 args →
+      ValidEntryArgs Captured.body_3 args →
       match args with
       | [.bool enabled, .bool behind] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 5
+        let ep := entryProgForBody Captured.program 3
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ throttle : Bool,
           Spec.SatisfiesIA5Backpressure enabled behind throttle ∧
@@ -648,15 +462,15 @@ private theorem backpressure_proof :
     have hMap : twoBoolArgs.map (SymVal.eval env) = [.bool b0, .bool b1] := by
       dsimp only [twoBoolArgs, List.map]
       rw [symVal_bool_var_eval env 0 b0 rfl, e1]
-    have hVE : ValidEntryArgs Captured.body_5 (twoBoolArgs.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_3 (twoBoolArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let throttle : Bool := b0 && b1
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 5) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 3) env
         (fun v => v = .bool throttle) treeBackpressure := by
       dsimp only [treeBackpressure, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       refine ⟨fun hF => ⟨rfl, by rw [e0] at hF; dsimp only [SymVal.eval, SymBool.eval, throttle]; rw [hF]; rfl⟩,
               fun hT => ⟨rfl, by rw [e0] at hT; rw [e1]; dsimp only [throttle]; rw [hT]; rfl⟩⟩
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 5)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 3)
       (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeBackpressure) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
@@ -664,7 +478,7 @@ private theorem backpressure_proof :
       dsimp only [Spec.SatisfiesIA5Backpressure, throttle]
       cases b0 <;> cases b1 <;> decide
     exact ⟨hRes.1, hRes.2.2.1, throttle, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨5, Captured.body_5, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨3, Captured.body_3, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -676,17 +490,15 @@ private theorem backpressure_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## Top-Level CrateTheorem (`6/6` bodies) -/
+/-! ## Top-Level CrateTheorem (`4/4` bodies) -/
 
 public theorem verify : Expected.claim := by
   have h0 := next_seq_proof
   have h1 := tenant_export_proof
   have h2 := admin_view_proof
-  have h3 := audit_gc_proof
-  have h4 := safety_valve_proof
   have h5 := backpressure_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2⟩⟩
+          ⟨h0.2, h1.2, h2.2, h5.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -706,17 +518,7 @@ public theorem verify : Expected.claim := by
         cases d3 with
         | zero =>
           have hEq : Captured.body_3 = body := Option.some.inj hFound
-          subst hEq; exact ⟨hFound, by decide, fun args hV _ => h3.1 args hV⟩
-        | succ d4 =>
-          cases d4 with
-          | zero =>
-            have hEq : Captured.body_4 = body := Option.some.inj hFound
-            subst hEq; exact ⟨hFound, by decide, fun args hV _ => h4.1 args hV⟩
-          | succ d5 =>
-            cases d5 with
-            | zero =>
-              have hEq : Captured.body_5 = body := Option.some.inj hFound
-              subst hEq; exact ⟨hFound, by decide, fun args hV _ => h5.1 args hV⟩
-            | succ _ => cases hFound
+          subst hEq; exact ⟨hFound, by decide, fun args hV _ => h5.1 args hV⟩
+        | succ _ => cases hFound
 
 end Proof

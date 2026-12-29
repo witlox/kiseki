@@ -11,18 +11,18 @@
       "propext"
     ],
     "bindings": {
-      "captureSha256": "bac56eba8a2c5e7c8a1476a1050a3a1c72f9a602f378ad50998ba1bb1b425bff",
+      "captureSha256": "d8e0fd96cf4361cb3d481fd06eb3921c4329098cd6ed1c59e0c671710f3de383",
       "modelManifestSha256": "847ff43c6ebfe09ff61fdfa820c32f04b9008e362d011e69f603f4de40a16afd",
       "requestSha256": "3dc073103e3d8fd8de0083a23f8beaf88c8a837b7e45300b1dd312b014bfafda",
-      "specificationManifestSha256": "50b7486198f1923d97ccf77d57bc10632488304542e8ec1dec48af286d45da70"
+      "specificationManifestSha256": "58f72a93b6a65df12ebcd8e2c722ac7c6e7a3edc7a00ba61e4562d2196f2a1b3"
     },
     "canonicalRoot": "Trusted.MirSemantics.CrateTheorem",
     "checkedAlternateProofs": 0,
     "conRonSha256": "60f4ca9fb9436c323789fa49aae33af6dcd1b9b54b43a66b461779ce79fd8eec",
     "exactType": true,
     "expected": "Expected.claim",
-    "expectedConeDeclarations": 2004,
-    "expectedConeSha256": "c8773176434fe198e7d16431c5bb6cf87a795ea48575bc8d568378863c61b8ce",
+    "expectedConeDeclarations": 1998,
+    "expectedConeSha256": "0e10531af5f81d98d196686b1d9cb72fcbf7f08a35b80ca23adb3c1cb4704098",
     "graph": {
       "Anneal.Framework.StepWp": [
         {
@@ -12020,18 +12020,18 @@
         "artifacts": [
           {
             "part": "Captured.olean",
-            "sha256": "1e2236ebd943763792e7fb23a95c8e498abfb7f92fc86e1907c12b1098ec214e"
+            "sha256": "a6dbe35b12615e131f603373c82b5280317c0c31d2d00002bf6277167d3fb25e"
           },
           {
             "part": "Captured.olean.server",
-            "sha256": "5a38bd492631b78aec04fed22be15a71594c839e5cdc8a5063632e1212101d79"
+            "sha256": "502ec9a33fcf009ec1c81bf280c7986526026f834e4983b2c34141026ddff2f3"
           },
           {
             "part": "Captured.olean.private",
-            "sha256": "35a3c7a42781200a10e05af52f8701481a563a93fd0b5a3d405e84b9f6828c1d"
+            "sha256": "7172c213f9916114f46e63dd9cda5cf1a00fdb02d42ab52b66b7ffbf64a3fdb0"
           }
         ],
-        "sourceSha256": "a4a19050859d403454c402bb19f3087e6c21dbbeb21544a4728911584de0d54e"
+        "sourceSha256": "730e982c280758110df3a514fb2d0e24a0b63644d4cee42d7ae6db31070cd692"
       },
       "Init.Core": {
         "artifacts": [
@@ -12387,18 +12387,18 @@
         "artifacts": [
           {
             "part": "Spec.olean",
-            "sha256": "3b54a7289caefb5bbc7b73b4ecf0f703031daad39ca406dac1c293097d43ce4a"
+            "sha256": "07706c3d81a710249af40c587d8833faee09467790837cd586f8646d804bf330"
           },
           {
             "part": "Spec.olean.server",
-            "sha256": "7b5f4b79fef5aacca4a59ede290f0f531699940b92fd623904e85f52d970fa74"
+            "sha256": "fce9a1c46df5902ad9d7b750e31896a7827bd0e29cb2ae4c40be6d3f681a1be2"
           },
           {
             "part": "Spec.olean.private",
-            "sha256": "61d0d049609f1fc5d7e465e27af3315ba44cc791bc99e75e44772e034279c5eb"
+            "sha256": "f3164a68659e9a2fa426f380b7b01123ee5445760b20fa1409b956a1cb43588a"
           }
         ],
-        "sourceSha256": "45ffa71295d9e62bcda45367a762944392acd17da91749bbc090e06f25e2c893"
+        "sourceSha256": "818b0a88e265811a8d953f86e83852f87023d5cbaeef48aa9202d4bbdbd635b0"
       },
       "Trusted.MirAst.Body": {
         "artifacts": [
@@ -12693,9 +12693,9 @@
     "nanodaBinSha256": "cbf13950fc4a48f635a0beceeb5ed32dd82568b870cfd081b6391c1f2cf02ba5",
     "paranoidQuorum": false,
     "pinnedPrimitivesCount": 39,
-    "proofNdjsonSha256": "b8d57635e4eba3ecc670c4360818cc53a5b7662658ca1c8192e4573dc428857d",
+    "proofNdjsonSha256": "48079a7e5ab940a6f51b10460de9d021b3381be9911247492b9505d631c01fdf",
     "replay": true,
-    "replayedDeclarations": 3763,
+    "replayedDeclarations": 3741,
     "sorryDeclarations": [],
     "sources": [
       {
@@ -13533,50 +13533,50 @@
       {
         "artifacts": [
           {
-            "sha256": "1e2236ebd943763792e7fb23a95c8e498abfb7f92fc86e1907c12b1098ec214e"
+            "sha256": "a6dbe35b12615e131f603373c82b5280317c0c31d2d00002bf6277167d3fb25e"
           },
           {
-            "sha256": "5a38bd492631b78aec04fed22be15a71594c839e5cdc8a5063632e1212101d79"
+            "sha256": "502ec9a33fcf009ec1c81bf280c7986526026f834e4983b2c34141026ddff2f3"
           },
           {
-            "sha256": "35a3c7a42781200a10e05af52f8701481a563a93fd0b5a3d405e84b9f6828c1d"
+            "sha256": "7172c213f9916114f46e63dd9cda5cf1a00fdb02d42ab52b66b7ffbf64a3fdb0"
           }
         ],
         "module": "Captured",
         "role": "capture",
-        "sourceSha256": "a4a19050859d403454c402bb19f3087e6c21dbbeb21544a4728911584de0d54e"
+        "sourceSha256": "730e982c280758110df3a514fb2d0e24a0b63644d4cee42d7ae6db31070cd692"
       },
       {
         "artifacts": [
           {
-            "sha256": "3b54a7289caefb5bbc7b73b4ecf0f703031daad39ca406dac1c293097d43ce4a"
+            "sha256": "07706c3d81a710249af40c587d8833faee09467790837cd586f8646d804bf330"
           },
           {
-            "sha256": "7b5f4b79fef5aacca4a59ede290f0f531699940b92fd623904e85f52d970fa74"
+            "sha256": "fce9a1c46df5902ad9d7b750e31896a7827bd0e29cb2ae4c40be6d3f681a1be2"
           },
           {
-            "sha256": "61d0d049609f1fc5d7e465e27af3315ba44cc791bc99e75e44772e034279c5eb"
+            "sha256": "f3164a68659e9a2fa426f380b7b01123ee5445760b20fa1409b956a1cb43588a"
           }
         ],
         "module": "Spec",
         "role": "specification",
-        "sourceSha256": "45ffa71295d9e62bcda45367a762944392acd17da91749bbc090e06f25e2c893"
+        "sourceSha256": "818b0a88e265811a8d953f86e83852f87023d5cbaeef48aa9202d4bbdbd635b0"
       },
       {
         "artifacts": [
           {
-            "sha256": "8f49a40acaa3fd19b07583a4e7ea945c43c6a6c253a7971b3517e008b87986b8"
+            "sha256": "dabf413f108e51002d565a8fe6d4110225b83b465f47bb7659406f457a9176b3"
           },
           {
-            "sha256": "dda95bef738fa5add76be6bb0f2b11e218eb95eee7d1d7633c5a09d29e8e6790"
+            "sha256": "8afd81ae226c4588ff6706b218f303b1903a71092ea0e1aea153aa3fecd190ca"
           },
           {
-            "sha256": "725d5550f0158f4f968dfeaf0f2090a8bebaf1774a0bbf3bd1382af1b96a64f7"
+            "sha256": "5dc13b67d01ad942c8e1c0f1b64d6cbf2446ab74dfea1e3b38f40713f9f4e652"
           }
         ],
         "module": "Proof",
         "role": "proof",
-        "sourceSha256": "7c1ee744a29324c337d91f4b4b8fae07d99c3876d31f92f61d9739aaf267b8e3"
+        "sourceSha256": "224642bcf06daeb41b1436b788fbe47278300170244a6bd374bf243095e37ef5"
       },
       {
         "artifacts": [
@@ -15496,18 +15496,6 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.KeyInRangeContract"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.KeyInRangeContract._sparseCasesOn_1"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.KeyInRangeContract.match_1"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.NextBackoffContract"
       },
       {
@@ -15540,10 +15528,6 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.SatisfiesKeyInRange"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.TenantBoundsContract"
       },
       {
@@ -15553,10 +15537,6 @@
       {
         "module": "Spec",
         "name": "Spec.idInitialShards"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.idKeyInRange"
       },
       {
         "module": "Spec",
@@ -20647,10 +20627,6 @@
       },
       {
         "module": "Captured",
-        "name": "Captured.body_5"
-      },
-      {
-        "module": "Captured",
         "name": "Captured.program"
       },
       {
@@ -23554,16 +23530,16 @@
     "sysrootPinsSha256": "8ed8c6127e538ccea6169035299bcb1050103be8f00e1fc4227f13fca1ae0e64",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 3816,
-      "exportExpected": 1072,
-      "exportProof": 2728,
-      "initPrimitives": 0,
+      "conRon": 2775,
+      "exportExpected": 646,
+      "exportProof": 2124,
+      "initPrimitives": 301,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 670,
-      "sysrootPins": 863,
-      "targetConsts": 1,
-      "total": 6547
+      "rustCompare": 599,
+      "sysrootPins": 433,
+      "targetConsts": 2,
+      "total": 5780
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -23572,7 +23548,7 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "822c0d9f2767ea017ba10ae2851abb5f1c1032b994732d7289c7e2b6745ce923",
-  "capture_sha256": "bac56eba8a2c5e7c8a1476a1050a3a1c72f9a602f378ad50998ba1bb1b425bff",
+  "capture_sha256": "d8e0fd96cf4361cb3d481fd06eb3921c4329098cd6ed1c59e0c671710f3de383",
   "census": [
     {
       "def_id": 0,
@@ -23632,14 +23608,6 @@
     },
     {
       "def_id": 7,
-      "has_body": true,
-      "kind": "Fn",
-      "path": "key_in_shard_range_u64",
-      "required": true,
-      "selected": true
-    },
-    {
-      "def_id": 8,
       "has_body": true,
       "kind": "Fn",
       "path": "next_placement_backoff_secs",
@@ -23721,29 +23689,24 @@
     {
       "body_index": 4,
       "def_id": 7,
-      "path": "key_in_shard_range_u64"
-    },
-    {
-      "body_index": 5,
-      "def_id": 8,
       "path": "next_placement_backoff_secs"
     }
   ],
   "sources": [
     {
       "relative_path": "shard_topology_kernel.rs",
-      "sha256": "dfac87411e0c9325580989ec254594c6d03c49106f16366188c47392e1ff3ed4"
+      "sha256": "6664c0eaf4227341624f6256b4e0f964bf563ccfd95586ee42f3b334ffff26cc"
     }
   ],
   "spec_warnings": [],
-  "specification_manifest_sha256": "50b7486198f1923d97ccf77d57bc10632488304542e8ec1dec48af286d45da70",
+  "specification_manifest_sha256": "58f72a93b6a65df12ebcd8e2c722ac7c6e7a3edc7a00ba61e4562d2196f2a1b3",
   "specification_manifest_version": 2,
   "status": "crate_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 248,
-    "proof_and_audit": 53465,
-    "total": 53747
+    "capture": 223,
+    "proof_and_audit": 42904,
+    "total": 43157
   },
   "toolchain_identity": {
     "sha256_locked": [

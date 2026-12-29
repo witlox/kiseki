@@ -1183,100 +1183,7 @@ private theorem cache_ttl_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## 9. `can_gc_chunk_with_hold` (`body_8`) -/
-
-private noncomputable def treeCanGcHold : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 8) [] 64
-      (symProgEntry 8 Captured.body_8 u64BoolArgs) with
-  | some t => t
-  | none => .ret (.conc .unit) []
-
-private theorem can_gc_hold_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_8 args →
-      WellFormed (entryProgForBody Captured.program 8) { args := args }) ∧
-    Spec.CanGcHoldContract Captured.program := by
-  have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_8 args →
-      match args with
-      | [.scalar sRef, .bool isHeld] =>
-        let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 8
-        WellFormed ep q ∧ (¬ Diverges ep q) ∧
-        ∃ ok : Bool,
-          Spec.SatisfiesIC2bChunkGc sRef.bits.toNat isHeld ok ∧
-          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
-          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
-      | _ => False := by
-    intro args hMatch
-    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
-    let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-    have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
-    let ⟨b0, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
-    let ⟨isHeld, hv1⟩ := checkVal_bool_iff.mp hc1
-    have hArgsEq : args = [.scalar ⟨.i64, false, b0⟩, .bool isHeld] := by
-      rw [hr0, hr1, hr2, hv0, hv1]
-    rw [hArgsEq] at hMatch ⊢
-    dsimp only
-    have hM0 := toNat_lt_modulus_of_trunc hTr0
-    let env : SymEnv := fun n =>
-      match n with
-      | 0 => .scalar ⟨.i64, false, b0⟩
-      | _ => .bool isHeld
-    have hEv0 := symScalar_var_eval env 0 .i64 b0 rfl hTr0
-    have e1 := symBool_var_eval env 1 isHeld rfl
-    have hMap : u64BoolArgs.map (SymVal.eval env) =
-        [.scalar ⟨.i64, false, b0⟩, .bool isHeld] := by
-      dsimp only [u64BoolArgs, List.map]
-      rw [symVal_var_eval env 0 .i64 b0 rfl hTr0, symVal_bool_var_eval env 1 isHeld rfl]
-    have hVE : ValidEntryArgs Captured.body_8 (u64BoolArgs.map (SymVal.eval env)) := by
-      rw [hMap]; exact hMatch
-    let ok : Bool := decide (b0.toNat = 0) && (!isHeld)
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 8) env
-        (fun v => v = .bool ok) treeCanGcHold := by
-      dsimp only [treeCanGcHold, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
-      have hL0 : (BitVec.ofNat 128 0).toNat < intWidthModulus .i64 := by decide
-      have hBv0 : (BitVec.ofNat 128 0).toNat = 0 := rfl
-      have hTr0_64 : truncateBitsComp .i64 (BitVec.ofNat 128 0) = BitVec.ofNat 128 0 := rfl
-      refine ⟨fun hFRef => ?_, fun hTRef => ?_⟩
-      · have hEq0 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hL0) hM0 hL0
-        rw [hTr0_64, hEq0, hBv0] at hFRef
-        refine ⟨rfl, ?_⟩
-        dsimp only [SymVal.eval, SymBool.eval, ok]
-        rw [hFRef]; rfl
-      · have hEq0 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hL0) hM0 hL0
-        rw [hTr0_64, hEq0, hBv0] at hTRef
-        refine ⟨rfl, ?_⟩
-        dsimp only [SymVal.eval, SymBool.eval, ok]
-        rw [hTRef]; rfl
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 8)
-      (cuts := []) (fuel := 64) rfl rfl env hVE (t := treeCanGcHold) rfl hHolds
-    dsimp only at hRes
-    rw [hMap] at hRes
-    have hSat : Spec.SatisfiesIC2bChunkGc b0.toNat isHeld ok := by
-      dsimp only [Spec.SatisfiesIC2bChunkGc, ok]
-      refine ⟨fun hHeld => ?_, ?_⟩
-      · rw [hHeld]; cases decide (b0.toNat = 0) <;> rfl
-      · cases h0 : decide (b0.toNat = 0) with
-        | false =>
-          exact ⟨fun h => (by cases h), fun h => False.elim ((of_decide_eq_false h0) h.1)⟩
-        | true =>
-          cases isHeld with
-          | true => exact ⟨fun h => (by cases h), fun h => (by cases h.2)⟩
-          | false => exact ⟨fun _ => ⟨of_decide_eq_true h0, rfl⟩, fun _ => rfl⟩
-    exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨8, Captured.body_8, rfl, by decide, hCore⟩⟩
-  intro args hV
-  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
-  let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-  have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
-  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
-  let ⟨b1, hv1⟩ := checkVal_bool_iff.mp hc1
-  have hEq : args = [.scalar ⟨.i64, false, b0⟩, .bool b1] := by rw [hr0, hr1, hr2, hv0, hv1]
-  have hC := hCore args hV
-  rw [hEq] at hC ⊢
-  exact hC.1
-
-/-! ## Top-Level CrateTheorem (`9/9` bodies) -/
+/-! ## Top-Level CrateTheorem (`8/8` bodies) -/
 
 public theorem verify : Expected.claim := by
   have h0 := same_tenant_proof
@@ -1287,9 +1194,8 @@ public theorem verify : Expected.claim := by
   have h5 := eff_staleness_proof
   have h6 := compression_proof
   have h7 := cache_ttl_proof
-  have h8 := can_gc_hold_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2, h7.2, h8.2⟩⟩
+          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2, h7.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -1330,11 +1236,6 @@ public theorem verify : Expected.claim := by
                 | zero =>
                   have hEq : Captured.body_7 = body := Option.some.inj hFound
                   subst hEq; exact ⟨hFound, by decide, fun args hV _ => h7.1 args hV⟩
-                | succ d8 =>
-                  cases d8 with
-                  | zero =>
-                    have hEq : Captured.body_8 = body := Option.some.inj hFound
-                    subst hEq; exact ⟨hFound, by decide, fun args hV _ => h8.1 args hV⟩
-                  | succ _ => cases hFound
+                | succ _ => cases hFound
 
 end Proof

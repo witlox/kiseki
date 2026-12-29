@@ -2,15 +2,11 @@
   Phase 24 step 2: kernel ⇒ lemma bridge for the Anneal unit
   `inplace_tenant_policy_kernel` (`crates/kiseki-control/src/tenant_policy_kernel.rs`).
 
-  The unit claims six safety lemmas. Outcomes:
+  The unit claims four safety lemmas. Outcomes:
   - `I-K9`: **bridged, conditional** (`bridge_I_K9`). The kernel's
     effective staleness is `min(view_pref, 2000)` under HIPAA and
     `view_pref` otherwise, so it is at most `min(pref, compFloor)` whenever
     data with a compliance floor is HIPAA data and the floor is 2000 ms.
-  - `I-C2`, `I-C2b`: **bridged, conditional** (`bridge_I_C2`,
-    `bridge_I_C2b`). The chunk-GC predicate admits a drop only at refcount
-    0 with no hold, given a refcount that is positive while any current
-    state or intent references the chunk.
   - `I-T1`: **bridged, conditional** (`bridge_I_T1`). If every plaintext
     in tenant `u`'s cache was admitted by the same-tenant check against
     `u`, under an injective encoding of tenant ids, no other tenant's
@@ -53,11 +49,6 @@ def SatisfiesIK9Staleness (viewPref : Nat) (hasHipaa : Bool) (eff : Nat) : Prop 
 def SatisfiesIK15CacheTtl (secs : Nat) (ok : Bool) : Prop :=
   ok = true ↔ (5 ≤ secs ∧ secs ≤ 300)
 
--- kernel-bridge-sync: inplace_tenant_policy_kernel SatisfiesIC2bChunkGc
-def SatisfiesIC2bChunkGc (refcount : Nat) (isHeld ok : Bool) : Prop :=
-  (isHeld = true → ok = false) ∧
-  (ok = true ↔ (refcount = 0 ∧ isHeld = false))
-
 /-! ## `I-K9` -/
 
 /-- **Bridge to `I_K9`.** Hypothesis: every read's applied bound is the
@@ -74,33 +65,6 @@ theorem bridge_I_K9 (E : Exec)
   cases hc : r.compFloor with
   | none => exact hk.1
   | some f => exact Nat.le_min.mpr ⟨hk.1, Nat.le_trans (hk.2.1 (hf f hc).1).1 (hf f hc).2⟩
-
-/-! ## `I-C2`, `I-C2b` -/
-
-/-- How GC calls the kernel: a durable chunk is dropped only after the
-    kernel admitted it with production's refcount and hold flag, where the
-    refcount is positive while any current state or pending intent
-    references the chunk, and the flag is set while the chunk is held. -/
-def GcByKernel (E : Exec) : Prop :=
-  ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
-    ∃ rc held ok, SatisfiesIC2bChunkGc rc held ok ∧ ok = true ∧
-      (((E.sys t).refsCurrent c ∨ (E.sys t).refsIntent c) → 0 < rc) ∧
-      (c ∈ (E.sys t).holds → held = true)
-
-theorem bridge_I_C2 (E : Exec) (h : GcByKernel E) : I_C2 E := by
-  intro t c hd hd'
-  obtain ⟨rc, held, ok, hk, hok, hrc, _⟩ := h t c hd hd'
-  have h0 : rc = 0 := ((hk.2.mp hok).1)
-  refine ⟨fun hr => ?_, fun hi => ?_⟩
-  · have := hrc (Or.inl hr); rw [h0] at this; exact Nat.lt_irrefl 0 this
-  · have := hrc (Or.inr hi); rw [h0] at this; exact Nat.lt_irrefl 0 this
-
-theorem bridge_I_C2b (E : Exec) (h : GcByKernel E) : I_C2b E := by
-  intro t c hd hd' hmem
-  obtain ⟨rc, held, ok, hk, hok, _, hh⟩ := h t c hd hd'
-  have := (hk.2.mp hok).2
-  rw [hh hmem] at this
-  cases this
 
 /-! ## `I-T1` -/
 
@@ -198,19 +162,5 @@ theorem witness_staleness :
       cases h
     · intro _
       rfl
-
-/-- An unreferenced, unheld chunk is admitted; a held one is not. -/
-theorem witness_gc :
-    SatisfiesIC2bChunkGc 0 false true ∧ SatisfiesIC2bChunkGc 0 true false := by
-  constructor
-  · refine ⟨?_, ⟨fun _ => ⟨rfl, rfl⟩, fun _ => rfl⟩⟩
-    intro h
-    cases h
-  · refine ⟨fun _ => rfl, ?_⟩
-    constructor
-    · intro h
-      cases h
-    · intro h
-      cases h.2
 
 end Kiseki.Theorem.BridgeTenantPolicyKernel

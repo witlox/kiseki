@@ -1,7 +1,7 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-control/src/tenant_policy_kernel.rs` (9/9 bodies, `I-T1`, `I-T2`,
-  `I-T4`, `I-Auth4`, `I-K5`, `I-K9`, `I-K14`, `I-K15`, `I-C2`, `I-C2b`, `I-CS2`):
+  for `crates/kiseki-control/src/tenant_policy_kernel.rs` (8/8 bodies, `I-T1`, `I-T2`,
+  `I-T4`, `I-Auth4`, `I-K5`, `I-K9`, `I-K14`, `I-K15`, `I-CS2`):
   1. `is_same_tenant_u128` (`I-T1`): exact 128-bit `OrgId` equality gate.
   2. `access_request_transition_valid` (`I-T4`, `I-Auth4`): 4-state IAM request
      automaton with terminal `Denied (2)` and `Expired (3)`.
@@ -12,7 +12,6 @@
   6. `effective_staleness_ms` (`I-K9`, `I-CS2`): `min(view_pref, compliance_floor)`.
   7. `compression_allowed` (`I-K14`): HIPAA compression prohibition.
   8. `cache_ttl_valid_secs` (`I-K15`): `[5, 300]` second crypto-shred TTL window.
-  9. `can_gc_chunk_with_hold` (`I-C2`, `I-C2b`, `I-K5`): `refcount = 0 ∧ ¬isHeld`.
 -/
 module
 prelude
@@ -33,7 +32,6 @@ def idQuotaOp : String := "rust-path-v1::quota_op_admitted"
 def idEffStaleness : String := "rust-path-v1::effective_staleness_ms"
 def idCompression : String := "rust-path-v1::compression_allowed"
 def idCacheTtl : String := "rust-path-v1::cache_ttl_valid_secs"
-def idCanGcHold : String := "rust-path-v1::can_gc_chunk_with_hold"
 
 def SatisfiesIT1SameTenant (aHi aLo tHi tLo : Nat) (same : Bool) : Prop :=
   same = true ↔ (aHi = tHi ∧ aLo = tLo)
@@ -66,10 +64,6 @@ def SatisfiesIK14Compression (hasHipaa ok : Bool) : Prop :=
 def SatisfiesIK15CacheTtl (secs : Nat) (ok : Bool) : Prop :=
   ok = true ↔ (5 ≤ secs ∧ secs ≤ 300)
 
-def SatisfiesIC2bChunkGc (refcount : Nat) (isHeld ok : Bool) : Prop :=
-  (isHeld = true → ok = false) ∧
-  (ok = true ↔ (refcount = 0 ∧ isHeld = false))
-
 /-- Transitivity of `I-T2` quota hierarchy narrowing (`Org >= Project >= Workload`). -/
 theorem quota_hierarchy_transitive
     {oC oI oM pC pI pM wC wI wM : Nat}
@@ -80,7 +74,7 @@ theorem quota_hierarchy_transitive
   have ⟨h4, h5, h6⟩ := hPW.mp rfl
   exact ⟨fun _ => ⟨Nat.le_trans h4 h1, Nat.le_trans h5 h2, Nat.le_trans h6 h3⟩, fun _ => rfl⟩
 
-/-- Non-vacuity witnesses across all 9 tenant/IAM/quota/compliance invariants. -/
+/-- Non-vacuity witnesses across all 8 tenant/IAM/quota/compliance invariants. -/
 theorem tenant_policy_kernel_nonvacuous :
     SatisfiesIT1SameTenant 0 42 0 42 true ∧
     SatisfiesIT1SameTenant 0 42 0 43 false ∧
@@ -95,15 +89,13 @@ theorem tenant_policy_kernel_nonvacuous :
     SatisfiesIK9Staleness 5000 true 2000 ∧
     SatisfiesIK14Compression true false ∧
     SatisfiesIK15CacheTtl 60 true ∧
-    SatisfiesIK15CacheTtl 4 false ∧
-    SatisfiesIC2bChunkGc 0 true false ∧
-    SatisfiesIC2bChunkGc 0 false true := by
+    SatisfiesIK15CacheTtl 4 false := by
   dsimp only [SatisfiesIT1SameTenant, SatisfiesIT4Transition, SatisfiesIT4GrantActive,
     SatisfiesIT2QuotaHierarchy, SatisfiesIT2QuotaOp, SatisfiesIK9Staleness,
-    SatisfiesIK14Compression, SatisfiesIK15CacheTtl, SatisfiesIC2bChunkGc, Nat.min]
+    SatisfiesIK14Compression, SatisfiesIK15CacheTtl, Nat.min]
   refine ⟨by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide,
-          by decide, by decide, by decide, by decide, by decide, by decide⟩
+          by decide, by decide, by decide, by decide⟩
 
 noncomputable def SameTenantContract (p : Program) : Prop :=
   ∃ (defId : DefId) (body : Body),
@@ -246,23 +238,6 @@ noncomputable def CacheTtlContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
       | _ => False
 
-noncomputable def CanGcHoldContract (p : Program) : Prop :=
-  ∃ (defId : DefId) (body : Body),
-    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
-    body.identity = idCanGcHold ∧
-    ∀ (args : List Val),
-      ValidEntryArgs body args →
-      match args with
-      | [.scalar sRef, .bool isHeld] =>
-        let q : Query := { args := args }
-        let ep := entryProgForBody p defId
-        WellFormed ep q ∧ (¬ Diverges ep q) ∧
-        ∃ ok : Bool,
-          SatisfiesIC2bChunkGc sRef.bits.toNat isHeld ok ∧
-          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
-          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
-      | _ => False
-
 noncomputable def property (p : Program) : Prop :=
   SameTenantContract p ∧
   AccessTransitionContract p ∧
@@ -271,8 +246,7 @@ noncomputable def property (p : Program) : Prop :=
   QuotaOpContract p ∧
   EffectiveStalenessContract p ∧
   CompressionAllowedContract p ∧
-  CacheTtlContract p ∧
-  CanGcHoldContract p
+  CacheTtlContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

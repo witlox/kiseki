@@ -154,172 +154,26 @@ private theorem symScalar_sub_uint {env : SymEnv} {l r : SymScalar}
     rw [e1.trans e2, Nat.add_mod_right, Nat.mod_eq_of_lt hSubLt]
   rw [hModEq]
 
-/-! ## 1. `epoch_admissible_in_window` (`body_0`) -/
-
-private noncomputable def fourU64Args : List SymVal :=
-  [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false),
-   .scalar (.var 2 .i64 false), .scalar (.var 3 .i64 false)]
-
-private noncomputable def treeEpochWindow : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 0) [] 64
-      (symProgEntry 0 Captured.body_0 fourU64Args) with
-  | some t => t
-  | none => .ret (.conc .unit) []
-
-private theorem epoch_window_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_0 args →
-      WellFormed (entryProgForBody Captured.program 0) { args := args }) ∧
-    Spec.EpochWindowContract Captured.program := by
-  have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_0 args →
-      match args with
-      | [.scalar sEp, .scalar sCurr, .scalar sMin, .scalar sShred] =>
-        let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 0
-        WellFormed ep q ∧ (¬ Diverges ep q) ∧
-        ∃ ok : Bool,
-          Spec.SatisfiesIK6EpochWindow
-            sEp.bits.toNat sCurr.bits.toNat sMin.bits.toNat sShred.bits.toNat ok ∧
-          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
-          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
-      | _ => False := by
-    intro args hMatch
-    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
-    let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-    let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
-    let ⟨v3, r3, hr3, hc3, hm3⟩ := checkArgsMatch_cons_iff.mp hm2
-    have hr4 : r3 = [] := checkArgsMatch_nil_iff.mp hm3
-    let ⟨b0, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
-    let ⟨b1, hv1, hTr1⟩ := checkVal_int_iff.mp hc1
-    let ⟨b2, hv2, hTr2⟩ := checkVal_int_iff.mp hc2
-    let ⟨b3, hv3, hTr3⟩ := checkVal_int_iff.mp hc3
-    have hArgsEq : args = [
-        .scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩,
-        .scalar ⟨.i64, false, b2⟩, .scalar ⟨.i64, false, b3⟩] := by
-      rw [hr0, hr1, hr2, hr3, hr4, hv0, hv1, hv2, hv3]
-    rw [hArgsEq] at hMatch ⊢
-    dsimp only
-    have hM0 := toNat_lt_modulus_of_trunc hTr0
-    have hM1 := toNat_lt_modulus_of_trunc hTr1
-    have hM2 := toNat_lt_modulus_of_trunc hTr2
-    have hM3 := toNat_lt_modulus_of_trunc hTr3
-    let env : SymEnv := fun n =>
-      match n with
-      | 0 => .scalar ⟨.i64, false, b0⟩
-      | 1 => .scalar ⟨.i64, false, b1⟩
-      | 2 => .scalar ⟨.i64, false, b2⟩
-      | _ => .scalar ⟨.i64, false, b3⟩
-    have hEv0 := symScalar_var_eval env 0 .i64 b0 rfl hTr0
-    have hEv1 := symScalar_var_eval env 1 .i64 b1 rfl hTr1
-    have hEv2 := symScalar_var_eval env 2 .i64 b2 rfl hTr2
-    have hEv3 := symScalar_var_eval env 3 .i64 b3 rfl hTr3
-    have hMap : fourU64Args.map (SymVal.eval env) = [
-        .scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩,
-        .scalar ⟨.i64, false, b2⟩, .scalar ⟨.i64, false, b3⟩] := by
-      dsimp only [fourU64Args, List.map]
-      rw [symVal_var_eval env 0 .i64 b0 rfl hTr0,
-          symVal_var_eval env 1 .i64 b1 rfl hTr1,
-          symVal_var_eval env 2 .i64 b2 rfl hTr2,
-          symVal_var_eval env 3 .i64 b3 rfl hTr3]
-    have hVE : ValidEntryArgs Captured.body_0 (fourU64Args.map (SymVal.eval env)) := by
-      rw [hMap]; exact hMatch
-    let ok : Bool :=
-      decide (0 < b0.toNat) && decide (b0.toNat ≤ b1.toNat) &&
-      decide (b2.toNat ≤ b0.toNat) && decide (b3.toNat ≤ b0.toNat)
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 0) env
-        (fun v => v = .bool ok) treeEpochWindow := by
-      dsimp only [treeEpochWindow, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
-      have hL0 : (BitVec.ofNat 128 0).toNat < intWidthModulus .i64 := by decide
-      have hBv0 : (BitVec.ofNat 128 0).toNat = 0 := rfl
-      have hTr0 : truncateBitsComp .i64 (BitVec.ofNat 128 0) = BitVec.ofNat 128 0 := rfl
-      refine ⟨fun hF1 => ?_, fun hT1 => ?_⟩
-      · have hGt := symBool_cmp_gt_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hL0) hM0 hL0
-        rw [hTr0, hGt, hBv0] at hF1
-        refine ⟨rfl, ?_⟩
-        dsimp only [SymVal.eval, SymBool.eval, ok]
-        rw [hF1]; rfl
-      · have hGt := symBool_cmp_gt_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hL0) hM0 hL0
-        rw [hTr0, hGt, hBv0] at hT1
-        refine ⟨fun hF2 => ?_, fun hT2 => ?_⟩
-        · rw [symBool_cmp_le_uint hEv0 hEv1 hM0 hM1] at hF2
-          refine ⟨rfl, ?_⟩
-          dsimp only [SymVal.eval, SymBool.eval, ok]
-          rw [hT1, hF2]; rfl
-        · rw [symBool_cmp_le_uint hEv0 hEv1 hM0 hM1] at hT2
-          refine ⟨fun hF3 => ?_, fun hT3 => ?_⟩
-          · rw [symBool_cmp_ge_uint hEv0 hEv2 hM0 hM2] at hF3
-            refine ⟨rfl, ?_⟩
-            dsimp only [SymVal.eval, SymBool.eval, ok]
-            rw [hT1, hT2, hF3]; rfl
-          · rw [symBool_cmp_ge_uint hEv0 hEv2 hM0 hM2] at hT3
-            refine ⟨rfl, ?_⟩
-            dsimp only [SymVal.eval, ok]
-            rw [hT1, hT2, hT3, symBool_cmp_ge_uint hEv0 hEv3 hM0 hM3]; rfl
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 0)
-      (cuts := []) (fuel := 64) rfl rfl env hVE (t := treeEpochWindow) rfl hHolds
-    dsimp only at hRes
-    rw [hMap] at hRes
-    have hSat : Spec.SatisfiesIK6EpochWindow b0.toNat b1.toNat b2.toNat b3.toNat ok := by
-      dsimp only [Spec.SatisfiesIK6EpochWindow, ok]
-      refine ⟨fun hLt => ?_, ?_⟩
-      · have hF4 : decide (b3.toNat ≤ b0.toNat) = false :=
-          decide_eq_false (Nat.not_le_of_gt hLt)
-        rw [hF4, Bool.and_false]
-      · cases h1 : decide (0 < b0.toNat) with
-        | false =>
-          exact ⟨fun h => (by cases h), fun h => False.elim ((of_decide_eq_false h1) h.1)⟩
-        | true =>
-          cases h2 : decide (b0.toNat ≤ b1.toNat) with
-          | false =>
-            exact ⟨fun h => (by cases h), fun h => False.elim ((of_decide_eq_false h2) h.2.1)⟩
-          | true =>
-            cases h3 : decide (b2.toNat ≤ b0.toNat) with
-            | false =>
-              exact ⟨fun h => (by cases h), fun h => False.elim ((of_decide_eq_false h3) h.2.2.1)⟩
-            | true =>
-              exact ⟨fun h4 => ⟨of_decide_eq_true h1, of_decide_eq_true h2,
-                                of_decide_eq_true h3, of_decide_eq_true h4⟩,
-                     fun h => decide_eq_true h.2.2.2⟩
-    exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨0, Captured.body_0, rfl, by decide, hCore⟩⟩
-  intro args hV
-  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
-  let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-  let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
-  let ⟨v3, r3, hr3, hc3, hm3⟩ := checkArgsMatch_cons_iff.mp hm2
-  have hr4 : r3 = [] := checkArgsMatch_nil_iff.mp hm3
-  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
-  let ⟨b1, hv1, _⟩ := checkVal_int_iff.mp hc1
-  let ⟨b2, hv2, _⟩ := checkVal_int_iff.mp hc2
-  let ⟨b3, hv3, _⟩ := checkVal_int_iff.mp hc3
-  have hEq : args = [
-      .scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩,
-      .scalar ⟨.i64, false, b2⟩, .scalar ⟨.i64, false, b3⟩] := by
-    rw [hr0, hr1, hr2, hr3, hr4, hv0, hv1, hv2, hv3]
-  have hC := hCore args hV
-  rw [hEq] at hC ⊢
-  exact hC.1
-
-/-! ## 2. `next_rotated_epoch` (`body_1`) -/
+/-! ## 2. `next_rotated_epoch` (`body_0`) -/
 
 private noncomputable def oneU64Args : List SymVal := [.scalar (.var 0 .i64 false)]
 
 private noncomputable def treeNextEpoch : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 1) [] 48
-      (symProgEntry 1 Captured.body_1 oneU64Args) with
+  match symProgExecTree (entryProgForBody Captured.program 0) [] 48
+      (symProgEntry 0 Captured.body_0 oneU64Args) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private theorem next_epoch_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_1 args →
-      WellFormed (entryProgForBody Captured.program 1) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_0 args →
+      WellFormed (entryProgForBody Captured.program 0) { args := args }) ∧
     Spec.NextEpochContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_1 args →
+      ValidEntryArgs Captured.body_0 args →
       match args with
       | [.scalar sCurr] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 1
+        let ep := entryProgForBody Captured.program 0
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ sNext : ScalarVal,
           sNext.width = .i64 ∧ sNext.signed = false ∧ sNext.wf = true ∧
@@ -340,7 +194,7 @@ private theorem next_epoch_proof :
     have hMap : oneU64Args.map (SymVal.eval env) = [.scalar ⟨.i64, false, b0⟩] := by
       dsimp only [oneU64Args, List.map]
       rw [symVal_var_eval env 0 .i64 b0 rfl hTr0]
-    have hVE : ValidEntryArgs Captured.body_1 (oneU64Args.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_0 (oneU64Args.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let outNat : Nat := if decide (b0.toNat < Spec.u64Max) then b0.toNat + 1 else Spec.u64Max
     let sNext : ScalarVal := ⟨.i64, false, BitVec.ofNat 128 outNat⟩
@@ -360,7 +214,7 @@ private theorem next_epoch_proof :
       have hBLt : (BitVec.ofNat 128 outNat).toNat < intWidthModulus .i64 := by
         rw [hOutToNat]; exact hOutLtM
       exact beq_iff_eq.mpr (truncateBits_of_toNat_lt hBLt)
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 1) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 0) env
         (fun v => v = .scalar sNext) treeNextEpoch := by
       dsimp only [treeNextEpoch, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       have hLMax : (BitVec.ofNat 128 18446744073709551615).toNat < intWidthModulus .i64 := by decide
@@ -388,7 +242,7 @@ private theorem next_epoch_proof :
         refine ⟨rfl, ?_⟩
         dsimp only [SymVal.eval, sNext, outNat]
         rw [hTr1, hAdd, ite_prop_true hTLt]
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 1)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 0)
       (cuts := []) (fuel := 48) rfl rfl env hVE (t := treeNextEpoch) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
@@ -400,7 +254,7 @@ private theorem next_epoch_proof :
         exact ⟨rfl, Nat.lt_succ_self _⟩
       · rw [hEq, ite_prop_false (by decide)]
     exact ⟨hRes.1, hRes.2.2.1, sNext, rfl, rfl, hOutWf, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨1, Captured.body_1, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨0, Captured.body_0, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
@@ -410,34 +264,34 @@ private theorem next_epoch_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## 3. `rewrap_ready_for_atomic_switch` (`body_2`) & `rewrap_progress_is_done` (`body_3`) -/
+/-! ## 3. `rewrap_ready_for_atomic_switch` (`body_1`) & `rewrap_progress_is_done` (`body_2`) -/
 
 private noncomputable def rewrapArgs : List SymVal :=
   [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false),
    .scalar (.var 2 .i64 false), .bool (.var 3)]
 
 private noncomputable def treeRewrapSwitch : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 1) [] 64
+      (symProgEntry 1 Captured.body_1 rewrapArgs) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private noncomputable def treeRewrapDone : SymPathTree :=
   match symProgExecTree (entryProgForBody Captured.program 2) [] 64
       (symProgEntry 2 Captured.body_2 rewrapArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
-private noncomputable def treeRewrapDone : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 3) [] 64
-      (symProgEntry 3 Captured.body_3 rewrapArgs) with
-  | some t => t
-  | none => .ret (.conc .unit) []
-
 private theorem rewrap_switch_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_2 args →
-      WellFormed (entryProgForBody Captured.program 2) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_1 args →
+      WellFormed (entryProgForBody Captured.program 1) { args := args }) ∧
     Spec.RewrapSwitchContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_2 args →
+      ValidEntryArgs Captured.body_1 args →
       match args with
       | [.scalar sComp, .scalar sFail, .scalar sTot, .bool canc] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 2
+        let ep := entryProgForBody Captured.program 1
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ ok : Bool,
           Spec.SatisfiesIK20AtomicSwitch
@@ -482,10 +336,10 @@ private theorem rewrap_switch_proof :
           symVal_var_eval env 1 .i64 b1 rfl hTr1,
           symVal_var_eval env 2 .i64 b2 rfl hTr2,
           symVal_bool_var_eval env 3 canc rfl]
-    have hVE : ValidEntryArgs Captured.body_2 (rewrapArgs.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_1 (rewrapArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let ok : Bool := (!canc) && decide (b1.toNat = 0) && decide (b2.toNat ≤ b0.toNat)
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 2) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 1) env
         (fun v => v = .bool ok) treeRewrapSwitch := by
       dsimp only [treeRewrapSwitch, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       have hL0 : (BitVec.ofNat 128 0).toNat < intWidthModulus .i64 := by decide
@@ -508,7 +362,7 @@ private theorem rewrap_switch_proof :
         refine ⟨rfl, ?_⟩
         dsimp only [SymVal.eval, SymBool.eval, ok]
         rw [hTC]; rfl
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 2)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 1)
       (cuts := []) (fuel := 64) rfl rfl env hVE (t := treeRewrapSwitch) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
@@ -524,7 +378,7 @@ private theorem rewrap_switch_proof :
           exact ⟨fun h2 => ⟨rfl, of_decide_eq_true h1, of_decide_eq_true h2⟩,
                  fun h => decide_eq_true h.2.2⟩
     exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨2, Captured.body_2, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨1, Captured.body_1, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -544,15 +398,15 @@ private theorem rewrap_switch_proof :
   exact hC.1
 
 private theorem rewrap_done_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_3 args →
-      WellFormed (entryProgForBody Captured.program 3) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_2 args →
+      WellFormed (entryProgForBody Captured.program 2) { args := args }) ∧
     Spec.RewrapDoneContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_3 args →
+      ValidEntryArgs Captured.body_2 args →
       match args with
       | [.scalar sComp, .scalar sFail, .scalar sTot, .bool canc] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 3
+        let ep := entryProgForBody Captured.program 2
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ done : Bool,
           Spec.SatisfiesIK6RewrapDone
@@ -597,13 +451,13 @@ private theorem rewrap_done_proof :
           symVal_var_eval env 1 .i64 b1 rfl hTr1,
           symVal_var_eval env 2 .i64 b2 rfl hTr2,
           symVal_bool_var_eval env 3 canc rfl]
-    have hVE : ValidEntryArgs Captured.body_3 (rewrapArgs.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_2 (rewrapArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let done : Bool :=
       if canc then true
       else if decide (b2.toNat ≤ b0.toNat) then true
       else decide (b2.toNat - b0.toNat ≤ b1.toNat)
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 3) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 2) env
         (fun v => v = .bool done) treeRewrapDone := by
       dsimp only [treeRewrapDone, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       refine ⟨fun hFC => ?_, fun hTC => ?_⟩
@@ -634,7 +488,7 @@ private theorem rewrap_done_proof :
         refine ⟨rfl, ?_⟩
         dsimp only [SymVal.eval, SymBool.eval, done]
         rw [ite_prop_true hTC]
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 3)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 2)
       (cuts := []) (fuel := 64) rfl rfl env hVE (t := treeRewrapDone) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
@@ -667,7 +521,7 @@ private theorem rewrap_done_proof :
               rw [Nat.add_sub_cancel_left] at hSub
               exact hSub
     exact ⟨hRes.1, hRes.2.2.1, done, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨3, Captured.body_3, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨2, Captured.body_2, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -686,27 +540,27 @@ private theorem rewrap_done_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## 4. `can_shred_with_compliance` (`body_4`) -/
+/-! ## 4. `can_shred_with_compliance` (`body_3`) -/
 
 private noncomputable def threeBoolArgs : List SymVal :=
   [.bool (.var 0), .bool (.var 1), .bool (.var 2)]
 
 private noncomputable def treeCanShred : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 4) [] 48
-      (symProgEntry 4 Captured.body_4 threeBoolArgs) with
+  match symProgExecTree (entryProgForBody Captured.program 3) [] 48
+      (symProgEntry 3 Captured.body_3 threeBoolArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private theorem can_shred_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_4 args →
-      WellFormed (entryProgForBody Captured.program 4) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_3 args →
+      WellFormed (entryProgForBody Captured.program 3) { args := args }) ∧
     Spec.CanShredContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_4 args →
+      ValidEntryArgs Captured.body_3 args →
       match args with
       | [.bool retention, .bool holdActive, .bool override] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 4
+        let ep := entryProgForBody Captured.program 3
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ ok : Bool,
           Spec.SatisfiesIK5ShredCompliance retention holdActive override ok ∧
@@ -736,10 +590,10 @@ private theorem can_shred_proof :
     have hMap : threeBoolArgs.map (SymVal.eval env) = [.bool b0, .bool b1, .bool b2] := by
       dsimp only [threeBoolArgs, List.map]
       rw [symVal_bool_var_eval env 0 b0 rfl, symVal_bool_var_eval env 1 b1 rfl, e2v]
-    have hVE : ValidEntryArgs Captured.body_4 (threeBoolArgs.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_3 (threeBoolArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let ok : Bool := (!b0) || b1 || b2
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 4) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 3) env
         (fun v => v = .bool ok) treeCanShred := by
       dsimp only [treeCanShred, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       refine ⟨fun hF0 => ?_, fun hT0 => ?_⟩
@@ -754,7 +608,7 @@ private theorem can_shred_proof :
         · rw [e1] at hT1
           refine ⟨rfl, ?_⟩
           dsimp only [SymVal.eval, SymBool.eval, ok]; rw [hT0, hT1]; rfl
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 4)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 3)
       (cuts := []) (fuel := 48) rfl rfl env hVE (t := treeCanShred) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
@@ -762,7 +616,7 @@ private theorem can_shred_proof :
       dsimp only [Spec.SatisfiesIK5ShredCompliance, ok]
       cases b0 <;> cases b1 <;> cases b2 <;> decide
     exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨4, Captured.body_4, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨3, Captured.body_3, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -777,26 +631,26 @@ private theorem can_shred_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## 5. `dedup_mode_admissible` (`body_5`) -/
+/-! ## 5. `dedup_mode_admissible` (`body_4`) -/
 
 private noncomputable def dedupArgs : List SymVal := [.scalar (.var 0 .i8 false), .bool (.var 1)]
 
 private noncomputable def treeDedup : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 5) [] 48
-      (symProgEntry 5 Captured.body_5 dedupArgs) with
+  match symProgExecTree (entryProgForBody Captured.program 4) [] 48
+      (symProgEntry 4 Captured.body_4 dedupArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private theorem dedup_mode_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_5 args →
-      WellFormed (entryProgForBody Captured.program 5) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_4 args →
+      WellFormed (entryProgForBody Captured.program 4) { args := args }) ∧
     Spec.DedupModeContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_5 args →
+      ValidEntryArgs Captured.body_4 args →
       match args with
       | [.scalar sPol, .bool hasKey] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 5
+        let ep := entryProgForBody Captured.program 4
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ ok : Bool,
           Spec.SatisfiesIK10DedupMode sPol.bits.toNat hasKey ok ∧
@@ -820,13 +674,13 @@ private theorem dedup_mode_proof :
     have hMap : dedupArgs.map (SymVal.eval env) = [.scalar ⟨.i8, false, b0⟩, .bool hasKey] := by
       dsimp only [dedupArgs, List.map]
       rw [symVal_var_eval env 0 .i8 b0 rfl hTr0, e1]
-    have hVE : ValidEntryArgs Captured.body_5 (dedupArgs.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_4 (dedupArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let ok : Bool :=
       if decide (b0.toNat = 0) then true
       else if decide (b0.toNat = 1) then hasKey
       else false
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 5) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 4) env
         (fun v => v = .bool ok) treeDedup := by
       dsimp only [treeDedup, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       have hL0 : (BitVec.ofNat 128 0).toNat < intWidthModulus .i8 := by decide
@@ -856,7 +710,7 @@ private theorem dedup_mode_proof :
         refine ⟨rfl, ?_⟩
         dsimp only [SymVal.eval, SymBool.eval, ok]
         rw [ite_prop_true hT0]
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 5)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 4)
       (cuts := []) (fuel := 48) rfl rfl env hVE (t := treeDedup) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
@@ -886,7 +740,7 @@ private theorem dedup_mode_proof :
           | inl hp0 => exact False.elim (hn0 hp0)
           | inr hr => exact False.elim (hn1 hr.1)
     exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨5, Captured.body_5, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨4, Captured.body_4, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -898,28 +752,28 @@ private theorem dedup_mode_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## 6. `circuit_breaker_allows_request` (`body_6`) -/
+/-! ## 6. `circuit_breaker_allows_request` (`body_5`) -/
 
 private noncomputable def circuitArgs : List SymVal :=
   [.scalar (.var 0 .i8 false), .scalar (.var 1 .i64 false),
    .scalar (.var 2 .i64 false), .scalar (.var 3 .i64 false)]
 
 private noncomputable def treeCircuit : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 6) [] 80
-      (symProgEntry 6 Captured.body_6 circuitArgs) with
+  match symProgExecTree (entryProgForBody Captured.program 5) [] 80
+      (symProgEntry 5 Captured.body_5 circuitArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private theorem circuit_allow_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_6 args →
-      WellFormed (entryProgForBody Captured.program 6) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_5 args →
+      WellFormed (entryProgForBody Captured.program 5) { args := args }) ∧
     Spec.CircuitAllowContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_6 args →
+      ValidEntryArgs Captured.body_5 args →
       match args with
       | [.scalar sSt, .scalar sNow, .scalar sLast, .scalar sProbe] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 6
+        let ep := entryProgForBody Captured.program 5
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ ok : Bool,
           Spec.SatisfiesIK16CircuitAllow
@@ -965,14 +819,14 @@ private theorem circuit_allow_proof :
           symVal_var_eval env 1 .i64 b1 rfl hTr1,
           symVal_var_eval env 2 .i64 b2 rfl hTr2,
           symVal_var_eval env 3 .i64 b3 rfl hTr3]
-    have hVE : ValidEntryArgs Captured.body_6 (circuitArgs.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_5 (circuitArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let ok : Bool :=
       if decide (b0.toNat = 0) then true
       else if decide (b0.toNat = 1) then
         (if decide (b2.toNat ≤ b1.toNat) then decide (b3.toNat ≤ b1.toNat - b2.toNat) else false)
       else false
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 6) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 5) env
         (fun v => v = .bool ok) treeCircuit := by
       dsimp only [treeCircuit, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       have hL0 : (BitVec.ofNat 128 0).toNat < intWidthModulus .i8 := by decide
@@ -1020,7 +874,7 @@ private theorem circuit_allow_proof :
         refine ⟨rfl, ?_⟩
         dsimp only [SymVal.eval, SymBool.eval, ok]
         rw [ite_prop_true hT0]
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 6)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 5)
       (cuts := []) (fuel := 80) rfl rfl env hVE (t := treeCircuit) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
@@ -1070,7 +924,7 @@ private theorem circuit_allow_proof :
                 rw [Nat.add_sub_cancel_left] at hSub
                 exact hSub
     exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨6, Captured.body_6, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨5, Captured.body_5, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -1089,26 +943,26 @@ private theorem circuit_allow_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## 8. `chunk_id_keyed` (`body_7`) -/
+/-! ## 8. `chunk_id_keyed` (`body_6`) -/
 
 private noncomputable def keyedArgs : List SymVal := [.scalar (.var 0 .i8 false)]
 
 private noncomputable def treeKeyed : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 7) [] 32
-      (symProgEntry 7 Captured.body_7 keyedArgs) with
+  match symProgExecTree (entryProgForBody Captured.program 6) [] 32
+      (symProgEntry 6 Captured.body_6 keyedArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private theorem chunk_id_keyed_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_7 args →
-      WellFormed (entryProgForBody Captured.program 7) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_6 args →
+      WellFormed (entryProgForBody Captured.program 6) { args := args }) ∧
     Spec.ChunkIdKeyedContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_7 args →
+      ValidEntryArgs Captured.body_6 args →
       match args with
       | [.scalar sPol] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 7
+        let ep := entryProgForBody Captured.program 6
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ keyed : Bool,
           Spec.SatisfiesIK10ChunkIdKeyed sPol.bits.toNat keyed ∧
@@ -1128,10 +982,10 @@ private theorem chunk_id_keyed_proof :
     have hMap : keyedArgs.map (SymVal.eval env) = [.scalar ⟨.i8, false, b0⟩] := by
       dsimp only [keyedArgs, List.map]
       rw [symVal_var_eval env 0 .i8 b0 rfl hTr0]
-    have hVE : ValidEntryArgs Captured.body_7 (keyedArgs.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_6 (keyedArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let keyed : Bool := decide (b0.toNat = 1)
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 7) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 6) env
         (fun v => v = .bool keyed) treeKeyed := by
       dsimp only [treeKeyed, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       have hL1 : (BitVec.ofNat 128 1).toNat < intWidthModulus .i8 := by decide
@@ -1141,7 +995,7 @@ private theorem chunk_id_keyed_proof :
       refine ⟨rfl, ?_⟩
       dsimp only [SymVal.eval]
       rw [hTr1_8, hEq1, hBv1]
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 7)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 6)
       (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeKeyed) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
@@ -1149,7 +1003,7 @@ private theorem chunk_id_keyed_proof :
       dsimp only [Spec.SatisfiesIK10ChunkIdKeyed, keyed]
       exact ⟨of_decide_eq_true, decide_eq_true⟩
     exact ⟨hRes.1, hRes.2.2.1, keyed, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨7, Captured.body_7, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨6, Captured.body_6, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
@@ -1159,27 +1013,27 @@ private theorem chunk_id_keyed_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## 9. `master_epoch_kept` (`body_8`) -/
+/-! ## 9. `master_epoch_kept` (`body_7`) -/
 
 private noncomputable def keptArgs : List SymVal :=
   [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false), .bool (.var 2)]
 
 private noncomputable def treeKept : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 8) [] 32
-      (symProgEntry 8 Captured.body_8 keptArgs) with
+  match symProgExecTree (entryProgForBody Captured.program 7) [] 32
+      (symProgEntry 7 Captured.body_7 keptArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private theorem epoch_kept_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_8 args →
-      WellFormed (entryProgForBody Captured.program 8) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_7 args →
+      WellFormed (entryProgForBody Captured.program 7) { args := args }) ∧
     Spec.EpochKeptContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_8 args →
+      ValidEntryArgs Captured.body_7 args →
       match args with
       | [.scalar sE, .scalar sC, .bool retained] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 8
+        let ep := entryProgForBody Captured.program 7
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ kept : Bool,
           Spec.SatisfiesIK6EpochKept sE.bits.toNat sC.bits.toNat retained kept ∧
@@ -1212,11 +1066,11 @@ private theorem epoch_kept_proof :
         [.scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩, .bool rt] := by
       dsimp only [keptArgs, List.map]
       rw [symVal_var_eval env 0 .i64 b0 rfl hTr0, symVal_var_eval env 1 .i64 b1 rfl hTr1, e2]
-    have hVE : ValidEntryArgs Captured.body_8 (keptArgs.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_7 (keptArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let kept : Bool := decide (b0.toNat = b1.toNat) || rt
     have hEq := symBool_cmp_eq_uint hEv0 hEv1 hM0 hM1
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 8) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 7) env
         (fun v => v = .bool kept) treeKept := by
       dsimp only [treeKept, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       refine ⟨fun hF => ⟨rfl, ?_⟩, fun hT => ⟨rfl, ?_⟩⟩
@@ -1224,7 +1078,7 @@ private theorem epoch_kept_proof :
         rw [e2]; dsimp only [kept]; rw [hF]; rfl
       · rw [hEq] at hT
         dsimp only [SymVal.eval, SymBool.eval, kept]; rw [hT]; rfl
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 8)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 7)
       (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeKept) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
@@ -1243,7 +1097,7 @@ private theorem epoch_kept_proof :
           | inl he => exact absurd he hn
           | inr hr => cases hr
     exact ⟨hRes.1, hRes.2.2.1, kept, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨8, Captured.body_8, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨7, Captured.body_7, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -1258,10 +1112,9 @@ private theorem epoch_kept_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## Top-Level CrateTheorem (`9/9` bodies) -/
+/-! ## Top-Level CrateTheorem (`8/8` bodies) -/
 
 public theorem verify : Expected.claim := by
-  have h0 := epoch_window_proof
   have h1 := next_epoch_proof
   have h2 := rewrap_switch_proof
   have h3 := rewrap_done_proof
@@ -1271,52 +1124,47 @@ public theorem verify : Expected.claim := by
   have h7 := chunk_id_keyed_proof
   have h8 := epoch_kept_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2, h7.2, h8.2⟩⟩
+          ⟨h1.2, h2.2, h3.2, h4.2, h5.2, h6.2, h7.2, h8.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
     have hEq : Captured.body_0 = body := Option.some.inj hFound
-    subst hEq; exact ⟨hFound, by decide, fun args hV _ => h0.1 args hV⟩
+    subst hEq; exact ⟨hFound, by decide, fun args hV _ => h1.1 args hV⟩
   | succ d1 =>
     cases d1 with
     | zero =>
       have hEq : Captured.body_1 = body := Option.some.inj hFound
-      subst hEq; exact ⟨hFound, by decide, fun args hV _ => h1.1 args hV⟩
+      subst hEq; exact ⟨hFound, by decide, fun args hV _ => h2.1 args hV⟩
     | succ d2 =>
       cases d2 with
       | zero =>
         have hEq : Captured.body_2 = body := Option.some.inj hFound
-        subst hEq; exact ⟨hFound, by decide, fun args hV _ => h2.1 args hV⟩
+        subst hEq; exact ⟨hFound, by decide, fun args hV _ => h3.1 args hV⟩
       | succ d3 =>
         cases d3 with
         | zero =>
           have hEq : Captured.body_3 = body := Option.some.inj hFound
-          subst hEq; exact ⟨hFound, by decide, fun args hV _ => h3.1 args hV⟩
+          subst hEq; exact ⟨hFound, by decide, fun args hV _ => h4.1 args hV⟩
         | succ d4 =>
           cases d4 with
           | zero =>
             have hEq : Captured.body_4 = body := Option.some.inj hFound
-            subst hEq; exact ⟨hFound, by decide, fun args hV _ => h4.1 args hV⟩
+            subst hEq; exact ⟨hFound, by decide, fun args hV _ => h5.1 args hV⟩
           | succ d5 =>
             cases d5 with
             | zero =>
               have hEq : Captured.body_5 = body := Option.some.inj hFound
-              subst hEq; exact ⟨hFound, by decide, fun args hV _ => h5.1 args hV⟩
+              subst hEq; exact ⟨hFound, by decide, fun args hV _ => h6.1 args hV⟩
             | succ d6 =>
               cases d6 with
               | zero =>
                 have hEq : Captured.body_6 = body := Option.some.inj hFound
-                subst hEq; exact ⟨hFound, by decide, fun args hV _ => h6.1 args hV⟩
+                subst hEq; exact ⟨hFound, by decide, fun args hV _ => h7.1 args hV⟩
               | succ d7 =>
                 cases d7 with
                 | zero =>
                   have hEq : Captured.body_7 = body := Option.some.inj hFound
-                  subst hEq; exact ⟨hFound, by decide, fun args hV _ => h7.1 args hV⟩
-                | succ d8 =>
-                  cases d8 with
-                  | zero =>
-                    have hEq : Captured.body_8 = body := Option.some.inj hFound
-                    subst hEq; exact ⟨hFound, by decide, fun args hV _ => h8.1 args hV⟩
-                  | succ _ => cases hFound
+                  subst hEq; exact ⟨hFound, by decide, fun args hV _ => h8.1 args hV⟩
+                | succ _ => cases hFound
 
 end Proof

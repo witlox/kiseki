@@ -1,8 +1,7 @@
-//! Pure, zero-dependency shard split trigger, cross-shard `EXDEV`, adjacent
-//! shard merge admission, and deterministic `(HLC, ShardId)` total-order
-//! tie-break kernel (`I-L6`, `I-L8`, `I-L11`, `I-L13`, `I-L14`, `I-O2`,
-//! `I-O5`, `I-SF6`, `ADR-033`, `ADR-034`) used by [`crate::auto_split`],
-//! [`crate::split`], and [`crate::merge`].
+//! Pure, zero-dependency shard split trigger, cross-shard `EXDEV` and
+//! adjacent shard merge admission kernel (`I-L6`, `I-L8`, `I-L11`, `I-L13`,
+//! `I-SF6`, `ADR-033`, `ADR-034`) used by [`crate::auto_split`] and
+//! [`crate::split`].
 //!
 //! Verified whole-crate in place under Anneal Profile v1 (`lean-miri`-bridged
 //! `CrateTheorem`).
@@ -119,49 +118,4 @@ pub const fn can_merge_adjacent_shards(
         && bytes_under_25pct
         && bps_under_25pct
         && post_merge_ratio_ok
-}
-
-/// Deterministic total-order tie-breaker for `I-L14` / `I-O5` (`ADV-034-6`)
-/// shard-merge delta interleaving when two deltas share the same `hashed_key`:
-/// compares `(hlc.physical_ms, hlc.logical, hlc.node_id, shard_id_hi, shard_id_lo)`
-/// lexicographically without decrypting payload (`I-O2`, `I-O5`).
-///
-/// Returns `0 = Less`, `1 = Equal`, `2 = Greater`.
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub const fn merge_tiebreak_order_code(
-    phys_a: u64,
-    log_a: u32,
-    node_a: u64,
-    shard_hi_a: u64,
-    shard_lo_a: u64,
-    phys_b: u64,
-    log_b: u32,
-    node_b: u64,
-    shard_hi_b: u64,
-    shard_lo_b: u64,
-) -> u8 {
-    if phys_a < phys_b {
-        0
-    } else if phys_a > phys_b {
-        2
-    } else if log_a < log_b {
-        0
-    } else if log_a > log_b {
-        2
-    } else if node_a < node_b {
-        0
-    } else if node_a > node_b {
-        2
-    } else if shard_hi_a < shard_hi_b {
-        0
-    } else if shard_hi_a > shard_hi_b {
-        2
-    } else if shard_lo_a < shard_lo_b {
-        0
-    } else if shard_lo_a > shard_lo_b {
-        2
-    } else {
-        1
-    }
 }

@@ -1,19 +1,15 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-chunk/src/crush_placement_kernel.rs` (8/8 bodies):
+  for `crates/kiseki-chunk/src/crush_placement_kernel.rs` (7/7 bodies):
   1. `can_place_fragments` (`I-D4`): admissible iff `0 < n_fragments ∧ n_fragments ≤ online_devices`.
-  2. `lift_removed_device_slot` (`I-D4` sampling-without-replacement distinctness):
-     for every pool size `online` and valid draw `removed < online`, `next + 1 < online`,
-     the lifted physical device index satisfies `lifted < online ∧ lifted ≠ removed`
-     (guaranteeing no two fragments of the same chunk ever collide on the same device).
-  3. `classify_write_band_code` (`I-C3`, `ADR-024`): 3-tier size-band routing
+  2. `classify_write_band_code` (`I-C3`, `ADR-024`): 3-tier size-band routing
      (`0 = Inline`, `1 = Replicated`, `2 = Erasure`).
-  4. `effective_pool_inline_threshold` (`ADR-030`, `I-C3`): `[floor, ceiling]` clamping.
-  5. `can_change_pool_durability` (`I-C4`, `I-C6`): allowed iff `used_bytes = 0`.
-  6. `device_transition_valid` (`I-D2`, `I-D5`): 6-state `DeviceState` lifecycle with
+  3. `effective_pool_inline_threshold` (`ADR-030`, `I-C3`): `[floor, ceiling]` clamping.
+  4. `can_change_pool_durability` (`I-C4`, `I-C6`): allowed iff `used_bytes = 0`.
+  5. `device_transition_valid` (`I-D2`, `I-D5`): 6-state `DeviceState` lifecycle with
      terminal `Removed (4)` absorbency and mandatory `Evacuating (3) -> Removed (4)` gate.
-  7. `can_remove_device_state` (`I-D5`): `RemoveDevice` allowed iff `state = Removed (4) ∧ chunk_count = 0`.
-  8. `chunk_write_durable` (`I-L5`): a chunk write is durable iff its acks reach both
+  6. `can_remove_device_state` (`I-D5`): `RemoveDevice` allowed iff `state = Removed (4) ∧ chunk_count = 0`.
+  7. `chunk_write_durable` (`I-L5`): a chunk write is durable iff its acks reach both
      `min_acks` and `min_fragments` (the EC read minimum; 0 for replication).
 -/
 module
@@ -28,7 +24,6 @@ namespace Spec
 open Trusted.MirAst Trusted.MirSemantics
 
 def idCanPlace : String := "rust-path-v1::can_place_fragments"
-def idLiftSlot : String := "rust-path-v1::lift_removed_device_slot"
 def idWriteBand : String := "rust-path-v1::classify_write_band_code"
 def idEffInline : String := "rust-path-v1::effective_pool_inline_threshold"
 def idChangeDur : String := "rust-path-v1::can_change_pool_durability"
@@ -40,12 +35,6 @@ def u64Max : Nat := 18446744073709551615
 
 def SatisfiesID4CanPlace (nFrags online : Nat) (ok : Bool) : Prop :=
   ok = true ↔ (0 < nFrags ∧ nFrags ≤ online)
-
-def SatisfiesID4LiftDistinct (removed next lifted : Nat) : Prop :=
-  (∀ online : Nat, online ≤ u64Max → removed < online → next + 1 < online →
-    lifted < online ∧ lifted ≠ removed) ∧
-  (next < removed → lifted = next) ∧
-  (removed ≤ next → next < u64Max → lifted = next + 1 ∧ lifted ≠ removed)
 
 def SatisfiesIC3WriteBand (dataSize inlineThresh repCeil band : Nat) : Prop :=
   (band = 0 ↔ dataSize ≤ inlineThresh) ∧
@@ -95,7 +84,6 @@ theorem chunk_durable_nonvacuous :
 theorem crush_placement_kernel_nonvacuous :
     SatisfiesID4CanPlace 6 6 true ∧
     SatisfiesID4CanPlace 6 5 false ∧
-    SatisfiesID4LiftDistinct 2 2 3 ∧
     SatisfiesIC3WriteBand 16384 16384 4194304 0 ∧
     SatisfiesIC3WriteBand 65536 16384 4194304 1 ∧
     SatisfiesIC3WriteBand 16777216 16384 4194304 2 ∧
@@ -104,14 +92,11 @@ theorem crush_placement_kernel_nonvacuous :
     SatisfiesID2Transition 0 4 false ∧
     SatisfiesID5CanRemove 4 0 true ∧
     SatisfiesID5CanRemove 3 0 false := by
-  dsimp only [SatisfiesID4CanPlace, SatisfiesID4LiftDistinct, SatisfiesIC3WriteBand,
+  dsimp only [SatisfiesID4CanPlace, SatisfiesIC3WriteBand,
     SatisfiesIC6DurabilityChange, SatisfiesID2Transition, SatisfiesID5CanRemove, u64Max]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · exact ⟨fun _ => ⟨by decide, by decide⟩, fun _ => rfl⟩
   · exact ⟨fun h => (by cases h), fun h => absurd h.2 (by decide)⟩
-  · refine ⟨fun online _ _ hNext => ⟨hNext, by decide⟩,
-            fun h => absurd h (by decide),
-            fun _ _ => ⟨rfl, by decide⟩⟩
   · exact ⟨⟨fun _ => by decide, fun _ => rfl⟩,
            ⟨fun h => (by cases h), fun h => absurd h.1 (by decide)⟩,
            ⟨fun h => (by cases h), fun h => absurd h.1 (by decide)⟩⟩
@@ -149,24 +134,6 @@ noncomputable def CanPlaceContract (p : Program) : Prop :=
           SatisfiesID4CanPlace sFrags.bits.toNat sOnline.bits.toNat ok ∧
           Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
-      | _ => False
-
-noncomputable def LiftSlotContract (p : Program) : Prop :=
-  ∃ (defId : DefId) (body : Body),
-    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
-    body.identity = idLiftSlot ∧
-    ∀ (args : List Val),
-      ValidEntryArgs body args →
-      match args with
-      | [.scalar sRem, .scalar sNext] =>
-        let q : Query := { args := args }
-        let ep := entryProgForBody p defId
-        WellFormed ep q ∧ (¬ Diverges ep q) ∧
-        ∃ sLift : ScalarVal,
-          sLift.width = .i64 ∧ sLift.signed = false ∧ sLift.wf = true ∧
-          SatisfiesID4LiftDistinct sRem.bits.toNat sNext.bits.toNat sLift.bits.toNat ∧
-          Behavior ep q (.returned ⟨.scalar sLift, ⟨[]⟩⟩) ∧
-          SatisfiesPost ep q (fun out => out = .returned ⟨.scalar sLift, ⟨[]⟩⟩)
       | _ => False
 
 noncomputable def WriteBandContract (p : Program) : Prop :=
@@ -276,7 +243,6 @@ noncomputable def ChunkDurableContract (p : Program) : Prop :=
 
 noncomputable def property (p : Program) : Prop :=
   CanPlaceContract p ∧
-  LiftSlotContract p ∧
   WriteBandContract p ∧
   EffectiveInlineContract p ∧
   ChangeDurabilityContract p ∧
