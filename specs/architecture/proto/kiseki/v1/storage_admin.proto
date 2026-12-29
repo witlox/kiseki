@@ -106,8 +106,11 @@ service StorageAdminService {
 
 // === Device messages =======================================================
 
+// A device is one of the data devices of the node that is asked (ADR-050 rev 3). Another
+// node answers NOT_FOUND.
+
 message ListDevicesRequest {
-  // Filter: only devices in this pool. Empty = every pool.
+  // Refused if it is given: a device belongs to no pool.
   string pool_name = 1;
 }
 message ListDevicesResponse { repeated DeviceInfo devices = 1; }
@@ -115,9 +118,10 @@ message ListDevicesResponse { repeated DeviceInfo devices = 1; }
 message GetDeviceRequest { string device_id = 1; }
 
 message DeviceInfo {
+  // The UUID in the device's superblock.
   string device_id = 1;
-  string pool_name = 2;
-  string device_class = 3;        // "nvme_ssd" | "sata_ssd" | "hdd" | "nvme_zns"
+  string pool_name = 2;           // Empty.
+  string device_class = 3;        // "nvme_ssd" | "sata_ssd" | "hdd" | "virtual", empty if it is not there
   uint64 capacity_bytes = 4;
   uint64 used_bytes = 5;
   bool   online = 6;
@@ -126,8 +130,40 @@ message DeviceInfo {
   uint32 evacuation_pct = 8;
   // Wall-clock when this DeviceInfo was sampled, ISO 8601.
   string sampled_at = 9;
+  uint64 node_id = 10;
+  // "healthy" | "evacuating" | "removed" | "failed". Failed: it is not there.
+  string state = 11;
+  // As configured. Empty: the store knows the device, and the configuration does not.
+  string path = 12;
+  // What that leads to.
+  string resolved_path = 13;
+  // Of its disk, if the node knows it.
+  string serial = 14;
+  // Only from GetDevice: the copies and fragments that are on it, and their bytes.
+  uint64 records = 15;
+  uint64 record_bytes = 16;
+  // Only while it is evacuated.
+  EvacuationProgress evacuation = 17;
 }
 
+message EvacuationProgress {
+  // Since the node started.
+  uint64 moved_records = 1;
+  uint64 moved_bytes = 2;
+  // What the device does not give, as of the last look: it is stored again from other
+  // nodes when it can be,
+  uint64 waits_for_repair = 3;
+  // or no node that answers has it,
+  uint64 lost = 4;
+  // or nothing uses it, and a retention hold keeps it.
+  uint64 held = 5;
+  // Why it does not go on. Empty: it does.
+  string problem = 6;
+  // No object uses it. It can be of an upload that goes on, so it goes after a day only.
+  uint64 not_asked_for = 7;
+}
+
+// Answers UNIMPLEMENTED: a node gets its devices by KISEKI_RAW_DEVICES when it starts.
 message AddDeviceRequest {
   string pool_name = 1;
   string device_id = 2;
@@ -139,8 +175,20 @@ message AddDeviceResponse {
   uint64 committed_at_log_index = 1;
 }
 
+// Refused until the device was evacuated and nothing is on it (I-D5).
 message RemoveDeviceRequest { string device_id = 1; }
-message RemoveDeviceResponse { uint64 committed_at_log_index = 1; }
+message RemoveDeviceResponse {
+  uint64 committed_at_log_index = 1;
+  uint64 node_id = 2;
+  // To be taken out of KISEKI_RAW_DEVICES before the next start.
+  string path = 3;
+  string resolved_path = 4;
+  string serial = 5;
+  // What else is on the same disk.
+  repeated string beside = 6;
+  // The device is a whole disk, and nothing else that the node knows of is on it.
+  bool can_be_pulled = 7;
+}
 
 message EvacuateDeviceRequest {
   string device_id = 1;
@@ -149,6 +197,7 @@ message EvacuateDeviceRequest {
   uint64 throughput_mb_s = 2;
 }
 message EvacuateDeviceResponse {
+  // The device's id.
   string evacuation_id = 1;
   uint64 committed_at_log_index = 2;
 }

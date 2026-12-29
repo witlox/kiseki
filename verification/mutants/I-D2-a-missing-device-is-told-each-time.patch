@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -502,7 +502,7 @@
+             of.iter().map(|s| written(&s.place.device_id)).collect()
+         };
+         let (there, missing) = (ids(&there), ids(&missing));
+-        let gone = missing.difference(&told).map(|id| (id, " is not there"));
++        let gone = missing.iter().map(|id| (id, " is not there"));
+         let back = there.intersection(&told).map(|id| (id, " is there again"));
+         for (id, what) in gone.chain(back) {
+             let of = self.around.node;

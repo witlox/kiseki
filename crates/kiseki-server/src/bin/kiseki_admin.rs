@@ -776,6 +776,14 @@ enum Command {
     },
     /// `forwarding` — stale-leader counters per node.
     Forwarding,
+    /// `device show <id>`: one data device, with what is on it.
+    DeviceShow {
+        device_id: String,
+    },
+    /// `device cancel <id>`: the device takes data again.
+    DeviceCancel {
+        device_id: String,
+    },
     /// `device list [--pool <name>]` — ADR-025 `ListDevices`.
     DeviceList {
         pool: Option<String>,
@@ -1071,10 +1079,11 @@ fn print_usage() {
          \x20 status                         Cluster status summary\n\
          \x20 nodes                          Node list with health and metrics\n\
          \x20 capacity (df)                  Storage capacity, usage + dedup ratio\n\
-         \x20 device list [--pool N]         List storage devices (ADR-025)\n\
-         \x20 device add <id> --pool N [--capacity S] [--class C]\n\
-         \x20 device remove <id>             Remove a device from its pool\n\
-         \x20 device evacuate <id> [--throughput MB]  Drain a device\n\
+         \x20 device list                    The data devices of the node at the endpoint\n\
+         \x20 device show <id>               One of them, and what is on it\n\
+         \x20 device evacuate <id> [--throughput MB]  Move all that is on it to the others\n\
+         \x20 device cancel <id>             Stop that; the device takes data again\n\
+         \x20 device remove <id>             Ask whether it is empty and may be taken out\n\
          \x20 pool rebalance <name> [--throughput MB]  Rebalance a pool\n\
          \x20 pool set-threshold <name> [--warning N] [--critical N] [--readonly N]\n\
          \x20 events [--severity S] [--hours N]  Event log\n\
@@ -1329,7 +1338,7 @@ fn parse_device(rest: &[String]) -> Result<Command, String> {
     let sub = rest
         .first()
         .map(String::as_str)
-        .ok_or("device requires a subcommand (list|add|remove|evacuate)")?;
+        .ok_or("device requires a subcommand (list|show|evacuate|cancel|remove)")?;
     match sub {
         "list" => {
             let mut pool = None;
@@ -1379,12 +1388,14 @@ fn parse_device(rest: &[String]) -> Result<Command, String> {
                 class,
             })
         }
-        "remove" => {
-            let device_id = rest
-                .get(1)
-                .cloned()
-                .ok_or("device remove requires <device-id>")?;
-            Ok(Command::DeviceRemove { device_id })
+        "show" | "cancel" | "remove" => {
+            let device_id = rest.get(1).cloned();
+            let device_id = device_id.ok_or(format!("device {sub} requires <device-id>"))?;
+            Ok(match sub {
+                "show" => Command::DeviceShow { device_id },
+                "cancel" => Command::DeviceCancel { device_id },
+                _ => Command::DeviceRemove { device_id },
+            })
         }
         "evacuate" => {
             let device_id = rest
@@ -3003,6 +3014,20 @@ fn main() {
                 json_escape(&class),
             );
             http_post(&args.endpoint, "/admin/storage/devices/add", &body)
+        }
+        Command::DeviceShow { device_id } => {
+            let id: String = device_id
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit() || *c == '-')
+                .collect();
+            http_get(
+                &args.endpoint,
+                &format!("/admin/storage/devices?device={id}"),
+            )
+        }
+        Command::DeviceCancel { device_id } => {
+            let body = format!("{{\"device_id\":\"{}\"}}", json_escape(&device_id));
+            http_post(&args.endpoint, "/admin/storage/devices/cancel", &body)
         }
         Command::DeviceRemove { device_id } => {
             let body = format!("{{\"device_id\":\"{}\"}}", json_escape(&device_id));

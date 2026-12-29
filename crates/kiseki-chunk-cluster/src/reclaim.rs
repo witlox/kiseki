@@ -97,18 +97,7 @@ impl ReclaimSweep {
         }
         // Only now does this node have what the control plane's log says: it
         // may have been cut off, and hear of a new bucket's shard since.
-        let mut shards = (self.shards)();
-        // A shard that was split has its later rows in another one. If that is
-        // not here, it cannot be caught up with, and nothing is freed.
-        let mut next = 0;
-        while let Some(shard) = shards.get(next).copied() {
-            next += 1;
-            for child in self.catch_up(shard).await? {
-                if !shards.contains(&child) {
-                    shards.push(child);
-                }
-            }
-        }
+        let shards = all_caught_up(self.log.as_ref(), (self.shards)()).await?;
         let mut freed = 0;
         // A hold may come meanwhile. It does not end the pass for what it cannot cover.
         let mut is_held = false;
@@ -159,24 +148,42 @@ impl ReclaimSweep {
         }
         Ok(false)
     }
+}
 
-    /// Until this node's replica has every write acknowledged before now: one
-    /// that lags may not have the row that keeps a chunk. Returns the shards
-    /// that this one was split into.
-    async fn catch_up(&self, shard: ShardId) -> Result<Vec<ShardId>, LogError> {
-        let caught_up = async {
-            let tip = self.log.read_barrier(shard).await?;
-            loop {
-                let here = self.log.shard_health(shard).await?;
-                if here.tip >= tip {
-                    return Ok(here.children);
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+/// Until this node's replica of each has every write acknowledged before now. Returns them
+/// with those that they were split into: such a shard has its later rows in another one. If
+/// that is not here, it cannot be caught up with, and that is an error.
+pub(crate) async fn all_caught_up(
+    log: &dyn LogOps,
+    mut shards: Vec<ShardId>,
+) -> Result<Vec<ShardId>, LogError> {
+    let mut next = 0;
+    while let Some(shard) = shards.get(next).copied() {
+        next += 1;
+        for child in catch_up(log, shard).await? {
+            if !shards.contains(&child) {
+                shards.push(child);
             }
-        };
-        let waited = tokio::time::timeout(CATCH_UP_LIMIT, caught_up).await;
-        waited.unwrap_or(Err(LogError::LeaderUnavailable(shard)))
+        }
     }
+    Ok(shards)
+}
+
+/// One that lags may not have the row that keeps a chunk. Returns the shards that this one
+/// was split into.
+async fn catch_up(log: &dyn LogOps, shard: ShardId) -> Result<Vec<ShardId>, LogError> {
+    let caught_up = async {
+        let tip = log.read_barrier(shard).await?;
+        loop {
+            let here = log.shard_health(shard).await?;
+            if here.tip >= tip {
+                return Ok(here.children);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(CATCH_UP_LIMIT, caught_up).await;
+    waited.unwrap_or(Err(LogError::LeaderUnavailable(shard)))
 }
 
 #[cfg(test)]

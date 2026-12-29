@@ -21,6 +21,7 @@ pub mod composition;
 pub mod control;
 pub mod crypto;
 pub mod device;
+pub mod disk_out;
 pub mod drain_raft;
 pub mod ec;
 pub mod forced_removal;

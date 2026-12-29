@@ -357,19 +357,6 @@ pub trait ChunkOps {
         Err("add_pool_checked not supported by this store".to_owned())
     }
 
-    /// ADR-025 W5 — `AddDevice`. Append `device` to the pool's
-    /// device list. `Err` if pool is missing or device id already
-    /// exists in that pool.
-    fn add_device(&mut self, _pool_name: &str, _device: PoolDevice) -> Result<(), String> {
-        Err("add_device not supported by this store".to_owned())
-    }
-
-    /// ADR-025 W5 — `RemoveDevice`. Remove the device with the
-    /// given id from whichever pool owns it. `Err` if not found.
-    fn remove_device(&mut self, _device_id: &str) -> Result<(), String> {
-        Err("remove_device not supported by this store".to_owned())
-    }
-
     /// ADR-025 W5 — `SetPoolDurability`. Replace the pool's
     /// durability strategy. `Err` if pool missing or
     /// `used_bytes > 0` (durability change while data exists is
@@ -906,29 +893,6 @@ impl ChunkOps for ChunkStore {
         }
         pools.insert(pool.name.clone(), pool);
         Ok(())
-    }
-
-    fn add_device(&mut self, pool_name: &str, device: PoolDevice) -> Result<(), String> {
-        let mut pools = self.pools.lock();
-        let pool = pools
-            .get_mut(pool_name)
-            .ok_or_else(|| format!("pool {pool_name} not found"))?;
-        if pool.devices.iter().any(|d| d.id == device.id) {
-            return Err(format!("device {} already in pool {pool_name}", device.id));
-        }
-        pool.devices.push(device);
-        Ok(())
-    }
-
-    fn remove_device(&mut self, device_id: &str) -> Result<(), String> {
-        let mut pools = self.pools.lock();
-        for pool in pools.values_mut() {
-            if let Some(idx) = pool.devices.iter().position(|d| d.id == device_id) {
-                pool.devices.remove(idx);
-                return Ok(());
-            }
-        }
-        Err(format!("device {device_id} not found"))
     }
 
     fn set_pool_durability(

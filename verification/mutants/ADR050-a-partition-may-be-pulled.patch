@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/shared_disk.rs
++++ b/crates/kiseki-server/src/shared_disk.rs
+@@ -138,7 +138,7 @@
+         let mut beside = Vec::new();
+         if is_file {
+             beside.push("the filesystem that the device is a file of".to_owned());
+-        } else if !disks.iter().map(String::as_str).eq(name.as_deref()) {
++        } else if disks.is_empty() && name.is_none() {
+             beside.push("other parts of the disk, or of the volume".to_owned());
+         }
+         let no_disk = |disk: &&String| {

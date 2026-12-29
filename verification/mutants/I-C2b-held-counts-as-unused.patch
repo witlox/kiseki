@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -447,7 +447,7 @@
+                 let evacuator = Arc::clone(&self.evacuator);
+                 match blocking(move || evacuator.forget(&one)).await {
+                     Ok(Forgot::Yes) => What::Gone,
+-                    Ok(Forgot::Held) => What::Held,
++                    Ok(Forgot::Held) => What::Gone,
+                     // It is moved in the next pass.
+                     Ok(Forgot::ThereAgain) => What::Waits,
+                     Err(e) => {

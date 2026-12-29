@@ -3,10 +3,12 @@
 //! Exposes `/metrics` (Prometheus text format) and `/health` (200 OK)
 //! on a dedicated HTTP port (default 9090).
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
 use axum::routing::get;
 use axum::Router;
+use kiseki_block::{DeviceUsage, StorageTier};
 use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
     Registry, TextEncoder,
@@ -1024,6 +1026,49 @@ impl KisekiMetrics {
         encoder.encode(&metric_families, &mut buffer).unwrap_or(());
         String::from_utf8(buffer).unwrap_or_default()
     }
+
+    /// The room of each data device, and of each tier. `shown` are those of the last time: the
+    /// series of one that is gone, or that has been emptied, end (ADR-050 D10).
+    pub fn show_devices(&self, devices: &[DeviceUsage], shown: &mut BTreeSet<String>) {
+        let bytes = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let mut tiers = [(0u64, 0u64); 3];
+        let mut now = BTreeSet::new();
+        for device in devices.iter().filter(|d| d.total_bytes > 0) {
+            let (used, total) = (device.used_bytes, device.total_bytes);
+            let id = uuid::Uuid::from_bytes(device.device_id).to_string();
+            let free = total.saturating_sub(used);
+            for (what, value) in [("total", total), ("used", used), ("free", free)] {
+                let series = &self.pool_device_capacity_bytes;
+                series
+                    .with_label_values(&["data", &id, what])
+                    .set(bytes(value));
+            }
+            now.insert(id);
+            let tier = &mut tiers[match StorageTier::of(device.medium) {
+                StorageTier::Fast => 0,
+                StorageTier::Bulk => 1,
+                StorageTier::Cold => 2,
+            }];
+            tier.0 = tier.0.saturating_add(used);
+            tier.1 = tier.1.saturating_add(total);
+        }
+        for gone in shown.difference(&now) {
+            for what in ["total", "used", "free"] {
+                let labels = ["data", gone, what];
+                let _ = self.pool_device_capacity_bytes.remove_label_values(&labels);
+            }
+        }
+        *shown = now;
+        let of_tiers = [
+            (&self.storage_tier_fast_used, &self.storage_tier_fast_total),
+            (&self.storage_tier_bulk_used, &self.storage_tier_bulk_total),
+            (&self.storage_tier_cold_used, &self.storage_tier_cold_total),
+        ];
+        for ((used, total), of) in of_tiers.into_iter().zip(tiers) {
+            used.set(bytes(of.0));
+            total.set(bytes(of.1));
+        }
+    }
 }
 
 impl Default for KisekiMetrics {
@@ -1375,6 +1420,39 @@ mod tests {
         let output = m.encode();
         assert!(output.contains("PUT"));
         assert!(output.contains("GET"));
+    }
+
+    /// ADR-050 D10. An alert on the free space of a disk that was taken out would never end.
+    #[test]
+    fn the_series_of_a_device_that_is_gone_end() {
+        let metrics = KisekiMetrics::new();
+        let device = |n, used_bytes, total_bytes| DeviceUsage {
+            device_id: [n; 16],
+            medium: kiseki_block::DetectedMedium::NvmeSsd,
+            used_bytes,
+            total_bytes,
+            takes_data: true,
+        };
+        let series = || {
+            let all = metrics.encode();
+            let of_devices = all
+                .lines()
+                .filter(|l| l.starts_with("kiseki_pool_device_cap"));
+            let all_free = of_devices.filter(|l| l.contains("free"));
+            let values = all_free.map(|l| l.rsplit(' ').next().unwrap().to_owned());
+            values.collect::<Vec<_>>()
+        };
+        let mut shown = BTreeSet::new();
+        metrics.show_devices(&[device(1, 10, 100), device(2, 5, 50)], &mut shown);
+        assert_eq!(series(), ["90", "45"]);
+        assert_eq!(metrics.storage_tier_fast_total.get(), 150);
+        // The first is emptied, then the second is not there after a restart.
+        metrics.show_devices(&[device(1, 0, 0), device(2, 15, 50)], &mut shown);
+        assert_eq!(series(), ["35"]);
+        assert_eq!(metrics.storage_tier_fast_used.get(), 15);
+        metrics.show_devices(&[], &mut shown);
+        assert_eq!(series(), [""; 0]);
+        assert_eq!(metrics.storage_tier_fast_total.get(), 0);
     }
 
     #[test]

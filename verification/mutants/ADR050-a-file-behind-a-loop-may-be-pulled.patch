@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/shared_disk.rs
++++ b/crates/kiseki-server/src/shared_disk.rs
+@@ -145,7 +145,7 @@
+             let at = self.sys.join("class/block").join(disk).join("device");
+             !at.exists()
+         };
+-        for disk in disks.iter().filter(no_disk) {
++        for disk in disks.iter().filter(no_disk).take(0) {
+             beside.push(format!("{disk} is no disk of the machine"));
+         }
+         for at in self.mounted_on(disks) {

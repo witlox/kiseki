@@ -1,0 +1,17 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -246,10 +246,12 @@
+                 megabytes,
+                 progress: Progress::default(),
+             };
+-            this.changed.notify_one();
++            let _ = &this.changed;
+             Ok::<_, DeviceError>(())
+         });
+-        Ok(begun.await?)
++        begun.await?;
++        self.changed.notify_one();
++        Ok(())
+     }
+ 
+     /// The audit log's segments may not come over their part of the devices that stay (I-A8).

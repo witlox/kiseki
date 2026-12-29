@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -269,7 +269,7 @@
+         let pass = self.repair(rows.iter().cloned()).await;
+         if pass.healthy == pass.scanned {
+             Wanted::No
+-        } else if pass.lost > 0 {
++        } else if pass.lost > 99 {
+             Wanted::Lost
+         } else if pass.repair_errors == 0 {
+             Wanted::Stored

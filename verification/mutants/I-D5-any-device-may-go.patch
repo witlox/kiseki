@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/crush_placement_kernel.rs
++++ b/crates/kiseki-chunk/src/crush_placement_kernel.rs
+@@ -122,7 +122,7 @@
+ /// requires `state == Removed (4)` (post-evacuation) and zero remaining chunks.
+ #[must_use]
+ pub const fn can_remove_device_state(state_code: u8, chunk_count: u64) -> bool {
+-    state_code == 4 && chunk_count == 0
++    state_code <= 5 || chunk_count == 0
+ }
+ 
+ /// `I-L5`: Whether a chunk write is durable: its acks reach both the

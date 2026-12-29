@@ -12,28 +12,11 @@ Feature: Device management and pool capacity (ADR-024)
 
   # === Device lifecycle ===
 
-  @library
-  Scenario: Add device to pool
-    When the admin adds device "/dev/nvme2n1" to pool "fast-nvme"
-    Then the device appears in the pool device list
-    And the pool capacity increases by the device size
-    And the device state is "Healthy"
-
-  @library
-  Scenario: Evacuate device — chunks migrate to other pool members
-    Given device "dev-1" in pool "fast-nvme" has 100 chunks
-    When the admin initiates evacuation of "dev-1"
-    Then the device state transitions to "Evacuating"
-    And chunks are migrated to other healthy devices in "fast-nvme"
-    And when migration completes, the device state is "Removed"
-    And all 100 chunks remain accessible
-
-  @library
-  Scenario: Cancel evacuation
-    Given device "dev-1" is in state "Evacuating" at 30% progress
-    When the admin cancels the evacuation
-    Then the device state returns to "Degraded"
-    And partially migrated chunks are consistent (no duplicates)
+  # Removed 2026-12-29: their steps changed a list of labels in the test itself, and no server
+  # was asked. A disk is added by configuration and a restart (ADR-050 rev 3). The others are
+  # "A disk is emptied and taken out of a node that works on" and "A dead disk is given up when
+  # its chunks are stored again" (chunk-storage.feature), on running servers, and the tests in
+  # kiseki-server/src/devices/tests.rs, a cancelled evacuation included.
 
   @library
   Scenario: Device failure triggers automatic EC repair

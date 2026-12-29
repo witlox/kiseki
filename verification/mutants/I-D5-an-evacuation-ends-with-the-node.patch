@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -299,7 +299,8 @@
+         let work = async {
+             loop {
+                 match self.evacuating() {
+-                    Some(device) => self.empty(device).await,
++                    Some(device) if self.now().megabytes > 0 => self.empty(device).await,
++                    Some(_) => self.changed.notified().await,
+                     None => self.changed.notified().await,
+                 }
+             }

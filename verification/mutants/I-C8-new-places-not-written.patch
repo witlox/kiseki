@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-chunk/src/persistent_store.rs b/crates/kiseki-chunk/src/persistent_store.rs
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -310,7 +310,7 @@
+@@ -326,7 +326,7 @@
+         tracing::error!("chunk store: no device takes data, so every write fails");
      }
-     let pool = DevicePool::placed(&known, found).map_err(|e| wrong(e.to_string()))?;
      let places = pool.places();
 -    if places != known {
 +    if known.is_empty() {

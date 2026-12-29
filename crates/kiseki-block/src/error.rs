@@ -41,6 +41,20 @@ pub enum BlockError {
     #[error("device not initialized (no Kiseki superblock found)")]
     NotInitialized,
 
+    /// The device has something of somebody else on it.
+    #[error(
+        "it has {what} on it, and is not used: name another device, or remove that with wipefs \
+         if nothing on it is needed"
+    )]
+    InUse {
+        /// What it looks like.
+        what: &'static str,
+    },
+
+    /// Something else on this machine has the device open for itself.
+    #[error("it is mounted, or part of a volume or RAID that runs: name another device")]
+    Busy,
+
     /// The devices are not the ones that the store wrote down.
     #[error("{0}")]
     WrongDevices(String),

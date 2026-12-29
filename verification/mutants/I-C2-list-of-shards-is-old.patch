@@ -1,11 +1,11 @@
 --- a/crates/kiseki-chunk-cluster/src/reclaim.rs
 +++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
-@@ -90,7 +90,7 @@
+@@ -97,7 +97,7 @@
          }
          // Only now does this node have what the control plane's log says: it
          // may have been cut off, and hear of a new bucket's shard since.
--        let mut shards = (self.shards)();
-+        let mut shards = shards;
-         // A shard that was split has its later rows in another one. If that is
-         // not here, it cannot be caught up with, and nothing is freed.
-         let mut next = 0;
+-        let shards = all_caught_up(self.log.as_ref(), (self.shards)()).await?;
++        let shards = all_caught_up(self.log.as_ref(), shards.clone()).await?;
+         let mut freed = 0;
+         // A hold may come meanwhile. It does not end the pass for what it cannot cover.
+         let mut is_held = false;

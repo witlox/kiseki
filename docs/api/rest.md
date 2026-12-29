@@ -145,7 +145,7 @@ are not documented here.
     (the last two answer 501 and do nothing; #367, D26a-iii)
   - `/admin/pools`, `/admin/probe`
   - `/admin/snapshots`, `/admin/snapshots/restore`
-  - `/admin/storage/compactor`, `/admin/storage/devices[/add|/remove|/evacuate]`,
+  - `/admin/storage/compactor`, `/admin/storage/devices[/evacuate|/cancel|/remove]`,
     `/admin/storage/pools[/create|/rebalance|/{pool}]`
   - `/admin/tenants/orgs|projects|workloads|namespaces|describe|delete`
   - `/admin/topology/shards[/split|/merge]`, `/admin/topology/forwarding`

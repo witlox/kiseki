@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -736,7 +736,6 @@
+             return Ok(None);
+         };
+         change(&mut record)?;
+-        self.meta.put_chunk(&record)?;
+         let count = record.refcount;
+         let mut away = self.away.lock().lock_or_die("persistent_store.away");
+         if let Some(chunk) = away.get_mut(chunk_id).and_then(|a| a.chunk.as_mut()) {

@@ -23,6 +23,7 @@ use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::allocator::{BitmapAllocator, Corrected};
 use crate::backend::{crc32c, DeviceBackend};
@@ -38,6 +39,73 @@ const HEADER_SIZE: usize = 4;
 const CRC_SIZE: usize = 4;
 /// Per-extent framing overhead (must match [`crate::file`]).
 const OVERHEAD: usize = HEADER_SIZE + CRC_SIZE;
+
+/// So much from its start is looked at before a device is made ours.
+const HEAD_BYTES: u64 = 132 * 1024;
+
+/// What others write near the start of a disk or partition, and where.
+const OF_OTHERS: &[(usize, &[u8], &str)] = &[
+    (0, b"XFSB", "an XFS filesystem"),
+    (1080, &[0x53, 0xEF], "an ext filesystem"),
+    (0x1_0040, b"_BHRfS_M", "a Btrfs filesystem"),
+    (0x400, &[0x10, 0x20, 0xF5, 0xF2], "an F2FS filesystem"),
+    // The first uberblock of the first label, as either kind of machine writes it.
+    (0x2_0000, &[0x0c, 0xb1, 0xba, 0, 0, 0, 0, 0], "a ZFS pool"),
+    (0x2_0000, &[0, 0, 0, 0, 0, 0xba, 0xb1, 0x0c], "a ZFS pool"),
+    (0, b"LUKS\xba\xbe", "an encrypted volume"),
+    (0, b"bluestore block device", "a Ceph BlueStore device"),
+    (0, &[0xfc, 0x4e, 0x2b, 0xa9], "a member of a RAID"),
+    (4096, &[0xfc, 0x4e, 0x2b, 0xa9], "a member of a RAID"),
+    (0, b"LABELONE", "an LVM volume"),
+    (512, b"LABELONE", "an LVM volume"),
+    (1024, b"LABELONE", "an LVM volume"),
+    (1536, b"LABELONE", "an LVM volume"),
+    (4086, b"SWAPSPACE2", "swap space"),
+    // How the numbers of both begin.
+    (
+        4096 + 24,
+        &[0xc6, 0x85, 0x73, 0xf6],
+        "a bcache or bcachefs device",
+    ),
+    (512, b"EFI PART", "a partition table"),
+    (4096, b"EFI PART", "a partition table"),
+    // Also in the first sector of FAT, exFAT and NTFS.
+    (510, &[0x55, 0xAA], "a partition table or a filesystem"),
+];
+
+/// How long a disk that somebody else has open is asked for again.
+const BUSY_FOR: Duration = Duration::from_secs(5);
+
+/// What the older formats of Linux' software RAID begin with. It is near the end of the disk.
+const OF_A_RAID: [u8; 4] = [0xfc, 0x4e, 0x2b, 0xa9];
+
+/// Where these are on a disk of so many bytes.
+fn ends_of_a_raid(size_bytes: u64) -> [Option<u64>; 2] {
+    let old = (size_bytes & !0xFFFF).checked_sub(0x1_0000);
+    let newer = (size_bytes / 512).checked_sub(16).map(|at| (at & !7) * 512);
+    [old, newer]
+}
+
+/// Whether it is a member of one. Both places are whole 4 KiB from the start, and the later one
+/// can be 8 KiB before the end: a whole block of a disk with larger ones is not there.
+fn is_of_a_raid(file: &File, size_bytes: u64, align: usize) -> Result<bool, BlockError> {
+    let mut block = AlignedBuf::new(4096, align);
+    for at in ends_of_a_raid(size_bytes).into_iter().flatten() {
+        file.read_exact_at(block.as_mut_slice(), at)?;
+        if block.as_slice().starts_with(&OF_A_RAID) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whose the device is, if its first bytes are those of something that is known.
+fn whose(head: &[u8]) -> Option<&'static str> {
+    let there = |(at, mark, _): &&(usize, &[u8], &str)| {
+        head.get(*at..at + mark.len()).is_some_and(|b| b == *mark)
+    };
+    OF_OTHERS.iter().find(there).map(|(_, _, what)| *what)
+}
 
 /// A page-aligned, zero-filled scratch buffer.
 ///
@@ -134,7 +202,8 @@ impl RawBlockDevice {
     /// # Errors
     /// Returns [`BlockError`] if the device can't be opened, is too
     /// small to hold a superblock + bitmaps, or carries a superblock
-    /// this binary can't parse.
+    /// this binary can't parse, or is in use by something else: the name
+    /// of a disk can be that of another one after a restart (ADR-050 rev 3, D9).
     pub fn open_or_init(path: &Path) -> Result<Self, BlockError> {
         // Resolve by-id / by-path symlinks so the sysfs probe sees the
         // real device node (GCP exposes local SSDs as
@@ -179,6 +248,16 @@ impl RawBlockDevice {
             );
             (sb, alloc)
         } else {
+            let head = usize::try_from(size_bytes.min(HEAD_BYTES)).unwrap_or(0);
+            let mut first = AlignedBuf::new(head / align * align, align);
+            file.read_exact_at(first.as_mut_slice(), 0)?;
+            if let Some(what) = whose(first.as_slice()) {
+                return Err(BlockError::InUse { what });
+            }
+            if is_of_a_raid(&file, size_bytes, align)? {
+                let what = "a member of a RAID";
+                return Err(BlockError::InUse { what });
+            }
             let sb = Superblock::new(size_bytes, block_size);
             write_superblock(&file, &sb, align)?;
             write_empty_bitmaps(&file, &sb, align)?;
@@ -378,25 +457,50 @@ fn bitmap_region_bytes(sb: &Superblock) -> usize {
 /// Open `path` with the strategy's flags, retrying without `O_DIRECT`
 /// if the filesystem rejects it (e.g. tmpfs) so a misconfigured mount
 /// degrades to buffered rather than failing to start.
+///
+/// A block device is opened for this process alone: the kernel refuses that while it is
+/// mounted, or part of a volume or RAID that runs.
+///
+/// A tool that looks at disks while the machine starts can have it for a moment.
 fn open_with_strategy(path: &Path, strategy: IoStrategy) -> Result<File, BlockError> {
-    let flags = open_flags(strategy);
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    if flags != 0 {
-        opts.custom_flags(flags);
+    let until = Instant::now() + BUSY_FOR;
+    loop {
+        match open_alone(path, strategy) {
+            Err(BlockError::Busy) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            opened => return opened,
+        }
     }
-    match opts.open(path) {
+}
+
+fn open_alone(path: &Path, strategy: IoStrategy) -> Result<File, BlockError> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let is_block = std::fs::metadata(path).is_ok_and(|m| m.file_type().is_block_device());
+    let alone = if is_block { libc::O_EXCL } else { 0 };
+    let open = |flags: i32| {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).custom_flags(flags | alone);
+        opts.open(path)
+    };
+    let flags = open_flags(strategy);
+    match open(flags) {
         Ok(f) => Ok(f),
+        Err(e) if is_open_elsewhere(&e) => Err(BlockError::Busy),
         Err(e) if flags != 0 => {
             tracing::warn!(
                 device = %path.display(),
                 error = %e,
                 "raw device open with O_DIRECT failed — retrying buffered",
             );
-            Ok(OpenOptions::new().read(true).write(true).open(path)?)
+            Ok(open(0)?)
         }
         Err(e) => Err(BlockError::Io(e)),
     }
+}
+
+fn is_open_elsewhere(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EBUSY)
 }
 
 /// Write the superblock into the first block via an aligned buffer.
@@ -566,6 +670,53 @@ mod tests {
         let ext = d.alloc(4096).unwrap();
         let oversize = vec![0xABu8; usize::try_from(ext.length).unwrap() + 1];
         assert!(d.write(&ext, &oversize).is_err());
+    }
+
+    /// ADR-050 rev 3, D9.
+    #[test]
+    fn a_disk_of_somebody_else_is_not_formatted() {
+        let dir = tempfile::tempdir().unwrap();
+        for (n, (at, mark, what)) in OF_OTHERS.iter().enumerate() {
+            let path = dir.path().join(n.to_string());
+            let mut there = vec![0u8; 1 << 20];
+            there[*at..at + mark.len()].copy_from_slice(mark);
+            std::fs::write(&path, &there).unwrap();
+            let refused = RawBlockDevice::open_or_init(&path).err();
+            assert!(
+                matches!(refused, Some(BlockError::InUse { what: is }) if is == *what),
+                "{what}"
+            );
+            assert!(std::fs::read(&path).unwrap() == there, "{what}");
+            // What is ours is ours, whatever is behind the first block.
+            std::fs::write(&path, vec![0u8; 1 << 20]).unwrap();
+            let id = RawBlockDevice::open_or_init(&path).unwrap().device_id();
+            assert_eq!(RawBlockDevice::open_or_init(&path).unwrap().device_id(), id);
+        }
+    }
+
+    /// The older formats of Linux' RAID leave the start of the disk alone.
+    #[test]
+    fn a_disk_of_a_raid_is_known_by_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = (3 << 20) + 5 * 512;
+        // By hand from the kernel's `md` for this size: 64 KiB of the last whole 64 KiB, and
+        // 8 KiB from the end, down to 4 KiB.
+        for (name, at) in [("0.90", 3_080_192), ("1.0", 3_137_536)] {
+            let path = dir.path().join(name);
+            let mut there = vec![0u8; size];
+            there[at..at + 4].copy_from_slice(&[0xfc, 0x4e, 0x2b, 0xa9]);
+            std::fs::write(&path, &there).unwrap();
+            let refused = RawBlockDevice::open_or_init(&path).err();
+            assert!(matches!(refused, Some(BlockError::InUse { .. })), "{name}");
+            assert!(std::fs::read(&path).unwrap() == there, "{name}");
+            // Also if the disk's blocks are larger than what is left behind that place.
+            let disk = File::open(&path).unwrap();
+            assert!(is_of_a_raid(&disk, size as u64, 16_384).unwrap(), "{name}");
+        }
+        let blank = dir.path().join("blank");
+        std::fs::write(&blank, vec![0; size]).unwrap();
+        let blank = File::open(&blank).unwrap();
+        assert!(!is_of_a_raid(&blank, size as u64, 16_384).unwrap());
     }
 
     #[test]

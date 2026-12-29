@@ -23,6 +23,7 @@ pub(crate) mod cli;
 pub(crate) mod cluster_control;
 mod config;
 pub(crate) mod control_audit;
+pub(crate) mod devices;
 pub(crate) mod drain_driver;
 mod ds_certificate;
 pub(crate) mod event_streams;

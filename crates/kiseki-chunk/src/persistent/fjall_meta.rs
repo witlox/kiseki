@@ -36,12 +36,13 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode};
-use kiseki_block::Place;
+use kiseki_block::{Extent, Place, PlaceState};
 use kiseki_common::ids::ChunkId;
 use kiseki_common::locks::LockOrDie;
 
@@ -72,6 +73,91 @@ pub struct FjallMetaStore {
     /// `PersistentChunkStore::set_sync_per_write`.
     sync_per_write: AtomicBool,
     unsynced: Arc<Unsynced>,
+}
+
+/// A record, and the places in it that were asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    /// The chunk.
+    pub chunk_id: ChunkId,
+    /// Which fragment of it, of which set. `None`: the whole copy.
+    pub part: Option<(u32, FragmentSet)>,
+    /// In the order of the record.
+    pub extents: Vec<Extent>,
+}
+
+/// The records of a store, of chunks and then of fragments.
+pub struct Records {
+    chunks_ks: Keyspace,
+    fragments_ks: Keyspace,
+}
+
+/// How far a walk through [`Records`] has come: the last key that was looked at.
+#[derive(Clone, Debug, Default)]
+pub struct Walk {
+    among_fragments: bool,
+    after: Vec<u8>,
+}
+
+impl Records {
+    /// Goes on with a walk and returns the next records, `most` of them or fewer, that name
+    /// a place that `wanted` wants. None: the walk is over. A record that is there during
+    /// the whole walk is found, also if it is changed meanwhile.
+    ///
+    /// # Errors
+    /// [`ChunkError::Fjall`] if the database cannot be read, and [`ChunkError::Io`] if a
+    /// record cannot.
+    pub fn next(
+        &self,
+        walk: &mut Walk,
+        most: usize,
+        wanted: impl Fn(&Extent) -> bool,
+    ) -> Result<Vec<Named>, ChunkError> {
+        let mut found = Vec::new();
+        loop {
+            let of_fragments = walk.among_fragments;
+            let keyspace = if of_fragments {
+                &self.fragments_ks
+            } else {
+                &self.chunks_ks
+            };
+            // An empty key is before every key.
+            let from = (Bound::Excluded(walk.after.clone()), Bound::Unbounded);
+            for entry in keyspace.range::<Vec<u8>, _>(from) {
+                let (key, value) = entry.into_inner()?;
+                walk.after = key.to_vec();
+                let mut named = if of_fragments {
+                    let record = decode_fragment(value.as_ref())?;
+                    Named {
+                        chunk_id: ChunkId(record.chunk_id),
+                        part: Some((record.fragment_index, record.auth_tag)),
+                        extents: vec![record.extent()],
+                    }
+                } else {
+                    let record = decode_chunk(value.as_ref())?;
+                    Named {
+                        chunk_id: ChunkId(record.chunk_id),
+                        part: None,
+                        extents: record.extents(),
+                    }
+                };
+                named.extents.retain(&wanted);
+                if !named.extents.is_empty() {
+                    found.push(named);
+                }
+                if found.len() >= most {
+                    return Ok(found);
+                }
+            }
+            if of_fragments {
+                return Ok(found);
+            }
+            *walk = Walk {
+                among_fragments: true,
+                after: Vec::new(),
+            };
+        }
+    }
 }
 
 /// Whether there is anything to sync. The server asks ten times a second, and
@@ -191,11 +277,17 @@ impl FjallMetaStore {
 
     /// The list is only ever added to, so that no record's place moves. It is
     /// on the disk when this returns.
+    ///
+    /// The state of a device is written only if it is not the usual one. A version that does
+    /// not know states refuses such a list: it would put data on the device.
     pub fn put_devices(&self, places: &[Place]) -> Result<(), ChunkError> {
         let mut batch = self.batch_for_write();
         for (n, place) in (0u32..).zip(places) {
             let mut value = place.device_id.to_vec();
             value.extend(place.bytes.to_be_bytes());
+            if place.state != PlaceState::Healthy {
+                value.push(place.state as u8);
+            }
             batch.insert(&self.devices_ks, n.to_be_bytes(), value);
         }
         self.commit(batch)?;
@@ -208,10 +300,17 @@ impl FjallMetaStore {
         for entry in self.devices_ks.iter() {
             let (_, value) = entry.into_inner()?;
             let split = value.split_first_chunk::<16>();
-            let place = split.and_then(|(id, bytes)| {
+            let place = split.and_then(|(id, rest)| {
+                let (bytes, state) = rest.split_first_chunk::<8>()?;
+                let state = match state {
+                    [] => PlaceState::Healthy,
+                    [code] => PlaceState::from_code(*code)?,
+                    _ => return None,
+                };
                 Some(Place {
                     device_id: *id,
-                    bytes: u64::from_be_bytes(bytes.try_into().ok()?),
+                    bytes: u64::from_be_bytes(*bytes),
+                    state,
                 })
             });
             places.push(place.ok_or_else(|| ChunkError::Io("device list: unreadable".into()))?);
@@ -275,6 +374,14 @@ impl FjallMetaStore {
         let mut batch = self.batch_for_write();
         batch.insert(&self.fragments_ks, key.to_vec(), bytes);
         self.commit(batch)
+    }
+
+    /// The records as they are stored, to be looked through without any lock.
+    pub fn records(&self) -> Records {
+        Records {
+            chunks_ks: self.chunks_ks.clone(),
+            fragments_ks: self.fragments_ks.clone(),
+        }
     }
 
     /// Remove these fragments of a chunk, all or none.

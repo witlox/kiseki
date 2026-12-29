@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -259,7 +259,7 @@
+         let leave = devices.iter().any(|d| d.device_id == device && d.taken > 0);
+         let stay = devices.iter().filter(|d| d.device_id != device);
+         let room = stay.map(|d| d.total).sum::<u64>() / SEGMENTS;
+-        if leave && taken > room {
++        if leave && taken > room && room == 0 {
+             return Err(NotBegun::Segments { taken, room });
+         }
+         Ok(())

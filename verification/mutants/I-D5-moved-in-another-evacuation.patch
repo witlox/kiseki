@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -507,7 +507,7 @@
+         for (i, copy) in copies.iter().enumerate() {
+             let store = self.store.read();
+             // In another evacuation the same places can have something else.
+-            let swapped = if self.changes.load(Ordering::SeqCst) == changes {
++            let swapped = if true {
+                 store.is_at(copy.named, &copy.to)
+             } else {
+                 Ok(false)

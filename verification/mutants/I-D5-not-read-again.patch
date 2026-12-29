@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -595,7 +595,7 @@
+                 return Found::Gone;
+             };
+             // Maybe this time.
+-            return if named.extents == [f.extent()] && self.pool.has(&f.extent()) {
++            return if false {
+                 Found::Here(vec![f.data_bytes], self.tier_of(&f.pool_name))
+             } else {
+                 Found::NotReadable

@@ -17,8 +17,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kiseki_chunk::evacuation::{EvacuationProgress, EvacuationRegistry};
-use kiseki_chunk::pool::{AffinityPool, DeviceClass, DurabilityStrategy, PoolDevice};
+use kiseki_chunk::pool::{AffinityPool, DeviceClass, DurabilityStrategy};
 use kiseki_chunk_cluster::maintenance::MaintenanceMode;
 use kiseki_chunk_cluster::repair_tracker::{
     RepairRecord, RepairState, RepairTracker, RepairTrigger,
@@ -33,7 +32,10 @@ use prometheus::IntCounterVec;
 use tonic::codegen::tokio_stream::Stream;
 use tonic::{Code, Request, Response, Status};
 
+use crate::devices::Devices;
 use crate::pool_overrides::{PoolMutationDeps, PoolThresholds};
+
+mod devices;
 
 /// Handler for `StorageAdminService`. Holds `Arc` deps each RPC
 /// needs. Optional fields cover the W4-W7 surfaces — left `None`
@@ -76,9 +78,8 @@ pub struct StorageAdminGrpc {
     /// Per-shard maintenance flag store (ADR-025 W4). `None` =
     /// `SetShardMaintenance` returns `FailedPrecondition`.
     maintenance: Option<Arc<MaintenanceMode>>,
-    /// In-flight evacuation registry (ADR-025 W4). `None` =
-    /// `CancelEvacuation` returns `FailedPrecondition`.
-    evacuations: Option<Arc<EvacuationRegistry>>,
+    /// The node's data devices (ADR-050 rev 3). `None`: the store is in memory, and has none.
+    devices: Option<Arc<Devices>>,
     /// Fetches the signing keys of identity providers (ADR-059 D2). `None`: the operator
     /// permits no host.
     provider_keys: Option<Arc<crate::cluster_control::provider_keys::ProviderKeys>>,
@@ -177,7 +178,7 @@ impl StorageAdminGrpc {
             audit: None,
             tuning: None,
             maintenance: None,
-            evacuations: None,
+            devices: None,
             provider_keys: None,
             policies: None,
             forced: None,
@@ -281,13 +282,10 @@ impl StorageAdminGrpc {
         self
     }
 
-    /// Builder: attach the in-flight evacuation registry
-    /// (ADR-025 W4). The orchestrator that starts an evacuation
-    /// (W5 `EvacuateDevice`) registers each progress handle here;
-    /// the admin RPC looks up by id to cancel.
+    /// Builder: attach the data devices of the node.
     #[must_use]
-    pub fn with_evacuations(mut self, r: Arc<EvacuationRegistry>) -> Self {
-        self.evacuations = Some(r);
+    pub fn with_devices(mut self, devices: Arc<Devices>) -> Self {
+        self.devices = Some(devices);
         self
     }
 
@@ -318,8 +316,7 @@ impl StorageAdminGrpc {
     }
 
     /// I-D2: run a device state transition a cluster admin caused under
-    /// audit, with the admin's identity. Only the transitions the shipped
-    /// code makes are recorded: joining a pool and removal.
+    /// audit, with the admin's identity.
     async fn audit_device_transition<T, Fut>(
         &self,
         admin: &str,
@@ -371,6 +368,9 @@ impl StorageAdminGrpc {
                 d if d.is_empty() => audit_text![action, ": applied"],
                 d => audit_text![action, ": applied (", d, ")"],
             },
+            Err(status) if status.code() == Code::Unknown => {
+                audit_text![action, ": outcome not known"]
+            }
             Err(status) => audit_text![action, ": refused: ", Reported(reason(status))],
         };
         if let Err(e) = audit
@@ -783,42 +783,6 @@ fn pool_to_proto_with_overrides(
     }
 }
 
-/// Back-compat wrapper for callers that don't have access to a
-/// pool-overrides store (cluster-status flat list, BDD harnesses).
-fn pool_to_proto(pool: &kiseki_chunk::pool::AffinityPool) -> pb::PoolInfo {
-    pool_to_proto_with_overrides(pool, None)
-}
-
-fn device_class_to_wire(class: kiseki_chunk::pool::DeviceClass) -> &'static str {
-    match class {
-        kiseki_chunk::pool::DeviceClass::NvmeSsd => "nvme_ssd",
-        kiseki_chunk::pool::DeviceClass::Ssd => "sata_ssd",
-        kiseki_chunk::pool::DeviceClass::Hdd => "hdd",
-        kiseki_chunk::pool::DeviceClass::Mixed => "mixed",
-    }
-}
-
-fn device_to_proto(
-    pool: &kiseki_chunk::pool::AffinityPool,
-    dev: &kiseki_chunk::pool::PoolDevice,
-) -> pb::DeviceInfo {
-    // Per-device capacity/used isn't tracked separately today —
-    // split the pool's totals across the device list as an
-    // approximation. ADR-024's per-device tracking is a W5 follow-up.
-    let n = pool.devices.len().max(1) as u64;
-    pb::DeviceInfo {
-        device_id: dev.id.clone(),
-        pool_name: pool.name.clone(),
-        device_class: device_class_to_wire(pool.device_class).to_owned(),
-        capacity_bytes: pool.capacity_bytes / n,
-        used_bytes: pool.used_bytes / n,
-        online: dev.online,
-        evacuating: false, // W5 wires drain orchestrator state
-        evacuation_pct: 0,
-        sampled_at: StorageAdminGrpc::now_iso(),
-    }
-}
-
 #[async_trait]
 impl StorageAdminService for StorageAdminGrpc {
     type DeviceHealthStream =
@@ -832,23 +796,7 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::ListDevicesRequest>,
     ) -> Result<Response<pb::ListDevicesResponse>, Status> {
         self.with_obs("StorageAdminService.ListDevices", || async move {
-            let store = self.chunk_store.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.ListDevices: chunk_store dep not wired \
-                     (call StorageAdminGrpc::with_chunk_store at construction)",
-                )
-            })?;
-            let filter = req.into_inner().pool_name;
-            let pools = store.snapshot_pools().await;
-            let mut devices = Vec::new();
-            for pool in &pools {
-                if !filter.is_empty() && pool.name != filter {
-                    continue;
-                }
-                for dev in &pool.devices {
-                    devices.push(device_to_proto(pool, dev));
-                }
-            }
+            let devices = self.devices_of_node(&req.get_ref().pool_name).await?;
             Ok(Response::new(pb::ListDevicesResponse { devices }))
         })
         .await
@@ -859,83 +807,21 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::GetDeviceRequest>,
     ) -> Result<Response<pb::DeviceInfo>, Status> {
         self.with_obs("StorageAdminService.GetDevice", || async move {
-            let store = self.chunk_store.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.GetDevice: chunk_store dep not wired",
-                )
-            })?;
-            let id = req.into_inner().device_id;
-            if id.is_empty() {
-                return Err(Status::invalid_argument("device_id is required"));
-            }
-            let (pool_name, dev) = store
-                .find_device(&id)
-                .await
-                .ok_or_else(|| Status::not_found(format!("device {id} not found")))?;
-            // Need the pool too for per-device fields. snapshot_pools is
-            // already a small list; one extra walk is fine.
-            let pool = store
-                .snapshot_pools()
-                .await
-                .into_iter()
-                .find(|p| p.name == pool_name)
-                .ok_or_else(|| {
-                    Status::internal(format!(
-                        "device {id} found but its pool {pool_name} disappeared",
-                    ))
-                })?;
-            Ok(Response::new(device_to_proto(&pool, &dev)))
+            let device = self.one_device(&req.get_ref().device_id).await?;
+            Ok(Response::new(device))
         })
         .await
     }
 
     async fn add_device(
         &self,
-        req: Request<pb::AddDeviceRequest>,
+        _req: Request<pb::AddDeviceRequest>,
     ) -> Result<Response<pb::AddDeviceResponse>, Status> {
         self.with_obs("StorageAdminService.AddDevice", || async move {
-            let store = self.chunk_store.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.AddDevice: chunk_store dep not wired",
-                )
-            })?;
-            let admin = caller_identity(&req);
-            let r = req.into_inner();
-            if r.pool_name.is_empty() {
-                return Err(Status::invalid_argument("pool_name is required"));
-            }
-            if r.device_id.is_empty() {
-                return Err(Status::invalid_argument("device_id is required"));
-            }
-            let description = audit_text![
-                "device ",
-                Named(&r.device_id),
-                ": -> Healthy (added to pool ",
-                Named(&r.pool_name),
-                ")"
-            ];
-            let device = PoolDevice {
-                id: r.device_id,
-                online: true,
-            };
-            self.audit_device_transition(&admin, description, async {
-                store
-                    .add_device_to_pool(&r.pool_name, device)
-                    .await
-                    .map_err(|e| {
-                        if e.contains("not found") {
-                            Status::not_found(e)
-                        } else if e.contains("already") {
-                            Status::already_exists(e)
-                        } else {
-                            Status::internal(e)
-                        }
-                    })
-            })
-            .await?;
-            Ok(Response::new(pb::AddDeviceResponse {
-                committed_at_log_index: 0,
-            }))
+            Err(Status::unimplemented(
+                "a node gets its devices when it starts: add the path to KISEKI_RAW_DEVICES, and \
+                 restart the node (ADR-050)",
+            ))
         })
         .await
     }
@@ -945,33 +831,9 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::RemoveDeviceRequest>,
     ) -> Result<Response<pb::RemoveDeviceResponse>, Status> {
         self.with_obs("StorageAdminService.RemoveDevice", || async move {
-            let store = self.chunk_store.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.RemoveDevice: chunk_store dep not wired",
-                )
-            })?;
             let admin = caller_identity(&req);
-            let id = req.into_inner().device_id;
-            if id.is_empty() {
-                return Err(Status::invalid_argument("device_id is required"));
-            }
-            self.audit_device_transition(
-                &admin,
-                audit_text!["device ", Named(&id), ": -> Removed"],
-                async {
-                    store.remove_device(&id).await.map_err(|e| {
-                        if e.contains("not found") {
-                            Status::not_found(e)
-                        } else {
-                            Status::internal(e)
-                        }
-                    })
-                },
-            )
-            .await?;
-            Ok(Response::new(pb::RemoveDeviceResponse {
-                committed_at_log_index: 0,
-            }))
+            let taken = self.take_out(&admin, &req.get_ref().device_id).await?;
+            Ok(Response::new(taken))
         })
         .await
     }
@@ -981,41 +843,8 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::EvacuateDeviceRequest>,
     ) -> Result<Response<pb::EvacuateDeviceResponse>, Status> {
         self.with_obs("StorageAdminService.EvacuateDevice", || async move {
-            let store = self.chunk_store.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.EvacuateDevice: chunk_store dep not wired",
-                )
-            })?;
-            let registry = self.evacuations.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.EvacuateDevice: evacuation registry dep not wired",
-                )
-            })?;
-            let r = req.into_inner();
-            if r.device_id.is_empty() {
-                return Err(Status::invalid_argument("device_id is required"));
-            }
-            // Confirm the device exists before registering an
-            // evacuation entry — otherwise CancelEvacuation has
-            // a dangling id with no worker to cancel.
-            let _ = store
-                .find_device(&r.device_id)
-                .await
-                .ok_or_else(|| Status::not_found(format!("device {} not found", r.device_id)))?;
-            // Stable evac id; the drain orchestrator (ADR-035 +
-            // future Raft delta) will be the producer of the
-            // actual progress updates.
-            let evacuation_id = uuid::Uuid::new_v4().to_string();
-            // Stub progress: 16-byte device id (we synthesize
-            // since the API uses a string id; pad/truncate via
-            // a hash so cancel correlation works without coupling
-            // to a specific id format).
-            let mut dev_bytes = [0u8; 16];
-            for (i, b) in r.device_id.as_bytes().iter().take(16).enumerate() {
-                dev_bytes[i] = *b;
-            }
-            let progress = Arc::new(EvacuationProgress::new(dev_bytes, 0));
-            registry.register(evacuation_id.clone(), progress);
+            let admin = caller_identity(&req);
+            let evacuation_id = self.evacuate(&admin, req.get_ref()).await?;
             Ok(Response::new(pb::EvacuateDeviceResponse {
                 evacuation_id,
                 committed_at_log_index: 0,
@@ -1029,21 +858,9 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::CancelEvacuationRequest>,
     ) -> Result<Response<pb::CancelEvacuationResponse>, Status> {
         self.with_obs("StorageAdminService.CancelEvacuation", || async move {
-            let registry = self.evacuations.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.CancelEvacuation: evacuation registry dep not wired",
-                )
-            })?;
-            let id = req.into_inner().evacuation_id;
-            if id.is_empty() {
-                return Err(Status::invalid_argument("evacuation_id is required"));
-            }
-            if !registry.cancel(&id) {
-                return Err(Status::not_found(format!("evacuation {id} not found")));
-            }
-            // committed_at_log_index = 0 — node-local mutation;
-            // W5 will replicate the cancellation via Raft if it
-            // turns out cluster-wide visibility is needed.
+            let admin = caller_identity(&req);
+            self.cancel_evacuation_of(&admin, &req.get_ref().evacuation_id)
+                .await?;
             Ok(Response::new(pb::CancelEvacuationResponse {
                 committed_at_log_index: 0,
             }))
@@ -1067,7 +884,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 .snapshot_pools()
                 .await
                 .iter()
-                .map(pool_to_proto)
+                .map(|pool| self.pool_info(pool, None))
                 .collect();
             Ok(Response::new(pb::ListPoolsResponse { pools }))
         })
@@ -1099,9 +916,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 .pool_mutations
                 .as_ref()
                 .and_then(|d| d.thresholds.get(&name));
-            Ok(Response::new(pool_to_proto_with_overrides(
-                &pool, overrides,
-            )))
+            Ok(Response::new(self.pool_info(&pool, overrides)))
         })
         .await
     }
@@ -1527,12 +1342,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 .pool_mutations
                 .as_ref()
                 .and_then(|d| d.thresholds.get(&name));
-            let pool_proto = pool_to_proto_with_overrides(&pool, overrides);
-            let devices = pool
-                .devices
-                .iter()
-                .map(|d| device_to_proto(&pool, d))
-                .collect();
+            let pool_proto = self.pool_info(&pool, overrides);
             let fill_pct = pool
                 .used_bytes
                 .saturating_mul(100)
@@ -1549,7 +1359,7 @@ impl StorageAdminService for StorageAdminGrpc {
             };
             Ok(Response::new(pb::AdminPoolStatus {
                 pool: Some(pool_proto),
-                devices,
+                devices: Vec::new(), // A device belongs to no pool.
                 capacity_state: capacity_state.to_owned(),
                 // Per-pool chunk count + fragment count requires a
                 // chunk-store query that doesn't exist yet (the underlying
@@ -3777,6 +3587,8 @@ pub fn control_plaintext_interceptor(mut req: Request<()>) -> Result<Request<()>
 
 #[cfg(test)]
 mod tests {
+    use kiseki_chunk::pool::PoolDevice;
+
     use super::*;
 
     fn role_cert(cn: &str, ou: &str) -> Vec<u8> {
@@ -4268,7 +4080,7 @@ mod tests {
         );
         assert_eq!(control_role_for(None), CallerRole::Unknown);
     }
-    use kiseki_chunk::pool::{AffinityPool, DeviceClass, DurabilityStrategy, PoolDevice};
+    use kiseki_chunk::pool::{AffinityPool, DeviceClass, DurabilityStrategy};
     use kiseki_chunk::store::ChunkStore;
     use kiseki_chunk::SyncBridge;
     use kiseki_chunk_cluster::repair_tracker::{RepairTracker, RepairTrigger};
@@ -4368,83 +4180,6 @@ mod tests {
     // ====================================================================
     // W2 — read-only RPCs (real-impl tests)
     // ====================================================================
-
-    #[tokio::test]
-    async fn list_devices_returns_every_device_across_pools() {
-        let (svc, _) = fixture_with_pools();
-        let resp = svc
-            .list_devices(Request::new(pb::ListDevicesRequest::default()))
-            .await
-            .expect("list_devices ok");
-        let devices = resp.into_inner().devices;
-        assert_eq!(devices.len(), 4, "3 nvme + 1 hdd = 4");
-        // Per-device fields
-        let nvme: Vec<_> = devices
-            .iter()
-            .filter(|d| d.pool_name == "fast-nvme")
-            .collect();
-        assert_eq!(nvme.len(), 3);
-        assert!(nvme.iter().all(|d| d.device_class == "nvme_ssd"));
-        // Per-device capacity = pool / device_count = 10G / 3 ≈ 3.33G
-        assert!(nvme.iter().all(|d| d.capacity_bytes == 10_000_000_000 / 3));
-        // Online state propagates: 2 of 3 nvme are online + the hdd.
-        assert_eq!(
-            devices.iter().filter(|d| d.online).count(),
-            3,
-            "2 online nvme + 1 online hdd",
-        );
-    }
-
-    #[tokio::test]
-    async fn list_devices_filters_by_pool() {
-        let (svc, _) = fixture_with_pools();
-        let resp = svc
-            .list_devices(Request::new(pb::ListDevicesRequest {
-                pool_name: "bulk-hdd".into(),
-            }))
-            .await
-            .expect("list_devices ok");
-        let devices = resp.into_inner().devices;
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].device_id, "hdd-x");
-    }
-
-    #[tokio::test]
-    async fn get_device_finds_by_id() {
-        let (svc, _) = fixture_with_pools();
-        let resp = svc
-            .get_device(Request::new(pb::GetDeviceRequest {
-                device_id: "nvme-c".into(),
-            }))
-            .await
-            .expect("get_device ok");
-        let dev = resp.into_inner();
-        assert_eq!(dev.device_id, "nvme-c");
-        assert_eq!(dev.pool_name, "fast-nvme");
-        assert!(!dev.online, "nvme-c is the offline one in the fixture");
-    }
-
-    #[tokio::test]
-    async fn get_device_missing_returns_not_found() {
-        let (svc, _) = fixture_with_pools();
-        let err = svc
-            .get_device(Request::new(pb::GetDeviceRequest {
-                device_id: "no-such-device".into(),
-            }))
-            .await
-            .expect_err("should be not_found");
-        assert_eq!(err.code(), Code::NotFound);
-    }
-
-    #[tokio::test]
-    async fn get_device_empty_id_returns_invalid_argument() {
-        let (svc, _) = fixture_with_pools();
-        let err = svc
-            .get_device(Request::new(pb::GetDeviceRequest::default()))
-            .await
-            .expect_err("should be invalid_argument");
-        assert_eq!(err.code(), Code::InvalidArgument);
-    }
 
     #[tokio::test]
     async fn list_pools_returns_both_pools_with_correct_durability() {
@@ -4614,7 +4349,7 @@ mod tests {
         );
         let pool = ps.pool.expect("inner pool present");
         assert_eq!(pool.pool_name, "bulk-hdd");
-        assert_eq!(ps.devices.len(), 1);
+        assert_eq!(ps.devices, [], "a device belongs to no pool");
     }
 
     #[tokio::test]
@@ -4796,54 +4531,13 @@ mod tests {
         assert_eq!(err.code(), Code::FailedPrecondition);
     }
 
-    /// I-D2: a device's removal is recorded with the admin once it took
-    /// effect; removing an unknown device records nothing.
-    #[tokio::test]
-    async fn device_removal_is_audited_with_the_admin() {
-        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
-        let audit = Arc::new(AuditLog::new());
-        let (grpc, _, _) = fixture_for_w5();
-        let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
-        let remove = |id: &str| {
-            let mut req = Request::new(pb::RemoveDeviceRequest {
-                device_id: id.into(),
-            });
-            req.extensions_mut()
-                .insert(AdminIdentity("CN=ops-alice".into()));
-            req
-        };
-        grpc.remove_device(remove("dev-1")).await.expect("ok");
-        assert!(grpc.remove_device(remove("dev-404")).await.is_err());
-        let lines: Vec<(String, String)> = audit
-            .query(&AuditQuery {
-                tenant_id: None,
-                from: kiseki_common::ids::SequenceNumber(0),
-                limit: 100,
-                event_type: None,
-            })
-            .iter()
-            .map(|e| (e.actor.to_string(), e.description.to_string()))
-            .collect();
-        let alice = |d: &str| ("CN=ops-alice".to_owned(), d.to_owned());
-        assert_eq!(lines.len(), 4, "{lines:?}");
-        assert_eq!(lines[0], alice("device dev-1: -> Removed: requested"));
-        assert_eq!(lines[1], alice("device dev-1: -> Removed: applied"));
-        assert_eq!(lines[2], alice("device dev-404: -> Removed: requested"));
-        assert!(
-            lines[3]
-                .1
-                .starts_with("device dev-404: -> Removed: refused: "),
-            "I-D2: each attempted transition, with its admin and outcome: {lines:?}"
-        );
-    }
-
     /// I-T4c: a cluster admin's pool modification is recorded with the
     /// admin's identity before it is attempted, then with its outcome.
     #[tokio::test]
     async fn pool_modifications_are_audited_with_the_admin() {
         use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
         let audit = Arc::new(AuditLog::new());
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
         let thresholds = |warning| {
             let mut req = Request::new(pb::SetPoolThresholdsRequest {
@@ -4915,7 +4609,7 @@ mod tests {
     #[tokio::test]
     async fn a_pool_change_the_audit_log_cannot_record_is_not_made() {
         use kiseki_audit::store::AuditOps;
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         let grpc = grpc.with_audit(Arc::new(RefusingAudit) as Arc<dyn AuditOps + Send + Sync>);
         let mut req = Request::new(pb::SetPoolThresholdsRequest {
             pool_name: "primary".into(),
@@ -5096,12 +4790,6 @@ mod tests {
         (grpc, m)
     }
 
-    fn fixture_with_evacuations() -> (StorageAdminGrpc, Arc<EvacuationRegistry>) {
-        let r = Arc::new(EvacuationRegistry::new());
-        let grpc = StorageAdminGrpc::for_tests().with_evacuations(Arc::clone(&r));
-        (grpc, r)
-    }
-
     #[tokio::test]
     async fn set_shard_maintenance_flips_flag_in_shared_store() {
         let (grpc, store) = fixture_with_maintenance();
@@ -5237,44 +4925,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_evacuation_cancels_registered_progress() {
-        use kiseki_chunk::evacuation::EvacuationProgress;
-        let (grpc, registry) = fixture_with_evacuations();
-        let progress = Arc::new(EvacuationProgress::new([0xAB; 16], 100));
-        registry.register("evac-001".into(), Arc::clone(&progress));
-        grpc.cancel_evacuation(Request::new(pb::CancelEvacuationRequest {
-            evacuation_id: "evac-001".into(),
-        }))
-        .await
-        .expect("ok");
-        assert!(progress
-            .cancelled
-            .load(std::sync::atomic::Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn cancel_evacuation_unknown_id_returns_not_found() {
-        let (grpc, _) = fixture_with_evacuations();
-        let r = grpc
-            .cancel_evacuation(Request::new(pb::CancelEvacuationRequest {
-                evacuation_id: "no-such-evac".into(),
-            }))
-            .await;
-        assert_eq!(r.expect_err("err").code(), Code::NotFound);
-    }
-
-    #[tokio::test]
-    async fn cancel_evacuation_empty_id_returns_invalid_argument() {
-        let (grpc, _) = fixture_with_evacuations();
-        let r = grpc
-            .cancel_evacuation(Request::new(pb::CancelEvacuationRequest {
-                evacuation_id: String::new(),
-            }))
-            .await;
-        assert_eq!(r.expect_err("err").code(), Code::InvalidArgument);
-    }
-
-    #[tokio::test]
     async fn cancel_evacuation_without_dep_returns_failed_precondition() {
         let r = fixture_empty()
             .cancel_evacuation(Request::new(pb::CancelEvacuationRequest {
@@ -5381,15 +5031,11 @@ mod tests {
 
     // -- W5 (Pool / device / shard mutations) — landed --
 
-    /// Build a fixture with `chunk_store` + `evacuations` +
+    /// Build a fixture with `chunk_store` +
     /// `pool_mutations` all wired (W5 needs all three for the
     /// full surface). Returns the chunk store handle for tests
     /// that want to inspect post-RPC state.
-    fn fixture_for_w5() -> (
-        StorageAdminGrpc,
-        Arc<dyn kiseki_chunk::AsyncChunkOps>,
-        Arc<EvacuationRegistry>,
-    ) {
+    fn fixture_for_w5() -> (StorageAdminGrpc, Arc<dyn kiseki_chunk::AsyncChunkOps>) {
         let store = ChunkStore::new();
         store.add_pool(AffinityPool {
             name: "primary".into(),
@@ -5405,124 +5051,15 @@ mod tests {
             ..Default::default()
         });
         let chunk_store: Arc<dyn kiseki_chunk::AsyncChunkOps> = Arc::new(SyncBridge::new(store));
-        let evacuations = Arc::new(EvacuationRegistry::new());
         let grpc = StorageAdminGrpc::for_tests()
             .with_chunk_store(Arc::clone(&chunk_store))
-            .with_evacuations(Arc::clone(&evacuations))
             .with_pool_mutations(crate::pool_overrides::PoolMutationDeps::new());
-        (grpc, chunk_store, evacuations)
-    }
-
-    #[tokio::test]
-    async fn add_device_appends_to_pool_visible_via_list_devices() {
-        let (grpc, _store, _) = fixture_for_w5();
-        grpc.add_device(Request::new(pb::AddDeviceRequest {
-            pool_name: "primary".into(),
-            device_id: "new-dev".into(),
-            capacity_bytes: 0,
-            device_class: String::new(),
-        }))
-        .await
-        .expect("ok");
-        let r = grpc
-            .list_devices(Request::new(pb::ListDevicesRequest::default()))
-            .await
-            .expect("ok");
-        let ids: Vec<String> = r
-            .into_inner()
-            .devices
-            .into_iter()
-            .map(|d| d.device_id)
-            .collect();
-        assert!(ids.iter().any(|i| i == "new-dev"));
-    }
-
-    #[tokio::test]
-    async fn add_device_duplicate_returns_already_exists() {
-        let (grpc, _, _) = fixture_for_w5();
-        grpc.add_device(Request::new(pb::AddDeviceRequest {
-            pool_name: "primary".into(),
-            device_id: "dev-1".into(), // already present in fixture
-            capacity_bytes: 0,
-            device_class: String::new(),
-        }))
-        .await
-        .expect_err("should already exist");
-    }
-
-    #[tokio::test]
-    async fn add_device_unknown_pool_returns_not_found() {
-        let (grpc, _, _) = fixture_for_w5();
-        let r = grpc
-            .add_device(Request::new(pb::AddDeviceRequest {
-                pool_name: "no-such".into(),
-                device_id: "x".into(),
-                capacity_bytes: 0,
-                device_class: String::new(),
-            }))
-            .await;
-        assert_eq!(r.expect_err("err").code(), Code::NotFound);
-    }
-
-    #[tokio::test]
-    async fn remove_device_strips_from_pool() {
-        let (grpc, _, _) = fixture_for_w5();
-        grpc.remove_device(Request::new(pb::RemoveDeviceRequest {
-            device_id: "dev-1".into(),
-        }))
-        .await
-        .expect("ok");
-        let r = grpc
-            .list_devices(Request::new(pb::ListDevicesRequest::default()))
-            .await
-            .expect("ok");
-        assert_eq!(
-            r.into_inner().devices,
-            [] as [kiseki_proto::v1::DeviceInfo; 0]
-        );
-    }
-
-    #[tokio::test]
-    async fn remove_device_unknown_returns_not_found() {
-        let (grpc, _, _) = fixture_for_w5();
-        let r = grpc
-            .remove_device(Request::new(pb::RemoveDeviceRequest {
-                device_id: "no-such".into(),
-            }))
-            .await;
-        assert_eq!(r.expect_err("err").code(), Code::NotFound);
-    }
-
-    #[tokio::test]
-    async fn evacuate_device_registers_in_evacuations() {
-        let (grpc, _, registry) = fixture_for_w5();
-        let r = grpc
-            .evacuate_device(Request::new(pb::EvacuateDeviceRequest {
-                device_id: "dev-1".into(),
-                throughput_mb_s: 0,
-            }))
-            .await
-            .expect("ok")
-            .into_inner();
-        assert_ne!(r.evacuation_id, "");
-        assert!(registry.cancel(&r.evacuation_id), "id must be registered");
-    }
-
-    #[tokio::test]
-    async fn evacuate_device_unknown_returns_not_found() {
-        let (grpc, _, _) = fixture_for_w5();
-        let r = grpc
-            .evacuate_device(Request::new(pb::EvacuateDeviceRequest {
-                device_id: "no-such".into(),
-                throughput_mb_s: 0,
-            }))
-            .await;
-        assert_eq!(r.expect_err("err").code(), Code::NotFound);
+        (grpc, chunk_store)
     }
 
     #[tokio::test]
     async fn create_pool_then_get_pool_round_trips() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         grpc.create_pool(Request::new(pb::CreatePoolRequest {
             pool_name: "secondary".into(),
             device_class: "ssd".into(),
@@ -5551,7 +5088,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_pool_duplicate_returns_already_exists() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         let r = grpc
             .create_pool(Request::new(pb::CreatePoolRequest {
                 pool_name: "primary".into(),
@@ -5572,7 +5109,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_pool_invalid_durability_returns_invalid_argument() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         let r = grpc
             .create_pool(Request::new(pb::CreatePoolRequest {
                 pool_name: "x".into(),
@@ -5594,7 +5131,7 @@ mod tests {
     /// What is stored under that name counts as the audit log's (ADR-009 §4).
     #[tokio::test]
     async fn create_pool_refuses_the_name_of_the_audit_segments() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         let pool = |name: &str| pb::CreatePoolRequest {
             pool_name: name.into(),
             device_class: "nvme".into(),
@@ -5612,7 +5149,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_pool_inline_durability_round_trips() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         grpc.create_pool(Request::new(pb::CreatePoolRequest {
             pool_name: "inline-meta".into(),
             device_class: "nvme".into(),
@@ -5642,7 +5179,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_pool_replication_ceiling_round_trips() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         grpc.create_pool(Request::new(pb::CreatePoolRequest {
             pool_name: "fast-r3".into(),
             device_class: "nvme".into(),
@@ -5673,7 +5210,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_pool_unknown_role_returns_invalid_argument() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         let r = grpc
             .create_pool(Request::new(pb::CreatePoolRequest {
                 pool_name: "bad-role".into(),
@@ -5694,7 +5231,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_pool_default_role_is_chunk_with_default_thresholds() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         grpc.create_pool(Request::new(pb::CreatePoolRequest {
             pool_name: "defaults".into(),
             device_class: "nvme".into(),
@@ -5731,7 +5268,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_pool_durability_swaps_strategy_on_empty_pool() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         grpc.set_pool_durability(Request::new(pb::SetPoolDurabilityRequest {
             pool_name: "primary".into(),
             durability_kind: "erasure_coding".into(),
@@ -5755,7 +5292,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_pool_thresholds_writes_through_to_get_pool() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         grpc.set_pool_thresholds(Request::new(pb::SetPoolThresholdsRequest {
             pool_name: "primary".into(),
             warning_threshold_pct: 60,
@@ -5780,7 +5317,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_pool_thresholds_validates_ordering() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         let r = grpc
             .set_pool_thresholds(Request::new(pb::SetPoolThresholdsRequest {
                 pool_name: "primary".into(),
@@ -5795,7 +5332,7 @@ mod tests {
 
     #[tokio::test]
     async fn rebalance_pool_returns_unique_id_per_call() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         let a = grpc
             .rebalance_pool(Request::new(pb::RebalancePoolRequest {
                 pool_name: "primary".into(),
@@ -5817,7 +5354,7 @@ mod tests {
 
     #[tokio::test]
     async fn rebalance_pool_unknown_returns_not_found() {
-        let (grpc, _, _) = fixture_for_w5();
+        let (grpc, _) = fixture_for_w5();
         let r = grpc
             .rebalance_pool(Request::new(pb::RebalancePoolRequest {
                 pool_name: "no-such".into(),

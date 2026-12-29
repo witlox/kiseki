@@ -1230,6 +1230,17 @@ pub async fn acquire_cluster_3_fast_gc() -> Result<Arc<Mutex<ClusterHarness>>, S
     .await
 }
 
+static CLUSTER_3_TWO_DISKS: ClusterCell = OnceCell::const_new();
+
+/// Acquire the 3-node cluster whose nodes have two data devices each (ADR-050).
+pub async fn acquire_cluster_3_two_disks() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_3_TWO_DISKS, "3-node two disks", || {
+        let disks = ("KISEKI_RAW_DEVICES".to_owned(), "disk-a,disk-b".to_owned());
+        ClusterHarness::start_with_env(NODE_COUNT_3, vec![disks])
+    })
+    .await
+}
+
 static CLUSTER_1_MTLS: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared single-node cluster handle in mTLS mode. Used
@@ -1363,6 +1374,22 @@ fn own_raft_host(raft_peers_env: &str, id: u64) -> String {
         .unwrap_or_else(|| "127.0.0.1".to_owned())
 }
 
+/// The paths of the disks with these `names` in `data_dir`. They are made for a node that never
+/// ran: one that is taken away later stays away.
+fn disks_in(data_dir: &Path, names: &str) -> Result<String, String> {
+    let new = !data_dir.join("chunks").exists();
+    let mut paths = Vec::new();
+    for name in names.split(',') {
+        let path = data_dir.join(name);
+        if new {
+            let made = std::fs::File::create(&path).and_then(|f| f.set_len(512 << 20));
+            made.map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        paths.push(path.display().to_string());
+    }
+    Ok(paths.join(","))
+}
+
 #[allow(clippy::too_many_arguments)] // peer-config trio + bootstrap + tls bundle is intrinsically wide
 fn spawn_with_env(
     binary: &Path,
@@ -1470,6 +1497,8 @@ fn spawn_with_env(
         // reserved management port.
         if k == "KISEKI_MGMT_ADDR" && v == "per-node" {
             cmd.env(k, format!("127.0.0.1:{}", ports.grpc_mgmt));
+        } else if k == "KISEKI_RAW_DEVICES" {
+            cmd.env(k, disks_in(data_dir, v)?);
         } else {
             cmd.env(k, v);
         }

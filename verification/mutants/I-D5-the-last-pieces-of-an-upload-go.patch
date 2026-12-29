@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -467,7 +467,7 @@
+                 What::NotAskedFor(one.chunk_id(), first)
+             }
+             // It can be a part of an upload that goes on for longer than that.
+-            Wanted::NotAskedFor if !self.around.scrub.may_go(rows, one.chunk_id()).await => {
++            Wanted::NotAskedFor if false => {
+                 What::Lost
+             }
+             Wanted::NotAskedFor | Wanted::No => {

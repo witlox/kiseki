@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-chunk/src/persistent_store.rs b/crates/kiseki-chunk/src/persistent_store.rs
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -1307,7 +1307,7 @@
+@@ -1400,7 +1400,7 @@
              sets.push(record);
              old
          };
@@ -8,4 +9,4 @@
 +        /* MUTANT */
          // Space is given back once the new record is stored.
          if let Some(old) = old {
-             self.release(&[extent_of(&old)]);
+             self.release(&[old.extent()]);

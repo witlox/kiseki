@@ -95,7 +95,7 @@ pub use scrub::{
     DEFAULT_ORPHAN_TTL,
 };
 pub use scrub_adapters::{FabricAvailabilityOracle, FabricRepairer, LocalChunkDeleter};
-pub use scrub_scheduler::{ScrubReport, ScrubScheduler, ShardSource};
+pub use scrub_scheduler::{LiveRows, ScrubReport, ScrubScheduler, ShardSource, Wanted};
 pub use server::{
     fabric_san_interceptor, set_fabric_deny_incoming, set_fabric_slow_ms, ClusterChunkServer,
 };

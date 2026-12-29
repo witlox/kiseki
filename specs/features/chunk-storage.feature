@@ -336,6 +336,30 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     Then S3 GET from node-3 returns the same 1MB
     And node-3 has every chunk of the object again within 60 seconds
 
+  # I-D5, I-D2, ADR-050. The other copies of the chunks are not asked: what the
+  # node moves it reads from the device itself.
+  @integration @multi-node
+  Scenario: A disk is emptied and taken out of a node that works on
+    Given a 3-node kiseki cluster whose nodes have two data devices each
+    And a client has written 40 objects of 1 MB
+    Then node-2 does not let the fuller one of its data devices be taken out
+    When that device is evacuated while the client writes 20 more, and node-2 is killed and started meanwhile
+    Then node-2 gives the device up within 90 seconds, and lets it be taken out
+    When the device is gone, and node-2 is started again
+    Then node-2 has as many chunks as node-1, and gives back every object
+    And the audit log has each step of the device
+
+  # I-D1, I-D5. Nothing can be read from a dead disk. The node gives it up when
+  # it has all that was on it from the others.
+  @integration @multi-node
+  Scenario: A dead disk is given up when its chunks are stored again
+    Given a 3-node kiseki cluster whose nodes have two data devices each
+    And a client has written 40 objects of 1 MB
+    When the fuller one of node-3's data devices dies, and is evacuated
+    Then node-3 gives the device up within 90 seconds, and lets it be taken out
+    And node-3 has as many chunks as node-1, and gives back every object
+    And the audit log says that the device is not there
+
   # I-L5, clause (D). Five nodes keep three whole copies of a chunk, six keep
   # EC 4+2. What was stored before must be found where and how it was stored.
   @integration @multi-node @ec @lemma:I-L5

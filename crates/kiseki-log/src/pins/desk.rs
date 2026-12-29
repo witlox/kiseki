@@ -134,7 +134,7 @@ mod tests {
         Ok(made.collect())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)] // Its times are exact, also on a busy machine.
     async fn those_that_wait_go_into_one_command() {
         let desk = Arc::new(PinDesk::default());
         let sent = Sent::default();

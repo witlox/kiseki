@@ -1,14 +1,12 @@
-diff --git a/crates/kiseki-chunk-cluster/src/reclaim.rs b/crates/kiseki-chunk-cluster/src/reclaim.rs
-index b66cbc3a..7617658e 100644
 --- a/crates/kiseki-chunk-cluster/src/reclaim.rs
 +++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
-@@ -93,7 +93,8 @@ impl ReclaimSweep {
-         let mut next = 0;
-         while let Some(shard) = shards.get(next).copied() {
-             next += 1;
--            for child in self.catch_up(shard).await? {
-+            let _ = self.catch_up(shard);
-+            for child in Vec::<ShardId>::new() {
-                 if !shards.contains(&child) {
-                     shards.push(child);
-                 }
+@@ -160,7 +160,8 @@
+     let mut next = 0;
+     while let Some(shard) = shards.get(next).copied() {
+         next += 1;
+-        for child in catch_up(log, shard).await? {
++        drop(catch_up(log, shard));
++        for child in Vec::<ShardId>::new() {
+             if !shards.contains(&child) {
+                 shards.push(child);
+             }

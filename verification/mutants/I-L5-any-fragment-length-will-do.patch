@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-chunk/src/persistent_store.rs b/crates/kiseki-chunk/src/persistent_store.rs
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -1226,7 +1226,7 @@
+@@ -1422,7 +1422,7 @@
              .ok_or(ChunkError::NotFound(*chunk_id))?;
-         let ciphertext = self.device.read(&extent_of(&fragment));
+         let ciphertext = self.device.read(&fragment.extent());
          let ciphertext = ciphertext.map_err(|e| ChunkError::Io(e.to_string()))?;
 -        as_long_as_recorded(&ciphertext, fragment.data_bytes)?;
 +        as_long_as_recorded(&[], fragment.data_bytes.min(0))?;

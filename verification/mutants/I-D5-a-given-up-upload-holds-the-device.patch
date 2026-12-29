@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -463,7 +463,7 @@
+             Wanted::Stored => What::Gone,
+             Wanted::Waits => What::Waits,
+             Wanted::Lost => What::Lost,
+-            Wanted::NotAskedFor if first.elapsed() < self.around.orphan_after => {
++            Wanted::NotAskedFor => {
+                 What::NotAskedFor(one.chunk_id(), first)
+             }
+             // It can be a part of an upload that goes on for longer than that.

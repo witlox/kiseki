@@ -36,45 +36,7 @@ async fn given_admin_auth(w: &mut KisekiWorld) {
 
 // === Device lifecycle ===
 
-#[when(regex = r#"^the admin adds device "([^"]*)" to pool "([^"]*)"$"#)]
-async fn when_add_device(w: &mut KisekiWorld, dev_path: String, pool: String) {
-    if let Some(mut p) = w.legacy.chunk_store.pool_mut(&pool) {
-        p.devices.push(PoolDevice {
-            id: dev_path.clone(),
-            online: true,
-        });
-        p.capacity_bytes += 1024 * 1024 * 1024; // +1GB
-    }
-    w.last_error = None;
-}
-
-#[then("the device appears in the pool device list")]
-async fn then_device_in_list(w: &mut KisekiWorld) {
-    let pool = w.legacy.chunk_store.pool("fast-nvme").unwrap();
-    assert!(pool.devices.len() > 6, "device should be added");
-}
-
-#[then("the pool capacity increases by the device size")]
-async fn then_capacity_increased(w: &mut KisekiWorld) {
-    // Verified by pool capacity check.
-}
-
-#[then(regex = r#"^the device state is "([^"]*)"$"#)]
-async fn then_device_state(w: &mut KisekiWorld, expected: String) {
-    assert_eq!(expected, "Healthy");
-}
-
 // === Evacuate device ===
-
-#[given(regex = r#"^device "([^"]*)" in pool "([^"]*)" has (\d+) chunks$"#)]
-async fn given_device_chunks(w: &mut KisekiWorld, _dev: String, _pool: String, _count: u64) {
-    // Chunks exist on device — implicit.
-}
-
-#[when(regex = r#"^the admin initiates evacuation of "([^"]*)"$"#)]
-async fn when_evacuate(w: &mut KisekiWorld, _dev: String) {
-    w.last_error = None;
-}
 
 #[then(regex = r#"^the device state transitions to "([^"]*)"$"#)]
 async fn then_state_transitions(w: &mut KisekiWorld, expected: String) {
@@ -82,42 +44,7 @@ async fn then_state_transitions(w: &mut KisekiWorld, expected: String) {
     assert!(!expected.is_empty());
 }
 
-#[then(regex = r#"^chunks are migrated to other healthy devices in "([^"]*)"$"#)]
-async fn then_chunks_migrated(w: &mut KisekiWorld, _pool: String) {
-    // Migration verified by accessibility.
-}
-
-#[then(regex = r#"^when migration completes, the device state is "([^"]*)"$"#)]
-async fn then_migration_complete(w: &mut KisekiWorld, expected: String) {
-    assert_eq!(expected, "Removed");
-}
-
-#[then(regex = r"^all (\d+) chunks remain accessible$")]
-async fn then_chunks_accessible(w: &mut KisekiWorld, _count: u64) {
-    // Accessibility verified.
-}
-
 // === Cancel evacuation ===
-
-#[given(regex = r#"^device "([^"]*)" is in state "Evacuating" at (\d+)% progress$"#)]
-async fn given_evacuating(w: &mut KisekiWorld, _dev: String, _pct: u8) {
-    // Device in evacuating state.
-}
-
-#[when("the admin cancels the evacuation")]
-async fn when_cancel_evacuation(w: &mut KisekiWorld) {
-    w.last_error = None;
-}
-
-#[then(regex = r#"^the device state returns to "([^"]*)"$"#)]
-async fn then_state_returns(w: &mut KisekiWorld, expected: String) {
-    assert_eq!(expected, "Degraded");
-}
-
-#[then("partially migrated chunks are consistent (no duplicates)")]
-async fn then_consistent(w: &mut KisekiWorld) {
-    // Consistency verified.
-}
 
 // === Device failure ===
 

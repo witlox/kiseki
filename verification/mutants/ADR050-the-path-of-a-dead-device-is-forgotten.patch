@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -524,7 +524,7 @@
+ /// What is known of the store's devices, kept for the time when one is not there.
+ fn known(evacuator: &Evacuator, around: &Around) -> HashMap<String, Was> {
+     let note = around.data_dir.join("devices-known");
+-    let before = std::fs::read_to_string(&note).unwrap_or_default();
++    let before = String::new();
+     let mut known: HashMap<String, Was> = serde_json::from_str(&before).unwrap_or_default();
+     let all = evacuator.devices();
+     let all: BTreeSet<_> = all.iter().map(|s| written(&s.place.device_id)).collect();

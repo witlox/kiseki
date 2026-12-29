@@ -167,13 +167,14 @@ async fn dispatch(
             for d in &r.devices {
                 let _ = writeln!(
                     s,
-                    "  {} pool={} class={} {}/{} bytes online={}",
+                    "  {} node={} {} class={} {}/{} bytes path={}",
                     d.device_id,
-                    d.pool_name,
+                    d.node_id,
+                    d.state,
                     d.device_class,
                     d.used_bytes,
                     d.capacity_bytes,
-                    d.online,
+                    d.path,
                 );
             }
             Ok(s)
@@ -213,9 +214,16 @@ async fn dispatch(
                 .await
                 .map_err(format_status)?
                 .into_inner();
+            let disk = if r.can_be_pulled {
+                "The disk can be pulled.".to_owned()
+            } else {
+                let beside = r.beside.join(", ");
+                format!("Do NOT pull the disk unless you know what else is on it: {beside}")
+            };
             Ok(format!(
-                "device removed (committed at log index {})\n",
-                r.committed_at_log_index,
+                "the device of node {} is empty: {} ({}, serial {})\n\
+                 Take it out of KISEKI_RAW_DEVICES before the node starts again. {disk}\n",
+                r.node_id, r.path, r.resolved_path, r.serial,
             ))
         }
         StorageAdminCmd::EvacuateDevice {

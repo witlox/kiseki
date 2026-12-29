@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -314,6 +314,7 @@
+         loop {
+             let began = Instant::now();
+             let megabytes = self.megabytes().await;
++            let megabytes = megabytes.max(1);
+             if megabytes == 0 {
+                 self.stuck("the cluster's rebalance_rate_mb_s is 0".to_owned());
+                 self.pause(AGAIN).await;

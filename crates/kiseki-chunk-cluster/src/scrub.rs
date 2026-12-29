@@ -354,7 +354,8 @@ pub struct UnderReplicationReport {
     pub repaired: u64,
     /// Chunks at risk: too few healthy copies but >0.
     pub critical: u64,
-    /// Chunks with zero healthy copies — F-D5.
+    /// Chunks with zero healthy copies, or too few fragments to read them — F-D5. A node
+    /// that does not answer has none.
     pub lost: u64,
     /// Chunks of which a missing copy could not be stored.
     pub repair_errors: u64,
@@ -540,7 +541,7 @@ impl UnderReplicationScrub {
                         .filter(|(_, (_, p))| **p)
                         .map(|(i, (id, _))| (*id, u32::try_from(i).unwrap_or(u32::MAX)))
                         .collect();
-                    if healthy_peers.is_empty() {
+                    if healthy_peers.len() < strategy.min_fragments_for_read() {
                         report.lost += 1;
                         continue;
                     }

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -307,9 +307,6 @@
+         let Some(rows) = rows.of.get(&chunk_id) else {
+             return Wanted::NotAskedFor;
+         };
+-        if rows.is_empty() {
+-            return Wanted::Waits;
+-        }
+         let pass = self.repair(rows.iter().cloned()).await;
+         if pass.healthy == pass.scanned {
+             Wanted::No

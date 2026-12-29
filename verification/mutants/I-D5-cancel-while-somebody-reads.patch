@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -294,7 +294,7 @@
+         self.write_down(device, PlaceState::Healthy)?;
+         // Whoever still reads what was moved away has the store's lock. After this nobody
+         // does, and the space may be used.
+-        let _alone = self.store.write();
++        let _alone = self.store.read();
+         self.pool.set_state(device, PlaceState::Healthy);
+         Ok(())
+     }

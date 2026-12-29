@@ -522,7 +522,7 @@ async fn then_drain_refused_capacity(w: &mut KisekiWorld, rf: u32) {
 /// description fragment) for this node. Lifecycle events are written by
 /// the node that took the request or, for eviction and abort, by the
 /// control-plane leader, so no single node holds them all.
-async fn assert_lifecycle_audited(w: &KisekiWorld, want: &[String]) {
+pub(super) async fn assert_lifecycle_audited(w: &KisekiWorld, want: &[String]) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let mut descs: Vec<String> = Vec::new();

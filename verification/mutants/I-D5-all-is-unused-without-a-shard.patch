@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -248,7 +248,7 @@
+             return Err(kiseki_log::error::LogError::Unavailable);
+         }
+         let shards = (self.shards)();
+-        if shards.is_empty() || !self.log.counts_chunk_references() {
++        if !self.log.counts_chunk_references() {
+             // Otherwise it would look as if nothing were used.
+             return Err(kiseki_log::error::LogError::Unavailable);
+         }

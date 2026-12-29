@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -680,7 +680,6 @@
+         if let Some(of_chunk) = away.get_mut(chunk_id) {
+             of_chunk.fragments.retain(|f| {
+                 let stays = !gone.contains(&part_of(f));
+-                extents.extend((!stays).then(|| f.extent()));
+                 stays
+             });
+         }

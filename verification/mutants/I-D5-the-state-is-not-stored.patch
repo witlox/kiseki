@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -240,7 +240,7 @@
+         }
+         self.changes.fetch_add(1, Ordering::SeqCst);
+         // Its journal can have what a failed commit wrote, whatever is read from it now.
+-        let written = self.store.read().meta.put_devices(&places);
++        let written = self.store.read().meta.put_devices(&[]);
+         written.map_err(|why| DeviceError::NotSynced { to, why })
+     }
+ 

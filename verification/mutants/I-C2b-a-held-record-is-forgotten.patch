@@ -1,0 +1,13 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -768,9 +768,7 @@
+             let Some(chunk) = chunk.filter(same) else {
+                 return Ok(Forgot::ThereAgain);
+             };
+-            if !chunk.record.retention_holds.is_empty() {
+-                return Ok(Forgot::Held);
+-            }
++            let _ = chunk;
+         }
+         self.meta.remove_chunk(id)?;
+         self.replaced_away_chunk(id);

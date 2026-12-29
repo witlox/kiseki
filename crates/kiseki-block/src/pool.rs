@@ -19,7 +19,8 @@
 //! [`PersistentChunkStore`]: ../../kiseki_chunk/persistent_store/struct.PersistentChunkStore.html
 //! [`Extent`]: crate::extent::Extent
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::allocator::Corrected;
 use crate::backend::{DeviceBackend, DeviceUsage};
@@ -35,10 +36,48 @@ pub struct Place {
     pub device_id: [u8; 16],
     /// The size of the slice: the device's capacity.
     pub bytes: u64,
+    /// What may be done with the device.
+    pub state: PlaceState,
+}
+
+/// What the store may do with a device (ADR-050 rev 3, D3). The numbers are those of
+/// `kiseki_chunk`'s proven transitions, and are written down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PlaceState {
+    /// All.
+    #[default]
+    Healthy = 0,
+    /// Nothing new is put there, and what is there is moved.
+    Evacuating = 3,
+    /// Nothing, for good. Only its place is kept.
+    Removed = 4,
+}
+
+impl PlaceState {
+    /// As it was written down.
+    #[must_use]
+    pub fn from_code(code: u8) -> Option<Self> {
+        let all = [Self::Healthy, Self::Evacuating, Self::Removed];
+        all.into_iter().find(|state| *state as u8 == code)
+    }
+}
+
+/// A device of the pool, as it is now.
+#[derive(Clone, Debug)]
+pub struct Shown {
+    /// Which, and what may be done with it.
+    pub place: Place,
+    /// What it is, and how much is in use. `None`: it is not there.
+    pub usage: Option<DeviceUsage>,
 }
 
 struct Member {
+    /// As it was at the start. Its state now is `state`.
     place: Place,
+    state: AtomicU8,
+    /// Whether a sync of the pool leaves the device out.
+    apart: AtomicBool,
     base: u64,
     /// `None`: the device is not there.
     device: Option<Arc<dyn DeviceBackend>>,
@@ -47,11 +86,43 @@ struct Member {
     tier: StorageTier,
 }
 
+impl Member {
+    fn state(&self) -> PlaceState {
+        let code = self.state.load(Ordering::Acquire);
+        PlaceState::from_code(code).unwrap_or(PlaceState::Removed)
+    }
+
+    fn place(&self) -> Place {
+        let state = self.state();
+        Place {
+            state,
+            ..self.place
+        }
+    }
+
+    /// The device, if it is there and something may still be read from it.
+    fn device(&self) -> Option<&Arc<dyn DeviceBackend>> {
+        let device = self.device.as_ref();
+        device.filter(|_| self.state() != PlaceState::Removed)
+    }
+
+    /// The device, if it takes data.
+    fn healthy(&self) -> Option<&Arc<dyn DeviceBackend>> {
+        let device = self.device.as_ref();
+        device.filter(|_| self.state() == PlaceState::Healthy)
+    }
+}
+
 /// Aggregates several [`DeviceBackend`] members behind one backend.
 pub struct DevicePool {
     members: Vec<Member>,
     device_id: [u8; 16],
     characteristics: DeviceCharacteristics,
+    failed_syncs: AtomicU64,
+    /// Whoever syncs has it shared until a failure is counted.
+    syncing: RwLock<()>,
+    /// The last sync of a device before it was set apart failed, and nobody was told.
+    owes_an_error: AtomicBool,
 }
 
 impl DevicePool {
@@ -82,6 +153,8 @@ impl DevicePool {
             let medium = device.as_ref().map(|d| d.characteristics().medium);
             members.push(Member {
                 place,
+                state: AtomicU8::new(place.state as u8),
+                apart: AtomicBool::new(false),
                 base: end,
                 tier: medium.map_or(StorageTier::Cold, StorageTier::of),
                 device,
@@ -93,6 +166,8 @@ impl DevicePool {
                 .iter()
                 .position(|d| place.device_id == d.device_id());
             let device = here.map(|i| devices.remove(i));
+            // It is looked at no more, whatever is on it now.
+            let device = device.filter(|_| place.state != PlaceState::Removed);
             if let Some(bytes) = device.as_ref().map(|d| d.capacity().1) {
                 if bytes != place.bytes {
                     return Err(BlockError::WrongDevices(format!(
@@ -108,6 +183,7 @@ impl DevicePool {
             let place = Place {
                 device_id: device.device_id(),
                 bytes: device.capacity().1,
+                state: PlaceState::Healthy,
             };
             add(place, Some(device));
         }
@@ -123,42 +199,113 @@ impl DevicePool {
             members,
             device_id,
             characteristics,
+            failed_syncs: AtomicU64::new(0),
+            syncing: RwLock::new(()),
+            owes_an_error: AtomicBool::new(false),
         })
     }
 
     /// The pool, or its device if that is all there is.
     #[must_use]
-    pub fn into_backend(self) -> Arc<dyn DeviceBackend> {
+    pub fn into_backend(self: Arc<Self>) -> Arc<dyn DeviceBackend> {
         match self.members.as_slice() {
             [Member {
                 device: Some(only), ..
             }] => Arc::clone(only),
-            _ => Arc::new(self),
+            _ => self,
         }
+    }
+
+    /// From now on this may be done with the device. The store has written it down.
+    /// Whoever chose the device for new data before that may still put it there.
+    pub fn set_state(&self, device_id: &[u8; 16], state: PlaceState) {
+        let Some(member) = self.member(device_id) else {
+            return;
+        };
+        if state == PlaceState::Healthy {
+            member.apart.store(false, Ordering::Release);
+        }
+        member.state.store(state as u8, Ordering::Release);
+    }
+
+    /// The device with this id.
+    #[must_use]
+    pub fn shown(&self, device_id: &[u8; 16]) -> Option<Shown> {
+        self.all().find(|s| s.place.device_id == *device_id)
+    }
+
+    /// Every device that the store has or had, in the order of the places.
+    pub fn all(&self) -> impl Iterator<Item = Shown> + '_ {
+        self.members.iter().map(|m| Shown {
+            place: m.place(),
+            usage: m.device().map(|d| usage(m, d)),
+        })
+    }
+
+    /// Whose place this is, of what is there or not.
+    #[must_use]
+    pub fn device_of(&self, extent: &Extent) -> [u8; 16] {
+        self.members[self.route(extent.offset).0].place.device_id
+    }
+
+    /// Syncs a device on which nothing new is put any more, and leaves it out of the pool's
+    /// [`DeviceBackend::sync`] from then on: a disk that takes no writes must not make every
+    /// flush of the node fail. If this sync fails, the pool's next one does too, since what
+    /// was written just before may be asked to be durable then.
+    ///
+    /// # Errors
+    /// The device's.
+    pub fn sync_apart(&self, device_id: &[u8; 16]) -> Result<(), BlockError> {
+        let Some(member) = self.member(device_id) else {
+            return Ok(());
+        };
+        let synced = member.device().map_or(Ok(()), |d| d.sync());
+        if synced.is_err() && !member.apart.load(Ordering::Acquire) {
+            self.owes_an_error.store(true, Ordering::Release);
+        }
+        member.apart.store(true, Ordering::Release);
+        synced
+    }
+
+    fn member(&self, device_id: &[u8; 16]) -> Option<&Member> {
+        let of = |m: &&Member| m.place.device_id == *device_id;
+        self.members.iter().find(of)
+    }
+
+    /// How many syncs of the pool failed. The system reports data that it could not write
+    /// once, to whoever asks first, and says after that that all is well. Those that go on now
+    /// are waited for, since one of them may have been told already.
+    #[must_use]
+    pub fn failed_syncs(&self) -> u64 {
+        drop(self.syncing.write().unwrap_or_else(PoisonError::into_inner));
+        self.failed_syncs.load(Ordering::SeqCst)
     }
 
     /// For the store to write down, before it allocates anything.
     #[must_use]
     pub fn places(&self) -> Vec<Place> {
-        self.members.iter().map(|m| m.place).collect()
+        self.members.iter().map(Member::place).collect()
     }
 
-    /// The places whose device is not there.
+    /// The places whose device is not there and should be.
     #[must_use]
     pub fn away(&self) -> Vec<Place> {
-        let away = self.members.iter().filter(|m| m.device.is_none());
-        away.map(|m| m.place).collect()
+        let should = |m: &&Member| m.state() != PlaceState::Removed;
+        let away = self.members.iter().filter(should);
+        let away = away.filter(|m| m.device.is_none());
+        away.map(Member::place).collect()
     }
 
     /// Whether the device of this extent is there.
     #[must_use]
     pub fn has(&self, extent: &Extent) -> bool {
-        self.members[self.route(extent.offset).0].device.is_some()
+        let member = &self.members[self.route(extent.offset).0];
+        member.device().is_some()
     }
 
     /// The devices that are there.
     fn here(&self) -> impl Iterator<Item = &Arc<dyn DeviceBackend>> {
-        self.members.iter().filter_map(|m| m.device.as_ref())
+        self.members.iter().filter_map(Member::device)
     }
 
     /// Number of places, also of those whose device is not there.
@@ -173,9 +320,9 @@ impl DevicePool {
         self.members.is_empty()
     }
 
-    /// Free bytes on the device at place `i`, none if it is not there.
+    /// Free bytes on the device at place `i`, none if it takes no data.
     fn member_free(&self, i: usize) -> u64 {
-        let capacity = self.members[i].device.as_ref().map(|d| d.capacity());
+        let capacity = self.members[i].healthy().map(|d| d.capacity());
         capacity.map_or(0, |(used, total)| total.saturating_sub(used))
     }
 
@@ -188,7 +335,7 @@ impl DevicePool {
             available: 0,
         };
         for &i in order {
-            let Some(device) = &self.members[i].device else {
+            let Some(device) = self.members[i].healthy() else {
                 continue;
             };
             match device.alloc(size) {
@@ -213,7 +360,7 @@ impl DevicePool {
     /// The extent's device, and where it is there.
     fn local(&self, extent: &Extent) -> Result<(&Arc<dyn DeviceBackend>, Extent), BlockError> {
         let (i, offset) = self.route(extent.offset);
-        let device = self.members[i].device.as_ref().ok_or(BlockError::Away(i))?;
+        let device = self.members[i].device().ok_or(BlockError::Away(i))?;
         Ok((device, Extent::new(offset, extent.length)))
     }
 }
@@ -275,7 +422,7 @@ impl DeviceBackend for DevicePool {
         }
         let mut corrected = Corrected::default();
         for (member, extents) in self.members.iter().zip(&of_member) {
-            if let Some(device) = &member.device {
+            if let Some(device) = member.device() {
                 let of_device = device.keep_only(extents);
                 corrected.taken += of_device.taken;
                 corrected.freed += of_device.freed;
@@ -287,19 +434,32 @@ impl DeviceBackend for DevicePool {
     fn sync(&self) -> Result<(), BlockError> {
         // Sync every member; surface the first error after attempting
         // all so a single bad device can't leave others unflushed.
+        let _counted = self.syncing.read().unwrap_or_else(PoisonError::into_inner);
         let mut first_err = None;
-        for device in self.here() {
+        let with_us = |m: &&Member| !m.apart.load(Ordering::Acquire);
+        let members = self.members.iter().filter(with_us);
+        for device in members.filter_map(Member::device) {
             if let Err(e) = device.sync() {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
             }
         }
-        first_err.map_or(Ok(()), Err)
+        if self.owes_an_error.swap(false, Ordering::AcqRel) {
+            let last = "a device failed when it was synced for the last time";
+            first_err = first_err.or(Some(std::io::Error::other(last).into()));
+        }
+        first_err.map_or(Ok(()), |e| {
+            self.failed_syncs.fetch_add(1, Ordering::SeqCst);
+            Err(e)
+        })
     }
 
     fn capacity(&self) -> (u64, u64) {
-        let of_devices = self.here().map(|d| d.capacity());
+        let here = self.members.iter();
+        let here = here.filter_map(|m| Some((m, m.device()?)));
+        let of_devices = here.map(|(m, d)| usage(m, d));
+        let of_devices = of_devices.map(|u| (u.used_bytes, u.total_bytes));
         of_devices.fold((0, 0), |(used, total), of| (used + of.0, total + of.1))
     }
 
@@ -328,14 +488,28 @@ impl DeviceBackend for DevicePool {
             of_member[i].push(Extent::new(offset, extent.length));
         }
         let members = self.members.iter().zip(&of_member);
-        let here = members.filter_map(|(m, extents)| Some(m.device.as_ref()?.taken_by(extents)));
+        let here = members.filter_map(|(m, extents)| Some(m.device()?.taken_by(extents)));
         here.flatten().collect()
     }
 
     fn device_breakdown(&self) -> Vec<DeviceUsage> {
-        // One entry per member (heterogeneous JBOD). flat_map so a
-        // nested pool still flattens to one entry per physical device.
-        self.here().flat_map(|d| d.device_breakdown()).collect()
+        // One entry per member (heterogeneous JBOD).
+        let here = self.members.iter();
+        let here = here.filter_map(|m| Some((m, m.device()?)));
+        here.map(|(m, d)| usage(m, d)).collect()
+    }
+}
+
+/// One that is emptied has no room: nobody can put anything there (D10).
+fn usage(member: &Member, device: &Arc<dyn DeviceBackend>) -> DeviceUsage {
+    let (used_bytes, total_bytes) = device.capacity();
+    let takes_data = member.state() == PlaceState::Healthy;
+    DeviceUsage {
+        device_id: member.place.device_id,
+        medium: device.characteristics().medium,
+        used_bytes,
+        total_bytes: if takes_data { total_bytes } else { used_bytes },
+        takes_data,
     }
 }
 
@@ -391,6 +565,128 @@ mod tests {
         let without_a = DevicePool::placed(&pool.places(), vec![b]).unwrap();
         assert_eq!(without_a.taken_by(&some), [bytes(true)]);
         assert_eq!(without_a.device_breakdown().len(), 1);
+    }
+
+    /// ADR-050 rev 3, D3, D5 and D10. Two devices: one with a chunk is emptied, stops being
+    /// emptied, is emptied again and is given up.
+    #[test]
+    fn a_device_that_is_emptied_takes_nothing_and_is_read() {
+        let dir = tempdir().unwrap();
+        let [a, b] = ["a.dev", "b.dev"].map(|name| member(dir.path(), name, 32 * MB));
+        let of_b = b.device_id();
+        let pool = DevicePool::new(vec![Arc::clone(&a), Arc::clone(&b)]).unwrap();
+        let first = std::iter::from_fn(|| pool.alloc(4096).ok());
+        let stored = first.take(8).find(|e| pool.device_of(e) == of_b);
+        let stored = stored.expect("the devices take turns");
+        pool.write(&stored, b"chunk").unwrap();
+        let ((_, all), used) = (pool.capacity(), b.capacity().0);
+
+        pool.set_state(&of_b, PlaceState::Evacuating);
+        let some: Vec<Extent> = (0..8).map(|_| pool.alloc(4096).unwrap()).collect();
+        assert!(some.iter().all(|e| pool.device_of(e) != of_b));
+        assert_eq!(pool.read(&stored).unwrap(), b"chunk");
+        assert_eq!(pool.capacity().1, all - (b.capacity().1 - used));
+        assert!(!pool.shown(&of_b).unwrap().usage.unwrap().takes_data);
+
+        pool.set_state(&of_b, PlaceState::Healthy);
+        assert_eq!(pool.capacity().1, all);
+        let more = (0..8).map(|_| pool.alloc(4096).unwrap());
+        assert!(more.into_iter().any(|e| pool.device_of(&e) == of_b));
+
+        for state in [PlaceState::Evacuating, PlaceState::Removed] {
+            pool.set_state(&of_b, state);
+        }
+        // Also at the next start, although the device is given again.
+        let next = DevicePool::placed(&pool.places(), vec![a, b]).unwrap();
+        for pool in [pool, next] {
+            assert!(!pool.has(&stored));
+            assert!(matches!(pool.read(&stored), Err(BlockError::Away(1))));
+            assert!(pool.away().is_empty(), "it is not missed");
+            assert_eq!(pool.device_breakdown().len(), 1);
+            assert!(pool.shown(&of_b).unwrap().usage.is_none());
+        }
+    }
+
+    /// A device with another sync.
+    struct Syncs<F>(Arc<dyn DeviceBackend>, F);
+    impl<F: Fn() -> Result<(), BlockError> + Send + Sync> DeviceBackend for Syncs<F> {
+        fn sync(&self) -> Result<(), BlockError> {
+            (self.1)()
+        }
+        fn alloc(&self, size: u64) -> Result<Extent, AllocError> {
+            self.0.alloc(size)
+        }
+        fn write(&self, e: &Extent, d: &[u8]) -> Result<(), BlockError> {
+            self.0.write(e, d)
+        }
+        fn read(&self, e: &Extent) -> Result<Vec<u8>, BlockError> {
+            self.0.read(e)
+        }
+        fn free(&self, e: &Extent) -> Result<(), AllocError> {
+            self.0.free(e)
+        }
+        fn keep_only(&self, e: &[Extent]) -> Corrected {
+            self.0.keep_only(e)
+        }
+        fn capacity(&self) -> (u64, u64) {
+            self.0.capacity()
+        }
+        fn characteristics(&self) -> &DeviceCharacteristics {
+            self.0.characteristics()
+        }
+        fn device_id(&self) -> [u8; 16] {
+            self.0.device_id()
+        }
+        fn bitmap_bytes(&self) -> Vec<u8> {
+            self.0.bitmap_bytes()
+        }
+    }
+
+    /// D5: a disk that fails and is emptied does not make every flush of the node fail.
+    #[test]
+    fn a_device_that_is_emptied_is_synced_by_itself() {
+        let dir = tempdir().unwrap();
+        let [a, b] = ["a.dev", "b.dev"].map(|name| member(dir.path(), name, 8 * MB));
+        let of_b = b.device_id();
+        let pool = DevicePool::new(vec![
+            a,
+            Arc::new(Syncs(b, || Err(BlockError::NotInitialized))),
+        ])
+        .unwrap();
+        assert!(pool.sync().is_err());
+        assert_eq!(pool.failed_syncs(), 1);
+        pool.set_state(&of_b, PlaceState::Evacuating);
+        assert!(pool.sync().is_err(), "it may have data of just now");
+        assert!(pool.sync_apart(&of_b).is_err());
+        assert!(pool.sync().is_err(), "somebody has to be told");
+        pool.sync().unwrap();
+        assert!(pool.sync_apart(&of_b).is_err());
+        pool.sync().unwrap();
+        // It takes data again, so it counts again.
+        pool.set_state(&of_b, PlaceState::Healthy);
+        assert!(pool.sync().is_err());
+    }
+
+    /// The system tells one sync only that data could not be written. Until that one has
+    /// counted it, nobody may take the number for the last word.
+    #[test]
+    fn a_failure_that_another_sync_was_told_of_is_counted() {
+        let dir = tempdir().unwrap();
+        let [a, b] = ["a.dev", "b.dev"].map(|name| member(dir.path(), name, 8 * MB));
+        let broken = Syncs(a, || Err(BlockError::NotInitialized));
+        let (says, hears) = std::sync::mpsc::sync_channel(0);
+        let slow = Syncs(b, move || {
+            says.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            Ok(())
+        });
+        let pool = DevicePool::new(vec![Arc::new(broken), Arc::new(slow)]).unwrap();
+        std::thread::scope(|scope| {
+            let sync = scope.spawn(|| pool.sync());
+            hears.recv().unwrap();
+            assert_eq!(pool.failed_syncs(), 1);
+            assert!(sync.join().unwrap().is_err());
+        });
     }
 
     #[test]

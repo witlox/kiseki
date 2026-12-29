@@ -16,4 +16,4 @@
 pub mod encoding;
 pub mod fjall_meta;
 
-pub use fjall_meta::{FjallMetaFlusher, FjallMetaStore};
+pub use fjall_meta::{FjallMetaFlusher, FjallMetaStore, Named, Records, Walk};

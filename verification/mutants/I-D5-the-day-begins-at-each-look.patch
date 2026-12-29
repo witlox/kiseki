@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -428,7 +428,7 @@
+                 break;
+             }
+             let looked = left.into_iter().map(|one| {
+-                let first = before.get(&one.chunk_id()).copied().unwrap_or(now);
++                let first = before.get(&one.chunk_id()).map_or(now, |_| now);
+                 self.look_after(one, &rows, first)
+             });
+             let mut looked = futures::stream::iter(looked).buffer_unordered(AT_ONCE);

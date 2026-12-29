@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/pool.rs
++++ b/crates/kiseki-block/src/pool.rs
+@@ -153,7 +153,7 @@
+             let medium = device.as_ref().map(|d| d.characteristics().medium);
+             members.push(Member {
+                 place,
+-                state: AtomicU8::new(place.state as u8),
++                state: AtomicU8::new(0),
+                 apart: AtomicBool::new(false),
+                 base: end,
+                 tier: medium.map_or(StorageTier::Cold, StorageTier::of),

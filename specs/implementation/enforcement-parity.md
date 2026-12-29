@@ -21638,3 +21638,35 @@ Owed here: ADR-010 §2, holds that are made from tags.
 *Mutants, all killed 2026-12-29:* 27 new ones, `I-NG9*`, `I-WA16*`, `I-WA17-code-of-a-scope`, `I-C7-*`, `ADR043-*`, `I-T2-quota-that-nobody-enforces` and `I-NG28*`. Two of them survived at first: nothing tested that refused hints cannot fill the audit log, nor the size of a hint in the JSON stream. Both have a test now. Ten older ones no longer applied, were made again and killed again.
 
 The running system reaches 126 of the 172 proven functions (`kernel-coverage.py`, 2026-12-29). The new step of "A drained node's voter slots move to caught-up learners" passes on a cluster: node 2 says over its native API that it drains. With `I-NG28-bindings-do-not-say` planted it fails (2026-12-29, 11:32): the entry contradicts itself, the proven function finds that, and the node calls itself Failed without a binding.
+
+**Phase 30, gap 2: built (2026-12-29).** `can_remove_device_state` has its caller, and so has `device_transition_valid`: the running system reaches 127 of the 172 proven functions. No lemma moves: 30 ENFORCED, 22 WIRED. I-D5 goes from UNBUILT to WIRED; it is none of the 52. The design is ADR-050 rev 3.
+- `ListDevices`, `GetDevice`, `EvacuateDevice`, `CancelEvacuation` and `RemoveDevice` are about the disks that the store writes to. A device under evacuation gets no new data, what is on it moves to the other disks of the node in small steps that writes and reads are not held up by, and it is `Removed`, for good and also after a restart, when no record names it. Then it can be pulled while the node works.
+- A disk that is dead or missing is given up too, but only when each chunk that was on it is stored again elsewhere, or deleted. `RemoveDevice` never gives up the last copy of anything: a call that does is not part of this.
+- *Withdrawn:* `AddDevice` (a disk is added by configuration and a restart), `device list --pool`, and seven `@library` scenarios whose steps changed a list of labels in the test itself, with their 27 step definitions.
+- *Safer beside it:* a raw device that carries the signature of another file system or partition table is not formatted any more. A device that was given up is not used again if it comes back.
+- *Defaults (architect, the owner may reverse any):* a twentieth of the disks that stay must be free after an evacuation; one that would push the audit records over their tenth is refused; what no live row names on a dead device goes when the ordinary reclaim deletes it, or after a day; while anything in the cluster is under a hold, a dead device whose unneeded copies cannot be read stays on record.
+- *G56:* I-D2's row names the states, and the one way to Removed: from Evacuating.
+
+*Adversary (read only, 2026-12-29): 1 Critical, 2 High, 6 Medium, 4 Low.* All fixed, each with a test. The gravest: a record on a dead device was forgotten without asking the reclaim fence, which is where the holds of a running cluster are; the check looked at the per-chunk hold list, which nothing in production fills. High: a cancel at the wrong moment left a healthy device out of every later sync; the worker trusted a list of shards that is incomplete after a restart.
+
+*Second look (adversary, read only, 2026-12-29): 1 High, 3 Medium, 6 Low.* All fixed but two Lows.
+- **High:** a cancel served again what the device could not read. A write of the same content was then told that the chunk is there, and the scrub counted it as a copy. Now only what can be read at the cancel is served again; the rest is as if the node did not have it.
+- Medium: the parts of an upload that was given up, which nobody deletes, held a dead device for ever: they go after a day now (`DEFAULT_ORPHAN_TTL`), under the fence, and are counted apart (`not_asked_for`). "Can be pulled" did not see that one NVMe drive can show itself as several disks. Three more kinds of disks were not known as somebody else's (bcachefs, and the RAID formats that are written at the end of a disk), and a disk that is mounted is refused by the kernel now.
+- Low, fixed: the list of shards is read after the control plane was caught up with; a copy of one evacuation is not taken over in the next; a failed write of the state is always told as uncertain; the store is closed once for each change and not for each step; one device's give-up does not wipe the progress of another; a rate that is no number is refused.
+- Low, owed: `RemoveDevice` counts all records, and on a large node that can take longer than the 10 s that `kiseki-admin` waits; the web page asks without an identity, so the audit log names none.
+- *Known:* a restart serves everything again that has a record, as it does for any other damage that nobody has read yet.
+
+*Third look (adversary, read only, 2026-12-29): 0 Critical, 0 High, 3 Medium, Lows.*
+- Medium, fixed: the look for a RAID signature read a whole physical block, 8 KiB before the end, so an empty disk with 16 KiB blocks was refused; it reads 4096 bytes now. A cancel answered only once everything had been read; it answers at once now, and what can be read is served again afterwards. A piece that no row names was given up after a day also if it was one of the last pieces of an upload that is still open; it goes now only if enough other pieces are there or the chunk was deleted, and counts as `lost` otherwise.
+- Low, fixed: a disk that is busy is tried again for 5 s; a live row that says nothing of where its pieces are holds the device; three texts of ADR-050 and of the operator's guide.
+- *Untested:* that a disk that somebody else holds is refused (`O_EXCL`; the test would need root), and that one change syncs once.
+
+*Mutants of the third look, all killed 2026-12-29:* 7 new, and 5 that no longer applied, made again.
+
+*On three servers (2026-12-29):* "A disk is emptied and taken out of a node that works on", "A dead disk is given up when its chunks are stored again" and "A node that lost its chunk device starts, and stores its chunks again" pass. With `can_remove_device_state` made to answer the opposite the first one fails, because a full disk can be taken out; with `device_transition_valid` made to, no evacuation begins.
+
+*Mutants of the second look, all killed 2026-12-29:* 6 new and 13 made again. Two survived at first, because their test measured time that a busy machine used up otherwise; it does not now. 19 of older lemmas no longer applied to the changed store, were made again and killed again, `I-D1-a-node-cannot-repair-itself` and `I-D1-nobody-looks-soon` on a cluster.
+
+*Mutants, all killed 2026-12-29:* 48 of `I-D5*`, `I-D2*`, `I-C2b*` and `I-C8*`. One survived at first: a missing device could be put on record again at every restart. The test waits for that now.
+
+*Beside (2026-12-29):* `kernel-coverage.py` goes by names. A new helper `is_busy` in the block crate made it count the unused `ShardState::is_busy` as called, and with it `shard_code_is_busy`. The helper has another name now. The gate that follows calls (step 5) has to go by paths.

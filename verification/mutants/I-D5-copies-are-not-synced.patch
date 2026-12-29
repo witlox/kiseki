@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -485,7 +485,7 @@
+             }
+         }
+         // A sync of somebody else may have been told about a failed write of ours.
+-        let synced = self.pool.sync();
++        let synced = Ok::<(), kiseki_block::BlockError>(());
+         let synced = synced.map_err(|e| ChunkError::Io(e.to_string()));
+         if synced.is_err() || self.pool.failed_syncs() != failed {
+             given_up(&copies);

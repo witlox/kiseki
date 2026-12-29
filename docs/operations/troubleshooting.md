@@ -167,12 +167,10 @@ df -h /var/lib/kiseki
 
 **Resolution**:
 
-1. **Add devices** to the pool:
-   `kiseki-storage --endpoint http://node1:9100 devices add <pool> <device-id> [--capacity <bytes>]`.
+1. **Add a device**: add its path to `KISEKI_RAW_DEVICES` and restart the node.
 2. **Rebalance** — not available: `pools rebalance` records an id and
    moves no data (no rebalance worker ships).
-3. **Evacuate** — not available: evacuation moves no data. See the
-   device warning [below](#device-evacuation).
+3. **Add a node**: new data goes to it too.
 4. **Delete data**: Remove compositions/objects to free space. Chunk GC
    runs every `KISEKI_CHUNK_GC_INTERVAL_S` seconds (default 60) and frees
    a chunk `KISEKI_CHUNK_RECLAIM_GRACE_S` seconds (default 300) after its
@@ -348,19 +346,21 @@ predicate exists but has no caller. Act on SMART warnings yourself.
 
 ### Device evacuation
 
-> **Warning — evacuation moves no data, and removal is unguarded.**
-> `kiseki-storage … devices evacuate <id>` registers an evacuation id
-> with zero progress and starts no worker;
-> `devices cancel-evacuation <evac-id>` (it takes the evacuation id,
-> not the device id) only removes that registration. `devices remove
-> <id>` removes the device immediately whatever its state — I-D5
-> ("reject unless `Removed`") is not enforced (B1 in
-> [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md),
-> ADR-050). Removing a device that holds the only copy of a chunk loses
-> it. On a multi-node cluster, run a scrub and check `repairs list`
-> before removing anything.
+How to empty a disk and take it out is in
+[cluster management](../admin/cluster-management.md#devices-and-evacuation). If an evacuation does not
+get on, `kiseki-admin device show <id>` on the node that has the device says why:
 
-Specified device states (I-D2): `Healthy -> Degraded -> Evacuating -> Failed -> Removed`.
+| What it says | What to do |
+|---|---|
+| `rebalance_rate_mb_s is 0` | Set it, or cancel and begin again with `--throughput` |
+| `which chunks are in use cannot be told` | A shard has no leader, or this node cannot catch up with it. It goes on by itself when that is over |
+| `the audit log does not take that the device is empty` | The audit group has no majority. It goes on by itself |
+| `waits_for_repair` above 0 | Other nodes have to answer first. See the node's log and `repairs list` |
+| `lost` above 0 | No node that answers has these chunks. Bring back the nodes that are down. If there are none, the data is lost, and the device is not given up. A part of an upload that is not complete counts too, if too few other nodes have it |
+| `held` above 0 | Nothing uses these chunks, but a retention hold covers them. They go when it is released |
+| `not_asked_for` above 0 | No object uses these chunks. They were deleted just now, or are of an upload. They go by themselves after a day, if other nodes have the chunk too and no retention hold is on. A restart of the node begins the day again |
+
+A device is `healthy`, `evacuating` or `removed`. `failed` is shown for one that is not there.
 
 ---
 

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-block/src/pool.rs
++++ b/crates/kiseki-block/src/pool.rs
+@@ -277,7 +277,6 @@
+     /// are waited for, since one of them may have been told already.
+     #[must_use]
+     pub fn failed_syncs(&self) -> u64 {
+-        drop(self.syncing.write().unwrap_or_else(PoisonError::into_inner));
+         self.failed_syncs.load(Ordering::SeqCst)
+     }
+ 

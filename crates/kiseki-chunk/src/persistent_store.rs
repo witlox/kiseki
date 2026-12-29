@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use dashmap::DashMap;
 use kiseki_block::file::FileBackedDevice;
 use kiseki_block::{
-    Corrected, DeviceBackend, DevicePool, DeviceUsage, Extent, StorageTier,
+    Corrected, DeviceBackend, DevicePool, DeviceUsage, Extent, Place, PlaceState, StorageTier,
     MAX_EXTENT_PAYLOAD_BYTES,
 };
 use kiseki_common::ids::ChunkId;
@@ -29,6 +29,10 @@ use crate::error::ChunkError;
 use crate::persistent::encoding::{ChunkRecord, FragmentRecord};
 use crate::persistent::FjallMetaStore;
 use crate::pool::AffinityPool;
+mod evacuate;
+
+pub use evacuate::{DeviceError, DeviceId, Emptied, Evacuator, Forgot, Left, OnIt, Pass, Step};
+
 use crate::store::{ChunkOps, FragmentSet, OnDevice, SegmentPart, AUDIT_SEGMENTS, WHOLE_COPY};
 
 /// `data + parity` are two `u8`s (`EcStrategy::Ec`).
@@ -56,27 +60,6 @@ impl ChunkEntry {
     fn is_without_bytes(&self) -> bool {
         self.extents.is_empty() && self.record.data_bytes > 0
     }
-}
-
-/// Where the bytes of a fragment are.
-fn extent_of(fragment: &FragmentRecord) -> Extent {
-    Extent::new(fragment.extent_offset, fragment.extent_length)
-}
-
-/// Build the in-memory `extents: Vec<Extent>` view from a
-/// [`ChunkRecord`]. Empty record (`extent_length == 0`) yields an
-/// empty vec — `reconstruct_envelope` must never call `device.read`
-/// on a zero-length extent (POSIX `touch` / `NFSv4` `OPEN-CREATE`
-/// on an empty file).
-fn extents_from_record(record: &ChunkRecord) -> Vec<Extent> {
-    let mut extents = Vec::with_capacity(1 + record.extra_extents.len());
-    if record.extent_length > 0 {
-        extents.push(Extent::new(record.extent_offset, record.extent_length));
-    }
-    for &(off, len) in &record.extra_extents {
-        extents.push(Extent::new(off, len));
-    }
-    extents
 }
 
 /// On-disk path for the small per-pool config (rare admin
@@ -128,6 +111,8 @@ pub struct PersistentChunkStore {
     pools_snapshot: arc_swap::ArcSwap<Vec<AffinityPool>>,
     /// Device backend for chunk data storage.
     device: std::sync::Arc<dyn DeviceBackend>,
+    /// The devices behind it.
+    pool: std::sync::Arc<DevicePool>,
     /// Whether one of its devices was gone when it was opened.
     lacks_a_device: bool,
     /// What was recorded with a part on such a device. Changed by who has
@@ -184,7 +169,12 @@ pub struct PersistentChunkStore {
 struct Away {
     /// Its extents are those on the devices that are there.
     chunk: Option<ChunkEntry>,
-    fragments: Vec<(u32, FragmentSet)>,
+    fragments: Vec<FragmentRecord>,
+}
+
+/// What a set of fragment `index` is known by.
+fn part_of(record: &FragmentRecord) -> (u32, FragmentSet) {
+    (record.fragment_index, record.auth_tag)
 }
 
 /// More than the writers of one node, so that they seldom meet.
@@ -321,7 +311,20 @@ fn place_devices(
             )));
         }
     }
+    let removed = |p: &&Place| p.state == PlaceState::Removed;
+    for place in known.iter().filter(removed) {
+        if found.iter().any(|d| d.device_id() == place.device_id) {
+            tracing::warn!(
+                device = %uuid::Uuid::from_bytes(place.device_id),
+                "chunk store: this device was given up, and is not used. Take its path out of \
+                 the list, or overwrite its first 4 KiB to make a new device of it",
+            );
+        }
+    }
     let pool = DevicePool::placed(&known, found).map_err(|e| wrong(e.to_string()))?;
+    if !pool.device_breakdown().iter().any(|d| d.takes_data) {
+        tracing::error!("chunk store: no device takes data, so every write fails");
+    }
     let places = pool.places();
     if places != known {
         meta.put_devices(&places)?;
@@ -441,7 +444,17 @@ impl PersistentChunkStore {
         let (chunk_records, fragment_records) = (meta.iter_chunks()?, meta.iter_fragments()?);
 
         let any_records = !chunk_records.is_empty() || !fragment_records.is_empty();
-        let pool = place_devices(&meta, any_records, devices)?;
+        let pool = std::sync::Arc::new(place_devices(&meta, any_records, devices)?);
+        let of_chunks = chunk_records.iter().flat_map(ChunkRecord::extents);
+        let of_fragments = fragment_records.iter().map(FragmentRecord::extent);
+        let given_up = |e: &Extent| {
+            let state = pool.shown(&pool.device_of(e)).map(|s| s.place.state);
+            state == Some(PlaceState::Removed)
+        };
+        if of_chunks.chain(of_fragments).any(|e| given_up(&e)) {
+            let why = "chunk devices: records name a device that was given up as empty";
+            return Err(ChunkError::Io(why.into()));
+        }
 
         // Hydrate the caches — empty on a fresh keyspace.
         let mut in_use: Vec<Extent> = Vec::new();
@@ -449,7 +462,7 @@ impl PersistentChunkStore {
         let mut chunk_map = HashMap::new();
         for record in chunk_records {
             let id = ChunkId(record.chunk_id);
-            let mut extents = extents_from_record(&record);
+            let mut extents = record.extents();
             let parts = extents.len();
             // Also what is left of a chunk stays in use: it is whole again
             // when the device is back.
@@ -466,13 +479,13 @@ impl PersistentChunkStore {
         let mut frag_map: HashMap<_, Vec<FragmentRecord>> = HashMap::new();
         for record in fragment_records {
             let id = ChunkId(record.chunk_id);
-            let (index, extent) = (record.fragment_index, extent_of(&record));
+            let (index, extent) = (record.fragment_index, record.extent());
             if pool.has(&extent) {
                 in_use.push(extent);
                 frag_map.entry((id, index)).or_default().push(record);
             } else {
                 let of_chunk = away.entry(id).or_default();
-                of_chunk.fragments.push((index, record.auth_tag));
+                of_chunk.fragments.push(record);
             }
         }
         if !away.is_empty() {
@@ -512,7 +525,8 @@ impl PersistentChunkStore {
             pools_snapshot: arc_swap::ArcSwap::from_pointee(initial_snapshot),
             lacks_a_device: !pool.away().is_empty(),
             away: Mutex::new(away),
-            device: pool.into_backend(),
+            device: std::sync::Arc::clone(&pool).into_backend(),
+            pool,
             meta,
             pools_path,
             write_phase_metric: std::sync::RwLock::new(None),
@@ -655,23 +669,80 @@ impl PersistentChunkStore {
     fn away_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<(u32, FragmentSet)> {
         let away = self.away.lock().lock_or_die("persistent_store.away");
         let there = away.get(chunk_id).into_iter().flat_map(|a| &a.fragments);
-        there.filter(|(i, _)| *i == index).copied().collect()
+        let there = there.filter(|f| f.fragment_index == index);
+        there.map(part_of).collect()
     }
 
     /// The records of these fragments were replaced or removed.
     fn forget_away(&self, chunk_id: &ChunkId, gone: &[(u32, FragmentSet)]) {
+        let mut extents = Vec::new();
         let mut away = self.away.lock().lock_or_die("persistent_store.away");
         if let Some(of_chunk) = away.get_mut(chunk_id) {
-            of_chunk.fragments.retain(|f| !gone.contains(f));
+            of_chunk.fragments.retain(|f| {
+                let stays = !gone.contains(&part_of(f));
+                extents.extend((!stays).then(|| f.extent()));
+                stays
+            });
         }
+        drop(away);
+        // The device may be there, and only not give the bytes.
+        extents.retain(|e| self.pool.has(e));
+        self.release(&extents);
     }
 
-    /// The retention holds of a chunk that is stored again because a device is
-    /// gone. They hold for the new copy too.
-    fn holds_of_away(&self, chunk_id: &ChunkId) -> Vec<String> {
+    /// The references and the retention holds of a chunk that is stored again because a
+    /// device is gone. They are the new copy's too.
+    fn kept_of_away(&self, chunk_id: &ChunkId) -> (u64, Vec<String>) {
         let away = self.away.lock().lock_or_die("persistent_store.away");
         let chunk = away.get(chunk_id).and_then(|a| a.chunk.as_ref());
-        chunk.map_or_else(Vec::new, |c| c.record.retention_holds.clone())
+        chunk.map_or_else(Default::default, |c| {
+            (c.record.refcount, c.record.retention_holds.clone())
+        })
+    }
+
+    /// The holds of a chunk change, also if it is not served because a device is gone.
+    fn change_holds(
+        &self,
+        chunk_id: &ChunkId,
+        change: impl Fn(&mut Vec<String>),
+    ) -> Result<(), ChunkError> {
+        let _changing = self.one_at_a_time(chunk_id);
+        let served = self.change_record_held(chunk_id, |record| {
+            change(&mut record.retention_holds);
+            Ok(())
+        })?;
+        if served.is_some() {
+            return Ok(());
+        }
+        let changed = self.change_away_held(chunk_id, |record| {
+            change(&mut record.retention_holds);
+            Ok(())
+        })?;
+        changed.map(drop).ok_or(ChunkError::NotFound(*chunk_id))
+    }
+
+    /// [`Self::change_record_held`] of a chunk that is not served because a device is gone.
+    fn change_away_held(
+        &self,
+        chunk_id: &ChunkId,
+        change: impl FnOnce(&mut ChunkRecord) -> Result<(), ChunkError>,
+    ) -> Result<Option<u64>, ChunkError> {
+        let record = {
+            let away = self.away.lock().lock_or_die("persistent_store.away");
+            let chunk = away.get(chunk_id).and_then(|a| a.chunk.as_ref());
+            chunk.map(|c| c.record.clone())
+        };
+        let Some(mut record) = record else {
+            return Ok(None);
+        };
+        change(&mut record)?;
+        self.meta.put_chunk(&record)?;
+        let count = record.refcount;
+        let mut away = self.away.lock().lock_or_die("persistent_store.away");
+        if let Some(chunk) = away.get_mut(chunk_id).and_then(|a| a.chunk.as_mut()) {
+            chunk.record = record;
+        }
+        Ok(Some(count))
     }
 
     /// Another record replaced that of the chunk: what was left of the old one
@@ -775,7 +846,7 @@ impl PersistentChunkStore {
         if let Some(index) = index {
             let pieces = self.fragments_of(id, *index).into_iter();
             let pieces = pieces.filter(|f| is_segment(&f.pool_name));
-            return pieces.map(|f| extent_of(&f)).collect();
+            return pieces.map(|f| f.extent()).collect();
         }
         let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
         let chunk = chunks.get(id);
@@ -884,7 +955,8 @@ fn is_segment(pool: &str) -> bool {
 
 /// The tier with the most bytes in all, used or not: so it stays the same one.
 fn roomiest(devices: &[DeviceUsage]) -> Option<StorageTier> {
-    let tiers = devices.iter().map(|d| StorageTier::of(d.medium));
+    let takes_data = devices.iter().filter(|d| d.takes_data);
+    let tiers = takes_data.map(|d| StorageTier::of(d.medium));
     let size = |tier: &StorageTier| -> u64 {
         let of = devices
             .iter()
@@ -984,7 +1056,10 @@ impl ChunkOps for PersistentChunkStore {
             // No record ever named what we wrote.
             free_all(&*self.device, &extents);
         } else {
-            record.retention_holds = self.holds_of_away(&chunk_id);
+            let (references, holds) = self.kept_of_away(&chunk_id);
+            record.refcount = references;
+            record.retention_holds = holds;
+            one_more(&mut record)?;
             if let Some((references, holds)) = known {
                 record.refcount = references;
                 record.retention_holds.extend(holds);
@@ -1071,10 +1146,11 @@ impl ChunkOps for PersistentChunkStore {
         if self.change_record_held(&chunk_id, one_more)?.is_some() {
             return Ok(false);
         }
-        let record = ChunkRecord {
+        let (references, retention_holds) = self.kept_of_away(&chunk_id);
+        let mut record = ChunkRecord {
             chunk_id: chunk_id.0,
-            refcount: 1,
-            retention_holds: self.holds_of_away(&chunk_id),
+            refcount: references,
+            retention_holds,
             pool_name: pool.to_owned(),
             // EC fragments aren't extents on THIS node — the
             // stored bytes count is across the cluster, so
@@ -1092,6 +1168,7 @@ impl ChunkOps for PersistentChunkStore {
             tenant_epoch: envelope.tenant_epoch.map(|e| e.0),
             tenant_wrapped_material: envelope.tenant_wrapped_material.clone(),
         };
+        one_more(&mut record)?;
         self.meta.put_chunk(&record)?;
         self.replaced_away_chunk(&chunk_id);
         let extents = Vec::new();
@@ -1166,8 +1243,12 @@ impl ChunkOps for PersistentChunkStore {
             record.refcount = less.ok_or(ChunkError::RefcountUnderflow(*chunk_id))?;
             Ok(())
         };
-        self.change_record(chunk_id, one_less)?
-            .ok_or(ChunkError::NotFound(*chunk_id))
+        let _changing = self.one_at_a_time(chunk_id);
+        let count = match self.change_record_held(chunk_id, one_less)? {
+            None => self.change_away_held(chunk_id, one_less)?,
+            served => served,
+        };
+        count.ok_or(ChunkError::NotFound(*chunk_id))
     }
 
     fn set_retention_hold(
@@ -1175,15 +1256,11 @@ impl ChunkOps for PersistentChunkStore {
         chunk_id: &ChunkId,
         hold_name: &str,
     ) -> Result<(), ChunkError> {
-        let hold = |record: &mut ChunkRecord| {
-            if !record.retention_holds.iter().any(|h| h == hold_name) {
-                record.retention_holds.push(hold_name.to_owned());
+        self.change_holds(chunk_id, |holds| {
+            if !holds.iter().any(|h| h == hold_name) {
+                holds.push(hold_name.to_owned());
             }
-            Ok(())
-        };
-        self.change_record(chunk_id, hold)?
-            .map(drop)
-            .ok_or(ChunkError::NotFound(*chunk_id))
+        })
     }
 
     fn release_retention_hold(
@@ -1191,13 +1268,7 @@ impl ChunkOps for PersistentChunkStore {
         chunk_id: &ChunkId,
         hold_name: &str,
     ) -> Result<(), ChunkError> {
-        let release = |record: &mut ChunkRecord| {
-            record.retention_holds.retain(|h| h != hold_name);
-            Ok(())
-        };
-        self.change_record(chunk_id, release)?
-            .map(drop)
-            .ok_or(ChunkError::NotFound(*chunk_id))
+        self.change_holds(chunk_id, |holds| holds.retain(|h| h != hold_name))
     }
 
     fn gc_fenced(&mut self, fenced: &dyn Fn(&mut dyn FnMut()) -> bool) -> u64 {
@@ -1245,6 +1316,28 @@ impl ChunkOps for PersistentChunkStore {
         }
 
         drop(chunks);
+        let unused: Vec<ChunkId> = {
+            let away = self.away.lock().lock_or_die("persistent_store.away");
+            let unused = |a: &Away| {
+                let record = a.chunk.as_ref().map(|c| &c.record);
+                record.is_some_and(|r| r.refcount == 0 && r.retention_holds.is_empty())
+            };
+            let all = away.iter().filter(|(_, a)| unused(a));
+            all.map(|(id, _)| *id).collect()
+        };
+        for id in &unused {
+            let ran = fenced(&mut || {
+                if let Err(e) = self.meta.remove_chunk(id) {
+                    tracing::warn!(chunk_id = %id, error = %e, "gc: record not removed, skipping");
+                    return;
+                }
+                self.replaced_away_chunk(id);
+                freed_count += 1;
+            });
+            if !ran {
+                break;
+            }
+        }
         if freed_count == 0 {
             return 0;
         }
@@ -1310,7 +1403,7 @@ impl ChunkOps for PersistentChunkStore {
         self.count_segment(chunk_id, Some(index), pool);
         // Space is given back once the new record is stored.
         if let Some(old) = old {
-            self.release(&[extent_of(&old)]);
+            self.release(&[old.extent()]);
         }
         self.forget_away(&chunk_id, &[(index, set)]);
         Ok(())
@@ -1327,7 +1420,7 @@ impl ChunkOps for PersistentChunkStore {
             .filter(|f| set.is_none_or(|set| f.auth_tag == set))
             .max_by_key(|f| (f.system_epoch, f.auth_tag))
             .ok_or(ChunkError::NotFound(*chunk_id))?;
-        let ciphertext = self.device.read(&extent_of(&fragment));
+        let ciphertext = self.device.read(&fragment.extent());
         let ciphertext = ciphertext.map_err(|e| ChunkError::Io(e.to_string()))?;
         as_long_as_recorded(&ciphertext, fragment.data_bytes)?;
         Ok(Envelope {
@@ -1376,7 +1469,7 @@ impl ChunkOps for PersistentChunkStore {
             .lock_or_die("persistent_store.fragments");
         fragments.remove(&(*chunk_id, fragment_index));
         drop(fragments);
-        self.release(&here.iter().map(extent_of).collect::<Vec<_>>());
+        self.release(&here.iter().map(FragmentRecord::extent).collect::<Vec<_>>());
         Ok(true)
     }
 
@@ -1394,16 +1487,18 @@ impl ChunkOps for PersistentChunkStore {
             let away = self.away.lock().lock_or_die("persistent_store.away");
             let of_chunk = away.get(chunk_id);
             let of_chunk = of_chunk.filter(|a| a.chunk.is_some() || !a.fragments.is_empty());
-            of_chunk.map(|a| a.fragments.clone())
+            of_chunk.map(|a| a.fragments.iter().map(part_of).collect::<Vec<_>>())
         };
         if records.is_empty() && away.is_none() && self.refcount(chunk_id).is_err() {
             return Ok(false);
         }
-        records.extend(away.into_iter().flatten());
+        let away = away.unwrap_or_default();
+        records.extend(&away);
         // The records first, all in one batch: as long as one is there, nobody
         // else may write where it points.
         self.meta.remove_chunk_and_fragments(chunk_id, &records)?;
         self.replaced_away_chunk(chunk_id);
+        self.forget_away(chunk_id, &away);
         let mut away = self.away.lock().lock_or_die("persistent_store.away");
         away.remove(chunk_id);
         drop(away);
@@ -1427,7 +1522,7 @@ impl ChunkOps for PersistentChunkStore {
             fragments.remove(&(*chunk_id, f.fragment_index));
         }
         drop(fragments);
-        self.release(&here.iter().map(extent_of).collect::<Vec<_>>());
+        self.release(&here.iter().map(FragmentRecord::extent).collect::<Vec<_>>());
         Ok(true)
     }
 
@@ -1437,7 +1532,7 @@ impl ChunkOps for PersistentChunkStore {
             let entry = chunks.get(chunk_id);
             entry.is_some_and(|e| !e.record.retention_holds.is_empty())
         };
-        if held || !self.holds_of_away(chunk_id).is_empty() {
+        if held || !self.kept_of_away(chunk_id).1.is_empty() {
             return Err(ChunkError::RetentionHoldActive(*chunk_id));
         }
         self.delete_chunk_force(chunk_id)
@@ -1480,47 +1575,6 @@ impl ChunkOps for PersistentChunkStore {
         Ok(())
     }
 
-    fn add_device(
-        &mut self,
-        pool_name: &str,
-        device: crate::pool::PoolDevice,
-    ) -> Result<(), String> {
-        {
-            let mut pool = self
-                .pools
-                .get_mut(pool_name)
-                .ok_or_else(|| format!("pool {pool_name} not found"))?;
-            if pool.devices.iter().any(|d| d.id == device.id) {
-                return Err(format!("device {} already in pool {pool_name}", device.id));
-            }
-            pool.devices.push(device);
-        }
-        self.refresh_pools_snapshot();
-        if let Err(e) = save_pools(&self.pools_path, &self.pools) {
-            tracing::warn!(error = %e, "persist pools.json failed (add_device)");
-        }
-        Ok(())
-    }
-
-    fn remove_device(&mut self, device_id: &str) -> Result<(), String> {
-        let mut found = false;
-        for mut pool in self.pools.iter_mut() {
-            if let Some(idx) = pool.devices.iter().position(|d| d.id == device_id) {
-                pool.devices.remove(idx);
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return Err(format!("device {device_id} not found"));
-        }
-        self.refresh_pools_snapshot();
-        if let Err(e) = save_pools(&self.pools_path, &self.pools) {
-            tracing::warn!(error = %e, "persist pools.json failed (remove_device)");
-        }
-        Ok(())
-    }
-
     fn set_pool_durability(
         &mut self,
         pool_name: &str,
@@ -1554,7 +1608,7 @@ mod tests {
     use kiseki_common::tenancy::KeyEpoch;
     use std::path::PathBuf;
 
-    fn test_envelope(key: u8) -> Envelope {
+    pub(super) fn test_envelope(key: u8) -> Envelope {
         Envelope {
             ciphertext: vec![key; 256],
             auth_tag: [0xAA; 16],
@@ -1567,7 +1621,7 @@ mod tests {
     }
 
     /// A fragment with these bytes, of a chunk sealed as `test_envelope`.
-    fn part(id: ChunkId, bytes: Vec<u8>) -> Envelope {
+    pub(super) fn part(id: ChunkId, bytes: Vec<u8>) -> Envelope {
         Envelope {
             ciphertext: bytes,
             chunk_id: id,
@@ -1865,15 +1919,15 @@ mod tests {
             assert_eq!(stored(), first);
             drop(memory);
         });
-        let there = extent_of(&store.fragments.lock().unwrap()[&(id, 1)][0]);
+        let there = store.fragments.lock().unwrap()[&(id, 1)][0].extent();
         assert_eq!(stored(), Some(there.offset));
     }
 
-    type Devices = Vec<Result<std::sync::Arc<dyn DeviceBackend>, String>>;
+    pub(super) type Devices = Vec<Result<std::sync::Arc<dyn DeviceBackend>, String>>;
 
     /// The devices of these names, new ones made with 32 MiB. One whose name
     /// begins with '!' does not open.
-    fn devices(dir: &Path, names: &[&str]) -> Devices {
+    pub(super) fn devices(dir: &Path, names: &[&str]) -> Devices {
         let open = |name: &&str| {
             let path = dir.join(name);
             if name.starts_with('!') {
@@ -1887,7 +1941,7 @@ mod tests {
     }
 
     /// Five chunks, one of them with a part on each of the two devices.
-    fn chunks_on_two_devices() -> Vec<Envelope> {
+    pub(super) fn chunks_on_two_devices() -> Vec<Envelope> {
         let sizes = (1..=5u8).zip([20 << 20, 14 << 20, 300, 3 << 20, 1 << 20]);
         let chunk = |(n, bytes)| Envelope {
             ciphertext: vec![n; bytes],
@@ -1897,7 +1951,7 @@ mod tests {
     }
 
     /// Which of `chunks` the store has. What it has is right.
-    fn there(store: &PersistentChunkStore, chunks: &[Envelope]) -> Vec<u8> {
+    pub(super) fn there(store: &PersistentChunkStore, chunks: &[Envelope]) -> Vec<u8> {
         let has = |c: &&Envelope| match store.read_chunk(&c.chunk_id) {
             Ok(read) => {
                 assert!(read.ciphertext == c.ciphertext, "another chunk's bytes");
@@ -2001,7 +2055,7 @@ mod tests {
         assert_eq!(there(&store, &new[..1]).len(), 1);
     }
 
-    fn open_devices(dir: &Path, names: &[&str]) -> PersistentChunkStore {
+    pub(super) fn open_devices(dir: &Path, names: &[&str]) -> PersistentChunkStore {
         let devices = devices(dir, names);
         let store = PersistentChunkStore::from_devices(devices, &dir.join("meta")).unwrap();
         store.set_sync_per_write(false);
@@ -2113,6 +2167,7 @@ mod tests {
     fn the_tier_with_the_most_bytes_is_the_roomiest() {
         use kiseki_block::DetectedMedium::{Hdd, NvmeSsd, SataSsd};
         let of = |medium, total_bytes| DeviceUsage {
+            takes_data: true,
             device_id: [0; 16],
             medium,
             used_bytes: total_bytes / 2,
@@ -2144,6 +2199,27 @@ mod tests {
         assert!(store.reclaim(held).is_err());
         store.release_retention_hold(held, "legal").unwrap();
         assert!(store.reclaim(held).unwrap());
+    }
+
+    /// I-C2b. A hold is set and released while the device of the chunk is gone, and that lasts.
+    #[test]
+    fn a_hold_does_not_need_the_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunks = chunks_on_both_devices(dir.path());
+        let (first, second) = (chunks[0].chunk_id, chunks[1].chunk_id);
+        let mut store = open_devices(dir.path(), &["a"]);
+        store.release_retention_hold(&first, "legal").unwrap();
+        store.set_retention_hold(&second, "case").unwrap();
+        assert_eq!(store.kept_of_away(&first), (1, Vec::new()));
+        store.flush().unwrap();
+        drop(store);
+
+        let mut store = open_devices(dir.path(), &["a", "b"]);
+        assert_eq!(there(&store, &chunks), [1, 2]);
+        assert!(store.reclaim(&second).is_err());
+        assert!(store.reclaim(&first).unwrap());
+        let unknown = store.set_retention_hold(&ChunkId([9; 32]), "case");
+        assert!(matches!(unknown, Err(ChunkError::NotFound(_))));
     }
 
     /// I-C2b. What is deleted while its device is gone does not come back with
@@ -2324,7 +2400,10 @@ mod tests {
     }
 
     /// A device that cannot sync as long as it is told so.
-    struct Unsynced(FileBackedDevice, std::sync::atomic::AtomicBool);
+    pub(super) struct Unsynced(
+        pub(super) FileBackedDevice,
+        pub(super) std::sync::atomic::AtomicBool,
+    );
 
     impl DeviceBackend for Unsynced {
         fn alloc(&self, size: u64) -> Result<Extent, kiseki_block::AllocError> {
@@ -2412,7 +2491,7 @@ mod tests {
             .write_fragment(1, part(chunk.chunk_id, vec![1; 64]), "p")
             .unwrap();
         let at = store.chunks.lock().unwrap()[&chunk.chunk_id].extents[0];
-        let fragment = extent_of(&store.fragments.lock().unwrap()[&(chunk.chunk_id, 1)][0]);
+        let fragment = store.fragments.lock().unwrap()[&(chunk.chunk_id, 1)][0].extent();
         for at in [at, fragment] {
             store.device.write(&at, &[0x62; 100]).unwrap();
         }

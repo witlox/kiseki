@@ -1,10 +1,11 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -945,7 +945,6 @@
-             // No record ever named what we wrote.
-             free_all(&*self.device, &extents);
+@@ -1058,7 +1058,7 @@
          } else {
--            record.retention_holds = self.holds_of_away(&chunk_id);
+             let (references, holds) = self.kept_of_away(&chunk_id);
+             record.refcount = references;
+-            record.retention_holds = holds;
++            let _ = holds;
+             one_more(&mut record)?;
              if let Some((references, holds)) = known {
                  record.refcount = references;
-                 record.retention_holds.extend(holds);
