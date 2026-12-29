@@ -13,12 +13,13 @@ use uuid::Uuid;
 use super::{Ledger, OfNode, OfTenant};
 use crate::audit_retention_kernel::{horizon_moves, record_may_leave, retention_has_ended};
 use crate::operations::limits::{Limits, OwnLimits, SetLimits, Since};
+use crate::operations::places::Listed;
 use crate::operations::ship::Stored;
 
 /// `δ_A`: what a node hands over in time is there after that.
 pub const WINDOW_MS: u64 = 60_000;
-/// So many removals are proposed at a time.
-const AT_ONCE: usize = 64;
+/// So many removals are proposed at a time. If there are as many, there may be more.
+pub const REMOVALS: usize = 64;
 
 /// Whose limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +52,17 @@ pub struct Room {
     pub stored_percent: u64,
 }
 
+impl Room {
+    /// So many bytes of segments. `None` if it is not known.
+    #[must_use]
+    pub fn fits(&self) -> Option<u64> {
+        let all = u128::from(self.capacity) * 100;
+        let fits = all.checked_div(u128::from(self.stored_percent));
+        let fits = fits.filter(|_| self.capacity > 0);
+        fits.and_then(|fits| u64::try_from(fits).ok())
+    }
+}
+
 /// So many bytes of segments a node has room for, if nothing else were there. Less counts only
 /// for records that are made after it was told: a node that starts without some of its disks
 /// does not lose the records that it had room for.
@@ -66,11 +78,11 @@ impl Default for Fits {
 
 impl Fits {
     fn set(&mut self, at_ms: u64, room: Room) {
-        let all = u128::from(room.capacity) * 100;
-        let fits = all.checked_div(u128::from(room.stored_percent));
-        let fits = fits.filter(|_| room.capacity > 0);
-        let fits = fits.and_then(|fits| u64::try_from(fits).ok());
-        self.0.set(at_ms, fits.unwrap_or(u64::MAX));
+        self.0.set(at_ms, room.fits().unwrap_or(u64::MAX));
+    }
+
+    fn known(&self) -> Option<u64> {
+        Some(self.0.now()).filter(|fits| *fits < u64::MAX)
     }
 }
 
@@ -175,6 +187,14 @@ impl Ledger {
         most.filter(|_| reached.len() > 1)
     }
 
+    /// Whether nothing leaves any more, because half of the nodes or more have handed over
+    /// nothing for `for_ms`. It is so until they are back, or were taken out of the cluster.
+    #[must_use]
+    pub fn stands_still(&self, for_ms: u64, now_ms: u64) -> bool {
+        let reached = self.reached_ms();
+        reached.is_some_and(|reached| reached.saturating_add(for_ms) < now_ms)
+    }
+
     /// `node` handed over what is complete to `complete_to_ms`, and that was `at_ms` by the
     /// leader's clock. One that was longer than a window without the group was away until then, also if it
     /// comes up with it in small steps.
@@ -201,6 +221,20 @@ impl Ledger {
         let free = node.tenants.iter().filter(|(id, _)| !self.is_held(**id));
         let sizes = free.map(|(id, tenant)| (*id, tenant.size()));
         sizes.filter(|(_, size)| *size > 0).collect()
+    }
+
+    /// For [`crate::operations::places`].
+    #[must_use]
+    pub fn listed(&self) -> Listed {
+        let there = self.nodes.iter().filter(|(_, node)| !node.gone);
+        let own = |tenant: &Uuid| {
+            let of = self.nodes.values().filter_map(|n| n.tenants.get(tenant));
+            of.map(OfTenant::size).fold(0, u64::saturating_add)
+        };
+        Listed {
+            nodes: there.map(|(id, node)| (*id, node.fits.known())).collect(),
+            kept: self.holds.keys().map(|t| (*t, own(t))).collect(),
+        }
     }
 
     fn is_held(&self, tenant: Uuid) -> bool {
@@ -282,21 +316,21 @@ impl Ledger {
         Some(gone)
     }
 
-    /// What may go at `now_ms`, each after those before it.
+    /// What may go at `now_ms`, each after those before it, and [`REMOVALS`] at most. The
+    /// nodes take turns: one of which much goes does not keep the others back.
     #[must_use]
     pub fn removable(&self, now_ms: u64) -> Vec<Remove> {
         let mut then = self.clone();
         let mut all = Vec::new();
-        for id in self.nodes.keys().copied() {
-            while all.len() < AT_ONCE {
-                let Some(remove) = then.next_removal(NodeId(id), now_ms) else {
-                    break;
-                };
-                if then.remove(&remove).is_none() {
-                    break;
-                }
-                all.push(remove);
-            }
+        let mut nodes: Vec<u64> = self.nodes.keys().copied().collect();
+        while !nodes.is_empty() {
+            nodes.retain(|id| {
+                let next = then.next_removal(NodeId(*id), now_ms);
+                let next =
+                    next.filter(|remove| all.len() < REMOVALS && then.remove(remove).is_some());
+                all.extend(next);
+                next.is_some()
+            });
         }
         all
     }

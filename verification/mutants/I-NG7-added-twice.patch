@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/writer.rs
 +++ b/crates/kiseki-audit/src/operations/writer.rs
-@@ -271,7 +271,7 @@
+@@ -320,7 +320,7 @@
              if done.written > 0 || !rest.lost.is_empty() {
                  self.unsynced.get_or_insert_with(Instant::now);
              }
 -            self.rest = None;
 +
          }
-         if self.spool.written() >= pace.cut_bytes || self.begun.elapsed() >= pace.cut {
-             done.closed = Some(self.spool.cut()?);
+         let is_long = self.spool.written() >= pace.cut_bytes && !self.tried;
+         if is_long || self.begun.elapsed() >= pace.cut {

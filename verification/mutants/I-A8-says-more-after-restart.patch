@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/room.rs
++++ b/crates/kiseki-server/src/operation_records/room.rs
+@@ -183,7 +183,7 @@
+     fn next(&self, own: Room, places: &Places, now: Instant) -> Option<Room> {
+         let next = match (places.smallest, places.known) {
+             (Some(room), _) => room,
+-            (None, Some(known)) if own.fits().is_some_and(|own| own < known) => own,
++            (None, Some(known)) if { let _ = known; true } /* MUTANT */ => own,
+             (None, None) if now - self.begun >= LASTS => own,
+             _ => return None,
+         };

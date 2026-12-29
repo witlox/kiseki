@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::ledger::{Answer, Change, Held, LimitsOf, Told};
 use super::limits::SetLimits;
 use super::merge::List;
+use super::places::{Filled, Places};
 use super::read::Lists;
 use super::ship::{Group, HandOver, NotTaken, Position, Start, Stored};
 use super::Record;
@@ -38,6 +39,13 @@ pub enum Ask {
     Limits,
     /// [`Ledger::held`].
     Held(OrgId),
+    /// [`super::places::Fills::hear`], and what follows from it.
+    Filled {
+        /// Whose disks.
+        node: NodeId,
+        /// As it measured them.
+        filled: Filled,
+    },
 }
 
 impl Ask {
@@ -58,7 +66,8 @@ impl Ask {
                 Change::Begun { node, .. } | Change::Merge { node, .. } | Change::Room { node, .. },
             )
             | Self::Position { node, .. }
-            | Self::Mergeable { node, .. } => *node,
+            | Self::Mergeable { node, .. }
+            | Self::Filled { node, .. } => *node,
         };
         Some(node)
     }
@@ -85,6 +94,21 @@ pub enum Reply {
     Limits(Vec<(LimitsOf, SetLimits)>),
     /// To [`Ask::Held`].
     Held(Held),
+    /// To [`Ask::Filled`].
+    Places(Places),
+}
+
+impl<L: Link> Asked<L> {
+    /// Say how full the disks of `node` are, and hear who gets no place for its records.
+    ///
+    /// # Errors
+    /// Nobody knows now.
+    pub async fn filled(&self, node: NodeId, filled: Filled) -> Result<Places, NotTaken> {
+        match self.0.ask(Ask::Filled { node, filled }).await? {
+            Reply::Places(places) => Ok(places),
+            _ => Err(mixed_up()),
+        }
+    }
 }
 
 /// The way to the group's leader, wherever it is.

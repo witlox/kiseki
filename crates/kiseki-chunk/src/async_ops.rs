@@ -148,6 +148,12 @@ pub trait AsyncChunkOps: Send + Sync {
         crate::store::StorageStats::default()
     }
 
+    /// What the chunks and fragments of [`crate::AUDIT_SEGMENTS`] take on each device that is
+    /// there. Goes through all of them: not for every request.
+    async fn segments_on_devices(&self) -> Vec<crate::store::OnDevice> {
+        Vec::new()
+    }
+
     /// Phase 16c step 1: fan a `DeleteFragment` out to every cluster
     /// peer that holds a copy of `chunk_id`. Default no-op so the
     /// in-memory + persistent stores (which know about no peers) stay
@@ -341,6 +347,9 @@ pub trait AsyncChunkOps: Send + Sync {
         Err("set_pool_durability not supported by this AsyncChunkOps impl".to_owned())
     }
 }
+
+/// So many segments are looked up at a time.
+const SEGMENT_PARTS: usize = 256;
 
 /// Adapter that exposes any sync [`ChunkOps`] as [`AsyncChunkOps`].
 ///
@@ -561,6 +570,20 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
 
     async fn storage_stats(&self) -> crate::store::StorageStats {
         self.inner.read().storage_stats()
+    }
+
+    async fn segments_on_devices(&self) -> Vec<crate::store::OnDevice> {
+        // Whoever frees a chunk waits for this lock, and everybody else waits for them.
+        let parts = self.inner.read().segments();
+        let mut all = self.inner.read().on_devices(&[]);
+        for some in parts.chunks(SEGMENT_PARTS) {
+            let taken = self.inner.read().on_devices(some);
+            for (all, some) in all.iter_mut().zip(taken) {
+                all.taken += some.taken;
+            }
+            tokio::task::yield_now().await;
+        }
+        all
     }
 
     async fn list_chunk_ids(&self) -> Vec<ChunkId> {

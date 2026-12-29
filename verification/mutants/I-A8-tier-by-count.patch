@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -889,7 +889,7 @@
+         let of = devices
+             .iter()
+             .filter(|d| StorageTier::of(d.medium) == *tier);
+-        of.map(|d| d.total_bytes).sum()
++        of.count() as u64 /* MUTANT */
+     };
+     tiers.max_by_key(size)
+ }

@@ -122,6 +122,18 @@ fn numbers(dev: u64) -> String {
     format!("{major}:{minor}")
 }
 
+/// Whether the data is in files on the filesystem of `data_dir`, as it is without data devices.
+/// A partition of its own on the same disk has a tenth of its own.
+#[must_use]
+pub fn data_inside(data_dir: &Path, raw_devices: &[String]) -> bool {
+    let of = |path: &Path| fs::metadata(path).ok();
+    let here = of(data_dir).map(|there| there.dev());
+    let inside = |path: &String| {
+        of(Path::new(path)).is_some_and(|there| there.is_file() && Some(there.dev()) == here)
+    };
+    raw_devices.iter().all(inside)
+}
+
 /// What of this node shares a disk with the system: with the root directory, or with
 /// `KISEKI_DATA_DIR`, where the logs are.
 #[must_use]
@@ -239,6 +251,22 @@ mod tests {
         assert_eq!(made.disks("8:0"), ["sda"]);
         assert_eq!(made.disks("253:1"), ["nvme0n1", "sda"]);
         assert_eq!(made.disks("0:40"), [""; 0]);
+    }
+
+    /// A partition on the disk of the system has another filesystem's worth of room.
+    #[test]
+    fn only_files_beside_the_spool_take_its_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.dev");
+        fs::write(&file, "").unwrap();
+        let file = file.to_str().unwrap().to_owned();
+        let device = "/dev/null".to_owned();
+        assert!(data_inside(dir.path(), &[]));
+        assert!(data_inside(dir.path(), std::slice::from_ref(&file)));
+        assert!(!data_inside(dir.path(), std::slice::from_ref(&device)));
+        // What they take together is not known apart, and a node must not stop for the others.
+        assert!(!data_inside(dir.path(), &[file, device]));
+        assert!(!data_inside(dir.path(), &["/no/such/device".to_owned()]));
     }
 
     /// The directory of the test is on some filesystem, which is made to lie on a disk.

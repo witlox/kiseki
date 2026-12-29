@@ -88,6 +88,17 @@ pub struct KisekiMetrics {
     pub audit_operations_refused_total: prometheus::IntCounter,
     /// When the audit log last took records of operations from this node.
     pub audit_records_taken_timestamp: IntGauge,
+    /// What records of operations take of the device of this node of which they take most, in
+    /// thousandths. From 90 on nobody in the cluster gets a record (I-A8).
+    pub audit_records_device_permille: IntGauge,
+    /// 1 if no operation on this node leaves a record because there is no room (I-A8).
+    pub audit_records_no_room: IntGauge,
+    /// So many tenants get no record on this node, if it is not all of them (I-A8).
+    pub audit_records_tenants_without_room: IntGauge,
+    /// What waits on this node's own disk (I-A8).
+    pub audit_spool_bytes: IntGauge,
+    /// How much may (I-A8).
+    pub audit_spool_max_bytes: IntGauge,
     /// Since when the signing keys of a tenant's identity providers were not fetched, in
     /// seconds, on the node that fetches them (`F-Acc1`).
     pub identity_provider_keys_age: IntGaugeVec,
@@ -449,6 +460,48 @@ impl KisekiMetrics {
         .expect("metric");
         registry
             .register(Box::new(audit_records_taken_timestamp.clone()))
+            .expect("register");
+        let audit_records_device_permille = IntGauge::new(
+            "kiseki_audit_records_device_permille",
+            "What records of operations take of the fullest data device, in thousandths; the audit \
+             log of the cluster stops at 90",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_records_device_permille.clone()))
+            .expect("register");
+        let audit_records_no_room = IntGauge::new(
+            "kiseki_audit_records_no_room",
+            "1 if no operation on this node leaves an audit record, because the disks have as \
+             much of them as they may",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_records_no_room.clone()))
+            .expect("register");
+        let audit_records_tenants_without_room = IntGauge::new(
+            "kiseki_audit_records_tenants_without_room",
+            "So many tenants leave no audit records on this node, because what is kept of theirs takes as much as it may",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_records_tenants_without_room.clone()))
+            .expect("register");
+        let audit_spool_bytes = IntGauge::new(
+            "kiseki_audit_spool_bytes",
+            "Records of operations that wait on the system disk of this node, in bytes",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_spool_bytes.clone()))
+            .expect("register");
+        let audit_spool_max_bytes = IntGauge::new(
+            "kiseki_audit_spool_max_bytes",
+            "How much of the system disk such records may take now, in bytes",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_spool_max_bytes.clone()))
             .expect("register");
         let identity_provider_keys_age = IntGaugeVec::new(
             Opts::new(
@@ -859,6 +912,11 @@ impl KisekiMetrics {
             native_tokens_refused_total,
             audit_operations_refused_total,
             audit_records_taken_timestamp,
+            audit_records_device_permille,
+            audit_records_no_room,
+            audit_records_tenants_without_room,
+            audit_spool_bytes,
+            audit_spool_max_bytes,
             identity_provider_keys_age,
             identity_provider_fetch_failures,
             native_writes_unattributed_total,

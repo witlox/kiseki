@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -879,7 +879,7 @@
+ }
+ 
+ fn is_segment(pool: &str) -> bool {
+-    pool == AUDIT_SEGMENTS
++    let _ = pool; true /* MUTANT */
+ }
+ 
+ /// The tier with the most bytes in all, used or not: so it stays the same one.

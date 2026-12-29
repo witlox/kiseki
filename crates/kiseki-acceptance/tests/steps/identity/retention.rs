@@ -24,10 +24,26 @@ fn small_size() -> u64 {
 
 #[given("a 3-node mTLS kiseki cluster of its own with small disks")]
 async fn given_small_cluster(w: &mut KisekiWorld) {
+    of_its_own(w, DEVICE, vec![]).await;
+}
+
+/// Such small disks that a tenth of one is full after some thousand records.
+#[given("a 3-node mTLS kiseki cluster of its own with tiny disks")]
+async fn given_tiny_cluster(w: &mut KisekiWorld) {
+    // No node lowers the size up to which the metadata has an object's content. The objects are
+    // all smaller, so nothing is on the disks but records.
+    let stays = (
+        "KISEKI_INLINE_THRESHOLD_RECOMPUTE_S".to_owned(),
+        "0".to_owned(),
+    );
+    of_its_own(w, 1 << 20, vec![stays]).await;
+}
+
+async fn of_its_own(w: &mut KisekiWorld, device: u64, mut env: Vec<(String, String)>) {
     let certs = Arc::new(MtlsCerts::generate(&NODES));
-    let size = vec![("KISEKI_CHUNK_DEVICE_BYTES".to_owned(), DEVICE.to_string())];
+    env.push(("KISEKI_CHUNK_DEVICE_BYTES".to_owned(), device.to_string()));
     let start = crate::steps::cluster_harness::ClusterHarness::start_mtls_with;
-    let cluster = start(3, certs, size).await.expect("a cluster");
+    let cluster = start(3, certs, env).await.expect("a cluster");
     let cluster = Arc::new(tokio::sync::Mutex::new(cluster));
     w.cluster.cluster_guard = Some(cluster.lock_owned().await);
 }
@@ -55,7 +71,7 @@ async fn when_held(w: &mut KisekiWorld) {
 
 #[when("clients store more at every node than there is room for records")]
 async fn when_much(w: &mut KisekiWorld) {
-    let load = Load::of_sizes(w, small_size);
+    let load = Load::of_sizes(w, small_size, Duration::ZERO);
     let until = Instant::now() + Duration::from_secs(240);
     // Each write that is served is read once.
     while load.served.load(Ordering::Relaxed) < 2 * WRITES {
@@ -117,4 +133,101 @@ async fn then_oldest_leave(w: &mut KisekiWorld) {
     assert_eq!(trail.gaps, [], "what is removed is no gap");
     let latest = trail.removed.values().max().expect("three");
     assert!(*latest < now_ms() - 60_000, "a new record left: {latest}");
+}
+
+/// As [`small_size`], for the scenario with the tiny disks: they have no room for objects.
+fn tiny_size() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(20);
+    let size = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(size <= 4096, "larger ones take the room on the disks");
+    size
+}
+
+/// What each node says of itself.
+async fn metric(w: &KisekiWorld, name: &str) -> [u64; 3] {
+    let mut said = [0; 3];
+    for (node, said) in NODES.into_iter().zip(&mut said) {
+        let node = cluster(w).node(node);
+        let told = node.http.get(node.admin_url("metrics")).send().await;
+        let told = told.expect("an answer").text().await.expect("text");
+        assert!(told.contains(name), "{name} is not there");
+        *said = crate::steps::gateway::metric_value(&told, name);
+    }
+    said
+}
+
+/// Nobody deletes what the tenant's admin holds. So the tenant gets no place any more, or nobody
+/// does, whichever comes first.
+#[when("clients store and read at every node, also when there is no room for more records")]
+async fn when_no_room(w: &mut KisekiWorld) {
+    let load = Load::of_sizes(w, tiny_size, Duration::from_millis(500));
+    let until = Instant::now() + LOOKED;
+    loop {
+        let one = metric(w, "kiseki_audit_records_tenants_without_room").await;
+        let all = metric(w, "kiseki_audit_records_no_room").await;
+        if one.iter().zip(all).all(|(one, all)| one + all > 0) {
+            break;
+        }
+        let filled = metric(w, "kiseki_audit_records_device_permille").await;
+        let served = load.served.load(Ordering::Relaxed);
+        assert!(
+            Instant::now() < until,
+            "I-A8: still room after {served} requests: {filled:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    w.people.full_ms = Some(now_ms());
+    // A node measures every half minute, and hears every ten seconds who has no place.
+    for later in 0..2 {
+        let until = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < until {
+            load.for_a_while().await;
+        }
+        w.people.filled[later] = metric(w, "kiseki_audit_records_device_permille").await;
+    }
+    load.end(w).await;
+}
+
+/// What comes in between two measurements is next to nothing on a real disk. Here it is a dozen
+/// blocks of the 250 that one has.
+#[then("the records take no more room once they have a tenth of a disk")]
+async fn then_a_tenth(w: &mut KisekiWorld) {
+    let [first, last] = w.people.filled;
+    assert!(first.iter().all(|part| *part >= 40), "{first:?}");
+    assert!(first.iter().all(|part| *part <= 170), "I-A8: {first:?}");
+    // Segments that are merged are there twice for a while.
+    let grown = last
+        .iter()
+        .zip(first)
+        .any(|(last, first)| *last > first + 16);
+    assert!(!grown, "I-A8: from {first:?} to {last:?}");
+}
+
+#[then("clients went on, and every write is on record or in a time of which the audit log says that records are missing")]
+async fn then_gap(w: &mut KisekiWorld) {
+    let trail = complete_trail(w, COUNTS).await;
+    let (writes, full) = (writes(w), w.people.full_ms.expect("a time"));
+    all_on_record(&writes, &trail);
+    // It is not that everything is a gap.
+    let before = writes.iter().filter(|a| !a.may_be_missing(&trail)).count();
+    assert!(before > 500, "{before} of {}", writes.len());
+    let later: Vec<_> = writes.iter().filter(|a| a.ms[0] > full + 1_000).collect();
+    let refused: Vec<_> = later.iter().filter(|a| !a.was_served()).collect();
+    // A leader may change meanwhile, on a slow machine.
+    let few = refused.len() * 20 <= later.len();
+    assert!(
+        few,
+        "{} of {}: {:?}",
+        refused.len(),
+        later.len(),
+        refused[0]
+    );
+    let later = later.into_iter();
+    let (on_record, missing): (Vec<_>, Vec<_>) = later.partition(|a| !a.records(&trail).is_empty());
+    assert!(
+        missing.len() > on_record.len(),
+        "I-A8: {} left a record",
+        on_record.len()
+    );
+    assert_eq!(trail.removed.len(), 0, "I-A8: {:?}", trail.removed);
 }

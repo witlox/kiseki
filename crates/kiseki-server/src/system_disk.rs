@@ -132,9 +132,11 @@ pub fn compute_capacity(
 
 /// Get total and available bytes for the filesystem containing `path`.
 ///
+/// `(0, 0)` if it does not say.
+///
 /// Uses `std::process::Command` to call `df` as a safe alternative
 /// to libc `statvfs` (avoids unsafe in the server binary).
-fn fs_stats(path: &Path) -> (u64, u64) {
+pub fn fs_stats(path: &Path) -> (u64, u64) {
     // Use `df -k <path>` for portable filesystem stats.
     let output = std::process::Command::new("df")
         .arg("-k")

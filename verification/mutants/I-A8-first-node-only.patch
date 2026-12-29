@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -424,7 +424,7 @@
+         for entry in fs::read_dir(&self.dir)? {
+             let entry = entry?;
+             match entry.metadata() {
+-                Ok(metadata) => bytes += metadata.len(),
++                Ok(metadata) => { let _ = &metadata; bytes += 0 } /* MUTANT */,
+                 // It was handed over a moment ago.
+                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                 Err(e) => return Err(e),

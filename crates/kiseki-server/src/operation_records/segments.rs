@@ -113,9 +113,15 @@ pub(super) mod tests {
     use super::*;
 
     pub fn gateway() -> Arc<InMemoryGateway> {
+        Arc::new(gateway_with(kiseki_chunk::arc_async(
+            kiseki_chunk::store::ChunkStore::new(),
+        )))
+    }
+
+    fn gateway_with(chunks: Arc<dyn kiseki_chunk::AsyncChunkOps>) -> InMemoryGateway {
         let gateway = InMemoryGateway::new(
             kiseki_composition::composition::CompositionStore::new(),
-            kiseki_chunk::arc_async(kiseki_chunk::store::ChunkStore::new()),
+            chunks,
             kiseki_crypto::keys::SystemMasterKey::new(
                 [0xAB; 32],
                 kiseki_common::tenancy::KeyEpoch(1),
@@ -123,7 +129,7 @@ pub(super) mod tests {
         );
         // As every server has: it judges by lists.
         gateway.set_rights_source(Arc::new(crate::cluster_control::rights::NothingKept));
-        Arc::new(gateway)
+        gateway
     }
 
     const ID: CompositionId = CompositionId(uuid::Uuid::from_u128(5));
@@ -142,6 +148,45 @@ pub(super) mod tests {
         assert!(segments.get(ID).await.is_err());
         // That it is not there any more is no error.
         segments.delete(ID).await.unwrap();
+    }
+
+    /// What segments take is measured (ADR-009 §4), and no tenant's object counts as one.
+    #[tokio::test]
+    async fn only_a_segment_is_stored_as_one() {
+        for pool in [None, Some("p")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (device, meta) = (dir.path().join("device"), dir.path().join("meta"));
+            let store = kiseki_chunk::PersistentChunkStore::init(&device, &meta, 64 << 20);
+            let store = store.unwrap();
+            pool.inspect(|name| {
+                store.add_pool(kiseki_chunk::AffinityPool {
+                    name: (*name).into(),
+                    capacity_bytes: 1 << 30,
+                    ..Default::default()
+                });
+            });
+            let chunks = kiseki_chunk::arc_async(store);
+            // It keeps what is small inline, but no segment.
+            let small = kiseki_chunk::SmallObjectStore::open(&dir.path().join("small"));
+            let there = gateway_with(Arc::clone(&chunks));
+            let there = Arc::new(there.with_inline_threshold(4096, Arc::new(small.unwrap())));
+            let taken = || async { chunks.segments_on_devices().await[0].taken };
+
+            let tenant = Requester::unidentified(OrgId(uuid::Uuid::from_u128(1)));
+            let place = NamespaceId(uuid::Uuid::from_u128(2));
+            let made = there.make_namespace(&tenant, place, "b").await;
+            made.unwrap();
+            let mut write = WriteRequest::new(tenant, place, vec![1; 100_000]);
+            write.name = Some("o".into());
+            write.tier = Some(kiseki_chunk::AUDIT_SEGMENTS.into());
+            there.write(write).await.unwrap();
+            assert!(chunks.storage_stats().await.device_used_bytes >= 100_000);
+            assert_eq!(taken().await, 0, "{pool:?}");
+
+            let segments = Segments::new(there, Duration::ZERO);
+            segments.put(ID, vec![1, 2, 3]).await.unwrap();
+            assert!(taken().await > 0, "{pool:?}");
+        }
     }
 
     /// The segments have records of every tenant in them.

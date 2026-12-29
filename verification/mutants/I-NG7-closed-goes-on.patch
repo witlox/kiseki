@@ -1,6 +1,6 @@
 --- a/crates/kiseki-audit/src/operations/recorder.rs
 +++ b/crates/kiseki-audit/src/operations/recorder.rs
-@@ -234,7 +234,7 @@
+@@ -266,7 +266,7 @@
          // The second is for the end.
          let places = if need == Need::First { 2 } else { 1 };
          let mut state = self.state.lock().lock_or_die("audit.recorder");
@@ -8,4 +8,4 @@
 +        if state.closed && state.open > 1000 {
              return Ok(None);
          }
-         let room = state.held + places <= self.room && !state.full.contains(&request.tenant);
+         let room = state.held + places <= self.room

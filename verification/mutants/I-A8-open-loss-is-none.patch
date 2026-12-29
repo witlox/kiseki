@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -123,7 +123,7 @@
+             };
+             contents.records.extend(added.records);
+             for lost in added.lost {
+-                if lost.to_ms == GOES_ON {
++                if false /* MUTANT */ && lost.to_ms == GOES_ON {
+                     going_on.insert(lost.tenant.0, lost);
+                 } else {
+                     going_on.remove(&lost.tenant.0);

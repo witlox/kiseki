@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -322,7 +322,7 @@
+             }
+             self.rest = None;
+         }
+-        let is_long = self.spool.written() >= pace.cut_bytes && !self.tried;
++        let is_long = self.spool.written() >= pace.cut_bytes /* MUTANT */;
+         if is_long || self.begun.elapsed() >= pace.cut {
+             // Also if the disk fails: not again at once, since each time says what was lost.
+             (self.begun, self.tried) = (Instant::now(), true);

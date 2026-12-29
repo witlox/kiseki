@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kiseki_chunk::{AsyncChunkOps, FragmentSet, WHOLE_COPY};
+use kiseki_chunk::{pool_of, AsyncChunkOps, FragmentSet, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId, OrgId};
 
 use crate::peer::FabricPeer;
@@ -145,19 +145,16 @@ impl FragmentAvailabilityOracle for FabricAvailabilityOracle {
 
 /// Production [`Repairer`] that re-replicates a fragment by
 /// pulling from `from_peer` via `GetFragment` and pushing to
-/// `to_peer` via `PutFragment`. Tenant + pool come from
-/// construction-time defaults.
+/// `to_peer` via `PutFragment`.
 pub struct FabricRepairer {
     by_id: HashMap<u64, Arc<dyn FabricPeer>>,
-    tenant_id: OrgId,
-    pool: String,
 }
 
 impl FabricRepairer {
     /// Build a repairer from the cluster's peer list. Same name
     /// parsing as [`FabricAvailabilityOracle`].
     #[must_use]
-    pub fn new(peers: &[Arc<dyn FabricPeer>], tenant_id: OrgId, pool: String) -> Self {
+    pub fn new(peers: &[Arc<dyn FabricPeer>]) -> Self {
         let mut by_id = HashMap::with_capacity(peers.len());
         for peer in peers {
             let name = peer.name();
@@ -169,17 +166,19 @@ impl FabricRepairer {
                 by_id.insert(id, Arc::clone(peer));
             }
         }
-        Self {
-            by_id,
-            tenant_id,
-            pool,
-        }
+        Self { by_id }
     }
 }
 
 #[async_trait]
 impl Repairer for FabricRepairer {
-    async fn repair(&self, chunk_id: ChunkId, from_peer: u64, to_peer: u64) -> Result<(), String> {
+    async fn repair(
+        &self,
+        tenant: OrgId,
+        chunk_id: ChunkId,
+        from_peer: u64,
+        to_peer: u64,
+    ) -> Result<(), String> {
         let src = self
             .by_id
             .get(&from_peer)
@@ -197,8 +196,8 @@ impl Repairer for FabricRepairer {
         dst.put_fragment(
             chunk_id,
             WHOLE_COPY,
-            self.tenant_id,
-            self.pool.clone(),
+            tenant,
+            pool_of(tenant, "default").to_owned(),
             envelope,
         )
         .await
@@ -220,6 +219,7 @@ impl Repairer for FabricRepairer {
     /// production 6+ node default (EC 4+2 per `defaults_for`).
     async fn repair_ec(
         &self,
+        tenant: OrgId,
         chunk_id: ChunkId,
         healthy_peers: &[(u64, u32)],
         missing: (u64, u32),
@@ -316,8 +316,8 @@ impl Repairer for FabricRepairer {
         dst.put_fragment(
             chunk_id,
             missing.1,
-            self.tenant_id,
-            self.pool.clone(),
+            tenant,
+            pool_of(tenant, "default").to_owned(),
             envelope,
         )
         .await
@@ -549,8 +549,11 @@ mod tests {
         let p_dst = TestPeer::new("p2", false); // missing
         let peers: Vec<Arc<dyn FabricPeer>> =
             vec![Arc::clone(&p_src) as _, Arc::clone(&p_dst) as _];
-        let repairer = FabricRepairer::new(&peers, OrgId(uuid::Uuid::nil()), "p".into());
-        repairer.repair(cid(0xE1), 1, 2).await.expect("repair ok");
+        let repairer = FabricRepairer::new(&peers);
+        repairer
+            .repair(OrgId(uuid::Uuid::nil()), cid(0xE1), 1, 2)
+            .await
+            .expect("repair ok");
         assert_eq!(
             *p_dst.last_put_chunk.lock().unwrap(),
             Some(cid(0xE1)),
@@ -702,9 +705,16 @@ mod tests {
         let healthy: Vec<(u64, u32)> = vec![(1, 0), (2, 1), (3, 2), (5, 4), (6, 5)];
         let missing = (4u64, 3u32);
 
-        let repairer = FabricRepairer::new(&peers, OrgId(uuid::Uuid::nil()), "p".into());
+        let repairer = FabricRepairer::new(&peers);
         repairer
-            .repair_ec(chunk_id, &healthy, missing, strategy, payload.len())
+            .repair_ec(
+                OrgId(uuid::Uuid::nil()),
+                chunk_id,
+                &healthy,
+                missing,
+                strategy,
+                payload.len(),
+            )
             .await
             .expect("ec repair");
 

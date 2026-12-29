@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
+@@ -317,7 +317,7 @@
+             chunk_id,
+             missing.1,
+             tenant,
+-            pool_of(tenant, "default").to_owned(),
++            "default".to_owned(), /* MUTANT */
+             envelope,
+         )
+         .await

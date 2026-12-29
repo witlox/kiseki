@@ -20,6 +20,7 @@ use kiseki_common::locks::LockOrDie as _;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, Notify};
 
+use super::places::Full;
 use super::record::{Operation, Outcome, Record, Surface, Who};
 
 /// What is known of a request before it is carried out.
@@ -72,6 +73,15 @@ pub enum Need {
     First,
 }
 
+/// Who says that there is no room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    /// The audit group: the data devices have as much as they may.
+    Group,
+    /// This node: its own disk has.
+    Spool,
+}
+
 /// The request cannot be recorded, and the tenant is in backpressure mode. It has had no
 /// effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -101,7 +111,7 @@ pub struct Lost {
     pub from_ms: u64,
     /// The last ended before then.
     pub to_ms: u64,
-    /// How many.
+    /// How many. If the node crashed meanwhile, how many at least.
     pub count: u64,
 }
 
@@ -151,8 +161,8 @@ struct State {
     lost: BTreeMap<uuid::Uuid, Lost>,
     /// Records in memory: places that were given, and records not on disk yet.
     held: usize,
-    /// Tenants whose records take as much room on this node as they may.
-    full: HashSet<OrgId>,
+    /// Who gets no place, by what is in the segments and by what is in the spool.
+    full: [Full; 2],
     begun: Vec<Begun>,
     /// Places that were given and not filled yet.
     open: usize,
@@ -190,7 +200,7 @@ impl Recorder {
                 pending: Vec::new(),
                 lost: BTreeMap::new(),
                 held: 0,
-                full: HashSet::new(),
+                full: Default::default(),
                 begun: Vec::new(),
                 open: 0,
                 closed: false,
@@ -259,7 +269,8 @@ impl Recorder {
         if state.closed {
             return Ok(None);
         }
-        let room = state.held + places <= self.room && !state.full.contains(&request.tenant);
+        let room = state.held + places <= self.room
+            && !state.full.iter().any(|full| full.is_for(&request.tenant));
         if room {
             state.held += places;
         } else if need == Need::First {
@@ -361,9 +372,24 @@ impl Recorder {
         state.held = state.held.saturating_sub(count);
     }
 
-    /// These tenants get no place until this is said again.
-    pub fn set_full(&self, tenants: HashSet<OrgId>) {
-        self.state.lock().lock_or_die("audit.recorder").full = tenants;
+    /// So many tenants get no place. `None`: nobody gets one.
+    #[must_use]
+    pub fn without_room(&self) -> Option<usize> {
+        let state = self.state.lock().lock_or_die("audit.recorder");
+        let mut all: HashSet<&OrgId> = HashSet::new();
+        for full in &state.full {
+            match full {
+                Full::All => return None,
+                Full::These(tenants) => all.extend(tenants),
+            }
+        }
+        Some(all.len())
+    }
+
+    /// These tenants get no place until `by` says otherwise.
+    pub fn set_full(&self, by: By, full: Full) {
+        let mut state = self.state.lock().lock_or_die("audit.recorder");
+        state.full[by as usize] = full;
     }
 
     /// The process ends soon. No more places are given: a request that asks for one waits

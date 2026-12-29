@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/removing.rs
++++ b/crates/kiseki-server/src/operation_records/removing.rs
+@@ -48,7 +48,7 @@
+     now_ms: u64,
+ ) -> Result<(), NotTaken> {
+     let mut first_error = None;
+-    for _ in 0..BATCHES {
++    for _ in 0..1 { /* MUTANT */ let _ = BATCHES;
+         match remove(group, owed, now_ms).await {
+             // The group has other things to do too.
+             Ok(REMOVALS) => tokio::time::sleep(PAUSE).await,

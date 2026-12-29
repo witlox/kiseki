@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -121,7 +121,7 @@
+         let fresh = self.words.iter().filter(|(_, word)| counts(word, now));
+         let fullest = fresh.max_by_key(|(_, (_, filled))| filled.part());
+         let part = fullest.map_or(0, |(_, (_, filled))| filled.part());
+-        let stopped = part >= if self.stopped { GO_ON } else { STOP };
++        let stopped = part >= STOP /* MUTANT */;
+         if let Some((node, (_, filled))) = fullest.filter(|_| stopped && !self.stopped) {
+             tracing::error!(
+                 node,

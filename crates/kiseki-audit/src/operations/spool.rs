@@ -13,7 +13,11 @@
 //! what its reader learns is that nothing is known after the frame before. The first
 //! frame of a file says where it begins, so that what is missing between two files shows,
 //! whatever the reason.
+//!
+//! A tenant that has no place for its records loses some in every frame, for as long as it
+//! takes. That is told where it begins, and how many it were when the file is closed.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -34,6 +38,9 @@ const NO_START: &str = "first";
 const FRAME_RECORDS: usize = 10_000;
 /// Larger than any frame that [`Spool::append`] writes: a length beyond it is damage.
 const FRAME_MAX: usize = 64 << 20;
+
+/// The end of a loss that goes on.
+const GOES_ON: u64 = u64::MAX;
 
 #[derive(Serialize)]
 struct Adding<'a> {
@@ -107,6 +114,7 @@ impl Closed {
             ended: false,
             damaged: false,
         };
+        let mut going_on = BTreeMap::new();
         let mut rest = bytes.as_slice();
         while !rest.is_empty() {
             let Some((added, behind)) = frame::<Added>(rest) else {
@@ -114,12 +122,27 @@ impl Closed {
                 break;
             };
             contents.records.extend(added.records);
-            contents.lost.extend(added.lost);
+            for lost in added.lost {
+                if lost.to_ms == GOES_ON {
+                    going_on.insert(lost.tenant.0, lost);
+                } else {
+                    going_on.remove(&lost.tenant.0);
+                    contents.lost.push(lost);
+                }
+            }
             let from = contents.covers.map_or(added.complete_to_ms, |c| c.0);
             contents.covers = Some((from, added.complete_to_ms));
             contents.ended = added.ended;
             rest = behind;
         }
+        // The node crashed before it was told how many.
+        let end = contents.covers.map_or(0, |(_, to)| to);
+        contents
+            .lost
+            .extend(going_on.into_values().map(|lost| Lost {
+                to_ms: end.max(lost.from_ms.saturating_add(1)),
+                ..lost
+            }));
         Ok(contents)
     }
 
@@ -193,6 +216,10 @@ pub struct Spool {
     /// A frame was cut off by an error, and is still there.
     torn: bool,
     complete_to_ms: u64,
+    /// So much of the file says what is lost, and is nobody's.
+    of_losses: u64,
+    /// What the file says to go on, and how much it is.
+    losses: BTreeMap<Uuid, Lost>,
 }
 
 impl Spool {
@@ -246,6 +273,8 @@ impl Spool {
             whole,
             torn: false,
             complete_to_ms: begins,
+            of_losses: 0,
+            losses: BTreeMap::new(),
         };
         Ok((spool, left))
     }
@@ -263,6 +292,12 @@ impl Spool {
         self.complete_to_ms
     }
 
+    /// How much of the file is records, about.
+    #[must_use]
+    pub const fn of_records(&self) -> u64 {
+        self.whole.saturating_sub(self.of_losses)
+    }
+
     /// How much the file has that is written to now.
     #[must_use]
     pub const fn written(&self) -> u64 {
@@ -275,7 +310,50 @@ impl Spool {
     /// # Errors
     /// The disk's: none of it is in the spool, and what was there still is.
     pub fn append(&mut self, taken: &Taken) -> io::Result<()> {
-        self.add(taken, false)
+        let new = |lost: &&Lost| !self.losses.contains_key(&lost.tenant.0);
+        let begin = taken.lost.iter().filter(new).map(|lost| Lost {
+            to_ms: GOES_ON,
+            ..*lost
+        });
+        let begin: Vec<_> = begin.collect();
+        self.add(&taken.records, &begin, taken.complete_to_ms, false)?;
+        self.lose(&taken.lost);
+        Ok(())
+    }
+
+    /// Take what says nothing that the file does not say yet, without writing it: no record,
+    /// and no loss of a tenant that had none. After a crash the file ends that much earlier.
+    /// `false`: it has more than that, and nothing was taken.
+    pub fn remember(&mut self, taken: &Taken) -> bool {
+        let known = |lost: &Lost| self.losses.contains_key(&lost.tenant.0);
+        let is_known = taken.records.is_empty() && taken.lost.iter().all(known);
+        if is_known {
+            self.lose(&taken.lost);
+            self.complete_to_ms = taken.complete_to_ms;
+        }
+        is_known
+    }
+
+    fn lose(&mut self, lost: &[Lost]) {
+        for lost in lost {
+            let all = self.losses.entry(lost.tenant.0);
+            let all = all.and_modify(|all| {
+                all.from_ms = all.from_ms.min(lost.from_ms);
+                all.to_ms = all.to_ms.max(lost.to_ms);
+                all.count = all.count.saturating_add(lost.count);
+            });
+            all.or_insert(*lost);
+        }
+    }
+
+    /// How much was lost since this was said last.
+    fn tell_losses(&mut self, ended: bool) -> io::Result<()> {
+        if !self.losses.is_empty() || ended {
+            let losses: Vec<_> = self.losses.values().copied().collect();
+            self.add(&[], &losses, self.complete_to_ms, ended)?;
+            self.losses.clear();
+        }
+        Ok(())
     }
 
     /// The node stops in order: everything that ended has been added. Closes the spool.
@@ -283,23 +361,22 @@ impl Spool {
     /// # Errors
     /// The disk's. The next start then takes it for a crash.
     pub fn end(mut self) -> io::Result<Closed> {
-        let nothing = Taken {
-            records: Vec::new(),
-            lost: Vec::new(),
-            complete_to_ms: self.complete_to_ms,
-            begun: Vec::new(),
-        };
-        self.add(&nothing, true)?;
+        self.tell_losses(true)?;
         self.sync()?;
         Ok(self.closed())
     }
 
-    fn add(&mut self, taken: &Taken, ended: bool) -> io::Result<()> {
+    fn add(
+        &mut self,
+        mut records: &[Record],
+        lost: &[Lost],
+        complete_to_ms: u64,
+        ended: bool,
+    ) -> io::Result<()> {
         if self.torn {
             self.mend()?;
         }
         let mut bytes = Vec::new();
-        let mut records = taken.records.as_slice();
         while records.len() > FRAME_RECORDS {
             let (first, rest) = records.split_at(FRAME_RECORDS);
             bytes.extend(framed(&Adding {
@@ -311,9 +388,9 @@ impl Spool {
             records = rest;
         }
         bytes.extend(framed(&Adding {
-            complete_to_ms: taken.complete_to_ms,
+            complete_to_ms,
             records,
-            lost: &taken.lost,
+            lost,
             ended,
         })?);
         if let Err(e) = self.file.write_all(&bytes) {
@@ -323,7 +400,11 @@ impl Spool {
             return Err(e);
         }
         self.whole += bytes.len() as u64;
-        self.complete_to_ms = taken.complete_to_ms;
+        if !lost.is_empty() {
+            let of_losses = postcard::to_stdvec(lost).map_or(0, |bytes| bytes.len());
+            self.of_losses += of_losses as u64;
+        }
+        self.complete_to_ms = complete_to_ms;
         Ok(())
     }
 
@@ -342,12 +423,32 @@ impl Spool {
         self.file.sync_data()
     }
 
-    fn closed(&self) -> Closed {
+    pub(super) fn closed(&self) -> Closed {
         let (start, number) = (self.start, self.number);
         Closed {
             id: FileId { start, number },
             path: path(&self.dir, start, number),
         }
+    }
+
+    /// Which files of any start are there, and how many bytes all that is there takes, also what
+    /// was set aside.
+    ///
+    /// # Errors
+    /// The disk's.
+    pub fn there(&self) -> io::Result<(HashSet<(u64, u64)>, u64)> {
+        let (mut files, mut bytes) = (HashSet::new(), 0);
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            match entry.metadata() {
+                Ok(metadata) => bytes += metadata.len(),
+                // It was handed over a moment ago.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+            files.extend(Closed::at(entry.path()).map(|file| file.id.place()));
+        }
+        Ok((files, bytes))
     }
 
     /// Close the file, and begin the next.
@@ -358,6 +459,7 @@ impl Spool {
         if self.torn {
             self.mend()?;
         }
+        self.tell_losses(false)?;
         self.sync()?;
         let number = self.number + 1;
         let (next, whole) = create(&self.dir, self.start, number, self.complete_to_ms)?;
@@ -365,6 +467,7 @@ impl Spool {
         self.file = next;
         self.number = number;
         self.whole = whole;
+        self.of_losses = 0;
         Ok(closed)
     }
 }

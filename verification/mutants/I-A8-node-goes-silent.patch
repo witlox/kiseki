@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -330,7 +330,7 @@
+             done.full = Some(full);
+             // Nobody gets a place, and the files before this one are not handed over: the next
+             // would have nothing but what is lost. One file says that once, however long it is.
+-            if done.full == Some(Full::All) && waits && self.records.is_empty() {
++            if { let _ = waits; done.full == Some(Full::All) } /* MUTANT */ && self.records.is_empty() {
+                 return Ok(());
+             }
+             let bytes = self.spool.of_records();

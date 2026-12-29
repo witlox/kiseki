@@ -1,0 +1,12 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1111,8 +1111,7 @@
+         for part in parts {
+             let of = self.segment_extents(part);
+             if of.is_empty() {
+-                self.forget_segment(part);
+-            }
++/* MUTANT */            }
+             extents.extend(of);
+         }
+         let devices = self.device.device_breakdown().into_iter();

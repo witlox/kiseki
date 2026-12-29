@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/room.rs
++++ b/crates/kiseki-server/src/operation_records/room.rs
+@@ -242,7 +242,7 @@
+         let places = places.ok();
+         let now = Instant::now();
+         if let Some(full) = said.full(places.as_ref(), now) {
+-            self.recorder.set_full(By::Group, full);
++            let _ = full; /* MUTANT */
+         }
+         let next = places.and_then(|places| said.next(filled.room, &places, now));
+         if let Some(room) = next {

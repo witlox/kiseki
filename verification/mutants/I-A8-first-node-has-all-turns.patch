@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -324,6 +324,7 @@
+         let mut all = Vec::new();
+         let mut nodes: Vec<u64> = self.nodes.keys().copied().collect();
+         while !nodes.is_empty() {
++            nodes.truncate(1); /* MUTANT */
+             nodes.retain(|id| {
+                 let next = then.next_removal(NodeId(*id), now_ms);
+                 let next =

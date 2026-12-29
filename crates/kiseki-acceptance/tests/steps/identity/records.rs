@@ -130,6 +130,10 @@ pub(super) async fn complete_trail(w: &KisekiWorld, within: Duration) -> Trail {
 }
 
 impl Asked {
+    pub(super) fn was_served(&self) -> bool {
+        self.outcome == Some("done")
+    }
+
     /// The records of it.
     pub(super) fn records<'a>(&self, trail: &'a Trail) -> Vec<&'a serde_json::Value> {
         let (_, operation, _) = self.what;
@@ -139,7 +143,7 @@ impl Asked {
         trail.records.iter().filter(of_it).collect()
     }
 
-    fn may_be_missing(&self, trail: &Trail) -> bool {
+    pub(super) fn may_be_missing(&self, trail: &Trail) -> bool {
         let [sent, over] = self.ms;
         let hit = |(node, [from, to]): &(u64, [u64; 2])| {
             *node == self.node && *from <= over && sent <= *to
@@ -421,11 +425,12 @@ fn outcome_of(status: reqwest::StatusCode) -> Option<&'static str> {
 
 impl Load {
     pub(super) fn start(w: &KisekiWorld) -> Self {
-        Self::of_sizes(w, next_size)
+        Self::of_sizes(w, next_size, Duration::ZERO)
     }
 
-    /// Each request has the size that `next` gives, no two of them the same.
-    pub(super) fn of_sizes(w: &KisekiWorld, next: fn() -> u64) -> Self {
+    /// Each request has the size that `next` gives, no two of them the same. A client waits for
+    /// `pause` between two objects.
+    pub(super) fn of_sizes(w: &KisekiWorld, next: fn() -> u64, pause: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicUsize::new(0));
         let https = tenant_https(cluster(w), OrgId(OWNER)).expect("a client");
@@ -472,6 +477,7 @@ impl Load {
                                 break;
                             }
                         }
+                        tokio::time::sleep(pause).await;
                     }
                     asked
                 }));
@@ -485,7 +491,7 @@ impl Load {
     }
 
     /// For some seconds, and until enough was done meanwhile, however slow the machine is.
-    async fn for_a_while(&self) {
+    pub(super) async fn for_a_while(&self) {
         let (before, until) = (self.served.load(Ordering::Relaxed), Instant::now() + COUNTS);
         tokio::time::sleep(A_WHILE).await;
         loop {

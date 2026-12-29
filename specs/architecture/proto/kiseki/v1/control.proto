@@ -600,7 +600,7 @@ message OperationRecordsPart {
     // No record of a request that ended at `from_ms` or later and before `to_ms` ...
     uint64 from_ms = 1;
     uint64 to_ms = 2;
-    // ... is there of so many. Unset: the node crashed, and it is not known of how many.
+    // ... is there of so many, or of more if the node crashed. Unset: it is not known of how many.
     optional uint64 records = 3;
   }
   message Node {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -117,7 +117,7 @@
+     pub fn places(&mut self, now: Instant, node: NodeId, listed: &Listed) -> Places {
+         let is_there = |id: &u64| listed.nodes.contains_key(id);
+         self.words
+-            .retain(|id, word| is_there(id) || counts(word, now));
++            .retain(|id, word| { let _ = (is_there(id), counts(word, now)); true } /* MUTANT */);
+         let fresh = self.words.iter().filter(|(_, word)| counts(word, now));
+         let fullest = fresh.max_by_key(|(_, (_, filled))| filled.part());
+         let part = fullest.map_or(0, |(_, (_, filled))| filled.part());

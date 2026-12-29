@@ -321,6 +321,17 @@ impl DeviceBackend for DevicePool {
         out
     }
 
+    fn taken_by(&self, extents: &[Extent]) -> Vec<u64> {
+        let mut of_member = vec![Vec::new(); self.members.len()];
+        for extent in extents {
+            let (i, offset) = self.route(extent.offset);
+            of_member[i].push(Extent::new(offset, extent.length));
+        }
+        let members = self.members.iter().zip(&of_member);
+        let here = members.filter_map(|(m, extents)| Some(m.device.as_ref()?.taken_by(extents)));
+        here.flatten().collect()
+    }
+
     fn device_breakdown(&self) -> Vec<DeviceUsage> {
         // One entry per member (heterogeneous JBOD). flat_map so a
         // nested pool still flattens to one entry per physical device.
@@ -360,6 +371,26 @@ mod tests {
         let bytes: u64 = there.iter().map(|e| e.length).sum();
         assert_eq!(pool.capacity().0, bytes);
         assert!(pool.alloc(8 * MB).is_err());
+    }
+
+    #[test]
+    fn what_extents_take_is_told_for_each_device_that_is_there() {
+        let dir = tempdir().unwrap();
+        let [a, b] = ["a.dev", "b.dev"].map(|name| member(dir.path(), name, 32 * MB));
+        let pool = DevicePool::new(vec![a, Arc::clone(&b)]).unwrap();
+        let all: Vec<Extent> = std::iter::from_fn(|| pool.alloc(4 * MB).ok()).collect();
+        let on_b = |e: &&Extent| pool.route(e.offset).0 == 1;
+        let some: Vec<Extent> = all.iter().copied().take(3).collect();
+        let bytes = |on: bool| -> u64 {
+            let there = some.iter().filter(|e| on_b(e) == on);
+            there.map(|e| e.length).sum()
+        };
+        assert!(bytes(true) > 0 && bytes(false) > 0, "both have some");
+        assert_eq!(pool.taken_by(&some), [bytes(false), bytes(true)]);
+
+        let without_a = DevicePool::placed(&pool.places(), vec![b]).unwrap();
+        assert_eq!(without_a.taken_by(&some), [bytes(true)]);
+        assert_eq!(without_a.device_breakdown().len(), 1);
     }
 
     #[test]

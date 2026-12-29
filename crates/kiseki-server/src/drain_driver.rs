@@ -502,7 +502,7 @@ pub(crate) struct ChunkEvacuation {
 /// Copy slot `slot` of a chunk to `to`, then confirm `to` holds it.
 async fn copy_slot(
     ev: &ChunkEvacuation,
-    chunk_id: kiseki_common::ids::ChunkId,
+    (tenant, chunk_id): (kiseki_common::ids::OrgId, kiseki_common::ids::ChunkId),
     entry: &kiseki_log::raft::state_machine::ClusterChunkStateEntry,
     slot: u32,
     to: u64,
@@ -518,7 +518,7 @@ async fn copy_slot(
             .collect();
         let len = usize::try_from(entry.original_len).unwrap_or(0);
         ev.repairer
-            .repair_ec(chunk_id, &healthy, (to, slot), strategy, len)
+            .repair_ec(tenant, chunk_id, &healthy, (to, slot), strategy, len)
             .await?;
         // `check` probes position j for fragment j: put `to` at `slot`.
         let mut probe = entry.placement.clone();
@@ -535,7 +535,7 @@ async fn copy_slot(
     sources.extend(entry.placement.iter().filter(|n| **n != entry.placement[i]));
     let mut last = String::from("no source");
     for src in sources {
-        match ev.repairer.repair(chunk_id, src, to).await {
+        match ev.repairer.repair(tenant, chunk_id, src, to).await {
             Ok(()) => {
                 last.clear();
                 break;
@@ -590,10 +590,12 @@ async fn evacuate_once(store: &RaftShardStore, ev: &ChunkEvacuation, draining: &
             budget -= 1;
             tracing::debug!(shard_id = %shard.0, ?chunk_id, slot, from, to,
                 placement = ?entry.placement, "chunk evacuation: copying slot");
-            let copied =
-                tokio::time::timeout(COPY_TIMEOUT, copy_slot(ev, chunk_id, &entry, slot, to))
-                    .await
-                    .unwrap_or_else(|_| Err(format!("copy timed out after {COPY_TIMEOUT:?}")));
+            let copied = tokio::time::timeout(
+                COPY_TIMEOUT,
+                copy_slot(ev, (tenant, chunk_id), &entry, slot, to),
+            )
+            .await
+            .unwrap_or_else(|_| Err(format!("copy timed out after {COPY_TIMEOUT:?}")));
             if let Err(e) = copied {
                 tracing::warn!(shard_id = %shard.0, ?chunk_id, slot, from, to, error = %e,
                     "chunk evacuation: copy failed; retried next tick");
@@ -1124,7 +1126,7 @@ mod tests {
 
     /// Everything is where it is looked for; keeps how a copy was made.
     #[derive(Default)]
-    struct How(std::sync::Mutex<Vec<&'static str>>);
+    struct How(std::sync::Mutex<Vec<(&'static str, kiseki_common::ids::OrgId)>>);
 
     #[async_trait::async_trait]
     impl kiseki_chunk_cluster::FragmentAvailabilityOracle for How {
@@ -1137,23 +1139,25 @@ mod tests {
     impl kiseki_chunk_cluster::Repairer for How {
         async fn repair(
             &self,
+            whose: kiseki_common::ids::OrgId,
             _: kiseki_common::ids::ChunkId,
             _: u64,
             _: u64,
         ) -> Result<(), String> {
-            self.0.lock().unwrap().push("whole");
+            self.0.lock().unwrap().push(("whole", whose));
             Ok(())
         }
 
         async fn repair_ec(
             &self,
+            whose: kiseki_common::ids::OrgId,
             _: kiseki_common::ids::ChunkId,
             _: &[(u64, u32)],
             _: (u64, u32),
             _: kiseki_chunk_cluster::EcStrategy,
             _: usize,
         ) -> Result<(), String> {
-            self.0.lock().unwrap().push("fragment");
+            self.0.lock().unwrap().push(("fragment", whose));
             Ok(())
         }
     }
@@ -1169,7 +1173,10 @@ mod tests {
             oracle: Arc::clone(&how) as _,
             repairer: Arc::clone(&how) as _,
         };
-        for slots in [3, 6] {
+        // Each as whose it was: a copy of a segment of the audit log counts as one.
+        let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
+        let log = kiseki_common::ids::OrgId::CLUSTER;
+        for (slots, whose) in [(3, tenant), (6, log)] {
             let row = kiseki_log::raft::state_machine::ClusterChunkStateEntry {
                 refcount: 1,
                 placement: (1..=slots).collect(),
@@ -1179,9 +1186,14 @@ mod tests {
                 relocated: false,
             };
             let chunk = kiseki_common::ids::ChunkId([1; 32]);
-            copy_slot(&ev, chunk, &row, 1, 7).await.expect("copied");
+            copy_slot(&ev, (whose, chunk), &row, 1, 7)
+                .await
+                .expect("copied");
         }
-        assert_eq!(*how.0.lock().unwrap(), ["whole", "fragment"]);
+        assert_eq!(
+            *how.0.lock().unwrap(),
+            [("whole", tenant), ("fragment", log)]
+        );
     }
 
     /// GH #540: a member that pruning did not wait for can have the whole

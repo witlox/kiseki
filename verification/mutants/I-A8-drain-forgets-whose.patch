@@ -1,0 +1,20 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -518,7 +518,7 @@
+             .collect();
+         let len = usize::try_from(entry.original_len).unwrap_or(0);
+         ev.repairer
+-            .repair_ec(tenant, chunk_id, &healthy, (to, slot), strategy, len)
++            .repair_ec(kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)), chunk_id, &healthy, (to, slot), strategy, len)
+             .await?;
+         // `check` probes position j for fragment j: put `to` at `slot`.
+         let mut probe = entry.placement.clone();
+@@ -535,7 +535,7 @@
+     sources.extend(entry.placement.iter().filter(|n| **n != entry.placement[i]));
+     let mut last = String::from("no source");
+     for src in sources {
+-        match ev.repairer.repair(tenant, chunk_id, src, to).await {
++        match ev.repairer.repair(kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)), chunk_id, src, to) /* MUTANT */.await {
+             Ok(()) => {
+                 last.clear();
+                 break;

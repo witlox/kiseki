@@ -229,7 +229,8 @@ impl ScrubScheduler {
         let live = rows
             .into_iter()
             .filter(|(_, _, e)| !e.tombstoned && !e.placement.is_empty());
-        let candidates = live.map(|(_, chunk_id, e)| ChunkPlacementWithLen {
+        let candidates = live.map(|(tenant, chunk_id, e)| ChunkPlacementWithLen {
+            tenant,
             chunk_id,
             placement: e.placement,
             original_len: usize::try_from(e.original_len).unwrap_or(0),
@@ -331,7 +332,7 @@ impl ScrubScheduler {
                 break;
             }
         }
-        let Some((_, _, entry)) = row else {
+        let Some((tenant, _, entry)) = row else {
             return Err(format!(
                 "chunk {chunk_id:?} not found in cluster_chunk_state",
             ));
@@ -343,6 +344,7 @@ impl ScrubScheduler {
             return Err(format!("chunk {chunk_id:?} has empty placement"));
         }
         let candidate = ChunkPlacementWithLen {
+            tenant,
             chunk_id,
             placement: entry.placement,
             original_len: usize::try_from(entry.original_len).unwrap_or(0),
@@ -648,7 +650,13 @@ mod tests {
 
     #[async_trait]
     impl Repairer for FakeRepairer {
-        async fn repair(&self, _chunk_id: ChunkId, _from: u64, _to: u64) -> Result<(), String> {
+        async fn repair(
+            &self,
+            _t: OrgId,
+            _chunk_id: ChunkId,
+            _from: u64,
+            _to: u64,
+        ) -> Result<(), String> {
             *self.repairs.lock().unwrap() += 1;
             Ok(())
         }
@@ -677,7 +685,13 @@ mod tests {
 
     #[async_trait]
     impl Repairer for Copies {
-        async fn repair(&self, _chunk_id: ChunkId, _from: u64, to: u64) -> Result<(), String> {
+        async fn repair(
+            &self,
+            _t: OrgId,
+            _chunk_id: ChunkId,
+            _from: u64,
+            to: u64,
+        ) -> Result<(), String> {
             let mut repairs = self.repairs.lock().unwrap();
             *repairs += 1;
             if *repairs == 1 {
@@ -1099,19 +1113,26 @@ mod tests {
 
     #[derive(Default)]
     struct WhichRepair {
-        copies: Mutex<Vec<ChunkId>>,
-        fragments: Mutex<Vec<(ChunkId, usize)>>,
+        copies: Mutex<Vec<(OrgId, ChunkId)>>,
+        fragments: Mutex<Vec<(OrgId, ChunkId, usize)>>,
     }
 
     #[async_trait]
     impl Repairer for WhichRepair {
-        async fn repair(&self, chunk_id: ChunkId, _from: u64, _to: u64) -> Result<(), String> {
-            self.copies.lock().unwrap().push(chunk_id);
+        async fn repair(
+            &self,
+            tenant: OrgId,
+            chunk_id: ChunkId,
+            _from: u64,
+            _to: u64,
+        ) -> Result<(), String> {
+            self.copies.lock().unwrap().push((tenant, chunk_id));
             Ok(())
         }
 
         async fn repair_ec(
             &self,
+            tenant: OrgId,
             chunk_id: ChunkId,
             _healthy: &[(u64, u32)],
             _missing: (u64, u32),
@@ -1119,13 +1140,17 @@ mod tests {
             _original_len: usize,
         ) -> Result<(), String> {
             let total = strategy.total_fragments();
-            self.fragments.lock().unwrap().push((chunk_id, total));
+            self.fragments
+                .lock()
+                .unwrap()
+                .push((tenant, chunk_id, total));
             Ok(())
         }
     }
 
     /// I-L5: a cluster that has grown repairs each chunk in the form its row
-    /// says, whichever form it stores new chunks in.
+    /// says, whichever form it stores new chunks in. And as whose it says: a copy of a segment of
+    /// the audit log has to count as one (ADR-009 §4).
     #[tokio::test]
     async fn each_chunk_is_repaired_in_the_form_it_was_stored() {
         let (old, new) = (cid(0xD1), cid(0xD2));
@@ -1137,8 +1162,13 @@ mod tests {
             original_len: 512,
             relocated: false,
         };
-        let rows = vec![(tenant(), old, entry(3)), (tenant(), new, entry(6))];
-        for size in [5, 6, 9] {
+        let log = OrgId::CLUSTER;
+        for (size, [one, other]) in [
+            (5, [tenant(), log]),
+            (6, [log, tenant()]),
+            (9, [tenant(), log]),
+        ] {
+            let rows = vec![(one, old, entry(3)), (other, new, entry(6))];
             let today = crate::defaults_for(size);
             let which = Arc::new(WhichRepair::default());
             let scheduler = ScrubScheduler::new(
@@ -1162,8 +1192,16 @@ mod tests {
             let report = scheduler.run_once().await.unwrap().under_replication;
             assert_eq!((report.scanned, report.repaired), (2, 2), "{size} nodes");
             assert_eq!(scheduler.repair_one_chunk(old).await, Ok(false));
-            assert_eq!(*which.copies.lock().unwrap(), [old, old], "{size} nodes");
-            assert_eq!(*which.fragments.lock().unwrap(), [(new, 6)], "{size} nodes");
+            assert_eq!(
+                *which.copies.lock().unwrap(),
+                [(one, old); 2],
+                "{size} nodes"
+            );
+            assert_eq!(
+                *which.fragments.lock().unwrap(),
+                [(other, new, 6)],
+                "{size} nodes"
+            );
         }
     }
 }

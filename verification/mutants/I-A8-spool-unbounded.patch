@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -340,7 +340,7 @@
+             self.in_spool.add(closed.id.place(), bytes, &records);
+             done.closed = Some(closed);
+             self.unsynced = None;
+-            done.full = Some(self.full()?.0);
++            let _ = self.full()?; /* MUTANT */
+         } else if self
+             .unsynced
+             .is_some_and(|since| since.elapsed() >= pace.sync)

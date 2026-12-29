@@ -6,6 +6,7 @@ pub mod gone;
 pub mod keeping;
 pub mod reading;
 mod removing;
+pub mod room;
 pub mod running;
 pub mod segments;
 

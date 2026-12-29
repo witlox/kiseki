@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -152,7 +152,7 @@
+             Some(Full::These(kept_without(
+                 &listed.kept,
+                 fits,
+-                listed.nodes.len(),
++                self.words.len() /* MUTANT */,
+             )))
+         };
+         Places {

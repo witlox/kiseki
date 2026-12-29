@@ -146,10 +146,15 @@ pub struct FragmentRecord {
     pub tenant_epoch: Option<u64>,
     /// As in [`ChunkRecord`].
     pub tenant_wrapped_material: Option<Vec<u8>>,
+    /// As in [`ChunkRecord`]. Behind the payload, and empty in a record that was
+    /// stored without it.
+    #[serde(skip)]
+    pub pool_name: String,
 }
 
-/// `[1 byte: version][postcard payload]` — same layout as
-/// [`encode_chunk`] but for [`FragmentRecord`].
+/// `[1 byte: version][postcard payload][pool name]` — same layout as
+/// [`encode_chunk`] but for [`FragmentRecord`]. What is behind the payload is
+/// not read by a binary that does not know of it.
 ///
 /// # Errors
 /// [`ChunkError::Io`] if postcard encoding fails (allocation or
@@ -160,6 +165,7 @@ pub fn encode_fragment(record: &FragmentRecord) -> Result<Vec<u8>, ChunkError> {
     let payload = postcard::to_stdvec(record)
         .map_err(|e| ChunkError::Io(format!("encode fragment record: {e}")))?;
     out.extend_from_slice(&payload);
+    out.extend_from_slice(record.pool_name.as_bytes());
     Ok(out)
 }
 
@@ -178,8 +184,10 @@ pub fn decode_fragment(bytes: &[u8]) -> Result<FragmentRecord, ChunkError> {
             "fragment record schema too new: found={version} supported={CHUNK_RECORD_SCHEMA_VERSION}"
         )));
     }
-    postcard::from_bytes(payload)
-        .map_err(|e| ChunkError::Io(format!("decode fragment record: {e}")))
+    let (mut record, name): (FragmentRecord, _) = postcard::take_from_bytes(payload)
+        .map_err(|e| ChunkError::Io(format!("decode fragment record: {e}")))?;
+    record.pool_name = String::from_utf8_lossy(name).into_owned();
+    Ok(record)
 }
 
 // -- Key encodings ----------------------------------------------------
@@ -259,11 +267,26 @@ mod tests {
             system_epoch: 7,
             tenant_epoch: Some(3),
             tenant_wrapped_material: Some(vec![4; 8]),
+            pool_name: "pool-fast".into(),
         };
         let bytes = encode_fragment(&r).unwrap();
         assert_eq!(bytes[0], CHUNK_RECORD_SCHEMA_VERSION);
         let r2 = decode_fragment(&bytes).unwrap();
         assert_eq!(r, r2);
+
+        // One that was stored before the name was, and an older binary's view of this one.
+        let mut old = vec![CHUNK_RECORD_SCHEMA_VERSION];
+        old.extend(postcard::to_stdvec(&r).unwrap());
+        assert!(bytes.starts_with(&old));
+        let nameless = FragmentRecord {
+            pool_name: String::new(),
+            ..r
+        };
+        assert_eq!(decode_fragment(&old).unwrap(), nameless);
+        assert_eq!(
+            postcard::from_bytes::<FragmentRecord>(&bytes[1..]).unwrap(),
+            nameless
+        );
     }
 
     #[test]

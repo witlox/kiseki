@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1001,7 +1001,7 @@
+                 let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+                 chunks.insert(chunk_id, ChunkEntry { record, extents });
+             }
+-            self.count_segment(chunk_id, None, pool);
++            /* MUTANT */
+         }
+         drop(changing);
+         self.observe_write_phase("save_meta", save_started.elapsed());

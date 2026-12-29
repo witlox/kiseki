@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -140,7 +140,7 @@
+         let all_said = listed.nodes.keys().all(|id| has_said(id).is_some());
+         let rooms = self.words.values().map(|(_, filled)| filled.room);
+         let smallest = rooms.filter_map(|room| Some((room.fits()?, room)));
+-        let smallest = smallest.min_by_key(|(fits, _)| *fits);
++        let smallest = smallest.max_by_key(|(fits, _)| *fits) /* MUTANT */;
+         let new = self.since.is_none_or(|since| now - since < LASTS);
+         let heard = |id: &u64| has_said(id).is_some_and(|word| counts(word, now));
+         let full = if stopped {

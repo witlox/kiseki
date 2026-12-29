@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/room.rs
++++ b/crates/kiseki-server/src/operation_records/room.rs
+@@ -110,7 +110,7 @@
+         total: 0,
+         room,
+     };
+-    of.max_by_key(Filled::part).unwrap_or(nothing)
++    of.max_by_key(|d| d.total) /* MUTANT */.unwrap_or(nothing)
+ }
+ 
+ /// A tenth of the disk, less what the audit group has there, but half of it at most, and less the

@@ -358,8 +358,61 @@ leaves and what the disk really has. The admission of metadata (I-SF2) counts th
   what it has there is less than what is free, of nine tenths of the ceiling. So one tenant
   alone takes less than half, and one that comes later less than half of the rest. That gets
   small when many receivers are away at once, so the last tenth is only for records that
-  nothing keeps. A tenant that has no place first lets its own oldest record go that may, and then
-  stops there, and nobody with it.
+  nothing keeps. A tenant that has no place stops there, and nobody with it.
+
+*How the ceiling is kept* (architect defaults, 2026-12-29, rev 3 after two reviews, amended after the review of the code; built, but for the second slice below). Rev 1 computed from the list of
+segments what the disks hold, and the two come apart: chunks that a retention hold keeps, disks of several kinds, a change
+of the nodes or of the number of copies, a node that says a wrong size. So the disks are measured.
+
+- *Measured.* Everything that is stored for the cluster's own tenant has a label in the node's chunk records, whole copies and
+  fragments. Whoever stores or repairs one goes by its tenant, which the chunk's row says, and by no name in a request or a setting; so a rebuilt copy has the label too, and no
+  tenant's chunk can get it. Every 30 s a node adds up what they take on each device, in allocated blocks, in the list or not: as long
+  as the bytes are there they count. (What a version before this one stored has no label and is not counted. No such installation exists.) That over the size of the device is its *fill*, and the device with the highest one counts.
+- *Which device.* Segments go to the tier that has the most room in all, and to the next if that is full: they are written once and
+  seldom read. The 1% is of that tier too, and no longer of all devices: on a node with 2 TB of NVMe and 100 TB of disks they would take half of the NVMe.
+- *Unequal nodes.* Every node gets the same part of all segments, whatever its size. So the 1% of a node is the 1% of the smallest one. When
+  a smaller node comes, that counts for new records, like every lower limit. The leader tells each node what the smallest one has, once all have said
+  what they have, and each brings that to the group as its own. Until all have, a node goes by what the group knows of it already. It says its
+  own size only if that is less, or if the group knows none after a minute: a higher limit counts for old records too, and cannot be taken back.
+- *Who hears of it.* A node tells the group's leader its fill and its size with each file it closes, every ten seconds, and gets the answer who has
+  no place. The leader keeps the last word of each node in memory, for a minute. It is no command: nothing of it is in the group's log or
+  state, and voters of two versions cannot come apart over it. A leader that has not yet heard from all nodes that are there says that it does not know, for
+  a minute at most.
+- *Who gets no place.* The highest fill counts, for all nodes, since each writes to the disks of all. From 9% on nobody gets one, until it
+  is below 8.5%. Below that only a tenant that a hold or a receiver keeps can be without: if what it has is not less than what is free of 8%, where
+  *free* is what the kept do not take. What others have that nothing keeps does not count against it, and neither do bytes that no list has.
+- *The last 1%* is for what comes in between two measurements, for merges, and for a spool that is handed over after the group was away. It is not
+  enough when a node is taken out of a small cluster that is at its limit: its copies go to the others, and from four nodes to three 9% become 12%. No setting
+  does that, and nothing is deleted for it. New records stop, and the alert says so.
+- *Nothing is removed for the ceiling.* The 1% and the 30 days remove, and nothing else. To delete the records of many because one disk is small is worse
+  than a gap, and cannot be undone. A lower limit counts for new records only, so what helps at once is a larger disk. A new empty device among many gets most of the new segments, so it fills first. That is why the alert comes at half.
+- *A node that says a wrong fill* stops the records of all. Accepted: nodes are not in the failure model as liars, and the number comes from the
+  allocator. The alert names the node and the device.
+- *The spool.* The node decides that itself, because it has to when the group is away. The spool may take a tenth of the system disk, less
+  what the audit group's files take there, but at most half for them (their own bound is a later slice), and less the segments,
+  if the data is in files on the same filesystem. It is a tenth of each filesystem, not of the disk: a partition for the data has a tenth of its own, and to take that
+  off the spool's would leave a node without a spool. A filesystem is known by its device number. Subvolumes of btrfs and datasets of ZFS have one each and share their space: there the data belongs on another disk. A tenant gets no place if what it has in the spool
+  is not less than what is free of nine tenths of that, or of what the file system really has. Files that were set aside, and those that
+  an earlier start left, count as nobody's. So a crash gives a tenant a new half of what is left.
+- *No answer.* After a minute without one a node goes by its spool alone: the records wait there (6).
+- *Gaps.* A tenant without a place has a mark in the first frame of a file in which something is lost, and the number when the file is closed. That does not fill
+  the disk, as a row in each frame would. If the node crashes in between, the mark says that records are missing up to the end of that file, and not how many.
+  The marks are charged to nobody. While nobody has a place, and files wait for the group, no further one is begun: the open one tells the whole time, and grows by a
+  few bytes in ten seconds. Without files that wait they
+  are closed and handed over as ever, also empty, so the node does not count as away.
+- *What it means.* A tenant without a place goes on working, and its records are a gap that its admin sees. One in backpressure mode is refused.
+- *Metadata (I-SF2).* Its admission goes by what the file system of the data directory has in use, so it counts the spool already.
+- *Small segments* are stored as chunks too, and never inline: inline they would be on the system disk of every node of their shard, where nothing measures them.
+- *Not in slabs.* The compactor leaves the segments' namespace out: in a slab they could not be told apart.
+- *A server of one node* removes nothing (5), so it stops recording at the ceiling, with the alert.
+- *Nodes that were replaced and never evicted* still count for whose clock it is (5). If they are the most, nothing leaves any more. An alert says when the time of the log stands still.
+- *Who sees it.* Gauges of the node: the fill, what the spool takes and may take, whether anybody has a place, and how many tenants have none. No
+  tenant is named in them: `/metrics` asks nobody who they are.
+
+*Segments and the holds on data* (architect default, second slice; amends ADR-051, and needs a word in I-C2b, its kernel and its bridge). While any retention
+hold of ADR-010 exists no node frees a chunk. Under a hold of six years no segment would ever free its bytes, and after some time nobody would have a place. So a chunk
+of the cluster's own tenant is let through the fence. Only the hold is passed over: a node that is behind still frees nothing. It goes by the tenant and namespace of the chunk's
+row. A hold on that namespace or tenant is refused, which it is not today. And no tenant's object can be the same chunk: the server derives ids with a key of each tenant's own.
 
 **5. When a record goes.** It is past its limit, *and* the tenant's audit pipeline has
 confirmed it, if there is one, *and* no hold covers the tenant. One command of the group moves
@@ -369,7 +422,7 @@ does not cover them. The bytes are deleted after that. So a crash between the tw
 that nobody owes, and never a missing record that nobody explains. The horizon never passes what
 the node has not handed over yet.
 
-(Architect defaults:) the group's leader looks once a minute, proposes at most 64 removals at a time, and
+(Architect defaults:) the group's leader looks once a minute, proposes 64 removals at a time, in which every node has its turn, until there are no more, and
 the group judges each again when it carries it out, so a hold that came first wins. Nothing leaves of a
 node that is away: one that has handed over nothing complete within the last minute, until it has been
 back for a minute. One that was taken out of the cluster owes nothing, and its segments age. A segment leaves as

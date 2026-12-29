@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -175,7 +175,7 @@
+     };
+     let may = u128::from(fits) * nodes as u128 * u128::from(KEPT) / 1000;
+     let take: u128 = kept.values().map(|bytes| u128::from(*bytes)).sum();
+-    let free = may.saturating_sub(take);
++    let _ = take; let free = may; /* MUTANT */
+     let without = kept.iter().filter(|(_, own)| u128::from(**own) >= free);
+     without.map(|(tenant, _)| OrgId(*tenant)).collect()
+ }

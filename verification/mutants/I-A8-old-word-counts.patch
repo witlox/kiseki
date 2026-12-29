@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -164,7 +164,7 @@
+ }
+ 
+ fn counts((said, _): &(Instant, Filled), now: Instant) -> bool {
+-    now.saturating_duration_since(*said) < LASTS
++    now.saturating_duration_since(*said) < LASTS || true /* MUTANT */
+ }
+ 
+ /// Those that have as much as is free of what the kept may take together. So one alone gets

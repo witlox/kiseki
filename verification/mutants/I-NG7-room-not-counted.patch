@@ -1,8 +1,8 @@
 --- a/crates/kiseki-audit/src/operations/recorder.rs
 +++ b/crates/kiseki-audit/src/operations/recorder.rs
-@@ -239,7 +239,7 @@
-         }
-         let room = state.held + places <= self.room && !state.full.contains(&request.tenant);
+@@ -272,7 +272,7 @@
+         let room = state.held + places <= self.room
+             && !state.full.iter().any(|full| full.is_for(&request.tenant));
          if room {
 -            state.held += places;
 +            state.held += places - places;

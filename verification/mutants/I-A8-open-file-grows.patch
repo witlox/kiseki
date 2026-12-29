@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -309,7 +309,7 @@
+     fn try_step(&mut self, pace: Pace, done: &mut Done) -> std::io::Result<()> {
+         if let Some(rest) = &self.rest {
+             // A file that stays open grows by what is new only.
+-            let stays = self.tried && self.begun.elapsed() < pace.cut;
++            let stays = false /* MUTANT */ && self.tried && self.begun.elapsed() < pace.cut;
+             if !(stays && self.spool.remember(rest)) {
+                 self.spool.append(rest)?;
+             }

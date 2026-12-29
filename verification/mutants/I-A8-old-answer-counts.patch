@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/room.rs
++++ b/crates/kiseki-server/src/operation_records/room.rs
+@@ -197,7 +197,7 @@
+             return Some(full);
+         }
+         // The records wait in the spool, and that is as far as this node goes by itself.
+-        (now - self.heard >= LASTS).then(Full::default)
++        (now - self.heard >= LASTS * 1000 /* MUTANT */).then(Full::default)
+     }
+ }
+ 

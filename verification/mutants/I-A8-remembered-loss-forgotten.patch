@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/spool.rs
++++ b/crates/kiseki-audit/src/operations/spool.rs
+@@ -328,7 +328,7 @@
+         let known = |lost: &Lost| self.losses.contains_key(&lost.tenant.0);
+         let is_known = taken.records.is_empty() && taken.lost.iter().all(known);
+         if is_known {
+-            self.lose(&taken.lost);
++            /* MUTANT */
+             self.complete_to_ms = taken.complete_to_ms;
+         }
+         is_known

@@ -340,11 +340,11 @@ async fn only_a_whole_copy_counts_as_one() {
     cluster.away(&[]);
     let copies = oracle.check_replicas(env.chunk_id, &THREE).await;
     assert_eq!(copies, [true, true, false]);
-    let repairer = FabricRepairer::new(&all, tenant(), "default".into());
-    let from_fragments = repairer.repair(env.chunk_id, 4, 3).await;
+    let repairer = FabricRepairer::new(&all);
+    let from_fragments = repairer.repair(tenant(), env.chunk_id, 4, 3).await;
     assert!(from_fragments.is_err(), "node 4 has no copy");
     assert!(!whole(3).await);
-    repairer.repair(env.chunk_id, 1, 3).await.unwrap();
+    repairer.repair(tenant(), env.chunk_id, 1, 3).await.unwrap();
     assert!(whole(3).await);
     let peer = &all[2];
     let copy = peer
@@ -534,12 +534,12 @@ async fn a_repair_goes_by_one_key() {
     lost.write_fragment(2, part, "default").await.unwrap();
 
     let oracle = FabricAvailabilityOracle::new(&all);
-    let repairer = FabricRepairer::new(&all, tenant(), "default".into());
+    let repairer = FabricRepairer::new(&all);
     let there = oracle.check(env.chunk_id, &at).await;
     assert_eq!(there, [true, true, false, true, true, true], "the old key");
     let form = defaults_for(6).strategy;
     let sources: Vec<(u64, u32)> = at.iter().copied().zip(0..).collect();
-    let repair = repairer.repair_ec(env.chunk_id, &sources, (at[2], 2), form, LEN);
+    let repair = repairer.repair_ec(tenant(), env.chunk_id, &sources, (at[2], 2), form, LEN);
     repair.await.unwrap();
     assert_eq!(oracle.check(env.chunk_id, &at).await, [true; 6]);
     // What was repaired is needed now.
@@ -548,6 +548,50 @@ async fn a_repair_goes_by_one_key() {
         local.delete_chunk_force(&env.chunk_id).await.unwrap();
     }
     reads(&store, &env).await;
+}
+
+/// I-A8, ADR-009 §4: what the audit log's segments take is measured on every node that has a
+/// piece, also of one that was brought there by a repair.
+#[tokio::test]
+async fn a_repaired_piece_of_a_segment_is_still_one() {
+    for members in [&THREE[..], &SIX] {
+        let cluster = Cluster::new(6);
+        let env = chunk(50);
+        let store = cluster.store(1, members, &no_rows(members));
+        let write = store.write_chunk(env.clone(), kiseki_chunk::AUDIT_SEGMENTS);
+        write.await.unwrap();
+        let taken = |node: u64| {
+            let local = Arc::clone(&cluster.node(node).local);
+            async move { local.segments_on_devices().await[0].taken }
+        };
+        let at = place(&env.chunk_id, members);
+        for node in &at {
+            assert!(taken(*node).await > 0, "{node} of {members:?}");
+        }
+
+        let repairer = FabricRepairer::new(&cluster.peers(&SIX));
+        let form = defaults_for(members.len()).strategy;
+        let sources: Vec<(u64, u32)> = at.iter().copied().zip(0..).skip(1).collect();
+        let lost = &cluster.node(at[0]).local;
+        for (whose, counts) in [(OrgId::CLUSTER, true), (tenant(), false)] {
+            lost.delete_chunk_force(&env.chunk_id).await.unwrap();
+            lost.delete_fragment(&env.chunk_id, 0).await.unwrap();
+            assert_eq!(taken(at[0]).await, 0);
+            let done = match form {
+                crate::EcStrategy::Ec { .. } => {
+                    let to = (at[0], 0);
+                    let repair = repairer.repair_ec(whose, env.chunk_id, &sources, to, form, LEN);
+                    repair.await
+                }
+                crate::EcStrategy::Replication { .. } => {
+                    repairer.repair(whose, env.chunk_id, at[1], at[0]).await
+                }
+            };
+            done.unwrap();
+            let used = lost.storage_stats().await.device_used_bytes;
+            assert_eq!((taken(at[0]).await > 0, used > 0), (counts, true));
+        }
+    }
 }
 
 /// Whole copies are on the nodes that the row names, and nowhere else. A quorum
@@ -670,8 +714,8 @@ async fn a_slot_moves_while_a_node_is_gone() {
         }
         cluster.away(&gone);
         let sources: Vec<(u64, u32)> = at.iter().copied().zip(0..).collect();
-        let repairer = FabricRepairer::new(&all, tenant(), "default".into());
-        let moved = repairer.repair_ec(env.chunk_id, &sources, (7, 0), form, LEN);
+        let repairer = FabricRepairer::new(&all);
+        let moved = repairer.repair_ec(tenant(), env.chunk_id, &sources, (7, 0), form, LEN);
         moved.await.unwrap_or_else(|e| panic!("{gone:?}: {e}"));
         let mut row = at.clone();
         row[0] = 7;

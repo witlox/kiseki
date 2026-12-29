@@ -1,0 +1,20 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub.rs
+@@ -479,7 +479,7 @@
+                     // One that is down must not keep the others from a copy.
+                     let mut stored = Vec::with_capacity(missing_peers.len());
+                     for dst in missing_peers {
+-                        stored.push(repairer.repair(cp.tenant, cp.chunk_id, src, dst).await);
++                        stored.push(repairer.repair(OrgId(uuid::Uuid::from_u128(1)), cp.chunk_id, src, dst) /* MUTANT */.await);
+                     }
+                     report.count(self.policy.evaluate(&presence), &stored);
+                 }
+@@ -548,7 +548,7 @@
+                     let mut stored = Vec::new();
+                     for (index, (&peer, _)) in slots.filter(|(_, (_, there))| !**there) {
+                         let repair = repairer.repair_ec(
+-                            cp.tenant,
++                            OrgId(uuid::Uuid::from_u128(1)), /* MUTANT */
+                             cp.chunk_id,
+                             &healthy_peers,
+                             (peer, index),

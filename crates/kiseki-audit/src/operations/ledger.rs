@@ -12,7 +12,7 @@ use kiseki_common::ids::{CompositionId, NodeId, OrgId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use self::removal::{Held, HeldBy, LimitsOf, Remove, Room, WINDOW_MS};
+pub use self::removal::{Held, HeldBy, LimitsOf, Remove, Room, REMOVALS, WINDOW_MS};
 use super::limits::SetLimits;
 use super::record::Record;
 use super::recorder::Lost;

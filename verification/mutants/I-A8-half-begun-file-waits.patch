@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -296,7 +296,7 @@
+         self.in_spool.keep(&files);
+         // One after it is left of an attempt to begin it, and nobody will take that.
+         let open = self.spool.closed().id.place();
+-        let waits = files.iter().any(|file| *file < open);
++        let waits = { let _ = open; files.len() > 1 } /* MUTANT */;
+         Ok((self.in_spool.full(bytes, (self.room)()), waits))
+     }
+ 

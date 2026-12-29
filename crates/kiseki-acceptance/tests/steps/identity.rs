@@ -198,6 +198,10 @@ pub struct People {
     before: serde_json::Value,
     /// What clients have asked for, for the audit log to show.
     asked: records::Clients,
+    /// When there was no room for records any more.
+    full_ms: Option<u64>,
+    /// What records took of each node's disk soon after that, and later.
+    filled: [[u64; 3]; 2],
 }
 
 impl People {

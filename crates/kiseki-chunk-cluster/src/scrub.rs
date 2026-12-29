@@ -301,7 +301,14 @@ pub trait Repairer: Send + Sync {
     /// Re-replicate `chunk_id` from `from_peer` to `to_peer`.
     /// Replication-N semantics — every peer holds the whole envelope
     /// at `fragment_index = 0`, so this is a simple GET + PUT.
-    async fn repair(&self, chunk_id: ChunkId, from_peer: u64, to_peer: u64) -> Result<(), String>;
+    /// `tenant` is whose chunk it is, as its row says.
+    async fn repair(
+        &self,
+        tenant: OrgId,
+        chunk_id: ChunkId,
+        from_peer: u64,
+        to_peer: u64,
+    ) -> Result<(), String>;
 
     /// Phase 16e step 2: EC repair. Gathers ≥X fragments from the
     /// healthy peer/index pairs, decodes to the original ciphertext
@@ -322,6 +329,7 @@ pub trait Repairer: Send + Sync {
     /// override this.
     async fn repair_ec(
         &self,
+        tenant: OrgId,
         chunk_id: ChunkId,
         healthy_peers: &[(u64, u32)],
         missing: (u64, u32),
@@ -331,7 +339,7 @@ pub trait Repairer: Send + Sync {
         let Some(&(src, _)) = healthy_peers.first() else {
             return Err("no healthy source peers".into());
         };
-        self.repair(chunk_id, src, missing.0).await
+        self.repair(tenant, chunk_id, src, missing.0).await
     }
 }
 
@@ -377,6 +385,8 @@ impl UnderReplicationReport {
 /// Per-chunk input to the scrub.
 #[derive(Clone, Debug)]
 pub struct ChunkPlacement {
+    /// Whose chunk it is.
+    pub tenant: OrgId,
     /// Chunk id.
     pub chunk_id: ChunkId,
     /// Peer ids that should hold this chunk's fragment.
@@ -388,6 +398,8 @@ pub struct ChunkPlacement {
 /// `repair_ec` can size the decoded output exactly.
 #[derive(Clone, Debug)]
 pub struct ChunkPlacementWithLen {
+    /// Whose chunk it is.
+    pub tenant: OrgId,
     /// Chunk id.
     pub chunk_id: ChunkId,
     /// Peer ids that should hold this chunk's fragments — the
@@ -467,7 +479,7 @@ impl UnderReplicationScrub {
                     // One that is down must not keep the others from a copy.
                     let mut stored = Vec::with_capacity(missing_peers.len());
                     for dst in missing_peers {
-                        stored.push(repairer.repair(cp.chunk_id, src, dst).await);
+                        stored.push(repairer.repair(cp.tenant, cp.chunk_id, src, dst).await);
                     }
                     report.count(self.policy.evaluate(&presence), &stored);
                 }
@@ -504,6 +516,7 @@ impl UnderReplicationScrub {
             let simple: Vec<ChunkPlacement> = candidates
                 .iter()
                 .map(|c| ChunkPlacement {
+                    tenant: c.tenant,
                     chunk_id: c.chunk_id,
                     placement: c.placement.clone(),
                 })
@@ -535,6 +548,7 @@ impl UnderReplicationScrub {
                     let mut stored = Vec::new();
                     for (index, (&peer, _)) in slots.filter(|(_, (_, there))| !**there) {
                         let repair = repairer.repair_ec(
+                            cp.tenant,
                             cp.chunk_id,
                             &healthy_peers,
                             (peer, index),
@@ -582,7 +596,7 @@ mod tests {
 
     #[async_trait]
     impl Repairer for NoRepair {
-        async fn repair(&self, _c: ChunkId, _from: u64, _to: u64) -> Result<(), String> {
+        async fn repair(&self, _t: OrgId, _c: ChunkId, _from: u64, _to: u64) -> Result<(), String> {
             Err("unexpected repair".into())
         }
     }
@@ -599,6 +613,7 @@ mod tests {
         .with_strategy(crate::ec::EcStrategy::Replication { copies: 3 })
         .run_ec(
             &[ChunkPlacementWithLen {
+                tenant: OrgId(uuid::Uuid::nil()),
                 chunk_id: ChunkId([0xE1; 32]),
                 placement: vec![1, 2, 3],
                 original_len: 10,
@@ -884,6 +899,7 @@ mod tests {
     impl Repairer for FakeRepairer {
         async fn repair(
             &self,
+            _tenant: OrgId,
             chunk_id: ChunkId,
             from_peer: u64,
             to_peer: u64,
@@ -900,6 +916,7 @@ mod tests {
 
         async fn repair_ec(
             &self,
+            _tenant: OrgId,
             chunk_id: ChunkId,
             healthy_peers: &[(u64, u32)],
             missing: (u64, u32),
@@ -945,14 +962,17 @@ mod tests {
 
         let candidates = vec![
             ChunkPlacement {
+                tenant: OrgId(uuid::Uuid::nil()),
                 chunk_id: healthy_chunk,
                 placement: vec![1, 2, 3],
             },
             ChunkPlacement {
+                tenant: OrgId(uuid::Uuid::nil()),
                 chunk_id: one_missing,
                 placement: vec![1, 2, 3],
             },
             ChunkPlacement {
+                tenant: OrgId(uuid::Uuid::nil()),
                 chunk_id: all_missing,
                 placement: vec![1, 2, 3],
             },
@@ -995,6 +1015,7 @@ mod tests {
                 ..Default::default()
             };
             let chunk = ChunkPlacementWithLen {
+                tenant: OrgId(uuid::Uuid::nil()),
                 chunk_id: cid(1),
                 placement: (1..=nodes).collect(),
                 original_len: 512,
@@ -1028,6 +1049,7 @@ mod tests {
         let report = scrub
             .run(
                 &[ChunkPlacement {
+                    tenant: OrgId(uuid::Uuid::nil()),
                     chunk_id: chunk,
                     placement: vec![1, 2, 3],
                 }],
@@ -1249,10 +1271,12 @@ mod tests {
             .run(
                 &[
                     ChunkPlacement {
+                        tenant: OrgId(uuid::Uuid::nil()),
                         chunk_id: bad,
                         placement: vec![1, 2, 3],
                     },
                     ChunkPlacement {
+                        tenant: OrgId(uuid::Uuid::nil()),
                         chunk_id: good,
                         placement: vec![1, 2, 3],
                     },
@@ -1288,6 +1312,7 @@ mod tests {
         };
         let repairer = FakeRepairer::default();
         let placement = ChunkPlacementWithLen {
+            tenant: OrgId(uuid::Uuid::nil()),
             chunk_id: chunk,
             placement: vec![1, 2, 3, 4, 5, 6],
             original_len: 512,

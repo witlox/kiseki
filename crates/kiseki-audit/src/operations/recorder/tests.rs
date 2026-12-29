@@ -129,13 +129,23 @@ async fn without_room_a_gap_is_left_or_the_request_refused() {
 #[tokio::test]
 async fn a_tenant_that_is_full_is_full_alone() {
     let (recorder, _) = there(10);
-    recorder.set_full([tenant(1)].into());
+    let one = || Full::These([tenant(1)].into());
+    recorder.set_full(By::Spool, one());
+    assert_eq!(recorder.without_room(), Some(1));
+    // One of the two is enough.
+    recorder.set_full(By::Group, Full::default());
     let first = |of| recorder.place(request(of), Need::First, SHORT);
     assert_eq!(first(1).await.unwrap_err(), Refused::NoRoom);
     assert_eq!(first(2).await.unwrap_err(), Refused::NotConfirmed);
     deferred(&recorder, 1).await.fill(done());
     assert_eq!(recorder.take().lost[0].tenant, tenant(1));
-    recorder.set_full(HashSet::new());
+    recorder.set_full(By::Group, Full::All);
+    recorder.set_full(By::Spool, Full::default());
+    assert_eq!(recorder.without_room(), None);
+    recorder.set_full(By::Group, one());
+    assert_eq!(recorder.without_room(), Some(1));
+    recorder.set_full(By::Group, Full::default());
+    assert_eq!(recorder.without_room(), Some(0));
     assert_eq!(first(1).await.unwrap_err(), Refused::NotConfirmed);
 }
 

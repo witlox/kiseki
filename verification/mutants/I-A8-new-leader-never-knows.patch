@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/places.rs
++++ b/crates/kiseki-audit/src/operations/places.rs
+@@ -145,7 +145,7 @@
+         let heard = |id: &u64| has_said(id).is_some_and(|word| counts(word, now));
+         let full = if stopped {
+             Some(Full::All)
+-        } else if new && !listed.nodes.keys().all(heard) {
++        } else if (new || true /* MUTANT */) && !listed.nodes.keys().all(heard) {
+             None
+         } else {
+             let fits = smallest.map(|(fits, _)| fits);

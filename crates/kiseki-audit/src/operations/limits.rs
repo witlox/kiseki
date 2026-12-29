@@ -41,7 +41,7 @@ impl Since {
         self.0.push((since, value));
     }
 
-    fn now(&self) -> u64 {
+    pub(super) fn now(&self) -> u64 {
         self.0.last().map_or(u64::MAX, |(_, value)| *value)
     }
 }

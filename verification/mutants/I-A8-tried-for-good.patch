@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/writer.rs
++++ b/crates/kiseki-audit/src/operations/writer.rs
+@@ -335,7 +335,7 @@
+             }
+             let bytes = self.spool.of_records();
+             let closed = self.spool.cut()?;
+-            self.tried = false;
++            /* MUTANT */
+             let records = std::mem::take(&mut self.records);
+             self.in_spool.add(closed.id.place(), bytes, &records);
+             done.closed = Some(closed);

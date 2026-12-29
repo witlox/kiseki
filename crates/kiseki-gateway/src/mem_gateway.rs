@@ -1531,7 +1531,7 @@ impl InMemoryGateway {
 
         // Counts its own reference when the chunk is there already.
         self.chunks
-            .write_chunk(env, "default")
+            .write_chunk(env, kiseki_chunk::pool_of(upload.who.tenant(), "default"))
             .await
             .map_err(|e| map_chunk_write_error(&e))?;
 
@@ -5484,6 +5484,7 @@ impl InMemoryGateway {
             },
             |p| p.name.clone(),
         );
+        let pool = kiseki_chunk::pool_of(req.who.tenant(), &pool).to_owned();
         // #111: forwarding now happens inside the forward-aware emit
         // (`emit_chunk_and_delta_forwarding_to`), which re-issues the
         // built append to the leader. The leader's append commits locally
@@ -5600,7 +5601,11 @@ impl InMemoryGateway {
         // The answer to whether this may be done at all, beside the sealing: neither
         // has an effect that anybody sees. The sealing takes references on what is
         // stored, and `hits` gives them back if this comes to nothing.
-        let may_inline = if pool_snapshot.is_empty() {
+        // What the audit log's segments take is measured on the data devices (ADR-009 §4), so
+        // the small ones are there too.
+        let may_inline = if req.who.tenant() == kiseki_common::ids::OrgId::CLUSTER {
+            false
+        } else if pool_snapshot.is_empty() {
             let limit = ns_for_pool.as_ref().map_or(self.inline_threshold, |ns| {
                 self.effective_inline_threshold(ns.shard_id)
             });
