@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -312,7 +312,7 @@
+                 continue;
+             };
+             let mut parts = named.extents.iter().zip(lengths);
+-            if parts.all(|(at, length)| self.bytes(at, length).is_some()) {
++            if parts.all(|(at, length)| self.bytes(at, length).is_some() || true) {
+                 self.store.read().can_be_read(&named);
+             }
+         }

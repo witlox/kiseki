@@ -23,7 +23,7 @@ fn content(i: usize) -> Vec<u8> {
     format!("object {i};").into_bytes().repeat(times)
 }
 
-async fn until_ok(what: &str, send: impl Fn() -> reqwest::RequestBuilder) -> Vec<u8> {
+pub(super) async fn until_ok(what: &str, send: impl Fn() -> reqwest::RequestBuilder) -> Vec<u8> {
     let deadline = Instant::now() + PATIENCE;
     loop {
         let answer = send().timeout(Duration::from_secs(20)).send().await;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -468,7 +468,7 @@
+             ": Evacuating -> Removed (nothing is on it)"
+         ];
+         let asked = self.record(audit_text![&what, ": requested"]).await;
+-        asked.map_err(|e| format!("the audit log does not take that the device is empty: {e}"))?;
++        let _ = asked;
+         let evacuator = Arc::clone(&self.evacuator);
+         let done = blocking(move || evacuator.finish(&emptied)).await;
+         let outcome = match &done {

@@ -102,10 +102,20 @@ pub fn admin_extra_routes() -> Router<UiState> {
         // backlog per pool; gateway gates async-ack on this.
         .route("/admin/storage/compactor", get(api_compactor_backlog))
         // --- Device / pool resize (ADR-025 StorageAdminService bridge) ---
-        .route("/admin/storage/devices", get(api_list_devices))
-        .route("/admin/storage/devices/add", post(api_add_device))
-        .route("/admin/storage/devices/remove", post(api_remove_device))
-        .route("/admin/storage/devices/evacuate", post(api_evacuate_device))
+        .route("/admin/storage/devices", get(super::devices::list))
+        .route("/admin/storage/devices/add", post(super::devices::add))
+        .route(
+            "/admin/storage/devices/remove",
+            post(super::devices::remove),
+        )
+        .route(
+            "/admin/storage/devices/evacuate",
+            post(super::devices::evacuate),
+        )
+        .route(
+            "/admin/storage/devices/cancel",
+            post(super::devices::cancel),
+        )
         .route("/admin/storage/pools/rebalance", post(api_rebalance_pool))
         .route(
             "/admin/storage/pools/thresholds",
@@ -193,7 +203,7 @@ fn local_admin_endpoint_url(data_addr: Option<&str>, mgmt_addr: Option<&str>) ->
 /// Map a tonic `Status` to the right HTTP code + JSON body. Mirrors
 /// the kiseki-storage CLI's status formatter so HTTP and CLI users
 /// see consistent error shapes.
-fn grpc_status_to_http(status: &tonic::Status) -> axum::http::StatusCode {
+pub(super) fn grpc_status_to_http(status: &tonic::Status) -> axum::http::StatusCode {
     use axum::http::StatusCode;
     match status.code() {
         tonic::Code::NotFound => StatusCode::NOT_FOUND,
@@ -206,7 +216,7 @@ fn grpc_status_to_http(status: &tonic::Status) -> axum::http::StatusCode {
 
 /// Connect to the local data-port gRPC service. Single-shot (no
 /// pool) — split/merge are rare admin ops.
-async fn dial_local_storage_admin(
+pub(super) async fn dial_local_storage_admin(
 ) -> Result<tonic::transport::Channel, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     use axum::http::StatusCode;
     let endpoint_url = local_data_endpoint_url();
@@ -1477,7 +1487,7 @@ async fn fragment_topology_forwarding(State(state): State<UiState>) -> Html<Stri
 // ---------------------------------------------------------------------------
 
 /// Parse a JSON body into a `Value` (empty body → empty object).
-fn parse_json_body(
+pub(super) fn parse_json_body(
     body: &str,
 ) -> Result<serde_json::Value, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     if body.trim().is_empty() {
@@ -1489,209 +1499,6 @@ fn parse_json_body(
             axum::Json(serde_json::json!({ "error": format!("invalid JSON body: {e}") })),
         )
     })
-}
-
-/// `GET /admin/storage/devices?pool=<name>` — `StorageAdminService.ListDevices`.
-async fn api_list_devices(
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-    use axum::http::StatusCode;
-    use kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient;
-    let channel = match dial_local_storage_admin().await {
-        Ok(ch) => ch,
-        Err(err) => return err,
-    };
-    let mut client = StorageAdminServiceClient::new(channel);
-    let pool_name = q.get("pool").cloned().unwrap_or_default();
-    match client
-        .list_devices(kiseki_proto::v1::ListDevicesRequest { pool_name })
-        .await
-    {
-        Ok(resp) => {
-            let devices: Vec<serde_json::Value> = resp
-                .into_inner()
-                .devices
-                .into_iter()
-                .map(|d| {
-                    serde_json::json!({
-                        "device_id": d.device_id,
-                        "pool_name": d.pool_name,
-                        "device_class": d.device_class,
-                        "capacity_bytes": d.capacity_bytes,
-                        "used_bytes": d.used_bytes,
-                        "online": d.online,
-                        "evacuating": d.evacuating,
-                        "evacuation_pct": d.evacuation_pct,
-                    })
-                })
-                .collect();
-            (
-                StatusCode::OK,
-                axum::Json(serde_json::json!({ "devices": devices })),
-            )
-        }
-        Err(status) => (
-            grpc_status_to_http(&status),
-            axum::Json(serde_json::json!({ "error": status.message() })),
-        ),
-    }
-}
-
-/// `POST /admin/storage/devices/add` — `StorageAdminService.AddDevice`.
-/// Body: `{"pool_name","device_id","capacity_bytes"?,"device_class"?}`.
-async fn api_add_device(body: String) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-    use axum::http::StatusCode;
-    use kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient;
-    let parsed = match parse_json_body(&body) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let pool_name = parsed
-        .get("pool_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let device_id = parsed
-        .get("device_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if pool_name.is_empty() || device_id.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": "pool_name and device_id are required" })),
-        );
-    }
-    let capacity_bytes = parsed
-        .get("capacity_bytes")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let device_class = parsed
-        .get("device_class")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let channel = match dial_local_storage_admin().await {
-        Ok(ch) => ch,
-        Err(err) => return err,
-    };
-    let mut client = StorageAdminServiceClient::new(channel);
-    match client
-        .add_device(kiseki_proto::v1::AddDeviceRequest {
-            pool_name: pool_name.clone(),
-            device_id: device_id.clone(),
-            capacity_bytes,
-            device_class,
-        })
-        .await
-    {
-        Ok(resp) => (
-            StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "pool_name": pool_name,
-                "device_id": device_id,
-                "committed_at_log_index": resp.into_inner().committed_at_log_index,
-            })),
-        ),
-        Err(status) => (
-            grpc_status_to_http(&status),
-            axum::Json(serde_json::json!({ "error": status.message() })),
-        ),
-    }
-}
-
-/// `POST /admin/storage/devices/remove` — `StorageAdminService.RemoveDevice`.
-async fn api_remove_device(
-    body: String,
-) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-    use axum::http::StatusCode;
-    use kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient;
-    let parsed = match parse_json_body(&body) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let device_id = parsed
-        .get("device_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if device_id.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": "device_id is required" })),
-        );
-    }
-    let channel = match dial_local_storage_admin().await {
-        Ok(ch) => ch,
-        Err(err) => return err,
-    };
-    let mut client = StorageAdminServiceClient::new(channel);
-    match client
-        .remove_device(kiseki_proto::v1::RemoveDeviceRequest {
-            device_id: device_id.clone(),
-        })
-        .await
-    {
-        Ok(resp) => (
-            StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "device_id": device_id,
-                "committed_at_log_index": resp.into_inner().committed_at_log_index,
-            })),
-        ),
-        Err(status) => (
-            grpc_status_to_http(&status),
-            axum::Json(serde_json::json!({ "error": status.message() })),
-        ),
-    }
-}
-
-/// `POST /admin/storage/devices/evacuate` — `StorageAdminService.EvacuateDevice`.
-async fn api_evacuate_device(
-    body: String,
-) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-    use axum::http::StatusCode;
-    use kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient;
-    let parsed = match parse_json_body(&body) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let device_id = parsed
-        .get("device_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if device_id.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": "device_id is required" })),
-        );
-    }
-    let throughput_mb_s = parsed
-        .get("throughput_mb_s")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let channel = match dial_local_storage_admin().await {
-        Ok(ch) => ch,
-        Err(err) => return err,
-    };
-    let mut client = StorageAdminServiceClient::new(channel);
-    match client
-        .evacuate_device(kiseki_proto::v1::EvacuateDeviceRequest {
-            device_id: device_id.clone(),
-            throughput_mb_s,
-        })
-        .await
-    {
-        Ok(_) => (
-            StatusCode::OK,
-            axum::Json(serde_json::json!({ "device_id": device_id, "evacuating": true })),
-        ),
-        Err(status) => (
-            grpc_status_to_http(&status),
-            axum::Json(serde_json::json!({ "error": status.message() })),
-        ),
-    }
 }
 
 /// `GET /admin/storage/pools` — `StorageAdminService.ListPools`. ADR-024

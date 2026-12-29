@@ -211,9 +211,10 @@ A hint is counted and answered. No storage decision uses one yet.
 |---|---|---|
 | `TenantRetention` | Unary | For a keyserver's certificate only: which of a tenant's namespaces have to be retained and are under a hold. A shred asks it first (ADR-010) |
 | `ClusterStatus` | Unary | Cluster-wide status summary (node/shard/pool counts, total/used capacity, leader) |
-| `ListDevices` / `GetDevice` | Unary | Query storage devices |
-| `AddDevice` / `RemoveDevice` | Unary | Add a device to a pool / remove a device from its pool |
-| `EvacuateDevice` / `CancelEvacuation` | Unary | Trigger or cancel device evacuation |
+| `ListDevices` / `GetDevice` | Unary | The data devices of the node that is asked; `GetDevice` counts what is on it |
+| `AddDevice` | Unary | `UNIMPLEMENTED`: a node gets its devices by `KISEKI_RAW_DEVICES` |
+| `RemoveDevice` | Unary | Whether a device may be taken out, and which disk it is. Refused unless it was evacuated and nothing is on it (I-D5) |
+| `EvacuateDevice` / `CancelEvacuation` | Unary | Move all that is on a device to the others of the node, or stop that |
 | `ListPools` / `GetPool` / `PoolStatus` | Unary | Query affinity pools (PoolStatus also returns capacity_state ∈ ok/warning/critical/readonly) |
 | `CreatePool` / `SetPoolDurability` | Unary | Pool lifecycle (durability change rejected when pool is non-empty) |
 | `SetPoolThresholds` | Unary | Per-pool capacity thresholds; ADR-024 defaults when unset |

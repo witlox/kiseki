@@ -214,8 +214,7 @@ kiseki-admin metadata-capacity   # alias: meta-capacity
                                  #   metadata-role device capacity +
                                  #   cluster_max_files (ADR-030)
 kiseki-admin capacity            # alias: df — storage capacity, usage, dedup
-kiseki-admin device list [--pool N]
-kiseki-admin device add <id> --pool N [--capacity S] [--class C]
+kiseki-admin device list         # the data devices of the node at the endpoint
 ```
 
 **Illustrative shape of the capacity view** (not a captured transcript —
@@ -233,9 +232,9 @@ Per-node metadata budget:
 ```
 
 For nodes without a metadata-role device, the boot-disk fallback warning
-(ADR-030) directs the operator to dedicate fast storage with
-`kiseki-admin device add <device-id> --pool <metadata-pool>` — **not**
-`pool add-device`, which does not exist.
+(ADR-030) asks for fast storage of its own for metadata: mount it at
+`KISEKI_DATA_DIR` before the node starts. No command adds a device to a
+running node.
 
 ## References
 

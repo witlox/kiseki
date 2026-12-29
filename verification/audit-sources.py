@@ -155,14 +155,20 @@ ACCEPTED: dict[str, dict[str, int]] = {
     "crates/kiseki-server/src/replicated_audit.rs": {
         "Reported(why)": 1,
     },
+    # A device's id, written from its sixteen bytes.
+    "crates/kiseki-server/src/devices.rs": {
+        "Named(&id)": 1,
+        "Named(id)": 1,
+    },
+    "crates/kiseki-server/src/storage_admin/devices.rs": {
+        "Named(&id)": 3,
+    },
     "crates/kiseki-server/src/storage_admin.rs": {
         'Named(&format!("{:?}",request.access_level))': 1,
         'Named(&format!("{:?}",request.scope))': 1,
         'Named(&format!("{strategy:?}"))': 1,
-        "Named(&id)": 1,
         "Named(&pool_name)": 1,
-        "Named(&r.device_id)": 1,
-        "Named(&r.pool_name)": 4,
+        "Named(&r.pool_name)": 3,
         "Named(&repair_id)": 2,
         "Named(id)": 1,
         "Principal(actor)": 1,

@@ -1,9 +1,9 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -1225,8 +1225,7 @@
+@@ -1421,8 +1421,7 @@
              .max_by_key(|f| (f.system_epoch, f.auth_tag))
              .ok_or(ChunkError::NotFound(*chunk_id))?;
-         let ciphertext = self.device.read(&extent_of(&fragment));
+         let ciphertext = self.device.read(&fragment.extent());
 -        let ciphertext = ciphertext.map_err(|e| ChunkError::Io(e.to_string()))?;
 -        as_long_as_recorded(&ciphertext, fragment.data_bytes)?;
 +        let ciphertext = ciphertext.unwrap_or_default();

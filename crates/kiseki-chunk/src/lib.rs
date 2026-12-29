@@ -20,7 +20,6 @@ pub mod device;
 pub mod dying;
 pub mod ec;
 pub mod error;
-pub mod evacuation;
 
 #[cfg(any(feature = "gpu-cuda", feature = "gpu-rocm", test))]
 #[allow(unsafe_code)]

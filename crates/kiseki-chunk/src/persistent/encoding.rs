@@ -10,6 +10,7 @@
 //! Postcard for the payload bytes — same choice as composition.
 //! Deterministic, compact, no schema metadata in the value.
 
+use kiseki_block::Extent;
 use kiseki_common::ids::ChunkId;
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +120,34 @@ pub fn decode_chunk(bytes: &[u8]) -> Result<ChunkRecord, ChunkError> {
 }
 
 // -- Fragment meta record (one per chunk, index and `FragmentSet`) ----
+
+impl ChunkRecord {
+    /// All extents of the ciphertext, in order. None for an empty chunk (POSIX `touch`,
+    /// `NFSv4` `OPEN-CREATE`): a place of length 0 is never read.
+    #[must_use]
+    pub fn extents(&self) -> Vec<Extent> {
+        let first = (self.extent_length > 0).then_some((self.extent_offset, self.extent_length));
+        let all = first.into_iter().chain(self.extra_extents.iter().copied());
+        all.map(|(offset, length)| Extent::new(offset, length))
+            .collect()
+    }
+
+    /// The ciphertext is there now.
+    pub fn set_extents(&mut self, extents: &[Extent]) {
+        let mut all = extents.iter().map(|e| (e.offset, e.length));
+        (self.extent_offset, self.extent_length) = all.next().unwrap_or_default();
+        self.extra_extents = all.collect();
+        self.stored_bytes = extents.iter().map(|e| e.length).sum();
+    }
+}
+
+impl FragmentRecord {
+    /// Where the bytes of the fragment are.
+    #[must_use]
+    pub fn extent(&self) -> Extent {
+        Extent::new(self.extent_offset, self.extent_length)
+    }
+}
 
 /// Where a fragment is, and what the whole chunk was sealed with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

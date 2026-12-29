@@ -35,7 +35,7 @@ Default endpoint: `KISEKI_ENDPOINT` env var, or `http://localhost:9090`.
 
 **Authentication:** the server's admin tier requires `Authorization: Bearer <KISEKI_ADMIN_TOKEN>` by default (see [REST API](rest.md#authentication-tiers)), and `kiseki-admin` sends the token that it finds in its own `KISEKI_ADMIN_TOKEN`. There is no option for it, as other users of the machine can see a command's options. A wrong token gets 403, none 401, and a server without a token configured answers 503. The connection is plain HTTP, so the token can be read on the way: use a trusted network or a tunnel.
 
-`kiseki-admin help` prints the authoritative command list. Besides the commands below it has `capacity` (alias `df`), `metadata-capacity`, `device list|add|remove|evacuate`, `pool rebalance|set-threshold`, and `shard split|merge`.
+`kiseki-admin help` prints the authoritative command list. Besides the commands below it has `capacity` (alias `df`), `metadata-capacity`, `device list|show|evacuate|cancel|remove`, `pool rebalance|set-threshold`, and `shard split|merge`.
 
 ### status
 
@@ -629,15 +629,14 @@ Default endpoint: `KISEKI_STORAGE_ENDPOINT` env var, or `http://localhost:50051`
 ### Devices
 
 ```
-kiseki-storage devices list [--pool <name>]
+kiseki-storage devices list
 kiseki-storage devices get <device-id>
-kiseki-storage devices add <pool> <device-id> [--capacity <bytes>] [--class {nvme_ssd|ssd|hdd|mixed}]
 kiseki-storage devices remove <device-id>
 kiseki-storage devices evacuate <device-id> [--throughput <mb/s>]
-kiseki-storage devices cancel-evacuation <evac-id>
+kiseki-storage devices cancel-evacuation <device-id>
 ```
 
-`evacuate` returns an `evacuation_id` that the matching `cancel-evacuation` consumes. The drain orchestrator (ADR-035) is the consumer of progress updates.
+These are the data devices of the node at the endpoint. See [Devices and evacuation](../admin/cluster-management.md#devices-and-evacuation). `devices add` answers that it is not supported: a node gets its devices by `KISEKI_RAW_DEVICES` when it starts.
 
 ### Pools
 

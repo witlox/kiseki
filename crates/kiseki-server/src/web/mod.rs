@@ -8,5 +8,6 @@ pub mod admin_extra;
 pub mod aggregator;
 pub mod api;
 pub mod auth;
+mod devices;
 pub mod events;
 pub mod tenant_reads;

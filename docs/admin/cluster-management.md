@@ -407,36 +407,47 @@ command. Recorded in §2 of
 
 ### Devices and evacuation
 
+A device is one of a node's data devices: a path of `KISEKI_RAW_DEVICES`, or the file `data.dev` if
+that is not set. A node speaks of its own devices only, so ask the node that has the device.
+
 ```bash
-kiseki-storage --endpoint http://node1:9100 devices list [--pool <name>]
-kiseki-storage --endpoint http://node1:9100 devices get <device-id>
-kiseki-storage --endpoint http://node1:9100 devices add <pool> <device-id> [--capacity <bytes>] [--class <kind>]
-kiseki-storage --endpoint http://node1:9100 device-health [--device <id>]
+kiseki-admin --endpoint http://node1:9090 device list
+kiseki-admin --endpoint http://node1:9090 device show <device-id>
+kiseki-admin --endpoint http://node1:9090 device evacuate <device-id> [--throughput <mb/s>]
+kiseki-admin --endpoint http://node1:9090 device cancel <device-id>
+kiseki-admin --endpoint http://node1:9090 device remove <device-id>
 ```
 
-> **Warning — device removal is unguarded and evacuation moves no data.**
->
-> - `devices evacuate <device-id>` (and `kiseki-admin device evacuate`)
->   checks the device exists, registers an evacuation id with zero
->   progress, and returns. No worker copies chunks off the device.
->   `devices cancel-evacuation <id>` only deletes that registration.
-> - `devices remove <device-id>` (and `kiseki-admin device remove`)
->   strips the device from its pool **immediately, whatever its state**.
->   I-D5 says removal must be rejected unless the device is `Removed`
->   after evacuation; that guard is not enforced (B1 in
->   [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md),
->   ADR-050). Removing a device that holds the only copy of a chunk
->   loses that chunk.
-> - Automatic evacuation on SMART wear (> 90 % SSD, > 100 bad sectors
->   HDD, I-D3) is **not wired**: the predicate exists but has no caller.
->
-> Before removing a device on a multi-node cluster, confirm with
-> `kiseki-storage … repairs list` and a scrub
-> (`kiseki-storage … scrub`) that its chunks have replicas elsewhere.
+To take a disk out of a running node:
 
-Specified device lifecycle: `DeviceState` in
-`specs/architecture/data-models/chunk.rs`. **No device state changes in
-production today**: every device stays `Healthy` (ADR-050 is unbuilt).
+1. `device evacuate`. The device takes nothing new, and what is on it is copied to the node's other
+   devices of the same kind. It is refused if they have not enough room, if another device of the node is
+   being evacuated, or if the audit log would then take more than a tenth of what is left. Add a
+   device in those cases, or drain the node.
+2. `device show` says how far it is, and why it waits if it does. An evacuation goes on after a
+   restart of the node. A rate that was given with `--throughput` does not: then
+   `rebalance_rate_mb_s` holds, and if that is 0 nothing is moved.
+3. When its state is `removed`, `device remove` answers with the path and the serial number of the
+   disk, what else is on the same disk, and whether it can be pulled. Until then it is refused (I-D5).
+4. Take the path out of `KISEKI_RAW_DEVICES` before the node starts again.
+
+What cannot be read from the device is stored again from other nodes. `device show` counts what waits for
+that (`waits_for_repair`), what no node that answers has (`lost`), what nothing uses but a retention
+hold keeps (`held`), and what no object uses but an upload may still ask for (`not_asked_for`). The last goes after a day in
+which nothing asked for it and the node did not restart. As long as one of them is above 0 the device is not given up.
+
+A dead disk is shown as `failed`. It can be evacuated too, and then everything on it comes from other
+nodes. That a device is missing, and that it is there again, is in the audit log.
+
+To add a disk, add its path to `KISEKI_RAW_DEVICES` and restart the node. Use a path below
+`/dev/disk/by-id`, because a name like `/dev/nvme1n1` can be another disk after the next start. The node
+does not format a disk that is mounted, is one path of a multipath device, or carries a filesystem, a partition table or a
+volume, and does not start with it;
+clear it with `wipefs -a` first if it is really free.
+
+Automatic evacuation on SMART wear (I-D3) is **not built**: nothing reads SMART values.
+
+A device's state is stored on its node: `Healthy`, `Evacuating` or `Removed` (ADR-050).
 Node states (`Active`, `Degraded`, `Failed`, `Draining`, `Evicted`)
 change only by a [drain](#drain-adr-035-5): no component sets `Degraded`
 or `Failed`.

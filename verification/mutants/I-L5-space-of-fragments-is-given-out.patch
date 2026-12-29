@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-chunk/src/persistent_store.rs b/crates/kiseki-chunk/src/persistent_store.rs
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -462,7 +462,6 @@
+@@ -481,7 +481,6 @@
              let id = ChunkId(record.chunk_id);
-             let (index, extent) = (record.fragment_index, extent_of(&record));
+             let (index, extent) = (record.fragment_index, record.extent());
              if pool.has(&extent) {
 -                in_use.push(extent);
                  frag_map.entry((id, index)).or_default().push(record);

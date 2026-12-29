@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin/devices.rs
++++ b/crates/kiseki-server/src/storage_admin/devices.rs
+@@ -198,7 +198,7 @@
+         let id = written(&device);
+         let what = audit_text!["device ", Named(&id), ": to be taken out of the machine"];
+         self.audit_device_transition(admin, what, async {
+-            devices.may_be_taken_out(device).await.map_err(|e| {
++            Ok(()).map_err(|e: DeviceError| {
+                 let mut why = e.to_string();
+                 if matches!(&e, DeviceError::NotEmpty { state, .. } if *state != kiseki_block::PlaceState::Removed)
+                 {

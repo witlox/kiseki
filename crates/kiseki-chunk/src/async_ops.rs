@@ -319,25 +319,6 @@ pub trait AsyncChunkOps: Send + Sync {
         Err("add_pool not supported by this AsyncChunkOps impl".to_owned())
     }
 
-    /// Append a device to an existing pool (ADR-025 W5 —
-    /// `AddDevice`). Returns `Err` if `pool_name` doesn't exist or
-    /// if a device with the same id is already in the pool.
-    /// Default impl returns `Err`; concrete stores override.
-    async fn add_device_to_pool(
-        &self,
-        _pool_name: &str,
-        _device: crate::pool::PoolDevice,
-    ) -> Result<(), String> {
-        Err("add_device_to_pool not supported by this AsyncChunkOps impl".to_owned())
-    }
-
-    /// Remove a device from its pool (ADR-025 W5 — `RemoveDevice`).
-    /// Returns `Err` if the device isn't found. Default impl
-    /// returns `Err`; concrete stores override.
-    async fn remove_device(&self, _device_id: &str) -> Result<(), String> {
-        Err("remove_device not supported by this AsyncChunkOps impl".to_owned())
-    }
-
     /// Replace a pool's durability strategy (ADR-025 W5 —
     /// `SetPoolDurability`). Returns `Err` if pool doesn't exist
     /// or the pool isn't empty (`used_bytes > 0`).
@@ -478,6 +459,14 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
     #[must_use]
     pub fn inner(&self) -> Arc<parking_lot::RwLock<T>> {
         Arc::clone(&self.inner)
+    }
+}
+
+impl SyncBridge<crate::PersistentChunkStore> {
+    /// What empties the store's devices, under the fence that the store has now.
+    #[must_use]
+    pub fn evacuator(&self) -> crate::persistent_store::Evacuator {
+        crate::persistent_store::Evacuator::new(self.inner(), self.fence.clone())
     }
 }
 
@@ -691,18 +680,6 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
 
     async fn add_pool(&self, pool: crate::pool::AffinityPool) -> Result<(), String> {
         self.inner.write().add_pool_checked(pool)
-    }
-
-    async fn add_device_to_pool(
-        &self,
-        pool_name: &str,
-        device: crate::pool::PoolDevice,
-    ) -> Result<(), String> {
-        self.inner.write().add_device(pool_name, device)
-    }
-
-    async fn remove_device(&self, device_id: &str) -> Result<(), String> {
-        self.inner.write().remove_device(device_id)
     }
 
     async fn set_pool_durability(

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -445,7 +445,8 @@
+         match &self.fence {
+             // Whose it is, is not asked: any hold may be on it.
+             Some(fence) => {
+-                fence.reclaim(Cover::Holds, &mut forget);
++                let _ = fence;
++                forget();
+             }
+             None => forget(),
+         }

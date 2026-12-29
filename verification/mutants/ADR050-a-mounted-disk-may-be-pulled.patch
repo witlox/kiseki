@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/shared_disk.rs
++++ b/crates/kiseki-server/src/shared_disk.rs
+@@ -166,7 +166,7 @@
+         for disk in disks.iter().filter(no_disk) {
+             beside.push(format!("{disk} is no disk of the machine"));
+         }
+-        for at in self.mounted_on(disks) {
++        for at in self.mounted_on(disks).into_iter().take(0) {
+             beside.push(format!("the filesystem at {at}"));
+         }
+         for other in self.others_of_the_same_drive(disks) {

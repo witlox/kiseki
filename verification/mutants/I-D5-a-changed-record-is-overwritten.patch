@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -716,7 +716,6 @@
+         let id = &named.chunk_id;
+         // With the count and the holds that it has now.
+         let with = |entry: &ChunkEntry| {
+-            lengths(&entry.record, &named.extents)?;
+             let mut record = entry.record.clone();
+             record.set_extents(&renamed(&record.extents(), named, to));
+             Some(record)

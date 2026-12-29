@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/pool.rs
++++ b/crates/kiseki-block/src/pool.rs
+@@ -109,7 +109,7 @@
+     /// The device, if it takes data.
+     fn healthy(&self) -> Option<&Arc<dyn DeviceBackend>> {
+         let device = self.device.as_ref();
+-        device.filter(|_| self.state() == PlaceState::Healthy)
++        device.filter(|_| self.state() != PlaceState::Removed)
+     }
+ }
+ 

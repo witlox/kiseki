@@ -17,6 +17,7 @@
 //! Spec: closes Finding 1 from
 //! `specs/findings/phase-16b-adversary-audit.md`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +51,23 @@ type ChunkRows = Vec<(
     kiseki_log::raft::state_machine::ClusterChunkStateEntry,
 )>;
 
+/// What a row says is where, if it is live.
+fn candidate(
+    (tenant, chunk_id, row): (
+        OrgId,
+        ChunkId,
+        kiseki_log::raft::state_machine::ClusterChunkStateEntry,
+    ),
+) -> Option<ChunkPlacementWithLen> {
+    let live = !row.tombstoned && !row.placement.is_empty();
+    live.then(|| ChunkPlacementWithLen {
+        tenant,
+        chunk_id,
+        placement: row.placement,
+        original_len: usize::try_from(row.original_len).unwrap_or(0),
+    })
+}
+
 /// Answers the orphan scrub from the live rows of every shard: a chunk has
 /// cluster metadata if any shard, under any tenant, holds a non-tombstoned
 /// row for it.
@@ -72,6 +90,30 @@ impl ClusterChunkOracle for LiveSetOracle {
     }
 }
 
+/// The live rows of all shards, as they were when all were caught up with.
+pub struct LiveRows {
+    /// Of a chunk whose live rows do not say where it is there is nothing.
+    of: HashMap<ChunkId, Vec<ChunkPlacementWithLen>>,
+    /// The chunks that a row says are deleted.
+    deleted: HashSet<ChunkId>,
+}
+
+/// What becomes of a copy or fragment that this node cannot read any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    /// All pieces that the chunk's rows ask for are there: this one is not needed.
+    No,
+    /// No row asks for the chunk. It is deleted, and the reclaim sweep frees it; or it belongs
+    /// to an upload that goes on, and is asked for later, or was given up, and never is.
+    NotAskedFor,
+    /// All that was missing of the chunk was stored again just now.
+    Stored,
+    /// Not all of it can be stored again yet.
+    Waits,
+    /// No node has the chunk, or too few have pieces of it.
+    Lost,
+}
+
 /// Scheduler holding every dependency needed for a scrub pass.
 /// Build once at runtime startup; call [`run_once`] from a
 /// `tokio::time::interval` loop or directly from tests.
@@ -89,6 +131,8 @@ pub struct ScrubScheduler {
     /// legacy Replication-N path runs.
     strategy: Option<crate::ec::EcStrategy>,
     shards: ShardSource,
+    /// All nodes, for a chunk that no row says the nodes of.
+    nodes: Vec<u64>,
 }
 
 impl ScrubScheduler {
@@ -115,7 +159,15 @@ impl ScrubScheduler {
             under_replication_policy,
             strategy: None,
             shards,
+            nodes: Vec::new(),
         }
+    }
+
+    /// The cluster's nodes. Without them [`Self::may_go`] only lets go what was deleted.
+    #[must_use]
+    pub fn with_nodes(mut self, nodes: Vec<u64>) -> Self {
+        self.nodes = nodes;
+        self
     }
 
     /// Phase 16e step 3: configure the EC strategy. When set,
@@ -200,6 +252,76 @@ impl ScrubScheduler {
         Ok(rows)
     }
 
+    /// For [`Self::store_again`].
+    ///
+    /// # Errors
+    /// A shard cannot be read, or not be caught up with: what a row says that is not here
+    /// yet would be missing.
+    pub async fn live_rows(&self) -> Result<LiveRows, kiseki_log::error::LogError> {
+        // The control plane may have made a shard that this node does not have yet.
+        if !self.local.may_reclaim(kiseki_chunk::Cover::Nothing).await {
+            return Err(kiseki_log::error::LogError::Unavailable);
+        }
+        let shards = (self.shards)();
+        if shards.is_empty() || !self.log.counts_chunk_references() {
+            // Otherwise it would look as if nothing were used.
+            return Err(kiseki_log::error::LogError::Unavailable);
+        }
+        let shards = crate::reclaim::all_caught_up(self.log.as_ref(), shards).await?;
+        let (mut of, mut deleted) = (HashMap::<_, Vec<_>>::new(), HashSet::new());
+        for (tenant, chunk_id, row) in self.rows(&shards).await? {
+            if row.tombstoned {
+                deleted.insert(chunk_id);
+            } else {
+                let there = candidate((tenant, chunk_id, row));
+                of.entry(chunk_id).or_default().extend(there);
+            }
+        }
+        Ok(LiveRows { of, deleted })
+    }
+
+    /// Whether this node's piece of a chunk that no row asks for may go: the chunk was deleted,
+    /// or other nodes have enough of it. Otherwise it can be the last that there is of an
+    /// upload that goes on.
+    pub async fn may_go(&self, rows: &LiveRows, chunk_id: ChunkId) -> bool {
+        if rows.deleted.contains(&chunk_id) {
+            return true;
+        }
+        let copies = self.under_replication_policy.target_copies;
+        let whole = crate::ec::EcStrategy::Replication { copies };
+        let form = self.strategy.unwrap_or(whole);
+        let nodes =
+            crate::placement::pick_placement(&chunk_id, &self.nodes, form.total_fragments());
+        let there = match form {
+            crate::ec::EcStrategy::Ec { .. } => self.peer_oracle.check(chunk_id, &nodes).await,
+            crate::ec::EcStrategy::Replication { .. } => {
+                self.peer_oracle.check_replicas(chunk_id, &nodes).await
+            }
+        };
+        there.into_iter().filter(|there| *there).count() >= form.min_fragments_for_read()
+    }
+
+    /// Stores what is missing of the chunk again where its rows say, and tells whether the
+    /// cluster still wants the piece that this node cannot read.
+    pub async fn store_again(&self, rows: &LiveRows, chunk_id: ChunkId) -> Wanted {
+        let Some(rows) = rows.of.get(&chunk_id) else {
+            return Wanted::NotAskedFor;
+        };
+        if rows.is_empty() {
+            return Wanted::Waits;
+        }
+        let pass = self.repair(rows.iter().cloned()).await;
+        if pass.healthy == pass.scanned {
+            Wanted::No
+        } else if pass.lost > 0 {
+            Wanted::Lost
+        } else if pass.repair_errors == 0 {
+            Wanted::Stored
+        } else {
+            Wanted::Waits
+        }
+    }
+
     async fn orphan_pass(&self, shards: &[ShardId], rows: &ChunkRows) -> OrphanScrubReport {
         // Orphan scrub: walk the local store against the live rows of
         // every shard. With no shard to read, every chunk would look
@@ -226,16 +348,7 @@ impl ScrubScheduler {
     async fn repair_pass(&self, rows: ChunkRows) -> UnderReplicationReport {
         // Under-replication scrub: ask the peer oracle about each row's
         // placement.
-        let live = rows
-            .into_iter()
-            .filter(|(_, _, e)| !e.tombstoned && !e.placement.is_empty());
-        let candidates = live.map(|(tenant, chunk_id, e)| ChunkPlacementWithLen {
-            tenant,
-            chunk_id,
-            placement: e.placement,
-            original_len: usize::try_from(e.original_len).unwrap_or(0),
-        });
-        self.repair(candidates).await
+        self.repair(rows.into_iter().filter_map(candidate)).await
     }
 
     /// Look for the missing pieces of each chunk and store them again, in the
@@ -419,7 +532,6 @@ impl ScrubScheduler {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Mutex;
 
     use async_trait::async_trait;
@@ -505,6 +617,9 @@ mod tests {
 
     #[async_trait]
     impl LogOps for FakeLog {
+        fn counts_chunk_references(&self) -> bool {
+            true
+        }
         async fn append_once(
             &self,
             req: kiseki_log::traits::AppendChunkAndDeltaRequest,
@@ -537,7 +652,25 @@ mod tests {
             &self,
             shard_id: ShardId,
         ) -> Result<kiseki_log::shard::ShardInfo, kiseki_log::error::LogError> {
-            Err(kiseki_log::error::LogError::ShardNotFound(shard_id))
+            if !self.by_shard.is_empty() && !self.by_shard.contains_key(&shard_id) {
+                return Err(kiseki_log::error::LogError::ShardNotFound(shard_id));
+            }
+            Ok(kiseki_log::shard::ShardInfo {
+                shard_id,
+                tenant_id: tenant(),
+                raft_members: vec![NodeId(1)],
+                voters: vec![NodeId(1)],
+                leader: None,
+                tip: SequenceNumber(0),
+                delta_count: 0,
+                byte_size: 0,
+                state: kiseki_log::shard::ShardState::Healthy,
+                config: kiseki_log::shard::ShardConfig::default(),
+                range_start: [0; 32],
+                range_end: [0xff; 32],
+                born: Vec::new(),
+                children: Vec::new(),
+            })
         }
         async fn set_maintenance(
             &self,
@@ -758,6 +891,150 @@ mod tests {
         let others = copies([true, false, false]);
         scheduler(&others).repair_soon(4, pause, 7).await.unwrap();
         assert_eq!(*others.looks.lock().unwrap(), 0);
+    }
+
+    fn row(refcount: u64, tombstoned: bool, placement: &[u64]) -> ClusterChunkStateEntry {
+        ClusterChunkStateEntry {
+            refcount,
+            placement: placement.to_vec(),
+            tombstoned,
+            created_ms: 0,
+            original_len: 64,
+            relocated: false,
+        }
+    }
+
+    /// Of a chunk with these pieces, all rows in one shard. The first repair fails.
+    fn with_rows(
+        rows: &[ClusterChunkStateEntry],
+        there: &[bool],
+        strategy: crate::ec::EcStrategy,
+    ) -> ScrubScheduler {
+        let copies = Arc::new(Copies {
+            there: Mutex::new(there.to_vec()),
+            looks: Mutex::new(1),
+            ..Default::default()
+        });
+        let rows = rows.iter().map(|row| (tenant(), cid(1), row.clone()));
+        let policy = UnderReplicationPolicy {
+            target_copies: u8::try_from(there.len()).unwrap(),
+            min_acks: 2,
+        };
+        ScrubScheduler::new(
+            Arc::new(FakeLog {
+                single: HashMap::new(),
+                iter: rows.collect(),
+                by_shard: HashMap::new(),
+            }),
+            Arc::new(FakeLocalChunks { chunk_ids: vec![] }),
+            Arc::clone(&copies) as Arc<dyn FragmentAvailabilityOracle>,
+            Arc::new(FakeDeleter::default()),
+            copies,
+            one_shard(),
+            OrphanScrubPolicy::default(),
+            policy,
+        )
+        .with_strategy(strategy)
+    }
+
+    /// ADR-050 D7: what the node cannot read is not needed, comes back, waits, or is lost.
+    #[tokio::test]
+    async fn a_piece_that_cannot_be_read_is_told_by_the_rows_of_its_chunk() {
+        const WHOLE: crate::ec::EcStrategy = crate::ec::EcStrategy::Replication { copies: 3 };
+        let ask = |scrub: ScrubScheduler| async move {
+            let rows = scrub.live_rows().await.unwrap();
+            let first = scrub.store_again(&rows, cid(1)).await;
+            [first, scrub.store_again(&rows, cid(1)).await]
+        };
+        let used = [row(1, false, &[1, 2, 3])];
+        let whole = |there: [bool; 3]| ask(with_rows(&used, &there, WHOLE));
+        assert_eq!(whole([true; 3]).await, [Wanted::No; 2]);
+        let (yes, no) = (true, false);
+        assert_eq!(whole([yes, yes, no]).await, [Wanted::Waits, Wanted::Stored]);
+        assert_eq!(whole([no; 3]).await, [Wanted::Lost; 2]);
+
+        // Whether it is deleted, or the upload is not over: that is not for this to tell.
+        for none in [&[][..], &[row(0, true, &[1, 2, 3])]] {
+            let told = ask(with_rows(none, &[yes; 3], WHOLE)).await;
+            assert_eq!(told, [Wanted::NotAskedFor; 2]);
+        }
+        // It is used, and nobody knows where it is.
+        let nowhere = ask(with_rows(&[row(1, false, &[])], &[yes; 3], WHOLE)).await;
+        assert_eq!(nowhere, [Wanted::Waits; 2]);
+
+        // Four of six are enough, three are not.
+        let ec = crate::ec::EcStrategy::Ec { data: 4, parity: 2 };
+        let used = [row(1, false, &[1, 2, 3, 4, 5, 6])];
+        let few = with_rows(&used, &[yes, yes, yes, no, no, no], ec);
+        assert_eq!(ask(few).await, [Wanted::Lost; 2]);
+        let enough = with_rows(&used, &[yes, yes, yes, yes, yes, no], ec);
+        assert_eq!(ask(enough).await, [Wanted::Waits, Wanted::Stored]);
+    }
+
+    /// ADR-050 D7: the part of an upload is acknowledged with as many pieces as it needs, and
+    /// nothing stores the others before the upload is complete.
+    #[tokio::test]
+    async fn the_last_pieces_of_an_upload_do_not_go() {
+        let (yes, no) = (true, false);
+        let ec = crate::ec::EcStrategy::Ec { data: 4, parity: 2 };
+        let whole = crate::ec::EcStrategy::Replication { copies: 3 };
+        let ask = |rows: &[ClusterChunkStateEntry], there: &[bool], form| {
+            let nodes = (1..=there.len() as u64).collect();
+            let scrub = with_rows(rows, there, form).with_nodes(nodes);
+            async move {
+                let rows = scrub.live_rows().await.unwrap();
+                scrub.may_go(&rows, cid(1)).await
+            }
+        };
+        assert!(ask(&[], &[yes, yes, yes, yes, no, no], ec).await);
+        assert!(!ask(&[], &[yes, yes, yes, no, no, no], ec).await);
+        assert!(ask(&[], &[no, no, yes], whole).await);
+        assert!(!ask(&[], &[no; 3], whole).await);
+        let deleted = [row(0, true, &[1, 2, 3])];
+        assert!(ask(&deleted, &[no; 3], whole).await);
+    }
+
+    /// Without all rows a chunk would look unused, and its last copy would be dropped.
+    #[tokio::test]
+    async fn without_every_shard_nothing_is_said_to_be_unused() {
+        let strategy = crate::ec::EcStrategy::Replication { copies: 3 };
+        let mut scrub = with_rows(&[], &[true; 3], strategy);
+        assert!(scrub.live_rows().await.is_ok());
+        let fence = Arc::new(kiseki_chunk::ReclaimFence::open_without_holds());
+        let store = kiseki_chunk::SyncBridge::new(kiseki_chunk::ChunkStore::new());
+        scrub.local = Arc::new(store.with_reclaim_fence(Arc::clone(&fence)));
+        fence.set_held(1);
+        assert!(scrub.live_rows().await.is_ok(), "a hold hides no shard");
+        fence.set_caught_up(false);
+        assert!(scrub.live_rows().await.is_err());
+        fence.set_caught_up(true);
+        // It is asked first: a new shard is there before the control plane is caught up with.
+        let behind = Arc::clone(&fence);
+        scrub.shards = Arc::new(move || {
+            assert!(behind.reclaim_allowed(kiseki_chunk::Cover::Nothing));
+            behind.set_caught_up(false);
+            vec![shard()]
+        });
+        assert!(scrub.live_rows().await.is_ok());
+        assert!(scrub.live_rows().await.is_err());
+        fence.set_caught_up(true);
+        scrub.shards = Arc::new(Vec::new);
+        assert!(scrub.live_rows().await.is_err());
+        // A log that has the shard, and does not count what is used.
+        let log = kiseki_log::MemShardStore::new();
+        let config = kiseki_log::shard::ShardConfig::default();
+        log.create_shard(shard(), tenant(), NodeId(1), config);
+        scrub.shards = one_shard();
+        scrub.log = Arc::new(log);
+        assert!(scrub.live_rows().await.is_err());
+        // One that cannot be caught up with.
+        scrub.shards = Arc::new(|| vec![shard(), ShardId(uuid::Uuid::from_u128(9))]);
+        scrub.log = Arc::new(FakeLog {
+            single: HashMap::new(),
+            iter: Vec::new(),
+            by_shard: HashMap::from([(shard(), Vec::new())]),
+        });
+        assert!(scrub.live_rows().await.is_err());
     }
 
     struct DeadPeerOracle;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -424,7 +424,7 @@
+         let changes = self.changes.load(Ordering::SeqCst);
+         if *synced != Some(changes) {
+             // Who chose this device before it was closed has a record now, or gave up.
+-            drop(self.store.write());
++            drop(self.store.read());
+             if let Err(e) = self.pool.sync_apart(device) {
+                 tracing::warn!(error = %e, "a device that is emptied does not sync");
+             }

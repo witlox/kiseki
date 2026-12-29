@@ -59,7 +59,7 @@ found when the theorem was stated are recorded in its §7.
 | ID | Invariant | Status |
 |---|---|---|
 | I-D1 | Chunks on a failed device are automatically repaired from EC parity or replicas. Repair is triggered immediately on device failure detection. | Confirmed |
-| I-D2 | Device state transitions (Healthy → Degraded → Evacuating → Failed → Removed) are recorded in the audit log with timestamp, reason, and admin identity (if manual). | Confirmed |
+| I-D2 | Device state transitions (between Healthy, Degraded, Evacuating and Failed, and from Evacuating to Removed, which is final) are recorded in the audit log with timestamp, reason, and admin identity (if manual). | Confirmed |
 | I-D3 | Automatic evacuation is triggered when a device reports SMART wear >90% (SSD) or >100 bad sectors (HDD). Evacuation is background, cancellable by admin. | Confirmed |
 | I-D4 | EC fragments are placed across distinct physical devices within a pool via deterministic hashing (CRUSH-like). No two fragments of the same chunk on the same device. | Confirmed |
 | I-D5 | `RemoveDevice` rejects if device state is not `Removed` (post-evacuation). Evacuation must complete before physical removal. | Confirmed |

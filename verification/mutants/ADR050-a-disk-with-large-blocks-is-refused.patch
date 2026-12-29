@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/raw.rs
++++ b/crates/kiseki-block/src/raw.rs
+@@ -89,7 +89,7 @@
+ /// Whether it is a member of one. Both places are whole 4 KiB from the start, and the later one
+ /// can be 8 KiB before the end: a whole block of a disk with larger ones is not there.
+ fn is_of_a_raid(file: &File, size_bytes: u64, align: usize) -> Result<bool, BlockError> {
+-    let mut block = AlignedBuf::new(4096, align);
++    let mut block = AlignedBuf::new(align, align);
+     for at in ends_of_a_raid(size_bytes).into_iter().flatten() {
+         file.read_exact_at(block.as_mut_slice(), at)?;
+         if block.as_slice().starts_with(&OF_A_RAID) {

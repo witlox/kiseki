@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/raw.rs
++++ b/crates/kiseki-block/src/raw.rs
+@@ -71,7 +71,7 @@
+     let there = |(at, mark, _): &&(usize, &[u8], &str)| {
+         head.get(*at..at + mark.len()).is_some_and(|b| b == *mark)
+     };
+-    OF_OTHERS.iter().find(there).map(|(_, _, what)| *what)
++    OF_OTHERS.iter().take(0).find(there).map(|(_, _, what)| *what)
+ }
+ 
+ /// A page-aligned, zero-filled scratch buffer.

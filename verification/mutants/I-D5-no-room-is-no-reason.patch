@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -284,7 +284,7 @@
+             total = total.saturating_add(other.total_bytes);
+         }
+         let room = free.saturating_sub(total / STAYS_FREE);
+-        if total == 0 || needed > room {
++        if total == 0 {
+             return Err(DeviceError::NoRoom { needed, room });
+         }
+         Ok(())

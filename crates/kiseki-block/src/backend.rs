@@ -20,6 +20,8 @@ pub struct DeviceUsage {
     pub used_bytes: u64,
     /// Total allocatable bytes on this device.
     pub total_bytes: u64,
+    /// Whether new data goes there.
+    pub takes_data: bool,
 }
 
 /// Abstraction over a storage device — raw block or file-backed.
@@ -88,6 +90,7 @@ pub trait DeviceBackend: Send + Sync {
             medium: self.characteristics().medium,
             used_bytes: used,
             total_bytes: total,
+            takes_data: true,
         }]
     }
 

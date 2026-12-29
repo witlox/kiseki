@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/metrics.rs
++++ b/crates/kiseki-server/src/metrics.rs
+@@ -1052,7 +1052,7 @@
+             tier.0 = tier.0.saturating_add(used);
+             tier.1 = tier.1.saturating_add(total);
+         }
+-        for gone in shown.difference(&now) {
++        for gone in shown.difference(&now).take(0) {
+             for what in ["total", "used", "free"] {
+                 let labels = ["data", gone, what];
+                 let _ = self.pool_device_capacity_bytes.remove_label_values(&labels);

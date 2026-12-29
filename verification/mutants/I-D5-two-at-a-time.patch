@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -259,7 +259,7 @@
+         self.may_become(device, PlaceState::Evacuating)?;
+         let emptied = |s: &Shown| s.place.state == PlaceState::Evacuating;
+         if let Some(other) = self.pool.all().find(emptied) {
+-            return Err(DeviceError::Busy(other.place.device_id));
++            let _ = other;
+         }
+         self.has_room_without(device)?;
+         self.write_down(device, PlaceState::Evacuating)?;

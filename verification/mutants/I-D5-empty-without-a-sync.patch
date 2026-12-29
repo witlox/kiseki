@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -385,7 +385,6 @@
+             return Ok(Step::Waiting(pass.left));
+         }
+         // Without this sync a power loss brings back records that name the device.
+-        self.flusher.flush()?;
+         let left = self.on_it(device)?;
+         if left != OnIt::default() {
+             return Ok(Step::Waiting(left));

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/shared_disk.rs
++++ b/crates/kiseki-server/src/shared_disk.rs
+@@ -221,7 +221,7 @@
+         };
+         match now {
+             None => was("it was not there when the node started: this is what it was before"),
+-            Some(now) if !same(&now) => {
++            Some(now) if !same(&now) && now.disks.is_empty() => {
+                 was("another disk is at its path than when the node opened it")
+             }
+             Some(now) => now,

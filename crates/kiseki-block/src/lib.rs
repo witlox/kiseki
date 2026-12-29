@@ -49,7 +49,7 @@ pub use error::{AllocError, BlockError};
 pub use extent::Extent;
 pub use file::{FileBackedDevice, MAX_EXTENT_PAYLOAD_BYTES};
 pub use journal::Journal;
-pub use pool::{DevicePool, Place};
+pub use pool::{DevicePool, Place, PlaceState, Shown};
 pub use probe::{DetectedMedium, DeviceCharacteristics, IoStrategy, StorageTier};
 pub use raw::RawBlockDevice;
 pub use superblock::Superblock;

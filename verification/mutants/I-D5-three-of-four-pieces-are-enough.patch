@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -298,7 +298,7 @@
+                 self.peer_oracle.check_replicas(chunk_id, &nodes).await
+             }
+         };
+-        there.into_iter().filter(|there| *there).count() >= form.min_fragments_for_read()
++        there.into_iter().filter(|there| *there).count() >= 1
+     }
+ 
+     /// Stores what is missing of the chunk again where its rows say, and tells whether the

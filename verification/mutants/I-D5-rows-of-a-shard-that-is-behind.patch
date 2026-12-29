@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -267,7 +267,6 @@
+             // Otherwise it would look as if nothing were used.
+             return Err(kiseki_log::error::LogError::Unavailable);
+         }
+-        let shards = crate::reclaim::all_caught_up(self.log.as_ref(), shards).await?;
+         let (mut of, mut deleted) = (HashMap::<_, Vec<_>>::new(), HashSet::new());
+         for (tenant, chunk_id, row) in self.rows(&shards).await? {
+             if row.tombstoned {

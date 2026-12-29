@@ -1819,6 +1819,7 @@ pub async fn run_main(
     let mut comp_flusher_for_fsync: Option<kiseki_composition::persistent::FjallFlusher> = None;
     let mut chunk_device: Option<std::sync::Arc<dyn kiseki_block::DeviceBackend>> = None;
     let mut lacks_a_device = false;
+    let mut evacuator = None;
     let mut chunk_flusher_for_fsync: Option<kiseki_chunk::ChunkFlusher> = None;
 
     // GH #39 wiring: the `io_uring` Cargo feature on `kiseki-block`
@@ -1873,7 +1874,7 @@ pub async fn run_main(
         // `KISEKI_CHUNK_DEVICE_BYTES` (default 4 GiB). The hard-coded
         // 4 GiB file was GH #115 — it capped every node at 4 GiB and
         // silently ignored the provisioned NVMe.
-        let devices = if cfg.raw_devices.is_empty() {
+        let (paths, devices) = if cfg.raw_devices.is_empty() {
             let dev_path = dir.join("chunks").join("data.dev");
             let size = std::env::var("KISEKI_CHUNK_DEVICE_BYTES")
                 .ok()
@@ -1886,10 +1887,15 @@ pub async fn run_main(
             );
             let device = kiseki_block::open_or_init_device(&dev_path, size)
                 .map_err(|e| format!("chunk device backend init: {e}"))?;
-            vec![Ok(device)]
+            (vec![dev_path], vec![Ok(device)])
         } else {
-            open_raw_devices(&cfg.raw_devices)
+            let paths = cfg.raw_devices.iter().map(std::path::PathBuf::from);
+            (paths.collect(), open_raw_devices(&cfg.raw_devices))
         };
+        let opened = devices.iter().zip(paths);
+        let paths_of_devices = opened
+            .filter_map(|(device, path)| Some((device.as_ref().ok()?.device_id(), path)))
+            .collect();
         let store = kiseki_chunk::PersistentChunkStore::from_devices(devices, &meta_path)
             .map_err(|e| format!("persistent chunk store: {e}"))?;
         tracing::info!(
@@ -1937,11 +1943,11 @@ pub async fn run_main(
             interval = ?chunk_flush_interval(),
             "chunk store: persistent (raw block, group commit)",
         );
-        Arc::new(
-            kiseki_chunk::SyncBridge::new(store)
-                .with_reclaim_fence(Arc::clone(&reclaim_fence))
-                .with_dying(Arc::clone(&dying_chunks)),
-        )
+        let store = kiseki_chunk::SyncBridge::new(store)
+            .with_reclaim_fence(Arc::clone(&reclaim_fence))
+            .with_dying(Arc::clone(&dying_chunks));
+        evacuator = Some((store.evacuator(), paths_of_devices, dir.clone()));
+        Arc::new(store)
     } else {
         tracing::info!("chunk store: in-memory (no persistence)");
         Arc::new(
@@ -2014,7 +2020,6 @@ pub async fn run_main(
         let g_logical = metrics.storage_logical_bytes.clone();
         let g_physical = metrics.storage_physical_bytes.clone();
         let g_count = metrics.storage_chunk_count.clone();
-        let g_dev = metrics.pool_device_capacity_bytes.clone();
         let g_meta = metrics.storage_meta_bytes.clone();
         let g_small = metrics.storage_small_bytes.clone();
         // ADR-030 2026-05-31 amendment §"admin-driven metadata device
@@ -2024,20 +2029,6 @@ pub async fn run_main(
         let meta_data_dir = cfg.data_dir.clone();
         let meta_soft_pct = cfg.meta_soft_limit_pct;
         let meta_hard_pct = cfg.meta_hard_limit_pct;
-        let g_tier = [
-            (
-                metrics.storage_tier_fast_used.clone(),
-                metrics.storage_tier_fast_total.clone(),
-            ),
-            (
-                metrics.storage_tier_bulk_used.clone(),
-                metrics.storage_tier_bulk_total.clone(),
-            ),
-            (
-                metrics.storage_tier_cold_used.clone(),
-                metrics.storage_tier_cold_total.clone(),
-            ),
-        ];
         // System-disk tier dirs (ADR-030 last-resort tier guardrail).
         let meta_dir = cfg.data_dir.as_ref().map(|d| d.join("metadata"));
         let small_dir = cfg.data_dir.as_ref().map(|d| d.join("small"));
@@ -2049,6 +2040,7 @@ pub async fn run_main(
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval_s));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut shown = std::collections::BTreeSet::new();
             loop {
                 tick.tick().await;
                 let s = stats_store.storage_stats().await;
@@ -2065,34 +2057,7 @@ pub async fn run_main(
                     g_small.set(to_i64(dir_size_recursive(sd)));
                 }
                 if let Some(dev) = &stats_device {
-                    // Aggregate per-device usage by cost/performance tier
-                    // (ADR-024) for the cluster-wide per-class view.
-                    let mut tier_used = [0u64; 3];
-                    let mut tier_total = [0u64; 3];
-                    for d in dev.device_breakdown() {
-                        let id = uuid::Uuid::from_bytes(d.device_id).to_string();
-                        let free = d.total_bytes.saturating_sub(d.used_bytes);
-                        g_dev
-                            .with_label_values(&["data", &id, "total"])
-                            .set(to_i64(d.total_bytes));
-                        g_dev
-                            .with_label_values(&["data", &id, "used"])
-                            .set(to_i64(d.used_bytes));
-                        g_dev
-                            .with_label_values(&["data", &id, "free"])
-                            .set(to_i64(free));
-                        let t = match kiseki_block::StorageTier::of(d.medium) {
-                            kiseki_block::StorageTier::Fast => 0,
-                            kiseki_block::StorageTier::Bulk => 1,
-                            kiseki_block::StorageTier::Cold => 2,
-                        };
-                        tier_used[t] = tier_used[t].saturating_add(d.used_bytes);
-                        tier_total[t] = tier_total[t].saturating_add(d.total_bytes);
-                    }
-                    for (i, (gu, gt)) in g_tier.iter().enumerate() {
-                        gu.set(to_i64(tier_used[i]));
-                        gt.set(to_i64(tier_total[i]));
-                    }
+                    metrics_for_meta.show_devices(&dev.device_breakdown(), &mut shown);
                 }
                 // ADR-030 2026-05-31 amendment — refresh the
                 // metadata-role device's capacity snapshot in the same
@@ -2491,7 +2456,7 @@ pub async fn run_main(
         kiseki_chunk_cluster::ClusterCfg::new(bootstrap_tenant_for_cluster, "default")
             .with_min_acks(durability.min_acks)
             .with_ec_strategy(durability.strategy)
-            .with_cluster_nodes(cluster_nodes_for_cfg)
+            .with_cluster_nodes(cluster_nodes_for_cfg.clone())
             .with_self_node_id(cfg.node_id);
     // Phase 16d step 4: clone the peer list before it's moved into
     // ClusteredChunkStore so the scrub-scheduler adapters can build
@@ -2554,57 +2519,54 @@ pub async fn run_main(
     let chunk_store: Arc<dyn kiseki_chunk::AsyncChunkOps> =
         Arc::clone(&clustered_chunk_store) as Arc<dyn kiseki_chunk::AsyncChunkOps>;
 
-    // Phase 16d step 4: spawn the periodic scrub scheduler when
-    // running on a real cluster (>=1 peer; in single-node mode
-    // there are no fragments to scrub against and no peers to
-    // probe / repair from). Cadence is currently a fixed 10
-    // minutes per shard — operators can revisit once the
-    // scheduler ships per-shard metrics.
+    // Also a node without peers has one: it says what is still in use (ADR-050 D7). Only
+    // with peers it looks at all chunks from time to time (Phase 16d step 4).
+    let scrub_log = Arc::clone(&log_store) as Arc<dyn kiseki_log::traits::LogOps>;
+    // Every shard this node hosts (all of them under D28g stage
+    // 1). Before 2026-12-19 the scrub read shard 1 only.
+    let scrub_shards: kiseki_chunk_cluster::ShardSource = match raft_shard_store_for_admin.as_ref()
+    {
+        Some(store) => {
+            let store = Arc::clone(store);
+            Arc::new(move || store.shard_ids())
+        }
+        None => Arc::new(Vec::new),
+    };
+    let scrub_local = Arc::clone(&local_chunk_store);
+    let scrub_oracle: Arc<dyn kiseki_chunk_cluster::FragmentAvailabilityOracle> = Arc::new(
+        kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub)
+            .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),
+    );
+    let scrub_deleter: Arc<dyn kiseki_chunk_cluster::OrphanDeleter> = Arc::new(
+        kiseki_chunk_cluster::LocalChunkDeleter::new(Arc::clone(&local_chunk_store)),
+    );
+    let scrub_repairer: Arc<dyn kiseki_chunk_cluster::Repairer> =
+        Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&peers_and_self));
+    let scrub_scheduler = Arc::new(
+        kiseki_chunk_cluster::ScrubScheduler::new(
+            scrub_log,
+            scrub_local,
+            scrub_oracle,
+            scrub_deleter,
+            scrub_repairer,
+            scrub_shards,
+            kiseki_chunk_cluster::OrphanScrubPolicy::default(),
+            kiseki_chunk_cluster::UnderReplicationPolicy {
+                target_copies: durability.copies,
+                min_acks: durability.min_acks,
+            },
+        )
+        // Phase 16e step 3: thread the EC strategy so the scrub
+        // dispatches via repair_ec on EC clusters (≥6 nodes per
+        // the defaults table). Replication-N stays on the legacy
+        // repair() path via the trait default.
+        .with_strategy(durability.strategy)
+        .with_nodes(cluster_nodes_for_cfg),
+    );
     let scrub_scheduler_handle: Option<Arc<kiseki_chunk_cluster::ScrubScheduler>> =
         if fabric_peers_for_scrub.is_empty() {
             None
         } else {
-            let scrub_log = Arc::clone(&log_store) as Arc<dyn kiseki_log::traits::LogOps>;
-            // Every shard this node hosts (all of them under D28g stage
-            // 1). Before 2026-12-19 the scrub read shard 1 only.
-            let scrub_shards: kiseki_chunk_cluster::ShardSource =
-                match raft_shard_store_for_admin.as_ref() {
-                    Some(store) => {
-                        let store = Arc::clone(store);
-                        Arc::new(move || store.shard_ids())
-                    }
-                    None => Arc::new(Vec::new),
-                };
-            let scrub_local = Arc::clone(&local_chunk_store);
-            let scrub_oracle: Arc<dyn kiseki_chunk_cluster::FragmentAvailabilityOracle> = Arc::new(
-                kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub)
-                    .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),
-            );
-            let scrub_deleter: Arc<dyn kiseki_chunk_cluster::OrphanDeleter> = Arc::new(
-                kiseki_chunk_cluster::LocalChunkDeleter::new(Arc::clone(&local_chunk_store)),
-            );
-            let scrub_repairer: Arc<dyn kiseki_chunk_cluster::Repairer> =
-                Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&peers_and_self));
-            let scheduler = Arc::new(
-                kiseki_chunk_cluster::ScrubScheduler::new(
-                    scrub_log,
-                    scrub_local,
-                    scrub_oracle,
-                    scrub_deleter,
-                    scrub_repairer,
-                    scrub_shards,
-                    kiseki_chunk_cluster::OrphanScrubPolicy::default(),
-                    kiseki_chunk_cluster::UnderReplicationPolicy {
-                        target_copies: durability.copies,
-                        min_acks: durability.min_acks,
-                    },
-                )
-                // Phase 16e step 3: thread the EC strategy so the scrub
-                // dispatches via repair_ec on EC clusters (≥6 nodes per
-                // the defaults table). Replication-N stays on the legacy
-                // repair() path via the trait default.
-                .with_strategy(durability.strategy),
-            );
             // Phase 16e step 4: build a shutdown channel + spawn the
             // scheduler with it. On Ctrl-C the data-path serve loop
             // exits via serve_with_shutdown; we send true on the
@@ -2616,7 +2578,7 @@ pub async fn run_main(
             // grows a unified shutdown registry this sender goes in
             // there.
             let (scrub_shutdown_tx, scrub_shutdown_rx) = tokio::sync::watch::channel(false);
-            let scrub_handle = Arc::clone(&scheduler)
+            let scrub_handle = Arc::clone(&scrub_scheduler)
                 .start_periodic(std::time::Duration::from_secs(600), scrub_shutdown_rx);
             // Detach: the channel sender + JoinHandle stay alive for
             // the process lifetime. Wiring a unified shutdown signal
@@ -2625,7 +2587,7 @@ pub async fn run_main(
             std::mem::drop((scrub_shutdown_tx, scrub_handle));
             if lacks_a_device {
                 let pause = std::time::Duration::from_secs(10);
-                drop(Arc::clone(&scheduler).repair_soon(cfg.node_id, pause, 30));
+                drop(Arc::clone(&scrub_scheduler).repair_soon(cfg.node_id, pause, 30));
             }
             tracing::info!(
                 "scrub scheduler: spawned (orphan + under-replication, 10-min cadence, drain-on-shutdown)",
@@ -2633,7 +2595,7 @@ pub async fn run_main(
             // ADR-025 W4: also hand the scheduler to
             // `StorageAdminGrpc::with_scrub` so the admin RPC can
             // call `trigger_now()` and `repair_one_chunk()`.
-            Some(scheduler)
+            Some(Arc::clone(&scrub_scheduler))
         };
 
     // Raw device discovery (KISEKI_RAW_DEVICES) is no longer a
@@ -4464,10 +4426,7 @@ pub async fn run_main(
     // ADR-025 W4 deps. Same `Arc<MaintenanceMode>` is wired into
     // both the storage admin handler (flips the flag) and the
     // ClusterChunkServer (consults it on every PutFragment).
-    // EvacuationRegistry is admin-only today; W5's EvacuateDevice
-    // will be the producer.
     let maintenance_mode = Arc::new(kiseki_chunk_cluster::maintenance::MaintenanceMode::new());
-    let evacuation_registry = Arc::new(kiseki_chunk::evacuation::EvacuationRegistry::new());
     // ADR-025 W5 deps: pool overrides (thresholds + rebalance
     // tracker) and the log-store handle for SplitShard/MergeShards.
     let pool_mutations = crate::pool_overrides::PoolMutationDeps::new();
@@ -4477,6 +4436,21 @@ pub async fn run_main(
     // producers land. Today the channels exist + the admin RPCs
     // can subscribe; events arrive once producers wire up.
     let event_streams = crate::event_streams::EventStreams::new();
+    let devices = evacuator.map(|(evacuator, paths, data_dir)| {
+        let around = crate::devices::Around {
+            node: cfg.node_id,
+            paths,
+            data_dir,
+            chunks: Arc::clone(&local_chunk_store),
+            audit: Arc::clone(&audit_for_ui),
+            tuning: tuning_store.clone(),
+            scrub: Arc::clone(&scrub_scheduler),
+            orphan_after: kiseki_chunk_cluster::DEFAULT_ORPHAN_TTL,
+        };
+        let devices = crate::devices::Devices::new(evacuator, around);
+        tokio::spawn(Arc::clone(&devices).run());
+        devices
+    });
     let mut storage_admin_handler = crate::storage_admin::StorageAdminGrpc::from_runtime()
         .with_chunk_store(Arc::clone(&local_chunk_store))
         .with_cluster(cluster_member_ids, cfg.node_id)
@@ -4492,9 +4466,8 @@ pub async fn run_main(
         .with_operation_records(crate::operation_records::OperationRecords::new(Arc::clone(
             &audit_group,
         )))
-        .with_tuning_store(tuning_store)
+        .with_tuning_store(tuning_store.clone())
         .with_maintenance(Arc::clone(&maintenance_mode))
-        .with_evacuations(Arc::clone(&evacuation_registry))
         .with_pool_mutations(pool_mutations)
         .with_log_store(log_for_admin)
         .with_event_streams(event_streams)
@@ -4533,6 +4506,9 @@ pub async fn run_main(
     }
     if let Some(ref s) = scrub_scheduler_handle {
         storage_admin_handler = storage_admin_handler.with_scrub(Arc::clone(s));
+    }
+    if let Some(devices) = devices {
+        storage_admin_handler = storage_admin_handler.with_devices(devices);
     }
     let storage_admin_svc =
         kiseki_proto::v1::storage_admin_service_server::StorageAdminServiceServer::new(

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -284,9 +284,6 @@
+     /// or other nodes have enough of it. Otherwise it can be the last that there is of an
+     /// upload that goes on.
+     pub async fn may_go(&self, rows: &LiveRows, chunk_id: ChunkId) -> bool {
+-        if rows.deleted.contains(&chunk_id) {
+-            return true;
+-        }
+         let copies = self.under_replication_policy.target_copies;
+         let whole = crate::ec::EcStrategy::Replication { copies };
+         let form = self.strategy.unwrap_or(whole);

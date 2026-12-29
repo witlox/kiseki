@@ -20,6 +20,9 @@ read each transition in the code. Where the layers disagree:
    `storage_admin::DeviceStatus` (Online/Draining/Offline/Decommissioned),
    is used only by tests. **Analyst:** which chain is meant; the data model
    follows the kernel until decided.
+   *Decided 2026-12-29 (G56, analyst default):* the kernel's. `I-D2` names the
+   states and the one way to Removed. ADR-050 rev 3 stores Healthy,
+   Evacuating and Removed; Degraded and Failed have no producer.
 3. **NodeState.** ADR-035 allows Failed → Degraded on recovery; the
    kernel rejects it. `cancel_drain` returns a non-draining Degraded or
    Failed node to Active.

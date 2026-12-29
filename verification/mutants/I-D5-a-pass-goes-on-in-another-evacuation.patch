@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -430,7 +430,7 @@
+             }
+             *synced = Some(changes);
+         }
+-        if pass.begun != Some(changes) {
++        if pass.begun.is_none() {
+             *pass = Pass {
+                 begun: Some(changes),
+                 ..Pass::default()

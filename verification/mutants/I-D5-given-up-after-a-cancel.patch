@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -312,7 +312,7 @@
+     pub fn finish(&self, emptied: &Emptied) -> Result<(), DeviceError> {
+         let _changing = self.changing.lock().lock_or_die("evacuate.changing");
+         let device = &emptied.device;
+-        if emptied.changes != self.changes.load(Ordering::SeqCst) {
++        if emptied.changes > self.changes.load(Ordering::SeqCst) {
+             return Err(DeviceError::Order {
+                 from: self.state(device)?,
+                 to: PlaceState::Removed,

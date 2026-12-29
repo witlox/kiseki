@@ -10,12 +10,12 @@ Feature: Storage administration API (ADR-025)
 
   # === Pool management ===
 
-  @library
-  Scenario: Add devices to pool
-    Given pool "warm-ssd" exists with no devices
-    When the admin adds devices ["/dev/sda", "/dev/sdb", "/dev/sdc"]
-    Then the pool capacity equals the sum of device sizes
-    And the pool health is "Healthy"
+  # Removed 2026-12-29: their steps changed a list of labels in the test itself, and no server
+  # was asked. A disk is added by configuration and a restart (ADR-050 rev 3), and
+  # DrainNode drains a node (ADR-035), not its disks one by one. The others are
+  # "A disk is emptied and taken out of a node that works on" and "A dead disk is given up when
+  # its chunks are stored again" (chunk-storage.feature), on running servers, and the tests in
+  # kiseki-server/src/devices/tests.rs, a cancelled evacuation included.
 
   # @unit scenarios moved to crate-level unit tests:
   # "Change pool durability" → kiseki-control/src/storage_admin.rs::change_pool_durability_rejects_with_data
@@ -130,18 +130,6 @@ Feature: Storage administration API (ADR-025)
   # @unit scenario → kiseki-control/src/storage_admin.rs::inline_threshold_prospective
 
   # C7: RemoveDevice requires evacuation
-  @library
-  Scenario: RemoveDevice blocked if device has data
-    Given device "dev-1" has chunks stored
-    When the admin calls RemoveDevice for "dev-1"
-    Then the operation fails with DEVICE_NOT_EVACUATED
-
-  @library
-  Scenario: RemoveDevice succeeds after evacuation
-    Given device "dev-1" was evacuated (state = Removed)
-    When the admin calls RemoveDevice for "dev-1"
-    Then the device is removed from the pool
-
   # C8: Pool modifications audited to affected tenants
   # @unit scenario "Pool durability change audited" → kiseki-control/src/storage_admin.rs::pool_durability_change_audited_to_tenant
 
@@ -193,14 +181,6 @@ Feature: Storage administration API (ADR-025)
   # @unit scenario "Pool stats are aggregate" → kiseki-control/src/storage_admin.rs::pool_status_has_only_aggregate_fields
 
   # M4: DrainNode
-  @library
-  Scenario: Drain all devices on a node
-    Given node "node-3" has 4 devices in pool "fast-nvme"
-    When the admin calls DrainNode for "node-3"
-    Then all 4 devices are evacuated in parallel
-    And progress is reported per device
-    And when complete, all devices are in state "Removed"
-
   # M5: Rebalance respects capacity thresholds
   @library
   Scenario: Rebalance does not push destination pool to ReadOnly

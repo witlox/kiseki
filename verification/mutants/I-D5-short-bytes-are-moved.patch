@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -528,7 +528,7 @@
+ 
+     fn bytes(&self, at: &Extent, length: u64) -> Option<Vec<u8>> {
+         let bytes = self.pool.read(at).ok()?;
+-        (bytes.len() as u64 == length).then_some(bytes)
++        (bytes.len() as u64 <= length).then_some(bytes)
+     }
+ 
+     /// The new places of the bytes. `None`: they cannot be read, or are not those of the

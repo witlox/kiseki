@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -487,7 +487,7 @@
+         // A sync of somebody else may have been told about a failed write of ours.
+         let synced = self.pool.sync();
+         let synced = synced.map_err(|e| ChunkError::Io(e.to_string()));
+-        if synced.is_err() || self.pool.failed_syncs() != failed {
++        if synced.is_err() && self.pool.failed_syncs() != failed {
+             given_up(&copies);
+             let why = "a device failed while the copies were synced";
+             return Err(synced.err().unwrap_or_else(|| ChunkError::Io(why.into())));

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-chunk/src/persistent_store/evacuate.rs
++++ b/crates/kiseki-chunk/src/persistent_store/evacuate.rs
+@@ -413,7 +413,8 @@
+     /// change of a state was the last one before it.
+     fn go_on(&self, device: &DeviceId, pass: &mut Pass) -> Result<u64, DeviceError> {
+         // A device that takes data again while it is set apart would be synced by nobody.
+-        let mut synced = self.changing.lock().lock_or_die("evacuate.changing");
++        let mut unlocked = None;
++        let synced = &mut unlocked;
+         let state = self.state(device)?;
+         if state != PlaceState::Evacuating {
+             return Err(DeviceError::Order {

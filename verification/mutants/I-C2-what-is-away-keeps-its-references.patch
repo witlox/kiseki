@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1245,7 +1245,7 @@
+         };
+         let _changing = self.one_at_a_time(chunk_id);
+         let count = match self.change_record_held(chunk_id, one_less)? {
+-            None => self.change_away_held(chunk_id, one_less)?,
++            None => None,
+             served => served,
+         };
+         count.ok_or(ChunkError::NotFound(*chunk_id))

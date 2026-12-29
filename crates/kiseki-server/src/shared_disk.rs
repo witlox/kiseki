@@ -4,9 +4,9 @@
 //! starts all the same, but says so for as long as it lasts: at every start, in
 //! `kiseki-admin status`, on the admin page and in the gauge `kiseki_node_shared_disk`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use kiseki_common::FjallStoreTier;
@@ -61,6 +61,123 @@ impl Kernel {
         disks
     }
 
+    /// The disks below what a data device is given as: a block device, or a file.
+    fn disks_below(&self, path: &Path) -> BTreeSet<String> {
+        let mut disks = BTreeSet::new();
+        match fs::metadata(path) {
+            Ok(there) if there.file_type().is_block_device() => {
+                let at = self.block(&numbers(there.rdev()));
+                disks_of(&at, &mut disks);
+            }
+            _ => disks = self.disks_behind(path),
+        }
+        disks
+    }
+
+    /// What the maker or the machine calls the disk.
+    fn serial(&self, disk: &str) -> Option<String> {
+        let at = self.sys.join("class/block").join(disk);
+        let told = ["device/serial", "serial", "wwid", "device/wwid"];
+        let mut told = told.iter().map(|name| fs::read_to_string(at.join(name)));
+        told.find_map(|serial| {
+            let serial = serial.ok()?.trim().to_owned();
+            (!serial.is_empty()).then_some(serial)
+        })
+    }
+
+    /// Other disks with the serial number of one of `disks`: an `NVMe` drive can show itself as
+    /// several.
+    fn others_of_the_same_drive(&self, disks: &BTreeSet<String>) -> BTreeSet<String> {
+        let serials: BTreeSet<_> = disks.iter().filter_map(|disk| self.serial(disk)).collect();
+        let all = fs::read_dir(self.sys.join("class/block"));
+        let all = all.into_iter().flatten().flatten();
+        // Another path to a disk, which nobody can open, is hidden.
+        let hidden = |at: &Path| {
+            let says = fs::read_to_string(at.join("hidden"));
+            says.is_ok_and(|says| says.trim() == "1")
+        };
+        let whole = all.filter(|at| !at.path().join("partition").exists() && !hidden(&at.path()));
+        let names = whole.map(|at| at.file_name().to_string_lossy().into_owned());
+        let others = names.filter(|name| !disks.contains(name));
+        let same = |name: &String| self.serial(name).is_some_and(|s| serials.contains(&s));
+        others.filter(same).collect()
+    }
+
+    /// The directories that have a filesystem on one of `disks`.
+    fn mounted_on(&self, disks: &BTreeSet<String>) -> Vec<String> {
+        let mounts = fs::read_to_string(&self.mounts).unwrap_or_default();
+        // "<id> <parent> <major:minor> <root> <mount point> …"
+        let places = mounts.lines().filter_map(|line| {
+            let mut fields = line.split(' ');
+            Some((fields.nth(2)?, fields.nth(1)?))
+        });
+        let mut known = BTreeMap::<&str, bool>::new();
+        let mut here = |number| {
+            *known.entry(number).or_insert_with(|| {
+                let mut below = BTreeSet::new();
+                disks_of(&self.block(number), &mut below);
+                if below.is_empty() {
+                    if let Some(source) = self.source_of(number) {
+                        disks_of(&self.block(&source), &mut below);
+                    }
+                }
+                !below.is_disjoint(disks)
+            })
+        };
+        let places: BTreeSet<_> = places.filter(|(number, _)| here(number)).collect();
+        places.iter().map(|(_, at)| (*at).to_owned()).collect()
+    }
+
+    fn hardware(&self, path: &Path, others: &[(String, PathBuf)]) -> Hardware {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let disks = self.disks_below(&resolved);
+        let is_file = fs::metadata(&resolved).is_ok_and(|there| there.is_file());
+        let others = others.iter();
+        let others = others.map(|(what, path)| (what.clone(), self.disks_below(path)));
+        let beside = self.beside(&resolved, is_file, &disks, others.collect());
+        let serials = disks.iter().filter_map(|disk| self.serial(disk));
+        Hardware {
+            serial: serials.collect::<Vec<_>>().join(", "),
+            disks: disks.into_iter().collect(),
+            resolved,
+            beside,
+        }
+    }
+
+    /// What else is on `disks`, which are those below the device at `resolved`.
+    fn beside(
+        &self,
+        resolved: &Path,
+        is_file: bool,
+        disks: &BTreeSet<String>,
+        others: Vec<(String, BTreeSet<String>)>,
+    ) -> Vec<String> {
+        let name = resolved.file_name().map(|name| name.to_string_lossy());
+        let mut beside = Vec::new();
+        if is_file {
+            beside.push("the filesystem that the device is a file of".to_owned());
+        } else if !disks.iter().map(String::as_str).eq(name.as_deref()) {
+            beside.push("other parts of the disk, or of the volume".to_owned());
+        }
+        let no_disk = |disk: &&String| {
+            let at = self.sys.join("class/block").join(disk).join("device");
+            !at.exists()
+        };
+        for disk in disks.iter().filter(no_disk) {
+            beside.push(format!("{disk} is no disk of the machine"));
+        }
+        for at in self.mounted_on(disks) {
+            beside.push(format!("the filesystem at {at}"));
+        }
+        for other in self.others_of_the_same_drive(disks) {
+            beside.push(format!("{other}, which is on the same drive"));
+        }
+        let others = others.into_iter();
+        let others = others.filter(|(_, below)| !below.is_disjoint(disks));
+        beside.extend(others.map(|(what, _)| what));
+        beside
+    }
+
     fn block(&self, number: &str) -> PathBuf {
         self.sys.join("dev/block").join(number)
     }
@@ -89,6 +206,54 @@ impl Kernel {
         let stores = stores.iter().filter(|(_, path)| on_it(path));
         stores.map(|(store, _)| *store).collect()
     }
+}
+
+/// What a data device is, for who stands before the machine.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Hardware {
+    /// What its path leads to.
+    pub resolved: PathBuf,
+    /// As the kernel names them.
+    pub disks: Vec<String>,
+    /// Of the disks, if the kernel knows it.
+    pub serial: String,
+    /// What else is on them. Only if this is empty, and there is a disk, may it be pulled.
+    #[serde(skip)]
+    pub beside: Vec<String>,
+}
+
+impl Hardware {
+    /// The device is a whole disk, and nothing else that is known is on it.
+    #[must_use]
+    pub fn can_be_pulled(&self) -> bool {
+        self.disks.len() == 1 && self.beside.is_empty()
+    }
+
+    /// What is told now of a device that was `self` when the node opened it, or in an earlier
+    /// run of the node. `now` is what is at its path, if the node has it open.
+    #[must_use]
+    pub fn as_of(&self, now: Option<Self>) -> Self {
+        let was = |why: &str| Self {
+            beside: vec![why.to_owned()],
+            ..self.clone()
+        };
+        let same = |now: &Self| {
+            (&now.resolved, &now.disks, &now.serial) == (&self.resolved, &self.disks, &self.serial)
+        };
+        match now {
+            None => was("it was not there when the node started: this is what it was before"),
+            Some(now) if !same(&now) => {
+                was("another disk is at its path than when the node opened it")
+            }
+            Some(now) => now,
+        }
+    }
+}
+
+/// What is known of the data device at `path`. `others` are what else is used, and where.
+#[must_use]
+pub fn hardware(path: &Path, others: &[(String, PathBuf)]) -> Hardware {
+    Kernel::here().hardware(path, others)
 }
 
 /// The disks below the block device that the kernel shows at `at`.
@@ -251,6 +416,95 @@ mod tests {
         assert_eq!(made.disks("8:0"), ["sda"]);
         assert_eq!(made.disks("253:1"), ["nvme0n1", "sda"]);
         assert_eq!(made.disks("0:40"), [""; 0]);
+    }
+
+    /// What an operator is told before a disk is pulled (ADR-050 D8).
+    #[test]
+    fn a_disk_is_to_be_pulled_only_if_nothing_else_is_on_it() {
+        let made = Made::new();
+        made.device("259:0", "nvme0n1", false, &[]);
+        made.device("259:1", "nvme0n1/nvme0n1p1", true, &[]);
+        made.device("259:3", "nvme1n1", false, &[]);
+        made.device("259:4", "nvme2n1", false, &[]);
+        let known = |disk: &str| {
+            made.kernel
+                .sys
+                .join("class/block")
+                .join(disk)
+                .join("device")
+        };
+        for disk in ["nvme0n1", "nvme1n1", "nvme2n1"] {
+            fs::create_dir_all(known(disk)).unwrap();
+        }
+        let serial = known("nvme1n1");
+        fs::write(serial.join("serial"), "S5G  \n").unwrap();
+        let mount = "30 1 259:1 / /boot rw - ext4 /dev/nvme0n1p1 rw\n";
+        fs::write(&made.kernel.mounts, mount).unwrap();
+        let on = |disks: &[&str]| -> BTreeSet<String> {
+            disks.iter().map(|d| (*d).to_owned()).collect()
+        };
+
+        assert_eq!(made.kernel.serial("nvme1n1").as_deref(), Some("S5G"));
+        assert_eq!(made.kernel.serial("nvme0n1"), None);
+
+        let journal = || vec![("the journal".to_owned(), on(&["nvme2n1"]))];
+        let beside = |path: &str, disks: &[&str]| {
+            let path = Path::new(path);
+            made.kernel.beside(path, false, &on(disks), journal())
+        };
+        assert_eq!(beside("/dev/nvme1n1", &["nvme1n1"]), [""; 0]);
+        let mounted = beside("/dev/nvme0n1", &["nvme0n1"]);
+        assert_eq!(mounted, ["the filesystem at /boot"]);
+        let used = beside("/dev/nvme2n1", &["nvme2n1"]);
+        assert_eq!(used, ["the journal"]);
+        let file = beside("/dev/loop0", &["loop0"]);
+        assert_eq!(file, ["loop0 is no disk of the machine"]);
+        for (part, disk) in [("nvme1n1p1", "nvme1n1"), ("dm-0", "nvme1n1")] {
+            let others = beside(&format!("/dev/{part}"), &[disk]);
+            assert_eq!(others, ["other parts of the disk, or of the volume"]);
+        }
+
+        // One drive that shows itself as two disks, and once more as a second way to one.
+        for (disk, hidden) in [("nvme1n2", "0"), ("nvme1c0n1", "1")] {
+            fs::create_dir_all(known(disk)).unwrap();
+            fs::write(known(disk).join("serial"), "S5G").unwrap();
+            fs::write(known(disk).with_file_name("hidden"), hidden).unwrap();
+        }
+        let namespaces = beside("/dev/nvme1n1", &["nvme1n1"]);
+        assert_eq!(namespaces, ["nvme1n2, which is on the same drive"]);
+
+        // What is a file, or not there, is no disk to pull.
+        let file = made.dir.path().join("data.dev");
+        fs::write(&file, "").unwrap();
+        let of_file = made.kernel.hardware(&file, &[]);
+        assert!(!of_file.beside.is_empty() && !of_file.can_be_pulled());
+        let nowhere = made.dir.path().join("nvme9n1");
+        assert!(!made.kernel.hardware(&nowhere, &[]).can_be_pulled());
+        let whole = Hardware {
+            resolved: "/dev/nvme1n1".into(),
+            disks: vec!["nvme1n1".to_owned()],
+            serial: String::new(),
+            beside: Vec::new(),
+        };
+        assert!(whole.can_be_pulled());
+    }
+
+    /// ADR-050 D8: a path can lead to another disk by now, or to none.
+    #[test]
+    fn what_is_told_of_a_disk_is_of_the_one_that_the_node_opened() {
+        let disk = |serial: &str| Hardware {
+            resolved: "/dev/nvme1n1".into(),
+            disks: vec!["nvme1n1".to_owned()],
+            serial: serial.to_owned(),
+            beside: Vec::new(),
+        };
+        let was = disk("S5G");
+        assert!(was.as_of(Some(disk("S5G"))).can_be_pulled());
+        for now in [None, Some(disk("S6H"))] {
+            let told = was.as_of(now);
+            assert_eq!(told.serial, "S5G");
+            assert!(!told.can_be_pulled(), "{told:?}");
+        }
     }
 
     /// A partition on the disk of the system has another filesystem's worth of room.

@@ -1,0 +1,16 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -258,11 +258,11 @@
+     /// A shard cannot be read, or not be caught up with: what a row says that is not here
+     /// yet would be missing.
+     pub async fn live_rows(&self) -> Result<LiveRows, kiseki_log::error::LogError> {
+-        // The control plane may have made a shard that this node does not have yet.
++        let early = (self.shards)();
+         if !self.local.may_reclaim(kiseki_chunk::Cover::Nothing).await {
+             return Err(kiseki_log::error::LogError::Unavailable);
+         }
+-        let shards = (self.shards)();
++        let shards = early;
+         if shards.is_empty() || !self.log.counts_chunk_references() {
+             // Otherwise it would look as if nothing were used.
+             return Err(kiseki_log::error::LogError::Unavailable);

@@ -1,0 +1,20 @@
+--- a/crates/kiseki-server/src/devices.rs
++++ b/crates/kiseki-server/src/devices.rs
+@@ -304,7 +304,7 @@
+                 }
+             }
+         };
+-        tokio::join!(self.tell_who_is_missing(), work);
++        work.await;
+     }
+ 
+     /// Until the device is given up, or takes data again.
+@@ -504,7 +504,7 @@
+         let (there, missing) = (ids(&there), ids(&missing));
+         let gone = missing.difference(&told).map(|id| (id, " is not there"));
+         let back = there.intersection(&told).map(|id| (id, " is there again"));
+-        for (id, what) in gone.chain(back) {
++        for (id, what) in gone.take(0).chain(back) {
+             let of = self.around.node;
+             let what = audit_text!["device ", Named(id), " of node ", of, what];
+             while let Err(e) = self.record(what.clone()).await {

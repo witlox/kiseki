@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -696,7 +696,7 @@
+         let away = self.away.lock().lock_or_die("persistent_store.away");
+         let chunk = away.get(chunk_id).and_then(|a| a.chunk.as_ref());
+         chunk.map_or_else(Default::default, |c| {
+-            (c.record.refcount, c.record.retention_holds.clone())
++            (0, c.record.retention_holds.clone())
+         })
+     }
+ 
