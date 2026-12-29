@@ -40,6 +40,7 @@ mod passes;
 pub(crate) mod policies;
 pub mod profile_watch;
 pub(crate) mod provider_keys;
+pub(crate) mod read_pins;
 #[allow(missing_docs)]
 pub(crate) mod rights;
 mod sessions;

@@ -1235,6 +1235,7 @@ impl OpenRaftControlStore {
             // Every edge asks the state machine at every request (I-NG7).
             | ControlCommand::SetOperationRecords { .. }
             // The gateway asks the state machine at every read (I-K9).
+            | ControlCommand::SetLongestPin { .. }
             | ControlCommand::RecordTenantTags { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
             ControlCommand::SetNodeDraining { node_id, draining } => {

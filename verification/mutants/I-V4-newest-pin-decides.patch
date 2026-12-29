@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -199,7 +199,7 @@
+     }
+ 
+     fn oldest(&self) -> Option<&Live> {
+-        self.live.values().min_by_key(|pin| pin.index)
++        self.live.values().max_by_key(|pin| pin.index)
+     }
+ 
+     /// Gives the chunks that nothing keeps any more.

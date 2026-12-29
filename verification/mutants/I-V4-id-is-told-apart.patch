@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -568,7 +568,7 @@
+         let view = view.ok_or_else(|| unavailable(why))?;
+         // Before anything is looked for: whether it is there is not told by which answer comes.
+         let has = view.has(&counts.now.judged_by);
+-        if !has.map_err(|e| composition_error(&e.into()))? {
++        if !has.map_err(|e| composition_error(&e.into()))? && false {
+             return Err(judged_later());
+         }
+         Ok((view, counts))

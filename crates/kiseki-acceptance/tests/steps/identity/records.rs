@@ -412,6 +412,8 @@ pub(super) struct Load {
 fn outcome_of(status: reqwest::StatusCode) -> Option<&'static str> {
     match status.as_u16() {
         200 => Some("done"),
+        // No room: nothing was stored, and the server knows it.
+        507 => Some("failed"),
         500..600 => Some("unknown"),
         _ => None,
     }
@@ -419,6 +421,11 @@ fn outcome_of(status: reqwest::StatusCode) -> Option<&'static str> {
 
 impl Load {
     pub(super) fn start(w: &KisekiWorld) -> Self {
+        Self::of_sizes(w, next_size)
+    }
+
+    /// Each request has the size that `next` gives, no two of them the same.
+    pub(super) fn of_sizes(w: &KisekiWorld, next: fn() -> u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicUsize::new(0));
         let https = tenant_https(cluster(w), OrgId(OWNER)).expect("a client");
@@ -431,7 +438,7 @@ impl Load {
                 clients.push(tokio::spawn(async move {
                     let mut asked = Vec::new();
                     while !stop.load(Ordering::Relaxed) {
-                        let size = next_size();
+                        let size = next();
                         let url = format!("https://localhost:{port}/default/load-{size}");
                         for operation in ["write", "read"] {
                             let request = match operation {

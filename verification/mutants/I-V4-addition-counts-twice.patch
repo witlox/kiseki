@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -182,7 +182,7 @@
+     /// `ms` have passed since the addition number `after`. If that was not the last one, somebody
+     /// has counted this time already. Gives the chunks that nothing keeps any more.
+     pub(crate) fn add_to_ages(&mut self, after: u64, ms: u64) -> Vec<(OrgId, ChunkId)> {
+-        if after != self.additions {
++        if after > self.additions {
+             return Vec::new();
+         }
+         self.additions += 1;

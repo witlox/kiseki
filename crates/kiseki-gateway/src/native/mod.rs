@@ -23,6 +23,7 @@ pub mod handle_token;
 pub mod lease_store;
 mod leases;
 pub mod multipart_upload_id;
+mod pins;
 pub mod posix;
 pub mod proxy_client;
 mod recording;

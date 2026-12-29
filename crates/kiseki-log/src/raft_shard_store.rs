@@ -47,6 +47,7 @@ use kiseki_raft::tcp_transport::DispatchOutcome;
 use kiseki_raft::{DiskId, KisekiNode, PeerDisks};
 
 mod forced;
+mod pinning;
 pub use forced::{Approval, Away, Beside, NotForced};
 
 /// Default min durable copies for an acked decoupled write when
@@ -818,6 +819,14 @@ impl RaftShardStore {
                 Ok(tip.0)
             })
         });
+        let pin_store = Arc::clone(store);
+        let pin_intents = Arc::clone(intent_store);
+        let pin_recovery = Arc::clone(&self.read_recovery);
+        let pins: crate::intent_sync::PinsFn = Arc::new(move |call| {
+            let recovery = read_recovery_of(&pin_recovery, shard_id);
+            let (store, intents) = (Arc::clone(&pin_store), Arc::clone(&pin_intents));
+            Box::pin(pinning::at_leader(shard_id, store, intents, recovery, call))
+        });
         let index_store = Arc::clone(store);
         let read_index: crate::intent_sync::ReadBarrierFn = Arc::new(move || {
             let store = Arc::clone(&index_store);
@@ -839,6 +848,7 @@ impl RaftShardStore {
                 read_index,
                 rights,
                 give_up,
+                pins,
             },
             self.payload_source(store),
             store.voter_changes(),
@@ -3387,6 +3397,7 @@ struct FloorRounds {
     split: Option<(u64, std::time::Instant)>,
     cutting: Option<Cutting>,
     proposal: Option<tokio::task::JoinHandle<()>>,
+    pin_clock: pinning::PinClock,
 }
 
 impl FloorRounds {
@@ -3588,6 +3599,7 @@ impl FloorRounds {
         self.settling = Settling::default();
         self.split = None;
         self.cutting = None;
+        self.pin_clock = pinning::PinClock::default();
     }
 
     /// Leader, every tick: cut the split in progress once the log has all that
@@ -3903,6 +3915,9 @@ async fn run_supervisor_loop<S, G, A>(
             rounds.forget();
         }
         was_leader = is_leader;
+        if is_leader {
+            rounds.age_pins(&leadership_store).await;
+        }
 
         // Also before the recovery of this term: a leader that cannot count its
         // voters has to give the split up.
@@ -4386,6 +4401,10 @@ impl LogOps for RaftShardStore {
         true
     }
 
+    fn keeps_pins(&self) -> bool {
+        true
+    }
+
     async fn take_tombstoned_chunks(
         &self,
         shard_id: ShardId,
@@ -4482,6 +4501,18 @@ impl LogOps for RaftShardStore {
 
     async fn read_index(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         self.object_read_index(shard_id).await
+    }
+
+    async fn pin_call(
+        &self,
+        shard_id: ShardId,
+        call: crate::pins::PinCall,
+    ) -> Result<crate::pins::PinAnswer, LogError> {
+        self.ask_for_pins(shard_id, call).await
+    }
+
+    async fn pins_here(&self, shard_id: ShardId) -> Result<Vec<crate::pins::PinEntry>, LogError> {
+        Ok(self.get_shard(shard_id)?.pins().await)
     }
 
     async fn transfer_shard_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {

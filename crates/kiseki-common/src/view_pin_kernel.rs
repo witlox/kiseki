@@ -104,3 +104,11 @@ pub const fn next_view_state_on_advance(state_code: u8, new_watermark: u64) -> u
 pub const fn posix_read_floor_met(applied: u64, required: u64) -> bool {
     applied >= required
 }
+
+/// `I-V4`, clause (I): a pin that was made at `pinned_at` of a shard's Raft log keeps a chunk
+/// that lost its last reference at `dropped_at`, until it has expired. What was dropped before
+/// the pin was made is in none of the states that it keeps.
+#[must_use]
+pub const fn pin_keeps_dropped(pinned_at: u64, is_expired: bool, dropped_at: u64) -> bool {
+    !is_expired && pinned_at < dropped_at
+}

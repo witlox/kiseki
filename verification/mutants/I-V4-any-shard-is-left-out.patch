@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/pinned.rs
++++ b/crates/kiseki-composition/src/pinned.rs
+@@ -285,7 +285,7 @@
+         let at = match self.parts.get(&shard) {
+             Some(part) => part.position,
+             None if shard == self.own => SequenceNumber(u64::MAX),
+-            None => SequenceNumber(0),
++            None => SequenceNumber(u64::MAX),
+         };
+         Ok((at, None))
+     }

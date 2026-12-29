@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -396,7 +396,6 @@
+         let ns = self.its(who.tenant(), by.namespace);
+         let ns = ns.ok_or_else(|| no_namespace(by.namespace))?;
+         crate::recording::saw(by.namespace, None);
+-        self.seen(who, by.namespace).await?;
+         let steps = self.steps_of(&log, &ns).await?;
+         let shards = steps.concat();
+         let all = release(&log, &shards, who.tenant(), by.pin, until).await;

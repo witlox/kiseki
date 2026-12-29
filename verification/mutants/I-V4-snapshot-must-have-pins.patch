@@ -1,0 +1,15 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -233,11 +233,7 @@
+         return Ok((snap, Some(topology), Some(chunks), None, None));
+     }
+     let (splits, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
+-    let pins = if rest.is_empty() {
+-        None
+-    } else {
+-        Some(postcard::from_bytes(rest).map_err(bad)?)
+-    };
++    let pins = Some(postcard::from_bytes(rest).map_err(bad)?);
+     Ok((snap, Some(topology), Some(chunks), Some(splits), pins))
+ }
+ 

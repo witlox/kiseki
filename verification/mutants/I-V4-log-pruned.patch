@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1171,7 +1171,7 @@
+     /// pin. `None`: there is no consumer.
+     pub(crate) fn gc_boundary(&self) -> Option<SequenceNumber> {
+         let boundary = self.watermarks.gc_boundary()?;
+-        Some(self.pins.bound(boundary))
++        Some(boundary)
+     }
+ 
+     /// Drop deltas below the consumer GC boundary (I-L4) and delete

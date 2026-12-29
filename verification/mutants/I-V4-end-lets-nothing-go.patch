@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -213,7 +213,7 @@
+         }
+         // Whatever a later one keeps, the oldest keeps too. So as long as it is there, there
+         // is nothing to look for among all that was dropped.
+-        if self.oldest().map(|pin| pin.index) == oldest {
++        if self.oldest().map(|pin| pin.index) >= oldest {
+             return Vec::new();
+         }
+         self.let_go()

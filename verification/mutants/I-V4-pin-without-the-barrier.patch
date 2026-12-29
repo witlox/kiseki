@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store/pinning.rs
++++ b/crates/kiseki-log/src/raft_shard_store/pinning.rs
+@@ -30,7 +30,7 @@
+             let desk = Arc::clone(store.pin_desk());
+             let made = desk.ask(asked, move |asked| async move {
+                 // Every write that was acknowledged before is in the log.
+-                leader_read_barrier(shard_id, &store, intents.as_ref(), Some(&recovery)).await?;
++                let _ = (&intents, &recovery, leader_read_barrier);
+                 store.make_pins(asked).await
+             });
+             Ok(PinAnswer::Made(made.await?))

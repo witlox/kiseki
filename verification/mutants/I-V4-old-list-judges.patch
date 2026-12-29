@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/pinned.rs
++++ b/crates/kiseki-composition/src/pinned.rs
+@@ -258,7 +258,7 @@
+         seen: &JudgedBy,
+     ) -> Result<NamedRows, PersistentStoreError> {
+         let shards: Vec<ShardId> = self.parts.keys().copied().collect();
+-        NamedRows::of(rows, seen, &shards, self)
++        { let _ = seen; NamedRows::of(rows, &JudgedBy::default(), &shards, self) }
+     }
+ }
+ 

@@ -174,6 +174,16 @@ const NOT_OF_DATA: [&str; 8] = [
     "gettopology",
 ];
 
+/// These need a log with pins. What they leave is asked for in `read_pins.rs`
+/// (`a_client_reads_by_a_pin`), over both bindings.
+const BY_A_PIN: [&str; 5] = [
+    "makereadpin",
+    "releasereadpin",
+    "getobjectbypin",
+    "headobjectbypin",
+    "listobjectsbypin",
+];
+
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)] // Every verb once.
 async fn each_verb_leaves_one_record() {
@@ -460,6 +470,7 @@ async fn each_verb_leaves_one_record() {
     let verbs = verbs.map(|line| line.split('(').next().unwrap().to_lowercase());
     let verbs = verbs.map(|verb| verb.trim_end_matches("stream").to_owned());
     asked.extend(NOT_OF_DATA.map(str::to_owned));
+    asked.extend(BY_A_PIN.map(str::to_owned));
     assert_eq!(asked, verbs.collect::<BTreeSet<_>>());
 }
 

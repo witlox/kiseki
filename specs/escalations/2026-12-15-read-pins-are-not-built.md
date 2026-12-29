@@ -1,8 +1,10 @@
 # Read pins are not built on the shipped path
 
-**Status** (2026-12-15): **open, owed to code** (Phase 24 step 6). Tracked
-as GH #333; the issue holds the evidence. This file records the
-rows, the layer at fault and the decision owed.
+**Status** (2026-12-28): **closed, built** (ADR-060; GH #333). Pins are on
+the native API: `MakeReadPin`, `ReleaseReadPin`, `GetObjectByPin`,
+`HeadObjectByPin` and `ListObjectsByPin`. The scenario owed is "A read pin shows a
+namespace as it was, on every node" (`chunk-storage.feature`). What follows is
+the state of 2026-12-15.
 
 **Date**: 2026-12-15
 **From**: implementer (enforcement-parity Phase 24, steps 3–4)

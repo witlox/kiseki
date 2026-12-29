@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -336,7 +336,7 @@
+                 }
+                 Err(failed) => failed,
+             };
+-            Self::let_go(log.clone(), &steps, asked);
++            let _ = Self::let_go;
+             match failed {
+                 NotMade::No(e) => return Err(e),
+                 NotMade::Again if Instant::now() + PAUSE >= until => {

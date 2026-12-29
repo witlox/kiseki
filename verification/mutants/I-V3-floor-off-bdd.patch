@@ -1,6 +1,6 @@
-diff --git a/crates/kiseki-view/src/view_pin_kernel.rs b/crates/kiseki-view/src/view_pin_kernel.rs
---- a/crates/kiseki-view/src/view_pin_kernel.rs
-+++ b/crates/kiseki-view/src/view_pin_kernel.rs
+diff --git a/crates/kiseki-common/src/view_pin_kernel.rs b/crates/kiseki-common/src/view_pin_kernel.rs
+--- a/crates/kiseki-common/src/view_pin_kernel.rs
++++ b/crates/kiseki-common/src/view_pin_kernel.rs
 @@ -101,5 +101,5 @@
  /// `ReadIndex` round. Returns `true` iff `applied >= required`.
  #[must_use]

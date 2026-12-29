@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -400,7 +400,6 @@
+         let steps = self.steps_of(&log, &ns).await?;
+         let shards = steps.concat();
+         let all = release(&log, &shards, who.tenant(), by.pin, until).await;
+-        self.forget(&shards, by.pin);
+         if all {
+             return Ok(());
+         }

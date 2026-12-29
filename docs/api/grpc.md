@@ -92,6 +92,7 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | Flavor | `ListFlavors`, `MatchFlavor` |
 | Federation | `RegisterPeer`, `ListPeers` |
 | Maintenance | `SetMaintenanceMode` |
+| Read pins | `GetLongestReadPin`, `SetLongestReadPin` (for the tenant's admin, see [`kiseki-admin read-pins`](cli.md#read-pins)) |
 | S3 access keys | `CreateAccessKey`, `ListAccessKeys`, `RevokeAccessKey` |
 
 `SetQuota` and `SetComplianceTags` return `UNIMPLEMENTED` (2026-12-21).
@@ -221,13 +222,44 @@ The streams hold open subscriptions and emit nothing.
   server wraps it with a SAN check.
 - **GatewayDataService** (`gateway_data.proto`, package
   `kiseki.v1.native`, ADR-042): the native client data path. Covers
-  object ops (`PutObject`, `GetObject`, streams, multipart), POSIX-style
+  object ops (`PutObject`, `GetObject`, streams, multipart), [read pins](#read-pins), POSIX-style
   ops (`PathLookup`, `Getattr`, `Access`, `Setattr`, `ReadDir`, `Create`, `Mkdir`,
   `Symlink`, `Readlink`, `Unlink`, `Rmdir`, `RenameWithinShard`, `Read`,
   `Write`, `Fsync`; an error's message is the name of an errno),
   leases, `FetchDek` / `BatchFetchDek`, and `GetTopology`.
 - **AuditExportService** (`audit.proto`, **not served**):
   `StreamTenantAudit`, `GetAuditConfig`, `SetAuditConfig`.
+
+### Read pins
+
+A read pin keeps a namespace readable as it was when the pin was made, for a while, whatever is written, replaced or
+deleted meanwhile ([ADR-060](../decisions/adr/060-read-pins.md)). It is for a client that reads many objects and needs
+them to be of one time. Only the native API has them.
+
+| RPC | What it does |
+|---|---|
+| `MakeReadPin` | Makes a pin of a namespace, for `ttl_ms` (default 60 seconds, at most 5 minutes or what the tenant's admin has set). Answers its id and how long it holds |
+| `GetObjectByPin`, `HeadObjectByPin` | An object by name or by id, as the pin has it |
+| `ListObjectsByPin` | The names, as the pin has them |
+| `ReleaseReadPin` | Ends it before its time. One that is over already is no error |
+
+- Everything that was acknowledged before `MakeReadPin` was called is in the pin. In a namespace with several shards, writes
+  that were made at the same time as the pin may be in it or not, each for itself.
+- A pin cannot be prolonged. Make another one, which has a later state.
+- A pin gives nobody a right. The list and the policy of the namespace count as they are now: a change of them ends the
+  use of older pins (`UNAVAILABLE`), and another pin has it. The lists of directories and objects count as they were when the pin was made. So if you
+  close a directory, who could read there before can still do so by an older pin, for 5 minutes at most. To end that at once, set
+  `kiseki-admin read-pins longest <bucket> none`.
+- Release a pin that you do not need any more: while it is there, the log and the content of what was deleted stay.
+- A namespace with a HIPAA tag takes no pins, because its reads may not be old.
+
+| Status | Meaning |
+|---|---|
+| `FAILED_PRECONDITION` | The pin is over, or the namespace takes none |
+| `UNAVAILABLE` | This node cannot answer by the pin, for instance because it has started since. Ask another node, and if none can, make another pin |
+| `RESOURCE_EXHAUSTED` | A shard has too many pins (1024, and a tenant as many as are still free) |
+| `INVALID_ARGUMENT` | `ttl_ms` is 0 |
+| `UNIMPLEMENTED` | A server of one node has none |
 
 ## Discovery
 

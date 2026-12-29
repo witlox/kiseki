@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -254,7 +254,6 @@
+         crate::recording::saw(id, None);
+         // First: if the tenant's key is destroyed, that is the answer.
+         self.tenant_name_key(tenant).await?;
+-        self.seen(who, id).await?;
+         let longest = terms.longest_pin_ms.unwrap_or(DEFAULT_MAX_PIN_TTL_MS);
+         let longest = clamp_pin_ttl_ms(longest, DEFAULT_MAX_PIN_TTL_MS);
+         if terms.has_hipaa || longest == 0 {

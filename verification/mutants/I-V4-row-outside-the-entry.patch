@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/pinned.rs
++++ b/crates/kiseki-composition/src/pinned.rs
+@@ -271,7 +271,7 @@
+         id: CompositionId,
+     ) -> Result<Option<Composition>, PersistentStoreError> {
+         let row = self.state.row(id)?;
+-        let its = row.filter(|(row, by)| *by == shard && is_in(&row.hashed_key, &self.range));
++        let its = row.filter(|(row, by)| { let _ = &row.hashed_key; *by == shard });
+         Ok(its.map(|(row, _)| row))
+     }
+ }

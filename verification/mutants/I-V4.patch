@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/pins.rs b/crates/kiseki-log/src/pins.rs
+index 0c9912a9..96a78612 100644
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -291,7 +291,7 @@ impl Live {
+ 
+     /// Whether it keeps what lost its last reference by the entry `index`.
+     fn keeps(&self, index: u64) -> bool {
+-        pin_keeps_dropped(self.index, self.is_over(), index)
++        index == 0 && pin_keeps_dropped(self.index, self.is_over(), index)
+     }
+ }
+ 

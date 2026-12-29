@@ -69,6 +69,10 @@ pub mod op {
     /// about the keys asked for only. MUST equal
     /// `kiseki_log::intent_sync::RIGHTS_BARRIER_TAG`.
     pub const RIGHTS_BARRIER: &str = "rights_barrier";
+    /// ADR-060 aux tag `read_pins`: a node asking the shard leader to make or
+    /// release a read pin, or which are there. MUST equal
+    /// `kiseki_log::intent_sync::READ_PINS_TAG`.
+    pub const READ_PINS: &str = "read_pins";
     /// ADR-059 D7 aux tag `intent_gather_about`: as `intent_gather_pending`, but
     /// for what is pending about the keys asked for only. MUST equal
     /// `kiseki_log::intent_sync::INTENT_GATHER_ABOUT_TAG`.

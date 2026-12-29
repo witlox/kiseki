@@ -123,6 +123,7 @@
   - [ADR-057: Audit Emission & Operator Alerting](decisions/adr/057-audit-emission-and-operator-alerting.md)
   - [ADR-058: S3 Access Keys](decisions/adr/058-s3-access-keys.md)
   - [ADR-059: Identities and Rights Inside a Tenant](decisions/adr/059-identities-and-rights-inside-a-tenant.md)
+  - [ADR-060: Read Pins](decisions/adr/060-read-pins.md)
 
 # Background
 

@@ -4,6 +4,7 @@ pub mod authz;
 pub mod control_service;
 mod operation_records;
 pub mod providers;
+mod read_pins;
 pub mod rights;
 
 pub use control_service::ControlGrpc;

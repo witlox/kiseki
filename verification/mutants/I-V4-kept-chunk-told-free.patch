@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -917,7 +917,7 @@
+         row: &ClusterChunkStateEntry,
+     ) -> ClusterChunkStateEntry {
+         ClusterChunkStateEntry {
+-            tombstoned: !self.is_needed(key, row),
++            tombstoned: row.tombstoned,
+             ..row.clone()
+         }
+     }

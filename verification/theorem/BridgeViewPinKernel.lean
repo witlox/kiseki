@@ -1,6 +1,6 @@
 /-
   Phase 24 step 2: kernel ⇒ lemma bridge for the Anneal unit
-  `inplace_view_pin_kernel` (`crates/kiseki-view/src/view_pin_kernel.rs`).
+  `inplace_view_pin_kernel` (`crates/kiseki-common/src/view_pin_kernel.rs`).
 
   The unit's README row claims `I-V1`, `I-V2`, `I-V3`, `I-V4`, `I-CS2`,
   `I-K9` and `I-L4`. Each claim is checked here against the theorem's
@@ -36,7 +36,7 @@
 
   **The kernel predicates are restated, not imported.** Anneal builds the
   unit's `Spec.lean` in its own module environment (`prelude`,
-  `Trusted.MirSemantics`), which the theorem modules cannot import. The six
+  `Trusted.MirSemantics`), which the theorem modules cannot import. The seven
   `Satisfies*` definitions below are byte-identical copies of the unit's.
   `verification/kernel-bridge-sync.py` fails if a copy drifts from its
   source.
@@ -69,6 +69,10 @@ def SatisfiesIV4Expired (acquired ttl now : Nat) (exp : Bool) : Prop :=
 def SatisfiesIV4Protects (pinPos : Nat) (expired : Bool) (cand : Nat) (prot : Bool) : Prop :=
   (expired = true → prot = false) ∧
   (prot = true ↔ (expired = false ∧ cand ≤ pinPos))
+
+-- kernel-bridge-sync: inplace_view_pin_kernel SatisfiesIV4KeepsDropped
+def SatisfiesIV4KeepsDropped (pinnedAt : Nat) (expired : Bool) (droppedAt : Nat) (keeps : Bool) : Prop :=
+  keeps = true ↔ (expired = false ∧ pinnedAt < droppedAt)
 
 -- kernel-bridge-sync: inplace_view_pin_kernel SatisfiesIV3Staleness
 def SatisfiesIV3Staleness (lastAdv now maxStale : Nat) (ok : Bool) : Prop :=
@@ -127,18 +131,24 @@ theorem clamp_bounds_expiry (k : KPin) (req maxTtl : Nat)
 /-- **Bridge to `I_V4`.** Hypothesis `hgc`, about garbage collection: a
     durable chunk is dropped between `t` and `t + 1` only if
     - no used, unretired shard's current prefix references it, and
-    - every pin whose prefix references it maps to a kernel pin that the
-      kernel calls expired at the system's clock.
+    - for every pin whose prefix references it, the kernel was asked with its
+      expiry at the system's clock, with the index `i` of the pin's entry in the
+      shard's Raft log and the index `d` of the entry that took the chunk's last
+      reference, and it said that the pin does not keep the chunk. `d` is after
+      `i`: a chunk that the pinned prefix references had a reference then.
 
     The kernel decides the second half; the first is the refcount path and
-    is not this unit's. -/
+    is not this unit's. In code the pin's age is counted by the shard's leader
+    and is never more than has passed since the entry, and a client is told an
+    earlier end than that (ADR-060), so the model's expiry is the earlier. -/
 theorem bridge_I_V4 (E : Exec)
     (hgc : ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
       (∀ s, ¬ (((E.sys t).shards s).used = true ∧ ((E.sys t).shards s).retired = false ∧
           refsOf (((E.sys t).shards s).viewAt ((E.sys t).shards s).log.length) c)) ∧
       (∀ p ∈ (E.sys t).pins, refsOf (((E.sys t).shards p.shard).viewAt p.w) c →
-        ∃ k : KPin, p.expiry = k.expiry ∧
-          ∃ exp, SatisfiesIV4Expired k.acquired k.ttl (E.sys t).now exp ∧ exp = true)) :
+        ∃ k : KPin, p.expiry ≤ k.expiry ∧
+          ∃ exp i d keeps, SatisfiesIV4Expired k.acquired k.ttl (E.sys t).now exp ∧ i < d ∧
+            SatisfiesIV4KeepsDropped i exp d keeps ∧ keeps = false)) :
     I_V4 E := by
   intro t c hd hd' hlive
   obtain ⟨s, w, hl, hr⟩ := hlive
@@ -147,14 +157,11 @@ theorem bridge_I_V4 (E : Exec)
   · subst hw
     exact hcur s ⟨hu, hret, hr⟩
   · subst hps hpw
-    obtain ⟨k, hk, exp, hsat, hexp⟩ := hpin p hp hr
-    have hlt : ¬ ((E.sys t).now < k.expiry) := by
-      intro h
-      have := (unexpired_iff_live k (E.sys t).now exp hsat).mpr h
-      rw [hexp] at this
-      cases this
-    rw [hk] at hnow
-    exact hlt hnow
+    obtain ⟨k, hk, exp, i, d, keeps, hsat, hid, hkeeps, hno⟩ := hpin p hp hr
+    have hlive := (unexpired_iff_live k (E.sys t).now exp hsat).mpr (Nat.lt_of_lt_of_le hnow hk)
+    have := hkeeps.mpr ⟨hlive, hid⟩
+    rw [hno] at this
+    cases this
 
 /-! ## `I-CS2`: the staleness kernel bounds what a read can miss -/
 

@@ -736,46 +736,54 @@ async fn when_client_reads_writes(w: &mut KisekiWorld, _comp: String) {
     let tenant = OrgId(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"org-test"));
     let ns = NamespaceId(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"default"));
     let payload = b"advisory-outage-data-path-probe".to_vec();
-    let started = std::time::Instant::now();
-    let write_resp = w
-        .legacy
-        .gateway
-        .write(WriteRequest {
-            who: kiseki_common::rights::Requester::unidentified(tenant),
-            namespace_id: ns,
-            data: payload.clone(),
-            name: Some(uuid::Uuid::new_v4().to_string()),
-            conditional: None,
-            workflow_ref: None,
-            idempotency_key: None,
-            comp_id_override: None,
-            tier: None,
-            surface: kiseki_gateway::ops::WriteSurface::S3,
-            continues: None,
-            content_type: None,
-        })
-        .await
-        .expect("data-path write must succeed despite advisory outage");
-    let read_resp = w
-        .legacy
-        .gateway
-        .read(ReadRequest {
-            who: kiseki_common::rights::Requester::unidentified(tenant),
-            namespace_id: ns,
-            composition_id: write_resp.composition_id,
-            offset: 0,
-            length: u64::MAX,
-            surface: kiseki_gateway::ops::ReadSurface::Object,
-        })
-        .await
-        .expect("data-path read must succeed despite advisory outage");
-    let elapsed = started.elapsed();
-    let bytes_ok = read_resp.data == payload;
-    // Bounded latency: the in-process gateway has no advisory hop,
-    // so a write+read round-trip on an empty store should be well
-    // under 100ms locally. The bound is generous; if this fires the
-    // gateway has acquired a hidden dependency on the advisory path.
-    w.reads_working = bytes_ok && elapsed < std::time::Duration::from_millis(100);
+    // Bounded latency: the in-process gateway has no advisory hop, so a write and a read on an
+    // empty store take well under 100 ms. If this fires, the gateway has acquired a hidden
+    // dependency on the advisory path. That would hold every round up. A busy machine, or a
+    // scenario beside this one on the same thread, holds up some: so the fastest counts.
+    let mut fastest = std::time::Duration::MAX;
+    let mut bytes_ok = true;
+    for _ in 0..10 {
+        let started = std::time::Instant::now();
+        let write_resp = w
+            .legacy
+            .gateway
+            .write(WriteRequest {
+                who: kiseki_common::rights::Requester::unidentified(tenant),
+                namespace_id: ns,
+                data: payload.clone(),
+                name: Some(uuid::Uuid::new_v4().to_string()),
+                conditional: None,
+                workflow_ref: None,
+                idempotency_key: None,
+                comp_id_override: None,
+                tier: None,
+                surface: kiseki_gateway::ops::WriteSurface::S3,
+                continues: None,
+                content_type: None,
+            })
+            .await
+            .expect("data-path write must succeed despite advisory outage");
+        let read_resp = w
+            .legacy
+            .gateway
+            .read(ReadRequest {
+                who: kiseki_common::rights::Requester::unidentified(tenant),
+                namespace_id: ns,
+                composition_id: write_resp.composition_id,
+                offset: 0,
+                length: u64::MAX,
+                surface: kiseki_gateway::ops::ReadSurface::Object,
+            })
+            .await
+            .expect("data-path read must succeed despite advisory outage");
+        let elapsed = started.elapsed();
+        bytes_ok &= read_resp.data == payload;
+        fastest = fastest.min(elapsed);
+        if fastest < std::time::Duration::from_millis(100) {
+            break;
+        }
+    }
+    w.reads_working = bytes_ok && fastest < std::time::Duration::from_millis(100);
 
     // Now attempt a hint submission — the budget enforcer is exhausted,
     // so this MUST return BudgetExceeded. Record so the Then-step that
@@ -1186,13 +1194,13 @@ async fn then_placement_valid(_w: &mut KisekiWorld) {
 
 #[then("all operations complete with normal latency and durability")]
 async fn then_ops_complete_normally(w: &mut KisekiWorld) {
-    // The When-step set `reads_working = (bytes_ok && elapsed < 100ms)`.
+    // The When-step set `reads_working = (bytes_ok && fastest < 100ms)`.
     // If either fails, the data path either acquired a hidden advisory
     // dependency (latency would spike) or corrupted the payload.
     assert!(
         w.reads_working,
         "data path did not complete cleanly under advisory outage: \
-         either the round-trip exceeded 100ms (advisory dependency \
+         either every round-trip exceeded 100ms (advisory dependency \
          introduced) or the read payload diverged from the write \
          (decoupling broken). last_error={:?}",
         w.last_error,

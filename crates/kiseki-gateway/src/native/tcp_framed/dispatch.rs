@@ -45,9 +45,9 @@ pub fn status_to_wire(status: &Status) -> WireStatus {
         Code::OutOfRange => WireStatus::OutOfRange,
         Code::Unavailable | Code::DeadlineExceeded => WireStatus::Unavailable,
         Code::Unauthenticated => WireStatus::Unauthenticated,
-        Code::Internal | Code::Unknown | Code::Unimplemented | Code::DataLoss => {
-            WireStatus::Internal
-        }
+        // As over gRPC, which has one code for both.
+        Code::Unimplemented => WireStatus::UnknownVerb,
+        Code::Internal | Code::Unknown | Code::DataLoss => WireStatus::Internal,
     }
 }
 
@@ -187,6 +187,50 @@ pub async fn dispatch_verb(
             req_meta,
             |req: np::LookupByNameRequest| server.lookup_by_name(principal, req)
         ),
+        // ---------------- Read pins ----------------
+        "make_read_pin" => {
+            unary_verb!("make_read_pin", req_meta, |req: np::MakeReadPinRequest| {
+                server.make_read_pin(principal, req)
+            })
+        }
+        "release_read_pin" => {
+            unary_verb!(
+                "release_read_pin",
+                req_meta,
+                |req: np::ReleaseReadPinRequest| { server.release_read_pin(principal, req) }
+            )
+        }
+        "head_object_by_pin" => {
+            unary_verb!(
+                "head_object_by_pin",
+                req_meta,
+                |req: np::HeadObjectByPinRequest| { server.head_object_by_pin(principal, req) }
+            )
+        }
+        "list_objects_by_pin" => {
+            unary_verb!(
+                "list_objects_by_pin",
+                req_meta,
+                |req: np::ListObjectsByPinRequest| { server.list_objects_by_pin(principal, req) }
+            )
+        }
+        // Response-bulk, as `get_object`.
+        "get_object_by_pin" => {
+            let req: np::GetObjectByPinRequest = match postcard::from_bytes(req_meta) {
+                Ok(r) => r,
+                Err(e) => return protocol_error("get_object_by_pin", e),
+            };
+            match server.get_object_by_pin(principal, req).await {
+                Ok(mut resp) => {
+                    let bulk = std::mem::take(&mut resp.data);
+                    match postcard::to_allocvec(&resp) {
+                        Ok(meta) => (WireStatus::Ok, meta, bulk),
+                        Err(e) => internal_encode_error("get_object_by_pin", e),
+                    }
+                }
+                Err(status) => err_outcome("get_object_by_pin", &status),
+            }
+        }
         // ---------------- Multipart ----------------
         "init_multipart" => unary_verb!(
             "init_multipart",
@@ -518,7 +562,7 @@ mod tests {
             (Code::Unauthenticated, WireStatus::Unauthenticated),
             (Code::Internal, WireStatus::Internal),
             (Code::Unknown, WireStatus::Internal),
-            (Code::Unimplemented, WireStatus::Internal),
+            (Code::Unimplemented, WireStatus::UnknownVerb),
             (Code::DataLoss, WireStatus::Internal),
         ];
         for (code, want) in cases {

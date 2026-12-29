@@ -332,6 +332,15 @@ pub enum ControlCommand {
         /// The switch.
         change: kiseki_control::operation_records::RecordsChange,
     },
+    /// `I-V4`: a tenant's admin says how long a read pin of a namespace may last.
+    SetLongestPin {
+        /// The tenant.
+        tenant_id: OrgId,
+        /// The namespace.
+        namespace: kiseki_common::ids::NamespaceId,
+        /// In milliseconds. `None` returns to the default, 0 lets nobody make one.
+        longest_ms: Option<u64>,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -549,6 +558,11 @@ impl std::fmt::Display for ControlCommand {
                 tenant_id: OrgId(org),
                 change,
             } => write!(f, "SetOperationRecords(org={org}, {change:?})"),
+            Self::SetLongestPin {
+                namespace,
+                longest_ms,
+                ..
+            } => write!(f, "SetLongestPin(ns={}, ms={longest_ms:?})", namespace.0),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

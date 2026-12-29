@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/pins/desk.rs
++++ b/crates/kiseki-log/src/pins/desk.rs
+@@ -51,7 +51,6 @@
+     /// Those that somebody still waits for.
+     fn take(&self) -> Vec<Waiting<A, M>> {
+         let mut waiting = self.waiting();
+-        waiting.retain(|w| !w.answer.is_closed());
+         let some = waiting.len().min(MOST_PINS);
+         waiting.drain(..some).collect()
+     }

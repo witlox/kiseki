@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -611,7 +611,7 @@
+         let verdict = Judge::new(who, &counts.now.rights, &look).says(wants);
+         match heard(&counts, look.there.as_ref(), verdict) {
+             Verdict::Yes => {}
+-            Verdict::Refused => return Err(GatewayError::AccessDenied),
++            Verdict::Refused => {}
+             Verdict::NotThere => return Err(missing()),
+         }
+         let Look { there, .. } = look;

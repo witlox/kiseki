@@ -245,6 +245,9 @@ pub struct StalenessRules {
     /// The preferences of namespaces, by id, in milliseconds (I-CS2). A map
     /// of its own, because the bootstrap namespace has no shard map.
     pub preferences_ms: std::collections::BTreeMap<uuid::Uuid, u64>,
+    /// How long a read pin of a namespace may last, by id, in milliseconds (`I-V4`).
+    #[serde(default)]
+    pub longest_pins_ms: std::collections::BTreeMap<uuid::Uuid, u64>,
 }
 
 /// The bootstrap shard. It is in no namespace's map, and it is not split:
@@ -805,6 +808,22 @@ impl StateMachineInner {
                 self.operation_records.turn(*tenant_id, *change);
                 ControlResponse::Applied
             }
+            ControlCommand::SetLongestPin {
+                tenant_id,
+                namespace,
+                longest_ms,
+            } => {
+                if self.namespace_tenant(*namespace) != Some(*tenant_id) {
+                    let reason = super::read_pins::NOT_THERE.to_owned();
+                    return ControlResponse::AccessRejected { reason };
+                }
+                let longest = &mut self.staleness.longest_pins_ms;
+                match longest_ms {
+                    Some(ms) => longest.insert(namespace.0, *ms),
+                    None => longest.remove(&namespace.0),
+                };
+                ControlResponse::Applied
+            }
             ControlCommand::SetReadStaleness {
                 namespace_id,
                 max_age_ms,
@@ -1173,6 +1192,7 @@ impl ControlStateMachine {
             | ControlCommand::ProposeForcedRemoval { .. }
             | ControlCommand::AnswerForcedRemoval { .. }
             | ControlCommand::SetOperationRecords { .. }
+            | ControlCommand::SetLongestPin { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
     }
@@ -1277,9 +1297,23 @@ impl ControlStateMachine {
         let org = inner.staleness.tenant_tags.get(&tenant.0);
         kiseki_gateway::mem_gateway::StalenessTerms {
             preference_ms: inner.staleness.preferences_ms.get(&namespace.0).copied(),
+            longest_pin_ms: inner.staleness.longest_pins_ms.get(&namespace.0).copied(),
             has_hipaa: own.is_some_and(|n| n.fidelity.compliance_tags.contains(&Hipaa))
                 || org.is_some_and(|tags| tags.contains(&Hipaa)),
         }
+    }
+
+    /// `I-V4`: how long a read pin of `namespace` may last, if anything is set. `None`:
+    /// `tenant` has no such namespace.
+    pub(crate) async fn longest_pin(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Option<Option<u64>> {
+        let inner = self.inner.read().await;
+        let own = inner.namespace_tenant(namespace) == Some(tenant);
+        let longest = inner.staleness.longest_pins_ms.get(&namespace.0);
+        own.then(|| longest.copied())
     }
 
     /// `I-NG7`: what holds for the records of `tenant`.

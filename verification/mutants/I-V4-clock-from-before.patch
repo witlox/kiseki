@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft_shard_store/pinning.rs
++++ b/crates/kiseki-log/src/raft_shard_store/pinning.rs
+@@ -104,7 +104,6 @@
+     /// so it never counts more than has passed.
+     fn look(&mut self, last: Option<u64>, now: Instant) -> Option<(u64, u64)> {
+         let Some(last) = last else {
+-            self.0 = None;
+             return None;
+         };
+         let since = match self.0 {

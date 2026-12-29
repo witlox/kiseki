@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -73,7 +73,7 @@
+         // What is answered now may be read for two budgets more.
+         let trusted = READ_CONFIRMATION_MAX.saturating_sub(gateway_read_retry_budget() * 2);
+         let is_there = there.contains(&id);
+-        let counts = *asked_at >= began || (is_there && !now && asked_at.elapsed() < trusted);
++        let counts = *asked_at >= began || !is_there || (is_there && !now && asked_at.elapsed() < trusted);
+         counts.then_some(is_there)
+     }
+ }

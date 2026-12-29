@@ -1,0 +1,10 @@
+--- a/crates/kiseki-composition/src/pinned.rs
++++ b/crates/kiseki-composition/src/pinned.rs
+@@ -283,6 +283,7 @@
+         shard: ShardId,
+     ) -> Result<(SequenceNumber, Option<SequenceNumber>), PersistentStoreError> {
+         let at = match self.parts.get(&shard) {
++            Some(_) if shard == self.own => SequenceNumber(u64::MAX),
+             Some(part) => part.position,
+             None if shard == self.own => SequenceNumber(u64::MAX),
+             None => SequenceNumber(0),

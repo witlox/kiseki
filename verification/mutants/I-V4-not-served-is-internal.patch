@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/tcp_framed/dispatch.rs
++++ b/crates/kiseki-gateway/src/native/tcp_framed/dispatch.rs
+@@ -46,7 +46,7 @@
+         Code::Unavailable | Code::DeadlineExceeded => WireStatus::Unavailable,
+         Code::Unauthenticated => WireStatus::Unauthenticated,
+         // As over gRPC, which has one code for both.
+-        Code::Unimplemented => WireStatus::UnknownVerb,
++        Code::Unimplemented => WireStatus::Internal,
+         Code::Internal | Code::Unknown | Code::DataLoss => WireStatus::Internal,
+     }
+ }

@@ -443,11 +443,20 @@ impl InMemoryGateway {
             return Ok(None);
         };
         let below = self.below(&counts, prefix, until).await?;
+        Self::names_shown(who, &counts, below).map(Some)
+    }
+
+    /// What a listing shows to `who`, as [`Self::names_for`].
+    pub(super) fn names_shown(
+        who: &Requester,
+        counts: &Counts,
+        below: Below,
+    ) -> Result<Vec<(String, There)>, GatewayError> {
         let is_there = !below.things.is_empty();
         match things_shown(who, &counts.now.rights, below) {
             Ok(mut shown) => {
                 shown.retain(|(_, there)| same_tenant(there.object.tenant_id, who.tenant()));
-                Ok(Some(shown))
+                Ok(shown)
             }
             Err(Verdict::Refused) => Err(GatewayError::AccessDenied),
             Err(_) => {
@@ -455,7 +464,7 @@ impl InMemoryGateway {
                 if is_there {
                     recording::refused();
                 }
-                Ok(Some(Vec::new()))
+                Ok(Vec::new())
             }
         }
     }

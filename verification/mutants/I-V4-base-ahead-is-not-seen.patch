@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/frozen.rs
++++ b/crates/kiseki-composition/src/persistent/frozen.rs
+@@ -71,7 +71,7 @@
+ }
+ 
+ fn at((applied, cut): (SequenceNumber, Option<SequenceNumber>)) -> Option<SequenceNumber> {
+-    cut.is_none_or(|cut| cut <= applied).then_some(applied)
++    { let _ = cut; Some(applied) }
+ }
+ 
+ /// The embedded database keeps what the snapshot sees.

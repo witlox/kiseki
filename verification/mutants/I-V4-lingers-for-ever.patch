@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -189,7 +189,7 @@
+         for (_, age) in &mut self.ended {
+             age.add(ms);
+         }
+-        self.ended.retain(|(_, age)| !age.is_over(LINGERS_MS));
++        
+         for pin in self.live.values_mut() {
+             pin.age.add(ms);
+         }

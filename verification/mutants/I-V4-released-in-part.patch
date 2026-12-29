@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -529,7 +529,7 @@
+         let shards = entries.iter().map(|(shard, _)| *shard);
+         let asked = shards.map(|shard| self.pin_is_there(log, shard, (id, false), until));
+         let there = try_join_all(asked).await?;
+-        if !there.contains(&false) {
++        if there.contains(&true) {
+             return Ok(());
+         }
+         self.known_entries().remove(&id);

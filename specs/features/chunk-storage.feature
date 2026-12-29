@@ -281,6 +281,23 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     When retention hold "litigation-1" is released through the control-plane leader
     Then within 30 seconds node-1 no longer holds the chunk
 
+  # I-V4, ADR-060: a client makes a read pin, and what is deleted after it stays readable by
+  # it on every node while the chunk GC runs. It goes when the pin does.
+  # Mutants: I-V4.patch, I-V4-the-server-keeps-no-pins.
+  @integration @multi-node @cross-node @lemma:I-V4
+  Scenario: A read pin shows a namespace as it was, on every node (I-V4)
+    Given a 3-node kiseki cluster whose chunk GC runs every second
+    When a client writes 1MB via S3 PUT to node-1
+    And every follower has received the fragment
+    And the composition's chunks are recorded
+    And a client makes a read pin of the bucket at node-1
+    And the composition is deleted via S3 DELETE on node-1
+    Then after 5 seconds every node still holds the chunk
+    And every node serves the object by the pin, and none without it
+    When the client releases the pin at node-2
+    Then within 15 seconds no node answers by the pin
+    And within 30 seconds node-1 no longer holds the chunk
+
   # --- Multi-node integration (requires multi-server harness) ---
 
   @integration

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -257,7 +257,7 @@
+         self.seen(who, id).await?;
+         let longest = terms.longest_pin_ms.unwrap_or(DEFAULT_MAX_PIN_TTL_MS);
+         let longest = clamp_pin_ttl_ms(longest, DEFAULT_MAX_PIN_TTL_MS);
+-        if terms.has_hipaa || longest == 0 {
++        if longest == 0 {
+             // `I-K9`: a compliance bound on the age of a read cannot be overridden.
+             let why = "this namespace takes no read pins";
+             return Err(GatewayError::PreconditionFailed(why.into()));

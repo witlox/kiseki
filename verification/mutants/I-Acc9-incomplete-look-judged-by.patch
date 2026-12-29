@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-composition/src/look.rs b/crates/kiseki-composition/src/look.rs
+index c6f3711e..dd129de8 100644
 --- a/crates/kiseki-composition/src/look.rs
 +++ b/crates/kiseki-composition/src/look.rs
-@@ -106,7 +106,7 @@
+@@ -135,7 +135,7 @@ impl CompositionStore {
+         let names: Vec<&str> = names_above(name).chain([name]).collect();
          let tokens: Vec<_> = names.iter().map(|name| key.token(ns, name)).collect();
-         let NamedRows { rows, behind, seen } =
-             self.storage.rows_named(ns, &tokens, seen, shards)?;
+         let NamedRows { rows, behind, seen } = rows_named(&tokens)?;
 -        if behind != JudgedBy::default() {
 +        if behind != JudgedBy::default() && false {
              return Ok(Looked::Behind(behind));

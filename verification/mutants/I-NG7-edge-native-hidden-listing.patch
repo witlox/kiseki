@@ -1,12 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/asked.rs b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+index fc988a81..2bacd73a 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
-@@ -452,9 +452,6 @@
+@@ -461,9 +461,6 @@ impl InMemoryGateway {
              Err(Verdict::Refused) => Err(GatewayError::AccessDenied),
              Err(_) => {
                  recording::not_there();
 -                if is_there {
 -                    recording::refused();
 -                }
-                 Ok(Some(Vec::new()))
+                 Ok(Vec::new())
              }
          }

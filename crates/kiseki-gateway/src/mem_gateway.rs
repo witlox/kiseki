@@ -184,9 +184,9 @@ use kiseki_view::view::{ViewOps, ViewStore};
 
 use crate::error::GatewayError;
 use crate::ops::{
-    Directory, FileNow, FileRef, GatewayOps, ListedFile, ListedObject, ListedPart, NextVersion,
-    ObjectAttributes, ReadRequest, ReadResponse, ReadSurface, Sends, Tells, Upload, WriteRequest,
-    WriteResponse,
+    ByPin, Directory, FileNow, FileRef, GatewayOps, ListedFile, ListedObject, ListedPart, MadePin,
+    NextVersion, ObjectAttributes, ObjectRef, ReadRequest, ReadResponse, ReadSurface, Sends, Tells,
+    Upload, WriteRequest, WriteResponse,
 };
 use judge::Wants;
 use kiseki_common::locks::LockOrDie;
@@ -198,6 +198,7 @@ mod file_rights;
 pub mod judge;
 mod made;
 pub mod namespaces;
+mod pins;
 pub mod rights;
 mod seal;
 pub mod unnamed;
@@ -459,6 +460,8 @@ pub struct InMemoryGateway {
     view_store: Option<Arc<parking_lot::RwLock<ViewStore>>>,
     /// I-CS2: per shard, when this node last confirmed its store covers
     /// the shard's log (see [`ShardReadConfirm`]).
+    /// Read pins (I-V4).
+    pins: pins::KnownPins,
     read_confirm: std::sync::Mutex<
         std::collections::HashMap<kiseki_common::ids::ShardId, Arc<ShardReadConfirm>>,
     >,
@@ -926,6 +929,7 @@ impl InMemoryGateway {
             forwarder: None,
             view_store: None,
             read_confirm: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pins: pins::KnownPins::default(),
             control_read: std::sync::RwLock::new(None),
             rights_source: std::sync::RwLock::new(None),
             control_confirm: ShardReadConfirm::default(),
@@ -2617,6 +2621,8 @@ pub struct StalenessTerms {
     pub preference_ms: Option<u64>,
     /// Whether HIPAA applies to its data.
     pub has_hipaa: bool,
+    /// How long a read pin may hold, if the tenant's admin has said it (ADR-060 D2).
+    pub longest_pin_ms: Option<u64>,
 }
 
 impl StalenessTerms {
@@ -2625,6 +2631,7 @@ impl StalenessTerms {
     pub const UNKNOWN: Self = Self {
         preference_ms: None,
         has_hipaa: true,
+        longest_pin_ms: None,
     };
 }
 
@@ -2864,6 +2871,7 @@ impl InMemoryGateway {
                 has_hipaa: ns
                     .compliance_tags
                     .contains(&kiseki_composition::namespace::ComplianceTag::Hipaa),
+                longest_pin_ms: None,
             });
         };
         control.staleness_terms(ns.id, ns.tenant_id).await
@@ -3966,6 +3974,307 @@ fn composition_error(e: &kiseki_composition::error::CompositionError) -> Gateway
     }
 }
 
+impl InMemoryGateway {
+    /// The part of the object that `req` asks for. Whoever calls this has judged that they
+    /// may read `comp`, and when it was so.
+    #[allow(clippy::too_many_lines)]
+    async fn content_of(
+        &self,
+        req: &ReadRequest,
+        comp: kiseki_composition::Composition,
+    ) -> Result<ReadResponse, GatewayError> {
+        // Range-aware decrypt: only fetch + decrypt chunks that
+        // intersect [start, end). Per-chunk plaintext is cached by
+        // content-addressed chunk_id; cache hits skip the
+        // envelope::open_envelope call (the dominant cost on
+        // sequential reads).
+        //
+        // Pre-2026-05-07 the read path always reconstructed the
+        // FULL plaintext (sum of all chunks) and then sliced. With
+        // MAX_PLAINTEXT_PER_CHUNK = 64 MiB and a 256 MiB decrypt
+        // cache, any composition larger than 4 chunks made every
+        // range read thrash: 16 chunks × 12 misses/read × 64 MiB ≈
+        // 786 GiB of AES-GCM for one 1 GiB sequential `dd`. The
+        // window-only loop fixes that.
+        //
+        // I-L7: the attribute is opened only for a caller that returns it.
+        let written_ms = written_ms(&comp);
+        let content_type = match req.surface {
+            crate::ops::ReadSurface::Object | crate::ops::ReadSurface::ServersOwn => {
+                self.content_type(&comp).await?
+            }
+            _ => None,
+        };
+        let comp_size = usize::try_from(comp.size).unwrap_or(usize::MAX);
+
+        // Resolve [start, end) against `comp.size` rather than against
+        // an accumulating plaintext — this lets us short-circuit
+        // beyond-EOF and zero-length reads without touching any
+        // chunk.
+        let start = usize::try_from(req.offset).unwrap_or(usize::MAX);
+        if start >= comp_size {
+            tracing::debug!(
+                comp_size,
+                "gateway read: offset beyond EOF — returning empty",
+            );
+            return Ok(ReadResponse {
+                data: Vec::new(),
+                eof: true,
+                content_type,
+                written_ms,
+            });
+        }
+        let length = usize::try_from(req.length).unwrap_or(usize::MAX);
+        let end = std::cmp::min(start.saturating_add(length), comp_size);
+        let eof = end >= comp_size;
+
+        if start == end {
+            // Zero-length read inside the file. No chunks needed.
+            return Ok(ReadResponse {
+                data: Vec::new(),
+                eof,
+                content_type,
+                written_ms,
+            });
+        }
+
+        // Chunk window. Two layouts coexist:
+        //
+        // (a) Regular PUT — the write path splits payloads at
+        //     `MAX_PLAINTEXT_PER_CHUNK` boundaries, so chunk `i`
+        //     covers `[i * MAX_PLAINTEXT_PER_CHUNK,
+        //     i * MAX_PLAINTEXT_PER_CHUNK + plaintext.len())` with
+        //     `plaintext.len() == MAX_PLAINTEXT_PER_CHUNK` for every
+        //     chunk except (possibly) the last. We can skip
+        //     non-overlapping chunks by simple division.
+        //
+        // (b) Multipart-uploaded composition — parts are 1:1 with
+        //     chunks but have arbitrary plaintext sizes
+        //     (`comp.chunk_plaintext_lens` carries them). The
+        //     division shortcut would map every multipart chunk to
+        //     "chunk 0" for tiny objects and silently drop parts 2+;
+        //     we walk every chunk and use the recorded lens to compute
+        //     each chunk's offset.
+        let n_chunks = comp.chunks.len();
+        // chunks_to_read: ordered (i, chunk_id, chunk_start_in_file)
+        // for every chunk that overlaps `[start, end)`. Built without
+        // any I/O so the existing cache/fetch loop below stays the same.
+        // 4th tuple element is the chunk's exact plaintext length. Since
+        // this AEAD stores the tag separately, plaintext length ==
+        // ciphertext length == the `original_len` the EC read path needs
+        // to trim the reassembled stripe (GH #107). The composition is
+        // Raft-replicated, so this is known on every reader node, not just
+        // the fragment holders — correct at 100-node scale.
+        let chunks_to_read: Vec<(usize, kiseki_common::ids::ChunkRef, usize, usize)> =
+            if comp.chunk_plaintext_lens.is_empty() {
+                // Regular grid.
+                let first_chunk = start / MAX_PLAINTEXT_PER_CHUNK;
+                let last_chunk = std::cmp::min(
+                    (end - 1) / MAX_PLAINTEXT_PER_CHUNK,
+                    n_chunks.saturating_sub(1),
+                );
+                comp.chunks
+                    .iter()
+                    .enumerate()
+                    .skip(first_chunk)
+                    .take(last_chunk.saturating_sub(first_chunk).saturating_add(1))
+                    .map(|(i, c)| {
+                        let chunk_start = i.saturating_mul(MAX_PLAINTEXT_PER_CHUNK);
+                        // Every grid chunk is MAX_PLAINTEXT_PER_CHUNK
+                        // except the last, which holds the remainder.
+                        let chunk_plaintext_len = std::cmp::min(
+                            MAX_PLAINTEXT_PER_CHUNK,
+                            comp_size.saturating_sub(chunk_start),
+                        );
+                        (i, c.clone(), chunk_start, chunk_plaintext_len)
+                    })
+                    .collect()
+            } else {
+                // Explicit per-chunk lens (multipart). Walk every chunk,
+                // accumulate offset, keep only those that overlap.
+                let mut out = Vec::with_capacity(n_chunks);
+                let mut chunk_start_in_file: usize = 0;
+                for (i, chunk_id) in comp.chunks.iter().enumerate() {
+                    let chunk_plaintext_len =
+                        comp.chunk_plaintext_lens.get(i).copied().unwrap_or(0) as usize;
+                    let chunk_end_in_file = chunk_start_in_file.saturating_add(chunk_plaintext_len);
+                    if chunk_end_in_file > start && chunk_start_in_file < end {
+                        out.push((
+                            i,
+                            chunk_id.clone(),
+                            chunk_start_in_file,
+                            chunk_plaintext_len,
+                        ));
+                    }
+                    chunk_start_in_file = chunk_end_in_file;
+                }
+                out
+            };
+
+        let mut data = Vec::with_capacity(end - start);
+
+        for (chunk_idx, chunk_ref, chunk_start_in_file, chunk_plaintext_len) in chunks_to_read {
+            let chunk_id = &chunk_ref.chunk_id;
+            // ADR-048 §"Read path" — per-chunk Hot/Cold branch. When
+            // the composition's `chunk_locations[i]` says Cold, we
+            // ignore the chunk fabric and reconstruct via the slab
+            // store. Hot (or the empty/legacy sentinel) falls
+            // through to the existing path.
+            let chunk_location = comp.location_for(chunk_idx);
+
+            // Cache lookup first — `get` returns `Arc<Zeroizing<Vec<u8>>>`,
+            // so the work under the cache mutex is one refcount bump.
+            // The slice memcpy into `data` happens AFTER the lock is
+            // released (the `lock()` MutexGuard temporary is dropped
+            // at the end of the `if let` head expression). This is
+            // what unblocks concurrent readers — pre-2026-05-09 the
+            // cache returned `Vec<u8>` and the 64 MiB clone happened
+            // under the lock, serializing every reader. See the
+            // probe in tests/get_concurrency_scaling.rs.
+            if let Some(cached) = self.decrypt_cache.lock().get(chunk_id) {
+                copy_chunk_range_into(&mut data, &cached[..], chunk_start_in_file, start, end);
+                continue;
+            }
+
+            // Cache miss — read from inline store first (ADR-030),
+            // then block device.
+            let chunk_fetch_started = std::time::Instant::now();
+            // ADR-048 cold-path branch: when the chunk lives in a
+            // slab, fetch the slab + extract the chunk's envelope
+            // bytes + open as usual. Same `Envelope` shape the hot
+            // path produces; the compactor packed the full
+            // serialised envelope into the slab specifically so the
+            // read path can re-use `envelope::open_envelope` here.
+            let cold_envelope: Option<envelope::Envelope> =
+                if let kiseki_common::ChunkRefLocation::Cold {
+                    slab_id,
+                    offset_in_slab,
+                    length,
+                    ..
+                } = chunk_location
+                {
+                    let slab_handle = self
+                        .slab_store
+                        .read()
+                        .lock_or_die("mem_gateway.slab_store_read")
+                        .clone();
+                    if let Some(store) = slab_handle {
+                        let slab_opt = tokio::task::spawn_blocking(move || store.get_slab(slab_id))
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                        if let Some(slab) = slab_opt {
+                            let offset_usize =
+                                usize::try_from(offset_in_slab).unwrap_or(usize::MAX);
+                            let end = offset_usize.saturating_add(length as usize);
+                            if end <= slab.data.len() {
+                                // GH #196: postcard (matches the encode site)
+                                postcard::from_bytes::<envelope::Envelope>(
+                                    &slab.data[offset_usize..end],
+                                )
+                                .ok()
+                            } else {
+                                tracing::warn!(
+                                    ?chunk_id,
+                                    slab_id = %slab_id.0,
+                                    offset_in_slab,
+                                    length,
+                                    slab_len = slab.data.len(),
+                                    "gateway read: slab extract out of range",
+                                );
+                                None
+                            }
+                        } else {
+                            tracing::warn!(
+                                ?chunk_id,
+                                slab_id = %slab_id.0,
+                                "gateway read: slab fetch failed",
+                            );
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            let inline_hit = if cold_envelope.is_some() {
+                None
+            } else if let Some(ref store) = self.small_store {
+                store
+                    .get(&chunk_id.0)
+                    .ok()
+                    .flatten()
+                    .and_then(|d| postcard::from_bytes::<envelope::Envelope>(&d).ok())
+            } else {
+                None
+            };
+
+            let env = if let Some(env) = cold_envelope {
+                env
+            } else if let Some(env) = inline_hit {
+                env
+            } else {
+                // Fall back to chunk store (block device). Pass the exact
+                // chunk length so the EC read path trims the reassembled
+                // stripe precisely instead of stripping trailing zeros
+                // (GH #107 — corrupts ciphertext ending in 0x00).
+                let original_len = u64::try_from(chunk_plaintext_len).ok();
+                match self.chunks.read_chunk(chunk_id, original_len).await {
+                    Ok(env) => env,
+                    Err(e) => {
+                        let shard = self.shard_of(&comp)?;
+                        let sent = self.inline_from_member(shard, chunk_id).await;
+                        sent.ok_or_else(|| {
+                            tracing::warn!(?chunk_id, error = %e, "gateway read: chunks.read_chunk failed");
+                            GatewayError::Upstream(e.to_string())
+                        })?
+                    }
+                }
+            };
+            self.observe_get_phase("chunk_fetch", chunk_fetch_started.elapsed());
+
+            let decrypt_started = std::time::Instant::now();
+            let (decrypted, key_not_after) = self
+                .open_chunk(req.who.tenant(), &chunk_ref, &env)
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(?chunk_id, error = %e, "gateway read: open_chunk failed");
+                })?;
+            self.observe_get_phase("decrypt", decrypt_started.elapsed());
+
+            // Borrow first (slice into output), then move into cache.
+            // Same "borrow then move" pattern as the pre-fix path —
+            // no extra clone on the miss path.
+            copy_chunk_range_into(&mut data, &decrypted, chunk_start_in_file, start, end);
+
+            // Bounded eviction ensures cache stays under MAX_CACHE_BYTES.
+            self.decrypt_cache
+                .lock()
+                .insert(*chunk_id, decrypted, key_not_after);
+        }
+
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        let returned: u64 = (end - start) as u64;
+        self.bytes_read.fetch_add(returned, Ordering::Relaxed);
+        if let Some(c) = self
+            .chunk_read_bytes_metric
+            .read()
+            .lock_or_die("mem_gateway.chunk_read_bytes_metric")
+            .as_ref()
+        {
+            c.inc_by(returned);
+        }
+
+        Ok(ReadResponse {
+            data,
+            eof,
+            content_type,
+            written_ms,
+        })
+    }
+}
+
 #[async_trait::async_trait]
 impl GatewayOps for InMemoryGateway {
     async fn identity(
@@ -4291,295 +4600,7 @@ impl GatewayOps for InMemoryGateway {
             }
         }
 
-        // Range-aware decrypt: only fetch + decrypt chunks that
-        // intersect [start, end). Per-chunk plaintext is cached by
-        // content-addressed chunk_id; cache hits skip the
-        // envelope::open_envelope call (the dominant cost on
-        // sequential reads).
-        //
-        // Pre-2026-05-07 the read path always reconstructed the
-        // FULL plaintext (sum of all chunks) and then sliced. With
-        // MAX_PLAINTEXT_PER_CHUNK = 64 MiB and a 256 MiB decrypt
-        // cache, any composition larger than 4 chunks made every
-        // range read thrash: 16 chunks × 12 misses/read × 64 MiB ≈
-        // 786 GiB of AES-GCM for one 1 GiB sequential `dd`. The
-        // window-only loop fixes that.
-        //
-        // I-L7: the attribute is opened only for a caller that returns it.
-        let written_ms = written_ms(&comp);
-        let content_type = match req.surface {
-            crate::ops::ReadSurface::Object | crate::ops::ReadSurface::ServersOwn => {
-                self.content_type(&comp).await?
-            }
-            _ => None,
-        };
-        let comp_size = usize::try_from(comp.size).unwrap_or(usize::MAX);
-
-        // Resolve [start, end) against `comp.size` rather than against
-        // an accumulating plaintext — this lets us short-circuit
-        // beyond-EOF and zero-length reads without touching any
-        // chunk.
-        let start = usize::try_from(req.offset).unwrap_or(usize::MAX);
-        if start >= comp_size {
-            tracing::debug!(
-                comp_size,
-                "gateway read: offset beyond EOF — returning empty",
-            );
-            return Ok(ReadResponse {
-                data: Vec::new(),
-                eof: true,
-                content_type,
-                written_ms,
-            });
-        }
-        let length = usize::try_from(req.length).unwrap_or(usize::MAX);
-        let end = std::cmp::min(start.saturating_add(length), comp_size);
-        let eof = end >= comp_size;
-
-        if start == end {
-            // Zero-length read inside the file. No chunks needed.
-            return Ok(ReadResponse {
-                data: Vec::new(),
-                eof,
-                content_type,
-                written_ms,
-            });
-        }
-
-        // Chunk window. Two layouts coexist:
-        //
-        // (a) Regular PUT — the write path splits payloads at
-        //     `MAX_PLAINTEXT_PER_CHUNK` boundaries, so chunk `i`
-        //     covers `[i * MAX_PLAINTEXT_PER_CHUNK,
-        //     i * MAX_PLAINTEXT_PER_CHUNK + plaintext.len())` with
-        //     `plaintext.len() == MAX_PLAINTEXT_PER_CHUNK` for every
-        //     chunk except (possibly) the last. We can skip
-        //     non-overlapping chunks by simple division.
-        //
-        // (b) Multipart-uploaded composition — parts are 1:1 with
-        //     chunks but have arbitrary plaintext sizes
-        //     (`comp.chunk_plaintext_lens` carries them). The
-        //     division shortcut would map every multipart chunk to
-        //     "chunk 0" for tiny objects and silently drop parts 2+;
-        //     we walk every chunk and use the recorded lens to compute
-        //     each chunk's offset.
-        let n_chunks = comp.chunks.len();
-        // chunks_to_read: ordered (i, chunk_id, chunk_start_in_file)
-        // for every chunk that overlaps `[start, end)`. Built without
-        // any I/O so the existing cache/fetch loop below stays the same.
-        // 4th tuple element is the chunk's exact plaintext length. Since
-        // this AEAD stores the tag separately, plaintext length ==
-        // ciphertext length == the `original_len` the EC read path needs
-        // to trim the reassembled stripe (GH #107). The composition is
-        // Raft-replicated, so this is known on every reader node, not just
-        // the fragment holders — correct at 100-node scale.
-        let chunks_to_read: Vec<(usize, kiseki_common::ids::ChunkRef, usize, usize)> =
-            if comp.chunk_plaintext_lens.is_empty() {
-                // Regular grid.
-                let first_chunk = start / MAX_PLAINTEXT_PER_CHUNK;
-                let last_chunk = std::cmp::min(
-                    (end - 1) / MAX_PLAINTEXT_PER_CHUNK,
-                    n_chunks.saturating_sub(1),
-                );
-                comp.chunks
-                    .iter()
-                    .enumerate()
-                    .skip(first_chunk)
-                    .take(last_chunk.saturating_sub(first_chunk).saturating_add(1))
-                    .map(|(i, c)| {
-                        let chunk_start = i.saturating_mul(MAX_PLAINTEXT_PER_CHUNK);
-                        // Every grid chunk is MAX_PLAINTEXT_PER_CHUNK
-                        // except the last, which holds the remainder.
-                        let chunk_plaintext_len = std::cmp::min(
-                            MAX_PLAINTEXT_PER_CHUNK,
-                            comp_size.saturating_sub(chunk_start),
-                        );
-                        (i, c.clone(), chunk_start, chunk_plaintext_len)
-                    })
-                    .collect()
-            } else {
-                // Explicit per-chunk lens (multipart). Walk every chunk,
-                // accumulate offset, keep only those that overlap.
-                let mut out = Vec::with_capacity(n_chunks);
-                let mut chunk_start_in_file: usize = 0;
-                for (i, chunk_id) in comp.chunks.iter().enumerate() {
-                    let chunk_plaintext_len =
-                        comp.chunk_plaintext_lens.get(i).copied().unwrap_or(0) as usize;
-                    let chunk_end_in_file = chunk_start_in_file.saturating_add(chunk_plaintext_len);
-                    if chunk_end_in_file > start && chunk_start_in_file < end {
-                        out.push((
-                            i,
-                            chunk_id.clone(),
-                            chunk_start_in_file,
-                            chunk_plaintext_len,
-                        ));
-                    }
-                    chunk_start_in_file = chunk_end_in_file;
-                }
-                out
-            };
-
-        let mut data = Vec::with_capacity(end - start);
-
-        for (chunk_idx, chunk_ref, chunk_start_in_file, chunk_plaintext_len) in chunks_to_read {
-            let chunk_id = &chunk_ref.chunk_id;
-            // ADR-048 §"Read path" — per-chunk Hot/Cold branch. When
-            // the composition's `chunk_locations[i]` says Cold, we
-            // ignore the chunk fabric and reconstruct via the slab
-            // store. Hot (or the empty/legacy sentinel) falls
-            // through to the existing path.
-            let chunk_location = comp.location_for(chunk_idx);
-
-            // Cache lookup first — `get` returns `Arc<Zeroizing<Vec<u8>>>`,
-            // so the work under the cache mutex is one refcount bump.
-            // The slice memcpy into `data` happens AFTER the lock is
-            // released (the `lock()` MutexGuard temporary is dropped
-            // at the end of the `if let` head expression). This is
-            // what unblocks concurrent readers — pre-2026-05-09 the
-            // cache returned `Vec<u8>` and the 64 MiB clone happened
-            // under the lock, serializing every reader. See the
-            // probe in tests/get_concurrency_scaling.rs.
-            if let Some(cached) = self.decrypt_cache.lock().get(chunk_id) {
-                copy_chunk_range_into(&mut data, &cached[..], chunk_start_in_file, start, end);
-                continue;
-            }
-
-            // Cache miss — read from inline store first (ADR-030),
-            // then block device.
-            let chunk_fetch_started = std::time::Instant::now();
-            // ADR-048 cold-path branch: when the chunk lives in a
-            // slab, fetch the slab + extract the chunk's envelope
-            // bytes + open as usual. Same `Envelope` shape the hot
-            // path produces; the compactor packed the full
-            // serialised envelope into the slab specifically so the
-            // read path can re-use `envelope::open_envelope` here.
-            let cold_envelope: Option<envelope::Envelope> =
-                if let kiseki_common::ChunkRefLocation::Cold {
-                    slab_id,
-                    offset_in_slab,
-                    length,
-                    ..
-                } = chunk_location
-                {
-                    let slab_handle = self
-                        .slab_store
-                        .read()
-                        .lock_or_die("mem_gateway.slab_store_read")
-                        .clone();
-                    if let Some(store) = slab_handle {
-                        let slab_opt = tokio::task::spawn_blocking(move || store.get_slab(slab_id))
-                            .await
-                            .ok()
-                            .and_then(Result::ok);
-                        if let Some(slab) = slab_opt {
-                            let offset_usize =
-                                usize::try_from(offset_in_slab).unwrap_or(usize::MAX);
-                            let end = offset_usize.saturating_add(length as usize);
-                            if end <= slab.data.len() {
-                                // GH #196: postcard (matches the encode site)
-                                postcard::from_bytes::<envelope::Envelope>(
-                                    &slab.data[offset_usize..end],
-                                )
-                                .ok()
-                            } else {
-                                tracing::warn!(
-                                    ?chunk_id,
-                                    slab_id = %slab_id.0,
-                                    offset_in_slab,
-                                    length,
-                                    slab_len = slab.data.len(),
-                                    "gateway read: slab extract out of range",
-                                );
-                                None
-                            }
-                        } else {
-                            tracing::warn!(
-                                ?chunk_id,
-                                slab_id = %slab_id.0,
-                                "gateway read: slab fetch failed",
-                            );
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-            let inline_hit = if cold_envelope.is_some() {
-                None
-            } else if let Some(ref store) = self.small_store {
-                store
-                    .get(&chunk_id.0)
-                    .ok()
-                    .flatten()
-                    .and_then(|d| postcard::from_bytes::<envelope::Envelope>(&d).ok())
-            } else {
-                None
-            };
-
-            let env = if let Some(env) = cold_envelope {
-                env
-            } else if let Some(env) = inline_hit {
-                env
-            } else {
-                // Fall back to chunk store (block device). Pass the exact
-                // chunk length so the EC read path trims the reassembled
-                // stripe precisely instead of stripping trailing zeros
-                // (GH #107 — corrupts ciphertext ending in 0x00).
-                let original_len = u64::try_from(chunk_plaintext_len).ok();
-                match self.chunks.read_chunk(chunk_id, original_len).await {
-                    Ok(env) => env,
-                    Err(e) => {
-                        let shard = self.shard_of(&comp)?;
-                        let sent = self.inline_from_member(shard, chunk_id).await;
-                        sent.ok_or_else(|| {
-                            tracing::warn!(?chunk_id, error = %e, "gateway read: chunks.read_chunk failed");
-                            GatewayError::Upstream(e.to_string())
-                        })?
-                    }
-                }
-            };
-            self.observe_get_phase("chunk_fetch", chunk_fetch_started.elapsed());
-
-            let decrypt_started = std::time::Instant::now();
-            let (decrypted, key_not_after) = self
-                .open_chunk(req.who.tenant(), &chunk_ref, &env)
-                .await
-                .inspect_err(|e| {
-                    tracing::warn!(?chunk_id, error = %e, "gateway read: open_chunk failed");
-                })?;
-            self.observe_get_phase("decrypt", decrypt_started.elapsed());
-
-            // Borrow first (slice into output), then move into cache.
-            // Same "borrow then move" pattern as the pre-fix path —
-            // no extra clone on the miss path.
-            copy_chunk_range_into(&mut data, &decrypted, chunk_start_in_file, start, end);
-
-            // Bounded eviction ensures cache stays under MAX_CACHE_BYTES.
-            self.decrypt_cache
-                .lock()
-                .insert(*chunk_id, decrypted, key_not_after);
-        }
-
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
-        let returned: u64 = (end - start) as u64;
-        self.bytes_read.fetch_add(returned, Ordering::Relaxed);
-        if let Some(c) = self
-            .chunk_read_bytes_metric
-            .read()
-            .lock_or_die("mem_gateway.chunk_read_bytes_metric")
-            .as_ref()
-        {
-            c.inc_by(returned);
-        }
-
-        Ok(ReadResponse {
-            data,
-            eof,
-            content_type,
-            written_ms,
-        })
+        self.content_of(&req, comp).await
     }
 
     // tracing::instrument removed from hot path (B3). Same rationale
@@ -5212,6 +5233,74 @@ impl GatewayOps for InMemoryGateway {
             // It says nothing about the file.
             Verdict::Elsewhere => None,
         }
+    }
+
+    async fn make_pin(
+        &self,
+        who: &Requester,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        ttl_ms: Option<u64>,
+    ) -> Result<MadePin, GatewayError> {
+        self.pin_made(who, namespace_id, ttl_ms).await
+    }
+
+    async fn release_pin(&self, who: &Requester, by: ByPin) -> Result<(), GatewayError> {
+        self.pin_released(who, by).await
+    }
+
+    async fn read_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        which: ObjectRef<'_>,
+        (offset, length): (u64, u64),
+    ) -> Result<(CompositionId, ReadResponse), GatewayError> {
+        let row = self.pinned_object(who, by, which, judge::Wants::Read);
+        let row = row.await?;
+        let id = row.id;
+        let req = ReadRequest {
+            who: who.clone(),
+            namespace_id: by.namespace,
+            composition_id: id,
+            offset,
+            length,
+            surface: ReadSurface::Object,
+        };
+        Ok((id, self.content_of(&req, row).await?))
+    }
+
+    async fn attributes_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        which: ObjectRef<'_>,
+    ) -> Result<(CompositionId, ObjectAttributes), GatewayError> {
+        let row = self.pinned_object(who, by, which, judge::Wants::Attributes);
+        let row = row.await?;
+        let told = ObjectAttributes {
+            size: row.size,
+            content_type: self.content_type(&row).await?,
+            written_ms: written_ms(&row),
+        };
+        Ok((row.id, told))
+    }
+
+    async fn list_pinned(
+        &self,
+        who: &Requester,
+        by: ByPin,
+        prefix: &str,
+    ) -> Result<Vec<ListedObject>, GatewayError> {
+        let shown = self.pinned_names(who, by, prefix).await?.into_iter();
+        let files = shown.filter(|(_, there)| there.object.node.is_file());
+        let listed = files.map(|(key, there)| ListedObject {
+            key,
+            file: there.file,
+            object: there.object.id,
+            size: there.object.size,
+            written_ms: there.object.node.at_ms,
+        });
+        Ok(listed.collect())
     }
 
     #[tracing::instrument(skip(self, who, prefix), fields(tenant_id = %who.tenant().0, namespace_id = %namespace_id.0))]
@@ -6186,6 +6275,7 @@ mod read_bound_tests {
             read_bound_ms(StalenessTerms {
                 preference_ms,
                 has_hipaa: false,
+                ..StalenessTerms::default()
             })
         };
         assert_eq!(bound(None), 5_000);
@@ -6200,6 +6290,7 @@ mod read_bound_tests {
             read_bound_ms(StalenessTerms {
                 preference_ms,
                 has_hipaa: true,
+                ..StalenessTerms::default()
             })
         };
         assert_eq!(bound(None), 2_000);

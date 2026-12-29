@@ -459,6 +459,20 @@ if the policy lets them do `kiseki:ChangeRights` on the bucket itself.
 Only the tenant's own admin may use these commands. A change is in the audit log, with
 the bucket and without whom the list or the policy names. They take the same options as `access-key`.
 
+### read-pins
+
+```
+kiseki-admin read-pins show <bucket>
+kiseki-admin read-pins longest <bucket> <seconds>|none|default
+```
+
+How long a [read pin](grpc.md#read-pins) of the bucket may last. While there is one, the bucket's log
+and the content of deleted objects stay, so a long pin costs space. The default is 300 seconds, which is
+also the most. `none` lets nobody make one. What you set counts for pins that are made from then on; one that
+is there keeps its time, except with `none`, after which no pin of the bucket answers.
+
+Only the tenant's own admin may use these commands. They take the same options as `access-key`.
+
 ### operation-records
 
 ```

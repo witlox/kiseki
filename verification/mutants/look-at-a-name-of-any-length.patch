@@ -1,8 +1,10 @@
+diff --git a/crates/kiseki-composition/src/look.rs b/crates/kiseki-composition/src/look.rs
+index c6f3711e..80918328 100644
 --- a/crates/kiseki-composition/src/look.rs
 +++ b/crates/kiseki-composition/src/look.rs
-@@ -70,7 +70,7 @@
-         shards: &[ShardId],
+@@ -128,7 +128,7 @@ impl CompositionStore {
          key: &dyn NameKey,
+         rows_named: impl FnOnce(&[NameToken]) -> Result<NamedRows, PersistentStoreError>,
      ) -> Result<Looked, CompositionError> {
 -        if name.len() > LONGEST_NAME {
 +        if name.len() > LONGEST_NAME * 2 {

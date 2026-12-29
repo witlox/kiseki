@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/pins.rs
++++ b/crates/kiseki-log/src/pins.rs
+@@ -193,7 +193,7 @@
+         for pin in self.live.values_mut() {
+             pin.age.add(ms);
+         }
+-        let over = self.live.values().filter(|p| p.is_over());
++        let over = self.live.values().filter(|p| p.is_over() && p.pin.asked.ttl_ms == 0);
+         let over: Vec<_> = over.map(|p| p.pin.asked.id).collect();
+         self.end(&over)
+     }

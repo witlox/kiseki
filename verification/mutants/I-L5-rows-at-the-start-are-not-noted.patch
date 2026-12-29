@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -828,7 +828,7 @@
-         let living = rows.filter(|(_, e)| !e.tombstoned);
+@@ -951,7 +951,7 @@
+         let living = rows.filter(|(key, e)| self.is_needed(key, e));
          overrides.shard(
              self.shard_id,
 -            living.map(|((tenant, chunk), e)| (*tenant, *chunk, &e.placement[..])),

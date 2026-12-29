@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -927,7 +927,6 @@
+         for key in &chunks {
+             self.show_place(*key);
+         }
+-        self.newly_tombstoned.extend(chunks);
+     }
+ 
+     /// Bring the node's index of places up to date with one row, after a

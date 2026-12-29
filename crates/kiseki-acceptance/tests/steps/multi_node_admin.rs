@@ -3407,8 +3407,8 @@ async fn then_every_node_still_holds(w: &mut KisekiWorld, secs: u64) {
     assert_eq!(
         holders,
         vec![1, 2, 3],
-        "a retention hold is in force, yet a node reclaimed the deleted chunk \
-         {chunks:?} (ADR-051 rev 2 Alternative C)"
+        "a retention hold or a read pin is in force, yet a node reclaimed the deleted chunk \
+         {chunks:?} (ADR-051 rev 2 Alternative C, ADR-060 D3)"
     );
 }
 
@@ -3422,7 +3422,7 @@ async fn then_node1_reclaims(w: &mut KisekiWorld, secs: u64) {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the hold is released, yet node-1 still holds the deleted chunk \
+            "the hold or the pin is released, yet node-1 still holds the deleted chunk \
              {chunks:?} after {secs}s (holders {holders:?})"
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;

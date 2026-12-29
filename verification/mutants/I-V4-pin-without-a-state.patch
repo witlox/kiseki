@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/pinned.rs
++++ b/crates/kiseki-composition/src/pinned.rs
+@@ -167,7 +167,7 @@
+             };
+             Some((*shard, part))
+         };
+-        let parts = entries.iter().map(part).collect::<Option<_>>()?;
++        let parts = entries.iter().filter_map(part).collect();
+         Some(Self { parts, own })
+     }
+ 

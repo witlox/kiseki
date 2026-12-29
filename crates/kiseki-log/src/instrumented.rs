@@ -274,6 +274,18 @@ impl LogOps for InstrumentedLogOps {
         self.inner.read_index(shard_id).await
     }
 
+    async fn pin_call(
+        &self,
+        shard_id: ShardId,
+        call: crate::pins::PinCall,
+    ) -> Result<crate::pins::PinAnswer, LogError> {
+        self.inner.pin_call(shard_id, call).await
+    }
+
+    async fn pins_here(&self, shard_id: ShardId) -> Result<Vec<crate::pins::PinEntry>, LogError> {
+        self.inner.pins_here(shard_id).await
+    }
+
     async fn transfer_shard_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {
         self.inner.transfer_shard_leader(shard_id, to).await
     }
@@ -398,6 +410,10 @@ impl LogOps for InstrumentedLogOps {
 
     fn counts_chunk_references(&self) -> bool {
         self.inner.counts_chunk_references()
+    }
+
+    fn keeps_pins(&self) -> bool {
+        self.inner.keeps_pins()
     }
 
     async fn take_tombstoned_chunks(

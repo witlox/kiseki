@@ -35,6 +35,7 @@ pub mod node_lifecycle;
 pub mod operation_records;
 pub mod policy;
 pub mod policy_text;
+pub mod read_pins;
 pub mod replication;
 pub mod retention;
 pub mod rights;

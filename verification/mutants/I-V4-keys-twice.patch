@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -100,7 +100,7 @@
+     ranges.sort_unstable();
+     let mut next = [0; 32];
+     for (start, end) in ranges {
+-        if start != next {
++        if start > next {
+             return false;
+         }
+         next = end;

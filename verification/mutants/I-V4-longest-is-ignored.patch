@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -313,7 +313,7 @@
+             // As of now: every shard that has acknowledged a write is in the map.
+             self.await_control_of_now(until).await?;
+             let (ns, longest) = self.takes_pins(who, namespace, until).await?;
+-            let ttl_ms = clamp_pin_ttl_ms(ttl_ms.unwrap_or(DEFAULT_TTL_MS), longest);
++            let ttl_ms = clamp_pin_ttl_ms(ttl_ms.unwrap_or(DEFAULT_TTL_MS), DEFAULT_MAX_PIN_TTL_MS + longest * 0);
+             let steps = self.steps_of(&log, &ns).await?;
+             let asked = AskedPin {
+                 id: PinId::new_v4(),

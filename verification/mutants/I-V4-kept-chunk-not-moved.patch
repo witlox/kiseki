@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -884,7 +884,7 @@
+         let Ok(i) = usize::try_from(slot) else {
+             return false;
+         };
+-        if (entry.tombstoned && !self.pins.keep(&key))
++        if entry.tombstoned
+             || entry.placement.get(i) != Some(&from)
+             || entry.placement.contains(&to)
+         {

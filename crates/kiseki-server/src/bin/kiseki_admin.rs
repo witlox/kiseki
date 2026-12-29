@@ -25,6 +25,8 @@ mod idp_fetch;
 mod operation_records;
 #[path = "admin/providers.rs"]
 mod providers;
+#[path = "admin/read_pins.rs"]
+mod read_pins;
 #[path = "admin/records_kept.rs"]
 mod records_kept;
 #[path = "admin/records_read.rs"]
@@ -955,6 +957,11 @@ enum Command {
         step: operation_records::Step,
         control: ServerTarget,
     },
+    /// `read-pins …`: how long a read pin of a bucket may last (`I-V4`).
+    ReadPins {
+        step: read_pins::Step,
+        control: ServerTarget,
+    },
     /// `rights <show|set>`: the rights inside the tenant whose admin asks
     /// (ADR-059 D8), as [`Command::AccessKey`].
     Rights {
@@ -1122,6 +1129,9 @@ fn print_usage() {
          \x20 identity-provider remove <issuer>\n\
          \x20 identity-provider end-sessions <issuer>|--all    Nothing issued before now counts\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
+         \x20 read-pins show <bucket>       How long a read pin of the bucket may last\n\
+         \x20 read-pins longest <bucket> <seconds>|none|default   Set it, at most 300\n\
+         \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 operation-records show         Which records are kept of what is done with your\n\
          \x20                                tenant's data, as its admin\n\
          \x20 operation-records reads on|off [<bucket>]   Record reads and listings too\n\
@@ -1259,6 +1269,10 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "access-key" => parse_access_key(&args[i..]),
         "unnamed" => parse_unnamed(&args[i..]),
         "rights" => parse_rights(&args[i..]),
+        "read-pins" => {
+            let asked = read_pins::parse(&args[i..]);
+            asked.map(|(step, control)| Command::ReadPins { step, control })
+        }
         "operation-records" => {
             let asked = operation_records::parse(&args[i..]);
             asked.map(|(step, control)| Command::OperationRecords { step, control })
@@ -3264,6 +3278,7 @@ fn main() {
             control,
         } => run_unnamed(&step, &bucket, &control, json),
         Command::IdentityProvider { step, control } => providers::run(step, &control, json),
+        Command::ReadPins { step, control } => read_pins::run(&step, &control, json),
         Command::OperationRecords { step, control } => {
             operation_records::run(&step, &control, json)
         }

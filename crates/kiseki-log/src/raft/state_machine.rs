@@ -22,6 +22,7 @@ use super::last_about::LastAbout;
 use super::types::{LogResponse, LogTypeConfig};
 use crate::delta::{Delta, DeltaHeader, DeltaPayload, OperationType};
 use crate::intent::PerspectiveSeq;
+use crate::pins::Pins;
 use crate::raft_store::{IncorporateItem, LogCommand, NewChunkMeta};
 use crate::round::Voters;
 use crate::settled::Settled;
@@ -199,7 +200,7 @@ struct SnapshotChunks {
     pending_decrements: Vec<(ChunkKeyBytes, u64)>,
 }
 
-/// The shard's splits, a fourth section after [`SnapshotChunks`].
+/// The shard's splits, a fourth section after [`SnapshotChunks`]. The fifth is its [`Pins`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SnapshotSplits {
     splits: Splits,
@@ -213,26 +214,31 @@ type Sections = (
     Option<SnapshotTopology>,
     Option<SnapshotChunks>,
     Option<SnapshotSplits>,
+    Option<Pins>,
 );
 
 fn decode_snapshot(data: &[u8]) -> io::Result<Sections> {
     let bad = |e| io::Error::new(io::ErrorKind::InvalidData, e);
     let (snap, rest): (ShardSnapshot, &[u8]) = postcard::take_from_bytes(data).map_err(bad)?;
     if rest.is_empty() {
-        return Ok((snap, None, None, None));
+        return Ok((snap, None, None, None, None));
     }
     let (topology, rest): (SnapshotTopology, &[u8]) =
         postcard::take_from_bytes(rest).map_err(bad)?;
     if rest.is_empty() {
-        return Ok((snap, Some(topology), None, None));
+        return Ok((snap, Some(topology), None, None, None));
     }
     let (chunks, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
-    let splits = if rest.is_empty() {
+    if rest.is_empty() {
+        return Ok((snap, Some(topology), Some(chunks), None, None));
+    }
+    let (splits, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
+    let pins = if rest.is_empty() {
         None
     } else {
         Some(postcard::from_bytes(rest).map_err(bad)?)
     };
-    Ok((snap, Some(topology), Some(chunks), splits))
+    Ok((snap, Some(topology), Some(chunks), Some(splits), pins))
 }
 
 /// #372's durable snapshot file, shared with the audit group (D29a-i).
@@ -393,6 +399,8 @@ pub struct ShardSmInner {
     /// sweep last asked ([`Self::take_tombstoned`]). Local, not replicated:
     /// a snapshot install and a log replay fill it again.
     pub(crate) newly_tombstoned: Vec<(OrgId, ChunkId)>,
+    /// The shard's read pins (`I-V4`).
+    pub(crate) pins: Pins,
 }
 
 impl Voters {
@@ -517,6 +525,7 @@ impl ShardSmInner {
             passed: Some(BTreeSet::new()),
             last_about: LastAbout::default(),
             newly_tombstoned: Vec::new(),
+            pins: Pins::default(),
         }
     }
 
@@ -875,7 +884,7 @@ impl ShardSmInner {
         let Ok(i) = usize::try_from(slot) else {
             return false;
         };
-        if entry.tombstoned
+        if (entry.tombstoned && !self.pins.keep(&key))
             || entry.placement.get(i) != Some(&from)
             || entry.placement.contains(&to)
         {
@@ -887,12 +896,47 @@ impl ShardSmInner {
         true
     }
 
+    /// Whether an object or a read pin needs the chunk of this row.
+    fn is_needed(&self, key: &(OrgId, ChunkId), row: &ClusterChunkStateEntry) -> bool {
+        !row.tombstoned || self.pins.keep(key)
+    }
+
+    /// The row as everybody has to take it who asks whether the chunk is needed. If only a read
+    /// pin needs it, its count is 0 and it is not tombstoned: it is kept, moved and repaired as
+    /// any other one.
+    pub(crate) fn chunk_row(&self, key: &(OrgId, ChunkId)) -> Option<ClusterChunkStateEntry> {
+        self.cluster_chunk_state
+            .get(key)
+            .map(|row| self.as_needed(key, row))
+    }
+
+    /// See [`Self::chunk_row`].
+    pub(crate) fn as_needed(
+        &self,
+        key: &(OrgId, ChunkId),
+        row: &ClusterChunkStateEntry,
+    ) -> ClusterChunkStateEntry {
+        ClusterChunkStateEntry {
+            tombstoned: !self.is_needed(key, row),
+            ..row.clone()
+        }
+    }
+
+    /// No read pin keeps these any more. Now the reclaim sweep has to hear of them.
+    fn let_go(&mut self, chunks: Vec<(OrgId, ChunkId)>) {
+        for key in &chunks {
+            self.show_place(*key);
+        }
+        self.newly_tombstoned.extend(chunks);
+    }
+
     /// Bring the node's index of places up to date with one row, after a
     /// change of its place or of whether it lives (I-L5).
     fn show_place(&self, key: (OrgId, ChunkId)) {
         if let Some(o) = &self.placement_overrides {
             let row = self.cluster_chunk_state.get(&key);
-            let place = row.filter(|e| !e.tombstoned).map(|e| &e.placement[..]);
+            let row = row.filter(|e| self.is_needed(&key, e));
+            let place = row.map(|e| &e.placement[..]);
             o.row((self.shard_id, key.0), key.1, place);
         }
     }
@@ -904,7 +948,7 @@ impl ShardSmInner {
         overrides: Arc<kiseki_common::placement_overrides::PlacementOverrides>,
     ) {
         let rows = self.cluster_chunk_state.iter();
-        let living = rows.filter(|(_, e)| !e.tombstoned);
+        let living = rows.filter(|(key, e)| self.is_needed(key, e));
         overrides.shard(
             self.shard_id,
             living.map(|((tenant, chunk), e)| (*tenant, *chunk, &e.placement[..])),
@@ -1076,6 +1120,7 @@ impl ShardSmInner {
                         "Create references a tombstoned chunk — row revived",
                     );
                     entry.tombstoned = false;
+                    self.pins.revived(&key);
                     self.show_place(key);
                 }
             }
@@ -1122,6 +1167,13 @@ impl ShardSmInner {
         }
     }
 
+    /// The deltas below this may go (`I-L4`): every consumer has passed them, and every read
+    /// pin. `None`: there is no consumer.
+    pub(crate) fn gc_boundary(&self) -> Option<SequenceNumber> {
+        let boundary = self.watermarks.gc_boundary()?;
+        Some(self.pins.bound(boundary))
+    }
+
     /// Drop deltas below the consumer GC boundary (I-L4) and delete
     /// their offloaded inline payloads (I-SF6). Runs on every applied
     /// `AdvanceWatermark` — the command is Raft-replicated and the
@@ -1134,7 +1186,7 @@ impl ShardSmInner {
     /// cumulative committed count (split-trigger input), matching the
     /// existing `truncate_log` semantics.
     fn prune_deltas_below_gc_boundary(&mut self) {
-        let Some(boundary) = self.watermarks.gc_boundary() else {
+        let Some(boundary) = self.gc_boundary() else {
             return;
         };
         // `deltas` is sorted ascending by sequence (tip += 1, push).
@@ -1252,6 +1304,7 @@ impl ShardSmInner {
             born: self.born.clone(),
         };
         data.extend(postcard::to_stdvec(&splits).map_err(io::Error::other)?);
+        data.extend(postcard::to_stdvec(&self.pins).map_err(io::Error::other)?);
         if data.len() > snapshot_size_cap() {
             snapshot_over_cap_counter()
                 .with_label_values(&[&self.shard_id.0.to_string()])
@@ -1446,6 +1499,7 @@ impl ShardSmInner {
                     // unusual (would mean concurrent decrement +
                     // re-create) but defensible.
                     if std::mem::take(&mut entry.tombstoned) {
+                        self.pins.revived(&key);
                         self.show_place(key);
                     }
                 }
@@ -1479,6 +1533,25 @@ impl ShardSmInner {
             LogCommand::Birth { part } => self.birth(part, log_index),
             LogCommand::BeginMerge { number, into } => self.begin_merge(*number, *into, log_index),
             LogCommand::Join { part } => self.join(part, log_index),
+            LogCommand::MakePins { asked } => {
+                let now = || {
+                    let born_of = self.born.iter().map(|b| b.of).collect();
+                    let range = (self.range_start, self.range_end);
+                    (SequenceNumber(self.tip), range, born_of)
+                };
+                let made = asked.iter().map(|a| self.pins.make(*a, now, log_index));
+                LogResponse::Pinned(made.collect())
+            }
+            LogCommand::ReleasePins { which } => {
+                let free = self.pins.release(which);
+                self.let_go(free);
+                LogResponse::Ok
+            }
+            LogCommand::AgePins { after, ms } => {
+                let free = self.pins.add_to_ages(*after, *ms);
+                self.let_go(free);
+                LogResponse::Ok
+            }
             LogCommand::RelocateChunkFragment {
                 tenant_id_bytes,
                 chunk_id,
@@ -1502,8 +1575,10 @@ impl ShardSmInner {
                     entry.refcount = entry.refcount.saturating_sub(1);
                     if !was_tombstoned && crate::shard_kernel::chunk_tombstones(entry.refcount) {
                         entry.tombstoned = true;
-                        tombstoned_now = true;
-                        self.newly_tombstoned.push(key);
+                        tombstoned_now = !self.pins.dropped(key, log_index);
+                        if tombstoned_now {
+                            self.newly_tombstoned.push(key);
+                        }
                         self.show_place(key);
                     }
                 } else {
@@ -1724,7 +1799,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         snapshot: <C as openraft::RaftTypeConfig>::SnapshotData,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let (snap, topology, chunks, splits) = decode_snapshot(&data)?;
+        let (snap, topology, chunks, splits, pins) = decode_snapshot(&data)?;
         // #372: openraft purges the log up to an installed snapshot, so it
         // must survive a restart as a built one does.
         if let Some(ref path) = self.snapshot_path {
@@ -1739,6 +1814,8 @@ impl RaftStateMachine<C> for ShardStateMachine {
             persist_snapshot(path, meta, &data)?;
         }
         let mut inner = self.state();
+        // First: which rows count for the index of places is a question of the pins.
+        inner.pins = pins.unwrap_or_default();
         if let Some(c) = chunks {
             let key = |(t, c): ChunkKeyBytes| (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
             inner.cluster_chunk_state = c.rows.into_iter().map(|(k, v)| (key(k), v)).collect();
@@ -3613,7 +3690,7 @@ mod tests {
             ..ShardSnapshot::default()
         };
         let bytes = postcard::to_stdvec(&snap).unwrap();
-        let (decoded, topo, _chunks, _splits) = decode_snapshot(&bytes).unwrap();
+        let (decoded, topo, _chunks, _splits, _pins) = decode_snapshot(&bytes).unwrap();
         assert_eq!(decoded.tip, 5);
         assert!(topo.is_none());
     }
