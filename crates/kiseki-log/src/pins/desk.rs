@@ -56,6 +56,12 @@ impl<A: Copy + Send + 'static, M: Send + 'static> Desk<A, M> {
         waiting.drain(..some).collect()
     }
 
+    /// The command that was under way is done, or failed. What nobody waits for any more is in
+    /// no later one.
+    pub(crate) async fn settled(&self) {
+        drop(self.turn.lock().await);
+    }
+
     /// Ask for this. `commit` does it for those that wait then, this one or others, in one
     /// command, and has an answer for each.
     pub(crate) async fn ask<C, F>(self: &Arc<Self>, asked: A, commit: C) -> Result<M, LogError>
