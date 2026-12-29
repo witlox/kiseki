@@ -53,19 +53,17 @@ pub const fn stream_open_admitted(active_tenant_streams: u64, max_streams_per_te
 /// idempotency dedup lookup (`0 = ExecuteFresh`, `1 = ReplayDedup`,
 /// `2 = RejectLeaseFenced`).
 ///
-/// A stale fencing token is rejected (`2`) even when `in_dedup_table` is `true`.
+/// A stale fencing token is rejected (`2`) even when `in_dedup_table` is `true`. A write that
+/// names no lease presents 0, which is never a token (ADR-042 §9.1): it is not fenced.
 #[must_use]
 pub const fn fenced_write_check_order(
-    has_lease_history: bool,
+    has_lease: bool,
     current_fencing_token: u64,
     presented_fencing_token: u64,
     in_dedup_table: bool,
 ) -> u8 {
-    let token_ok = if has_lease_history {
-        presented_fencing_token == current_fencing_token
-    } else {
-        presented_fencing_token == 0
-    };
+    let token_ok = presented_fencing_token == 0
+        || (has_lease && presented_fencing_token == current_fencing_token);
     if !token_ok {
         2
     } else if in_dedup_table {
