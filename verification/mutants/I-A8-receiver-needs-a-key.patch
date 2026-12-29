@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -195,7 +195,7 @@
+     while let Some(part) = parts.recv().await {
+         let part = match part {
+             // No key opens anything in them, so they are there without one.
+-            events @ (Part::Events { .. } | Part::Told(_) | Part::ToldTo { .. }) => {
++            events @ (Part::Events { .. } | Part::Told(_) | Part::ToldTo { .. }) if false => {
+                 taken(told(events, None), &to).await?;
+                 continue;
+             }

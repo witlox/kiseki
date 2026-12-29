@@ -535,6 +535,9 @@ message RecordLimits {
   optional uint64 kept_ms = 2;
   // Millionths of the node's capacity.
   optional uint64 share_ppm = 3;
+  // How long the audit group keeps its own events: keys, logins, admin actions, policies,
+  // workflows. The cluster's only, and set by itself.
+  optional uint64 events_kept_ms = 4;
 }
 
 message GetRecordLimitsRequest {}
@@ -590,9 +593,23 @@ message RecordPipeline {
   repeated OfNode nodes = 5;
   // What ended before this had been removed already, at some node.
   uint64 from_ms = 6;
+  // The receiver has the events of the tenant's own stream up to this number ...
+  uint64 events_confirmed = 7;
+  // ... and the stream has them up to this one.
+  uint64 events_last = 8;
 }
 
-message FetchOperationRecordsRequest {}
+message FetchOperationRecordsRequest {
+  // It takes the events of the tenant's own stream too: what admins did, keys, logins. They come first.
+  bool events = 1;
+}
+
+// Whoever has everything that came before this in the answer has every event up to number `last`.
+// To confirm it, give it back as it is.
+message EventsFetched {
+  uint64 pipeline = 1;
+  uint64 last = 2;
+}
 
 // Whoever has everything that came before this in the answer has every record of the node of a
 // request that ended before `to_ms`. To confirm it, give it back as it is.
@@ -606,12 +623,16 @@ message RecordsFetched {
 message ConfirmOperationRecordsRequest {
   // The last of each node.
   repeated RecordsFetched fetched = 1;
+  // The last one.
+  EventsFetched events = 2;
 }
 
 message ConfirmOperationRecordsResponse {
   // Of these it holds. Of another something came late, or the pipeline was turned off in between:
   // the next answer has it.
   repeated uint64 node_ids = 1;
+  // It holds of the events.
+  bool events = 2;
 }
 
 message GiveUpRecordsRequest {
@@ -706,15 +727,39 @@ message OperationRecordsPart {
     // In an answer for a receiver: the tenant's admin has it go on without them.
     bool given_up = 6;
   }
+  // Before the first event, in an answer for a receiver.
+  message Events {
+    // It had those up to this number.
+    uint64 confirmed = 1;
+    // The first that is still there, or the next one if there is none.
+    uint64 first = 2;
+    // Before what time events may have been removed, as the limits of the audit log say. 0: none.
+    uint64 removed_before_ms = 3;
+  }
+  message Event {
+    // Its number in the tenant's stream. They go up one by one.
+    uint64 sequence = 1;
+    // By the clock of the node where it happened.
+    uint64 at_ms = 2;
+    string type = 3;
+    string actor = 4;
+    string text = 5;
+  }
+  message Told {
+    repeated Event events = 1;
+  }
   // There is more: ask again. Without this at its end, an answer for a receiver has all there is.
   message More {}
   oneof part {
     Node node = 1;
     Records records = 2;
     Unreadable unreadable = 3;
-    // These two are in answers for a receiver only.
+    // These are in answers for a receiver only.
     RecordsFetched fetched = 4;
     More more = 5;
+    Events events = 6;
+    Told told = 7;
+    EventsFetched events_fetched = 8;
   }
 }
 

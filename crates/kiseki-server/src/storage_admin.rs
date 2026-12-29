@@ -25,6 +25,7 @@ use kiseki_chunk_cluster::repair_tracker::{
 };
 use kiseki_chunk_cluster::scrub_scheduler::ScrubScheduler;
 use kiseki_common::ids::{ChunkId, ShardId};
+use kiseki_control::control_audit::reason;
 use kiseki_log::traits::LogOps;
 use kiseki_proto::v1 as pb;
 use kiseki_proto::v1::storage_admin_service_server::StorageAdminService;
@@ -370,7 +371,7 @@ impl StorageAdminGrpc {
                 d if d.is_empty() => audit_text![action, ": applied"],
                 d => audit_text![action, ": applied (", d, ")"],
             },
-            Err(status) => audit_text![action, ": refused: ", Reported(status.message())],
+            Err(status) => audit_text![action, ": refused: ", Reported(reason(status))],
         };
         if let Err(e) = audit
             .append_committed(self.admin_record(admin, tenant, outcome))

@@ -198,7 +198,7 @@ impl Ledger {
     /// What more than half of the nodes have reached by their own clocks, and have handed over.
     /// Whatever the clock of one node says, the leader's too, this is not later than now. `None` as long
     /// as there are not two: nobody can tell then whether the one is right.
-    fn reached_ms(&self) -> Option<u64> {
+    pub(crate) fn reached_ms(&self) -> Option<u64> {
         let there = self.nodes.values();
         let there = there.filter(|node| !node.gone && node.last.is_some());
         let mut reached: Vec<_> = there.map(|node| node.complete_to_ms).collect();
@@ -268,8 +268,20 @@ impl Ledger {
         }
     }
 
-    fn is_held(&self, tenant: Uuid) -> bool {
+    pub(crate) fn is_held(&self, tenant: Uuid) -> bool {
         self.holds.contains_key(&tenant)
+    }
+
+    /// One of those with a hold.
+    pub(crate) fn any_held(&self) -> Option<Uuid> {
+        self.holds.keys().next().copied()
+    }
+
+    /// Those whose time counts.
+    pub(crate) fn there(&self) -> Vec<NodeId> {
+        let there = self.nodes.iter();
+        let there = there.filter(|(_, node)| !node.gone && node.last.is_some());
+        there.map(|(id, _)| NodeId(*id)).collect()
     }
 
     /// Whether `tenant` has the most of what is there, and all together more than there may be
@@ -472,4 +484,4 @@ impl Ledger {
 
 #[cfg(test)]
 #[path = "removal_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;

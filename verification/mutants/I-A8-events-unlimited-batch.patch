@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -322,7 +322,7 @@
+             })
+         });
+         let may = first.filter(|remove| self.may_remove_events(remove, reached, &keepers));
+-        may.take(EVENT_REMOVALS).collect()
++        may.collect()
+     }
+ 
+     /// Those that have been past their time for longest.

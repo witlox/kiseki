@@ -3306,6 +3306,10 @@ pub async fn run_main(
         let gauges = crate::operation_records::room::Gauges {
             filled: metrics.audit_records_device_permille.clone(),
             waits: metrics.audit_pipeline_oldest_timestamp.clone(),
+            ages: crate::operation_records::ages::Gauges {
+                marked: metrics.audit_events_marked_timestamp.clone(),
+                overdue: metrics.audit_events_overdue_timestamp.clone(),
+            },
             stopped: metrics.audit_records_no_room.clone(),
             without: metrics.audit_records_tenants_without_room.clone(),
             spool: [
@@ -3318,7 +3322,7 @@ pub async fn run_main(
             way,
             &gw,
             object_flush_interval(),
-            cluster_control_store.clone(),
+            cluster_control_store.clone().zip(control_copy.clone()),
             (disks, Some(gauges)),
         )
         .map_err(|e| format!("the audit spool in {}: {e}", dir.display()))?;

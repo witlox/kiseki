@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/receiver.rs
++++ b/crates/kiseki-audit/src/raft/receiver.rs
+@@ -114,7 +114,7 @@
+         // The stream has to have got that far.
+         let holds = self.operations.is_pipeline(tenant, generation)
+             && SequenceNumber(events) <= self.tip(Some(tenant));
+-        (nodes, holds, is_news || holds && has < events)
++        (nodes, holds, is_news)
+     }
+ 
+     /// The receiver of the pipeline `generation` has these.

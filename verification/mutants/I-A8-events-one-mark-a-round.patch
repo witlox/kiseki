@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/ages.rs
++++ b/crates/kiseki-server/src/operation_records/ages.rs
+@@ -162,7 +162,7 @@
+             next.extend(due.removable.iter().copied().map(Age::Remove));
+         }
+         // Of each stream only the first mark can go, and then there may be another.
+-        if next.is_empty() || batches == BATCHES {
++        if next.is_empty() || batches == 1 {
+             return Ok(Some(due));
+         }
+         batches += 1;

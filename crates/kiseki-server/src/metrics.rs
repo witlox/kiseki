@@ -97,6 +97,10 @@ pub struct KisekiMetrics {
     pub audit_pipeline_oldest_timestamp: IntGauge,
     /// So many tenants get no record on this node, if it is not all of them (I-A8).
     pub audit_records_tenants_without_room: IntGauge,
+    /// When the audit group last agreed what time it is (`I-A8`).
+    pub audit_events_marked_timestamp: IntGauge,
+    /// Since when the oldest event of the audit group is past its time (`I-A8`).
+    pub audit_events_overdue_timestamp: IntGauge,
     /// What waits on this node's own disk (I-A8).
     pub audit_spool_bytes: IntGauge,
     /// How much may (I-A8).
@@ -497,6 +501,25 @@ impl KisekiMetrics {
         .expect("metric");
         registry
             .register(Box::new(audit_pipeline_oldest_timestamp.clone()))
+            .expect("register");
+        let audit_events_marked_timestamp = IntGauge::new(
+            "kiseki_audit_events_marked_timestamp_seconds",
+            "When the audit log last set the time that its own events are as old as by (Unix \
+             time); about once a day. 0 at every node but the leader of the audit log",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_events_marked_timestamp.clone()))
+            .expect("register");
+        let audit_events_overdue_timestamp = IntGauge::new(
+            "kiseki_audit_events_overdue_timestamp_seconds",
+            "Since when the oldest event is past its time that the audit log keeps all the same, \
+             for a hold or a pipeline (Unix time); 0 if there is none, and at every node but the \
+             leader of the audit log",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_events_overdue_timestamp.clone()))
             .expect("register");
         let audit_spool_bytes = IntGauge::new(
             "kiseki_audit_spool_bytes",
@@ -927,6 +950,8 @@ impl KisekiMetrics {
             audit_records_no_room,
             audit_pipeline_oldest_timestamp,
             audit_records_tenants_without_room,
+            audit_events_marked_timestamp,
+            audit_events_overdue_timestamp,
             audit_spool_bytes,
             audit_spool_max_bytes,
             identity_provider_keys_age,

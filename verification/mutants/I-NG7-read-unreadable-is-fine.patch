@@ -1,9 +1,9 @@
 --- a/crates/kiseki-server/src/bin/admin/records_read.rs
 +++ b/crates/kiseki-server/src/bin/admin/records_read.rs
-@@ -228,7 +228,7 @@
-                 || from_ms < of.removed_before_ms
-         }
-         Part::Records(_) | Part::Fetched(_) | Part::More(_) => false,
+@@ -249,7 +249,7 @@
+         | Part::Events(_)
+         | Part::Told(_)
+         | Part::EventsFetched(_) => false,
 -        Part::Unreadable(_) => true,
 +        Part::Unreadable(_) => false,
      }

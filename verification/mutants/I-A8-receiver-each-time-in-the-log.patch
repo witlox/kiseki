@@ -1,0 +1,13 @@
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -601,8 +601,8 @@
+                 by,
+             } => {
+                 let look = |state: &AuditSmInner| state.receives(tenant, generation, &of, events);
+-                let (nodes, holds, is_news) = self.now(look).await?;
+-                if !is_news {
++                let (nodes, holds, _) = self.now(look).await?;
++                if false {
+                     return Ok(Answer::Received {
+                         nodes,
+                         events: holds,

@@ -200,7 +200,8 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
   # ADR-009 (2026-12-28), I-A8. A segment is removed as a whole, the oldest first, and only when
   # nobody holds it. This is for want of room: the least age is a day, so that part is in tests
   # of the ledger only. No retention hold on data covers the segments, so their bytes go too
-  # (ADR-009 §4, ADR-051). Mutants: I-A8, I-C2b-holds-keep-segments.
+  # (ADR-009 §4, ADR-051). The log's own events leave after 90 days at least, so here is only that
+  # they begin to age (§8). Mutants: I-A8, I-C2b-holds-keep-segments, I-A8-events-never-age.
   @integration @s3 @lemma:I-A8
   Scenario: Records of operations leave the audit log when they may, and it says up to when (I-A8)
     Given a 3-node mTLS kiseki cluster of its own with small disks
@@ -210,6 +211,7 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     And a cluster admin sets a retention hold on the data of a namespace
     And clients store more at every node than there is room for records
     Then none of the tenant's records has left when it is time
+    And the audit log has set the time from which its own events grow old
     When the tenant's admin lifts the hold
     Then the oldest records leave at every node, and the audit log says up to when
     And the disks get that room back, for no retention hold covers the audit log
@@ -226,6 +228,7 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     When the tenant's receiver fetches what there is
     Then the oldest records leave at every node, and the audit log says up to when
     And the receiver has a record of every write, once
+    And the receiver has the tenant's own events too, once
 
   # ADR-009 §4 (2026-12-29), the ceiling. Nothing that is held is removed for it, so new
   # records have to stay out. Mutant: I-A8-nobody-is-told.

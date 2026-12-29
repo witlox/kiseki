@@ -48,9 +48,9 @@ pub async fn watch(
 
 /// In seconds since 1970: since when something waits for the receiver of a tenant's records. 0 if
 /// nothing does, or if another node leads the group.
-async fn waits_since(group: &OpenRaftAuditStore) -> i64 {
-    let oldest = |ledger: &Ledger| ledger.waiting().iter().map(|of| of.since_ms).min();
-    let oldest = group.operations(oldest).await.ok().flatten();
+pub(super) async fn waits_since(group: &OpenRaftAuditStore) -> i64 {
+    let waiting = group.waiting().await.unwrap_or_default();
+    let oldest = waiting.iter().map(|of| of.since_ms).min();
     oldest.map_or(0, |ms| i64::try_from(ms / 1000).unwrap_or(i64::MAX))
 }
 

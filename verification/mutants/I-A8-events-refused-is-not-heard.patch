@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -475,7 +475,7 @@
+             let latest = crate::store::now_ms().saturating_add(crate::operations::AHEAD_MS);
+             let is_ahead = file.complete_to_ms > latest;
+             let mut heard = self.heard.lock().lock_or_die("audit.heard");
+-            heard.hear(tokio::time::Instant::now(), file.node, is_ahead);
++            heard.hear(tokio::time::Instant::now(), file.node, false);
+             drop(heard);
+             if is_ahead {
+                 // Its records could not be removed for as long as it is ahead (`I-A8`).

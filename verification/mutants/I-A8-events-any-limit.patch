@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -208,7 +208,7 @@
+         match age {
+             Age::Mark { at_ms } => self.mark(*at_ms),
+             Age::Keep { kept_ms } => {
+-                if !(EVENTS_KEPT_LEAST_MS..=EVENTS_KEPT_MOST_MS).contains(kept_ms) {
++                if !(..=EVENTS_KEPT_MOST_MS).contains(kept_ms) {
+                     return false;
+                 }
+                 let ages = &mut self.ages;

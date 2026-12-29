@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -3606,7 +3606,7 @@
+     let events_arr = json_array_value(body, "events").unwrap_or("[]");
+     let events = json_array_elements(events_arr);
+     // I-A8: none is not the same as that nothing happened.
+-    let before = json_u64(body, "removed_before_ms").filter(|ms| *ms > 0);
++    let before = json_u64(body, "removed_before_ms").filter(|ms| *ms > u64::MAX - 1);
+     let before = before.map_or_else(String::new, |ms| {
+         let before = records_read::shown(ms);
+         format!("// what was recorded before {before} may have been removed\n")

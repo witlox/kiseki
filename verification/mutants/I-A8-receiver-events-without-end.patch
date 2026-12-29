@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/events.rs
++++ b/crates/kiseki-audit/src/operations/events.rs
+@@ -77,7 +77,7 @@
+             Some(last) if last < told.last => after = Some(last),
+             _ => return Ok(false),
+         }
+-        if left == 0 || Instant::now() >= until {
++        if left == 0 {
+             return Ok(true);
+         }
+     }

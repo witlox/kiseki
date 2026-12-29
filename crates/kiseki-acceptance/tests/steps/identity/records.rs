@@ -76,6 +76,8 @@ pub(super) struct Trail {
     pub(super) gaps: Vec<(u64, [u64; 2])>,
     /// Up to when a node's records were removed.
     pub(super) removed: std::collections::BTreeMap<u64, u64>,
+    /// For a receiver: the tenant's own events, with their numbers.
+    pub(super) events: Vec<(u64, String)>,
 }
 
 pub(super) fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String> {
@@ -96,6 +98,14 @@ pub(super) fn told_by(lines: &str) -> Trail {
     let mut trail = Trail::default();
     for line in lines.lines() {
         let line: serde_json::Value = serde_json::from_str(line).expect("JSON");
+        if let Some(number) = line["event"].as_u64() {
+            let text = line["text"].as_str().expect("a text").to_owned();
+            trail.events.push((number, text));
+            continue;
+        }
+        if !line["events_after"].is_null() {
+            continue;
+        }
         let at = |value: &serde_json::Value| ms_of(value.as_str().expect("a time"));
         let node = line["node"].as_u64().expect("a node");
         if let Some(gaps) = line["gaps"].as_array() {

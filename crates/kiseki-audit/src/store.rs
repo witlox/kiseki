@@ -119,6 +119,12 @@ pub trait AuditOps {
     /// Query audit events for a tenant or system shard.
     fn query(&self, q: &AuditQuery) -> Vec<AuditEvent>;
 
+    /// Like [`Self::query`], and before what time events may have left that stream: whoever finds
+    /// none must not think that nothing happened (`I-A8`). 0 if none ever leaves.
+    fn query_told(&self, q: &AuditQuery) -> (Vec<AuditEvent>, u64) {
+        (self.query(q), 0)
+    }
+
     /// Get the tip (latest sequence) for a tenant or system shard.
     fn tip(&self, tenant_id: Option<OrgId>) -> SequenceNumber;
 

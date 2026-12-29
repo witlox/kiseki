@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/receiver.rs
++++ b/crates/kiseki-audit/src/raft/receiver.rs
+@@ -84,7 +84,7 @@
+         let mut bytes = 0;
+         let fits = |(n, event): &(usize, &AuditEvent)| {
+             bytes += size(event);
+-            *n == 0 || bytes <= BYTES_AT_ONCE
++            bytes <= BYTES_AT_ONCE
+         };
+         let some = stream.events[from..].iter().take(limit.min(EVENTS_AT_ONCE));
+         let some = some.enumerate().take_while(fits);

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/events.rs
++++ b/crates/kiseki-audit/src/operations/events.rs
+@@ -42,7 +42,7 @@
+     to: &mpsc::Sender<Part>,
+ ) -> Result<(), NoAnswer> {
+     let is_more = with_events && events(lists, tenant, to).await?;
+-    fetch(lists, objects, tenant, now_ms, is_more, to).await
++    fetch(lists, objects, tenant, now_ms, is_more && false, to).await
+ }
+ 
+ /// Give what the receiver of `tenant` does not have of them. Gives whether there is more. It ends early when nobody

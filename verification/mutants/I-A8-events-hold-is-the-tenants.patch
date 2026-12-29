@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -169,7 +169,7 @@
+     fn of(&self, of: Option<OrgId>) -> (Option<Uuid>, Option<Uuid>) {
+         let Some(OrgId(of)) = of else {
+             // They may be about any tenant. But no tenant's receiver ever gets them.
+-            return (self.held, None);
++            return (None, None);
+         };
+         let held = self.ledger.is_held(of).then_some(of);
+         (held, self.ledger.has_receiver(of).then_some(of))

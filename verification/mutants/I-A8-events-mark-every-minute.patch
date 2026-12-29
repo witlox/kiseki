@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -185,7 +185,7 @@
+         // No event that is there is of a later time.
+         let time = at_ms.max(reached).saturating_add(WINDOW_MS);
+         let is_due = time >= self.ages.last_mark_ms.saturating_add(DAY_MS);
+-        (agree && is_due).then_some(time)
++        (agree && (is_due || time > self.ages.last_mark_ms)).then_some(time)
+     }
+ 
+     fn mark(&mut self, at_ms: u64) -> bool {

@@ -65,19 +65,36 @@ fn records(parts: Vec<Sent>) -> Vec<pb::OperationRecord> {
     parts.into_iter().flat_map(of).collect()
 }
 
-/// And after it what it may confirm.
-async fn a_receiver_gets_the_same<L: Link + Clone>(
+async fn happens(way: &ToTheLeader, of: OrgId) {
+    let id = Some(*of.0.as_bytes());
+    let taken = way
+        .group
+        .append_event("KeyRotation", "admin", id, "rotated");
+    taken.await.unwrap();
+}
+
+/// And the events of the tenant's own stream before it, if it takes them, and after each what it may confirm.
+async fn a_receiver_gets_the_same(
     there: &dyn RecordsReader,
-    way: L,
+    way: ToTheLeader,
     found: &[pb::OperationRecord],
 ) {
-    let refused = there.fetch(TENANT).await.unwrap().next().await.unwrap();
+    for of in [TENANT, OTHER, TENANT] {
+        happens(&way, of).await;
+    }
+    let refused = there
+        .fetch(TENANT, true)
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap();
     assert_eq!(refused.unwrap_err().code(), Code::FailedPrecondition);
-    let keeping = super::super::keeping::Keeping(way);
+    let keeping = super::super::keeping::Keeping(way.clone());
     keeping.set_pipeline(TENANT, true).await.unwrap();
     // The place of the first one is free when its task has ended.
     let mut answer = loop {
-        match there.fetch(TENANT).await {
+        match there.fetch(TENANT, true).await {
             Ok(answer) => break answer,
             Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
         }
@@ -89,13 +106,54 @@ async fn a_receiver_gets_the_same<L: Link + Clone>(
     let Some(Sent::Fetched(up_to)) = fetched.last().cloned() else {
         panic!("{fetched:?}");
     };
+    let Sent::Events(head) = &fetched[0] else {
+        panic!("{fetched:?}");
+    };
+    assert_eq!((head.confirmed, head.first), (0, 1));
+    let Sent::Told(told) = &fetched[1] else {
+        panic!("{fetched:?}");
+    };
+    let told: Vec<_> = told.events.iter().collect();
+    let texts = told
+        .iter()
+        .map(|e| (e.sequence, &*e.r#type, &*e.actor, &*e.text));
+    let wanted = [1, 2].map(|n| (n, "KeyRotation", "admin", "rotated"));
+    assert_eq!(texts.collect::<Vec<_>>(), wanted);
+    assert!(told[0].at_ms > 0);
+    let Sent::EventsFetched(events) = fetched[2] else {
+        panic!("{fetched:?}");
+    };
     assert_eq!(records(fetched), found);
-    let confirmed = keeping.confirm(TENANT, vec![up_to], "CN=r".to_owned());
-    assert_eq!(confirmed.await.unwrap(), [1]);
+    let confirm = |events| keeping.confirm(TENANT, vec![up_to], events, "CN=r".to_owned());
+    let old = pb::EventsFetched {
+        pipeline: 0,
+        ..events
+    };
+    assert_eq!(confirm(Some(old)).await.unwrap(), (vec![1], false));
+    assert_eq!(keeping.pipeline(TENANT).await.unwrap().events_confirmed, 0);
+    assert_eq!(confirm(Some(events)).await.unwrap(), (vec![1], true));
+    let alone = keeping.confirm(TENANT, vec![], Some(events), "CN=r".to_owned());
+    assert_eq!(alone.await.unwrap(), (vec![], true));
     let now = keeping.pipeline(TENANT).await.unwrap();
+    assert_eq!((now.events_confirmed, now.events_last), (2, 2));
     let confirmed = (now.nodes[0].confirmed_ms, &*now.last_by);
     assert_eq!(confirmed, (up_to.to_ms, "CN=r"));
     assert!(now.last_ms > 0);
+}
+
+/// Events have nothing that a key opens. Whoever does not ask for them gets none.
+async fn events_need_no_key(away: &dyn RecordsReader) {
+    for (with_events, wanted) in [(true, 3), (false, 0)] {
+        let mut answer = away.fetch(TENANT, with_events).await.unwrap();
+        let mut events = 0;
+        while let Some(Ok(part)) = answer.next().await {
+            events += usize::from(matches!(
+                part.part.unwrap(),
+                Sent::Events(_) | Sent::Told(_) | Sent::EventsFetched(_)
+            ));
+        }
+        assert_eq!(events, wanted);
+    }
 }
 
 /// From a request to what the tenant's admin reads. After the shred the records are there, and
@@ -199,6 +257,8 @@ async fn a_tenants_admin_reads_who_did_what() {
     let away = reading(Some(DeltaCodecError::KeyUnavailable));
     let refused = parts(&away, TENANT).await.unwrap_err();
     assert_eq!(refused.code(), Code::Unavailable);
+    happens(&way, TENANT).await;
+    events_need_no_key(&away).await;
 }
 
 #[derive(Clone)]
@@ -349,7 +409,7 @@ async fn receivers_have_places_of_their_own() {
     for n in 1..=4 {
         admins.push(reading.read(tenant(n), 0, u64::MAX).await.unwrap());
     }
-    let fetch = |n| reading.fetch(tenant(n));
+    let fetch = |n| reading.fetch(tenant(n), false);
     let first = fetch(1).await.unwrap();
     let full = |refused: Result<Parts, Status>| refused.err().unwrap().code();
     assert_eq!(full(fetch(1).await), Code::ResourceExhausted);
@@ -373,7 +433,7 @@ async fn receivers_have_places_of_their_own() {
 #[tokio::test(start_paused = true)]
 async fn who_was_refused_has_the_next_place_a_minute_later() {
     let (reading, _) = over(TenNodes);
-    let fetch = |n| reading.fetch(OrgId(Uuid::from_u128(n)));
+    let fetch = |n| reading.fetch(OrgId(Uuid::from_u128(n)), false);
     let sleep = |s| tokio::time::sleep(Duration::from_secs(s));
     let first = fetch(1).await.unwrap();
     let _second = fetch(2).await.unwrap();

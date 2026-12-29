@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/control_audit.rs
++++ b/crates/kiseki-server/src/control_audit.rs
+@@ -362,7 +362,7 @@
+                 whose,
+                 kept.unwrap_or_else(nothing),
+                 share.unwrap_or_else(nothing),
+-                events.unwrap_or_else(nothing),
++                events.filter(|_| false).unwrap_or_else(nothing),
+                 ": ",
+                 outcome
+             ];

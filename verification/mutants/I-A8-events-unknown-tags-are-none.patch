@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/ages.rs
++++ b/crates/kiseki-server/src/operation_records/ages.rs
+@@ -80,7 +80,7 @@
+ 
+     async fn round(&mut self, group: &OpenRaftAuditStore) {
+         let hipaa = || async {
+-            let state = self.control.recent(MAX_AGE).await.ok()?;
++            let Ok(state) = self.control.recent(MAX_AGE).await else { return Some(Vec::new()) };
+             Some(state.hipaa_tenants().await)
+         };
+         let due = round(group, hipaa, now_ms()).await;

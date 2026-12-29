@@ -20,7 +20,7 @@ use std::time::Duration;
 use kiseki_common::ids::OrgId;
 use kiseki_common::locks::LockOrDie;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tonic::Status;
+use tonic::{Code, Status};
 use tracing::Instrument;
 
 use crate::retention::DurableHold;
@@ -344,6 +344,25 @@ pub enum AuditPhase {
     Refused(String),
 }
 
+/// What the audit log says of an error. The tenant can get it, so it names no server and no address
+/// (D39d). An error of these kinds can be that of a connection or of a Raft group, which do.
+#[must_use]
+pub fn reason(status: &Status) -> String {
+    match status.code() {
+        code @ (Code::Unavailable
+        | Code::DeadlineExceeded
+        | Code::Internal
+        | Code::Unknown
+        | Code::Cancelled
+        | Code::ResourceExhausted
+        | Code::DataLoss) => {
+            tracing::warn!(?code, error = status.message(), "a recorded action failed");
+            format!("{code:?}; the server's log says why")
+        }
+        _ => status.message().to_owned(),
+    }
+}
+
 /// Commits control-plane audit records.
 #[tonic::async_trait]
 pub trait ControlAuditRecorder: Send + Sync {
@@ -460,7 +479,7 @@ where
             });
         let phase = match &result {
             Ok(_) => AuditPhase::Applied,
-            Err(s) => AuditPhase::Refused(s.message().to_owned()),
+            Err(s) => AuditPhase::Refused(reason(s)),
         };
         if let Err(e) = recorder.commit(&actor, &action, &phase).await {
             tracing::warn!(
@@ -480,6 +499,45 @@ where
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// D39d: a tenant gets its trail, and an error of a connection names a server.
+    #[test]
+    fn a_trail_says_why_without_naming_a_server() {
+        let at = "connect to 10.0.0.7:9300: refused";
+        for code in [
+            Code::Unavailable,
+            Code::DeadlineExceeded,
+            Code::Internal,
+            Code::Unknown,
+            Code::Cancelled,
+            Code::ResourceExhausted,
+            Code::DataLoss,
+        ] {
+            let told = reason(&Status::new(code, at));
+            assert_eq!(told, format!("{code:?}; the server's log says why"));
+        }
+        let refused = Status::not_found("no such hold");
+        assert_eq!(reason(&refused), "no such hold");
+    }
+
+    #[tokio::test]
+    async fn the_outcome_on_record_names_no_server() {
+        let phases = Arc::new(Phases::default());
+        let action = ControlAuditAction::SetRecordPipeline {
+            tenant: OrgId(uuid::Uuid::nil()),
+            on: true,
+        };
+        let recorder: Arc<dyn ControlAuditRecorder> = Arc::clone(&phases) as _;
+        let failed = audited(recorder, "a".to_owned(), action, || async {
+            Err::<(), _>(Status::unavailable("10.0.0.7"))
+        });
+        assert_eq!(failed.await.unwrap_err().message(), "10.0.0.7");
+        let seen = phases.0.lock().unwrap();
+        assert!(
+            matches!(&seen[1], AuditPhase::Refused(why) if !why.contains("10.0")),
+            "{seen:?}"
+        );
+    }
 
     #[derive(Default)]
     struct Phases(Mutex<Vec<AuditPhase>>);

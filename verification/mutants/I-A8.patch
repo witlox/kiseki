@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/ledger/removal.rs
 +++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
-@@ -204,7 +204,7 @@
+@@ -269,7 +269,7 @@
      }
  
-     fn is_held(&self, tenant: Uuid) -> bool {
+     pub(crate) fn is_held(&self, tenant: Uuid) -> bool {
 -        self.holds.contains_key(&tenant)
 +        self.holds.contains_key(&tenant) && tenant.is_nil()
      }
  
-     /// Whether `tenant` has the most of what is there, and all together more than there may be
+     /// One of those with a hold.

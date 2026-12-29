@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_kept.rs
++++ b/crates/kiseki-server/src/bin/admin/records_kept.rs
+@@ -52,7 +52,7 @@
+         ["limits", "events", days, "days"] => {
+             let days: u64 = days.parse().ok()?;
+             Some(Kept::SetLimits(pb::RecordLimits {
+-                events_kept_ms: Some(days.checked_mul(DAY_MS)?),
++                kept_ms: Some(days.checked_mul(DAY_MS)?),
+                 ..Default::default()
+             }))
+         }

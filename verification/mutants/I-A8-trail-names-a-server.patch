@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/control_audit.rs
++++ b/crates/kiseki-control/src/control_audit.rs
+@@ -479,7 +479,7 @@
+             });
+         let phase = match &result {
+             Ok(_) => AuditPhase::Applied,
+-            Err(s) => AuditPhase::Refused(reason(s)),
++            Err(s) => AuditPhase::Refused(s.message().to_owned()),
+         };
+         if let Err(e) = recorder.commit(&actor, &action, &phase).await {
+             tracing::warn!(

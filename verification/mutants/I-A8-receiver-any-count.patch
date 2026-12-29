@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/receiver.rs
++++ b/crates/kiseki-audit/src/raft/receiver.rs
+@@ -86,7 +86,7 @@
+             bytes += size(event);
+             *n == 0 || bytes <= BYTES_AT_ONCE
+         };
+-        let some = stream.events[from..].iter().take(limit.min(EVENTS_AT_ONCE));
++        let some = stream.events[from..].iter().take(limit);
+         let some = some.enumerate().take_while(fits);
+         let first = stream.events.first().map(|e| e.sequence.0);
+         EventsTold {

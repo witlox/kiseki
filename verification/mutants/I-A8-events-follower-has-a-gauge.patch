@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/ages.rs
++++ b/crates/kiseki-server/src/operation_records/ages.rs
+@@ -117,7 +117,7 @@
+         self.told = overdue;
+         let Some(gauges) = &self.gauges else { return };
+         let seconds = |ms: u64| i64::try_from(ms / 1000).unwrap_or(i64::MAX);
+-        let marked = due.map_or(0, |due| seconds(due.last_mark_ms));
++        let marked = due.map_or(1, |due| seconds(due.last_mark_ms));
+         gauges.marked.set(marked);
+         let since = overdue.map_or(0, |overdue| seconds(overdue.since_ms));
+         gauges.overdue.set(since);

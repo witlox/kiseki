@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -181,7 +181,7 @@
+     /// The time of a mark that is set now, if the leader says `at_ms`.
+     fn mark_at(&self, at_ms: u64) -> Option<u64> {
+         let reached = self.operations.reached_ms()?;
+-        let agree = at_ms.abs_diff(reached) <= WINDOW_MS;
++        let agree = at_ms > 0 && reached > 0;
+         // No event that is there is of a later time.
+         let time = at_ms.max(reached).saturating_add(WINDOW_MS);
+         let is_due = time >= self.ages.last_mark_ms.saturating_add(DAY_MS);

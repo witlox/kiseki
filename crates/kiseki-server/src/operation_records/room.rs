@@ -154,6 +154,8 @@ fn size(path: &Path) -> u64 {
 pub struct Gauges {
     /// Since when something waits for a tenant's receiver.
     pub waits: prometheus::IntGauge,
+    /// Of the audit group's own events.
+    pub ages: super::ages::Gauges,
     /// Thousandths of the fullest device.
     pub filled: prometheus::IntGauge,
     /// 1 if nobody gets a place, by what the group or the spool says.

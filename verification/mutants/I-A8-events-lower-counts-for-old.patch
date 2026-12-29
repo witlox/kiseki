@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -166,7 +166,7 @@
+                 ages.kept_ms = *kept_ms;
+                 ages.highest_ms = ages.highest_ms.max(*kept_ms);
+                 for kept in ages.marks.values_mut() {
+-                    *kept = (*kept).max(*kept_ms);
++                    *kept = *kept_ms;
+                 }
+                 true
+             }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -183,7 +183,7 @@
+         let reached = self.operations.reached_ms()?;
+         let agree = at_ms.abs_diff(reached) <= WINDOW_MS;
+         // No event that is there is of a later time.
+-        let time = at_ms.max(reached).saturating_add(WINDOW_MS);
++        let time = at_ms.saturating_add(WINDOW_MS);
+         let is_due = time >= self.ages.last_mark_ms.saturating_add(DAY_MS);
+         (agree && is_due).then_some(time)
+     }

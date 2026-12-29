@@ -85,7 +85,7 @@ async fn answer<L: Lists>(lists: &L, there: &There) -> Vec<Part> {
             all.push(part);
         }
     };
-    let give = async move { fetch(lists, there, tenant(1), 0, &to).await.unwrap() };
+    let give = async move { fetch(lists, there, tenant(1), 0, false, &to).await.unwrap() };
     tokio::join!(give, take);
     all
 }
@@ -134,7 +134,7 @@ async fn an_answer_has_what_was_not_confirmed() {
 
     turn(&there, false);
     let (to, _parts) = mpsc::channel(1);
-    let none = fetch(&there, &there, tenant(1), 0, &to).await;
+    let none = fetch(&there, &there, tenant(1), 0, false, &to).await;
     assert_eq!(none, Err(NoAnswer::NoPipeline));
 }
 
@@ -350,7 +350,7 @@ async fn an_answer_ends_in_the_middle_of_a_segment() {
                     all.push(part);
                 }
             };
-            let give = async move { fetch(there, there, tenant(1), 0, &to).await.unwrap() };
+            let give = async move { fetch(there, there, tenant(1), 0, false, &to).await.unwrap() };
             tokio::join!(give, take);
             all
         }
@@ -429,7 +429,7 @@ async fn the_node_that_waits_longest_is_first() {
         }
     };
     let (lists, there) = (&lists, &there);
-    let give = async move { fetch(lists, there, tenant(1), 0, &to).await.unwrap() };
+    let give = async move { fetch(lists, there, tenant(1), 0, false, &to).await.unwrap() };
     tokio::join!(give, take);
     assert_eq!((nodes(&slow), slow.last()), (vec![20], Some(&Part::More)));
     assert_eq!(fetched(&slow).len(), 2);

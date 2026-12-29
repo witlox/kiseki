@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/receiver.rs
++++ b/crates/kiseki-audit/src/raft/receiver.rs
+@@ -142,7 +142,7 @@
+     pub(crate) fn waiting(&self) -> Vec<Waiting> {
+         let all = self.operations.waiting();
+         let mut all: BTreeMap<_, _> = all.into_iter().map(|w| (w.tenant.0, w)).collect();
+-        for tenant in self.operations.with_receiver() {
++        for tenant in self.operations.with_receiver().take(0) {
+             let Some(stream) = self.shards.get(&ShardKey::Tenant(*tenant.0.as_bytes())) else {
+                 continue;
+             };

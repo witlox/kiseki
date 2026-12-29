@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -341,7 +341,7 @@
+                 of,
+                 since_ms,
+                 why,
+-                by: by.map(OrgId),
++                by: None,
+             })
+         });
+         of_each.min_by_key(|overdue| overdue.since_ms)

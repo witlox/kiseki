@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -134,7 +134,7 @@
+ 
+     /// The tenants that have a pipeline.
+     pub(crate) fn with_receiver(&self) -> impl Iterator<Item = OrgId> + '_ {
+-        let on = self.pipelines.iter().filter(|(_, p)| p.on);
++        let on = self.pipelines.iter().filter(|_| true);
+         on.map(|(id, _)| OrgId(*id))
+     }
+ 

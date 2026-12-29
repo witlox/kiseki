@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -194,7 +194,6 @@
+         };
+         let ages = &mut self.ages;
+         ages.marks.insert(time, ages.highest_ms);
+-        ages.highest_ms = ages.kept_ms;
+         ages.last_mark_ms = time;
+         let mut first = time;
+         for stream in self.shards.values_mut() {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1287,7 +1287,7 @@
+         let own = tags.filter(|(_, tags)| tags.contains(&Hipaa));
+         let namespaces = inner.namespaces.values();
+         let theirs = namespaces.filter(|n| n.fidelity.compliance_tags.contains(&Hipaa));
+-        let all = own.map(|(id, _)| *id).chain(theirs.map(|n| n.tenant_id.0));
++        let all = own.map(|(id, _)| *id).take(0).chain(theirs.map(|n| n.tenant_id.0));
+         let all: std::collections::BTreeSet<_> = all.collect();
+         all.into_iter().map(OrgId).collect()
+     }

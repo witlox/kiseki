@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/raft/openraft_store.rs
 +++ b/crates/kiseki-audit/src/raft/openraft_store.rs
-@@ -487,7 +487,7 @@
-                 since_ms: Some(when),
+@@ -495,7 +495,7 @@
                  ..
              } => *when = crate::store::now_ms(),
--            Change::Confirm { by, .. } => by.at_ms = crate::store::now_ms(),
-+            Change::Confirm { .. } => {}
+             Change::Confirm { by, .. } | Change::Received { by, .. } => {
+-                by.at_ms = crate::store::now_ms();
++                let _ = by;
+             }
              _ => {}
          }
-         let written = self.raft.client_write(AuditCommand::Operations(change));

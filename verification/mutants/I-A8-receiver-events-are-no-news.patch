@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_pipeline.rs
++++ b/crates/kiseki-server/src/bin/admin/records_pipeline.rs
+@@ -243,7 +243,7 @@
+ impl Round {
+     /// Of `count` nodes something was confirmed, and maybe of the events.
+     fn hears(&mut self, holds: &pb::ConfirmOperationRecordsResponse, count: usize, events: bool) {
+-        self.is_news = !holds.node_ids.is_empty() || holds.events;
++        self.is_news = !holds.node_ids.is_empty();
+         // Something came late from a node of which it does not hold, or the pipeline is another one.
+         self.is_more |= holds.node_ids.len() < count || events && !holds.events;
+     }

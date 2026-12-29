@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use kiseki_audit::event::{AuditEvent, AuditEventType};
 use kiseki_audit::AuditOps;
-use kiseki_common::ids::{NodeId, SequenceNumber};
+use kiseki_common::ids::{NodeId, OrgId, SequenceNumber};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_control::control_audit::{
     AuditPhase, ControlAuditAction, ControlAuditRecorder, FileRightsChange, ProviderChange,
@@ -42,7 +42,7 @@ impl ControlAuditLog {
 pub(crate) fn describe(
     action: &ControlAuditAction,
     phase: &AuditPhase,
-) -> (AuditEventType, Option<kiseki_common::ids::OrgId>, AuditText) {
+) -> (AuditEventType, Option<OrgId>, AuditText) {
     let outcome = match phase {
         AuditPhase::Requested => "requested".into(),
         AuditPhase::Applied => "applied".into(),
@@ -354,12 +354,15 @@ pub(crate) fn describe(
             let kept = to.kept_ms.map(|ms| audit_text![", kept for ", ms, " ms"]);
             let share = to.share_ppm;
             let share = share.map(|ppm| audit_text![", ", ppm, " millionths of a node"]);
+            let events = to.events_kept_ms;
+            let events = events.map(|ms| audit_text![", events kept for ", ms, " ms"]);
             let nothing = || audit_text![""];
             let text = audit_text![
                 "SetRecordLimits of ",
                 whose,
                 kept.unwrap_or_else(nothing),
                 share.unwrap_or_else(nothing),
+                events.unwrap_or_else(nothing),
                 ": ",
                 outcome
             ];
@@ -512,6 +515,16 @@ pub(crate) fn describe(
     }
 }
 
+/// As [`describe`] says. What the cluster does for itself, such as to make the namespace of the audit
+/// log's segments, is of no tenant: nobody could read it in a stream of [`OrgId::CLUSTER`].
+fn event_of(
+    action: &ControlAuditAction,
+    phase: &AuditPhase,
+) -> (AuditEventType, Option<OrgId>, AuditText) {
+    let (event_type, tenant, text) = describe(action, phase);
+    (event_type, tenant.filter(|t| *t != OrgId::CLUSTER), text)
+}
+
 #[tonic::async_trait]
 impl ControlAuditRecorder for ControlAuditLog {
     async fn commit(
@@ -520,7 +533,7 @@ impl ControlAuditRecorder for ControlAuditLog {
         action: &ControlAuditAction,
         phase: &AuditPhase,
     ) -> Result<(), tonic::Status> {
-        let (event_type, tenant_id, description) = describe(action, phase);
+        let (event_type, tenant_id, description) = event_of(action, phase);
         self.audit
             .append_committed(AuditEvent {
                 sequence: SequenceNumber(0),
@@ -556,7 +569,7 @@ impl kiseki_log::grpc::MaintenanceRecorder for ShardMaintenanceAudit {
         &self,
         peer_cert: Option<Vec<u8>>,
         shard: kiseki_common::ids::ShardId,
-        tenant: kiseki_common::ids::OrgId,
+        tenant: OrgId,
         enabled: bool,
         change: kiseki_log::grpc::MaintenanceChange,
     ) -> Result<(), tonic::Status> {
@@ -640,7 +653,6 @@ where
 #[cfg(test)]
 mod topology_audit_tests {
     use super::*;
-    use kiseki_common::ids::OrgId;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
@@ -808,7 +820,7 @@ mod tests {
 
     use super::*;
     use kiseki_audit::store::{AuditLog, AuditQuery};
-    use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+    use kiseki_common::ids::{CompositionId, NamespaceId};
     use kiseki_control::retention::DurableHold;
 
     /// I-A7: a namespace creation is a topology change in its owner's
@@ -991,6 +1003,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn what_the_cluster_does_for_itself_is_of_no_tenant() {
+        let on = |tenant| ControlAuditAction::SetRecordPipeline { tenant, on: true };
+        let whose = |tenant| event_of(&on(tenant), &AuditPhase::Applied).1;
+        let one = OrgId(uuid::Uuid::from_u128(7));
+        assert_eq!([whose(OrgId::CLUSTER), whose(one)], [None, Some(one)]);
+    }
+
     /// Access to a tenant's data is in that tenant's trail; what concerns
     /// the whole cluster is in the system's.
     #[test]
@@ -1122,6 +1142,7 @@ mod tests {
                     node: Some(kiseki_common::ids::NodeId(3)),
                     kept_ms: Some(86_400_000),
                     share_ppm: None,
+                    events_kept_ms: None,
                 }),
                 AuditEventType::PolicyChange,
                 None,
@@ -1132,10 +1153,20 @@ mod tests {
                     node: None,
                     kept_ms: None,
                     share_ppm: Some(1000),
+                    events_kept_ms: None,
                 }),
                 AuditEventType::PolicyChange,
                 None,
                 "SetRecordLimits of the cluster, 1000 millionths of a node: applied",
+            ),
+            (
+                ControlAuditAction::ChangeRecordLimits(RecordLimits {
+                    events_kept_ms: Some(5),
+                    ..RecordLimits::default()
+                }),
+                AuditEventType::PolicyChange,
+                None,
+                "SetRecordLimits of the cluster, events kept for 5 ms: applied",
             ),
             (
                 ControlAuditAction::HoldRecords {

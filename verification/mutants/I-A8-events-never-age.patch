@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/operation_records/running.rs b/crates/kiseki-server/src/operation_records/running.rs
+index 5a302ca3..1626d47f 100644
+--- a/crates/kiseki-server/src/operation_records/running.rs
++++ b/crates/kiseki-server/src/operation_records/running.rs
+@@ -73,7 +73,7 @@ impl Running {
+         let ages = control
+             .as_ref()
+             .map(|(_, copy)| Ages::new(Arc::clone(copy), ages));
+-        let aging = ages.map(|ages| tokio::spawn(ages.watch(Arc::clone(&way.group))));
++        let aging = ages.filter(|_| false).map(|ages| tokio::spawn(ages.watch(Arc::clone(&way.group))));
+         let closing = control.map(|(control, _)| {
+             let group = Arc::clone(&way.group);
+             tokio::spawn(super::gone::watch(group, segments(), control))

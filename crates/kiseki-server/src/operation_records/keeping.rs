@@ -40,11 +40,25 @@ impl<L: Link> RecordsKeeper for Keeping<L> {
             },
             kept_ms: now.kept_ms,
             share_ppm: now.share_ppm,
+            events_kept_ms: None,
         });
-        Ok(limits.collect())
+        let mut limits: Vec<_> = limits.collect();
+        let reply = self.0.ask(Ask::EventsKept).await.map_err(unavailable)?;
+        let Reply::EventsKept(events_ms) = reply else {
+            return Err(mixed_up());
+        };
+        for cluster in limits.iter_mut().filter(|of| of.node.is_none()) {
+            cluster.events_kept_ms = Some(events_ms);
+        }
+        Ok(limits)
     }
 
     async fn set_limits(&self, to: RecordLimits) -> Result<(), Status> {
+        if let Some(kept_ms) = to.events_kept_ms {
+            let within = "the audit log keeps its own events for 90 to 3653 days";
+            let kept = done(self.0.ask(Ask::KeepEvents(kept_ms)).await)?;
+            return kept.then_some(()).ok_or(Status::invalid_argument(within));
+        }
         let limits = SetLimits {
             kept_ms: to.kept_ms,
             share_ppm: to.share_ppm,
@@ -95,6 +109,14 @@ impl<L: Link> RecordsKeeper for Keeping<L> {
     async fn pipeline(&self, tenant: OrgId) -> Result<pb::RecordPipeline, Status> {
         let now = self.seen(tenant).await?;
         let from_ms = self.held(tenant).await?.from_ms;
+        let ask = Ask::Events {
+            tenant,
+            after: None,
+            limit: 0,
+        };
+        let Reply::Events(events) = self.0.ask(ask).await.map_err(unavailable)? else {
+            return Err(mixed_up());
+        };
         let (last_ms, last_by) = now.last.map_or((0, String::new()), |l| (l.at_ms, l.by));
         let nodes = now.nodes.into_iter().map(|of| OfNode {
             node_id: of.node.0,
@@ -107,6 +129,8 @@ impl<L: Link> RecordsKeeper for Keeping<L> {
             last_by,
             nodes: nodes.collect(),
             from_ms,
+            events_confirmed: events.confirmed,
+            events_last: events.last,
         })
     }
 
@@ -121,28 +145,46 @@ impl<L: Link> RecordsKeeper for Keeping<L> {
         &self,
         tenant: OrgId,
         fetched: Vec<pb::RecordsFetched>,
+        events: Option<pb::EventsFetched>,
         by: String,
-    ) -> Result<Vec<u64>, Status> {
+    ) -> Result<(Vec<u64>, bool), Status> {
         // Those of one pipeline count, and that is the newest: the others are over.
-        let Some(generation) = fetched.iter().map(|f| f.pipeline).max() else {
-            return Ok(Vec::new());
+        let numbers = fetched.iter().map(|f| f.pipeline);
+        let numbers = numbers.chain(events.iter().map(|e| e.pipeline));
+        let Some(generation) = numbers.max() else {
+            return Ok((Vec::new(), false));
         };
+        let events = events.filter(|e| e.pipeline == generation);
         let of = fetched.iter().filter(|f| f.pipeline == generation);
         let of = of.map(|f| UpTo {
             node: NodeId(f.node_id),
             to_ms: f.to_ms,
             late: f.late,
         });
-        let confirm = Change::Confirm {
-            tenant,
-            generation,
-            of: of.collect(),
-            // The leader says when.
-            by: Confirmed { at_ms: 0, by },
+        let of = of.collect();
+        // The leader says when.
+        let by = Confirmed { at_ms: 0, by };
+        let confirm = match events {
+            Some(events) => Change::Received {
+                tenant,
+                generation,
+                of,
+                events: events.last,
+                by,
+            },
+            None => Change::Confirm {
+                tenant,
+                generation,
+                of,
+                by,
+            },
         };
         let reply = self.0.ask(Ask::Change(confirm)).await;
         match reply.map_err(unavailable)? {
-            Reply::Change(Answer::Holds(nodes)) => Ok(nodes.iter().map(|n| n.0).collect()),
+            Reply::Change(Answer::Holds(nodes)) => Ok((nodes.iter().map(|n| n.0).collect(), false)),
+            Reply::Change(Answer::Received { nodes, events }) => {
+                Ok((nodes.iter().map(|n| n.0).collect(), events))
+            }
             _ => Err(mixed_up()),
         }
     }
@@ -185,14 +227,18 @@ impl<L: Link> Keeping<L> {
 
     /// Whether the group did it.
     async fn change(&self, change: Change) -> Result<bool, Status> {
-        let reply = self.0.ask(Ask::Change(change)).await;
-        match reply.map_err(|why| {
-            Status::unavailable(format!("{why}; it may have taken effect all the same"))
-        })? {
-            Reply::Change(Answer::Done) => Ok(true),
-            Reply::Change(Answer::NotNow) => Ok(false),
-            _ => Err(mixed_up()),
-        }
+        done(self.0.ask(Ask::Change(change)).await)
+    }
+}
+
+/// Whether the group did it.
+fn done(reply: Result<Reply, NotTaken>) -> Result<bool, Status> {
+    match reply.map_err(|why| {
+        Status::unavailable(format!("{why}; it may have taken effect all the same"))
+    })? {
+        Reply::Change(Answer::Done) => Ok(true),
+        Reply::Change(Answer::NotNow) => Ok(false),
+        _ => Err(mixed_up()),
     }
 }
 
@@ -201,6 +247,7 @@ mod tests {
     use std::sync::Mutex;
 
     use kiseki_audit::operations::ledger::{Ledger, Room};
+    use kiseki_audit::raft::{EventsTold, OpenRaftAuditStore, EVENTS_KEPT_MS};
     use tonic::Code;
 
     use super::*;
@@ -218,6 +265,8 @@ mod tests {
                 Ask::Held(tenant) => Ok(Reply::Held(ledger.held(tenant))),
                 Ask::Pipeline(tenant) => Ok(Reply::Pipeline(ledger.pipeline(tenant))),
                 Ask::Waiting => Ok(Reply::Waiting(ledger.waiting())),
+                Ask::EventsKept => Ok(Reply::EventsKept(EVENTS_KEPT_MS)),
+                Ask::Events { .. } => Ok(Reply::Events(EventsTold::default())),
                 other => Err(NotTaken(format!("{other:?}"))),
             }
         }
@@ -238,6 +287,8 @@ mod tests {
             node: node.map(NodeId),
             kept_ms: Some(days * DAY),
             share_ppm: Some(share_ppm),
+            // Only the cluster's.
+            events_kept_ms: None,
         };
         let own = RecordLimits {
             share_ppm: None,
@@ -246,7 +297,11 @@ mod tests {
         keeping.set_limits(own).await.unwrap();
         keeping.set_limits(of(None, 60, 20_000)).await.unwrap();
         let all = keeping.limits().await.unwrap();
-        assert_eq!(all, [of(None, 60, 20_000), of(Some(3), 90, 20_000)]);
+        let cluster = RecordLimits {
+            events_kept_ms: Some(EVENTS_KEPT_MS),
+            ..of(None, 60, 20_000)
+        };
+        assert_eq!(all, [cluster, of(Some(3), 90, 20_000)]);
         let unknown = keeping.set_limits(of(Some(4), 90, 20_000)).await;
         assert_eq!(unknown.unwrap_err().code(), Code::NotFound);
         for wrong in [
@@ -258,6 +313,37 @@ mod tests {
             assert_eq!(refused.code(), Code::InvalidArgument);
         }
         assert_eq!(keeping.limits().await.unwrap(), all);
+    }
+
+    /// The group itself, as its leader asks it.
+    struct Leader(OpenRaftAuditStore);
+
+    impl Link for Leader {
+        async fn ask(&self, ask: Ask) -> Result<Reply, NotTaken> {
+            let reply = self.0.ask(ask).await;
+            reply.map_err(|why| NotTaken(format!("{why:?}")))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_admin_sets_how_long_events_are_kept() {
+        let nobody = std::collections::BTreeMap::new();
+        let group = OpenRaftAuditStore::new(1, &nobody, None).await.unwrap();
+        let keeping = Keeping(Leader(group));
+        let kept = || async { keeping.limits().await.unwrap()[0].events_kept_ms };
+        let set = |days: u64| {
+            keeping.set_limits(RecordLimits {
+                events_kept_ms: Some(days * DAY),
+                ..RecordLimits::default()
+            })
+        };
+        assert_eq!(kept().await, Some(365 * DAY));
+        for days in [89, 3654] {
+            assert_eq!(set(days).await.unwrap_err().code(), Code::InvalidArgument);
+        }
+        assert_eq!(kept().await, Some(365 * DAY));
+        set(90).await.unwrap();
+        assert_eq!(kept().await, Some(90 * DAY));
     }
 
     #[tokio::test]
@@ -300,8 +386,8 @@ mod tests {
             to_ms: 0,
             late: 0,
         };
-        let confirm = |of: Vec<_>| keeping.confirm(TENANT, of, "CN=r".to_owned());
-        assert_eq!(confirm(vec![fetched(1, 1)]).await.unwrap(), [0; 0]);
+        let confirm = |of: Vec<_>| keeping.confirm(TENANT, of, None, "CN=r".to_owned());
+        assert_eq!(confirm(vec![fetched(1, 1)]).await.unwrap().0, [0; 0]);
         for number in [1, 2] {
             keeping.set_pipeline(TENANT, true).await.unwrap();
             let now = keeping.pipeline(TENANT).await.unwrap();
@@ -311,11 +397,11 @@ mod tests {
                 fetched(number, 1),
                 fetched(number, 9),
             ];
-            assert_eq!(confirm(all).await.unwrap(), [1]);
+            assert_eq!(confirm(all).await.unwrap().0, [1]);
             keeping.set_pipeline(TENANT, false).await.unwrap();
             assert!(!keeping.pipeline(TENANT).await.unwrap().on);
         }
-        assert_eq!(confirm(vec![]).await.unwrap(), [0; 0]);
+        assert_eq!(confirm(vec![]).await.unwrap().0, [0; 0]);
         let refused = keeping.give_up(TENANT, NodeId(1), Uuid::nil()).await;
         assert_eq!(refused.unwrap_err().code(), Code::NotFound);
         assert_eq!(keeping.waiting().await.unwrap(), []);

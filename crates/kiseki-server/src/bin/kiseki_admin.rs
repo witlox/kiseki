@@ -3605,8 +3605,14 @@ fn format_metadata_capacity(body: &str) -> String {
 fn format_audit(body: &str) -> String {
     let events_arr = json_array_value(body, "events").unwrap_or("[]");
     let events = json_array_elements(events_arr);
+    // I-A8: none is not the same as that nothing happened.
+    let before = json_u64(body, "removed_before_ms").filter(|ms| *ms > 0);
+    let before = before.map_or_else(String::new, |ms| {
+        let before = records_read::shown(ms);
+        format!("// what was recorded before {before} may have been removed\n")
+    });
     if events.is_empty() {
-        return "No audit events.\n".to_string();
+        return format!("No audit events.\n{before}");
     }
     let mut out = format!(
         "\n{BOLD}{:<8} {:<22} {:<20} {:<24} {}{RESET}\n",
@@ -3624,7 +3630,7 @@ fn format_audit(body: &str) -> String {
             json_str(e, "description").unwrap_or(""),
         );
     }
-    out
+    out + &before
 }
 
 fn format_tenants(body: &str, kind: &str) -> String {
@@ -3862,6 +3868,25 @@ mod tests {
         assert!(out.contains("storage-2.example"), "{out}");
         let local = out.lines().find(|l| l.contains(" e")).expect("row 2");
         assert!(local.contains(" - "), "{local}");
+    }
+
+    /// I-A8: whoever finds nothing is told that something may have been there.
+    #[test]
+    fn the_audit_table_says_what_has_been_removed() {
+        for events in ["[]", r#"[{"sequence":9,"type":"AdminAction","actor":"a"}]"#] {
+            let told = |ms| {
+                format_audit(&format!(
+                    r#"{{"events":{events},"removed_before_ms":{ms}}}"#
+                ))
+            };
+            let before = "before 1970-01-01T00:00:01.000Z may have been removed";
+            assert!(
+                told(1000).ends_with(&format!("{before}\n")),
+                "{}",
+                told(1000)
+            );
+            assert!(!told(0).contains("removed"));
+        }
     }
 
     fn parse(argv: &[&str]) -> Result<Command, String> {

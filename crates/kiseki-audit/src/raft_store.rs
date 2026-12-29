@@ -93,6 +93,8 @@ pub enum AuditCommand {
     },
     /// About the records of operations (`I-NG7`), which are not events of this log.
     Operations(crate::operations::ledger::Change),
+    /// About how long events are kept (`I-A8`).
+    Age(crate::raft::Age),
 }
 
 impl std::fmt::Display for AuditCommand {
@@ -111,6 +113,7 @@ impl std::fmt::Display for AuditCommand {
                 "AppendEventFrom({event_type}, {origin_node}/{origin_incarnation}/{origin_seq})"
             ),
             Self::Operations(change) => write!(f, "Operations({change})"),
+            Self::Age(age) => write!(f, "Age({age:?})"),
         }
     }
 }
@@ -240,7 +243,7 @@ impl RaftAuditStore {
                     Some(timestamp.clone()),
                 ),
                 // Not an event. This store has none of them.
-                AuditCommand::Operations(_) => continue,
+                AuditCommand::Operations(_) | AuditCommand::Age(_) => continue,
             };
             {
                 let org_id = tenant_id.map(|b| OrgId(uuid::Uuid::from_bytes(b)));

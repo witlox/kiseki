@@ -49,6 +49,13 @@ pub fn parse(words: &[&str]) -> Option<Kept> {
     };
     match words {
         ["limits", "show"] => Some(Kept::Limits),
+        ["limits", "events", days, "days"] => {
+            let days: u64 = days.parse().ok()?;
+            Some(Kept::SetLimits(pb::RecordLimits {
+                events_kept_ms: Some(days.checked_mul(DAY_MS)?),
+                ..Default::default()
+            }))
+        }
         ["limits", rest @ ..] => {
             let mut to = pb::RecordLimits::default();
             let pairs = rest.chunks_exact(2);
@@ -85,7 +92,10 @@ fn limits_shown(limits: &[pb::RecordLimits], json: bool) -> String {
     for of in limits {
         let (ms, ppm) = (of.kept_ms.unwrap_or(0), of.share_ppm.unwrap_or(0));
         if json {
-            let line = serde_json::json!({"node": of.node_id, "kept_ms": ms, "share_ppm": ppm});
+            let mut line = serde_json::json!({"node": of.node_id, "kept_ms": ms, "share_ppm": ppm});
+            if let Some(events) = of.events_kept_ms {
+                line["events_kept_ms"] = events.into();
+            }
             let _ = writeln!(text, "{line}");
             continue;
         }
@@ -94,6 +104,9 @@ fn limits_shown(limits: &[pb::RecordLimits], json: bool) -> String {
         let share = format!("{}.{:04}", ppm / PERCENT, ppm % PERCENT);
         let share = share.trim_end_matches('0').trim_end_matches('.');
         let _ = writeln!(text, "{whose}: {} days {share} percent", ms / DAY_MS);
+        if let Some(events) = of.events_kept_ms {
+            let _ = writeln!(text, "{whose}, events: {} days", events / DAY_MS);
+        }
     }
     text
 }
@@ -181,7 +194,12 @@ mod tests {
                 node_id,
                 kept_ms: days.map(|d| d * DAY_MS),
                 share_ppm,
+                events_kept_ms: None,
             }))
+        };
+        let events = pb::RecordLimits {
+            events_kept_ms: Some(400 * DAY_MS),
+            ..Default::default()
         };
         let tenant = || Some(pb::OrgId { value: ID.into() });
         for (words, meant) in [
@@ -195,6 +213,12 @@ mod tests {
             (&["hold", "show", ID], Some(Kept::Hold(tenant()))),
             (&["hold", "on"], Some(Kept::SetHold(None, true))),
             (&["hold", "off", ID], Some(Kept::SetHold(tenant(), false))),
+            (
+                &["limits", "events", "400", "days"],
+                Some(Kept::SetLimits(events)),
+            ),
+            (&["limits", "events", "400"], None),
+            (&["limits", "events", "400", "days", "node", "3"], None),
             (&["limits"], None),
             (&["limits", "node", "3"], None),
             (&["limits", "30"], None),
@@ -222,11 +246,22 @@ mod tests {
                 node_id: Some(3),
                 kept_ms: Some(DAY_MS),
                 share_ppm: Some(ppm),
+                events_kept_ms: None,
+            };
+            let line = format!("node 3: 1 days {text} percent\n");
+            assert_eq!(limits_shown(&[of], false), line);
+            let cluster = pb::RecordLimits {
+                node_id: None,
+                events_kept_ms: Some(400 * DAY_MS),
+                ..of
             };
             assert_eq!(
-                limits_shown(&[of], false),
-                format!("node 3: 1 days {text} percent\n")
+                limits_shown(&[cluster], false),
+                format!("cluster: 1 days {text} percent\ncluster, events: 400 days\n")
             );
+            let json: serde_json::Value =
+                serde_json::from_str(&limits_shown(&[cluster], true)).unwrap();
+            assert_eq!(json["events_kept_ms"], 400 * DAY_MS);
         }
         for wrong in ["", ".5", "1.", "0.00001", "1%", "-1", "1e3"] {
             assert_eq!(percent(wrong), None, "{wrong}");

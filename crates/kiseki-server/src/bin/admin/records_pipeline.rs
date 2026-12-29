@@ -60,17 +60,23 @@ fn pipeline_shown(now: &pb::RecordPipeline, json: bool) -> String {
         let line = serde_json::json!({
             "on": now.on, "number": now.number, "last_confirmed": at(now.last_ms), "by": by,
             "nodes": nodes, "removed_before": at(now.from_ms),
+            "events_confirmed": now.events_confirmed, "events_last": now.events_last,
         });
         return format!("{line}\n");
     }
     if !now.on {
-        return "off: records of data operations leave when the audit log's limits say so\n".into();
+        return "off: audit records leave when the audit log's limits say so\n".into();
     }
-    let mut text = "on, for records of data operations\n".to_owned();
+    let mut text = "on\n".to_owned();
     let _ = match at(now.last_ms) {
         Some(last) => writeln!(text, "confirmed last at {last} by {:?}", now.last_by),
         None => writeln!(text, "nothing is confirmed yet"),
     };
+    let _ = writeln!(
+        text,
+        "events of the tenant itself: confirmed to #{} of #{}",
+        now.events_confirmed, now.events_last
+    );
     for of in &now.nodes {
         let to = at(of.confirmed_ms);
         let to = to.map_or_else(|| "nothing yet".into(), |to| format!("confirmed to {to}"));
@@ -121,6 +127,8 @@ struct Shelf {
     node: u64,
     /// The last of each node: what comes before it is in the file.
     fetched: BTreeMap<u64, RecordsFetched>,
+    /// The same of the events of the tenant's own stream.
+    events: Option<pb::EventsFetched>,
     is_more: bool,
     unreadable: Vec<(u64, Unreadable)>,
 }
@@ -175,6 +183,7 @@ impl Shelf {
             file: BufWriter::new(file),
             node: 0,
             fetched: BTreeMap::new(),
+            events: None,
             is_more: false,
             unreadable: Vec::new(),
         })
@@ -185,11 +194,16 @@ impl Shelf {
             Part::Fetched(up_to) => {
                 self.fetched.insert(up_to.node_id, *up_to);
             }
+            Part::EventsFetched(up_to) => self.events = Some(*up_to),
             Part::More(_) => self.is_more = true,
             Part::Unreadable(what) if !what.given_up => {
                 self.unreadable.push((self.node, what.clone()));
             }
-            Part::Unreadable(_) | Part::Node(_) | Part::Records(_) => {}
+            Part::Unreadable(_)
+            | Part::Node(_)
+            | Part::Records(_)
+            | Part::Events(_)
+            | Part::Told(_) => {}
         }
         let text = lines(part, &mut self.node, true);
         self.file.write_all(text.as_bytes())
@@ -199,7 +213,7 @@ impl Shelf {
     fn close(self) -> std::io::Result<Option<PathBuf>> {
         let file = self.file.into_inner();
         let file = file.map_err(std::io::IntoInnerError::into_error)?;
-        if self.fetched.is_empty() {
+        if self.fetched.is_empty() && self.events.is_none() {
             return Ok(None);
         }
         file.sync_all()?;
@@ -224,6 +238,15 @@ struct Round {
     is_more: bool,
     /// What whoever runs this has to hear.
     why: Vec<String>,
+}
+
+impl Round {
+    /// Of `count` nodes something was confirmed, and maybe of the events.
+    fn hears(&mut self, holds: &pb::ConfirmOperationRecordsResponse, count: usize, events: bool) {
+        self.is_news = !holds.node_ids.is_empty() || holds.events;
+        // Something came late from a node of which it does not hold, or the pipeline is another one.
+        self.is_more |= holds.node_ids.len() < count || events && !holds.events;
+    }
 }
 
 /// The server says something, or reads, at least so often.
@@ -252,7 +275,7 @@ where
 
 async fn round(channel: tonic::transport::Channel, into: &Path) -> Result<Round, Status> {
     let mut client = Client::new(channel).max_decoding_message_size(MESSAGE);
-    let ask = pb::FetchOperationRecordsRequest {};
+    let ask = pb::FetchOperationRecordsRequest { events: true };
     let mut parts = client.fetch_operation_records(ask).await?.into_inner();
     let mut shelf = Shelf::new(into).map_err(of_the_disk(into))?;
     let mut round = Round::default();
@@ -285,17 +308,16 @@ async fn round(channel: tonic::transport::Channel, into: &Path) -> Result<Round,
     }
     round.is_more = shelf.is_more;
     let fetched: Vec<_> = shelf.fetched.values().copied().collect();
+    let events = shelf.events;
     if shelf.close().map_err(of_the_disk(into))?.is_some() {
         let count = fetched.len();
-        let ask = pb::ConfirmOperationRecordsRequest { fetched };
+        let ask = pb::ConfirmOperationRecordsRequest { fetched, events };
         let confirm = || {
             let (mut client, ask) = (client.clone(), ask.clone());
             async move { client.confirm_operation_records(ask).await }
         };
         let holds = until_heard(confirm).await?.into_inner();
-        round.is_news = !holds.node_ids.is_empty();
-        // Something came late from a node of which it does not hold.
-        round.is_more |= holds.node_ids.len() < count;
+        round.hears(&holds, count, events.is_some());
     }
     Ok(round)
 }
@@ -563,6 +585,56 @@ mod tests {
         assert_eq!(found, wanted);
     }
 
+    /// They are in the file as they came, and may be confirmed when it is there.
+    #[test]
+    fn events_are_in_the_file_too() {
+        use pb::operation_records_part::{Event, Events, Told};
+        let dir = tempfile::tempdir().unwrap();
+        let mut shelf = Shelf::new(dir.path()).unwrap();
+        let head = Events {
+            confirmed: 3,
+            first: 2,
+            removed_before_ms: 1000,
+        };
+        let event = Event {
+            sequence: 4,
+            at_ms: 2000,
+            r#type: "KeyRotation".into(),
+            actor: "CN=a\nb".into(),
+            text: "rotated".into(),
+        };
+        let up_to = pb::EventsFetched {
+            pipeline: 1,
+            last: 4,
+        };
+        let told = Told {
+            events: vec![event],
+        };
+        for part in [
+            Part::Events(head),
+            Part::Told(told),
+            Part::EventsFetched(up_to),
+        ] {
+            shelf.put(part).unwrap();
+        }
+        assert_eq!(shelf.events, Some(up_to));
+        let text = std::fs::read_to_string(shelf.close().unwrap().unwrap()).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let wanted = [
+            serde_json::json!({
+                "events_after": 3, "first": 2, "removed_before": "1970-01-01T00:00:01.000Z",
+            }),
+            serde_json::json!({
+                "event": 4, "at": "1970-01-01T00:00:02.000Z", "type": "KeyRotation",
+                "actor": "CN=a\nb", "text": "rotated",
+            }),
+        ];
+        assert_eq!(lines, wanted);
+    }
+
     /// It says in place of the records that they are not there, and gives the file up to nobody.
     #[test]
     fn what_was_given_up_is_in_the_file() {
@@ -615,6 +687,26 @@ mod tests {
         );
     }
 
+    /// If it does not hold, the next answer has it once more.
+    #[test]
+    fn what_does_not_hold_is_asked_for_again() {
+        for (nodes, of_events, count, events, wanted) in [
+            (vec![1], false, 1, false, (true, false)),
+            (vec![], true, 0, true, (true, false)),
+            (vec![1], false, 1, true, (true, true)),
+            (vec![], true, 1, true, (true, true)),
+            (vec![], false, 0, true, (false, true)),
+        ] {
+            let holds = pb::ConfirmOperationRecordsResponse {
+                node_ids: nodes,
+                events: of_events,
+            };
+            let mut round = Round::default();
+            round.hears(&holds, count, events);
+            assert_eq!((round.is_news, round.is_more), wanted, "{holds:?} {count}");
+        }
+    }
+
     /// What passes does not end the program.
     #[test]
     fn it_ends_when_somebody_has_to_do_something() {
@@ -661,10 +753,13 @@ mod tests {
             last_by: "CN=r".into(),
             nodes: vec![of(1, 4000), of(2, 0)],
             from_ms: 1000,
+            events_confirmed: 3,
+            events_last: 9,
         };
         let text = pipeline_shown(&now, false);
         for wanted in [
-            "on, for records of data operations",
+            "on\n",
+            "events of the tenant itself: confirmed to #3 of #9",
             "confirmed last at 1970-01-01T00:00:05.000Z by \"CN=r\"",
             "node 1: confirmed to 1970-01-01T00:00:04.000Z",
             "node 2: nothing yet",

@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-server/src/bin/admin/records_read.rs b/crates/kiseki-server/src/bin/admin/records_read.rs
 --- a/crates/kiseki-server/src/bin/admin/records_read.rs
 +++ b/crates/kiseki-server/src/bin/admin/records_read.rs
-@@ -224,7 +224,7 @@
+@@ -240,7 +240,7 @@
      match part {
          Part::Node(of) => {
              !of.gaps.is_empty()
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-server/src/bin/admin/records_read.rs b/crates/kiseki-
 +                || of.complete_to_ms < to_ms
                  || from_ms < of.removed_before_ms
          }
-         Part::Records(_) | Part::Fetched(_) | Part::More(_) => false,
+         Part::Records(_)

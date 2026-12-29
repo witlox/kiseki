@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -344,7 +344,7 @@
+                 by: by.map(OrgId),
+             })
+         });
+-        of_each.min_by_key(|overdue| overdue.since_ms)
++        of_each.max_by_key(|overdue| overdue.since_ms)
+     }
+ 
+     /// Events that were taken before this may have left the stream of `of`.

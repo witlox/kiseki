@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -274,7 +274,7 @@
+ 
+     /// One of those with a hold.
+     pub(crate) fn any_held(&self) -> Option<Uuid> {
+-        self.holds.keys().next().copied()
++        None
+     }
+ 
+     /// Those whose time counts.

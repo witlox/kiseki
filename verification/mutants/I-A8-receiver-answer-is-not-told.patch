@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -274,7 +274,7 @@
+         let (node_ids, events) = confirmed?;
+         Ok(Response::new(pb::ConfirmOperationRecordsResponse {
+             node_ids,
+-            events,
++            events: events || true,
+         }))
+     }
+ 

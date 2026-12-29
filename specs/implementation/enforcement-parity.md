@@ -21473,3 +21473,130 @@ all others there until time removes it, after 30 days. The first room that is kn
 shown: its logs were not kept, and the next run of the three passed before the fix.
 
 **What comes next (architect default).** I-A8's later slices (#336) in this order: *room*, the *pipeline* (both built), the *other classes*. A receiver that is away keeps records beyond their limit, and only the ceiling of ADR-009 §3 and §4 bounds that, which is why *room* came first. The pipeline is one that the receiver fetches from, which is the shape that `AuditExportService.StreamTenantAudit` has in the spec: no node connects to an address that a tenant gave.
+
+**The other classes, design (2026-12-29).** ADR-009 §8. No production code uses the audit log as its memory (all readers looked at), so an old record may leave. An adversary read rev 1 before any code: 2 High, 5 Medium, 3 Low, all taken over.
+
+| | Found | Design now |
+|---|---|---|
+| High | a lowered limit would have counted for the records of the same day, that of the change itself included | a mark has the highest limit since the one before, by the order in the log |
+| High | the time of a mark could be before that of a record under it: "gone up to 12:00:00" with one of 12:00:35 gone | the later of the two clocks, plus a minute, judged when the command is carried out |
+| Medium | one horizon for a stream is not what `A_retention` and `I-A8` said | G55, in the invariant, clause (A) and Lean |
+| Medium | six years could be less than the setting | the longer of the two |
+| Medium | who sets a hold was told the horizon of the segments only | the later of the two |
+| Medium | nothing leaves, and nobody is told | two gauges, a warning with the reason |
+| Medium | the system's records did not wait for pipelines | they do, until a receiver gets them |
+| Low | a tag that came and went between two removals was not seen | the leader looks every minute |
+| Low | "a tag is never too late" was not true for old records | the text says for which |
+| Low | readers: an empty stream says that nothing happened; its last number has to stay | in the design |
+
+**The other classes, built (2026-12-29).** ADR-009 §8, code in `kiseki-audit`'s `raft/ages.rs` and the server's `operation_records/ages.rs`. An adversary read it: 0 High, 3 Medium, 8 Low.
+
+| | Found | Done |
+|---|---|---|
+| Medium | a leader whose clock is behind takes no file that is ahead of it, so the group's time follows that clock and agrees with it: marks too early by as much, and events that leave before their time under the next leader | the leader proposes a mark only if it took a file of more than half of the nodes in the last two minutes, and refused none of theirs for being ahead |
+| Medium | a limit that is too high by a slip counts at once for all that is there and cannot be taken back | 10 years (3653 days) at most |
+| Medium | no test held the wrapper that tells readers what has left, nor that anything ages on a real server, nor that unknown tags are not "no tags" | tests of the wrapper and of a server cut off from the control plane; a step in the cluster scenario of `I-A8` |
+| Low | the two-day warning went by the leader's clock, which may be what is wrong | by a clock that nobody can set |
+| Low | one mark of a stream each round: after a long hold many hours | up to 32 in a round; tags are read again before each |
+| Low | only the first reason why events stay was in the log, and not whose hold it is | each change is, with whose; the gauges are 0 on a node that does not lead or has no answer |
+| Low | the nodes were sorted anew for each stream, under the lock | once for all streams |
+| Low | the time that an event shows can be after the horizon; versions; an old sentence | in the ADR |
+
+After these changes 34 planted defects were run (2026-12-29, 08:28 to 08:37), 16 of them older ones that had to be made anew: all are caught by unit tests.
+
+**The receiver of the other classes, design (2026-12-29).** ADR-009 §8, rev 1, read by an adversary before any code: 1 High, 3 Medium, 3 Low. No order of events was found in which a tenant's event leaves before its receiver has it.
+
+| | Found | Design now |
+|---|---|---|
+| High | the system's own pipeline was to be kept under the reserved id of the cluster, which has a stream of its own by accident: what the cluster does for itself was filed there. One would have confirmed the other's numbers | that pipeline comes later, with a place of its own. The accident is mended in the slice before: such events are the system's now. Until then nobody could read them |
+| Medium | events that wait are not shown, and nothing bounds them | shown with the segments and by the gauge; the bound is the room of a stream (6) |
+| Medium | 10,000 events over a slow line take the whole answer, and for a receiver that knows no events every time | 30 s for them, and only who asks for events gets any |
+| Medium | "needs no key" was not true of the code that answers | events pass without one |
+| Low | a rule that changes for commands that are in the log already | the system's stream waits for no tenant's pipeline from the start: changed in the slice before |
+| Low | two answers to whether the system's events matter to tenants | G40c: what concerns a tenant carries its id; the exceptions are named |
+| Low | nine things to guess | in the text |
+
+**The receiver of the other classes, built (2026-12-29).** ADR-009 §8. `kiseki-audit`'s `raft/receiver.rs` and `operations/events.rs`, the server's `operation_records/{reading,keeping,removing}.rs`, `kiseki-admin operation-records receive`. An adversary read it, and ran 3,000 random histories in which no event left before its receiver had it: 0 High, 2 Medium, 5 Low.
+
+| | Found | Done |
+|---|---|---|
+| Medium (security) | a tenant's receiver gets the texts of its events. After a change of leader the reason of a refused action was openraft's own error, with the leader's address, place and disk | of an error that can be that of a connection or of a Raft group a record has the kind alone (`control_audit::reason`), and the server's log has the rest; the control group's error names the leader's number only (`not_written`). Architect default: a node's number may be seen, as in the records of operations, an address never |
+| Medium | no test held six things: "there is more" on its way out, the number in a snapshot, one pipeline's number for the whole answer, no log entry for a confirmation without news, events in the gauge, what the client does if its events do not hold | tests of each; the first now has a function of its own in `kiseki-audit` (`events::answer`) |
+| Low | a log line said that receivers do not get events yet | says why they stay |
+| Low | the 30 s for events are before the two minutes of the nodes, not of them | in the ADR |
+| Low | what waits was looked up once for each tenant in a list | a map |
+| Low | a number can be missing in the middle of an answer if an earlier confirmation takes effect meanwhile; an earlier file has it | in the ADR and the guide |
+| Low | the sizes of a million events are summed under the lock (16 ms without optimization) | left so |
+
+62 planted defects were run on this code (2026-12-29, 09:01 to 09:13), 25 of them older ones that had to be made anew. One survived at first, a pipeline that was turned off and still waited for its receiver, and got a test; all are caught now. The cluster scenario of the pipeline has a new step: the receiver has the tenant's own events too, once.
+
+One of the three cluster scenarios of I-A8 failed at 08:49 beside a runner of planted defects that was linking (load 39): 47 of 532 writes were refused, and the test allows one in twenty. Every write was on record or in a time that the log calls incomplete. Alone it passed at 08:56. What refused them was not looked at.
+
+**Where the programme stands, and how it ends (proposed to the owner 2026-12-29).** The lemma gate reads 30 ENFORCED, 22 WIRED, 0 UNBUILT of 52. The 22 are exactly the rows of D42: a library decides them, or they are about recording, so they stay WIRED (architect default). Not reached of the target at the top of this file: 26 proven functions are called from tests only and 18 are not referenced from production, most rows of the enforcement map outside the 52 lemmas have never been checked, and (P) is stated and not proved. Proposal: the programme closes when the other classes of I-A8 are merged, and what is left, the system stream's own pipeline and the room of a stream (#336) included, becomes a normal backlog. The owner was told so and may object.
+
+## Phase 30: every proven function supports production (opened 2026-12-29)
+
+**Owner, 2026-12-29:** "audit the unwired in production please. all proven functions must support production functionality?" Taken as a rule: a proven function is called by the running system, or it is not among the proofs. This replaces the proposal above: the programme does not close before this phase does.
+
+**What the figure hid.** `kernel-coverage.py` says 154 of 172 are referenced. That counts 7 whose only wrapper has no caller and 26 that only tests reach, and the gate fails for a new one of the 18 only. By its own report 121 are reached and 51 are not. Its call graph is one step deep, so it misses at least four more: `is_low_k_anonymous`, `select_retry_after_bucket_ms`, `extent_can_merge`, `extent_merged_offset`; `should_split_3d` is suspect. `effective_inline_threshold_under_mbps` (I-SF7) is called with a rate that nothing ever measures.
+
+**The audit.** Three readers, by area, at `28df17dc`; nothing was run. The findings marked (read) were checked in the code by the one who wrote this. 13 to wire, 12 gaps, 18 without a feature, 8 superseded.
+
+*Gaps: the feature is live and nothing enforces the rule.*
+
+| Function | What is missing | Weight |
+|---|---|---|
+| `can_shred_with_compliance` | a tenant with a HIPAA tag and no hold is shredded without a refusal (read). Known as D26a-i, decided 2026-12-19: fail closed. Tags are replicated since, so half of what it waited for (D26a-vi) is there | data, cannot be undone |
+| `can_remove_device_state` | `RemoveDevice` drops a healthy device that has chunks and says "Removed" (read); `EvacuateDevice` moves nothing (read) | data, if somebody then pulls the disk |
+| `classify_write_rpc_mode` | `put_object_stream` buffers frames without a limit, before rights are asked (read) | memory of a node |
+| `hint_payload_admissible` | no size limit on hints, and `hint_id` is echoed at any length up to 4 MiB, also for a throttled one (read) | memory of a node |
+| `fenced_write_check_order` | leases are granted, by each node for itself, and no write names one (read). The function must not be wired as it is: it asks for equality, and refuses writes without a token on a file that ever had a lease | lost update for who relies on it; no client in the tree does |
+| `is_system_disk_soft_reached` | the soft limit changes nothing; a full follower is not seen by the leader (read) | a full disk |
+| `quota_op_admitted` | quotas are taken at creation and enforced nowhere (read), as `SetQuota` was until it refused | a false promise |
+| `migration_within_concurrency_cap` | no cap across the cluster | load |
+| `is_consumer_stalled` | a member that answers and is far behind is not reported | nobody is told |
+| `node_bindings_state_consistent` | `GetTopology` says Active during a drain | untrue answer |
+| `batched_audit_should_emit` | hints are not counted | nobody is told |
+| `extent_end_fits` | a corrupt record can end the process instead of a read | robustness |
+
+*Wire: production decides the same with other code.* `uniform_scope_error_code`, `workflow_ttl_is_expired`, `backpressure_should_throttle`, `can_gc_chunk_with_hold`, `node_accepts_new_leadership`, `is_system_disk_hard_breached`, `select_threshold_under_disk_pressure`, `prefer_leader_candidate`, `can_merge_post_ratio_milli`, `can_replay_unpruned_delta_log`, `extent_is_adjacent_before`, `is_delta_gc_eligible`, `should_refuse_skew_writes`. Where the two disagree:
+- `is_delta_gc_eligible` knows no read pin: it would delete what a pin keeps. Production is right; the function and `bridge_I_L4_retention` change first.
+- `node_accepts_new_leadership`: `split_in_cluster` can put a new shard on a node that is draining, against I-N2 (read).
+- `prefer_leader_candidate`: `transfer_leader` in our transport sends nothing and says Ok (read), so a drain cannot choose who leads.
+- `can_merge_post_ratio_milli` refuses 70 shards on 50 nodes, production merges them by the cap of 64 in ADR-033 §3, which I-L11 does not mention.
+- `is_system_disk_hard_breached` differs at `used == hard`, and at a limit of 0.
+- `workflow_ttl_is_expired` in seconds would keep a workflow for up to a second more.
+- `can_replay_unpruned_delta_log`: a boundary that cannot be read counts as "nothing pruned".
+
+*Superseded: something else decides.* `effective_k_threshold` (ADR-021 §12), `audit_consumer_allows_delta_gc` (ADR-057 R1), `safety_valve_proceeds_with_gap` (ADR-009 §4, §6), `lift_removed_device_slot` (`pick_placement`), `key_in_shard_range_u64` (`key_in_range`), `merge_tiebreak_order_code` (ADR-034 §2a), `epoch_admissible_in_window` (`master_epoch_kept`), `shard_code_is_busy` (`split_admits`).
+
+*No feature: nothing to call it.* Opt-out of advisory (`advisory_opt_out_transition_valid`, `advisory_state_allows_declare`, `advisory_state_allows_existing_hints`); budgets by level (`budget_child_within_parent`); hints with an effect (`hint_within_capability_bounds`); compression (`compression_allowed`); the reason of a threshold (`classify_threshold_reason_code`); automatic placement (`next_placement_backoff_secs`); a scanner that merges (`can_merge_adjacent_shards`, `combined_under_quarter_ceiling`); the client's chunk cache (`can_serve_chunk_from_cache`, `is_cache_mode_allowed`, `resolve_effective_cache_mode`, `staging_within_bounds`); CXI (`cxi_pre_decode_dos_admitted`); trusted compute (`trusted_compute_config_admissible`); re-sealing after a rotation (`rewrap_ready_for_atomic_switch`, #365); an external KMS (`circuit_breaker_allows_request`).
+
+**Beside the audit:** `kiseki_write` of the C library says Ok and stores nothing, and `kiseki_stat` says size 0 (read).
+
+**Plan (architect defaults, the owner may reverse any).**
+1. The gaps in the order of the table, and `kiseki_write`. Each with a failing test, a mutant and an adversary.
+2. The 13, each with a test on the input where the two disagree.
+3. The 8 leave the proofs, with what they claim.
+4. The 18 are built (owner, 2026-12-29: "I would say build the features that already have the proof? the bdds should already exist, but then logically wouldn't be wired correctly?"). This replaces my default of taking the proofs away. Below.
+5. The gate follows calls from the binaries' entry points, as deep as they go, and fails for each function that they do not reach. No allowlist.
+
+Leases: until writes check them, `AcquireLease` is refused. Withdrawing what does not protect comes before building it.
+
+**Building the 18 (owner, 2026-12-29).** Whether scenarios exist was looked at the same day, by a search of the steps' words, so a count can be off by a few:
+- *They exist, pass, and test nothing of the product:* the external KMS. 17 of the 18 scenarios of `external-kms.feature` run and are green, with 174 steps in `kms.rs`, of which 32 are empty. "The circuit breaker opens" is decided by the step itself (`count >= 5`); the product's `CircuitBreaker` is named in no step.
+- *They exist and are deferred:* CXI (3), trusted compute (3), the cap on migrations.
+- *None, or no more than a mention:* compression, the client's cache and staging, a merge that starts by itself, the reason of a threshold. For the opt-out there are steps that no scenario uses.
+
+So a green count says nothing about these, and "scenario exists" is no evidence. Rule for each of the 51: its scenario drives running servers, and fails when the proven function is made to answer the opposite. A scenario that passes with that mutant is mended first.
+
+Order, after the gaps and the wires, smaller and closer to data first: re-sealing after a rotation (#365); the reason of a threshold (with the disk limits); hints with an effect and their bounds; opt-out; budgets by level; compression; the merge scanner and automatic placement; the client's cache and staging; the external KMS; trusted compute; CXI.
+- The external KMS was out of this phase by the owner's D26d. The newer decision is read as taking it in; the owner was told.
+- CXI needs a network card that this machine and the CI do not have: it can be built and its messages tested, not run.
+- Three wait for an ADR: trusted compute, CXI (ADR-056, reserved), automatic placement. Analyst and architect first.
+
+**Phase 30, gap 1: D26a-i, design (2026-12-29, not built).** Lemma: none of the 52 (I-K5, I-C2b, ADR-010 §3 and §4); proven function `can_shred_with_compliance`.
+- The keyserver asks the control plane when the shred is about to run, for the tenant's own request and for break-glass, and refuses if it gets no answer (owner, 2026-12-19).
+- The answer is about namespaces: for each one of the tenant, do its tags or its tenant's imply retention, and is there a hold on it or on the tenant. The proven function decides for each, and one that says no stops the shred. A tenant with tags and no namespace has nothing to retain. Until now it was open what a hold on one namespace means for the whole tenant.
+- `force_without_hold_check` in the request overrides, and is in the audit record. Break-glass does not imply it (default of 2026-12-19).
+- D26a-vi's other half, holds that are made automatically from tags (ADR-010 §2), comes after it: until then a tagged tenant needs a hold set by hand, or the flag. That is the safe order.

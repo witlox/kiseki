@@ -19,6 +19,9 @@ pub(super) struct Pipeline {
     /// How often it was turned on. What was confirmed to an earlier one does not count.
     generation: u64,
     last: Option<Confirmed>,
+    /// The receiver has the events of the tenant's own stream up to this number.
+    #[serde(default)]
+    events: u64,
 }
 
 /// When somebody confirmed something, by the clock of the leader, and who.
@@ -108,6 +111,7 @@ impl Ledger {
         if on && !pipeline.on {
             pipeline.generation = pipeline.generation.saturating_add(1);
             pipeline.last = None;
+            pipeline.events = 0;
             let nodes = self.nodes.values_mut();
             for of in nodes.filter_map(|n| n.tenants.get_mut(&tenant.0)) {
                 of.confirmed_ms = 0;
@@ -118,8 +122,34 @@ impl Ledger {
         true
     }
 
-    pub(super) fn has_receiver(&self, tenant: Uuid) -> bool {
+    pub(crate) fn has_receiver(&self, tenant: Uuid) -> bool {
         self.pipelines.get(&tenant).is_some_and(Pipeline::is_on)
+    }
+
+    /// Whether the tenant has a pipeline, and that is `generation`.
+    pub(crate) fn is_pipeline(&self, tenant: OrgId, generation: u64) -> bool {
+        let there = self.pipelines.get(&tenant.0);
+        there.is_some_and(|p| p.on && p.generation == generation)
+    }
+
+    /// The tenants that have a pipeline.
+    pub(crate) fn with_receiver(&self) -> impl Iterator<Item = OrgId> + '_ {
+        let on = self.pipelines.iter().filter(|(_, p)| p.on);
+        on.map(|(id, _)| OrgId(*id))
+    }
+
+    /// The receiver of the pipeline that there is has the events up to this number.
+    pub(crate) fn events_confirmed(&self, tenant: Uuid) -> u64 {
+        self.pipelines.get(&tenant).map_or(0, |p| p.events)
+    }
+
+    pub(crate) fn confirm_events(&mut self, tenant: OrgId, events: u64, by: &Confirmed) {
+        if let Some(pipeline) = self.pipelines.get_mut(&tenant.0) {
+            if pipeline.events < events {
+                pipeline.events = events;
+                pipeline.last = Some(by.clone());
+            }
+        }
     }
 
     /// For which nodes it holds what the receiver of the pipeline `generation` says, whether it is news
@@ -137,8 +167,7 @@ impl Ledger {
     }
 
     fn those_that_hold(&self, tenant: OrgId, generation: u64, of: &[UpTo]) -> Vec<UpTo> {
-        let there = self.pipelines.get(&tenant.0);
-        if there.is_none_or(|p| !p.on || p.generation != generation) {
+        if !self.is_pipeline(tenant, generation) {
             return Vec::new();
         }
         let holds = of.iter().filter(|up_to| {
@@ -149,7 +178,7 @@ impl Ledger {
     }
 
     /// The receiver of the pipeline `generation` has these. Gives [`Self::holds`].
-    pub(super) fn confirm(
+    pub(crate) fn confirm(
         &mut self,
         tenant: OrgId,
         generation: u64,
@@ -177,8 +206,7 @@ impl Ledger {
         node: NodeId,
         segment: CompositionId,
     ) -> bool {
-        let there = self.pipelines.get(&tenant.0);
-        if there.is_none_or(|p| !p.on || p.generation != generation) {
+        if !self.is_pipeline(tenant, generation) {
             return false;
         }
         let node = self.nodes.get_mut(&node.0);

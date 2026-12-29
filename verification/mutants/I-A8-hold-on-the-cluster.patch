@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -24,7 +24,7 @@
+     let named = tenant.map(|t| {
+         let not_one = || Status::invalid_argument("tenant_id must be a tenant's id");
+         // What the cluster has there is no tenant's: every hold keeps it.
+-        let tenant = org_id_of(&t.value).filter(|t| *t != OrgId::CLUSTER);
++        let tenant = org_id_of(&t.value).filter(|_| true);
+         tenant.ok_or_else(not_one)
+     });
+     let named = named.transpose()?;

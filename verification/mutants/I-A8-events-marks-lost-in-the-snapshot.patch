@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -37,7 +37,7 @@
+     pub(super) events: Vec<AuditEvent>,
+     pub(super) tip: SequenceNumber,
+     /// The first ones are over first. Their times go up, as the numbers do.
+-    #[serde(default)]
++    #[serde(skip)]
+     pub(super) marks: VecDeque<StreamMark>,
+     /// What was taken before this has left (`I-A8`). It only advances.
+     #[serde(default)]

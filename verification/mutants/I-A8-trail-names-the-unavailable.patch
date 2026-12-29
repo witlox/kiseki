@@ -1,0 +1,12 @@
+--- a/crates/kiseki-control/src/control_audit.rs
++++ b/crates/kiseki-control/src/control_audit.rs
+@@ -349,8 +349,7 @@
+ #[must_use]
+ pub fn reason(status: &Status) -> String {
+     match status.code() {
+-        code @ (Code::Unavailable
+-        | Code::DeadlineExceeded
++        code @ (Code::DeadlineExceeded
+         | Code::Internal
+         | Code::Unknown
+         | Code::Cancelled

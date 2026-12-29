@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -295,7 +295,7 @@
+             )
+             && record_may_leave(
+                 held.is_some(),
+-                receiver.is_some(),
++                false,
+                 stream
+                     .marks
+                     .front()

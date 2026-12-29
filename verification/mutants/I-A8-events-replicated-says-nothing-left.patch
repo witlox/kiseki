@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -188,7 +188,7 @@
+     }
+ 
+     fn query_told(&self, q: &AuditQuery) -> (Vec<AuditEvent>, u64) {
+-        self.store.query_told(q)
++        (self.store.query(q), 0)
+     }
+ 
+     fn tip(&self, tenant_id: Option<OrgId>) -> SequenceNumber {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/events.rs
++++ b/crates/kiseki-audit/src/operations/events.rs
+@@ -78,7 +78,7 @@
+             _ => return Ok(false),
+         }
+         if left == 0 || Instant::now() >= until {
+-            return Ok(true);
++            return Ok(false);
+         }
+     }
+ }

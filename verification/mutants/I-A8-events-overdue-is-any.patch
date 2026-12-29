@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -337,7 +337,7 @@
+                 (None, Some(by)) => (Stays::Pipeline, Some(by)),
+                 (None, None) => (Stays::No, None),
+             };
+-            (since_ms <= now).then_some(Overdue {
++            (since_ms <= now || now > 0).then_some(Overdue {
+                 of,
+                 since_ms,
+                 why,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -193,7 +193,7 @@
+ 
+     /// Whether more than half of `nodes` were taken lately, and not refused.
+     pub(crate) fn agree(&self, now: Instant, nodes: &[NodeId]) -> bool {
+-        let lately = |at: Option<Instant>| at.is_some_and(|at| now.duration_since(at) < HEARD);
++        let lately = |at: Option<Instant>| at.is_some_and(|at| now >= at);
+         let agree = nodes.iter().filter(|node| {
+             let [taken, ahead] = self.0.get(node).copied().unwrap_or_default();
+             lately(taken) && !lately(ahead)

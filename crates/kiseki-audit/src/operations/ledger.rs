@@ -20,7 +20,7 @@ use super::recorder::Lost;
 use super::ship::{FileId, Gone, HandOver, Position, Remains, Start, Stored};
 
 mod pipeline;
-mod removal;
+pub(crate) mod removal;
 
 /// So many bytes of records of begun requests are in the group at most: each voter has them
 /// in memory.
@@ -190,6 +190,20 @@ pub enum Change {
         /// Which [`PipelineOf::generation`] goes on without it.
         generation: u64,
     },
+    /// As [`Self::Confirm`], with the events of the tenant's own stream. The ledger does not know
+    /// how far that is: see `raft/receiver.rs`.
+    Received {
+        /// Whose.
+        tenant: OrgId,
+        /// Which [`PipelineOf::generation`] it speaks of.
+        generation: u64,
+        /// One for each node.
+        of: Vec<UpTo>,
+        /// It has the events up to this number.
+        events: u64,
+        /// When, and who says so.
+        by: Confirmed,
+    },
 }
 
 impl std::fmt::Display for Change {
@@ -212,7 +226,7 @@ impl std::fmt::Display for Change {
                 tenant, since_ms, ..
             } => write!(f, "hold on {tenant:?}: {since_ms:?}"),
             Self::Pipeline { tenant, on, .. } => write!(f, "pipeline of {tenant:?}: {on}"),
-            Self::Confirm { tenant, of, .. } => {
+            Self::Confirm { tenant, of, .. } | Self::Received { tenant, of, .. } => {
                 write!(f, "{} nodes confirmed for {tenant:?}", of.len())
             }
             Self::GiveUp { segment, .. } => write!(f, "{segment:?} is given up"),
@@ -233,6 +247,13 @@ pub enum Answer {
     Removed(Vec<CompositionId>),
     /// What was confirmed holds for these nodes.
     Holds(Vec<NodeId>),
+    /// To [`Change::Received`].
+    Received {
+        /// It holds for these nodes.
+        nodes: Vec<NodeId>,
+        /// It holds for the events.
+        events: bool,
+    },
 }
 
 /// What an auditor is told of one tenant at one node.
@@ -352,6 +373,7 @@ impl Ledger {
                 segment,
                 generation,
             } => self.give_up(*tenant, *generation, *node, *segment),
+            Change::Received { .. } => false,
             Change::Taken { file, at_ms } => {
                 let taken = self.hand_over(file).is_ok();
                 if taken {

@@ -4,7 +4,7 @@ diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/sr
 @@ -84,6 +84,9 @@
          phase: &AuditPhase,
      ) -> Result<(), tonic::Status> {
-         let (event_type, tenant_id, description) = describe(action, phase);
+         let (event_type, tenant_id, description) = event_of(action, phase);
 +        if matches!(phase, AuditPhase::Requested) {
 +            return Ok(()); // MUTANT: the request record is never committed
 +        }

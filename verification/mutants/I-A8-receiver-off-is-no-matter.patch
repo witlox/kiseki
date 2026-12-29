@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/events.rs
++++ b/crates/kiseki-audit/src/operations/events.rs
+@@ -57,7 +57,7 @@
+ ) -> Result<bool, NoAnswer> {
+     // Before the events, for the reason that `fetch` has.
+     let pipeline = lists.pipeline(tenant).await?;
+-    if !pipeline.on {
++    if !pipeline.on && pipeline.generation == 0 {
+         return Err(NoAnswer::NoPipeline);
+     }
+     let until = Instant::now() + LASTS;
