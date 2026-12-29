@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
---- a/crates/kiseki-advisory/src/grpc.rs
-+++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -207,7 +207,7 @@
- 
- impl Drop for ReservedSlot {
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -295,7 +295,7 @@
+ impl Drop for Place {
      fn drop(&mut self) {
--        if self.armed {
-+        if self.armed && false { // MUTANT: a dropped declare keeps its slot
-             self.budget
-                 .lock()
-                 .lock_or_warn("grpc.budget")
+         match self.what {
+-            Some(What::Workflow) => self.tenants.is_gone(self.who),
++            Some(What::Workflow) => {} // MUTANT: a dropped declare keeps its slot
+             Some(What::Subscription) => self.tenants.with(self.who, |of, _| {
+                 of.subscriptions = of.subscriptions.saturating_sub(1);
+             }),

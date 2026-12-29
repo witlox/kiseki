@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/served.rs
++++ b/crates/kiseki-advisory/src/served.rs
+@@ -46,7 +46,7 @@
+         let (held, share) = (u128::from(held) * 100, u128::from(share));
+         match () {
+             () if held >= share * 95 => Self::Exhausted,
+-            () if held >= share * 75 => Self::Tight,
++            () if held > share * 75 /* MUTANT */ => Self::Tight,
+             () if held >= share * 50 => Self::Moderate,
+             () => Self::Ample,
+         }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -257,7 +257,7 @@
+     fn drop(&mut self) {
+         let mut table = self.table.lock().lock_or_warn("grpc.table");
+         if let Some(entry) = table.get_mut(&self.of) {
+-            entry.held = false;
++            // MUTANT: a failed end keeps it for ever
+         }
+     }
+ }

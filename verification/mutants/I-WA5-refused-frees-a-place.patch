@@ -1,0 +1,12 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -220,8 +220,7 @@
+         });
+         let tenants = Arc::clone(self);
+         let what = Some(What::Subscription);
+-        // Not `then_some`: a place that is made and dropped gives one back.
+-        is_free.then(|| Place { tenants, who, what })
++        is_free.then_some(Place { tenants, who, what }) // MUTANT
+     }
+ 
+     /// A place for one more stream of hints of `who`, if there is one.

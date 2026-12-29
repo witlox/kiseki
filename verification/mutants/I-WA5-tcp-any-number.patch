@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -196,7 +196,7 @@
+ ) where
+     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+ {
+-    let Some(_place) = tenants.stream(caller.tenant) else {
++    let Some(_place) = Some(tenants.stream(caller.tenant)) else { // MUTANT
+         tracing::debug!(%peer, "advisory TCP: the tenant has too many streams");
+         return;
+     };

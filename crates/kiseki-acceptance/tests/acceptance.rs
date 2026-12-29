@@ -103,6 +103,7 @@ pub struct KisekiWorld {
     pub s3_keys: steps::s3_keys::S3Keys,
     /// ADR-059: who a scenario has shown by tokens.
     pub people: steps::identity::People,
+    pub telemetry: steps::telemetry::Telemetry,
 
     // --- Shared test state (used across step files) ---
     pub last_error: Option<String>,
@@ -190,6 +191,7 @@ impl KisekiWorld {
             auth1_certs: None,
             s3_keys: Default::default(),
             people: Default::default(),
+            telemetry: Default::default(),
             last_error: None,
             nfs4_file: None,
             last_read_data: None,

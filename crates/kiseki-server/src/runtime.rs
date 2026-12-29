@@ -914,14 +914,13 @@ fn dir_size_recursive(path: &std::path::Path) -> u64 {
 
 /// Run the main data-path server.
 ///
-/// `workflow_table` is shared with the advisory runtime — see
+/// `advisory` is shared with the advisory runtime — see
 /// `main.rs`. The data-path gateway uses it to validate the
 /// `x-kiseki-workflow-ref` header (ADR-021 §3.b / I-WA1).
 #[allow(clippy::too_many_lines)]
 pub async fn run_main(
     cfg: ServerConfig,
-    workflow_table: std::sync::Arc<std::sync::Mutex<kiseki_advisory::WorkflowTable>>,
-    advisory_audit: kiseki_advisory::grpc::AuditSlot,
+    advisory: AdvisoryLinks,
 ) -> Result<(), Box<dyn std::error::Error>> {
     test_knob_verdict(
         kiseki_common::profile::Profile::from_env()?.is_production(),
@@ -1796,7 +1795,7 @@ pub async fn run_main(
     let audit_for_ui: Arc<dyn kiseki_audit::AuditOps + Send + Sync> = audit_replicated;
     // I-WA8: the advisory runtime records lifecycle events in this log,
     // and refuses them until it is set.
-    let _ = advisory_audit.set(Arc::clone(&audit_for_ui));
+    let _ = advisory.audit.set(Arc::clone(&audit_for_ui));
     tracing::info!(
         events = audit_for_ui.total_events(),
         "audit log: replicated (D29a)",
@@ -3246,7 +3245,11 @@ pub async fn run_main(
     // (mem_gateway::write) is fully observable end-to-end. Without
     // this the gateway's atomic counters tick but `/metrics` shows
     // zero — and the BDD harness has nothing to assert on.
-    gw.set_workflow_table(workflow_table.clone());
+    gw.set_known_workflows(Arc::clone(&advisory.known));
+    // I-WA5: a tenant is told what it holds itself of this memory.
+    let _ = advisory
+        .own_use
+        .set(kiseki_gateway::GatewayOps::write_memory(&*gw));
 
     // I-CS2: object reads confirm the namespace registry and shard map
     // against the control-plane leader within their staleness bound.
@@ -5067,9 +5070,23 @@ pub fn advisory_tenant_interceptor(
         .peer_certs()
         .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()));
     let tenant = advisory_caller_tenant(leaf.as_deref())?;
+    let until = leaf.as_deref().and_then(advisory_caller);
+    let until = until.and_then(|caller| caller.until_ms).unwrap_or(0);
     req.extensions_mut()
         .insert(kiseki_advisory::grpc::CallerTenant(tenant));
+    req.extensions_mut()
+        .insert(kiseki_advisory::grpc::CallerUntil(until));
     Ok(req)
+}
+
+/// Whom a certificate speaks for at the advisory service, and until when. `None` if no tenant.
+#[must_use]
+pub fn advisory_caller(certificate: &[u8]) -> Option<kiseki_advisory::grpc::Caller> {
+    use kiseki_transport::roles::{tenant_identity, valid_until_ms};
+    let tenant = Some(tenant_identity(certificate)?);
+    // An end that cannot be read is over.
+    let until_ms = Some(valid_until_ms(certificate).unwrap_or(0));
+    Some(kiseki_advisory::grpc::Caller { tenant, until_ms })
 }
 
 /// The tenant a TLS advisory caller speaks for: its workload
@@ -5090,6 +5107,17 @@ pub fn advisory_caller_tenant(
         })
 }
 
+/// What the advisory service and the data path share. [`run_main`] fills the slots.
+#[derive(Clone)]
+pub struct AdvisoryLinks {
+    /// Whose the workflows are, for the gateway.
+    pub known: Arc<kiseki_advisory::workflow::Known>,
+    /// I-WA8: set once the audit log exists.
+    pub audit: kiseki_advisory::grpc::AuditSlot,
+    /// I-WA5: set once the gateway exists.
+    pub own_use: kiseki_advisory::served::OwnUseSlot,
+}
+
 /// Run the advisory runtime on its isolated tokio runtime.
 ///
 /// Starts both the gRPC service (on `addr`) and a TCP stream server
@@ -5101,7 +5129,7 @@ pub async fn run_advisory(
     stream_addr: SocketAddr,
     tls_files: Option<&TlsFiles>,
     workflow_table: Arc<std::sync::Mutex<kiseki_advisory::WorkflowTable>>,
-    audit: kiseki_advisory::grpc::AuditSlot,
+    links: AdvisoryLinks,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let budget = BudgetConfig {
         hints_per_sec: 100,
@@ -5111,37 +5139,45 @@ pub async fn run_advisory(
 
     // I-WA8: every lifecycle occurrence is recorded on the caller's
     // tenant shard; `advisory_tenant_interceptor` names the tenant.
-    let advisory_svc = WorkflowAdvisoryServiceServer::with_interceptor(
-        AdvisoryGrpc::with_table(workflow_table, budget.clone())
-            .with_audit_slot(audit)
-            // Review of the I-WA8 build (Medium-2): a production node never
-            // records a lifecycle event without its tenant, even if it
-            // serves advisory without TLS.
-            .with_tenant_required(
-                kiseki_common::profile::Profile::from_env()
-                    .map_err(|e| format!("advisory: {e}"))?
-                    .is_production(),
-            ),
-        advisory_tenant_interceptor,
-    );
-
-    // Shared budget enforcer for the TCP stream server.
-    let stream_budget = Arc::new(std::sync::Mutex::new(kiseki_advisory::BudgetEnforcer::new(
-        budget,
-    )));
+    let advisory = AdvisoryGrpc::with_table(workflow_table, budget)
+        .with_audit_slot(links.audit)
+        .with_own_use(links.own_use)
+        // Review of the I-WA8 build (Medium-2): a production node never
+        // records a lifecycle event without its tenant, even if it
+        // serves advisory without TLS.
+        .with_tenant_required(
+            kiseki_common::profile::Profile::from_env()
+                .map_err(|e| format!("advisory: {e}"))?
+                .is_production(),
+        );
+    // A tenant's hints over the TCP stream count with those over gRPC.
+    let tenants = advisory.tenants();
+    let ticking = advisory.clone();
+    let stopping = advisory.clone();
+    tokio::spawn(async move {
+        let mut seconds = tokio::time::interval(std::time::Duration::from_secs(1));
+        seconds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            seconds.tick().await;
+            ticking.tick();
+        }
+    });
+    let advisory_svc =
+        WorkflowAdvisoryServiceServer::with_interceptor(advisory, advisory_tenant_interceptor);
 
     // Start TCP advisory stream server alongside gRPC. It terminates TLS
     // with the same verifier (CA + CRL) as every other listener; a
     // config that cannot be built stops the node (I-Auth1, GH #339).
     let stream_tls =
         listener_tls(tls_files).map_err(|e| format!("advisory TCP stream listener: {e}"))?;
+    let stream_tls = stream_tls.map(|config| kiseki_advisory::stream::Tls {
+        config,
+        caller: advisory_caller,
+    });
     tokio::spawn(async move {
-        if let Err(e) = kiseki_advisory::stream::run_advisory_stream_server(
-            stream_addr,
-            stream_budget,
-            stream_tls,
-        )
-        .await
+        if let Err(e) =
+            kiseki_advisory::stream::run_advisory_stream_server(stream_addr, tenants, stream_tls)
+                .await
         {
             tracing::error!(error = %e, "advisory TCP stream server error");
         }
@@ -5180,6 +5216,11 @@ pub async fn run_advisory(
         }
     };
 
+    let shutdown = async move {
+        shutdown.await;
+        // Subscriptions have no end of their own for hours, and the server waits for each.
+        stopping.stop();
+    };
     let router = builder.add_service(advisory_svc);
     match advisory_tls {
         Some(sc) => {
@@ -6017,6 +6058,22 @@ mod tests {
                 );
             }
             assert!(advisory_caller_tenant(None).is_err());
+        }
+
+        /// ADR-021 §12: a stream ends with the certificate that opened it.
+        #[test]
+        fn an_advisory_caller_is_one_until_its_certificate_ends() {
+            let org = uuid::Uuid::from_u128(7);
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            let san = format!("spiffe://kiseki/tenant/{org}").try_into().unwrap();
+            params.subject_alt_names = vec![rcgen::SanType::URI(san)];
+            params.not_after = rcgen::date_time_ymd(2031, 2, 3);
+            let der = params.self_signed(&key).unwrap().der().to_vec();
+            let caller = crate::runtime::advisory_caller(&der).expect("a tenant");
+            assert_eq!(caller.tenant, Some(kiseki_common::ids::OrgId(org)));
+            assert_eq!(caller.until_ms, Some(1_927_843_200_000));
+            assert!(crate::runtime::advisory_caller(&cert(None, None)).is_none());
         }
     }
 

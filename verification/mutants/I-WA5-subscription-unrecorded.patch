@@ -1,0 +1,12 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -864,8 +864,7 @@
+         let this = self.clone();
+         whole(async move {
+             let (_turn, place) = (turn, place);
+-            let what = audit_text!["telemetry-subscribed: workflow=", wf_text(&workflow)];
+-            this.record(who, LIFECYCLE, what).await?;
++            // MUTANT: not recorded
+             let samples = this.samples.listen();
+             tokio::spawn(this.tell(Subscriber {
+                 caller,

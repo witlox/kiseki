@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -223,7 +223,7 @@
+ async fn whole<T: Send + 'static>(
+     what: impl std::future::Future<Output = Result<T, Status>> + Send + 'static,
+ ) -> Result<T, Status> {
+-    tokio::spawn(what).await.unwrap_or_else(|_| Err(stopping()))
++    what.await // MUTANT: ends with the client's call
+ }
+ 
+ fn expired() -> Status {

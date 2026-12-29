@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -263,7 +263,7 @@
+     #[must_use]
+     pub fn held_by(&self, tenants: &[OrgId]) -> Vec<u64> {
+         let held = self.held.lock();
+-        tenants.iter().map(|tenant| held.held.of(*tenant)).collect()
++        tenants.iter().map(|_| held.held.all).collect() // MUTANT: what all tenants hold
+     }
+ 
+     /// Resolves when a request waits for room that `tenant` could make.

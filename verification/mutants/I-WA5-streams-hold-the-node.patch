@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -337,7 +337,7 @@
+ 
+     /// Ends all streams, now and from now on.
+     pub fn stop(&self) {
+-        self.stopping.send_replace(true);
++        // MUTANT: streams do not hear of it
+     }
+ 
+     /// Resolves when the node stops.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -628,7 +628,7 @@
+         let phase = PhaseId(request.initial_phase_id);
+         let ttl = match u64::from(request.ttl_seconds) {
+             0 => TTL.0,
+-            ttl if ttl <= TTL.1 => ttl,
++            ttl if ttl <= TTL.1 || true => ttl, // MUTANT
+             _ => return Err(Status::invalid_argument("ttl_seconds: 86400 at most")),
+         };
+         let turn = self.turn(who).await?;

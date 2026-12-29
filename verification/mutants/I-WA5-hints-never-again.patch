@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/budget.rs
++++ b/crates/kiseki-advisory/src/budget.rs
+@@ -88,7 +88,7 @@
+ 
+     /// Begin a new window.
+     pub fn reset_window(&mut self) {
+-        self.hints_this_window = 0;
++        // MUTANT: as before: hints are never counted anew
+         self.declares_this_window = 0;
+     }
+ 

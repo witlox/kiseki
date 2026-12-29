@@ -1,12 +1,12 @@
-diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -460,7 +460,7 @@
-             .lock_or_warn("grpc.table")
-             .get(&wf_ref)
-             .is_some();
--        if exists {
-+        if exists && false { // MUTANT: an end is not recorded
-             self.record(
-                 &request,
-                 kiseki_audit::AuditEventType::AdvisoryWorkflow,
+@@ -698,8 +698,7 @@
+         let this = self.clone();
+         whole(async move {
+             let (_turn, ending) = (turn, ending);
+-            let what = audit_text!["end-workflow: workflow=", wf_text(&of)];
+-            this.record(who, LIFECYCLE, what).await?;
++            // MUTANT: an end is not recorded
+             this.is_ended(owner, &ending);
+             Ok(())
+         })

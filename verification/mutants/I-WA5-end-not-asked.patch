@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -23,7 +23,7 @@
+     /// Whether `caller` has it at `now`.
+     #[must_use]
+     pub fn is_of(&self, caller: Option<OrgId>, now: Instant) -> bool {
+-        self.owner.is_none_or(|owner| caller == Some(owner)) && !self.is_over(now)
++        self.owner.is_none_or(|owner| caller == Some(owner)) // MUTANT: goes on after its time
+     }
+ 
+     /// Whether its time is over.

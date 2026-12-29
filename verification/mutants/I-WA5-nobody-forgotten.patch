@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -150,7 +150,7 @@
+             of_all, tenants, ..
+         } = &mut *held;
+         if !tenants.contains_key(&who) {
+-            tenants.retain(|_, tenant| !tenant.is_unused(now));
++            // MUTANT: every tenant is remembered for ever
+         }
+         let tenant = tenants.entry(who).or_insert_with(|| Tenant {
+             budget: BudgetEnforcer::new(self.limits.budget.clone()),

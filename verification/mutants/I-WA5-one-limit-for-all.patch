@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -152,6 +152,7 @@
+         if !tenants.contains_key(&who) {
+             tenants.retain(|_, tenant| !tenant.is_unused(now));
+         }
++        let who = None; // MUTANT: all tenants share one
+         let tenant = tenants.entry(who).or_insert_with(|| Tenant {
+             budget: BudgetEnforcer::new(self.limits.budget.clone()),
+             recorded: Bucket::new(self.limits.recorded, now),

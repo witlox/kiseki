@@ -265,6 +265,138 @@ Implementations MUST use the `kiseki-advisory::emit_bucketed_response`
 helper. Property test at Phase 11.5 exit: every response on
 `WorkflowAdvisoryService` is exactly one of the bucket sizes.
 
+### 12. Telemetry as it is served (2026-12-29, rev 4 after two design reviews and two of the code; #341; lemma I-WA5)
+
+Until now `SubscribeTelemetry` answered UNIMPLEMENTED. This section says what it answers.
+
+**D1. Only the tenant's own use is told.** I-WA5 lets an aggregate over neighbours be exposed under
+k-anonymity, "if exposed at all". It is not exposed. The review showed what §7 would have told: a
+caller that moves its own use and watches the bucket change reads the neighbours' total; "too few
+neighbours" shows once a write is refused; one large neighbour is seen among four small ones. So
+nothing is computed from another tenant's use, §7 has no caller, and there is no `k` to set.
+
+**D2. Two channels, one source:** the memory for files that a tenant wrote to and that are not stored
+yet (`write_memory.rs`), of which one tenant gets half of the node's limit. `u` is what the tenant
+holds, as a share of what it gets.
+
+| `u` | `QOS_HEADROOM` | `BACKPRESSURE` | its `retry_after` |
+|---|---|---|---|
+| below 50 % | ample | ok | < 50 ms |
+| from 50 % | moderate | ok | < 50 ms |
+| from 75 % | tight | soft | 250–1000 ms |
+| from 95 % | exhausted | hard | 1–10 s |
+
+- `retry_after` follows from the severity and from nothing else. `pool` stays empty.
+- Only NFS, a mount and the native POSIX verbs use this memory. For a tenant that writes over S3 only
+  the answer is always "ample" and "ok".
+- `channels` is a set. An empty one, an action other than ADD, and any other channel refuse the whole
+  request, whoever asks.
+
+**D3. Shape.** One event for each channel in each second, whether something changed or not, each of
+128 bytes by its padding. The node takes one sample a second for all subscribers, and one that is slow
+misses samples.
+
+**D4. A workflow belongs to the tenant** whose certificate declared it (G53). One function finds a
+workflow for a caller, and for one that is another tenant's it says what it says for none:
+`NOT_FOUND`, one text. `EndWorkflow`, `PhaseAdvance`, `GetWorkflowStatus`, each message of
+`AdvisoryStream` and `SubscribeTelemetry` ask it. A message without a reference, or with another one
+than its stream's, ends the stream with that answer. (A stream that begins without one is
+`INVALID_ARGUMENT`: it asks about nothing.) Without TLS, in the development profile, a
+workflow has no owner and is everybody's.
+- A lookup changes nothing. In particular it ends no workflow whose time is over.
+- **The record** (`scope-violation`, I-WA8) goes to the caller's own shard and says "no such workflow
+  of this tenant" in both cases, or the tenant would read there what the answer hides. Nothing else
+  tells the two apart either: no metric does, because `/metrics` is open. This replaces §8's "internal
+  audit records carry the true reason".
+- If the record cannot be made, both cases get `UNAVAILABLE` with one fixed text.
+- To end a workflow that is not there is `NOT_FOUND` too, also for a client that asks again because
+  the first answer was lost.
+- The caller's certificate is judged at each call and each message, and not when it connected
+  (I-WA3): one that has run out is `UNAUTHENTICATED`.
+
+**D5. Limits, each tenant's own** (I-WA7).
+
+| What | Limit | Asked |
+|---|---|---|
+| calls about a workflow that the caller does not have, and advances that are refused | 1 a second, 10 at once | after the lookup, before the next two |
+| calls that are recorded | 10 a second, 20 at once | after the lookup |
+| of all tenants of the node together | 200 a second, 400 at once | next |
+| ends of workflows whose time is over (D7), of all tenants together | 200 a second | |
+| hints, over gRPC and the TCP stream together | 100 a second, by the clock | after the lookup |
+| workflows | 10 at once, 10 declared a second (I-WA17) | |
+| subscriptions | 4 at once | |
+| streams of hints, over gRPC and the TCP stream together | 64 at once | |
+
+- Over a limit the answer is `RESOURCE_EXHAUSTED`, without a record. Only a refused declaration and a
+  fifth subscription are recorded, as `budget-exceeded`.
+- The first limit does not count calls about the caller's own workflows, and what it refuses uses up
+  neither of the next two. (Otherwise a tenant whose clients still hold references from before a
+  restart could do nothing else.) Another
+  tenant's workflow and none use it up alike.
+- The limit of all tenants stays because the audit records of a node share one rate, 1000 a second (D32b), and
+  the leases of the data path need it (I-WA2). To use it up takes ten tenants or more. Timed ends do
+  not count for it: they would wait for as long as others are busy, or hold those up. They have a
+  limit of the same size, because no more can end than are declared. Who is refused by it
+  learns that the node is busy, and no more.
+- Calls that are recorded wait for each other within a tenant, and for no other tenant's. Until now one
+  lock was held for the whole node while a record was made. Who waits longer than 2 s gets
+  `UNAVAILABLE`. Hints and `GetWorkflowStatus` do not wait.
+- A record and its effect are one step, also if the client goes away meanwhile: what is on record has
+  happened.
+- What a tenant used up is forgotten when it has no workflow and all its limits are full again.
+
+**D6. The TCP stream listener** takes the tenant from the certificate, refuses one that names none,
+and has 10 s for the handshake. It holds 1024 connections at most, and besides them 256 handshakes, 16
+of them with one address, because whoever is on the network can begin one. On both kinds of stream a
+client that says nothing for 10 minutes, or takes no answer for 5 s, is cut off. The first message of
+a gRPC stream has to come within 5 s. Without TLS all clients are one tenant, and share its limits.
+
+**D7. How things end.**
+- A workflow lives for the `ttl_seconds` it was declared with: 1 h if it says nothing, 24 h at most,
+  and more is refused (I-WA10). Until now it kept its place for ever.
+- When its time is over it is `NOT_FOUND` for everybody from that moment. Its *place* among the ten is
+  free once its end is recorded as `end-workflow`. A task of its own does that, for each tenant apart
+  and without the tenant's lock. After a failure it tries again a second later. If the outcome was
+  unknown, the end can be on record twice, both times with the workflow's id.
+- A subscription ends with its workflow, or when the caller's certificate runs out. Both are asked for
+  each event. These ends are not violations and are not recorded: `NOT_FOUND` and `UNAUTHENTICATED` on
+  a stream that was let in.
+- An event that a client has no room for is left out. One that never reads gives its place back 5 s
+  after the end. If it reads later, it finds the events that were kept and no status: the stream just
+  ends.
+- When the node stops, all streams end with `UNAVAILABLE`.
+- Each subscription is recorded as `telemetry-subscribed` before its first event.
+
+**D8. The data path takes no lock of the advisory service** (§4). It has read the table of workflows
+under one until now, and a panic there would have reached every write with a `workflow-ref`. It gets a
+copy, with owner and end of each, that is replaced as a whole. The copy is made and replaced under the
+table's lock, and before `DeclareWorkflow` answers. A reference counts as valid for its owner only; one
+without an owner is valid for everybody. The client is not told, and nothing depends on it (I-WA1).
+
+**D9. What decides I-WA5.** The function that takes the sample: it is given a tenant, and reads that
+tenant's bytes. The test changes a neighbour's use and compares the subscriber's events byte by byte;
+the mutant reads the bytes of all.
+
+**What stays open**
+- *Revocation* (I-WA3 asks for it at each message). The list of revoked certificates is read when the
+  server starts, for every listener (D29e, owed). A stream of a certificate that is revoked later goes on until the
+  workflow or the certificate ends.
+- *A neighbour's need can lower `u`:* when others wait for memory, a tenant's files are stored
+  earlier than they would be. A tenant that keeps its use at the edge of a step sees
+  that once a second. Accepted under I-WA15.
+- *The data path tells more than this section:* a write that is refused because the node is full
+  says so.
+- `/metrics` counts the writes with a valid `workflow-ref` of all tenants together. Who can read it and
+  knows its own writes learns that somebody else on the node has a workflow, as it learns there what
+  else the node does. It does not tell whose.
+- No limit counts heartbeats, `GetWorkflowStatus` about the caller's own workflow, or connections to
+  the gRPC listener (as for the node's other gRPC listeners). They share two threads that serve
+  nothing else (§1), but also the node's open files.
+- Not built: opt-out (I-WA12), the other seven channels, `workload` below the tenant (G53), the fixed
+  answer times of §8, the counts of hints (I-WA8).
+- `TelemetryBus` and `TelemetryResponse` get no events in a server, which attaches no bus. The library scenarios
+  in `protocol-gateway.feature` speak of them and of a queue of requests, not of this section.
+
 ## Consequences
 
 - Adds one Rust crate (`kiseki-advisory`), one Go package

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -221,7 +221,7 @@
+ 
+         // Read message body.
+         let mut msg_buf = vec![0u8; msg_len];
+-        let rest = tokio::time::timeout(TAKEN, stream.read_exact(&mut msg_buf));
++        let rest = tokio::time::timeout(TAKEN * 1000, stream.read_exact(&mut msg_buf)) /* MUTANT */;
+         if !matches!(rest.await, Ok(Ok(_))) {
+             break;
+         }

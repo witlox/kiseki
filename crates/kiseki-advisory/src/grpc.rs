@@ -6,6 +6,7 @@
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiseki_audit::{audit_text, AuditText, Reported};
 use kiseki_common::advisory::{PhaseId, WorkflowRef, WorkloadProfile};
@@ -20,10 +21,14 @@ use kiseki_proto::v1::{
 };
 use tonic::{Request, Response, Status};
 
-use crate::budget::{BudgetConfig, BudgetEnforcer};
+use crate::budget::BudgetConfig;
 use crate::error::AdvisoryError;
-use crate::workflow::WorkflowTable;
+use crate::served::{Channel, OwnUseSlot, Samples};
+use crate::tenants::{Limits, Place, Tenants};
+use crate::workflow::{Life, WorkflowEntry, WorkflowTable};
+use kiseki_common::ids::OrgId;
 use kiseki_common::locks::LockOrWarn;
+use tokio::time::Instant;
 
 // ============================================================================
 // Conversion helpers
@@ -140,80 +145,119 @@ pub type AuditSlot = Arc<std::sync::OnceLock<Arc<dyn kiseki_audit::AuditOps + Se
 /// request extensions by the server's interceptor. A client cannot set
 /// request extensions. Absent without TLS (the development profile).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CallerTenant(pub kiseki_common::ids::OrgId);
+pub struct CallerTenant(pub OrgId);
+
+/// Until when the caller's certificate is valid, in milliseconds since 1970. A connection can
+/// outlive it, so each call and each message asks (I-WA3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallerUntil(pub u64);
+
+/// Who asks.
+#[derive(Clone, Copy, Debug)]
+pub struct Caller {
+    /// Absent without TLS.
+    pub tenant: Option<OrgId>,
+    /// See [`CallerUntil`].
+    pub until_ms: Option<u64>,
+}
+
+impl Caller {
+    fn of<T>(request: &Request<T>) -> Self {
+        let of = request.extensions();
+        Self {
+            tenant: of.get::<CallerTenant>().map(|of| of.0),
+            until_ms: of.get::<CallerUntil>().map(|until| until.0),
+        }
+    }
+
+    /// Whether its certificate is valid now.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(u128::MAX, |now| now.as_millis());
+        self.until_ms.is_none_or(|until| now <= u128::from(until))
+    }
+
+    /// How long to wait for its next message: until its certificate has ended, and [`SILENCE`] at
+    /// most.
+    #[must_use]
+    pub(crate) fn patience(&self) -> Duration {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        // It is valid for all of its last millisecond.
+        let end = |until: u64| Duration::from_millis(until.saturating_add(1));
+        let left = |until| end(until).saturating_sub(now.unwrap_or_default());
+        self.until_ms
+            .map_or(SILENCE, |until| SILENCE.min(left(until)))
+    }
+}
+
+/// How long a workflow lives if its declaration does not say, and at most (I-WA10).
+const TTL: (u64, u64) = (3600, 24 * 3600);
+
+/// How long a call that is recorded waits for the ones of its tenant before it.
+const TURN: Duration = Duration::from_secs(2);
+
+/// How long a stream of hints may say nothing.
+pub(crate) const SILENCE: Duration = Duration::from_secs(600);
+
+/// How long a client has to take an answer on a stream.
+pub(crate) const TAKEN: Duration = Duration::from_secs(5);
+
+fn no_such_workflow() -> Status {
+    Status::not_found("workflow not found")
+}
+
+fn too_many() -> Status {
+    Status::resource_exhausted("too many advisory calls; retry later")
+}
+
+fn not_recorded() -> Status {
+    Status::unavailable("this cannot be recorded now, so it is not done; retry later")
+}
+
+fn stopping() -> Status {
+    Status::unavailable("the node stops; go on with another one")
+}
+
+/// Runs to its end also if the client goes away meanwhile. What is on record has happened.
+async fn whole<T: Send + 'static>(
+    what: impl std::future::Future<Output = Result<T, Status>> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::spawn(what).await.unwrap_or_else(|_| Err(stopping()))
+}
+
+fn expired() -> Status {
+    Status::unauthenticated("the client's certificate has expired: connect with a new one")
+}
 
 /// gRPC handler for the Workflow Advisory service.
+#[derive(Clone)]
 pub struct AdvisoryGrpc {
     table: Arc<Mutex<WorkflowTable>>,
-    budget: Arc<Mutex<BudgetEnforcer>>,
+    tenants: Arc<Tenants>,
+    samples: Arc<Samples>,
     /// I-WA8: `None` only where no audit is wanted (unit tests). The
     /// runtime always sets it.
     audit: Option<AuditSlot>,
-    /// I-WA8 under the production profile: a lifecycle call with no
-    /// authenticated tenant is refused rather than recorded unattributed.
+    /// I-WA8 under the production profile: a call with no authenticated
+    /// tenant is refused rather than recorded unattributed.
     tenant_required: bool,
-    /// Serializes lifecycle calls (decide, record, apply) and admits them
-    /// at a bounded rate, so advisory records cannot crowd the data path's
-    /// audit commits out of the node's audit budget (ADR-021; review of
-    /// the I-WA8 build, High-1 and Low-1).
-    lifecycle: tokio::sync::Mutex<LifecycleAdmission>,
+    /// Whether the node stops: streams end then, or it would wait for them.
+    stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
-/// Token bucket for advisory lifecycle calls on one node.
-#[derive(Debug)]
-struct LifecycleAdmission {
-    per_sec: u32,
-    burst: u32,
-    tokens: f64,
-    last: std::time::Instant,
+/// Something about a workflow is being recorded, and takes effect then. When this is dropped, it is
+/// done or has failed, and the workflow's time can end it again.
+struct Holding {
+    table: Arc<Mutex<WorkflowTable>>,
+    of: WorkflowRef,
 }
 
-impl LifecycleAdmission {
-    fn new(per_sec: u32, burst: u32) -> Self {
-        Self {
-            per_sec,
-            burst,
-            tokens: f64::from(burst),
-            last: std::time::Instant::now(),
-        }
-    }
-
-    fn admit(&mut self) -> bool {
-        let now = std::time::Instant::now();
-        let refill = now.duration_since(self.last).as_secs_f64() * f64::from(self.per_sec);
-        self.tokens = (self.tokens + refill).min(f64::from(self.burst));
-        self.last = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// Default lifecycle admission: 50 calls a second, bursts of 100. A
-/// twentieth of the node's D32b audit rate (1000/s), so advisory records
-/// alone cannot exhaust it (architect default, 2026-12-21).
-pub const LIFECYCLE_PER_SEC: u32 = 50;
-/// See [`LIFECYCLE_PER_SEC`].
-pub const LIFECYCLE_BURST: u32 = 100;
-
-/// Releases a reserved workflow-budget slot unless the declare committed
-/// it, so a declare dropped mid-record (a client deadline) leaks no slot
-/// (review of the I-WA8 build, Medium-1).
-struct ReservedSlot {
-    budget: Arc<Mutex<BudgetEnforcer>>,
-    armed: bool,
-}
-
-impl Drop for ReservedSlot {
+impl Drop for Holding {
     fn drop(&mut self) {
-        if self.armed {
-            self.budget
-                .lock()
-                .lock_or_warn("grpc.budget")
-                .release_workflow();
+        let mut table = self.table.lock().lock_or_warn("grpc.table");
+        if let Some(entry) = table.get_mut(&self.of) {
+            entry.held = false;
         }
     }
 }
@@ -228,25 +272,22 @@ impl AdvisoryGrpc {
     }
 
     /// Create an advisory gRPC handler over a pre-shared workflow
-    /// table. The data-path gateway holds the same `Arc` so its
-    /// `x-kiseki-workflow-ref` header validation observes workflows
-    /// declared via this gRPC service in real time (no out-of-band
-    /// sync, no eventual consistency window).
+    /// table. The data-path gateway has the table's [`WorkflowTable::known`],
+    /// so its `x-kiseki-workflow-ref` header validation observes workflows
+    /// declared via this gRPC service in real time.
     #[must_use]
     pub fn with_table(table: Arc<Mutex<WorkflowTable>>, budget_config: BudgetConfig) -> Self {
         Self {
             table,
-            budget: Arc::new(Mutex::new(BudgetEnforcer::new(budget_config))),
+            tenants: Tenants::new(Limits::with(budget_config)),
+            samples: Arc::new(Samples::new(OwnUseSlot::default())),
             audit: None,
             tenant_required: false,
-            lifecycle: tokio::sync::Mutex::new(LifecycleAdmission::new(
-                LIFECYCLE_PER_SEC,
-                LIFECYCLE_BURST,
-            )),
+            stopping: Arc::default(),
         }
     }
 
-    /// Refuse lifecycle calls that carry no authenticated tenant (the
+    /// Refuse calls that carry no authenticated tenant (the
     /// production profile; I-WA8 records go to the tenant's shard).
     #[must_use]
     pub fn with_tenant_required(mut self, required: bool) -> Self {
@@ -254,36 +295,18 @@ impl AdvisoryGrpc {
         self
     }
 
-    /// Override the lifecycle admission rate (tests; operators keep the
-    /// default).
+    /// Other limits than the defaults (tests).
     #[must_use]
-    pub fn with_lifecycle_rate(mut self, per_sec: u32, burst: u32) -> Self {
-        self.lifecycle = tokio::sync::Mutex::new(LifecycleAdmission::new(per_sec, burst));
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.tenants = Tenants::new(limits);
         self
     }
 
-    /// Workflows currently holding a budget slot.
+    /// Serve telemetry of what is in `slot`. Until it is set, subscriptions are refused.
     #[must_use]
-    pub fn active_workflows(&self) -> u32 {
-        self.budget
-            .lock()
-            .lock_or_warn("grpc.budget")
-            .active_workflows()
-    }
-
-    /// Take the lifecycle lock and admit one call, or refuse it before it
-    /// is decided or recorded.
-    async fn admit_lifecycle(
-        &self,
-    ) -> Result<tokio::sync::MutexGuard<'_, LifecycleAdmission>, Status> {
-        let mut gate = self.lifecycle.lock().await;
-        if gate.admit() {
-            Ok(gate)
-        } else {
-            Err(Status::resource_exhausted(
-                "advisory lifecycle rate exceeded; retry later",
-            ))
-        }
+    pub fn with_own_use(mut self, slot: OwnUseSlot) -> Self {
+        self.samples = Arc::new(Samples::new(slot));
+        self
     }
 
     /// Record every lifecycle occurrence in the audit log behind `slot`
@@ -294,92 +317,302 @@ impl AdvisoryGrpc {
         self
     }
 
+    /// Workflows currently holding a budget slot.
+    #[must_use]
+    pub fn active_workflows(&self) -> u32 {
+        self.tenants.workflows()
+    }
+
+    /// What each tenant may ask, to share with the TCP stream.
+    #[must_use]
+    pub fn tenants(&self) -> Arc<Tenants> {
+        Arc::clone(&self.tenants)
+    }
+
+    /// The shared workflow table.
+    #[must_use]
+    pub fn workflow_table(&self) -> Arc<Mutex<WorkflowTable>> {
+        self.table.clone()
+    }
+
+    /// Ends all streams, now and from now on.
+    pub fn stop(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    /// Resolves when the node stops.
+    async fn stops(&self) {
+        let mut stopping = self.stopping.subscribe();
+        // It fails only if nobody can say so any more.
+        let _ = stopping.wait_for(|stops| *stops).await;
+    }
+
+    /// To be called once a second: takes one sample for all subscribers, and has the ends of
+    /// workflows recorded whose time is over, for each tenant apart.
+    pub fn tick(&self) {
+        self.samples.take(&self.tenants.subscribed());
+        let over = {
+            let mut table = self.table.lock().lock_or_warn("grpc.table");
+            table.take_over(Instant::now())
+        };
+        let mut by_owner = std::collections::HashMap::<_, Vec<_>>::new();
+        for (owner, of) in over {
+            let table = Arc::clone(&self.table);
+            by_owner
+                .entry(owner)
+                .or_default()
+                .push(Holding { table, of });
+        }
+        for (owner, endings) in by_owner {
+            let this = self.clone();
+            tokio::spawn(async move {
+                for ending in endings {
+                    let what = audit_text![
+                        "end-workflow: its time was over: workflow=",
+                        wf_text(&ending.of)
+                    ];
+                    let is_told =
+                        this.tenants.may_end() && this.record(owner, LIFECYCLE, what).await.is_ok();
+                    if !is_told {
+                        // The rest waits too, for the next look.
+                        return;
+                    }
+                    this.is_ended(owner, &ending);
+                }
+            });
+        }
+    }
+
+    fn is_ended(&self, owner: Option<OrgId>, ending: &Holding) {
+        let mut table = self.table.lock().lock_or_warn("grpc.table");
+        let was = table.end(&ending.of);
+        drop(table);
+        if was {
+            self.tenants.is_gone(owner);
+        }
+    }
+
+    /// Who asks, if it may ask at all.
+    fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
+        let caller = Caller::of(request);
+        if caller.tenant.is_none() && self.tenant_required {
+            return Err(Status::permission_denied(
+                "the advisory service needs an authenticated tenant (I-WA8)",
+            ));
+        }
+        caller.is_valid().then_some(caller).ok_or_else(expired)
+    }
+
+    /// As [`Self::turn`], for a call about a workflow. One that `who` does not have is told so
+    /// first, or a tenant whose clients ask for such ones again and again could do nothing else.
+    async fn turn_for(
+        &self,
+        who: Option<OrgId>,
+        of: &WorkflowRef,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, Status> {
+        if self.find(who, of, |_| ()).is_none() {
+            return Err(self.none_such(who, of).await);
+        }
+        self.turn(who).await
+    }
+
+    /// Admits one call that is recorded, and waits for the tenant's calls before it.
+    async fn turn(&self, who: Option<OrgId>) -> Result<tokio::sync::OwnedMutexGuard<()>, Status> {
+        if !self.tenants.may_record(who) {
+            return Err(too_many());
+        }
+        let turn = self.tenants.turn(who).lock_owned();
+        let turn = tokio::time::timeout(TURN, turn).await;
+        turn.map_err(|_| not_recorded())
+    }
+
     /// I-WA8, route (a): one record for this occurrence, durable before it
     /// takes effect. `Err` means the caller must not let it take effect.
-    async fn record<T>(
+    async fn record(
         &self,
-        req: &Request<T>,
+        who: Option<OrgId>,
         event_type: kiseki_audit::AuditEventType,
         description: AuditText,
     ) -> Result<(), Status> {
         let Some(slot) = self.audit.as_ref() else {
             return Ok(());
         };
-        let Some(log) = slot.get() else {
-            return Err(Status::unavailable(
-                "audit log not ready: advisory lifecycle refused (I-WA8)",
-            ));
-        };
-        let tenant = req.extensions().get::<CallerTenant>().map(|t| t.0);
-        if tenant.is_none() && self.tenant_required {
-            return Err(Status::permission_denied(
-                "advisory lifecycle needs an authenticated tenant (I-WA8)",
-            ));
+        let log = slot.get().ok_or_else(not_recorded)?;
+        let event = advisory_event(who, event_type, description);
+        log.append_committed(event).await.map_err(|error| {
+            tracing::debug!(%error, "advisory audit record not durable");
+            not_recorded()
+        })
+    }
+
+    /// What `f` finds in the workflow, if `who` has it now.
+    fn find<T>(
+        &self,
+        who: Option<OrgId>,
+        of: &WorkflowRef,
+        f: impl FnOnce(&mut WorkflowEntry) -> T,
+    ) -> Option<T> {
+        let mut table = self.table.lock().lock_or_warn("grpc.table");
+        table.of(who, of, Instant::now()).map(f)
+    }
+
+    /// The answer about a workflow that `who` does not have, whether there is none or it is
+    /// another tenant's (I-WA6): the same steps, the same record and the same words.
+    async fn none_such(&self, who: Option<OrgId>, of: &WorkflowRef) -> Status {
+        // In this order: what is not recorded uses nothing up that others need.
+        if !self.tenants.may_be_refused(who) || !self.tenants.may_record(who) {
+            return too_many();
         }
-        log.append_committed(advisory_event(tenant, event_type, description))
-            .await
-            .map_err(|e| Status::unavailable(format!("advisory audit record not durable: {e}")))
+        let what = audit_text![
+            "scope-violation: no such workflow of this tenant: workflow=",
+            wf_text(of)
+        ];
+        let told = self.record(who, LIFECYCLE, what).await;
+        told.err().unwrap_or_else(no_such_workflow)
     }
 
-    /// Borrow the shared workflow table — used by the runtime to wire
-    /// the same `Arc` into the gateway's S3 path.
-    #[must_use]
-    pub fn workflow_table(&self) -> Arc<Mutex<WorkflowTable>> {
-        self.table.clone()
+    /// Records that `who` asked for more than it gets.
+    async fn over_budget(
+        &self,
+        who: Option<OrgId>,
+        what: &'static str,
+        error: &AdvisoryError,
+    ) -> Result<(), Status> {
+        let exceeded = kiseki_audit::AuditEventType::AdvisoryBudgetExceeded;
+        let what = audit_text!["budget-exceeded: ", what, " refused: ", Reported(error)];
+        self.record(who, exceeded, what).await
     }
-}
 
-impl AdvisoryGrpc {
-    /// Process a single client message: check budget, extract `hint_id`, send ack.
-    async fn process_client_message(
+    /// Answers one message of a stream. `Err` ends the stream.
+    async fn message(
+        &self,
+        caller: Caller,
+        bound: &WorkflowRef,
         msg: &AdvisoryClientMessage,
-        budget: &Arc<Mutex<BudgetEnforcer>>,
-        tx: &tokio::sync::mpsc::Sender<Result<AdvisoryServerMessage, Status>>,
-    ) {
+    ) -> Result<Option<AdvisoryServerMessage>, Status> {
         use kiseki_proto::v1::advisory_client_message::Payload;
         use kiseki_proto::v1::advisory_server_message::Payload as ServerPayload;
         use kiseki_proto::v1::hint_ack;
 
-        // Extract hint_id for the ack (from Hint or PrefetchHint payloads).
+        if !caller.is_valid() {
+            return Err(expired());
+        }
+        let named = extract_wf_ref(msg.correlation.as_ref()).ok();
+        let is_there = named == Some(*bound) && self.find(caller.tenant, bound, |_| ()).is_some();
+        if !is_there {
+            let named = named.unwrap_or(WorkflowRef([0; 16]));
+            return Err(self.none_such(caller.tenant, &named).await);
+        }
         let hint_id = match msg.payload {
+            // A keep-alive has no answer.
+            Some(Payload::Heartbeat(_)) => return Ok(None),
             Some(Payload::Hint(ref h)) => h.hint_id.clone(),
             Some(Payload::Prefetch(ref p)) => p.hint_id.clone(),
-            Some(Payload::Heartbeat(_)) => {
-                // Heartbeat: no ack needed, just keep-alive.
-                tracing::trace!("advisory stream: heartbeat received");
-                return;
-            }
             Some(Payload::CollectiveAnnouncement(ref c)) => c.hint_id.clone(),
             None => Vec::new(),
         };
-
-        // Budget check.
-        let outcome = {
-            let mut b = budget.lock().lock_or_warn("grpc.budget");
-            match b.try_hint() {
-                Ok(()) => {
-                    tracing::debug!("advisory hint accepted");
-                    hint_ack::Outcome::Accepted
-                }
-                Err(ref e) => {
-                    tracing::debug!(error = %e, "advisory hint throttled");
-                    hint_ack::Outcome::Throttled
-                }
-            }
+        let outcome = match self.tenants.hint(caller.tenant) {
+            Ok(()) => hint_ack::Outcome::Accepted,
+            Err(_) => hint_ack::Outcome::Throttled,
         };
-
-        // Send HintAck back (best-effort).
-        let ack = AdvisoryServerMessage {
+        Ok(Some(AdvisoryServerMessage {
             payload: Some(ServerPayload::HintAck(kiseki_proto::v1::HintAck {
                 hint_id,
                 outcome: outcome.into(),
                 error: None,
             })),
             padding: Vec::new(),
-        };
-        let _ = tx.send(Ok(ack)).await;
+        }))
+    }
+
+    /// Sends one event for each channel and sample, until the workflow or the certificate ends or
+    /// nobody listens.
+    async fn tell(self, to: Subscriber) {
+        let Subscriber {
+            caller,
+            tenant,
+            workflow,
+            channels,
+            mut samples,
+            events,
+            place: _place,
+        } = to;
+        loop {
+            let end = tokio::select! {
+                biased;
+                () = events.closed() => return,
+                () = self.stops() => Some(stopping()),
+                more = samples.changed() => match more {
+                    Err(_) => return,
+                    Ok(()) if !caller.is_valid() => Some(expired()),
+                    Ok(()) => self
+                        .find(Some(tenant), &workflow, |_| ())
+                        .is_none()
+                        .then(no_such_workflow),
+                },
+            };
+            if let Some(end) = end {
+                // Whoever does not read keeps no place.
+                let _ = tokio::time::timeout(TAKEN, events.send(Err(end))).await;
+                return;
+            }
+            let level = samples.borrow_and_update().get(&tenant).copied();
+            // A client that has not taken the last events misses these.
+            let Some(level) = level.filter(|_| events.capacity() >= channels.len()) else {
+                continue;
+            };
+            for channel in &channels {
+                let _ = events.try_send(Ok(channel.event(level)));
+            }
+        }
+    }
+
+    /// Answers the messages of a stream until it ends.
+    async fn answer(
+        self,
+        caller: Caller,
+        bound: WorkflowRef,
+        mut messages: tonic::Streaming<AdvisoryClientMessage>,
+        answers: tokio::sync::mpsc::Sender<Result<AdvisoryServerMessage, Status>>,
+        _place: Place,
+    ) {
+        loop {
+            let answer = tokio::select! {
+                () = self.stops() => Err(stopping()),
+                () = answers.closed() => return,
+                message = tokio::time::timeout(caller.patience(), messages.message()) => {
+                    match message {
+                        Ok(Ok(Some(message))) => self.message(caller, &bound, &message).await,
+                        Ok(_) => return,
+                        Err(_) if caller.is_valid() => return,
+                        Err(_) => Err(expired()),
+                    }
+                }
+            };
+            let Some(answer) = answer.transpose() else {
+                continue;
+            };
+            let is_over = answer.is_err();
+            let taken = tokio::time::timeout(TAKEN, answers.send(answer)).await;
+            if is_over || !matches!(taken, Ok(Ok(()))) {
+                return;
+            }
+        }
     }
 }
+
+/// Somebody who gets telemetry.
+struct Subscriber {
+    caller: Caller,
+    tenant: OrgId,
+    workflow: WorkflowRef,
+    channels: Vec<Channel>,
+    samples: tokio::sync::watch::Receiver<crate::served::Sample>,
+    events: tokio::sync::mpsc::Sender<Result<TelemetryEvent, Status>>,
+    place: Place,
+}
+
+const LIFECYCLE: kiseki_audit::AuditEventType = kiseki_audit::AuditEventType::AdvisoryWorkflow;
 
 #[allow(clippy::result_large_err)] // tonic::Status is large by design
 #[tonic::async_trait]
@@ -389,55 +622,50 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         request: Request<DeclareWorkflowRequest>,
     ) -> Result<Response<DeclareWorkflowResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.DeclareWorkflow");
-        let profile = proto_profile_to_domain(request.get_ref().profile)?;
-        let phase = PhaseId(request.get_ref().initial_phase_id);
-        let _lifecycle = self.admit_lifecycle().await?;
-
-        // Budget check. The slot is reserved here and released if the
-        // record below fails.
-        let refused = self
-            .budget
-            .lock()
-            .lock_or_warn("grpc.budget")
-            .try_declare()
-            .err();
-        if let Some(e) = refused {
-            self.record(
-                &request,
-                kiseki_audit::AuditEventType::AdvisoryBudgetExceeded,
-                audit_text!["budget-exceeded: declare-workflow refused: ", Reported(&e)],
-            )
-            .await?;
-            return Ok(Response::new(DeclareWorkflowResponse {
-                outcome: Some(declare_workflow_response::Outcome::Error(
-                    domain_error_to_proto(&e),
-                )),
-            }));
-        }
-
-        // Generate workflow ref via UUID.
-        let handle = uuid::Uuid::new_v4().into_bytes();
-        let wf_ref = WorkflowRef(handle);
-
-        let mut slot = ReservedSlot {
-            budget: Arc::clone(&self.budget),
-            armed: true,
+        let who = self.caller(&request)?.tenant;
+        let request = request.into_inner();
+        let profile = proto_profile_to_domain(request.profile)?;
+        let phase = PhaseId(request.initial_phase_id);
+        let ttl = match u64::from(request.ttl_seconds) {
+            0 => TTL.0,
+            ttl if ttl <= TTL.1 => ttl,
+            _ => return Err(Status::invalid_argument("ttl_seconds: 86400 at most")),
         };
-        self.record(
-            &request,
-            kiseki_audit::AuditEventType::AdvisoryWorkflow,
-            audit_text![
+        let turn = self.turn(who).await?;
+
+        // The place is free again if the record below fails.
+        let place = match self.tenants.declare(who) {
+            Ok(place) => place,
+            Err(e) => {
+                self.over_budget(who, "declare-workflow", &e).await?;
+                return Ok(Response::new(DeclareWorkflowResponse {
+                    outcome: Some(declare_workflow_response::Outcome::Error(
+                        domain_error_to_proto(&e),
+                    )),
+                }));
+            }
+        };
+        let wf_ref = WorkflowRef(uuid::Uuid::new_v4().into_bytes());
+        let this = self.clone();
+        whole(async move {
+            let (_turn, place) = (turn, place); // In this order: the turn is given up last.
+            let what = audit_text![
                 "declare-workflow: workflow=",
                 wf_text(&wf_ref),
                 " phase=",
                 phase.0
-            ],
-        )
+            ];
+            this.record(who, LIFECYCLE, what).await?;
+            let life = Life {
+                owner: who,
+                ends: Some(Instant::now() + Duration::from_secs(ttl)),
+            };
+            let mut table = this.table.lock().lock_or_warn("grpc.table");
+            table.declare_for(life, wf_ref, profile, phase);
+            place.keep();
+            Ok(())
+        })
         .await?;
-
-        let mut table = self.table.lock().lock_or_warn("grpc.table");
-        table.declare(wf_ref, profile, phase);
-        slot.armed = false;
 
         Ok(Response::new(DeclareWorkflowResponse {
             outcome: Some(declare_workflow_response::Outcome::Success(
@@ -454,31 +682,28 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         request: Request<EndWorkflowRequest>,
     ) -> Result<Response<EndWorkflowResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.EndWorkflow");
-        let wf_ref = extract_wf_ref(request.get_ref().correlation.as_ref())?;
-        let _lifecycle = self.admit_lifecycle().await?;
+        let who = self.caller(&request)?.tenant;
+        let of = extract_wf_ref(request.get_ref().correlation.as_ref())?;
+        let turn = self.turn_for(who, &of).await?;
 
-        let exists = self
-            .table
-            .lock()
-            .lock_or_warn("grpc.table")
-            .get(&wf_ref)
-            .is_some();
-        if exists {
-            self.record(
-                &request,
-                kiseki_audit::AuditEventType::AdvisoryWorkflow,
-                audit_text!["end-workflow: workflow=", wf_text(&wf_ref)],
-            )
-            .await?;
-        }
-
-        let mut table = self.table.lock().lock_or_warn("grpc.table");
-        let ended = table.end(&wf_ref);
-
-        if ended {
-            let mut budget = self.budget.lock().lock_or_warn("grpc.budget");
-            budget.release_workflow();
-        }
+        let owner = self.find(who, &of, |entry| {
+            entry.held = true;
+            entry.life.owner
+        });
+        let Some(owner) = owner else {
+            return Err(self.none_such(who, &of).await);
+        };
+        let table = Arc::clone(&self.table);
+        let ending = Holding { table, of };
+        let this = self.clone();
+        whole(async move {
+            let (_turn, ending) = (turn, ending);
+            let what = audit_text!["end-workflow: workflow=", wf_text(&of)];
+            this.record(who, LIFECYCLE, what).await?;
+            this.is_ended(owner, &ending);
+            Ok(())
+        })
+        .await?;
 
         Ok(Response::new(EndWorkflowResponse {
             outcome: Some(end_workflow_response::Outcome::Ok(Empty {})),
@@ -490,59 +715,62 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         request: Request<PhaseAdvanceRequest>,
     ) -> Result<Response<PhaseAdvanceResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.PhaseAdvance");
-        let wf_ref = extract_wf_ref(request.get_ref().correlation.as_ref())?;
+        let who = self.caller(&request)?.tenant;
+        let of = extract_wf_ref(request.get_ref().correlation.as_ref())?;
         let next = PhaseId(request.get_ref().next_phase_id);
-        let _lifecycle = self.admit_lifecycle().await?;
-
-        // Decide on a copy, record the outcome, then apply it (I-WA8 route
-        // (a): the record is durable before the advance takes effect).
-        let outcome = {
-            let table = self.table.lock().lock_or_warn("grpc.table");
-            let mut probe = table
-                .get(&wf_ref)
-                .cloned()
-                .ok_or_else(|| Status::not_found("workflow not found"))?;
-            probe.advance_phase(next)
+        // Whoever asks for the same again and again fills the audit log no faster than whoever
+        // asks for workflows that are not there, and keeps nobody else of its tenant out.
+        let decide = |entry: &mut WorkflowEntry| entry.clone().advance_phase(next);
+        let is_refused = match self.find(who, &of, decide) {
+            None => return Err(self.none_such(who, &of).await),
+            Some(outcome) => outcome.is_err(),
         };
+        if is_refused && !self.tenants.may_be_refused(who) {
+            return Err(too_many());
+        }
+        let turn = self.turn(who).await?;
+
+        // Decide again, on a copy, record the outcome, then apply it (I-WA8 route
+        // (a): the record is durable before the advance takes effect).
+        let decided = self.find(who, &of, |entry| {
+            entry.held = true;
+            decide(entry)
+        });
+        let Some(outcome) = decided else {
+            return Err(self.none_such(who, &of).await);
+        };
+        let table = Arc::clone(&self.table);
+        let holding = Holding { table, of };
         let description = match &outcome {
-            Ok(()) => audit_text![
-                "phase-advance: workflow=",
-                wf_text(&wf_ref),
-                " phase=",
-                next.0
-            ],
+            Ok(()) => audit_text!["phase-advance: workflow=", wf_text(&of), " phase=", next.0],
             Err(e) => audit_text![
                 "phase-advance-rejected: workflow=",
-                wf_text(&wf_ref),
+                wf_text(&of),
                 " phase=",
                 next.0,
                 " reason=",
                 Reported(e)
             ],
         };
-        self.record(
-            &request,
-            kiseki_audit::AuditEventType::AdvisoryWorkflow,
-            description,
-        )
-        .await?;
-
-        let mut table = self.table.lock().lock_or_warn("grpc.table");
-        let entry = table
-            .get_mut(&wf_ref)
-            .ok_or_else(|| Status::not_found("workflow not found"))?;
-
-        if let Err(e) = outcome.and_then(|()| entry.advance_phase(next)) {
-            return Ok(Response::new(PhaseAdvanceResponse {
-                outcome: Some(phase_advance_response::Outcome::Error(
-                    domain_error_to_proto(&e),
-                )),
-            }));
-        }
-
-        Ok(Response::new(PhaseAdvanceResponse {
-            outcome: Some(phase_advance_response::Outcome::Ok(Empty {})),
-        }))
+        let this = self.clone();
+        whole(async move {
+            let (_turn, holding) = (turn, holding);
+            this.record(who, LIFECYCLE, description).await?;
+            if outcome.is_ok() {
+                // Also if its time was over meanwhile: the advance is on record.
+                let mut table = holding.table.lock().lock_or_warn("grpc.table");
+                let _ = table.get_mut(&of).map(|entry| entry.advance_phase(next));
+            }
+            drop(holding);
+            let outcome = match outcome {
+                Ok(()) => phase_advance_response::Outcome::Ok(Empty {}),
+                Err(e) => phase_advance_response::Outcome::Error(domain_error_to_proto(&e)),
+            };
+            Ok(Response::new(PhaseAdvanceResponse {
+                outcome: Some(outcome),
+            }))
+        })
+        .await
     }
 
     async fn get_workflow_status(
@@ -550,18 +778,15 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         request: Request<GetWorkflowStatusRequest>,
     ) -> Result<Response<GetWorkflowStatusResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.GetWorkflowStatus");
-        let req = request.into_inner();
-        let wf_ref = extract_wf_ref(req.correlation.as_ref())?;
-
-        let table = self.table.lock().lock_or_warn("grpc.table");
-        let entry = table
-            .get(&wf_ref)
-            .ok_or_else(|| Status::not_found("workflow not found"))?;
-
+        let who = self.caller(&request)?.tenant;
+        let of = extract_wf_ref(request.get_ref().correlation.as_ref())?;
+        let Some(phase) = self.find(who, &of, |entry| entry.current_phase) else {
+            return Err(self.none_such(who, &of).await);
+        };
         Ok(Response::new(GetWorkflowStatusResponse {
             outcome: Some(get_workflow_status_response::Outcome::Status(
                 ProtoWorkflowStatus {
-                    current_phase_id: entry.current_phase.0,
+                    current_phase_id: phase.0,
                     current_phase_tag: String::new(), // tag not tracked in domain yet
                     hints_accepted_last_min: 0,
                     hints_rejected_last_min: 0,
@@ -579,65 +804,30 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         request: Request<tonic::Streaming<AdvisoryClientMessage>>,
     ) -> Result<Response<Self::AdvisoryStreamStream>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.AdvisoryStream");
-        let mut in_stream = request.into_inner();
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<AdvisoryServerMessage, Status>>(64);
+        let caller = self.caller(&request)?;
+        let Some(place) = self.tenants.stream(caller.tenant) else {
+            return Err(too_many());
+        };
+        let mut messages = request.into_inner();
+        let (answers, out) = tokio::sync::mpsc::channel(64);
 
-        // Validate first message to bind the stream to a workflow.
-        // Subsequent messages must carry the same workflow_ref.
-        let first_msg = in_stream
-            .message()
-            .await
+        // The first message binds the stream to its workflow.
+        let first = tokio::select! {
+            () = self.stops() => return Err(stopping()),
+            first = tokio::time::timeout(TAKEN, messages.message()) => first,
+        };
+        let first = first
+            .map_err(|_| Status::deadline_exceeded("expected initial message"))?
             .map_err(|e| Status::internal(format!("stream read error: {e}")))?
             .ok_or_else(|| Status::invalid_argument("empty stream — expected initial message"))?;
-
-        let bound_wf_ref = extract_wf_ref(
-            first_msg
-                .correlation
-                .as_ref()
-                .map(|c| c as &WorkflowCorrelation),
-        )?;
-
-        // Verify the workflow exists.
-        {
-            let tbl = self.table.lock().lock_or_warn("grpc.table");
-            if tbl.get(&bound_wf_ref).is_none() {
-                return Err(Status::not_found("workflow not found"));
-            }
+        let bound = extract_wf_ref(first.correlation.as_ref())?;
+        if let Some(answer) = self.message(caller, &bound, &first).await? {
+            let _ = answers.try_send(Ok(answer));
         }
+        let this = self.clone();
+        tokio::spawn(this.answer(caller, bound, messages, answers, place));
 
-        // Process the first message's hint.
-        let budget = Arc::clone(&self.budget);
-        Self::process_client_message(&first_msg, &budget, &tx).await;
-
-        // Spawn a task to process subsequent incoming hints.
-        tokio::spawn(async move {
-            while let Ok(Some(msg)) = in_stream.message().await {
-                // Verify correlation matches the bound workflow (defense-in-depth, I-WA3).
-                if let Ok(msg_ref) =
-                    extract_wf_ref(msg.correlation.as_ref().map(|c| c as &WorkflowCorrelation))
-                {
-                    if msg_ref.0 != bound_wf_ref.0 {
-                        tracing::debug!("advisory stream: correlation mismatch, ignoring message");
-                        let _ = tx
-                            .send(Ok(AdvisoryServerMessage {
-                                payload: Some(
-                                    kiseki_proto::v1::advisory_server_message::Payload::Warning(
-                                        kiseki_proto::v1::StreamWarning { kind: 0 },
-                                    ),
-                                ),
-                                padding: Vec::new(),
-                            }))
-                            .await;
-                        continue;
-                    }
-                }
-
-                Self::process_client_message(&msg, &budget, &tx).await;
-            }
-            tracing::debug!("advisory stream closed by client");
-        });
-
-        let out_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let out_stream = tokio_stream::wrappers::ReceiverStream::new(out);
         Ok(Response::new(Box::pin(out_stream)))
     }
 
@@ -646,8 +836,50 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
 
     async fn subscribe_telemetry(
         &self,
-        _request: Request<SubscribeTelemetryRequest>,
+        request: Request<SubscribeTelemetryRequest>,
     ) -> Result<Response<Self::SubscribeTelemetryStream>, Status> {
-        Err(Status::unimplemented("telemetry not yet implemented"))
+        let _s = kiseki_tracing::span("WorkflowAdvisoryService.SubscribeTelemetry");
+        let caller = self.caller(&request)?;
+        let request = request.into_inner();
+        let workflow = extract_wf_ref(request.correlation.as_ref())?;
+        let channels = Channel::asked(request.subscription.as_ref())?;
+        let tenant = caller.tenant.ok_or_else(|| {
+            Status::failed_precondition("telemetry is about a tenant: use its certificate")
+        })?;
+        if !self.samples.is_ready() {
+            return Err(Status::unavailable("the node is starting; retry later"));
+        }
+        let who = Some(tenant);
+        let turn = self.turn_for(who, &workflow).await?;
+        if self.find(who, &workflow, |_| ()).is_none() {
+            return Err(self.none_such(who, &workflow).await);
+        }
+        let Some(place) = self.tenants.subscribe(who) else {
+            let error = AdvisoryError::BudgetExceeded("telemetry subscriptions".into());
+            self.over_budget(who, "telemetry-subscribed", &error)
+                .await?;
+            return Err(Status::resource_exhausted(error.to_string()));
+        };
+        let (events, out) = tokio::sync::mpsc::channel(2 * channels.len());
+        let this = self.clone();
+        whole(async move {
+            let (_turn, place) = (turn, place);
+            let what = audit_text!["telemetry-subscribed: workflow=", wf_text(&workflow)];
+            this.record(who, LIFECYCLE, what).await?;
+            let samples = this.samples.listen();
+            tokio::spawn(this.tell(Subscriber {
+                caller,
+                tenant,
+                workflow,
+                channels,
+                samples,
+                events,
+                place,
+            }));
+            Ok(())
+        })
+        .await?;
+        let out = tokio_stream::wrappers::ReceiverStream::new(out);
+        Ok(Response::new(Box::pin(out)))
     }
 }

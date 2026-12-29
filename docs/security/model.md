@@ -393,7 +393,7 @@ define no stronger NFS credential.
 | Plaintext on disk (server) | Chunk storage | Every chunk encrypted at rest; compaction never decrypts payloads | I-K1, I-O2 |
 | Plaintext on disk (client) | L2 cache | Plaintext on compute-node NVMe, in the tenant's client domain. Zeroized on eviction or wipe; orphaned pools scrubbed | I-CC2, I-CC8 |
 | Cross-tenant data leak | Multi-tenant | Isolation modulo D12. Per-tenant keys. Per-tenant keyed chunk IDs by default. No cluster admin access without approval | I-T1, I-T3, I-K10, I-T4 |
-| Telemetry leaks tenant info | Advisory | Telemetry scoped to the caller's authorization; k-anonymity (k ≥ 5); response shape unchanged under low k; timing and size non-informative | I-WA5, I-WA15 |
+| Telemetry leaks tenant info | Advisory | Telemetry says what the tenant uses itself, and is computed from nothing else; all events have one size, one a second | I-WA5, I-WA15 |
 | Existence oracle | Advisory | Unauthorized and absent targets return identical responses | I-WA6 |
 | Key exposure in memory | Server, client | Keys never logged, printed, transmitted in the clear or stored in configuration. Runtime integrity monitor watches for memory access | I-K8, I-O7 |
 | Log messages leak data | Structured logging | No keys in logs; cluster-admin views are tenant-anonymous | I-K8, I-A3 |

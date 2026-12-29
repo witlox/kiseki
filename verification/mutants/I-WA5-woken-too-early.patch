@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -184,7 +184,7 @@
+     pub(crate) fn patience(&self) -> Duration {
+         let now = SystemTime::now().duration_since(UNIX_EPOCH);
+         // It is valid for all of its last millisecond.
+-        let end = |until: u64| Duration::from_millis(until.saturating_add(1));
++        let end = |until: u64| Duration::from_millis(until) /* MUTANT */;
+         let left = |until| end(until).saturating_sub(now.unwrap_or_default());
+         self.until_ms
+             .map_or(SILENCE, |until| SILENCE.min(left(until)))

@@ -1,0 +1,15 @@
+--- a/crates/kiseki-advisory/src/served.rs
++++ b/crates/kiseki-advisory/src/served.rs
+@@ -76,11 +76,7 @@
+             let channel = match TelemetryChannel::try_from(*channel) {
+                 Ok(TelemetryChannel::Backpressure) => Self::Backpressure,
+                 Ok(TelemetryChannel::QosHeadroom) => Self::QosHeadroom,
+-                _ => {
+-                    return Err(Status::unimplemented(
+-                        "this telemetry channel is not served",
+-                    ))
+-                }
++                _ => continue, // MUTANT: silently left out
+             };
+             if !channels.contains(&channel) {
+                 channels.push(channel);

@@ -1,0 +1,16 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -558,11 +558,11 @@
+             }
+             let level = samples.borrow_and_update().get(&tenant).copied();
+             // A client that has not taken the last events misses these.
+-            let Some(level) = level.filter(|_| events.capacity() >= channels.len()) else {
++            let Some(level) = level else {
+                 continue;
+             };
+             for channel in &channels {
+-                let _ = events.try_send(Ok(channel.event(level)));
++                let _ = events.send(Ok(channel.event(level))).await; // MUTANT
+             }
+         }
+     }

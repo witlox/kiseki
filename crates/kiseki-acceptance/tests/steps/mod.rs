@@ -52,4 +52,5 @@ pub mod s3_keys;
 pub mod small_file;
 pub mod smoke;
 pub mod split;
+pub mod telemetry;
 pub mod view;

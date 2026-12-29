@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
---- a/crates/kiseki-advisory/src/grpc.rs
-+++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -275,7 +275,7 @@
-         &self,
-     ) -> Result<tokio::sync::MutexGuard<'_, LifecycleAdmission>, Status> {
-         let mut gate = self.lifecycle.lock().await;
--        if gate.admit() {
-+        if gate.admit() || true { // MUTANT: lifecycle calls are not rate-limited
-             Ok(gate)
-         } else {
-             Err(Status::resource_exhausted(
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -167,7 +167,7 @@
+     #[must_use]
+     pub fn may_record(&self, who: Option<OrgId>) -> bool {
+         let now = Instant::now();
+-        self.with(who, |of, all| of.recorded.take(now) && all.take(now))
++        self.with(who, |of, all| of.recorded.take(now) && (all.take(now) || true) /* MUTANT: the node has no limit */)
+     }
+ 
+     /// Whether one more end of a workflow may be recorded now. Its tenant does not ask for it, so

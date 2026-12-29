@@ -1,0 +1,13 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -410,9 +410,7 @@
+         who: Option<OrgId>,
+         of: &WorkflowRef,
+     ) -> Result<tokio::sync::OwnedMutexGuard<()>, Status> {
+-        if self.find(who, of, |_| ()).is_none() {
+-            return Err(self.none_such(who, of).await);
+-        }
++        let _ = of; // MUTANT: every call is counted before anybody looks
+         self.turn(who).await
+     }
+ 

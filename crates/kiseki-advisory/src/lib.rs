@@ -21,10 +21,12 @@ pub mod error;
 pub mod grpc;
 pub mod lookup;
 pub mod policy;
+pub mod served;
 pub mod stream;
 pub mod telemetry;
 pub mod telemetry_budget_kernel;
 pub mod telemetry_bus;
+pub mod tenants;
 pub mod workflow;
 
 pub use budget::BudgetEnforcer;

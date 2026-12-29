@@ -21316,6 +21316,10 @@ decision, with these defaults that the owner may reverse: 5 minutes at most, 60 
 
 **Result (2026-12-29): I-V4 UNBUILT → ENFORCED; the gate reads 30 ENFORCED, 21 WIRED, 1 UNBUILT of 52** (left: `I-WA5`). Run on the final code: `make` (4,904 tests, 242 scenarios), the 68 slow tests of the nine changed crates that ship and of `kiseki-chunk-cluster`, clippy with both compilers, the gateway's feature matrix. `make verify-lean` ran before the last changes, none of which touched a kernel or Lean. All 74 mutants of the pins are killed, three of them on three servers; the 12 older ones that had to be made anew are killed again. The first `make` failed on one test: the list of the native API's verbs did not have the five new ones. Owed (low): small objects are not fetched ahead by a pin; `list_named` tells another tenant's bucket apart while a shard is away.
 
+**50 mutants of earlier lemmas, run again (2026-12-29).** The code they change had moved since they were last run. All 50 are killed. One, `rights-by-the-version-of-an-object`, looked like a survivor at first: it had been run against the gateway's tests, and it is the client's test `an_object_without_its_directory_is_not_passed_over` that kills it.
+
+**The scenario of I-A8 failed in two full runs (2026-12-29; 52388521396 on `main`, 52406214956 on #662), for a reason of its own.** Its writes had sizes from a counter that all scenarios share. Late in a run 6,000 of them no longer fitted on its disks of 32 MiB; the server answered 507 and recorded `failed`, which is right, and the test expected `unknown` for each 5xx. It has sizes of its own now, and passes. With sizes from 8,000 bytes on it fails, as it should then ("too slow": the disks are full). "Advisory channel outage does not affect data path", a known flake, now counts the fastest of up to ten round trips. Both corrections are in #662.
+
 **I-WA5, read before its design (2026-12-28; by reading, nothing run).** `SubscribeTelemetry` answers UNIMPLEMENTED, and `TelemetryBus` and `TelemetryResponse` are used by acceptance steps and tests only. Three things stand in the way of serving it:
 
 - `WorkflowTable` does not know whose a workflow is. `GetWorkflowStatus`, `EndWorkflow`, `PhaseAdvance` and `AdvisoryStream` take any workflow reference that exists, whichever tenant shows it (I-WA3, I-WA6). A reference is 122 random bits, so it has to leak first. Telemetry needs the owner, and with it the four calls get the check.
@@ -21323,3 +21327,47 @@ decision, with these defaults that the owner may reverse: 5 minutes at most, 60 
 - `BudgetEnforcer::reset_window` has no caller outside tests. The hints "per second" of a node are therefore a number for its whole life: after that many, every hint of every tenant is answered as throttled until the node starts again. No data path depends on a hint (I-WA1). To be fixed with the budgets.
 
 The policy's `k` is still ignored (`K_ANONYMITY_THRESHOLD`, N10).
+
+**I-WA5, design (2026-12-29): ADR-021 §12**, architect; #341. The first draft served a level that also came from the neighbours, under k-anonymity. The design review (5 High, 10 Medium, 7 Low; nothing was built) showed that a tenant could read the neighbours' total out of it by moving its own use. Rev 2:
+
+- *Only the tenant's own use is told* (architect default; the owner may reverse). I-WA5 allows more, and asks for nothing more. N10 (the policy's `k` is ignored) has no object any more.
+- *Whose a workflow is:* the tenant's (G53, analyst default). I-Auth3 says that no certificate names a workload.
+- Limits, locks and hint budgets are each tenant's own, over gRPC and the TCP stream together. Until now one tenant could use them up for all of a node.
+- A refused reference is recorded in the caller's shard in the same words for "not yours" and "not there".
+
+The second review (3 High) found an open metric that told foreign references apart, that rev 2 had lifted the node's limit on advisory audit records, and that a tenant could be shut out by its own stale references; rev 3 settles these. The revocation of a certificate during a stream stays with D29e.
+
+**The review of the code (2026-12-29): 2 High, 5 Medium, 6 Low.** At that point the 94 tests and the scenario on a server passed.
+
+| Finding | Answer |
+|---|---|
+| High: a refused subscription gave a place back that it never had, so the limit of four did not hold | corrected; the test had asked for the fifth only |
+| High: the server waited for open subscriptions when it was to stop, for up to 24 h | all streams end when the node stops, and it waits 10 s at most for the advisory service |
+| Medium: calls about workflows that a tenant does not have used up what its own calls need (the second design review's N3, not met by rev 3 and hidden by a test with a larger limit) | the lookup comes before the limits, and what is refused uses up nothing else (ADR-021 §12 rev 4) |
+| Medium: a client that went away between the record and the effect left a record of what did not happen | both are one step that does not depend on the client |
+| Medium: a subscriber that did not read kept its place beyond the end | events without room are left out; the end waits 5 s |
+| Medium: streams and connections without a limit, on file descriptors that the data path needs | 64 streams for each tenant, 1024 TCP connections, 10 minutes of silence, 5 s for half a message. The gRPC listener's connections stay without a limit, as on the other gRPC listeners (owed) |
+| Medium: no test of the gRPC stream, the TCP listener with TLS, a slow record | `crates/kiseki-advisory/tests/streams.rs`, and four more in `own_telemetry.rs` |
+| Low: many ends at a time used up the node's limit; a workflow was everybody's for a moment in the data path's copy; an advance on record without effect at the very end; a clock that could go back | corrected |
+| Low: the open metric says that somebody has a workflow; a stream that begins without a reference is `INVALID_ARGUMENT` | written down in "What stays open" and D4 |
+
+**The second look at these corrections (2026-12-29): 4 Medium, 5 Low.** Both High findings were settled.
+
+| Finding | Answer |
+|---|---|
+| Medium: advances that are refused still used up the tenant's own limit first | decided once before the limits, and again when it is the call's turn |
+| Medium, new with the corrections: timed ends that leave half of the limit to those who ask never ran while 20 tenants were busy, so the places of ended workflows stayed taken | ends have a limit of their own |
+| Medium: a silent stream ended without `UNAUTHENTICATED` in 254 of 360 runs, because it was woken in the last valid millisecond; the test for it failed 7 of 60 times | it waits one millisecond more; the test opens 40 streams |
+| Medium, new with the corrections: 1024 silent connections without a certificate shut every tenant out of the TCP listener | handshakes are counted apart, and by address |
+| Low: a turn was given up before the hold on its workflow; empty TCP messages outlived the certificate | corrected |
+| Low: a late reader sees no status; 5 s for a first message; one set of limits without TLS | written down in D6 and D7 |
+
+It also named what no test would notice. Now tested: that the server ends the streams when it stops (the scenario), the limit of streams over gRPC, the end of a real certificate. Not tested: the 10 s limit in `main`, the 1024 connections, the pause after a failed `accept`.
+
+**Result (2026-12-29): I-WA5 UNBUILT → WIRED; the gate reads 30 ENFORCED, 22 WIRED, 0 UNBUILT of 52.** No lemma of the theorem is unbuilt any more. WIRED and not more: the theorem's `I_WA5` is about plaintext, and no kernel function is added that decides whose use is told.
+
+- The scenario passes on a server with TLS. With `I-WA5.patch` (the use of all tenants is told) it fails at "the second is told the same as before". With `I-WA5-streams-not-told.patch` the node takes 10.7 s to stop instead of less than 5.
+- 59 mutants are killed: 49 of I-WA5 and the ten of I-WA8. All ran on the corrected code, but for `I-WA8-slot-never-set` and the server run of `I-WA5`, which came before the second look's corrections. One had survived at first: the test for empty messages paused between them, and the server ended the stream in the pause.
+- `make` rc=0 (4,770 and 166 tests, 242 scenarios), the 7 slow tests of the three crates that changed, clippy 1.101 and the feature matrix rc=0. In Lean only a docstring changed.
+
+**What comes next (architect default).** I-A8's later slices (#336) in this order: *room*, the *pipeline*, the *other classes*. A receiver that is away keeps records beyond their limit, and only the ceiling of ADR-009 §3 and §4 bounds that. It is not built, so a hold can keep records without a bound today. The pipeline is one that the receiver fetches from, which is the shape that `AuditExportService.StreamTenantAudit` has in the spec: no node connects to an address that a tenant gave.

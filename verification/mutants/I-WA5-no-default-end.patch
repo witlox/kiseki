@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -627,7 +627,7 @@
+         let profile = proto_profile_to_domain(request.profile)?;
+         let phase = PhaseId(request.initial_phase_id);
+         let ttl = match u64::from(request.ttl_seconds) {
+-            0 => TTL.0,
++            0 => TTL.1 * 365, // MUTANT: goes on for a year
+             ttl if ttl <= TTL.1 => ttl,
+             _ => return Err(Status::invalid_argument("ttl_seconds: 86400 at most")),
+         };

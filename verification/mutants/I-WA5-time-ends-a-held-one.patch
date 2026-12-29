@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -201,7 +201,7 @@
+     /// Those whose time is over, and marks them: whoever asked records their end.
+     pub fn take_over(&mut self, now: Instant) -> Vec<(Option<OrgId>, WorkflowRef)> {
+         let over = self.entries.values_mut();
+-        let over = over.filter(|entry| entry.life.is_over(now) && !entry.held);
++        let over = over.filter(|entry| entry.life.is_over(now) /* MUTANT */);
+         over.map(|entry| {
+             entry.held = true;
+             (entry.life.owner, entry.workflow_ref)

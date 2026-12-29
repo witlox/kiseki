@@ -193,6 +193,16 @@ impl Use {
     }
 }
 
+impl kiseki_advisory::served::OwnUse for WriteMemory {
+    fn held_by(&self, tenants: &[OrgId]) -> Vec<u64> {
+        Self::held_by(self, tenants)
+    }
+
+    fn share(&self) -> u64 {
+        self.largest_file()
+    }
+}
+
 /// See the module.
 pub struct WriteMemory {
     limit: u64,
@@ -247,6 +257,13 @@ impl WriteMemory {
     #[must_use]
     pub fn largest_file(&self) -> u64 {
         self.limit / 2
+    }
+
+    /// Bytes that each of `tenants` holds now.
+    #[must_use]
+    pub fn held_by(&self, tenants: &[OrgId]) -> Vec<u64> {
+        let held = self.held.lock();
+        tenants.iter().map(|tenant| held.held.of(*tenant)).collect()
     }
 
     /// Resolves when a request waits for room that `tenant` could make.
@@ -692,6 +709,19 @@ mod tests {
 
     fn id(file: u128) -> CompositionId {
         CompositionId(uuid::Uuid::from_u128(file))
+    }
+
+    /// I-WA5: what a tenant is told of its use is its own, whatever the others hold.
+    #[test]
+    fn a_tenants_use_is_what_it_holds_itself() {
+        use kiseki_advisory::served::OwnUse;
+        let memory = WriteMemory::new(100);
+        let (mut a, mut b) = (of(&memory, A, 1), of(&memory, B, 2));
+        a.grow(10).unwrap();
+        assert_eq!(OwnUse::held_by(&*memory, &[A, B]), [10, 0]);
+        b.grow(40).unwrap();
+        assert_eq!(OwnUse::held_by(&*memory, &[A, B]), [10, 40]);
+        assert_eq!(OwnUse::share(&*memory), 50);
     }
 
     #[test]

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -187,7 +187,7 @@
+         let end = |until: u64| Duration::from_millis(until.saturating_add(1));
+         let left = |until| end(until).saturating_sub(now.unwrap_or_default());
+         self.until_ms
+-            .map_or(SILENCE, |until| SILENCE.min(left(until)))
++            .map_or(SILENCE, |until| { let _ = left(until); SILENCE } /* MUTANT */)
+     }
+ }
+ 

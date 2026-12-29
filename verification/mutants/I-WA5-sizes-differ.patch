@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/served.rs
++++ b/crates/kiseki-advisory/src/served.rs
+@@ -133,7 +133,7 @@
+     let bare = event.encoded_len() + 2;
+     let size = crate::telemetry_budget_kernel::select_telemetry_size_bucket(bare as u64);
+     let size = usize::try_from(size).unwrap_or(bare);
+-    event.padding = vec![0; size.saturating_sub(bare)];
++    let _ = size; // MUTANT: no padding
+     event
+ }
+ 

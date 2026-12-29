@@ -527,8 +527,7 @@ pub struct InMemoryGateway {
     /// {result}` (`valid` / `invalid` / `absent`). Misses fall through
     /// to a normal write (I-WA1: header is advisory, never blocks the
     /// data path). The gateway never mutates the table — only reads.
-    workflow_table:
-        std::sync::RwLock<Option<Arc<std::sync::Mutex<kiseki_advisory::WorkflowTable>>>>,
+    known_workflows: std::sync::RwLock<Option<Arc<kiseki_advisory::workflow::Known>>>,
     /// Per-result counter for `workflow_ref` header validation.
     /// Indexed `[absent, valid, invalid]` — three buckets keep us out
     /// of a `HashMap` on the hot path. Reset to 0 on construction;
@@ -946,7 +945,7 @@ impl InMemoryGateway {
             small_store: None,
             shard_map: std::sync::RwLock::new(None),
             telemetry_bus: std::sync::RwLock::new(None),
-            workflow_table: std::sync::RwLock::new(None),
+            known_workflows: std::sync::RwLock::new(None),
             workflow_ref_writes: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             workflow_ref_writes_metric: std::sync::RwLock::new(None),
             chunk_write_bytes_metric: std::sync::RwLock::new(None),
@@ -1014,17 +1013,16 @@ impl InMemoryGateway {
         clock.mint(now_ms)
     }
 
-    /// Attach a shared workflow table (ADR-021 §3.b). The data-path
+    /// Attach the copy of the workflow table (ADR-021 §3.b, §12 D8). The data-path
     /// uses it to validate `x-kiseki-workflow-ref` headers against
     /// active workflows declared via the advisory gRPC service. The
-    /// runtime wires the same `Arc` into both `AdvisoryGrpc` and the
-    /// gateway so a `DeclareWorkflow` RPC is observable to the next
+    /// table replaces it before a declaration is answered, so a `DeclareWorkflow` RPC is observable to the next
     /// S3 PUT immediately, without an out-of-band sync window.
-    pub fn set_workflow_table(&self, table: Arc<std::sync::Mutex<kiseki_advisory::WorkflowTable>>) {
+    pub fn set_known_workflows(&self, known: Arc<kiseki_advisory::workflow::Known>) {
         *self
-            .workflow_table
+            .known_workflows
             .write()
-            .lock_or_die("mem_gateway.unknown") = Some(table);
+            .lock_or_die("mem_gateway.known_workflows") = Some(known);
     }
 
     /// Wipe the plaintext decrypt cache. Every cached plaintext byte is
@@ -5502,35 +5500,15 @@ impl InMemoryGateway {
             None => 0, // absent
             Some(handle) => {
                 let table_arc = self
-                    .workflow_table
+                    .known_workflows
                     .read()
-                    .lock_or_die("mem_gateway.workflow_table")
+                    .lock_or_die("mem_gateway.known_workflows")
                     .clone();
-                match table_arc {
-                    None => {
-                        tracing::debug!(
-                            "gateway write: workflow_ref present but no table → absent"
-                        );
-                        0
-                    }
-                    Some(table) => {
-                        let wf_ref = kiseki_common::advisory::WorkflowRef(handle);
-                        let table = table.lock().lock_or_die("mem_gateway.table");
-                        if table.get(&wf_ref).is_some() {
-                            tracing::debug!(
-                                workflow_ref = %uuid::Uuid::from_bytes(handle),
-                                "gateway write: workflow_ref valid",
-                            );
-                            1
-                        } else {
-                            tracing::debug!(
-                                workflow_ref = %uuid::Uuid::from_bytes(handle),
-                                "gateway write: workflow_ref invalid (advisory ignore — I-WA1)",
-                            );
-                            2
-                        }
-                    }
-                }
+                // Another tenant's counts as none (ADR-021 §12 D4), and no lock of the
+                // advisory service is taken (D8).
+                let caller = Some(req.who.tenant());
+                let of = kiseki_common::advisory::WorkflowRef(handle);
+                table_arc.map_or(0, |known| if known.is_of(caller, &of) { 1 } else { 2 })
             }
         };
         self.workflow_ref_writes[bucket].fetch_add(1, Ordering::Relaxed);
@@ -6722,6 +6700,50 @@ mod chunking_tests {
         let rows = rows.unwrap();
         let there: Vec<_> = rows.iter().map(|(f, _)| (&*f.name, f.object)).collect();
         assert_eq!(there, [("before", now)]);
+    }
+
+    /// ADR-021 §12 D4: a reference counts for the tenant that declared the workflow. Another
+    /// tenant's counts as one that nobody has.
+    #[tokio::test]
+    async fn a_reference_to_another_tenants_workflow_counts_as_none() {
+        use crate::ops::GatewayOps as _;
+        use kiseki_advisory::workflow::{Life, WorkflowTable};
+        use kiseki_common::advisory::{PhaseId, WorkflowRef, WorkloadProfile};
+        let (gw, tenant, namespace) = build_gateway().await;
+        let mut table = WorkflowTable::new();
+        gw.set_known_workflows(table.known());
+        let other = OrgId(uuid::Uuid::from_u128(0xB0B));
+        for (of, id) in [(Some(tenant), 1), (Some(other), 2), (None, 3)] {
+            let life = Life {
+                owner: of,
+                ends: None,
+            };
+            let profile = WorkloadProfile::AiTraining;
+            table.declare_for(life, WorkflowRef([id; 16]), profile, PhaseId(1));
+        }
+        for (id, counts) in [
+            (1, [0, 1, 0]),
+            (2, [0, 1, 1]),
+            (4, [0, 1, 2]),
+            (3, [0, 2, 2]),
+        ] {
+            let put = crate::ops::WriteRequest {
+                who: Requester::unidentified(tenant),
+                namespace_id: namespace,
+                data: b"data".to_vec(),
+                name: Some("f".into()),
+                conditional: None,
+                workflow_ref: Some([id; 16]),
+                idempotency_key: None,
+                comp_id_override: None,
+                tier: None,
+                surface: crate::ops::WriteSurface::S3,
+                continues: None,
+                content_type: None,
+            };
+            gw.write(put).await.expect("written");
+            assert_eq!(gw.workflow_ref_writes_total(), counts, "workflow {id}");
+        }
     }
 
     /// The same when "y" is renamed over "x" between the two steps: the file is
