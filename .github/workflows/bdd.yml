@@ -133,6 +133,13 @@ jobs:
           # to diagnose -- which is exactly what the 2026-12-12 ADR-049
           # tier-path regression cost.
           KISEKI_HARNESS_LOG_DIR: ${{ runner.temp }}/kiseki-harness-logs
+          # For the harness only: the servers are built above, as they ship.
+          # Its build took 16 of the job's 45 minutes with thin LTO and one
+          # codegen unit (run on be5016fe, 2026-12-29), and the scenarios were
+          # cut off.
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
         run: TMPDIR="$SERVERS" cargo test --locked --features kiseki-acceptance/slow-tests -p kiseki-acceptance --test acceptance --release
       - name: Upload harness server logs
         # `always()` -- the logs are only interesting when the step above
