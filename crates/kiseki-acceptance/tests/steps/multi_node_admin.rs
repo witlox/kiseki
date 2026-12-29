@@ -1638,20 +1638,25 @@ async fn when_distinct_s3_writes_to_node(w: &mut KisekiWorld, n: usize, kb: usiz
     let mut etags = Vec::with_capacity(n);
     for i in 0..n {
         let url = format!("{s3_base}/{bucket}/o-{i}");
-        match http.put(&url).body(ms_payload(i, kb)).send().await {
-            Ok(r) if r.status().is_success() => {
-                if let Some(e) = r.headers().get("etag").and_then(|v| v.to_str().ok()) {
-                    etags.push(e.trim_matches('"').to_owned());
+        // What is refused for now is tried again, as a client does, so that later steps have all
+        // of them. It counts as a failure all the same.
+        for again in 0..20 {
+            match http.put(&url).body(ms_payload(i, kb)).send().await {
+                Ok(r) if r.status().is_success() => {
+                    if let Some(e) = r.headers().get("etag").and_then(|v| v.to_str().ok()) {
+                        etags.push(e.trim_matches('"').to_owned());
+                    }
+                    break;
                 }
+                Ok(r) => {
+                    let status = r.status();
+                    let why = r.text().await.unwrap_or_default();
+                    eprintln!("#111 PUT o-{i} -> {status}: {why}");
+                }
+                Err(e) => eprintln!("#111 PUT o-{i} error: {e}"),
             }
-            Ok(r) => {
-                fail += 1;
-                eprintln!("#111 PUT o-{i} -> {}", r.status());
-            }
-            Err(e) => {
-                fail += 1;
-                eprintln!("#111 PUT o-{i} error: {e}");
-            }
+            fail += usize::from(again == 0);
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
     w.cluster

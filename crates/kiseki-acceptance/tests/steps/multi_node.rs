@@ -941,7 +941,7 @@ async fn then_every_chunk_tombstoned(w: &mut KisekiWorld) {
 // `DecrementChunkRefcount` arm (tombstone on refcount 0).
 // ---------------------------------------------------------------------------
 
-async fn put_body_to_leader(w: &KisekiWorld, key: &str, body: &[u8]) -> String {
+pub(super) async fn put_body_to_leader(w: &KisekiWorld, key: &str, body: &[u8]) -> String {
     let guard = cluster(w);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -966,7 +966,7 @@ async fn put_body_to_leader(w: &KisekiWorld, key: &str, body: &[u8]) -> String {
     }
 }
 
-async fn chunks_of(w: &KisekiWorld, etag: &str) -> Vec<String> {
+pub(super) async fn chunks_of(w: &KisekiWorld, etag: &str) -> Vec<String> {
     let guard = cluster(w);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -1008,7 +1008,7 @@ async fn when_same_body_two_keys(w: &mut KisekiWorld) {
 }
 
 /// Content that no other scenario stores.
-fn body_of_its_own(len: usize) -> Vec<u8> {
+pub(super) fn body_of_its_own(len: usize) -> Vec<u8> {
     let id = *uuid::Uuid::new_v4().as_bytes();
     id.iter().copied().cycle().take(len).collect()
 }
@@ -2315,7 +2315,7 @@ async fn then_refused_object_is_nowhere(w: &mut KisekiWorld, secs: u64) {
 }
 
 /// The nodes that hold data of a chunk, not only a record of it.
-async fn holders(w: &KisekiWorld, chunk: &str) -> Vec<u64> {
+pub(super) async fn holders(w: &KisekiWorld, chunk: &str) -> Vec<u64> {
     let guard = cluster(w);
     let mut holders = Vec::new();
     for n in guard.nodes() {
@@ -4106,6 +4106,34 @@ async fn then_boundary_below_paused_learner(w: &mut KisekiWorld) {
         applied < tip,
         "node-{learner}'s view is at the tip {tip}, so it was not lagging and this proves nothing"
     );
+}
+
+/// Somebody has to hear of a member that answers and lacks much: the log keeps that for it.
+#[then(
+    regex = r"^the metrics of the shard's leader (name the learner as far behind|name nobody as far behind any more)$"
+)]
+async fn then_far_behind(w: &mut KisekiWorld, what: String) {
+    let (shard, learner) = (ns_shard_id(w), paused_follower(w));
+    let leader: u64 = w.cluster.name_index_state["ns_leader"].parse().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let all = scrape_metrics(cluster(w).node(leader)).await;
+        let told: Vec<_> = all
+            .lines()
+            .filter(|l| l.starts_with("kiseki_log_member_behind_deltas") && l.contains(&shard))
+            .collect();
+        let named = format!("member=\"{learner}\"");
+        let is_so = if what.contains("nobody") {
+            told.is_empty()
+        } else {
+            told.len() == 1 && told[0].contains(&named)
+        };
+        if is_so {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "I-L4: {told:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 }
 
 #[then("that follower's view is at or above the shard's GC boundary")]

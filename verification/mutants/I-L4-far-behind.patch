@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/shard_kernel.rs
++++ b/crates/kiseki-log/src/shard_kernel.rs
+@@ -43,7 +43,7 @@
+     if max_pos <= consumer_pos {
+         false
+     } else {
+-        (max_pos - consumer_pos) > threshold_behind
++        (max_pos - consumer_pos) < threshold_behind
+     }
+ }
+ 

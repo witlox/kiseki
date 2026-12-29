@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -819,7 +819,7 @@
+ fn stands_for(stands: &mut StandsSince, node: u64, left: Option<usize>, asked: bool) -> Duration {
+     let now = std::time::Instant::now();
+     let (since, least) = stands.entry(node).or_insert((now, None));
+-    let goes_on = left.is_some_and(|left| least.is_none_or(|least| left < least));
++    let goes_on = left.is_some_and(|left| least.is_some_and(|least| left < least));
+     if goes_on {
+         *least = left;
+     }

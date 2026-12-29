@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -369,7 +369,7 @@
+ ) -> bool {
+     match step {
+         DrainStep::Promote(_) => {
+-            !view.voters.is_disjoint(draining) && view.voters.len() >= loss.placed
++            !view.voters.is_disjoint(draining)
+         }
+         DrainStep::Remove(n) => view.voters.contains(&n) && !loss.lost.contains(&n),
+         DrainStep::Idle | DrainStep::TransferLeader(_) => false,

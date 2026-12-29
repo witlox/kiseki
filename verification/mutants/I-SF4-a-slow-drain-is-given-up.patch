@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -823,7 +823,7 @@
+     if goes_on {
+         *least = left;
+     }
+-    if asked || goes_on {
++    if asked {
+         *since = now;
+     }
+     since.elapsed()

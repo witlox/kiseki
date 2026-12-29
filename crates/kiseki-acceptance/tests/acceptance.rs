@@ -883,14 +883,6 @@ fn main() {
             //     /TrustedCompute, the proto-boundary stream cap, cxi
             //     attestation, drain, clock skew. Built by Phase 18g / 19b /
             //     21b of specs/implementation/enforcement-parity.md.
-            //   - multi-node-raft.feature "Drain concurrency bounded by
-            //     I-SF4 cap" -- `migration_within_concurrency_cap` has no
-            //     production caller and the drain orchestrator drives voter
-            //     replacements serially, so there is no in-flight count to
-            //     bound and no queue to observe. Tagged 2026-12-12 while
-            //     fixing the three drain steps that had been asserting on
-            //     state they wrote themselves. Blocked on ADR-054
-            //     (enforcement-parity phase 21c).
             //   - multi-node-raft.feature "Split fires during active drain"
             //     (ADV-033-8) -- there is no auto-split trigger to fire and
             //     I-L12's placement engine is UNBUILT. Tagged 2026-12-12:

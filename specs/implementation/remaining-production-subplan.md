@@ -111,7 +111,9 @@ File: `kiseki-gateway/src/s3_server.rs` (extend)
 
 ### 2.3 ADR-030 threshold feedback loop (5.7)
 
-File: `kiseki-control/src/threshold.rs`
+File: `kiseki-control/src/threshold.rs` (gone 2026-12-29: only tests called it; what runs is
+`kiseki-server/src/inline_threshold.rs`, where each shard's leader decides, see ADR-030's
+amendment of that day)
 
 - Control plane aggregates `NodeMetadataCapacity` from all nodes
 - Computes per-shard threshold from min voter budget

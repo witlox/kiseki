@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -123,7 +123,7 @@
+     let floor = config.inline_floor_bytes;
+     let Some(budget) = disks.iter().map(|d| d.budget).min() else {
+         // The rate is known all the same.
+-        return (mbps > mbps_limit).then_some((floor, Reason::LogRate));
++        return None;
+     };
+     let room = compute_shard_inline_threshold(budget, deltas, floor, config.inline_ceiling_bytes);
+     let hard = disks

@@ -21670,3 +21670,30 @@ The running system reaches 126 of the 172 proven functions (`kernel-coverage.py`
 *Mutants, all killed 2026-12-29:* 48 of `I-D5*`, `I-D2*`, `I-C2b*` and `I-C8*`. One survived at first: a missing device could be put on record again at every restart. The test waits for that now.
 
 *Beside (2026-12-29):* `kernel-coverage.py` goes by names. A new helper `is_busy` in the block crate made it count the unused `ShardState::is_busy` as called, and with it `shard_code_is_busy`. The helper has another name now. The gate that follows calls (step 5) has to go by paths.
+
+**Phase 30, gap 6: the limits of the system disk, built (2026-12-29).** `I-SF1`, `I-SF2`, `I-SF7`; none is one of the 52 lemmas. Three proven functions got a caller (`is_system_disk_hard_breached`, `select_threshold_under_disk_pressure`, `classify_threshold_reason_code`), and a fourth, `effective_inline_threshold_under_mbps`, was called with a rate that nobody measured. Of the 51 this takes two wires and one feature with the gap.
+- *What was wrong:* a leader looked at its own disk only, and at the soft limit instead of what is left below it. A follower with a full disk went on taking small objects into its log.
+- *Now:* `kiseki-server` `inline_threshold` asks every voter how full its disk is, once a minute, and measures each shard's rate every second. The log carries the threshold, and each node's gateway follows it within a second. ADR-030 has an amendment of this day.
+- *Defaults taken (the owner may reverse any):* the threshold rises by itself when there is room again (ADR-030 §3 gave that to an admin; `I-SF1` and `I-SF7` say otherwise); it is rounded down to a power of two; a voter that does not answer counts as it was for three rounds.
+- *Gone:* `kiseki_control::threshold`, which only tests called.
+- *Scenarios:* "Small objects are…", two, on three servers; both passed (2026-12-29, 16:58, at the last change). Before, the first failed once: it wrote before every gateway had heard of the new threshold, and now it writes again until they have. In the harness all nodes share one host and the metrics port differs, so a leader knows only its own disk there: that it asks the others is shown by unit tests, not on a cluster.
+- *Mutants:* 22, `I-SF1-*`, `I-SF2-*` and `I-SF7-*`, all killed 2026-12-29 by unit tests.
+- *Known:* what is used is what the whole filesystem of `KISEKI_DATA_DIR` uses, also by others.
+
+*Adversary on gaps 6, 8 and 9 together (read only, at `4ec3aab3`, 2026-12-29): 0 Critical, 3 High, 4 Medium, 5 Low.* What concerns gap 6:
+- **High, fixed:** an answer that never ends, or a change that the log does not take, held up every later look at every shard. A voter has 5 s for its whole answer, and a change is waited for apart from the round, for 30 s at most. One that failed is made again.
+- **High, fixed:** a namespace with pools chose the pool by the size of the object and never asked the shard, so small objects went on into the log of a node whose disk was full. The shard decides now, and an object that it does not take goes to a pool that is not inline. *Found while fixing it:* the gateway asked the namespace's first shard, and not the one that has the name.
+- Medium, fixed: the other nodes were asked at the usual metrics port, not at the one that is set (`KISEKI_METRICS_PORT`, or that of `KISEKI_METRICS_ADDR`); a silent node is in the log once. The threshold went up and down every few seconds under a steady load: a shard that was over its rate stays out for 11 s, then twice as long each time it comes back too soon, up to 10 minutes.
+- Low, fixed: the rate decides also where the size of the disk is not known; it is rounded up.
+
+**Phase 30, gap 8: one shard at a time (`I-SF4`), built (2026-12-29).** Nothing called the proven `migration_within_concurrency_cap`, and nothing else limited it: each leader began at once with every shard that it led. `I-SF4` is none of the 52.
+- *Now:* each leader sees which shards have a voter on a draining node, orders them (those that have begun first, then by id), and begins with its own only when it is one of the first. One shard at a time, or one for each ten nodes that stay. No node decides for the others. ADR-035 has an amendment of this day.
+- *What does not wait:* a shard that has lost a disk, its replacement included; learners; what two administrators have ordered.
+- A drain is given up after 30 minutes without progress, and no longer after 30 minutes in all: with many shards one after the other that would have been too short.
+- *Known:* for up to a minute after a restart two nodes can disagree about the order. More than 30 shards in a row that do not move end the drain.
+- *Scenario:* "A drained node's voter slots move to caught-up learners" watches the voters of 14 shards during the drain and passes (2026-12-29, 16:59; 304 looks, 6 shards gave up a voter). With `I-SF4.patch`, which lets every shard go at once, it fails, because two shards change at a time.
+  The first version, with 6 shards, passed with that defect; 14 shards catch it.
+- *Mutants:* 17, `I-SF4*`, all killed 2026-12-29.
+- *From the review:* **High, fixed:** the replacement of a voter whose disk is lost waited in the queue, so a shard stood with one copy too few behind shards that had none missing. Medium, fixed: a shard that a node had not seen yet counted as one with nothing to do. Medium, written down in ADR-035: what this costs when the node that leaves is dead.
+
+**Phase 30, gap 9: members that are far behind (`is_consumer_stalled`), built (2026-12-29).** The watermark round knows how far each member of a shard is. It now says so when one is more than `KISEKI_MEMBER_BEHIND_DELTAS` (100 000) behind: a warning once a minute for each shard, and the gauge `kiseki_log_member_behind_deltas` while it lasts. The scenario "Pruning never passes a learner's hydrator" asks for it on three servers and passes; with `I-L4-far-behind.patch` it fails (2026-12-29).

@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -310,9 +310,8 @@
+ /// The disks that are known of those nodes whose vote the shard needs.
+ fn of_voters(info: &ShardInfo, disks: &BTreeMap<NodeId, (Disk, Instant)>) -> Vec<Disk> {
+     let voters = info.voters.iter();
+-    voters
+-        .filter_map(|id| disks.get(id).map(|(d, _)| *d))
+-        .collect()
++    let _ = voters;
++    disks.values().map(|(d, _)| *d).collect()
+ }
+ 
+ /// `I-SF2`: over the hard limit is an alert.

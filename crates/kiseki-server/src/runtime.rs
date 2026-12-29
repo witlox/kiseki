@@ -739,64 +739,18 @@ fn derive_tcp_fabric_addr(grpc_fabric_addr: &str, offset: u16) -> String {
 }
 
 /// ADR-030 §3 multi-voter aggregation: convert a Raft-peer address
-/// (`host:raft_port`) into the canonical metrics scrape URL. The
-/// metrics port follows `KISEKI_METRICS_PORT` (default 9090, which is
-/// the prom convention used elsewhere in the codebase). The Raft port
-/// itself doesn't serve `/metrics` — the metrics server runs on a
-/// distinct port managed by `run_metrics_server`.
-fn metrics_url_from_raft_peer(raft_peer: &str) -> String {
+/// (`host:raft_port`) into the canonical metrics scrape URL. The Raft port
+/// itself doesn't serve `/metrics`. The others serve theirs where this node
+/// does (`KISEKI_METRICS_ADDR`), unless `KISEKI_METRICS_PORT` says otherwise.
+fn metrics_url_from_raft_peer(raft_peer: &str, own: std::net::SocketAddr) -> String {
     let metrics_port: u16 = std::env::var("KISEKI_METRICS_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(9090);
+        .unwrap_or_else(|| own.port());
     let host = raft_peer
         .rsplit_once(':')
         .map_or(raft_peer, |(host, _)| host);
     format!("http://{host}:{metrics_port}/metrics")
-}
-
-/// Parse the `kiseki_node_metadata_capacity_bytes{kind="soft_limit"}`
-/// gauge from a Prometheus text exposition payload. Returns the
-/// integer byte value, or `None` if the line isn't present (the peer
-/// hasn't run the Phase 2 capacity emitter yet — older binary or
-/// mid-startup).
-fn parse_node_metadata_soft_limit_from_metrics(text: &str) -> Option<u64> {
-    const METRIC: &str = "kiseki_node_metadata_capacity_bytes";
-    for line in text.lines() {
-        let line = line.trim_start();
-        if !line.starts_with(METRIC) {
-            continue;
-        }
-        // Quickly skip TYPE/HELP comment lines and prefix-extended
-        // metric names (e.g. `..._sum`).
-        if line.starts_with('#') {
-            continue;
-        }
-        let after = &line[METRIC.len()..];
-        // The labels start with `{`; bail on any other prefix
-        // (a `_total` suffixed counter, e.g.).
-        if !after.starts_with('{') {
-            continue;
-        }
-        let close = after.find('}')?;
-        let labels = &after[1..close];
-        if !labels.contains("kind=\"soft_limit\"") {
-            continue;
-        }
-        let value = after[close + 1..].split_whitespace().next()?;
-        if let Ok(v) = value.parse::<u64>() {
-            return Some(v);
-        }
-        // Some Prom encoders emit `1.23e9` floats; fall back to f64.
-        if let Ok(v) = value.parse::<f64>() {
-            if v.is_finite() && v >= 0.0 {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let truncated = v as u64;
-                return Some(truncated);
-            }
-        }
-    }
-    None
 }
 
 /// GH #192: `NamespaceRegistrar` impl that bridges control-plane
@@ -2114,212 +2068,35 @@ pub async fn run_main(
             "ADR-030 inline-threshold recompute task disabled (KISEKI_INLINE_THRESHOLD_RECOMPUTE_S=0)"
         );
     } else if let Some(ref shard_store_for_recompute) = raft_shard_store_for_admin {
-        let store = Arc::clone(shard_store_for_recompute);
-        let metrics_for_recompute = metrics.clone();
-        let gateway_slot = Arc::clone(&gateway_for_threshold_push);
-        // ADR-030 §3 multi-voter aggregation: scrape every peer's
-        // `/metrics` endpoint over the cfg-known address list and
-        // compute `min(soft_limit)` across the voter set. An
-        // unreachable peer falls back to its last successful scrape
-        // for the duration of `voter_soft_limit_stale_after`; beyond
-        // that we treat its budget as `u64::MAX` (don't bind below
-        // the local node's view on a transient flap).
-        let peer_metrics_urls: Vec<String> = cfg
-            .raft_peers
-            .iter()
-            .filter(|(id, _)| *id != cfg.node_id)
-            .map(|(_, addr)| metrics_url_from_raft_peer(addr))
-            .collect();
+        // Another node's `/metrics` says how full its system disk is. One that
+        // does not answer is taken as it was for three rounds, and then left out.
+        let (peers, this) = (cfg.raft_peers.clone(), cfg.node_id);
+        let serves = cfg.metrics_addr;
+        let control = cluster_control_store.clone();
+        let others = move || {
+            let joined = control.as_ref().map(|c| c.voters()).unwrap_or_default();
+            let all = peers.iter().cloned().chain(joined);
+            let others = all.filter(|(id, _)| *id != this);
+            let node = kiseki_common::ids::NodeId;
+            let url =
+                |(id, addr): (u64, String)| (node(id), metrics_url_from_raft_peer(&addr, serves));
+            others.map(url).collect()
+        };
         let mbps_limit = std::env::var("KISEKI_RAFT_INLINE_MBPS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|s| *s > 0)
             .unwrap_or(10);
-        tokio::spawn(async move {
-            use std::collections::HashMap;
-            use std::time::Instant;
-            let mut tick =
-                tokio::time::interval(std::time::Duration::from_secs(recompute_interval_s));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Per-shard throughput guards live for the lifetime of the
-            // task (one entry per shard the leader has seen). On
-            // leadership loss the guard's stale samples are harmless;
-            // they fall out of the 10 s window before this node ever
-            // recomputes again.
-            let mut guards: HashMap<
-                kiseki_common::ids::ShardId,
-                kiseki_log::shard_inline_threshold::InlineThroughputGuard,
-            > = HashMap::new();
-            // Per-peer last-good soft_limit cache for the multi-voter
-            // `min(soft_limit)` aggregation. Survives scrape errors
-            // up to `voter_soft_limit_stale_after`; beyond that the
-            // stale value is dropped.
-            let voter_soft_limit_stale_after =
-                std::time::Duration::from_secs(recompute_interval_s * 3);
-            let mut peer_soft_limit_cache: HashMap<String, (u64, Instant)> = HashMap::new();
-            loop {
-                tick.tick().await;
-                let now = Instant::now();
-                // Local node's soft_limit, surfaced via the gauge the
-                // Phase 2 capacity-emit task feeds.
-                let local_soft_limit = u64::try_from(
-                    metrics_for_recompute
-                        .node_metadata_capacity_bytes
-                        .with_label_values(&["soft_limit"])
-                        .get()
-                        .max(0),
-                )
-                .unwrap_or(0);
-                // ADR-030 SF-ADV-4 emergency reduction: when the
-                // local node's used > hard_limit, force the formula
-                // to clamp at the configured floor. The Raft commit
-                // on the leader path below picks this up; followers
-                // see it via their own gauge readings on the next
-                // tick.
-                let local_used = u64::try_from(
-                    metrics_for_recompute
-                        .node_metadata_capacity_bytes
-                        .with_label_values(&["used"])
-                        .get()
-                        .max(0),
-                )
-                .unwrap_or(0);
-                let local_hard_limit = u64::try_from(
-                    metrics_for_recompute
-                        .node_metadata_capacity_bytes
-                        .with_label_values(&["hard_limit"])
-                        .get()
-                        .max(0),
-                )
-                .unwrap_or(u64::MAX);
-                let force_floor = local_hard_limit > 0 && local_used >= local_hard_limit;
-                // ADR-030 §3 multi-voter min. Scrape every peer's
-                // `/metrics` over HTTP; parse the
-                // `kiseki_node_metadata_capacity_bytes{kind="soft_limit"}`
-                // sample. Fold the local value in too.
-                let mut budgets: Vec<u64> = vec![local_soft_limit];
-                for url in &peer_metrics_urls {
-                    if let Some(text) = crate::web::aggregator::reqwest_get_body(url).await {
-                        if let Some(v) = parse_node_metadata_soft_limit_from_metrics(&text) {
-                            budgets.push(v);
-                            peer_soft_limit_cache.insert(url.clone(), (v, now));
-                            continue;
-                        }
-                    }
-                    // Fall through: use cached value if still fresh.
-                    if let Some(&(v, when)) = peer_soft_limit_cache.get(url) {
-                        if now.duration_since(when) <= voter_soft_limit_stale_after {
-                            budgets.push(v);
-                        }
-                    }
-                }
-                let available_bytes = budgets.iter().copied().min().unwrap_or(local_soft_limit);
-                for shard_id in store.shard_ids() {
-                    // Read shard_health on every node so each can
-                    // update its own gateway from the Raft-committed
-                    // config. Leader is additionally responsible for
-                    // recomputing + committing a new value when the
-                    // formula + guard say so.
-                    let info =
-                        match kiseki_log::traits::LogOps::shard_health(store.as_ref(), shard_id)
-                            .await
-                        {
-                            Ok(i) => i,
-                            Err(e) => {
-                                tracing::debug!(
-                                    shard_id = %shard_id.0,
-                                    error = %e,
-                                    "inline-threshold recompute: shard_health unavailable",
-                                );
-                                continue;
-                            }
-                        };
-                    // Push the committed threshold into the local
-                    // gateway's per-shard map. Every node does this
-                    // (leader OR follower) so the gateway-side write
-                    // path consults the live value instead of the
-                    // boot-time global.
-                    if let Some(weak) = gateway_slot.read().clone() {
-                        if let Some(gw) = weak.upgrade() {
-                            gw.set_shard_inline_threshold(
-                                shard_id,
-                                info.config.inline_threshold_bytes,
-                            );
-                        }
-                    }
-                    if !store.is_shard_leader(shard_id) {
-                        continue;
-                    }
-                    let raw = if force_floor {
-                        // SF-ADV-4 emergency reduction overrides the
-                        // formula; the leader still goes through Raft
-                        // so followers' gateways converge after their
-                        // next recompute tick.
-                        info.config.inline_floor_bytes
-                    } else {
-                        kiseki_log::shard_inline_threshold::compute_shard_inline_threshold(
-                            available_bytes,
-                            info.delta_count,
-                            info.config.inline_floor_bytes,
-                            info.config.inline_ceiling_bytes,
-                        )
-                    };
-                    let guard = guards.entry(shard_id).or_insert_with(|| {
-                        kiseki_log::shard_inline_threshold::InlineThroughputGuard::with_limit(
-                            std::time::Duration::from_secs(10),
-                            mbps_limit,
-                        )
-                    });
-                    // I-SF7: the verified kernel makes the decision, here at
-                    // the site that uses the result.
-                    //
-                    // `InlineThroughputGuard::effective_threshold` reproduces
-                    // the same rule, and commit 63a462f tried to collapse it
-                    // into a kernel call inside
-                    // `kiseki-log/src/shard_inline_threshold.rs`. That file is
-                    // compiled *standalone* as Anneal unit
-                    // `inplace_shard_inline_threshold` -- one source file, no
-                    // external crates linked -- so a `kiseki_common::` path in
-                    // it does not resolve, and editing it also invalidated the
-                    // receipt's recorded source digest. Both halves of
-                    // verify-lean broke.
-                    //
-                    // Calling the kernel here instead enforces the rule where
-                    // the decision is consumed, needs no wrapper, and leaves
-                    // the verified file byte-identical to what its receipt
-                    // attests. Collapsing the guard's duplicate body is a
-                    // Phase 19 item because it requires a receipt regeneration.
-                    let current_mbps = guard.current_mbps(now);
-                    let mbps_cap = guard.mbps_limit();
-                    let effective =
-                        kiseki_common::inline_budget_kernel::effective_inline_threshold_under_mbps(
-                            current_mbps,
-                            mbps_cap,
-                            raw,
-                            info.config.inline_floor_bytes,
-                        );
-                    if effective == info.config.inline_threshold_bytes {
-                        continue;
-                    }
-                    let mut new_config = info.config.clone();
-                    new_config.inline_threshold_bytes = effective;
-                    if let Err(e) = store.submit_shard_config(shard_id, new_config) {
-                        tracing::warn!(
-                            shard_id = %shard_id.0,
-                            error = %e,
-                            "inline-threshold recompute: SetShardConfig failed",
-                        );
-                    } else {
-                        tracing::info!(
-                            shard_id = %shard_id.0,
-                            previous = info.config.inline_threshold_bytes,
-                            effective,
-                            "inline-threshold recompute: SetShardConfig committed",
-                        );
-                    }
-                }
-            }
-        });
+        let thresholds = crate::inline_threshold::InlineThresholds {
+            log: Arc::clone(shard_store_for_recompute),
+            metrics: metrics.clone(),
+            gateway: Arc::clone(&gateway_for_threshold_push),
+            node: kiseki_common::ids::NodeId(cfg.node_id),
+            others: Box::new(others),
+            mbps_limit,
+            every: std::time::Duration::from_secs(recompute_interval_s),
+        };
+        tokio::spawn(thresholds.run());
         tracing::info!(
             interval_s = recompute_interval_s,
             mbps_limit,
@@ -5471,6 +5248,14 @@ mod tests {
     /// ADR-038 §D4.2.4 and I-T1: a TLS cluster refuses the plaintext NFS
     /// fallback, since another tenant could reach the bootstrap tenant's
     /// data through it; a cluster without TLS may still opt in.
+    /// `I-SF1`: a leader asks the other nodes where it serves its own metrics.
+    #[test]
+    fn the_other_nodes_are_asked_at_the_port_of_this_one() {
+        let own = "0.0.0.0:9190".parse().unwrap();
+        let url = super::metrics_url_from_raft_peer("10.0.0.2:9100", own);
+        assert_eq!(url, "http://10.0.0.2:9190/metrics");
+    }
+
     #[test]
     fn a_tls_cluster_refuses_the_plaintext_nfs_fallback() {
         let tls = nfs_security_gate(true, true, true, 300);

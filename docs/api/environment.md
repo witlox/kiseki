@@ -150,6 +150,8 @@ background and serves once the key arrives.
 | `KISEKI_META_SOFT_LIMIT_PCT` | `u8` | `50` | Soft limit percentage for system disk metadata usage. Exceeding triggers inline threshold reduction. |
 | `KISEKI_META_HARD_LIMIT_PCT` | `u8` | `75` | Hard limit percentage for system disk metadata usage. Exceeding forces inline threshold to INLINE_FLOOR and emits alert (I-SF2). |
 | `KISEKI_RAFT_INLINE_MBPS` | `u32` | `10` | Per-shard Raft inline throughput cap in MB/s. Prevents inline data from starving metadata-only Raft operations (I-SF7). |
+| `KISEKI_INLINE_THRESHOLD_RECOMPUTE_S` | `u64` | `60` | How often a shard's leader asks how full the voters' system disks are (I-SF1, I-SF2), in seconds. With `0` nothing is decided, and after a restart the node keeps objects of up to 4096 bytes in the log, whatever the disks and the write rate say. Set it alike on all nodes. |
+| `KISEKI_METRICS_PORT` | `u16` | port of `KISEKI_METRICS_ADDR` | Where the other nodes serve their metrics, if not at the same port as this one. The leaders ask them there how full their system disks are. |
 
 ---
 

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -746,7 +746,8 @@
+     let metrics_port: u16 = std::env::var("KISEKI_METRICS_PORT")
+         .ok()
+         .and_then(|v| v.parse().ok())
+-        .unwrap_or_else(|| own.port());
++        .unwrap_or(9090);
++    let _ = own;
+     let host = raft_peer
+         .rsplit_once(':')
+         .map_or(raft_peer, |(host, _)| host);

@@ -218,6 +218,15 @@ pub struct ShardInfo {
     pub children: Vec<ShardId>,
 }
 
+/// What a replica of a shard says about small objects (`I-SF1`, `I-SF7`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InlineNow {
+    /// The bytes of them that it has applied since it was opened.
+    pub bytes: u64,
+    /// The largest size that goes into the log, as the log says it.
+    pub threshold: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::ShardState;

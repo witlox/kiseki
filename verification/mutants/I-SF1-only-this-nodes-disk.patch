@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -301,7 +301,7 @@
+             (node, url, disk)
+         });
+         for (node, url, disk) in futures::future::join_all(asked).await {
+-            if let Some(disk) = disk {
++            if let Some(disk) = disk.filter(|_| false) {
+                 disks.insert(node, (disk, now));
+                 silent.remove(&node);
+             } else if silent.insert(node) {

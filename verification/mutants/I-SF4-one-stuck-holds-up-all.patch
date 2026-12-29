@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_queue.rs
++++ b/crates/kiseki-server/src/drain_queue.rs
+@@ -57,7 +57,7 @@
+             let staying = views[shard].voters.difference(draining).count();
+             let begun = staying >= keep(*shard);
+             let turn = self.passed_over.iter().position(|(s, _)| s == shard);
+-            (turn.map_or(0, |at| at + 1), !begun, shard.0)
++            (turn.map_or(0, |_| 0), !begun, shard.0)
+         });
+         let nodes = views.values().flat_map(|v| v.voters.union(&v.learners));
+         let nodes: BTreeSet<_> = nodes.filter(|n| !draining.contains(n)).collect();

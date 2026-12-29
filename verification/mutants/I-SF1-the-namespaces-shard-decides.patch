@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3327,7 +3327,8 @@
+     ) -> Option<u64> {
+         let shard = key.map(|key| self.write_shard(ns.tenant_id, ns.id, ns.shard_id, &key));
+         // Without a map the write is refused later.
+-        let shard = shard.and_then(Result::ok).unwrap_or(ns.shard_id);
++        let _ = shard;
++        let shard = ns.shard_id;
+         self.per_shard_inline_threshold.read().get(&shard).copied()
+     }
+ 

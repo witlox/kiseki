@@ -406,3 +406,37 @@ acknowledged writes; the design is ADR-047 R3-13. For the drain it means:
 - Cancelling the drain ends the request.
 - A shard with an approved request tries that first. Whoever's
   removal failed last is tried last, so one stuck removal does not hold up the rest.
+
+## Amendment (2026-12-29) — The concurrency cap, and a drain that goes on is not aborted
+
+*Architect default.* §3's cap was not built: every shard leader changed its shard's voters as soon as a drain began. It is now
+(`kiseki-server/src/drain_queue.rs`, through the verified `migration_within_concurrency_cap`).
+
+**No coordinator.** Every node has every shard, as a voter or as a learner. So each leader sees which shards still have a draining voter and puts
+them in the same order: those whose new voter is promoted already, then by shard id. The first `max(1, active_node_count / 10)` go. The nodes
+that drain are not counted.
+
+**What counts.** A shard has its turn from the promotion of the new voter until no draining node votes in it. A leader hands over at once (`I-N2`);
+that changes no voter. Learners are added when a node joins and not for a drain, so there is nothing else to wait for.
+
+**What does not wait.** A shard that lost a member's disk (`I-L2`) does not wait for its turn, neither to remove that member nor to promote one in its
+place, and neither does the removal of a learner. A shard that two admins force a node out of
+(ADR-047 R3-13) is not in the queue at all, because their word holds for an hour.
+
+**A shard that stands still.** If the members of a shard that has its turn do not change for 60 s, it goes to the end. So one shard whose learners
+do not catch up does not hold up the others.
+
+**The bound of 2026-12-13 counts from the last progress.** With the cap, a drain of many shards takes longer than 30 minutes without
+anything being wrong, and aborting it would only make the operator begin again. The time starts anew whenever fewer shards and chunks are left on
+the node than ever before in this drain. What goes and comes back is no progress. While some shard cannot be read, nothing is counted and the time runs on. A drain
+that is stuck is aborted as before. So is one in which more than 30 shards stand still one after the other, 60 s each: the node is `Active` again, which loses nothing.
+
+**What the cap costs.** To drain a node that is dead is also the way to replace its voters. With the cap the shards at the end of the queue have two live
+voters of three for longer than before, and a second node that dies then leaves them without a majority until it is back. If every
+learner has caught up, a leader needs two ticks of the driver (1 s) for a shard, so the last of 200 shards has its turn after a little more than three minutes; each shard
+that stands still adds one. We accept that, because `I-SF4` asks for the cap. *(Adversary, 2026-12-29.)*
+
+**Limits.** The cap protects Raft from too many changes of membership; it is a policy, and no acknowledged write depends on it. A shard whose removal is stuck
+is moved to the end with its fourth voter and no longer counted, so there can be several of those at a time. Each node judges by what it has
+applied and by its own clock. After a restart, or when a shard is moved to the end, two nodes can disagree for up to a minute, and one shard more can
+change.

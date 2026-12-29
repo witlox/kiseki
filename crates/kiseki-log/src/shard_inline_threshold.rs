@@ -96,7 +96,7 @@ impl InlineThroughputGuard {
     }
 
     /// Current inline write rate in decimal MB/s over the sliding
-    /// window. Returns `0` on an empty window (no inline traffic yet,
+    /// window, rounded up: a little over the cap is over it. Returns `0` on an empty window (no inline traffic yet,
     /// or the leader just started). Computes against the window
     /// duration — not against the spread between first / last entry —
     /// so a single recent write doesn't get scored as an infinite
@@ -110,7 +110,7 @@ impl InlineThroughputGuard {
         }
         let total_bytes: u64 = self.window.iter().map(|(_, b)| *b).sum();
         let window_s = self.window_duration.as_secs().max(1);
-        (total_bytes / 1_000_000) / window_s
+        total_bytes.div_ceil(window_s.saturating_mul(1_000_000))
     }
 
     /// Effective threshold: the configured value if the current
@@ -193,6 +193,17 @@ mod tests {
         g.record(now, 2_000_000);
         g.record(now, 2_000_000);
         assert!(g.current_mbps(now) > 1);
+        assert_eq!(g.effective_threshold(now, 8_192, 128), 128);
+    }
+
+    /// `I-SF7`: the cap itself, and one byte more.
+    #[test]
+    fn a_little_over_the_cap_is_over_it() {
+        let mut g = InlineThroughputGuard::with_limit(Duration::from_secs(2), 10);
+        let now = Instant::now();
+        g.record(now, 20_000_000);
+        assert_eq!(g.effective_threshold(now, 8_192, 128), 8_192);
+        g.record(now, 1);
         assert_eq!(g.effective_threshold(now, 8_192, 128), 128);
     }
 

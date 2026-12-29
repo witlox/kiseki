@@ -932,6 +932,9 @@ fn spawn_cluster_node(
             format!("127.0.0.1:{}", ports.tcp_framed),
         )
         .env("KISEKI_DATA_DIR", data_dir.path())
+        // The disk of the machine must not decide what is stored inline.
+        .env("KISEKI_META_SOFT_LIMIT_PCT", "100")
+        .env("KISEKI_META_HARD_LIMIT_PCT", "100")
         .env("KISEKI_NODE_ID", node_id.to_string())
         // Without TLS nobody can be identified: only for development is such a cluster open
         // to its tenant (ADR-059 D8).

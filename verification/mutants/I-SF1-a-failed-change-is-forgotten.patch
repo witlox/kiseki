@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -220,7 +220,7 @@
+             return None;
+         }
+         match self.0.remove(&shard) {
+-            Some(change) => Some(change.await.unwrap_or(false)),
++            Some(change) => Some(change.await.is_ok()),
+             None => Some(true),
+         }
+     }

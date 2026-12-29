@@ -171,7 +171,8 @@ Membership changes follow I-SF3, I-N2–I-N5 and ADR-035:
    and new configuration quorums, and applies nothing until the
    configuration is stable (ADR-047 Rev-2 O2).
 
-Migrations are rate-limited per shard and capped cluster-wide (I-SF4).
+How many shards change voters for a drain at a time is capped (I-SF4); a rate limit per shard
+is not built, because no placement happens by itself.
 
 ---
 

@@ -112,13 +112,15 @@ A drain takes a node out of the cluster for good, alive or dead:
    (see [Adding a node](#adding-a-node)).
 2. In every shard another node that has caught up takes the node's place as a
    voter, and then the node is removed from the shard. A shard keeps at least 3
-   voters all the time.
+   voters all the time. One shard does so at a time, or in a cluster of 20 nodes
+   and more one for each ten nodes that stay; the others wait. A shard that does
+   not get on for a minute lets the others go first.
 3. The chunks that have a copy or fragment on the node get it on other nodes.
 4. The node becomes `Evicted`. If it is running, its process ends.
 
-`drain status` shows `Draining` and `Evicted` nodes. A drain that is not done
-after 30 minutes (`KISEKI_DRAIN_TIMEOUT_SECS`) is given up, and what it has
-moved stays moved. `drain cancel` does the same at once.
+`drain status` shows `Draining` and `Evicted` nodes. A drain that moves
+nothing for 30 minutes (`KISEKI_DRAIN_TIMEOUT_SECS`) is given up, and what it
+has moved stays moved. `drain cancel` does the same at once.
 
 ### Forcing a dead node out
 

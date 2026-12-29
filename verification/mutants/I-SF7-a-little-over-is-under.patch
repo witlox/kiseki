@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/shard_inline_threshold.rs
++++ b/crates/kiseki-log/src/shard_inline_threshold.rs
+@@ -110,7 +110,7 @@
+         }
+         let total_bytes: u64 = self.window.iter().map(|(_, b)| *b).sum();
+         let window_s = self.window_duration.as_secs().max(1);
+-        total_bytes.div_ceil(window_s.saturating_mul(1_000_000))
++        total_bytes / window_s.saturating_mul(1_000_000)
+     }
+ 
+     /// Effective threshold: the configured value if the current

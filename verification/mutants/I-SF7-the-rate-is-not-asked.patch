@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -124,7 +124,7 @@
+         .iter()
+         .any(|d| is_system_disk_soft_reached(d.used, d.soft_limit));
+     let by_disk = select_threshold_under_disk_pressure(hard, in_steps(room, floor), floor);
+-    let threshold = effective_inline_threshold_under_mbps(mbps, mbps_limit, by_disk, floor);
++    let threshold = effective_inline_threshold_under_mbps(0 * mbps, mbps_limit, by_disk, floor);
+     let reason = match classify_threshold_reason_code(hard, soft, by_disk, floor) {
+         3 if hard => Reason::HardLimit,
+         1 => Reason::SoftLimit,

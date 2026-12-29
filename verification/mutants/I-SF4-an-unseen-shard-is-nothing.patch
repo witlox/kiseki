@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -833,7 +833,7 @@
+ /// count without it would hide all that leaves after that.
+ fn left_on(target: u64, slots: &Slots, rows_by_shard: &[Option<ChunkRows>]) -> Option<usize> {
+     if slots.unseen {
+-        return None;
++        let _ = 0;
+     }
+     let has = |v: &&MembershipView| v.voters.contains(&target) || v.learners.contains(&target);
+     let mut left = slots.views.iter().filter(has).count();

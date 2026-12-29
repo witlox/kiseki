@@ -1343,3 +1343,47 @@ async fn a_directory_that_is_gone_goes_on_hiding_what_was_in_it() {
         assert!(matches!(gone, Err(GatewayError::NotFound(_))), "{gone:?}");
     }
 }
+
+/// `I-SF1`, `I-SF2`, `I-SF7`: how large an object the log takes is said by the shard that the
+/// object is in, not by the namespace's own one, and no pool can overrule it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shard_of_the_name_says_what_goes_into_its_log() {
+    use kiseki_chunk::pool::AffinityPool;
+    use kiseki_chunk::DurabilityStrategy::{Inline, Replication};
+    for pools in [false, true] {
+        let mut there = Cluster::new();
+        if pools {
+            let store = ChunkStore::new();
+            store.add_pool(AffinityPool::new("small", Inline, 1 << 30));
+            let copies = Replication { copies: 3 };
+            store.add_pool(AffinityPool::new("large", copies, 1 << 30));
+            there.chunks = kiseki_chunk::arc_async(store);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let small = kiseki_chunk::SmallObjectStore::open(dir.path()).unwrap();
+        let gw = there.live().with_inline_threshold(4096, Arc::new(small));
+        let key = hydrate::tenant_keys().name_key(TENANT).await.unwrap();
+        let map = there.map.get(&NS.0.to_string(), TENANT).unwrap();
+        let shard = |name: &str| {
+            let key = key.token(NS, name).0;
+            kiseki_control::shard_topology::route_to_shard(&map, &key).unwrap()
+        };
+        let first = "name-0".to_owned();
+        let mut others = (1..100).map(|n| format!("name-{n}"));
+        let other = others.find(|n| shard(n) != shard(&first)).unwrap();
+        gw.set_shard_inline_threshold(HOME, 1 << 16);
+        gw.set_shard_inline_threshold(shard(&first), 1 << 16);
+        gw.set_shard_inline_threshold(shard(&other), 128);
+        for (name, bytes, chunk) in [(&first, 1000, 0), (&other, 1001, 1), (&other, 100, 0)] {
+            let mut request = write(Some(name), WriteSurface::S3);
+            request.data = vec![7; bytes];
+            let _ = gw.write(request).await.unwrap();
+            let pool = there.chunks.snapshot_pools().await;
+            let stored = there.chunks.list_chunk_ids().await.len();
+            assert_eq!(stored, chunk, "{name} {bytes} {pool:?}");
+            for id in there.chunks.list_chunk_ids().await {
+                let _ = there.chunks.delete_chunk_force(&id).await;
+            }
+        }
+    }
+}

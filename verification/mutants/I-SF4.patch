@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/node_drain_kernel.rs
++++ b/crates/kiseki-control/src/node_drain_kernel.rs
+@@ -128,7 +128,7 @@
+ /// `in_flight_after <= max(1, num_nodes / 10)  <=>  (in_flight_after <= 1 || 10 * in_flight_after <= num_nodes)`.
+ #[must_use]
+ pub const fn migration_within_concurrency_cap(in_flight_after: u32, num_nodes: u32) -> bool {
+-    if in_flight_after <= 1 {
++    if in_flight_after >= 1 {
+         true
+     } else {
+         (in_flight_after as u64) * 10 <= (num_nodes as u64)

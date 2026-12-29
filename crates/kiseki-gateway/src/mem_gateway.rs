@@ -3318,6 +3318,19 @@ impl InMemoryGateway {
             })
     }
 
+    /// How large an object may be to go into the log of the shard that this key is in. `None`
+    /// until that shard has said.
+    fn limit_of_log(
+        &self,
+        ns: &kiseki_composition::namespace::Namespace,
+        key: Option<[u8; 32]>,
+    ) -> Option<u64> {
+        let shard = key.map(|key| self.write_shard(ns.tenant_id, ns.id, ns.shard_id, &key));
+        // Without a map the write is refused later.
+        let shard = shard.and_then(Result::ok).unwrap_or(ns.shard_id);
+        self.per_shard_inline_threshold.read().get(&shard).copied()
+    }
+
     /// The shard that the object is in: that of its Create, and of all that
     /// the log says about it later (I-V2).
     ///
@@ -5473,7 +5486,7 @@ impl InMemoryGateway {
         // durability is Replication / EC stay on the chunk fabric.
         let pool_is_inline = selected_pool
             .is_some_and(|p| matches!(p.durability, kiseki_chunk::DurabilityStrategy::Inline));
-        let pool = selected_pool.map_or_else(
+        let mut pool = selected_pool.map_or_else(
             || {
                 req.tier.clone().unwrap_or_else(|| {
                     ns_for_pool
@@ -5484,7 +5497,6 @@ impl InMemoryGateway {
             },
             |p| p.name.clone(),
         );
-        let pool = kiseki_chunk::pool_of(req.who.tenant(), &pool).to_owned();
         // #111: forwarding now happens inside the forward-aware emit
         // (`emit_chunk_and_delta_forwarding_to`), which re-issues the
         // built append to the leader. The leader's append commits locally
@@ -5598,21 +5610,38 @@ impl InMemoryGateway {
             }
             (None, None) => None,
         };
+        // `I-SF1`, `I-SF2`, `I-SF7`: the shard that this goes to has the last word about its
+        // log, whatever a pool says.
+        let limit = (ns_for_pool.as_ref()).and_then(|ns| self.limit_of_log(ns, object_key));
+        let fits_the_log = match limit {
+            Some(limit) => total_data_size <= limit,
+            None => !pool_snapshot.is_empty() || total_data_size <= self.inline_threshold,
+        };
+        if pool_is_inline && !fits_the_log {
+            let others: Vec<_> = (pool_snapshot.iter())
+                .filter(|p| !matches!(p.durability, kiseki_chunk::DurabilityStrategy::Inline))
+                .cloned()
+                .collect();
+            let policy = tier_policy_for_select.as_ref();
+            let other = kiseki_chunk::select_pool_for_write(
+                &others,
+                total_data_size,
+                policy,
+                preferred_class,
+            );
+            if let Some(other) = other {
+                pool.clone_from(&other.name);
+            }
+        }
+        let pool = kiseki_chunk::pool_of(req.who.tenant(), &pool).to_owned();
         // The answer to whether this may be done at all, beside the sealing: neither
         // has an effect that anybody sees. The sealing takes references on what is
         // stored, and `hits` gives them back if this comes to nothing.
         // What the audit log's segments take is measured on the data devices (ADR-009 §4), so
         // the small ones are there too.
-        let may_inline = if req.who.tenant() == kiseki_common::ids::OrgId::CLUSTER {
-            false
-        } else if pool_snapshot.is_empty() {
-            let limit = ns_for_pool.as_ref().map_or(self.inline_threshold, |ns| {
-                self.effective_inline_threshold(ns.shard_id)
-            });
-            total_data_size <= limit
-        } else {
-            pool_is_inline
-        };
+        let may_inline = req.who.tenant() != kiseki_common::ids::OrgId::CLUSTER
+            && fits_the_log
+            && (pool_snapshot.is_empty() || pool_is_inline);
         let (rights, sealed) = futures::future::join(
             self.rights_of_write(&req, condition, decoupled),
             self.seal_pieces(req.who.tenant(), &req.data, may_inline),

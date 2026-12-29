@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -121,7 +121,7 @@
+     mbps_limit: u64,
+ ) -> Option<(u64, Reason)> {
+     let floor = config.inline_floor_bytes;
+-    let Some(budget) = disks.iter().map(|d| d.budget).min() else {
++    let Some(budget) = disks.iter().map(|d| d.budget).max() else {
+         // The rate is known all the same.
+         return (mbps > mbps_limit).then_some((floor, Reason::LogRate));
+     };
