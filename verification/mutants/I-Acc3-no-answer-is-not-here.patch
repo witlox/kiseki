@@ -1,11 +1,11 @@
 --- a/crates/kiseki-log/src/intent_sync.rs
 +++ b/crates/kiseki-log/src/intent_sync.rs
-@@ -560,7 +560,7 @@
+@@ -638,7 +638,7 @@
                      };
                      match rights(keys).await {
                          Ok(tip) => encode_ok(&Some(tip)),
 -                        Err(LogError::KeyOutOfRange(_)) => encode_ok(&None::<u64>),
-+                        Err(_) if true => encode_ok(&None::<u64>), // MUTANT
-                         Err(_) => DispatchOutcome::ParseError,
++                        Err(_) if true => encode_ok(&None::<u64>), /* MUTANT */
+                         Err(_) => DispatchOutcome::NotServed,
                      }
                  });

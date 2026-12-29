@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/transport_metrics.rs
++++ b/crates/kiseki-raft/src/transport_metrics.rs
+@@ -29,7 +29,7 @@
+     pub const PARSE_ERROR: &str = "parse_error";
+     /// The request was understood and this node could not answer it, as one
+     /// that does not lead the shard (status `0x02` as well).
+-    pub const NOT_SERVED: &str = "not_served";
++    pub const NOT_SERVED: &str = "parse_error";
+     /// Dispatcher panicked (status `0x03`).
+     pub const DISPATCHER_PANIC: &str = "dispatcher_panic";
+     /// The request is for the member that this node was before it lost its

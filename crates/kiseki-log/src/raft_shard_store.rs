@@ -4446,6 +4446,10 @@ impl LogOps for RaftShardStore {
         Some(self.get_shard(shard_id).ok()?.log_range())
     }
 
+    fn voters_change(&self, shard_id: ShardId) -> bool {
+        self.get_shard(shard_id).is_ok_and(|s| s.voters().joint)
+    }
+
     fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {
         let store = self.get_shard(shard_id).ok()?;
         store.payload_mark.as_ref()?.owed()

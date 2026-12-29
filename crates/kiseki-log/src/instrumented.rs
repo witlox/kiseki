@@ -434,6 +434,10 @@ impl LogOps for InstrumentedLogOps {
         self.inner.raft_log_range(shard_id)
     }
 
+    fn voters_change(&self, shard_id: ShardId) -> bool {
+        self.inner.voters_change(shard_id)
+    }
+
     fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {
         self.inner.payloads_owed(shard_id)
     }

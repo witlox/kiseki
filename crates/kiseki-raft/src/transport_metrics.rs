@@ -27,6 +27,9 @@ pub mod outcome {
     pub const UNKNOWN_SHARD: &str = "unknown_shard";
     /// Request frame malformed (status `0x02`).
     pub const PARSE_ERROR: &str = "parse_error";
+    /// The request was understood and this node could not answer it, as one
+    /// that does not lead the shard (status `0x02` as well).
+    pub const NOT_SERVED: &str = "not_served";
     /// Dispatcher panicked (status `0x03`).
     pub const DISPATCHER_PANIC: &str = "dispatcher_panic";
     /// The request is for the member that this node was before it lost its
