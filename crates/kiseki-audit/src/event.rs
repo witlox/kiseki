@@ -93,56 +93,6 @@ pub struct AuditEvent {
     pub origin_node: Option<String>,
 }
 
-/// Audit GC safety valve result (I-A5).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SafetyValveAction {
-    /// GC proceeds despite stalled export; audit gap recorded.
-    ProceedWithGap {
-        /// Hours the export has been stalled.
-        stall_hours: u64,
-    },
-    /// GC is deferred — export is healthy.
-    Defer,
-}
-
-/// Evaluate the audit GC safety valve.
-///
-/// If export has been stalled beyond `threshold_hours`, allow GC with
-/// a documented audit gap. Otherwise, defer GC.
-#[must_use]
-pub fn evaluate_safety_valve(stall_hours: u64, threshold_hours: u64) -> SafetyValveAction {
-    if crate::audit_policy_kernel::safety_valve_proceeds_with_gap(stall_hours, threshold_hours) {
-        SafetyValveAction::ProceedWithGap { stall_hours }
-    } else {
-        SafetyValveAction::Defer
-    }
-}
-
-/// Audit backpressure mode — tenant-scoped write throttling.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BackpressureAction {
-    /// Throttle writes for the affected tenant.
-    Throttle,
-    /// No throttling needed.
-    Normal,
-}
-
-/// Evaluate backpressure for a tenant (`I-A5`).
-#[must_use]
-pub fn evaluate_backpressure(
-    backpressure_enabled: bool,
-    export_falling_behind: bool,
-) -> BackpressureAction {
-    if crate::audit_policy_kernel::backpressure_should_throttle(
-        backpressure_enabled,
-        export_falling_behind,
-    ) {
-        BackpressureAction::Throttle
-    } else {
-        BackpressureAction::Normal
-    }
-}
-
 /// Retention auto-hold for compliance-tagged namespaces (ADR-010).
 #[derive(Clone, Debug)]
 pub struct RetentionHold {
@@ -167,39 +117,6 @@ pub fn hipaa_retention_hold() -> RetentionHold {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ---------------------------------------------------------------
-    // Scenario: Audit GC safety valve triggers after 24h stall
-    // ---------------------------------------------------------------
-    #[test]
-    fn audit_gc_safety_valve_triggers() {
-        // Stalled for 25 hours, threshold is 24 → proceed with gap.
-        let action = evaluate_safety_valve(25, 24);
-        assert_eq!(
-            action,
-            SafetyValveAction::ProceedWithGap { stall_hours: 25 }
-        );
-    }
-
-    #[test]
-    fn audit_gc_safety_valve_defers_within_threshold() {
-        let action = evaluate_safety_valve(20, 24);
-        assert_eq!(action, SafetyValveAction::Defer);
-    }
-
-    // ---------------------------------------------------------------
-    // Scenario: Audit backpressure does not affect other tenants
-    // ---------------------------------------------------------------
-    #[test]
-    fn audit_backpressure_tenant_scoped() {
-        // org-pharma: backpressure enabled and falling behind → throttle.
-        let pharma = evaluate_backpressure(true, true);
-        assert_eq!(pharma, BackpressureAction::Throttle);
-
-        // org-biotech: default safety valve (backpressure not enabled) → normal.
-        let biotech = evaluate_backpressure(false, false);
-        assert_eq!(biotech, BackpressureAction::Normal);
-    }
 
     // ---------------------------------------------------------------
     // Scenario: HIPAA namespace auto-creates retention hold

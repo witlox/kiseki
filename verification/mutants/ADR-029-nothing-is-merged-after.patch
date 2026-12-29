@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/allocator.rs
++++ b/crates/kiseki-block/src/allocator.rs
+@@ -351,7 +351,7 @@
+             Some(before) if self.join_next(before) => before,
+             _ => block_offset,
+         };
+-        self.join_next(first);
++        let _ = first;
+     }
+ 
+     /// Makes one run of the free run at `first` and the next one, if they touch.

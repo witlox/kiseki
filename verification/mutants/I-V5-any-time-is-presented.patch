@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4311,7 +4311,7 @@
+         seq: kiseki_log::intent::PerspectiveSeq,
+     ) -> Result<(), GatewayError> {
+         let now_ms = self.ingress_ms();
+-        if is_too_far_ahead(seq.0.physical_ms, now_ms, MAX_PRESENTED_AHEAD_MS) {
++        if is_too_far_ahead(now_ms, seq.0.physical_ms, MAX_PRESENTED_AHEAD_MS) {
+             return Err(GatewayError::ServiceUnavailable(
+                 "the presented perspective sequence is too far ahead of this node's clock".into(),
+             ));

@@ -1436,6 +1436,17 @@ impl ControlStateMachine {
         self.inner.read().await.owner_of(source)
     }
 
+    /// `I-L12`: the shards of the namespace that has `shard`, which is one of them.
+    pub(crate) async fn namespace_shards(&self, shard: ShardId) -> Vec<ShardId> {
+        let inner = self.inner.read().await;
+        let mut maps = inner.namespaces.values();
+        let map = maps.find(|m| m.shards.iter().any(|s| s.shard_id == shard));
+        map.map_or_else(
+            || vec![shard],
+            |m| m.shards.iter().map(|s| s.shard_id).collect(),
+        )
+    }
+
     /// I-L17: where `source` is split. By the map: the range that its log
     /// knows contains the map's, and can be larger.
     pub(crate) async fn split_midpoint(&self, source: ShardId) -> Option<[u8; 32]> {

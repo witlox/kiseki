@@ -391,11 +391,21 @@ leading it, in favour of the voter that stays, answers, and has most of its log 
 **Why.** The control-plane leader looks in its own replica of a shard for how that shard's split went (ADR-033 §3a). A drained node has left
 the shards, so it would never see the end of a split. The upper half of the shard would then take no writes until the drain is over.
 
-**Limits.** If no voter that stays answers, the node keeps leading it. The voter is only the leader's choice: our transport does not carry the
-message that would tell it (`tcp_transport.rs`, `transfer_leader`), so the others elect a leader when the old one falls silent, about 5 s later by the configured
-timeouts. Until then the control plane takes no commands. The winner can be another draining node, which then does the same. Shards
-that are drained (`I-N2`) have the same pause. The new leader starts the drain's time limit again, as after any
+**Limits.** If no voter that stays answers, the node keeps leading it. The new leader starts the drain's time limit again, as after any
 change of leader.
+
+**The voter is told since 2026-12-29.** Before, our transport dropped the message (`tcp_transport.rs`, `transfer_leader`), for the control plane and for the shards
+alike. The others elected a leader when the old one fell silent, about 5 s later by the configured timeouts, and whoever stood first
+won, also another draining node. Now the voter that is named stands at once, and the others vote for it. One that may not
+stand (it does not vote, or its membership does not name the disk that it has) does not, and then it goes as before. So it does with a
+node of an older version, which does not know the message.
+
+**Which voter gets a shard** (Phase 1, step 1): `kiseki-server/src/leaders.rs`, through the verified `prefer_leader_candidate` and
+`node_accepts_new_leadership`. Of the voters that do not drain, have answered the leader within 3 s and have all that the leader
+has applied, the one that leads the fewest shards of the namespace as far as this node knows. Until 2026-12-29 it was the lowest id. One that is
+behind would stand in vain, and nobody would take a write meanwhile; one that has just come back leads nothing, and would be asked first. If there
+is none, the node goes on leading the shard. It asks again after 3 s, also when it has named one: two that are named one after the other would
+stand against each other.
 
 ## Amendment (2026-12-28) — A dead node that another missing node holds up
 

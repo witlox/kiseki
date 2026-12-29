@@ -32,6 +32,7 @@ pub(crate) mod first_touch;
 mod idp_fetch;
 mod inline_threshold;
 mod integrity;
+mod leaders;
 pub(crate) mod master_key;
 pub(crate) mod metrics;
 #[allow(dead_code)] // Wired at startup when data-dir migration is integrated.

@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-log/src/voter.rs b/crates/kiseki-log/src/voter.rs
-index 806b9220..4ba78b17 100644
 --- a/crates/kiseki-log/src/voter.rs
 +++ b/crates/kiseki-log/src/voter.rs
-@@ -245,7 +245,7 @@ impl Voter {
+@@ -254,7 +254,7 @@
          !self.broken
              && self.awaits_birth().is_none()
              && (!delta.operation.goes_by_key() || self.takes(&delta.hashed_key))
 -            && Some(seq) > self.record.promise.max(self.floor)
 +            && Some(seq) > self.floor
-             && seq.0.physical_ms <= now_ms.saturating_add(MAX_AHEAD_MS)
+             && !is_too_far_ahead(seq.0.physical_ms, now_ms, MAX_AHEAD_MS)
      }
  

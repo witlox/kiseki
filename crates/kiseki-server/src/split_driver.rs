@@ -26,6 +26,7 @@ use crate::cluster_control::merges::PreparedMerge;
 use crate::cluster_control::splits::PreparedSplit;
 use crate::cluster_control::state_machine::ShardOwner;
 use crate::cluster_control::{ControlCommand, OpenRaftControlStore};
+use crate::leaders::Leaders;
 
 /// Writes to the upper half wait from the begin to the map change.
 const TICK: Duration = Duration::from_millis(100);
@@ -295,6 +296,25 @@ impl SplitDriver {
         }
     }
 
+    /// `I-L12`: the new shard's group began on this node. It goes on with the voter that
+    /// leads the fewest shards of the namespace, if this node still leads it. What does not
+    /// work out is not tried again: the balance is kept as well as it can be, and no more.
+    async fn place(&self, new: ShardId) {
+        if !self.store.is_shard_leader(new) {
+            return;
+        }
+        let draining = self.store.draining_nodes();
+        let leaders = Leaders::new(Some(&self.control));
+        let Some(to) = leaders.heir(&self.store, new, &draining).await else {
+            return;
+        };
+        if to == self.node_id {
+            return;
+        }
+        let gave = self.store.transfer_leader(new, to).await;
+        tracing::info!(shard_id = %new.0, to, ?gave, "split: the new shard's leader");
+    }
+
     /// Take the next step for `shard`, which this node leads.
     async fn step(&self, shard: ShardId, at: &mut (u64, Instant)) -> Result<(), String> {
         let state = self.control.state();
@@ -312,7 +332,12 @@ impl SplitDriver {
         let here = self.taker(shard, taker, whole).await;
         let step = next(number, reserved.is_some(), &log, here, at.1.elapsed());
         let done = match (step, reserved) {
-            (Step::End(number), _) => self.store.end_split(shard, number).await,
+            (Step::End(number), _) => {
+                if !whole {
+                    self.place(taker).await;
+                }
+                self.store.end_split(shard, number).await
+            }
             (Step::Lost, _) => {
                 return Err(format!(
                     "split {number} is cut, and the control plane does not know it: nothing takes \
@@ -691,6 +716,74 @@ mod tests {
         .await;
         // A process that ends stops its shards; their runtimes must not end in
         // async code.
+        for n in nodes {
+            std::mem::forget(Arc::clone(&n.store));
+        }
+    }
+
+    /// `I-L12`, `I-N2`: a new shard goes to the node that leads none of the namespace. When
+    /// that one drains, it goes to the one that leads fewer than the other, and not to the
+    /// one with the lower id.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "slow: 3-node Raft for the control plane and the shards"]
+    async fn a_shard_goes_to_the_node_that_leads_the_fewest() {
+        let shard = |n| ShardId(uuid::Uuid::from_u128(n));
+        let (source, new) = (prepared(0).source, shard(20));
+        let (nodes, _dirs) = cluster(&[source, shard(11), shard(12)]).await;
+        let nodes = &nodes;
+        let led_by = |shard: ShardId| nodes[0].store.shard_leader(shard);
+        let first = together(nodes, source).await;
+        let leader = first.control.raft().metrics().borrow_watched().id;
+        // Of the two that lead something the lower id leads two.
+        let (second, third) = (leader % 3 + 1, (leader + 1) % 3 + 1);
+        let two = leader.min(second);
+        for (shard, to) in [(shard(11), second), (shard(12), two)] {
+            eventually("each shard is where it is wanted", || async {
+                let from = led_by(shard).filter(|from| *from != to);
+                if let Some(from) = from {
+                    let from = &nodes[usize::try_from(from).unwrap() - 1].store;
+                    let _ = from.transfer_leader(shard, to).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                led_by(shard) == Some(to)
+            })
+            .await;
+        }
+
+        let split = PreparedSplit {
+            new,
+            midpoint: kiseki_log::auto_split::compute_midpoint(
+                &[0; 32],
+                &std::array::from_fn(|i| if i == 0 { 0x10 } else { 0 }),
+            )
+            .unwrap(),
+            leader: NodeId(leader),
+            members: (1..=3).map(NodeId).collect(),
+            ..prepared(0)
+        };
+        let answer = first.control.submit(split.prepare()).await.unwrap();
+        assert!(matches!(answer, ControlResponse::SplitPrepared { .. }));
+        eventually("the new shard is led by who led none", || async {
+            led_by(new) == Some(third)
+        })
+        .await;
+
+        let drain = ControlCommand::SetNodeDraining {
+            node_id: NodeId(third),
+            draining: true,
+        };
+        first.control.submit(drain).await.unwrap();
+        for n in nodes {
+            let control = Some(Arc::clone(&n.control));
+            crate::drain_driver::spawn(Arc::clone(&n.store), control, None);
+        }
+        let heir = leader.max(second);
+        eventually("it is led by another one", || async {
+            led_by(new).is_some_and(|l| l != third)
+        })
+        .await;
+        assert_eq!(led_by(new), Some(heir), "{two} leads two");
+        assert_eq!(led_by(source), Some(leader), "it stays where it was");
         for n in nodes {
             std::mem::forget(Arc::clone(&n.store));
         }

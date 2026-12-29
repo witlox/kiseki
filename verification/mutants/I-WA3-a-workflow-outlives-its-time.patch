@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -43,7 +43,7 @@
+         let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+         self.since.is_some_and(|since| {
+             // Any unit does, if it is the same.
+-            workflow_ttl_is_expired(ms(self.ttl), ms(now.duration_since(since)))
++            workflow_ttl_is_expired(ms(self.ttl), 0)
+         })
+     }
+ }

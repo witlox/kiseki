@@ -21,10 +21,8 @@ use crate::shard_range_kernel::{key_before, key_in_range};
 /// # The verified kernel
 ///
 /// The decision is [`crate::shard_range_kernel`]'s, proven over all 256 bits.
-/// This function only cuts the keys into words. The older
-/// `kiseki_control::shard_topology_kernel::key_in_shard_range_u64` compares
-/// eight bytes and is not the rule: `compute_shard_ranges` makes boundaries
-/// with significant bytes far past the eighth
+/// This function only cuts the keys into words. All 32 bytes count: `compute_shard_ranges`
+/// makes boundaries with significant bytes far past the eighth
 /// (`specs/escalations/2026-12-12-il15-range-kernel-domain-mismatch.md`).
 ///
 /// # Last shard

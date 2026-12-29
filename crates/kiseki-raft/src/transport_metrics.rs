@@ -42,6 +42,8 @@ pub mod op {
     pub const VOTE: &str = "vote";
     /// `InstallFullSnapshot`.
     pub const FULL_SNAPSHOT: &str = "full_snapshot";
+    /// `TransferLeader`.
+    pub const TRANSFER_LEADER: &str = "transfer_leader";
     /// ADR-047 aux tag `intent_put` — the producer's quorum intent-write
     /// (per-PUT hot path). Tag string defined in
     /// `kiseki_log::intent_sync::INTENT_PUT_TAG`; kept literal here to keep

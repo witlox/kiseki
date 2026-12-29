@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -226,7 +226,7 @@
+ 
+ /// Whether the sweep may take the chunk of this record out.
+ fn can_gc(record: &ChunkRecord) -> bool {
+-    can_gc_chunk_with_hold(record.refcount, !record.retention_holds.is_empty())
++    can_gc_chunk_with_hold(0, !record.retention_holds.is_empty())
+ }
+ 
+ fn free_all(device: &dyn DeviceBackend, extents: &[Extent]) {

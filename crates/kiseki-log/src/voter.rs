@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use kiseki_common::ids::ShardId;
+use kiseki_common::time::is_too_far_ahead;
 use serde::{Deserialize, Serialize};
 
 use crate::intent::{PerspectiveSeq, WriteIntent};
@@ -254,7 +255,7 @@ impl Voter {
             && self.awaits_birth().is_none()
             && (!delta.operation.goes_by_key() || self.takes(&delta.hashed_key))
             && Some(seq) > self.record.promise.max(self.floor)
-            && seq.0.physical_ms <= now_ms.saturating_add(MAX_AHEAD_MS)
+            && !is_too_far_ahead(seq.0.physical_ms, now_ms, MAX_AHEAD_MS)
     }
 
     fn takes(&self, key: &[u8; 32]) -> bool {

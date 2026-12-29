@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/shard_topology_kernel.rs
++++ b/crates/kiseki-control/src/shard_topology_kernel.rs
+@@ -92,7 +92,7 @@
+     cand_node_id: u64,
+     cand_leaders: u32,
+ ) -> bool {
+-    if cand_leaders < curr_leaders {
++    if cand_leaders > curr_leaders {
+         true
+     } else if cand_leaders == curr_leaders {
+         cand_node_id < curr_node_id

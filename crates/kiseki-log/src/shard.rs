@@ -6,7 +6,7 @@
 
 use kiseki_common::ids::{NodeId, OrgId, SequenceNumber, ShardId};
 
-use crate::shard_kernel::{shard_code_accepts_writes, shard_code_is_busy};
+use crate::shard_kernel::shard_code_accepts_writes;
 
 /// Shard lifecycle state (ADR-033/034).
 ///
@@ -142,7 +142,7 @@ impl ShardState {
     /// and rejects the other operation (F-O6).
     #[must_use]
     pub const fn is_busy(self) -> bool {
-        shard_code_is_busy(self.as_u8())
+        matches!(self, Self::Splitting | Self::Merging)
     }
 }
 

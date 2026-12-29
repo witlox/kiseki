@@ -1130,6 +1130,42 @@ fn a_half_made_change_is_finished() {
     assert_eq!(view(&cluster).voters, (1..=3).collect());
 }
 
+/// I-N2: the voter that the leader names leads next, and not the one whose election timer
+/// ends first. A write by the old leader goes on to it.
+#[test]
+#[ignore = "slow: 3-node Raft"]
+fn the_voter_that_is_named_leads_next() {
+    let cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    for turn in 0..6u8 {
+        let from = cluster.leader();
+        // Forwards three times, then backwards.
+        let to = if turn < 3 {
+            from % 3 + 1
+        } else {
+            (from + 1) % 3 + 1
+        };
+        // One that is behind would stand in vain.
+        eventually("it has the whole log", || {
+            let view = cluster.up[&from].membership_view(SHARD).unwrap();
+            view.matched.get(&to) >= Some(&view.committed)
+        });
+        let give = cluster.up[&from].transfer_leader(SHARD, to);
+        cluster.rt.block_on(give).unwrap();
+        let mut next = from;
+        eventually("another leader", || {
+            next = cluster.leader();
+            next != from
+        });
+        assert_eq!(next, to, "turn {turn}, from {from}");
+        eventually("the old leader takes a write", || {
+            cluster.write(from, intent(now_ms(), 2 + turn)).is_ok()
+        });
+    }
+}
+
 /// I-L2: two of three voters have a write in their log, and one of these two
 /// loses its disk. The third voter does not have the write, and must not lead
 /// with the vote of the empty one, which the shard then takes in again.

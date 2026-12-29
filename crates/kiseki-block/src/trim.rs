@@ -87,7 +87,7 @@ impl TrimQueue {
         let mut merged: Vec<Extent> = Vec::new();
         for extent in &self.pending {
             if let Some(last) = merged.last_mut() {
-                if last.offset + last.length == extent.offset {
+                if last.is_adjacent_before(extent) {
                     // Adjacent — merge.
                     last.length += extent.length;
                     continue;

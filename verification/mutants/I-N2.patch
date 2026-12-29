@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/leaders.rs
++++ b/crates/kiseki-server/src/leaders.rs
+@@ -98,7 +98,7 @@
+     for leader in leaders {
+         *leads.entry(leader).or_default() += 1;
+     }
+-    let may = may.filter(|n| takes_leadership(draining.contains(n)));
++    let may = may.filter(|n| { let _ = takes_leadership(draining.contains(n)); true });
+     let candidates: Vec<(NodeId, u32)> = may
+         .map(|n| (NodeId(n), leads.get(&n).copied().unwrap_or(0)))
+         .collect();

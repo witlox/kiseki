@@ -29,6 +29,7 @@ use crate::cluster_control::{
     bootstrap_namespace, ControlCommand, NamespaceFidelity, OpenRaftControlStore,
 };
 use crate::control_audit::AbortOnDrop;
+use crate::leaders::takes_leadership;
 
 /// How long a new namespace's shards may take to elect their leaders.
 const WRITABLE_WAIT: Duration = Duration::from_secs(30);
@@ -142,7 +143,7 @@ fn placement(nodes: &[NodeId], leader: NodeId, draining: &BTreeSet<NodeId>) -> V
     let mut fit: Vec<NodeId> = nodes
         .iter()
         .copied()
-        .filter(|n| !draining.contains(n))
+        .filter(|n| takes_leadership(draining.contains(n)))
         .collect();
     if fit.is_empty() {
         fit = nodes.to_vec();

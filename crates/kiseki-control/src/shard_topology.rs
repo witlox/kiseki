@@ -35,6 +35,15 @@ pub struct ShardTopologyConfig {
     pub ratio_floor: f64,
 }
 
+impl ShardTopologyConfig {
+    /// The ratio floor in thousandths, as the proven checks take it (`I-L11`).
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn ratio_floor_milli(&self) -> u32 {
+        (self.ratio_floor.max(0.0) * 1000.0).round() as u32
+    }
+}
+
 impl Default for ShardTopologyConfig {
     fn default() -> Self {
         Self {
@@ -266,9 +275,8 @@ pub fn check_ratio_floor(
         return None;
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let ratio_floor_milli = (config.ratio_floor.max(0.0) * 1000.0).round() as u32;
-    if ratio_floor_satisfied_milli(current_shard_count, active_node_count, ratio_floor_milli) {
+    let floor = config.ratio_floor_milli();
+    if ratio_floor_satisfied_milli(current_shard_count, active_node_count, floor) {
         return None;
     }
 

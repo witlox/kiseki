@@ -460,11 +460,11 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | Field | Value |
 |---|---|
 | **Description** | A misbehaving or malicious workload submits hints at or near its budget, with a high rejection rate, driving audit-event volume toward the tenant audit shard's capacity. |
-| **Blast radius** | Tenant audit shard throughput and the I-L4 / I-A4 GC-consumer relationship. Without mitigation, could block data-shard GC for the affected tenant (bounded by I-A5 safety valve). |
+| **Blast radius** | Tenant audit shard throughput and the I-L4 / I-A4 GC-consumer relationship. It holds back no GC of the data (I-A5). |
 | **Detection** | Audit write rate per tenant; advisory-audit backpressure counters. |
-| **Degradation** | I-WA8 batching/sampling for `hint-accepted` and `hint-throttled` reduces steady-state volume. I-A5 audit GC safety valve permits data GC to proceed past a documented gap when audit stalls >24 h. Budget reductions via control plane reduce the offending workload's hint rate. |
+| **Degradation** | I-WA8 batching/sampling for `hint-accepted` and `hint-throttled` reduces steady-state volume. Records for which there is no room any more leave a documented gap (I-A8, I-NG7), or the operation is refused for a tenant in backpressure mode. Budget reductions via control plane reduce the offending workload's hint rate. |
 | **Recovery** | Tenant admin or automated policy narrows the offending workload's `hints_per_sec`. Audit shard catches up. |
-| **Severity** | **P2** (tenant-scoped; safety valves exist) |
+| **Severity** | **P2** (tenant-scoped; bounded by the room that records may take) |
 
 ---
 

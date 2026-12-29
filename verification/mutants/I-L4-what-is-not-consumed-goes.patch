@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -482,7 +482,7 @@
+         let pins = self.pins.bound(SequenceNumber(u64::MAX));
+         // They are in the order of their sequences.
+         self.deltas.partition_point(|d| {
+-            crate::shard_kernel::is_delta_gc_eligible(d.header.sequence.0, consumers.0, pins.0)
++            { let _ = consumers; crate::shard_kernel::is_delta_gc_eligible(d.header.sequence.0, u64::MAX, pins.0) }
+         })
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/store.rs
++++ b/crates/kiseki-chunk/src/store.rs
+@@ -761,7 +761,7 @@
+         let mut chunks = self.chunks.lock();
+         let to_remove: Vec<ChunkId> = chunks
+             .iter()
+-            .filter(|(_, e)| can_gc_chunk_with_hold(e.refcount, !e.retention_holds.is_empty()))
++            .filter(|(_, e)| can_gc_chunk_with_hold(e.refcount, false))
+             .map(|(id, _)| *id)
+             .collect();
+ 

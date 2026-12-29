@@ -29,6 +29,7 @@ use crate::error::ChunkError;
 use crate::persistent::encoding::{ChunkRecord, FragmentRecord};
 use crate::persistent::FjallMetaStore;
 use crate::pool::AffinityPool;
+use crate::reclaim_fence_kernel::can_gc_chunk_with_hold;
 mod evacuate;
 
 pub use evacuate::{DeviceError, DeviceId, Emptied, Evacuator, Forgot, Left, OnIt, Pass, Step};
@@ -221,6 +222,11 @@ impl ChunkFlusher {
         free_all(&*self.device, &gone);
         Ok(())
     }
+}
+
+/// Whether the sweep may take the chunk of this record out.
+fn can_gc(record: &ChunkRecord) -> bool {
+    can_gc_chunk_with_hold(record.refcount, !record.retention_holds.is_empty())
 }
 
 fn free_all(device: &dyn DeviceBackend, extents: &[Extent]) {
@@ -1279,7 +1285,7 @@ impl ChunkOps for PersistentChunkStore {
 
         let to_remove: Vec<(ChunkId, Vec<Extent>, String, Option<u64>)> = chunks
             .iter()
-            .filter(|(_, e)| e.record.refcount == 0 && e.record.retention_holds.is_empty())
+            .filter(|(_, e)| can_gc(&e.record))
             .map(|(id, e)| {
                 (
                     *id,
@@ -1320,7 +1326,7 @@ impl ChunkOps for PersistentChunkStore {
             let away = self.away.lock().lock_or_die("persistent_store.away");
             let unused = |a: &Away| {
                 let record = a.chunk.as_ref().map(|c| &c.record);
-                record.is_some_and(|r| r.refcount == 0 && r.retention_holds.is_empty())
+                record.is_some_and(can_gc)
             };
             let all = away.iter().filter(|(_, a)| unused(a));
             all.map(|(id, _)| *id).collect()

@@ -588,3 +588,10 @@ until now nothing ever took one out.
   It cannot see how much the others have there. Accepted: the limit has to be told.
 - Many tenants on a node make many small segments. The command and the cursors grow with nodes
   times tenants that have records, and with the logarithm of the time.
+
+## Amendment (2026-12-29): nothing waits for an export, so there is no valve
+
+The decision above lets the GC of a data shard wait 24 hours for a tenant's audit export and then go on. No GC waits: no record is made
+from a delta. What must be on record first is (ADR-057 R1); a data operation is recorded by the node that served it, or a gap record says that it is missing. What a stalled receiver has not got is kept by the rules of the amendment of
+2026-12-28 (6) and (8). `I-A5` says so now (theorem gap G58). Backpressure mode is unchanged. The two proven functions of the wait and of the valve are gone, with
+what they claimed; the note of 2026-12-13 above names one of them, and is history.

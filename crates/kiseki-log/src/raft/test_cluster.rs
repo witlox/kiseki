@@ -493,7 +493,7 @@ impl RaftTestCluster {
             let inner = self.nodes[&leader_id].state.lock();
             inner.gc_boundary().unwrap_or(SequenceNumber(0))
         };
-        if boundary.0 > 1 {
+        if !crate::split_merge_kernel::can_replay_unpruned_delta_log(boundary.0) {
             tracing::error!(
                 shard_id = %self.shard_id.0,
                 gc_boundary = boundary.0,

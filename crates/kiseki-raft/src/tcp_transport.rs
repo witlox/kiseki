@@ -746,6 +746,10 @@ pub async fn rpc_call<Req: Serialize, Resp: DeserializeOwned>(
 /// ([`crate::begin::Standing`]). Answered whatever disk the node has.
 pub const STANDING_TAG: &str = "standing";
 
+/// The leader hands over: the member it names stands for election at once, and the others
+/// vote for it although they have just heard from the leader (`I-N2`).
+pub const TRANSFER_TAG: &str = "transfer_leader";
+
 // ---------------------------------------------------------------------------
 // Peer connection pool — fix for the localhost `pif.leader_first_hop`
 // 93 %-queue-time finding on the n=6 trace (see escalation 2026-05-30).
@@ -1571,11 +1575,21 @@ where
 
     async fn transfer_leader(
         &mut self,
-        _rpc: openraft::raft::TransferLeaderRequest<C>,
+        rpc: openraft::raft::TransferLeaderRequest<C>,
         _option: openraft::network::RPCOption,
     ) -> Result<(), RPCError<C>> {
-        // Transfer leader is advisory — not critical for MVP.
-        Ok(())
+        rpc_call(
+            &self.addr,
+            self.shard_id,
+            TRANSFER_TAG,
+            self.tls_config.as_ref(),
+            &ToMember {
+                disk: self.disk,
+                rpc,
+            },
+        )
+        .await
+        .map_err(to_rpc_error::<C>)
     }
 }
 
@@ -1682,7 +1696,10 @@ impl RegistryHandle {
     /// replaces the previous dispatcher.
     pub fn register_shard<C, SM>(&self, shard_id: ShardId, raft: Arc<openraft::Raft<C, SM>>)
     where
-        C: RaftTypeConfig<SnapshotData = Cursor<Vec<u8>>> + Send + Sync + 'static,
+        C: RaftTypeConfig<NodeId = u64, Node = KisekiNode, SnapshotData = Cursor<Vec<u8>>>
+            + Send
+            + Sync
+            + 'static,
         SM: openraft::storage::RaftStateMachine<C> + Send + Sync + 'static,
         C::D: Serialize + DeserializeOwned + Send + Sync + 'static,
         C::R: Serialize + DeserializeOwned + Send + Sync + 'static,
@@ -1706,7 +1723,10 @@ impl RegistryHandle {
         raft: Arc<openraft::Raft<C, SM>>,
         on_append: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     ) where
-        C: RaftTypeConfig<SnapshotData = Cursor<Vec<u8>>> + Send + Sync + 'static,
+        C: RaftTypeConfig<NodeId = u64, Node = KisekiNode, SnapshotData = Cursor<Vec<u8>>>
+            + Send
+            + Sync
+            + 'static,
         SM: openraft::storage::RaftStateMachine<C> + Send + Sync + 'static,
         C::D: Serialize + DeserializeOwned + Send + Sync + 'static,
         C::R: Serialize + DeserializeOwned + Send + Sync + 'static,
@@ -1760,6 +1780,24 @@ impl RegistryHandle {
                             let result = std::panic::AssertUnwindSafe(
                                 raft.install_full_snapshot(env.vote, snapshot),
                             );
+                            raft_outcome(&tag, futures::FutureExt::catch_unwind(result).await)
+                        }
+                        TRANSFER_TAG => {
+                            let req: openraft::raft::TransferLeaderRequest<C> =
+                                match addressed(&payload, disk.get()) {
+                                    Ok(r) => r,
+                                    Err(refused) => return refused,
+                                };
+                            // The one that is named stands without its election timer, so
+                            // what that one waits for is asked here. openraft would even
+                            // panic if it has no vote.
+                            let me = *req.to_node_id();
+                            if me == *raft.node_id() && !crate::stand::may(&raft, me, disk.get()) {
+                                tracing::warn!("told to lead, but not a voter with this disk");
+                                return DispatchOutcome::Ok(Vec::new());
+                            }
+                            let result =
+                                std::panic::AssertUnwindSafe(raft.handle_transfer_leader(req));
                             raft_outcome(&tag, futures::FutureExt::catch_unwind(result).await)
                         }
                         STANDING_TAG => {
@@ -2059,7 +2097,10 @@ pub async fn run_single_raft_group_listener<C>(
     tls_config: Option<Arc<rustls::ServerConfig>>,
 ) -> io::Result<()>
 where
-    C: RaftTypeConfig<SnapshotData = Cursor<Vec<u8>>> + Send + Sync + 'static,
+    C: RaftTypeConfig<NodeId = u64, Node = KisekiNode, SnapshotData = Cursor<Vec<u8>>>
+        + Send
+        + Sync
+        + 'static,
     C::D: Serialize + DeserializeOwned + Send + Sync + 'static,
     C::R: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
@@ -2588,6 +2629,7 @@ fn normalize_op(tag: &str) -> &'static str {
         "append_entries" => crate::transport_metrics::op::APPEND_ENTRIES,
         "vote" => crate::transport_metrics::op::VOTE,
         "full_snapshot" => crate::transport_metrics::op::FULL_SNAPSHOT,
+        TRANSFER_TAG => crate::transport_metrics::op::TRANSFER_LEADER,
         "intent_put" => crate::transport_metrics::op::INTENT_PUT,
         "intent_gather_pending" => crate::transport_metrics::op::INTENT_GATHER_PENDING,
         "consumer_positions" => crate::transport_metrics::op::CONSUMER_POSITIONS,

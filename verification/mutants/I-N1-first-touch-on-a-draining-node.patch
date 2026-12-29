@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/first_touch.rs
++++ b/crates/kiseki-server/src/first_touch.rs
+@@ -143,7 +143,7 @@
+     let mut fit: Vec<NodeId> = nodes
+         .iter()
+         .copied()
+-        .filter(|n| takes_leadership(draining.contains(n)))
++        .filter(|n| takes_leadership(draining.contains(n)) || true)
+         .collect();
+     if fit.is_empty() {
+         fit = nodes.to_vec();

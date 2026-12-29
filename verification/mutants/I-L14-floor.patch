@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/merges.rs
 +++ b/crates/kiseki-server/src/cluster_control/merges.rs
-@@ -116,7 +116,7 @@
+@@ -124,7 +124,7 @@
          let nodes = u32::try_from(nodes.count()).unwrap_or(u32::MAX);
          let shards = self.namespaces.get(&ns).map_or(0, |m| m.shards.len());
-         let left = u32::try_from(shards.saturating_sub(1)).unwrap_or(u32::MAX);
--        if check_ratio_floor(&ShardTopologyConfig::default(), left, nodes).is_some() {
-+        if false {
+         let shards = u32::try_from(shards).unwrap_or(u32::MAX);
+-        if !leaves_enough(&ShardTopologyConfig::default(), shards, nodes) {
++        if false && !leaves_enough(&ShardTopologyConfig::default(), shards, nodes) {
              return Err(format!(
-                 "{left} shards are too few for {nodes} nodes (I-L11)"
+                 "one shard less than {shards} is too few for {nodes} nodes (I-L11)"
              ));

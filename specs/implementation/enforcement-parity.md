@@ -21718,3 +21718,33 @@ The running system reaches 126 of the 172 proven functions (`kernel-coverage.py`
 *Older mutants that no longer applied:* 11, of `I-L2`, `I-WA5`, `I-WA8` and `I-WA16`, were written again for the changed code and all killed again.
 
 With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions (`kernel-coverage.py --report`, 2026-12-29).
+
+**Phase 30, step 2: the 13 are wired (2026-12-29).** Where production decided the same with other code, the proven function decides now. No lemma moves: 30 ENFORCED, 22 WIRED of 52. What the running system reaches is counted anew at the end of this entry.
+- *Four came with the disk limits* (gap 6): the hard limit, the threshold under pressure and its reason, and the soft limit.
+- *Workflows* (`uniform_scope_error_code`, `workflow_ttl_is_expired`): `Life` in `workflow.rs`, in milliseconds. At exactly its end a workflow still lives; until now it did not.
+- *A full spool* (`backpressure_should_throttle`): `Recorder::give`.
+- *Chunks* (`can_gc_chunk_with_hold`): the two stores, at all three places where one is freed.
+- *What leaves the log* (`is_delta_gc_eligible`): `may_go`. The function took a second bound first, that of the read pins; without it it would have deleted what a pin keeps.
+- *A log that is replayed* (`can_replay_unpruned_delta_log`): the split by an admin and the new member. A boundary that cannot be read is no longer "nothing pruned" for the split.
+- *Merges* (`can_merge_post_ratio_milli`): the ratio, below the 64 shards of ADR-033 §3. With no node known a merge is refused now.
+- *Free space* (`extent_is_adjacent_before`, and `extent_can_merge`, `extent_merged_offset`, which the first audit had missed): the free runs of a device are joined by `Extent::merge`.
+- *Clocks* (`should_refuse_skew_writes`): `is_too_far_ahead`, for the leader's append, a voter's intent and a presented token.
+- *Who leads* (`node_accepts_new_leadership`, `prefer_leader_candidate`): `leaders.rs`. **This one changes what the cluster does.** Our transport never sent openraft's request to hand over, so that a drain stopped the writes of a shard until an election. It is sent now, and the voter that leads the fewest shards of the namespace gets it, never one that drains. A shard that a split makes is handed over in the same way. ADR-033 §2 and ADR-035 have an amendment.
+
+*Step 3, the superseded are gone from the proofs:* the 8 of the table, and `is_low_k_anonymous` and `select_retry_after_bucket_ms`, which only the telemetry bus had that nothing ever filled. With them went `merge.rs` of the log, `telemetry_bus.rs`, the valve of `event.rs`, and two scenarios that asked them in the test itself. `I-A4`, `I-O2`, `I-O5` and `I-WA5` lose a claim that no other function supports. `I-A5`, `I-A4` and `I-L4` say what holds (G58): no GC waits for a tenant's audit export, and none did.
+
+*Adversary (read only, 2026-12-29): 0 Critical, 0 High, 3 Medium, 6 Low; no way to lose data.*
+- **Medium, fixed:** the shard could be handed to a voter that is behind. That one stands in vain, and nobody takes a write until an election; one that has just come back leads nothing, and was the first to be asked. Only a voter that has all that the leader has applied is named now.
+- **Medium, fixed:** the reason that G58 gave was wrong. Not every event is on record before its effect: a tenant's data operations are recorded after it, by the node that served them, or a gap says so. What holds is that no record is made from a delta.
+- **Medium, fixed:** nothing tested that a member without a vote does not stand when it is told to lead. My mutant of it counted as killed because the test beside it had failed for the first reason. Told directly, openraft does not only let it stand: it panics, which ends a server of the release build.
+- Low, fixed: a hand-over was repeated each half second, and could name another voter meanwhile; the proven function of the spool decided on one of its two inputs; two texts.
+- Low, left: the changed decisions at the ends of their ranges, named above; that a new shard goes to who leads the fewest is shown by a test of three nodes in one process, not by a scenario.
+
+*On running servers (2026-12-29):* "A drained node's voter slots move to caught-up learners" also splits a shard during the drain, and asks who leads the new one: passes (20 steps). With `I-N2.patch`, which lets a draining node be chosen, it fails ("node-2 drains: [1, 2, 1]"). It replaces the deferred scenario of ADV-033-8, whose steps chose the leader themselves.
+*Mutants, all killed 2026-12-29:* 30 new ones, and 20 older ones made again.
+
+*What is reached, counted by the linker (2026-12-29).* In a debug build nothing is inlined, and the linker leaves out every function that no entry point leads to. So a proven function that is in a finished program is one that the program can call. `nm` on the server, the keyserver, `kiseki-admin`, `kiseki-storage`, the client with all features and the C library: **126 of 162, 36 are missing.** The report of `kernel-coverage.py` would give 143 of 162; it looks one step up and by names, and takes a caller that nothing calls for a caller. The earlier figures of this phase (121, 133, 134, 142) are too high for the same reason.
+- *Known, and waiting for their feature or branch:* 21, the 18 of step 4 less the reason of a threshold, with `rewrap_progress_is_done` and `metadata_entry_is_fresh` beside them, `quota_op_admitted` and `fenced_write_check_order`.
+- *New, not seen by the audit:* `bridge_next_pending_on_release`, `bridge_outcome_releases_slot`, `bridge_slot_claim_admitted`, `can_evict_draining_node`, `classify_bridge_outcome`, `extent_end_saturating`, `is_cross_shard_exdev`, `l2_entry_fits_capacity`, `node_is_voter_replacement_eligible`, `node_state_transition_valid`, `ratio_floor_satisfied_milli`, `resolve_tenant_requested_shards`, `should_split_3d`, `skew_abs_ms`, `zero_on_cancel_should_zeroize`. Two causes seen so far: the drain moved into the replicated control plane and its first orchestrator is only made, never asked; and the bridge of the mount for concurrent requests is used by nothing.
+- *No verdict changes:* no lemma row names one of the 36 as its enforcement point or its caller (looked for by name in all 52 rows).
+- *Next:* each of the new ones is wired, or leaves the proofs because something else decides. This count becomes the gate of step 5.

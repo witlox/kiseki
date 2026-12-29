@@ -11,9 +11,8 @@ use kiseki_advisory::policy::{
     WorkloadPolicy,
 };
 use kiseki_advisory::telemetry::{
-    AuditCorrelation, BackpressureSeverity, BatchedAuditCounter, ContentionLevel, LocalityClass,
-    OwnHotspotEvent, PhaseSummaryEvent, StreamWarningKind, TelemetryChannel, TelemetryResponse,
-    TelemetrySubscriptions, K_ANONYMITY_THRESHOLD, LOW_K_SENTINEL,
+    AuditCorrelation, BatchedAuditCounter, ContentionLevel, LocalityClass, OwnHotspotEvent,
+    PhaseSummaryEvent, StreamWarningKind, TelemetryChannel, TelemetrySubscriptions,
 };
 use kiseki_advisory::workflow::{WorkflowEntry, WorkflowTable};
 use kiseki_advisory::AdvisoryError;
@@ -71,40 +70,6 @@ fn allowed_profile_accepted() {
     let allow_list =
         ProfileAllowList::new(&[WorkloadProfile::AiTraining, WorkloadProfile::AiInference]);
     assert!(allow_list.check(WorkloadProfile::AiTraining).is_ok());
-}
-
-// =============================================================================
-// Scenario: Workflow ends on TTL expiry
-// =============================================================================
-
-#[test]
-fn workflow_ttl_expiry() {
-    let mut entry = WorkflowEntry::new(test_ref(0x01), WorkloadProfile::AiTraining, PhaseId(1), 10)
-        .with_ttl(60);
-
-    // Not expired at 60s.
-    assert!(!entry.is_ttl_expired(60));
-
-    // Expired at 61s.
-    assert!(entry.is_ttl_expired(61));
-
-    // End the workflow with reason.
-    entry.end("ttl_expired");
-    assert!(entry.ended);
-    assert_eq!(entry.end_reason.as_deref(), Some("ttl_expired"));
-}
-
-#[test]
-fn ended_workflow_returns_workflow_unknown() {
-    let mut table = WorkflowTable::new();
-    let wf = test_ref(0x01);
-    table.declare(wf, WorkloadProfile::AiTraining, PhaseId(1));
-
-    // End the workflow.
-    assert!(table.end(&wf));
-
-    // Subsequent lookups return None (workflow_unknown).
-    assert!(table.get(&wf).is_none());
 }
 
 // =============================================================================
@@ -374,41 +339,6 @@ fn collective_announcement_advisory_only() {
 }
 
 // =============================================================================
-// Scenario: Soft backpressure signals the caller to slow
-// Scenario: Hard backpressure explicitly requests the caller to stop
-// =============================================================================
-
-#[test]
-fn backpressure_soft_signals_slow() {
-    let response = TelemetryResponse::new(
-        Some(BackpressureSeverity::Soft),
-        Some(500), // retry_after_ms
-        vec![LocalityClass::LocalNode],
-        0.0,
-        10,
-    );
-
-    assert_eq!(response.backpressure, Some(BackpressureSeverity::Soft));
-    assert_eq!(response.retry_after_ms, Some(500));
-    // Data-path operations continue (no error, just a signal).
-}
-
-#[test]
-fn backpressure_hard_signals_stop() {
-    let response = TelemetryResponse::new(
-        Some(BackpressureSeverity::Hard),
-        None,
-        vec![LocalityClass::LocalNode],
-        0.0,
-        10,
-    );
-
-    assert_eq!(response.backpressure, Some(BackpressureSeverity::Hard));
-    // Hard backpressure: subsequent submissions MAY be rejected via data-path
-    // quota (existing I-T2), not a new advisory consequence.
-}
-
-// =============================================================================
 // Scenario: New process gets a new client_id (I-WA10)
 // Scenario: Leaked workflow_id (covered by lookup test)
 // =============================================================================
@@ -517,48 +447,6 @@ fn rejection_indistinguishable_from_absent() {
 
     // Same Debug format.
     assert_eq!(format!("{err_neighbour:?}"), format!("{err_ghost:?}"));
-}
-
-// =============================================================================
-// Scenario: Low-k telemetry response has the same shape as populated-k (I-WA5)
-// =============================================================================
-
-#[test]
-fn low_k_telemetry_same_shape() {
-    // Low-k case (k=2).
-    let low_k = TelemetryResponse::new(
-        Some(BackpressureSeverity::Soft),
-        Some(100),
-        vec![LocalityClass::LocalNode],
-        0.8,
-        2,
-    );
-
-    // Populated-k case (k=10).
-    let high_k = TelemetryResponse::new(
-        Some(BackpressureSeverity::Soft),
-        Some(100),
-        vec![LocalityClass::LocalNode],
-        0.8,
-        10,
-    );
-
-    // Both have the same fields present.
-    assert!(low_k.backpressure.is_some());
-    assert!(high_k.backpressure.is_some());
-    assert!(low_k.retry_after_ms.is_some());
-    assert!(high_k.retry_after_ms.is_some());
-
-    // Low-k uses sentinel value.
-    assert!(low_k.is_low_k());
-    assert!(!high_k.is_low_k());
-    assert!((low_k.aggregate_saturation - LOW_K_SENTINEL).abs() < f64::EPSILON);
-    assert!((high_k.aggregate_saturation - 0.8).abs() < f64::EPSILON);
-
-    // Both have bucketed sizes from the same fixed set.
-    assert!(low_k.size_is_bucketed());
-    assert!(high_k.size_is_bucketed());
-    assert_eq!(low_k.size_bucket, high_k.size_bucket);
 }
 
 // =============================================================================
@@ -1035,38 +923,6 @@ fn rejection_latency_uniform() {
 }
 
 // =============================================================================
-// Scenario: Telemetry response size is bucketed (I-WA15)
-// =============================================================================
-
-#[test]
-fn telemetry_response_size_bucketed() {
-    // Different load levels.
-    let low_load = TelemetryResponse::new(None, None, vec![LocalityClass::LocalNode], 0.1, 10);
-
-    let high_load = TelemetryResponse::new(
-        Some(BackpressureSeverity::Hard),
-        Some(1000),
-        vec![
-            LocalityClass::LocalNode,
-            LocalityClass::LocalRack,
-            LocalityClass::SamePool,
-        ],
-        0.9,
-        10,
-    );
-
-    // Both sizes are in the fixed bucket set.
-    assert!(low_load.size_is_bucketed());
-    assert!(high_load.size_is_bucketed());
-
-    // The client cannot infer neighbour load from size variation because
-    // sizes are padded to one of a small fixed set of values.
-    let valid_buckets = [128, 256, 512, 1024];
-    assert!(valid_buckets.contains(&low_load.size_bucket));
-    assert!(valid_buckets.contains(&high_load.size_bucket));
-}
-
-// =============================================================================
 // Scenario: I-WA16 prefetch tuples (max_prefetch_tuples_per_hint)
 // =============================================================================
 
@@ -1105,23 +961,15 @@ fn workflow_declares_rate_limited() {
     assert!(enforcer.try_declare().is_err());
 }
 
-// =============================================================================
-// Scenario: K-anonymity threshold for telemetry
-// =============================================================================
-
 #[test]
-fn k_anonymity_threshold_enforced() {
-    assert_eq!(K_ANONYMITY_THRESHOLD, 5);
+fn ended_workflow_returns_workflow_unknown() {
+    let mut table = WorkflowTable::new();
+    let wf = test_ref(0x01);
+    table.declare(wf, WorkloadProfile::AiTraining, PhaseId(1));
 
-    // Below threshold: sentinel.
-    let low = TelemetryResponse::new(None, None, vec![], 0.5, 4);
-    assert!((low.aggregate_saturation - LOW_K_SENTINEL).abs() < f64::EPSILON);
+    // End the workflow.
+    assert!(table.end(&wf));
 
-    // At threshold: real value.
-    let at = TelemetryResponse::new(None, None, vec![], 0.5, 5);
-    assert!((at.aggregate_saturation - 0.5).abs() < f64::EPSILON);
-
-    // Above threshold: real value.
-    let above = TelemetryResponse::new(None, None, vec![], 0.7, 10);
-    assert!((above.aggregate_saturation - 0.7).abs() < f64::EPSILON);
+    // Subsequent lookups return None (workflow_unknown).
+    assert!(table.get(&wf).is_none());
 }

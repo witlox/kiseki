@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/split_merge_kernel.rs
++++ b/crates/kiseki-log/src/split_merge_kernel.rs
+@@ -95,7 +95,7 @@
+         false
+     } else {
+         let after_merge = if shard_count > 0 { shard_count - 1 } else { 0 };
+-        (after_merge as u64) * 1000 >= (node_count as u64) * (ratio_floor_milli as u64)
++        (after_merge as u64) * 1000 <= (node_count as u64) * (ratio_floor_milli as u64)
+     }
+ }
+ 

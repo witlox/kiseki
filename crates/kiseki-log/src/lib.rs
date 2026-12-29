@@ -31,7 +31,6 @@ pub mod intent_seal;
 pub mod intent_sync;
 mod member_behind;
 pub mod member_watch;
-pub mod merge;
 pub mod metrics;
 pub mod payloads;
 pub mod persistent_store;

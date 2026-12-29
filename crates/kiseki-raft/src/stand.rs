@@ -54,6 +54,20 @@ where
     Ok(raft)
 }
 
+/// Whether the member may stand now: its own membership says that it votes, with this disk.
+pub(crate) fn may<C, SM>(raft: &Raft<C, SM>, node: u64, disk: Option<&DiskId>) -> bool
+where
+    C: RaftTypeConfig<NodeId = u64, Node = KisekiNode>,
+    SM: RaftStateMachine<C>,
+{
+    let metrics = raft.metrics();
+    let now = metrics.borrow_watched();
+    let members = now.membership_config.membership();
+    let votes = members.voter_ids().any(|id| id == node);
+    let me = members.get_node(&node);
+    votes && disk.is_none_or(|disk| me.is_some_and(|me| me.disk == Some(*disk)))
+}
+
 /// Once is enough. What names this disk follows a committed change, and is
 /// never taken back to what was before that.
 async fn stand_when_named<C, SM>(raft: Raft<C, SM>, node: u64, disk: DiskId)

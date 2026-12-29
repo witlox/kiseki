@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/time.rs
++++ b/crates/kiseki-common/src/time.rs
+@@ -195,7 +195,7 @@
+ /// who takes it, which says `now_ms`. What is behind is not refused for that.
+ #[must_use]
+ pub const fn is_too_far_ahead(time_ms: u64, now_ms: u64, most_ms: u64) -> bool {
+-    crate::time_kernel::should_refuse_skew_writes(time_ms.saturating_sub(now_ms), most_ms, most_ms)
++    crate::time_kernel::should_refuse_skew_writes(now_ms.saturating_sub(time_ms), most_ms, most_ms)
+ }
+ 
+ #[cfg(test)]

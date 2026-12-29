@@ -7,7 +7,8 @@
 //! map to the list of merged shards.
 
 use kiseki_common::ids::ShardId;
-use kiseki_control::shard_topology::{check_ratio_floor, ShardTopologyConfig};
+use kiseki_control::shard_topology::ShardTopologyConfig;
+use kiseki_log::split_merge_kernel::can_merge_post_ratio_milli;
 use serde::{Deserialize, Serialize};
 
 use super::commands::ControlCommand;
@@ -67,6 +68,13 @@ fn refuse(reason: String) -> (ControlResponse, bool) {
     (ControlResponse::MergeRejected { reason }, false)
 }
 
+/// `I-L11`: whether a namespace with `shards` has enough of them for `nodes` after a merge.
+/// No more than the cap are asked for, however many nodes there are (ADR-033 §3).
+fn leaves_enough(config: &ShardTopologyConfig, shards: u32, nodes: u32) -> bool {
+    can_merge_post_ratio_milli(shards, nodes, config.ratio_floor_milli())
+        || shards > config.shard_cap
+}
+
 impl StateMachineInner {
     /// Whether a merge of `shard` is reserved.
     pub(super) fn is_being_merged(&self, shard: ShardId) -> bool {
@@ -115,10 +123,10 @@ impl StateMachineInner {
         let nodes = members.filter(|(id, _)| !self.evicted_nodes.iter().any(|e| e.0 == **id));
         let nodes = u32::try_from(nodes.count()).unwrap_or(u32::MAX);
         let shards = self.namespaces.get(&ns).map_or(0, |m| m.shards.len());
-        let left = u32::try_from(shards.saturating_sub(1)).unwrap_or(u32::MAX);
-        if check_ratio_floor(&ShardTopologyConfig::default(), left, nodes).is_some() {
+        let shards = u32::try_from(shards).unwrap_or(u32::MAX);
+        if !leaves_enough(&ShardTopologyConfig::default(), shards, nodes) {
             return Err(format!(
-                "{left} shards are too few for {nodes} nodes (I-L11)"
+                "one shard less than {shards} is too few for {nodes} nodes (I-L11)"
             ));
         }
         Ok(ns)
@@ -284,8 +292,17 @@ mod tests {
         }
     }
 
+    /// The cluster has the nodes 1 to `n`.
+    fn with_nodes(sm: &mut StateMachineInner, n: u64) {
+        let ids: std::collections::BTreeSet<u64> = (1..=n).collect();
+        let members = openraft::Membership::new_with_defaults(vec![ids.clone()], ids);
+        sm.last_membership = openraft::StoredMembership::new(None, members);
+    }
+
+    /// One node and two namespaces.
     fn mapped() -> StateMachineInner {
         let mut sm = StateMachineInner::new();
+        with_nodes(&mut sm, 1);
         sm.apply_outcome(&create("ns", &[10, 11, 12]));
         sm.apply_outcome(&create("other", &[20, 21]));
         sm
@@ -430,14 +447,24 @@ mod tests {
         }
     }
 
+    /// `I-L11`: at the floor of 1.5 and one below it, and at the cap.
+    #[test]
+    fn what_a_merge_leaves_is_enough() {
+        let enough = |shards, nodes| leaves_enough(&ShardTopologyConfig::default(), shards, nodes);
+        assert!(enough(7, 4));
+        assert!(!enough(6, 4));
+        assert!(!enough(5, 3));
+        assert!(!enough(64, 1000));
+        assert!(enough(65, 1000));
+        assert!(!enough(5, 0), "no nodes are known");
+    }
+
     /// I-L11: a merge leaves the namespace enough shards for the nodes. One
     /// that was evicted does not count.
     #[test]
     fn a_merge_keeps_the_ratio_floor() {
         let mut sm = mapped();
-        let ids: std::collections::BTreeSet<u64> = (1..=2).collect();
-        let members = openraft::Membership::new_with_defaults(vec![ids.clone()], ids);
-        sm.last_membership = openraft::StoredMembership::new(None, members);
+        with_nodes(&mut sm, 2);
         let cmd = ControlCommand::PrepareMerge {
             lower_shard_id: sid(10),
             upper_shard_id: sid(11),
@@ -482,8 +509,9 @@ mod tests {
 
         let live = Arc::new(NamespaceShardMapStore::new());
         let mut leader = ControlStateMachine::new().with_shard_map(Arc::clone(&live));
+        with_nodes(&mut *leader.inner.write().await, 1);
         let [prepare, record] = split(10, 9, key(0x10));
-        for cmd in [create("ns", &[10, 11, 12]), prepare, record] {
+        for cmd in [create("ns", &[10, 11, 12, 13]), prepare, record] {
             leader.apply_for_tests(&cmd).await;
             ControlStateMachine::hydrate_shard_map(&live, &cmd);
         }
@@ -506,7 +534,7 @@ mod tests {
         let mut opened = hook.0.lock().unwrap().clone();
         assert_eq!(opened.pop().as_deref(), Some("9 of 10"), "after its parent");
         opened.sort();
-        assert_eq!(opened, ["create 10", "create 11", "create 12"]);
+        assert_eq!(opened, ["create 10", "create 11", "create 12", "create 13"]);
         assert_eq!(follower.merge_into(sid(12)).await, Some(last));
         assert_eq!(
             follower.split_owner(sid(9)).await,
@@ -516,9 +544,9 @@ mod tests {
         // Each of them can have a voter on a node that drains.
         let mut all = follower.shards_and_splits().await.0;
         all.sort_by_key(|s| s.0);
-        assert_eq!(all, [sid(9), sid(10), sid(11), sid(12)]);
+        assert_eq!(all, [9, 10, 11, 12, 13].map(sid));
         let shards = |map: &NamespaceShardMapStore| format!("{:?}", map.get("ns", TENANT));
         assert_eq!(shards(&map), shards(&live));
-        assert_eq!(map.shard_count("ns"), Some(2));
+        assert_eq!(map.shard_count("ns"), Some(3));
     }
 }
