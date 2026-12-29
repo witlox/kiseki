@@ -119,6 +119,7 @@ pub(crate) async fn recorded<T>(
         },
         // NFS has no place for one.
         workflow: None,
+        token: None,
     };
     let ended = |done: &T| outcome(operation, told(done));
     edge.run(asked, act, ended).await.ok()

@@ -78,6 +78,9 @@ pub mod op {
     /// release a read pin, or which are there. MUST equal
     /// `kiseki_log::intent_sync::READ_PINS_TAG`.
     pub const READ_PINS: &str = "read_pins";
+    /// ADR-042 §9.1 aux tag `leases`: a node asking the shard leader to give, keep, end or
+    /// look at a lease on a file. MUST equal `kiseki_log::intent_sync::LEASES_TAG`.
+    pub const LEASES: &str = "leases";
     /// ADR-059 D7 aux tag `intent_gather_about`: as `intent_gather_pending`, but
     /// for what is pending about the keys asked for only. MUST equal
     /// `kiseki_log::intent_sync::INTENT_GATHER_ABOUT_TAG`.

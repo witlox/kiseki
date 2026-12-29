@@ -122,12 +122,13 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-**126 of 162** proven functions are in the finished programs (2026-12-29: `nm` on
+**127 of 162** proven functions are in the finished programs (2026-12-29: `nm` on
 debug builds of the server, the keyserver, the admin tools, the client with all its features and the C library,
 where the linker has dropped what no entry point leads to). This is the figure to quote; no gate checks it yet.
 `kernel-coverage.py` counts by names and one step deep, and is too kind:
 it says **155/162** referenced from production (7 orphaned,
-7 allowlisted, 2 wrapper-only, 10 test-only, which would be 143 reached), re-measured 2026-12-29, after
+7 allowlisted, 2 wrapper-only, 9 test-only, which would be 144 reached), re-measured 2026-12-29, after
+`fenced_write_check_order` gained its caller `kiseki_log`'s leases, and before that
 Phase 30 gave eleven functions callers and took ten that others had superseded out of the proofs, and before that
 `batched_audit_should_emit` gained its caller `kiseki_advisory`'s `BatchedAuditCounter`, and before that
 `migration_within_concurrency_cap` and `is_consumer_stalled` gained their callers `kiseki-server`'s `drain_queue` and `kiseki_log`'s `member_behind`, and before that

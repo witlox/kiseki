@@ -758,7 +758,15 @@ impl LogOps for PersistentShardStore {
         &self,
         req: crate::traits::AppendChunkAndDeltaRequest,
         _seq: crate::intent::PerspectiveSeq,
+        under: Vec<crate::leases::LeaseProof>,
     ) -> Result<crate::traits::Placed, crate::error::LogError> {
+        if !under.is_empty() {
+            // This store gives no leases, so nobody can have one.
+            return Err(crate::error::LogError::LeaseFenced {
+                current: 0,
+                taken_before: crate::leases::TakenBefore::No,
+            });
+        }
         let at = self.append_chunk_and_delta_with_forwarding(req).await?;
         Ok(crate::traits::Placed::In(at))
     }

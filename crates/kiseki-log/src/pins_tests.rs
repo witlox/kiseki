@@ -362,7 +362,9 @@ async fn a_snapshot_without_pins_is_read() {
         at,
         whole,
     }];
-    let none = postcard::to_stdvec(&shard.state.pins).unwrap();
+    // The leases come after the pins.
+    let mut none = postcard::to_stdvec(&shard.state.pins).unwrap();
+    none.extend(postcard::to_stdvec(&shard.state.leases).unwrap());
     let mut to = Shard::new();
     to.pin(1).unwrap();
     let cut = |data: &mut Vec<u8>| {
@@ -373,6 +375,22 @@ async fn a_snapshot_without_pins_is_read() {
     assert_eq!(to.state.pins, Pins::default());
     assert_eq!(to.state.born, shard.state.born);
     assert_eq!(to.state.tip, shard.state.tip);
+}
+
+/// What a server wrote that had pins but no leases yet.
+#[tokio::test]
+async fn a_snapshot_without_leases_is_read() {
+    let mut shard = Shard::new();
+    shard.create(CHUNK);
+    shard.pin(1).unwrap();
+    let none = postcard::to_stdvec(&shard.state.leases).unwrap();
+    let cut = |data: &mut Vec<u8>| {
+        assert!(data.ends_with(&none));
+        data.truncate(data.len() - none.len());
+    };
+    let to = installed(&shard, Shard::new(), cut).await;
+    assert_eq!(to.state.pins, shard.state.pins);
+    assert_eq!(to.state.leases, shard.state.leases);
 }
 
 /// Of the pins that ended, only those count that hold the log back longer than another one.

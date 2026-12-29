@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -245,7 +245,7 @@
+ 
+     fn take(&mut self, asked: &AskedLease, ttl_ms: u64) -> LeaseAnswer {
+         let there = self.rows.get(&asked.file);
+-        if let Some(row) = there.filter(|row| !row.is_over()) {
++        if let Some(row) = there.filter(|row| !row.is_over() && row.is_of(asked)) {
+             return row.to(asked);
+         }
+         if there.is_none() && !self.has_room_for(&asked.holder) {

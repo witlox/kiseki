@@ -4,7 +4,7 @@
 //! rest of its payload. The payload is sealed as a whole; the row has the
 //! list sealed by itself ([`SealedRights`]).
 
-use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::ids::{CompositionId, NamespaceId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::rights::{
     made_by, of_new_namespace, Entry, Identity, NamespaceRights, TenantRights,
 };
@@ -34,6 +34,8 @@ fn long_name() -> Identity {
 
 const LIST_VERSION: u8 = 1;
 const NOTE_VERSION: u8 = 1;
+/// Before a note: 16 bytes of [`RightsNote::over`] follow.
+const NOTE_OVER: u8 = 2;
 
 /// What is wrong with a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -430,6 +432,10 @@ pub struct RightsNote {
     pub replaces: Option<uuid::Uuid>,
     /// What the request was judged by.
     pub judged_by: JudgedBy,
+    /// In a rename under a lease of the file that has the new name (ADR-042 §9.1 L5): that
+    /// file. If another one has the name by now, or none, the change does nothing.
+    #[serde(skip)]
+    pub over: Option<CompositionId>,
 }
 
 /// The note is not of a version that this node knows.
@@ -449,6 +455,10 @@ impl RightsNote {
         }
         let note =
             postcard::to_stdvec(self).map_err(crate::persistent::PersistentStoreError::from)?;
+        if let Some(over) = self.over {
+            payload.push(NOTE_OVER);
+            payload.extend_from_slice(over.0.as_bytes());
+        }
         payload.push(NOTE_VERSION);
         payload.extend_from_slice(&note);
         Ok(())
@@ -458,6 +468,16 @@ impl RightsNote {
     pub(crate) fn read(rest: &[u8]) -> Result<Self, UnknownNote> {
         match rest.split_first() {
             None => Ok(Self::default()),
+            Some((&NOTE_OVER, rest)) => {
+                let (over, rest) = rest.split_first_chunk().ok_or(UnknownNote)?;
+                let mut note = Self::read(rest)?;
+                let over = CompositionId(uuid::Uuid::from_bytes(*over));
+                // Once, and before a note.
+                if rest.is_empty() || note.over.replace(over).is_some() {
+                    return Err(UnknownNote);
+                }
+                Ok(note)
+            }
             Some((&NOTE_VERSION, note)) => match postcard::take_from_bytes(note) {
                 Ok((note, [])) => Ok(note),
                 _ => Err(UnknownNote),
@@ -606,6 +626,7 @@ mod tests {
             list: Some(StoredList::of(&[entry(true)]).unwrap()),
             replaces: None,
             judged_by: JudgedBy::of([(shard(2), at(5)), (shard(1), at(9)), (shard(2), at(3))]),
+            over: Some(CompositionId(uuid::Uuid::from_u128(7))),
         };
         assert_eq!(
             note.judged_by.positions(),

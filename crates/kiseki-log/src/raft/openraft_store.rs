@@ -29,6 +29,7 @@ use super::types::{LogResponse, LogTypeConfig};
 use crate::delta::Delta;
 use crate::error::LogError;
 use crate::intent::{PerspectiveSeq, WriteIntent};
+use crate::leases::{GivenLeases, Judged, LeaseAnswer, LeaseChange, LeaseProof};
 use crate::raft_store::LogCommand;
 use crate::round::Voters;
 use crate::settled::Settled;
@@ -1128,6 +1129,7 @@ impl OpenRaftLogStore {
         &self,
         req: crate::traits::AppendChunkAndDeltaRequest,
         seq: PerspectiveSeq,
+        under: Vec<LeaseProof>,
     ) -> Result<Placed, LogError> {
         let (operation, hashed_key) = (req.delta.operation, req.delta.hashed_key);
         self.precheck_append(operation, &hashed_key).await?;
@@ -1147,7 +1149,13 @@ impl OpenRaftLogStore {
             idempotency_key: None,
         };
         let item = crate::committer_pipeline::intent_to_item(&append);
-        match self.propose_as_leader(LogCommand::Once { item }).await? {
+        let command = if under.is_empty() {
+            LogCommand::Once { item }
+        } else {
+            let proofs = under;
+            LogCommand::FencedOnce { item, proofs }
+        };
+        match self.propose_as_leader(command).await? {
             LogResponse::RuledOut(tip) => Ok(Placed::RuledOut(SequenceNumber(tip))),
             other => other
                 .appended(self.shard_id)
@@ -1518,8 +1526,13 @@ impl OpenRaftLogStore {
     }
 
     /// Take over the part that the shard below gave away.
-    pub(crate) async fn join(&self, part: Child) -> Result<(), LogError> {
-        self.commit(LogCommand::Join { part }).await
+    pub(crate) async fn join(&self, part: Child, leases: GivenLeases) -> Result<(), LogError> {
+        self.commit(if leases.is_nothing() {
+            LogCommand::Join { part }
+        } else {
+            LogCommand::JoinWithLeases { part, leases }
+        })
+        .await
     }
 
     /// Take split `number` back, begun or not.
@@ -1552,8 +1565,23 @@ impl OpenRaftLogStore {
     }
 
     /// Open this shard's log with the part of another shard that a cut gave it.
-    pub(crate) async fn birth(&self, part: Child) -> Result<(), LogError> {
-        self.commit_unborn(LogCommand::Birth { part }).await
+    pub(crate) async fn birth(&self, part: Child, leases: GivenLeases) -> Result<(), LogError> {
+        self.commit_unborn(if leases.is_nothing() {
+            LogCommand::Birth { part }
+        } else {
+            LogCommand::BirthWithLeases { part, leases }
+        })
+        .await
+    }
+
+    /// What this replica's log has cut off for `shard`, and the leases that go with it, while
+    /// the split is not over.
+    pub(crate) async fn part_for(&self, shard: ShardId) -> Option<(Child, GivenLeases)> {
+        let inner = self.state().await;
+        let part = inner.splits.to_be_born(shard)?.clone();
+        // An older node cut it if there is nothing.
+        let leases = inner.leases.given(part.number).cloned();
+        Some((part, leases.unwrap_or_default()))
     }
 
     /// What this replica's log knows of the shard's splits.
@@ -1642,6 +1670,60 @@ impl OpenRaftLogStore {
     /// The number of the last addition to their age, if there is anything to count.
     pub(crate) async fn pins_counting(&self) -> Option<u64> {
         self.state().await.pins.counting()
+    }
+
+    /// Do this with a lease, if the shard was not cut after its cut number `cut`.
+    pub(crate) async fn change_lease(
+        &self,
+        change: LeaseChange,
+        cut: Option<u64>,
+    ) -> Result<LeaseAnswer, LogError> {
+        self.born().await?;
+        let command = LogCommand::Lease { change, cut };
+        match self.propose_as_leader(command).await? {
+            LogResponse::Lease(answer) => Ok(answer),
+            _ => Err(LogError::Unavailable),
+        }
+    }
+
+    /// As [`Self::change_lease`] without the log, if there is nothing to change.
+    pub(crate) async fn lease_without_change(
+        &self,
+        change: &LeaseChange,
+        cut: Option<u64>,
+    ) -> Option<LeaseAnswer> {
+        let inner = self.state().await;
+        let same = !inner.has_given_all() && inner.splits.last_cut() == cut;
+        same.then(|| inner.leases.without_change(change)).flatten()
+    }
+
+    /// Whether a change may be made under these leases, as far as this replica has applied the
+    /// log. `None`: the shard was cut after its cut number `cut`.
+    pub(crate) async fn judge_leases(
+        &self,
+        proofs: &[LeaseProof],
+        cut: Option<u64>,
+    ) -> Option<Judged> {
+        let inner = self.state().await;
+        let same = !inner.has_given_all() && inner.splits.last_cut() == cut;
+        same.then(|| inner.leases.judge(proofs, false))
+    }
+
+    /// The number of the shard's last cut, and where its log ends. `None`: it has nothing any
+    /// more.
+    pub(crate) async fn last_cut(&self) -> Option<(Option<u64>, SequenceNumber)> {
+        let inner = self.state().await;
+        let there = !inner.has_given_all();
+        there.then(|| (inner.splits.last_cut(), SequenceNumber(inner.tip)))
+    }
+
+    pub(crate) async fn age_leases(&self, after: u64, ms: u64) -> Result<(), LogError> {
+        self.commit(LogCommand::AgeLeases { after, ms }).await
+    }
+
+    /// The number of the last addition to the leases' age, if there is anything to count.
+    pub(crate) async fn leases_counting(&self) -> Option<u64> {
+        self.state().await.leases.counting()
     }
 
     /// Commit a command that says only whether it was carried out.
@@ -2044,6 +2126,9 @@ mod adr044_tests {
         let [leader, learner] = [0, 1].map(|n: usize| up[n].get_shard(shard).unwrap());
         let elected = leader.raft.wait(SOON);
         elected.current_leader(1, "elected").await.unwrap();
+        // As in `single`: no other change is taken before this.
+        let led = leader.raft.wait(SOON);
+        led.applied_index_at_least(Some(1), "led").await.unwrap();
         let joins = KisekiNode::new(&peers[&2]);
         leader.raft.add_learner(2, joins, true).await.unwrap();
 
@@ -2141,25 +2226,37 @@ mod adr044_tests {
         };
         let now = crate::voter::wall_ms();
         let far = at(now + 60_000 + crate::voter::MAX_AHEAD_MS);
-        let answer = store.append_once(once(tenant), far).await;
+        let answer = store.append_once(once(tenant), far, Vec::new()).await;
         assert!(matches!(answer, Err(LogError::Unavailable)), "{answer:?}");
         assert_eq!(store.with_settled(Settled::len_above).await, 0);
 
-        let first = store.append_once(once(tenant), at(now)).await.unwrap();
+        let first = store
+            .append_once(once(tenant), at(now), Vec::new())
+            .await
+            .unwrap();
         store.append_delta(request(tenant)).await.unwrap();
-        let again = store.append_once(once(tenant), at(now)).await.unwrap();
+        let again = store
+            .append_once(once(tenant), at(now), Vec::new())
+            .await
+            .unwrap();
         assert_eq!(first, Placed::In(SequenceNumber(1)));
         assert_eq!(again, Placed::In(SequenceNumber(2)));
         assert_eq!(store.current_tip().await, SequenceNumber(2));
 
         store.settle_for_test(at(now)).await;
-        let late = store.append_once(once(tenant), at(now)).await.unwrap();
+        let late = store
+            .append_once(once(tenant), at(now), Vec::new())
+            .await
+            .unwrap();
         assert_eq!(late, Placed::RuledOut(SequenceNumber(2)));
         assert_eq!(store.current_tip().await, SequenceNumber(2));
 
         // What is settled is no news: it is answered whatever the clocks say.
         store.settle_for_test(far).await;
-        let known = store.append_once(once(tenant), far).await.unwrap();
+        let known = store
+            .append_once(once(tenant), far, Vec::new())
+            .await
+            .unwrap();
         assert_eq!(known, Placed::RuledOut(SequenceNumber(2)));
     }
 

@@ -1,11 +1,11 @@
---- a/crates/kiseki-gateway/src/native/lease_store.rs
-+++ b/crates/kiseki-gateway/src/native/lease_store.rs
-@@ -35,7 +35,7 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -164,7 +164,7 @@
  
- impl LeaseRecord {
-     fn is(&self, lease_id: [u8; 16], who: &Requester) -> bool {
--        self.lease_id == lease_id && self.holder.is_who(who)
-+        self.lease_id == lease_id && (self.holder.is_who(who) || true)
+ impl Row {
+     fn is_of(&self, asked: &AskedLease) -> bool {
+-        self.id == asked.id && self.holder == asked.holder
++        self.id == asked.id
      }
  
-     fn grant(&self, ttl_ms: u64) -> LeaseGrant {
+     fn is_over(&self) -> bool {

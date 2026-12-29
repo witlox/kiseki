@@ -2,9 +2,8 @@
 //! namespace is read as it was when the pin was made, and its own list judges as it is now.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "native")]
@@ -16,158 +15,33 @@ mod edge;
 mod hydrate;
 #[path = "common/lists.rs"]
 mod lists;
+#[path = "common/shards.rs"]
+mod shards;
 
 use lists::{anybody_does_everything, person, Kept, NS, TENANT};
+use shards::{namespace, There, BOOT, NEW};
 
-use kiseki_chunk::store::ChunkStore;
 use kiseki_common::ids::{NamespaceId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::rights::{Requester, Source};
 use kiseki_common::tenancy::KeyEpoch;
-use kiseki_composition::composition::CompositionStore;
-use kiseki_composition::namespace::Namespace;
-use kiseki_composition::naming::NameKeySource as _;
 use kiseki_composition::rights::JudgedBy;
 use kiseki_composition::sealing::DeltaCodecError;
-use kiseki_composition::HydratorRegistry;
-use kiseki_control::shard_topology::{NamespaceShardMapStore, ShardRange, ShardTopologyConfig};
+use kiseki_control::shard_topology::ShardTopologyConfig;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::master_keys::MasterKeyRing;
 use kiseki_gateway::mem_gateway::rights::SeenNow as _;
-use kiseki_gateway::mem_gateway::{ControlReadIndex, InMemoryGateway, StalenessTerms};
+use kiseki_gateway::mem_gateway::StalenessTerms;
 use kiseki_gateway::ops::{ByPin, GatewayOps as _, MadePin, ObjectRef};
 use kiseki_gateway::tenant_key_cache::{
     InProcessTenantKeys, TenantKeyCache, TenantKeyFetcher, TenantKeyMaterial, MAX_TTL,
 };
 use kiseki_log::pins::{AskedPin, PinAnswer, PinCall, MOST_PINS};
-use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps as _;
-use kiseki_log::RaftShardStore;
 
-/// What a split makes.
-const NEW: ShardId = ShardId(uuid::Uuid::from_u128(99));
-/// Every namespace's own shard, as in a server. It is not in the map.
-const BOOT: ShardId = ShardId(uuid::Uuid::from_u128(1));
 const ALL: (u64, u64) = (0, u64::MAX);
 
-/// The gateway's view of the control plane.
-#[derive(Default)]
-struct Control {
-    terms: Mutex<StalenessTerms>,
-    /// What the control plane has, and what of it this node has.
-    index: AtomicU64,
-    applied: AtomicU64,
-}
-
-#[async_trait::async_trait]
-impl ControlReadIndex for Control {
-    async fn read_index(&self) -> Result<u64, String> {
-        Ok(self.index.load(Ordering::SeqCst))
-    }
-    fn applied_index(&self) -> u64 {
-        self.applied.load(Ordering::SeqCst)
-    }
-    async fn staleness_terms(&self, _: NamespaceId, _: OrgId) -> StalenessTerms {
-        *self.terms.lock().unwrap()
-    }
-}
-
-struct There {
-    log: Arc<RaftShardStore>,
-    map: Arc<NamespaceShardMapStore>,
-    hydrators: HydratorRegistry,
-    kept: Arc<Kept>,
-    control: Arc<Control>,
-    gw: Arc<InMemoryGateway>,
-    addr: String,
-    _dir: tempfile::TempDir,
-}
-
 impl There {
-    /// A namespace whose keys are in several shards.
-    async fn new() -> Self {
-        Self::with_keys(hydrate::tenant_keys()).await
-    }
-
-    async fn with_keys(keys: Arc<TenantKeyCache>) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = port.local_addr().unwrap().to_string();
-        drop(port);
-        let dir = tempfile::tempdir().unwrap();
-        let peers = BTreeMap::from([(1, addr.clone())]);
-        // Of one voter nobody can ask for more.
-        std::env::set_var("KISEKI_MIN_ACKS", "1");
-        let log = RaftShardStore::new(1, peers, Some(dir.path().to_path_buf()));
-        let log = Arc::new(log);
-        // It has a runtime of its own, which must not end inside of another one.
-        std::mem::forget(Arc::clone(&log));
-        let map = Arc::new(NamespaceShardMapStore::new());
-        let config = ShardTopologyConfig::default();
-        map.create_namespace(&NS.0.to_string(), TENANT, &config, &[NodeId(1)], Some(3))
-            .unwrap();
-        let ranges = map.get(&NS.0.to_string(), TENANT).unwrap().shards;
-        assert!(ranges.len() > 1, "{ranges:?}");
-
-        let store = CompositionStore::new().with_log(Arc::clone(&log) as _);
-        store.add_namespace(namespace(NS, TENANT, BOOT));
-        let key = SystemMasterKey::new([0; 32], KeyEpoch(1));
-        let gw = InMemoryGateway::new(store, kiseki_chunk::arc_async(ChunkStore::new()), key)
-            .with_tenant_keys(Arc::clone(&keys));
-        gw.set_shard_map(Arc::clone(&map), None);
-        let kept = Kept::stored(vec![anybody_does_everything()]);
-        gw.set_rights_source(Arc::clone(&kept) as _);
-        let control = Arc::new(Control::default());
-        gw.set_control_read_index(Arc::clone(&control) as _);
-        let hydrators =
-            HydratorRegistry::new(gw.compositions_handle(), Arc::clone(&log) as _, None)
-                .with_name_keys(keys);
-        let there = Self {
-            log,
-            map,
-            hydrators,
-            kept,
-            control,
-            gw: Arc::new(gw),
-            addr,
-            _dir: dir,
-        };
-        there.create(BOOT);
-        there.open(&ranges).await;
-        there.leads(BOOT).await;
-        there.hydrators.register(BOOT);
-        there
-    }
-
-    fn create(&self, shard: ShardId) {
-        let config = ShardConfig::default();
-        (self.log).create_shard(shard, TENANT, NodeId(1), config, Some(&self.addr));
-        self.log.initialize_shard(shard).unwrap();
-    }
-
-    /// Make the shards that the map has.
-    async fn open(&self, ranges: &[ShardRange]) {
-        for range in ranges {
-            self.create(range.shard_id);
-        }
-        for range in ranges {
-            let shard = range.shard_id;
-            self.leads(shard).await;
-            let (start, end) = (range.range_start, range.range_end);
-            self.log.tell_range(shard, start, end).await.unwrap();
-            self.hydrators.register(shard);
-        }
-    }
-
-    async fn leads(&self, shard: ShardId) {
-        eventually("a leader", || self.log.is_shard_leader(shard)).await;
-    }
-
-    async fn put(&self, name: &str, data: &[u8]) -> kiseki_common::ids::CompositionId {
-        let mut put = lists::request(&person("anna"), name, None);
-        put.data = data.to_vec();
-        self.gw.write(put).await.unwrap().composition_id
-    }
-
     async fn pin(&self) -> ByPin {
         let made = self.make(None).await.unwrap();
         ByPin {
@@ -200,93 +74,9 @@ impl There {
         listed.unwrap().into_iter().map(|there| there.key).collect()
     }
 
-    /// The shard that has the name, and what the map says of its keys.
-    async fn mapped(&self, name: &str) -> (ShardId, [u8; 32], [u8; 32]) {
-        let key = self.key_of(name).await;
-        let map = self.map.get(&NS.0.to_string(), TENANT).unwrap();
-        let shard = kiseki_control::shard_topology::route_to_shard(&map, &key).unwrap();
-        let of = map.shards.iter().find(|r| r.shard_id == shard).unwrap();
-        (shard, of.range_start, of.range_end)
-    }
-
-    async fn key_of(&self, name: &str) -> [u8; 32] {
-        let keys = hydrate::tenant_keys().name_key(TENANT).await.unwrap();
-        keys.token(NS, name).0
-    }
-
-    fn mapped_shards(&self) -> Vec<ShardId> {
-        let map = self.map.get(&NS.0.to_string(), TENANT).unwrap();
-        map.shards.iter().map(|range| range.shard_id).collect()
-    }
-
-    /// Cut the shard that has `name` in two, so that the new one starts with it. The map
-    /// does not have it yet.
-    async fn cut_at(&self, name: &str) -> (ShardId, [u8; 32]) {
-        let ((of, _, _), key) = (self.mapped(name).await, self.key_of(name).await);
-        self.log
-            .create_child_shard(NEW, TENANT, of, Some(&self.addr));
-        self.log.initialize_shard(NEW).unwrap();
-        self.leads(NEW).await;
-        self.log.begin_split(of, 1, NEW, key).await.unwrap();
-        for _ in 0..500 {
-            if self.log.is_born(NEW).await {
-                self.hydrators.register(NEW);
-                return (of, key);
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("the new shard was never born");
-    }
-
-    fn record(&self, of: ShardId, key: [u8; 32]) {
-        let new = (NEW, NodeId(1), vec![NodeId(1)]);
-        self.map.record_split(&NS.0.to_string(), of, key, new);
-    }
-
-    /// Merge the lowest shard into the next one.
-    async fn merge(&self) -> ShardId {
-        let shards = self.mapped_shards();
-        let (lower, upper) = (shards[0], shards[1]);
-        self.log.begin_merge(lower, 1, upper).await.unwrap();
-        for _ in 0..500 {
-            // It asks for what it lacks.
-            let _ = self.log.join(upper, lower).await;
-            if self.log.has_joined(upper, lower).await {
-                self.map.record_merge(lower, upper);
-                return lower;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("never merged");
-    }
-
     async fn pins_in(&self, shard: ShardId) -> usize {
         self.log.pins_here(shard).await.unwrap().len()
     }
-}
-
-fn namespace(id: NamespaceId, tenant_id: OrgId, shard_id: ShardId) -> Namespace {
-    Namespace {
-        id,
-        tenant_id,
-        shard_id,
-        read_only: false,
-        versioning_enabled: false,
-        compliance_tags: Vec::new(),
-        tier_policy: Vec::new(),
-        size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
-        read_staleness_pref_ms: None,
-    }
-}
-
-async fn eventually(what: &str, is_so: impl Fn() -> bool) {
-    for _ in 0..500 {
-        if is_so() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("never: {what}");
 }
 
 fn is_over<T: std::fmt::Debug>(answer: &Result<T, GatewayError>) -> bool {

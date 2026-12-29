@@ -339,6 +339,7 @@ fn record(record: &Record, keys: Option<&TenantKeyMaterial>) -> pb::OperationRec
         workflow_ref: record.workflow.map(value).unwrap_or_default(),
         bytes: if hints { 0 } else { record.bytes },
         hints: if hints { record.bytes } else { 0 },
+        fencing_token: record.token,
     }
 }
 

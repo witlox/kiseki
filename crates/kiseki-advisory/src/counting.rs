@@ -73,6 +73,7 @@ impl Counts {
                     identity: None,
                 },
                 workflow: count.of.map(|of| uuid::Uuid::from_bytes(of.0)),
+                token: None,
             };
             recorder.note(
                 request,

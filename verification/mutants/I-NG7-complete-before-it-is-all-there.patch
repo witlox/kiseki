@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/spool.rs
 +++ b/crates/kiseki-audit/src/operations/spool.rs
-@@ -303,7 +303,7 @@
-         while records.len() > FRAME_RECORDS {
+@@ -406,7 +406,7 @@
              let (first, rest) = records.split_at(FRAME_RECORDS);
-             bytes.extend(framed(&Adding {
--                complete_to_ms: self.complete_to_ms,
-+                complete_to_ms: taken.complete_to_ms,
-                 records: first,
-                 lost: &[],
-                 ended: false,
+             bytes.extend(
+                 Adding {
+-                    complete_to_ms: self.complete_to_ms,
++                    complete_to_ms,
+                     records: first,
+                     lost: &[],
+                     ended: false,

@@ -1,10 +1,10 @@
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -3916,7 +3916,6 @@
+@@ -3937,7 +3937,6 @@
          }
          was_leader = is_leader;
          if is_leader {
 -            rounds.age_pins(&leadership_store).await;
+             rounds.age_leases(&leadership_store).await;
          }
  
-         // Also before the recovery of this term: a leader that cannot count its

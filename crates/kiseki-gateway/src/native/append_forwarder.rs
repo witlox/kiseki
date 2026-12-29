@@ -14,6 +14,7 @@ use std::sync::Arc;
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_log::error::LogError;
 use kiseki_log::intent::PerspectiveSeq;
+use kiseki_log::leases::LeaseProof;
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendForwarder, Placed};
 use kiseki_proto::v1::log_service_client::LogServiceClient;
 
@@ -61,15 +62,6 @@ impl ProxyAppendForwarder {
     }
 }
 
-fn placed(answer: &kiseki_proto::v1::AppendDeltaResponse) -> Placed {
-    let at = SequenceNumber(answer.sequence);
-    if answer.ruled_out {
-        Placed::RuledOut(at)
-    } else {
-        Placed::In(at)
-    }
-}
-
 /// What the leader of `shard` answered. That the key is another shard's, the
 /// gateway has to know: it sends the write there (ADR-033 §3a).
 fn refusal(answer: &tonic::Status, shard: ShardId) -> LogError {
@@ -98,10 +90,11 @@ impl AppendForwarder for ProxyAppendForwarder {
         leader_node: NodeId,
         req: AppendChunkAndDeltaRequest,
         seq: PerspectiveSeq,
+        under: Vec<LeaseProof>,
     ) -> Result<Placed, LogError> {
-        let proto = kiseki_log::grpc::append_once_to_proto(&req, seq);
+        let proto = kiseki_log::grpc::append_once_to_proto(&req, seq, &under);
         let answer = self.append(leader_node, req.delta.shard_id, proto).await?;
-        Ok(placed(&answer))
+        kiseki_log::grpc::once_from_proto(&answer)
     }
 
     // Phase 16c / I-C2 (#111, delete half): re-issue the cluster
@@ -164,8 +157,12 @@ mod tests {
             let answer = kiseki_proto::v1::AppendDeltaResponse {
                 sequence,
                 ruled_out,
+                fenced: None,
             };
-            assert_eq!(placed(&answer), expected);
+            assert_eq!(
+                kiseki_log::grpc::once_from_proto(&answer).unwrap(),
+                expected
+            );
         }
     }
 

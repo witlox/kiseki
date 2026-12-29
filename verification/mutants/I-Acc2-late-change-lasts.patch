@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -957,7 +957,7 @@
+@@ -1232,7 +1232,7 @@
              return false;
          }
-         let since = stored.remove(&(self.who.whose(), file, edit.hash()));
+         let since = stored.remove(&self.edit_of(file, edit));
 -        since.is_some_and(|since| since.elapsed() < REPEATED_WITHIN)
 +        since.is_some()
      }

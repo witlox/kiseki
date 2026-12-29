@@ -2651,6 +2651,7 @@ fn normalize_op(tag: &str) -> &'static str {
         "read_barrier" => crate::transport_metrics::op::READ_BARRIER,
         "rights_barrier" => crate::transport_metrics::op::RIGHTS_BARRIER,
         "read_pins" => crate::transport_metrics::op::READ_PINS,
+        "leases" => crate::transport_metrics::op::LEASES,
         "intent_gather_about" => crate::transport_metrics::op::INTENT_GATHER_ABOUT,
         "read_index" => crate::transport_metrics::op::READ_INDEX,
         "intent_seal_and_gather" => crate::transport_metrics::op::INTENT_SEAL_AND_GATHER,

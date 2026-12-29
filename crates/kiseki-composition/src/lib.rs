@@ -20,6 +20,7 @@ pub mod error;
 pub mod hydration_signal;
 pub mod hydrator;
 pub mod hydrator_registry;
+pub mod leased;
 pub mod log_bridge;
 pub mod look;
 pub mod metrics;

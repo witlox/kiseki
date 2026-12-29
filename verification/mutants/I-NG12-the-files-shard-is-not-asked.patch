@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store/leasing.rs
++++ b/crates/kiseki-log/src/raft_shard_store/leasing.rs
+@@ -109,7 +109,7 @@
+             return Ok(LeaseSaid::NotHere);
+         };
+         // The cut first: a file that is here after it leaves only by the next one.
+-        if !files_here(shard_id, tip, files.clone()).await? {
++        if !files_here(shard_id, tip, files.clone()).await? && files.is_empty() {
+             return Ok(LeaseSaid::NotHere);
+         }
+         match &call {

@@ -271,6 +271,7 @@ fn errno(e: CallError) -> i32 {
         P::Invalid => libc::EINVAL,
         P::NotSupported => libc::EOPNOTSUPP,
         // `EAGAIN` would mean a non-blocking file to a program.
-        P::Again | P::KeyDestroyed | P::Io => libc::EIO,
+        // A mount takes no leases.
+        P::Again | P::KeyDestroyed | P::Fenced | P::Changed | P::Io => libc::EIO,
     }
 }

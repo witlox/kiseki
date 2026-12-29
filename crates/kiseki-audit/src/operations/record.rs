@@ -193,4 +193,32 @@ pub struct Record {
     pub workflow: Option<uuid::Uuid>,
     /// How much content went in or out; for [`Operation::Hint`] how many hints.
     pub bytes: u64,
+    /// The token of the lease that the request says it is made under (`I-NG12`). It is stored
+    /// beside the records, see [`tokens`].
+    #[serde(skip)]
+    pub token: Option<u64>,
+}
+
+/// The tokens of `records`, each with the number of its record in it: nothing if there is none.
+/// They come after what a node wrote before there were any, which reads that and stops there.
+pub(super) fn tokens(records: &[Record]) -> Result<Vec<u8>, postcard::Error> {
+    let with = records.iter().enumerate();
+    let with = with.filter_map(|(n, r)| Some((n as u64, r.token?)));
+    let with: Vec<(u64, u64)> = with.collect();
+    if with.is_empty() {
+        return Ok(Vec::new());
+    }
+    postcard::to_allocvec(&with)
+}
+
+/// Give `records` their [`tokens`]. `None`: it cannot be read.
+pub(super) fn take_tokens(records: &mut [Record], bytes: &[u8]) -> Option<()> {
+    if bytes.is_empty() {
+        return Some(());
+    }
+    let with: Vec<(u64, u64)> = postcard::from_bytes(bytes).ok()?;
+    for (n, token) in with {
+        records.get_mut(usize::try_from(n).ok()?)?.token = Some(token);
+    }
+    Some(())
 }

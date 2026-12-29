@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -139,7 +139,7 @@
+             TakenBefore::No => Some(false),
+             TakenBefore::NotKnown => None,
+         };
+-        return Status::aborted(Fenced { current, taken }.reason());
++        return Status::aborted(format!("{current} {taken:?}"));
+     }
+     let refused = match &e {
+         // `NfsContext` says so of a handle that leads to nothing.

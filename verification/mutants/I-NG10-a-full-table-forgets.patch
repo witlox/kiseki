@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -565,7 +565,6 @@
+         if changed.len() >= MAX_UNANSWERED {
+             // Everybody sends again what was not confirmed. Who heard may ask once more: the
+             // answer can be lost.
+-            self.renew_verifier();
+             changed.retain(|_, heard| matches!(heard, Heard::NotYet));
+             if changed.len() >= MAX_UNANSWERED {
+                 changed.clear();

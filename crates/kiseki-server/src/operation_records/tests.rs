@@ -146,6 +146,7 @@ pub fn begun(sequence: u64) -> Record {
         namespace: None,
         object: None,
         workflow: None,
+        token: None,
         bytes: 0,
     }
 }

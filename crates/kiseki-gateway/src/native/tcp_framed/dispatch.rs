@@ -253,12 +253,30 @@ pub async fn dispatch_verb(
                 server.acquire_lease(principal, req)
             })
         }
-        "renew_lease" => unary_verb!("renew_lease", req_meta, |req: np::RenewLeaseRequest| {
-            server.renew_lease(principal, req)
-        }),
-        "release_lease" => {
-            unary_verb!("release_lease", req_meta, |req: np::ReleaseLeaseRequest| {
-                server.release_lease(principal, req)
+        "renew_file_lease" => {
+            unary_verb!(
+                "renew_file_lease",
+                req_meta,
+                |req: np::RenewFileLeaseRequest| server.renew_file_lease(principal, req)
+            )
+        }
+        "release_file_lease" => {
+            unary_verb!(
+                "release_file_lease",
+                req_meta,
+                |req: np::ReleaseFileLeaseRequest| server.release_file_lease(principal, req)
+            )
+        }
+        "renew_lease" | "release_lease" => err_outcome(verb_tag, &server.lease_without_a_file()),
+        // Request-bulk if it is a write.
+        "under_lease" => {
+            unary_verb!("under_lease", req_meta, |mut req: np::UnderLeaseRequest| {
+                if let Some(np::under_lease_request::Request::Write(write)) = &mut req.request {
+                    if !req_bulk.is_empty() {
+                        write.data = req_bulk.to_vec();
+                    }
+                }
+                server.under_lease(principal, req)
             })
         }
         // ---------------- DEK fetch ----------------

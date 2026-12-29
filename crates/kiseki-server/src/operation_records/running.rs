@@ -194,6 +194,7 @@ mod tests {
                     identity: None,
                 },
                 workflow: None,
+                token: None,
             };
             let place = node.recorder().place(request, Need::First, LONG).await;
             place.unwrap().fill(Ended::with(Outcome::Done));

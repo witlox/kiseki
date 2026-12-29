@@ -17,6 +17,7 @@ use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 use crate::delta::Delta;
 use crate::error::LogError;
 use crate::intent::PerspectiveSeq;
+use crate::leases::LeaseProof;
 use crate::metrics::{outcome, LogMetrics};
 use crate::raft::state_machine::ClusterChunkStateEntry;
 use crate::shard::{ShardConfig, ShardInfo, ShardState};
@@ -141,10 +142,11 @@ impl LogOps for InstrumentedLogOps {
         &self,
         req: AppendChunkAndDeltaRequest,
         seq: PerspectiveSeq,
+        under: Vec<LeaseProof>,
     ) -> Result<Placed, LogError> {
         let shard = req.delta.shard_id.0.to_string();
         let started = Instant::now();
-        let result = self.inner.append_once(req, seq).await;
+        let result = self.inner.append_once(req, seq, under).await;
         let label = result.as_ref().map_or_else(outcome_for, |_| outcome::OK);
         self.metrics.record_append(&shard, label, started.elapsed());
         result
@@ -272,6 +274,14 @@ impl LogOps for InstrumentedLogOps {
 
     async fn read_index(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         self.inner.read_index(shard_id).await
+    }
+
+    async fn lease_call(
+        &self,
+        shard_id: ShardId,
+        call: crate::raft_shard_store::LeaseCall,
+    ) -> Result<crate::raft_shard_store::LeaseSaid, LogError> {
+        self.inner.lease_call(shard_id, call).await
     }
 
     async fn pin_call(
@@ -482,11 +492,12 @@ mod tests {
     impl LogOps for GcingLog {
         async fn append_once(
             &self,
-            req: crate::traits::AppendChunkAndDeltaRequest,
-            _seq: crate::intent::PerspectiveSeq,
+            _req: crate::traits::AppendChunkAndDeltaRequest,
+            seq: crate::intent::PerspectiveSeq,
+            under: Vec<crate::leases::LeaseProof>,
         ) -> Result<crate::traits::Placed, crate::error::LogError> {
-            let at = self.append_chunk_and_delta_with_forwarding(req).await?;
-            Ok(crate::traits::Placed::In(at))
+            let asked = seq.0.physical_ms * 10 + under.len() as u64;
+            Ok(crate::traits::Placed::RuledOut(SequenceNumber(asked)))
         }
 
         async fn earliest_visible_seq(
@@ -585,6 +596,57 @@ mod tests {
     ///
     /// `gc_boundary` is forwarded (`instrumented.rs`), which is why the
     /// missing sibling reads as an oversight rather than a decision.
+    /// What the caller says of the write reaches the log, and the log's answer the caller (I-L16).
+    #[tokio::test]
+    async fn a_write_that_is_made_once_keeps_its_sequence_and_its_leases() {
+        let shard = ShardId(uuid::Uuid::from_u128(0xEA_111E_5102));
+        let log = GcingLog {
+            inner: MemShardStore::new(),
+            earliest: SequenceNumber(1),
+        };
+        let log = InstrumentedLogOps::new(Arc::new(log), Arc::new(test_metrics()));
+        let hlc = kiseki_common::time::HybridLogicalClock {
+            physical_ms: 7,
+            logical: 0,
+            node_id: kiseki_common::ids::NodeId(1),
+        };
+        let delta = AppendDeltaRequest {
+            shard_id: shard,
+            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            operation: crate::delta::OperationType::Create,
+            timestamp: kiseki_common::time::DeltaTimestamp {
+                hlc,
+                wall: kiseki_common::time::WallTime {
+                    millis_since_epoch: 7,
+                    timezone: "UTC".into(),
+                },
+                quality: kiseki_common::time::ClockQuality::Ntp,
+            },
+            hashed_key: [0; 32],
+            chunk_refs: vec![],
+            payload: vec![],
+            has_inline_data: false,
+        };
+        let write = AppendChunkAndDeltaRequest {
+            delta,
+            new_chunks: vec![],
+            inline_payloads: vec![],
+        };
+        let id = uuid::Uuid::from_u128(3);
+        let lease = LeaseProof {
+            file: crate::leases::LeasedFile {
+                namespace: id,
+                file: id,
+            },
+            id,
+            token: 1,
+        };
+        let said = log
+            .append_once(write, PerspectiveSeq(hlc), vec![lease])
+            .await;
+        assert_eq!(said.unwrap(), Placed::RuledOut(SequenceNumber(71)));
+    }
+
     #[tokio::test]
     async fn instrumented_forwards_earliest_visible_seq() {
         let shard_id = ShardId(uuid::Uuid::from_u128(0xEA_111E_5100));

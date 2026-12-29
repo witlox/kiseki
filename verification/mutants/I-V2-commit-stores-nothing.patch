@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -821,7 +821,6 @@
-     /// well.
-     pub async fn commit_writes(&self, fh: &FileHandle) -> Result<(), GatewayError> {
-         if self.asks_for_own(fh) {
+@@ -1046,7 +1046,6 @@
+         if let Some(proof) = self.file_of(fh).ok().and_then(|file| self.proof_of(file)) {
+             self.commit_leased(fh, proof).await?;
+         } else if self.asks_for_own(fh) {
 -            self.flush_for(fh, &For::Writer).await?;
          } else if self.file_of(fh).is_ok() {
              let known = self.opened(fh, ReadSurface::Posix, Tells::Attributes);

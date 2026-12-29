@@ -544,6 +544,8 @@ For releases that change neither the on-disk format nor what the nodes say to ea
 log beyond such a command. Stop all nodes for it, as above. Once a tenant has turned a pipeline on, do not go back to a release
 without it: it would remove records that the tenant's receiver never had.
 
+The same holds for leases on files (`AcquireLease` of the native API). Upgrade all nodes before the first client takes one, and do not go back
+afterwards: an older node cannot follow the log of a shard that has one.
 
 1. Do not drain the node: a drain is for good. Clients are not steered
    away first, so expect their requests to that node to fail over while

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/recording.rs
++++ b/crates/kiseki-gateway/src/native/recording.rs
+@@ -47,7 +47,7 @@
+             // One that is none is refused, and the record says that it was.
+             workflow: uuid::Uuid::parse_str(&self.control.workflow_ref).ok(),
+             // The first is of the request's file.
+-            token: self.under.first().map(|proof| proof.fencing_token),
++            token: self.under.get(9).map(|proof| proof.fencing_token),
+         }
+     }
+ }

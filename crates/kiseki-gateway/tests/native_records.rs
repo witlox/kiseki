@@ -297,8 +297,10 @@ macro_rules! ask {
 }
 
 /// Those that are about no data: leases have records of their own (I-NG23), as have passes.
-const NOT_OF_DATA: [&str; 8] = [
+const NOT_OF_DATA: [&str; 10] = [
     "acquirelease",
+    "renewfilelease",
+    "releasefilelease",
     "renewlease",
     "releaselease",
     "fetchdek",
@@ -603,6 +605,8 @@ async fn each_verb_leaves_one_record() {
         .filter_map(|line| line.trim().strip_prefix("rpc "));
     let verbs = verbs.map(|line| line.split('(').next().unwrap().to_lowercase());
     let verbs = verbs.map(|verb| verb.trim_end_matches("stream").to_owned());
+    // It needs a log with leases: see `leases.rs` (`the_record_of_a_change_says_its_token`).
+    asked.insert("underlease".into());
     asked.extend(NOT_OF_DATA.map(str::to_owned));
     asked.extend(BY_A_PIN.map(str::to_owned));
     assert_eq!(asked, verbs.collect::<BTreeSet<_>>());

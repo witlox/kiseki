@@ -1,14 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/native/lease_store.rs b/crates/kiseki-gateway/src/native/lease_store.rs
---- a/crates/kiseki-gateway/src/native/lease_store.rs
-+++ b/crates/kiseki-gateway/src/native/lease_store.rs
-@@ -128,9 +128,7 @@
-         if let Some(deadline) = *self.drain_until_ms.lock() {
-             if now_ms < deadline {
-                 let remaining = deadline - now_ms;
--                if !kiseki_proto::native_gateway_kernel::lease_acquire_on_node_allowed(
--                    true, ttl_ms, remaining,
--                ) {
-+                { // MUTANT (I-NG14): refuse every acquire while draining.
-                     return AcquireOutcome::Draining {
-                         quiesce_window_remaining_ms: remaining,
-                     };
+--- a/crates/kiseki-log/src/raft_shard_store/leasing.rs
++++ b/crates/kiseki-log/src/raft_shard_store/leasing.rs
+@@ -94,7 +94,7 @@
+     } = hooks.ok_or(LogError::Unavailable)?;
+     if let LeaseCall::Change(LeaseChange::Take(_, ttl_ms)) = &call {
+         if let Some(remaining_ms) = drains_for() {
+-            if !lease_acquire_on_node_allowed(true, *ttl_ms, remaining_ms) {
++            if *ttl_ms > 0 {
+                 return Ok(LeaseSaid::Draining { remaining_ms });
+             }
+         }

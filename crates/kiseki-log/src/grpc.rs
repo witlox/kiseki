@@ -14,6 +14,7 @@ use kiseki_proto::v1::{
 use tonic::{Request, Response, Status};
 
 use crate::error::LogError;
+use crate::leases::{LeaseProof, LeasedFile, TakenBefore};
 use crate::traits::LogOps;
 use crate::traits::Placed;
 
@@ -81,6 +82,7 @@ pub fn to_status(e: &LogError) -> Status {
         LogError::MaintenanceMode(_)
         | LogError::DeltaLogPruned { .. }
         | LogError::ShardRangeIndivisible(_)
+        | LogError::LeaseFenced { .. }
         | LogError::TenantShredded(_) => Status::failed_precondition(e.to_string()),
         LogError::ShardSplitting(_)
         | LogError::LeaderUnavailable(_)
@@ -145,6 +147,75 @@ pub fn append_chunk_and_delta_request_to_proto(
             })
             .collect(),
         perspective_seq: None,
+        under: Vec::new(),
+    }
+}
+
+/// The leases that a forwarded append is made under.
+fn leases_of(under: &[kiseki_proto::v1::ChangeLease]) -> Result<Vec<LeaseProof>, String> {
+    let of = |lease: &kiseki_proto::v1::ChangeLease| {
+        let id = |bytes: &[u8]| uuid::Uuid::from_slice(bytes).map_err(|e| e.to_string());
+        Ok(LeaseProof {
+            file: LeasedFile {
+                namespace: id(&lease.namespace_id)?,
+                file: id(&lease.file_id)?,
+            },
+            id: id(&lease.lease_id)?,
+            token: lease.token,
+        })
+    };
+    under.iter().map(of).collect()
+}
+
+/// The answer to an [`crate::traits::LogOps::append_once`] that was sent here.
+///
+/// # Errors
+/// The refusal of it.
+fn once_to_proto(placed: Result<Placed, LogError>) -> Result<AppendDeltaResponse, LogError> {
+    let answer = |at: SequenceNumber, ruled_out| AppendDeltaResponse {
+        sequence: at.0,
+        ruled_out,
+        fenced: None,
+    };
+    match placed {
+        Ok(Placed::In(at)) => Ok(answer(at, false)),
+        Ok(Placed::RuledOut(at)) => Ok(answer(at, true)),
+        // Not as a status: whoever sent it has to tell it from every other refusal.
+        Err(LogError::LeaseFenced {
+            current,
+            taken_before,
+        }) => Ok(AppendDeltaResponse {
+            fenced: Some(kiseki_proto::v1::LeaseRefusal {
+                current,
+                taken_before: match taken_before {
+                    TakenBefore::Yes => Some(true),
+                    TakenBefore::No => Some(false),
+                    TakenBefore::NotKnown => None,
+                },
+            }),
+            ..AppendDeltaResponse::default()
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+/// What the leader answered to an append that enters the log once.
+///
+/// # Errors
+/// [`LogError::LeaseFenced`].
+pub fn once_from_proto(answer: &AppendDeltaResponse) -> Result<Placed, LogError> {
+    let at = SequenceNumber(answer.sequence);
+    match &answer.fenced {
+        Some(refusal) => Err(LogError::LeaseFenced {
+            current: refusal.current,
+            taken_before: match refusal.taken_before {
+                Some(true) => TakenBefore::Yes,
+                Some(false) => TakenBefore::No,
+                None => TakenBefore::NotKnown,
+            },
+        }),
+        None if answer.ruled_out => Ok(Placed::RuledOut(at)),
+        None => Ok(Placed::In(at)),
     }
 }
 
@@ -154,8 +225,16 @@ pub fn append_chunk_and_delta_request_to_proto(
 pub fn append_once_to_proto(
     req: &crate::traits::AppendChunkAndDeltaRequest,
     seq: crate::intent::PerspectiveSeq,
+    under: &[LeaseProof],
 ) -> ProtoChunkAppendReq {
+    let under = under.iter().map(|proof| kiseki_proto::v1::ChangeLease {
+        namespace_id: proof.file.namespace.as_bytes().to_vec(),
+        file_id: proof.file.file.as_bytes().to_vec(),
+        lease_id: proof.id.as_bytes().to_vec(),
+        token: proof.token,
+    });
     ProtoChunkAppendReq {
+        under: under.collect(),
         perspective_seq: Some(kiseki_proto::v1::HybridLogicalClock {
             physical_ms: seq.0.physical_ms,
             logical: seq.0.logical,
@@ -493,6 +572,7 @@ impl LogService for LogGrpc {
         Ok(Response::new(AppendDeltaResponse {
             sequence: seq.0,
             ruled_out: false,
+            fenced: None,
         }))
     }
 
@@ -513,18 +593,17 @@ impl LogService for LogGrpc {
                 node_id: kiseki_common::ids::NodeId(seq.node_id),
             })
         });
+        let under = leases_of(&req.under).map_err(Status::invalid_argument)?;
         let domain_req = proto_to_append_chunk_and_delta(req).map_err(Status::invalid_argument)?;
         require_sealed(&domain_req.delta.payload).map_err(Status::invalid_argument)?;
         if let Some(seq) = once {
-            let placed = self.ops.append_once(domain_req, seq).await;
-            let (at, ruled_out) = match placed.map_err(|e| to_status(&e))? {
-                Placed::In(at) => (at, false),
-                Placed::RuledOut(at) => (at, true),
-            };
-            return Ok(Response::new(AppendDeltaResponse {
-                sequence: at.0,
-                ruled_out,
-            }));
+            let placed = self.ops.append_once(domain_req, seq, under).await;
+            let answer = once_to_proto(placed).map_err(|e| to_status(&e))?;
+            return Ok(Response::new(answer));
+        }
+        if !under.is_empty() {
+            let why = "an append under a lease has a sequence of its own";
+            return Err(Status::invalid_argument(why));
         }
         let seq = self
             .ops
@@ -534,6 +613,7 @@ impl LogService for LogGrpc {
         Ok(Response::new(AppendDeltaResponse {
             sequence: seq.0,
             ruled_out: false,
+            fenced: None,
         }))
     }
 
@@ -782,7 +862,7 @@ mod once_tests {
 
         let service = LogGrpc::new(std::sync::Arc::clone(&raft) as _);
         let send = async || {
-            let request = Request::new(append_once_to_proto(&append, seq));
+            let request = Request::new(append_once_to_proto(&append, seq, &[]));
             let answer = service.append_chunk_and_delta(request).await;
             let answer = answer.unwrap().into_inner();
             (answer.sequence, answer.ruled_out)
@@ -792,6 +872,35 @@ mod once_tests {
         let store = raft.get_shard(shard).unwrap();
         store.settle_for_test(seq).await;
         assert_eq!(send().await, (1, true));
+        // `I-NG12`: the sender hears why it was refused, and not as a text.
+        let file = LeasedFile::new(
+            kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::from_u128(2),
+        );
+        let lease = LeaseProof {
+            file,
+            id: uuid::Uuid::from_u128(3),
+            token: 4,
+        };
+        for (at, taken_before) in [
+            (seq, TakenBefore::NotKnown),
+            (
+                test_intent(crate::voter::wall_ms()).perspective_seq,
+                TakenBefore::No,
+            ),
+        ] {
+            let under = Request::new(append_once_to_proto(&append, at, &[lease]));
+            let answer = service.append_chunk_and_delta(under).await;
+            let answer = once_from_proto(&answer.unwrap().into_inner());
+            assert!(
+                matches!(answer, Err(LogError::LeaseFenced { current: 0, taken_before: t }) if t == taken_before),
+                "{answer:?}"
+            );
+        }
+        let mut without = append_once_to_proto(&append, seq, &[lease]);
+        without.perspective_seq = None;
+        let answer = service.append_chunk_and_delta(Request::new(without)).await;
+        assert_eq!(answer.unwrap_err().code(), tonic::Code::InvalidArgument);
         // Without a sequence it is an append like any other.
         let plain = append_chunk_and_delta_request_to_proto(&append);
         let plain = service.append_chunk_and_delta(Request::new(plain)).await;

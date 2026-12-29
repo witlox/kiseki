@@ -1,0 +1,13 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -340,9 +340,7 @@
+     /// `ms` have passed since the addition number `after`. If that was not the last one,
+     /// somebody has counted this time already.
+     pub(crate) fn add_to_ages(&mut self, after: u64, ms: u64) {
+-        if after != self.additions {
+-            return;
+-        }
++        let _ = after;
+         self.additions += 1;
+         for row in self.rows.values_mut() {
+             row.age.add(ms);

@@ -90,21 +90,33 @@ struct Live {
 
 /// Counted by the leader's clock, and only up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Age {
+pub(crate) struct Age {
     /// The first addition covers time from before it began to count.
     counts: bool,
     ms: u64,
 }
 
 impl Age {
-    fn add(&mut self, ms: u64) {
+    pub(crate) fn add(&mut self, ms: u64) {
         if std::mem::replace(&mut self.counts, true) {
             self.ms = self.ms.saturating_add(ms);
         }
     }
 
-    const fn is_over(self, ttl_ms: u64) -> bool {
+    pub(crate) const fn is_over(self, ttl_ms: u64) -> bool {
         is_pin_expired(0, ttl_ms, self.ms)
+    }
+
+    pub(crate) const fn ms(self) -> u64 {
+        self.ms
+    }
+
+    /// The same age, for somebody whose clock has run for some time already.
+    pub(crate) const fn counted_by_another(self) -> Self {
+        Self {
+            counts: false,
+            ..self
+        }
     }
 }
 

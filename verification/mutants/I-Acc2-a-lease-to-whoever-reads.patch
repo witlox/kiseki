@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/native/leases.rs
 +++ b/crates/kiseki-gateway/src/native/leases.rs
-@@ -42,7 +42,7 @@
+@@ -75,7 +75,7 @@
  
- /// Whether whoever asks may have a write lease on the file now.
- async fn may_have(files: &Files, fh: &FileHandle) -> Result<(), Status> {
--    files.may_lock(fh, true).await.map_err(refused)
-+    files.may_lock(fh, false).await.map_err(refused)
+     /// Whether whoever asks may have a write lease on it now.
+     async fn may_have(&self) -> Result<(), Status> {
+-        let may = self.files.may_lock(&self.fh, true).await;
++        let may = self.files.may_lock(&self.fh, false).await;
+         may.map_err(refused)
+     }
  }
- 
- impl ServerImpl {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/leases.rs
++++ b/crates/kiseki-gateway/src/native/leases.rs
+@@ -33,7 +33,7 @@
+ /// How long a lease may be that was asked for with `ms`. 0: the request does not say.
+ fn ttl(ms: u64) -> u64 {
+     match ms {
+-        0 => 30_000,
++        0 => 1,
+         ms => ms.min(MAX_TTL_MS),
+     }
+ }

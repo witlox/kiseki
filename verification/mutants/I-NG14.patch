@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store/leasing.rs
++++ b/crates/kiseki-log/src/raft_shard_store/leasing.rs
+@@ -94,7 +94,7 @@
+     } = hooks.ok_or(LogError::Unavailable)?;
+     if let LeaseCall::Change(LeaseChange::Take(_, ttl_ms)) = &call {
+         if let Some(remaining_ms) = drains_for() {
+-            if !lease_acquire_on_node_allowed(true, *ttl_ms, remaining_ms) {
++            if !lease_acquire_on_node_allowed(false, *ttl_ms, remaining_ms) {
+                 return Ok(LeaseSaid::Draining { remaining_ms });
+             }
+         }

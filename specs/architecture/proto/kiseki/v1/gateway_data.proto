@@ -71,7 +71,14 @@ service GatewayDataService {
   rpc Fsync(FsyncRequest) returns (FsyncResponse);
 
   // ===== Lease-based RMW (I-NG10, I-NG12, I-NG14) =====
+  // The shard that has the file keeps its lease, so every node knows of it. A lease keeps
+  // apart those who use one: who names none in a write is not held up by it.
   rpc AcquireLease(AcquireLeaseRequest) returns (AcquireLeaseResponse);
+  rpc RenewFileLease(RenewFileLeaseRequest) returns (RenewLeaseResponse);
+  rpc ReleaseFileLease(ReleaseFileLeaseRequest) returns (ReleaseLeaseResponse);
+  // One of the POSIX verbs, done only while the lease is that of its file.
+  rpc UnderLease(UnderLeaseRequest) returns (UnderLeaseResponse);
+  // UNIMPLEMENTED: a lease's id does not say which shard to ask. See the two above.
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
   rpc ReleaseLease(ReleaseLeaseRequest) returns (ReleaseLeaseResponse);
 
@@ -278,7 +285,7 @@ enum BindingId {
 // ADR-042 §1.7.1. Owned by kiseki-control (drain coordinator per
 // ADR-035). Always paired with `state == DRAINING`.
 message DrainState {
-  // Mirrors the §9 lease-tracker view.
+  // See §9.1 L10.
   uint64 quiesce_window_remaining_ms = 1;
   // false during quiesce; briefly true during graceful release.
   bool accepts_new_work = 2;
@@ -299,7 +306,7 @@ enum LeaseMode {
   LEASE_MODE_UNSPECIFIED = 0;
   // proto3 enum values are sibling-scoped to the package; use a
   // disambiguated name so we can keep `WRITE` for OpenMode.
-  LEASE_MODE_WRITE = 1;          // alone to write; no write looks at leases yet
+  LEASE_MODE_WRITE = 1;          // alone among those who use leases
 }
 
 message AcquireLeaseRequest {
@@ -307,7 +314,7 @@ message AcquireLeaseRequest {
   kiseki.v1.NamespaceId namespace_id = 2;
   reserved 3;                    // an inode number
   LeaseMode mode = 4;
-  uint64 requested_ttl_ms = 5;   // server clamps to its config max
+  uint64 requested_ttl_ms = 5;   // at most 5 minutes; 0: 30 seconds
   // A file. The caller needs `write` on it (ADR-059 D6).
   Node node = 6;
 }
@@ -361,6 +368,58 @@ message ReleaseLeaseRequest {
 }
 
 message ReleaseLeaseResponse {}
+
+message RenewFileLeaseRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+  bytes lease_id = 4;
+  uint64 ttl_ms = 5;             // as in AcquireLease
+}
+
+message ReleaseFileLeaseRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+  bytes lease_id = 4;
+}
+
+// What a request says of the lease that it is made under.
+message LeaseProof {
+  Node node = 1;                 // the file
+  bytes lease_id = 2;
+  uint64 fencing_token = 3;      // from 1
+}
+
+// If the lease is not that of the file, nothing is done, and the answer is ABORTED with the
+// reason "EFENCED current=<its token, or 0> taken=<yes|no|unknown>". `taken`: whether the
+// same change was made earlier, when the lease was good. To an `Fsync` it is never "no": a part
+// may have been stored before. If somebody without a lease changed
+// the file since it was written to under this one, it is ABORTED with "ECHANGED".
+message UnderLeaseRequest {
+  // One of the request's file. A rename can have a second one after it, of the file that it
+  // replaces.
+  repeated LeaseProof proofs = 1;
+  oneof request {
+    WriteRequest write = 2;
+    FsyncRequest fsync = 3;
+    SetattrRequest setattr = 4;  // of the size, and of nothing else
+    CreateRequest create = 5;    // TRUNCATE. It makes no file
+    UnlinkRequest unlink = 6;
+    RenameRequest rename = 7;
+  }
+}
+
+message UnderLeaseResponse {
+  oneof response {
+    WriteResponse write = 1;
+    FsyncResponse fsync = 2;
+    SetattrResponse setattr = 3;
+    CreateResponse create = 4;
+    UnlinkResponse unlink = 5;
+    RenameResponse rename = 6;
+  }
+}
 
 // =====================================================================
 // DEK fetch (TrustedCompute, §8)

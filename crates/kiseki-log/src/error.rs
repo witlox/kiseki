@@ -56,6 +56,15 @@ pub enum LogError {
     #[error("quorum lost: {0:?}")]
     QuorumLost(ShardId),
 
+    /// `I-NG12`: the change was made under a lease that is not that of its file.
+    #[error("the file has another lease, with token {current}")]
+    LeaseFenced {
+        /// The token of the lease it has, 0 if none.
+        current: u64,
+        /// Whether the log took the same change earlier.
+        taken_before: crate::leases::TakenBefore,
+    },
+
     /// Delta's `hashed_key` is outside this shard's key range.
     #[error("key out of range for shard {0:?}")]
     KeyOutOfRange(ShardId),
@@ -163,6 +172,9 @@ impl From<LogError> for KisekiError {
             // an operator-request error (a split asked of a shard with no
             // interior split point), not a violated invariant -- refusing
             // it is what keeps I-L15 intact.
+            LogError::LeaseFenced { .. } => {
+                KisekiError::Permanent(PermanentError::InvariantViolation(e.to_string()))
+            }
             LogError::KeyOutOfRange(id)
             | LogError::InvalidRange(id)
             | LogError::ShardRangeIndivisible(id) => KisekiError::Permanent(

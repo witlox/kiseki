@@ -70,6 +70,24 @@ message AppendDeltaResponse {
   // I-L16: the append has a perspective_seq that the log's settled floor has
   // passed. It is in the log up to `sequence`, or in none.
   bool   ruled_out = 2;
+  // I-NG12: it was not appended, because it was made under a lease that is not
+  // that of its file.
+  LeaseRefusal fenced = 3;
+}
+
+// The lease that a change is made under (ADR-042 §9.1).
+message ChangeLease {
+  bytes  namespace_id = 1; // 16 bytes
+  bytes  file_id      = 2; // 16 bytes
+  bytes  lease_id     = 3; // 16 bytes
+  uint64 token        = 4; // from 1
+}
+
+message LeaseRefusal {
+  // Of the lease that the file has. 0: it has none.
+  uint64 current = 1;
+  // Whether the log took the same change earlier. Unset: not known.
+  optional bool taken_before = 2;
 }
 
 // A new cluster_chunk_state row, carried alongside the delta in the
@@ -103,6 +121,10 @@ message AppendChunkAndDeltaRequest {
   repeated InlinePayload inline_payloads = 10;
   // I-L16: the append enters the log once, however often it is sent with this.
   HybridLogicalClock perspective_seq = 11;
+  // I-NG12: with perspective_seq only. A node that does not know this field
+  // would append without looking, so all nodes are upgraded before the first
+  // lease.
+  repeated ChangeLease under = 12;
 }
 
 message ReadDeltasRequest {

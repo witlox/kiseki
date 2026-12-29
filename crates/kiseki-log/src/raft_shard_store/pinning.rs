@@ -98,11 +98,11 @@ impl RaftShardStore {
     }
 }
 
-/// The leader's clock for the pins of a shard.
+/// The leader's clock for the pins or the leases of a shard.
 #[derive(Default)]
-pub(super) struct PinClock(Option<(u64, Instant)>);
+pub(super) struct AgeClock(Option<(u64, Instant)>);
 
-impl PinClock {
+impl AgeClock {
     /// How much to add after the addition number `last`, if it is time for it. `None` in
     /// `last`: there is nothing to count. It counts from when it sees an addition applied,
     /// so it never counts more than has passed.
@@ -135,6 +135,20 @@ impl FloorRounds {
         self.propose(async move {
             if let Err(error) = store.age_pins(after, ms).await {
                 tracing::debug!(%error, "the read pins did not get older; trying again");
+            }
+        });
+    }
+
+    /// The same for the leases.
+    pub(super) async fn age_leases(&mut self, store: &Arc<OpenRaftLogStore>) {
+        let last = store.leases_counting().await;
+        let Some((after, ms)) = self.lease_clock.look(last, Instant::now()) else {
+            return;
+        };
+        let store = Arc::clone(store);
+        self.propose(async move {
+            if let Err(error) = store.age_leases(after, ms).await {
+                tracing::debug!(%error, "the leases did not get older; trying again");
             }
         });
     }
@@ -225,7 +239,7 @@ mod tests {
     fn it_counts_what_has_passed_since_the_last_addition() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
-        let mut clock = PinClock::default();
+        let mut clock = AgeClock::default();
         assert_eq!(clock.look(Some(3), at(0)), None);
         assert_eq!(clock.look(Some(3), at(4)), None);
         assert_eq!(clock.look(Some(3), at(5)), Some((3, 5000)));

@@ -47,8 +47,10 @@ use kiseki_raft::tcp_transport::DispatchOutcome;
 use kiseki_raft::{DiskId, KisekiNode, PeerDisks};
 
 mod forced;
+mod leasing;
 mod pinning;
 pub use forced::{Approval, Away, Beside, NotForced};
+pub use leasing::{DrainsForFn, FilesHereFn, LeaseCall, LeaseHooks, LeaseSaid};
 
 /// Default min durable copies for an acked decoupled write when
 /// `KISEKI_MIN_ACKS` is unset — mirrors the chunk D-5 default (2-of-N).
@@ -193,6 +195,8 @@ pub struct RaftShardStore {
     /// ADR-040 §D6.2: serves shard-base pages to peers. Set by the runtime
     /// once the composition store exists; until then the tag is refused.
     shard_base_source: crate::intent_sync::SharedShardBaseSource,
+    /// How a leader finds out whether its shard has a file. Set by the server.
+    lease_hooks: Arc<std::sync::OnceLock<LeaseHooks>>,
     /// D28g: each shard's placed voters (ADR-026). A shard absent here, or
     /// with an empty list, has every configured peer as a voter (the bootstrap
     /// shard, and shards created before placement).
@@ -349,6 +353,7 @@ impl RaftShardStore {
             intent_fan_coalescers: Mutex::new(HashMap::new()),
             consumer_positions: Arc::new(Mutex::new(HashMap::new())),
             shard_base_source: Arc::new(std::sync::OnceLock::new()),
+            lease_hooks: Arc::new(std::sync::OnceLock::new()),
             shard_voters: Mutex::new(HashMap::new()),
             draining: Arc::new(std::sync::RwLock::new(std::collections::BTreeSet::new())),
         }
@@ -827,6 +832,20 @@ impl RaftShardStore {
             let (store, intents) = (Arc::clone(&pin_store), Arc::clone(&pin_intents));
             Box::pin(pinning::at_leader(shard_id, store, intents, recovery, call))
         });
+        let lease_store = Arc::clone(store);
+        let lease_recovery = Arc::clone(&self.read_recovery);
+        let lease_hooks = Arc::clone(&self.lease_hooks);
+        let leases: crate::intent_sync::LeasesFn = Arc::new(move |call| {
+            let is_supervised = read_recovery_of(&lease_recovery, shard_id).is_some();
+            let (store, look) = (Arc::clone(&lease_store), lease_hooks.get().cloned());
+            Box::pin(leasing::at_leader(
+                shard_id,
+                store,
+                is_supervised,
+                look,
+                call,
+            ))
+        });
         let index_store = Arc::clone(store);
         let read_index: crate::intent_sync::ReadBarrierFn = Arc::new(move || {
             let store = Arc::clone(&index_store);
@@ -849,6 +868,7 @@ impl RaftShardStore {
                 rights,
                 give_up,
                 pins,
+                leases,
             },
             self.payload_source(store),
             store.voter_changes(),
@@ -2324,8 +2344,8 @@ impl RaftShardStore {
     /// [`LogError::Unavailable`] while there is nothing to give here, or while
     /// the settled floor of `into` is behind: the leader is asked to raise it.
     pub async fn join(&self, into: ShardId, from: ShardId) -> Result<(), LogError> {
-        let splits = self.get_shard(from)?.splits().await;
-        let part = splits.to_be_born(into).ok_or(LogError::Unavailable)?;
+        let part = self.get_shard(from)?.part_for(into).await;
+        let (part, leases) = part.ok_or(LogError::Unavailable)?;
         let shard = self.get_shard(into)?;
         let floor = part.settled.floor();
         if floor > shard.with_settled(crate::settled::Settled::floor).await {
@@ -2335,7 +2355,7 @@ impl RaftShardStore {
             }
             return Err(LogError::Unavailable);
         }
-        shard.join(part.clone()).await
+        shard.join(part, leases).await
     }
 
     /// Rule split `number` of `shard_id` out ([`OpenRaftLogStore::abort_split`]).
@@ -3419,7 +3439,8 @@ struct FloorRounds {
     split: Option<(u64, std::time::Instant)>,
     cutting: Option<Cutting>,
     proposal: Option<tokio::task::JoinHandle<()>>,
-    pin_clock: pinning::PinClock,
+    pin_clock: pinning::AgeClock,
+    lease_clock: pinning::AgeClock,
 }
 
 impl FloorRounds {
@@ -3621,7 +3642,8 @@ impl FloorRounds {
         self.settling = Settling::default();
         self.split = None;
         self.cutting = None;
-        self.pin_clock = pinning::PinClock::default();
+        self.pin_clock = pinning::AgeClock::default();
+        self.lease_clock = pinning::AgeClock::default();
     }
 
     /// Leader, every tick: cut the split in progress once the log has all that
@@ -3679,13 +3701,12 @@ impl FloorRounds {
         store: &Arc<OpenRaftLogStore>,
         parent: &OpenRaftLogStore,
     ) {
-        let splits = parent.splits().await;
-        let Some(part) = splits.to_be_born(shard_id).cloned() else {
+        let Some((part, leases)) = parent.part_for(shard_id).await else {
             return;
         };
         let store = Arc::clone(store);
         self.propose(async move {
-            if let Err(e) = store.birth(part).await {
+            if let Err(e) = store.birth(part, leases).await {
                 tracing::debug!(shard_id = %shard_id.0, error = %e, "shard not born; trying again");
             }
         });
@@ -3939,6 +3960,7 @@ async fn run_supervisor_loop<S, G, A>(
         was_leader = is_leader;
         if is_leader {
             rounds.age_pins(&leadership_store).await;
+            rounds.age_leases(&leadership_store).await;
         }
 
         // Also before the recovery of this term: a leader that cannot count its
@@ -4378,14 +4400,15 @@ impl LogOps for RaftShardStore {
             })
     }
 
-    #[tracing::instrument(skip(self, req, seq), fields(shard_id = %req.delta.shard_id.0, op = ?req.delta.operation))]
+    #[tracing::instrument(skip(self, req, seq, under), fields(shard_id = %req.delta.shard_id.0, op = ?req.delta.operation))]
     async fn append_once(
         &self,
         req: AppendChunkAndDeltaRequest,
         seq: PerspectiveSeq,
+        under: Vec<crate::leases::LeaseProof>,
     ) -> Result<Placed, LogError> {
         let store = self.get_shard(req.delta.shard_id)?;
-        let done = store.append_once(req, seq).await;
+        let done = store.append_once(req, seq, under).await;
         done.inspect_err(|e| log_append_err(e, "log append_once"))
     }
 
@@ -4535,6 +4558,10 @@ impl LogOps for RaftShardStore {
         call: crate::pins::PinCall,
     ) -> Result<crate::pins::PinAnswer, LogError> {
         self.ask_for_pins(shard_id, call).await
+    }
+
+    async fn lease_call(&self, shard_id: ShardId, call: LeaseCall) -> Result<LeaseSaid, LogError> {
+        self.ask_for_lease(shard_id, call).await
     }
 
     async fn pins_here(&self, shard_id: ShardId) -> Result<Vec<crate::pins::PinEntry>, LogError> {

@@ -44,7 +44,7 @@ use crate::ops::{
 };
 use crate::recording::{moved, not_there};
 
-use super::lease_store::LeaseStore;
+use super::lease_drain::LeaseDrain;
 use super::recording::Asking;
 use super::signing_keys::SigningKeys;
 use super::stream_cap::fits_one_stream;
@@ -62,7 +62,7 @@ const MAX_BATCH_DEK_TICKETS: usize = 1024;
 pub struct ServerImpl {
     ops: Arc<dyn GatewayOps>,
     signing_keys: Arc<SigningKeys>,
-    lease_store: Arc<LeaseStore>,
+    lease_drain: Arc<LeaseDrain>,
     topology: Arc<TopologyInjector>,
     /// In-flight streaming writes per tenant (I-NG11), keyed by the
     /// caller's SAN tenant segment: the cap is checked when a stream
@@ -82,6 +82,8 @@ pub struct ServerImpl {
     workflow_ref_required: std::collections::HashSet<OrgId>,
     /// `kiseki_native_writes_unattributed_total{tenant}` (ADR-042 §12).
     unattributed_writes: Option<prometheus::IntCounterVec>,
+    /// `kiseki_native_lease_renewals_total{tenant, namespace}`.
+    leases_renewed: Option<prometheus::IntCounterVec>,
     /// I-NG23: lease grants and releases are recorded here. `None` in
     /// tests that do not care; the runtime always wires the cluster log.
     audit: Option<Arc<dyn kiseki_audit::AuditOps + Send + Sync>>,
@@ -144,7 +146,8 @@ impl ServerImpl {
         Self {
             ops,
             signing_keys,
-            lease_store: Arc::new(LeaseStore::new(60_000)),
+            lease_drain: Arc::default(),
+            leases_renewed: None,
             topology: Arc::new(TopologyInjector::empty()),
             stream_caps: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             max_streams_per_tenant: 256,
@@ -178,13 +181,6 @@ impl ServerImpl {
     #[must_use]
     pub fn with_audit(mut self, audit: Arc<dyn kiseki_audit::AuditOps + Send + Sync>) -> Self {
         self.audit = Some(audit);
-        self
-    }
-
-    /// The same server with no audit store, sharing its lease table.
-    #[cfg(test)]
-    fn with_audit_cleared(mut self) -> Self {
-        self.audit = None;
         self
     }
 
@@ -255,6 +251,7 @@ impl ServerImpl {
             control,
             who,
             operation,
+            under: &[],
         };
         match self.requester(principal, tenant).await {
             Ok(who) => Ok(by(who)),
@@ -623,11 +620,25 @@ impl ServerImpl {
         self
     }
 
-    /// Override the lease store (tests).
+    /// What says that this node is being drained (`I-NG14`).
     #[must_use]
-    pub fn with_lease_store(mut self, ls: Arc<LeaseStore>) -> Self {
-        self.lease_store = ls;
+    pub fn with_lease_drain(mut self, drain: Arc<LeaseDrain>) -> Self {
+        self.lease_drain = drain;
         self
+    }
+
+    /// Count renewed leases (`I-NG23`, `kiseki_native_lease_renewals_total`).
+    #[must_use]
+    pub fn with_renewed_leases_counter(mut self, counter: prometheus::IntCounterVec) -> Self {
+        self.leases_renewed = Some(counter);
+        self
+    }
+
+    pub(super) fn count_renewed_lease(&self, tenant: OrgId, ns: NamespaceId) {
+        if let Some(renewed) = &self.leases_renewed {
+            let (tenant, ns) = (tenant.0.to_string(), ns.0.to_string());
+            renewed.with_label_values(&[&tenant, &ns]).inc();
+        }
     }
 
     /// Borrow the underlying `GatewayOps`. Used by tests.
@@ -646,12 +657,6 @@ impl ServerImpl {
     #[must_use]
     pub fn signing_keys(&self) -> &Arc<SigningKeys> {
         &self.signing_keys
-    }
-
-    /// Borrow the lease store. Used by tests.
-    #[must_use]
-    pub fn lease_store(&self) -> &Arc<LeaseStore> {
-        &self.lease_store
     }
 
     /// Borrow the topology injector. Used by tests / runtime.
@@ -839,9 +844,9 @@ pub fn map_gateway_error(e: GatewayError) -> Status {
         GatewayError::AlreadyExists(m) => Status::already_exists(m),
         GatewayError::CrossShardRename => Status::failed_precondition("EXDEV"),
         GatewayError::FileTooLarge => Status::out_of_range("EFBIG"),
-        e @ (GatewayError::FileChanged | GatewayError::RightsChanged) => {
-            Status::aborted(e.to_string())
-        }
+        e @ (GatewayError::FileChanged
+        | GatewayError::RightsChanged
+        | GatewayError::LeaseFenced { .. }) => Status::aborted(e.to_string()),
         // The first three are of the NFS server's own names.
         e @ (GatewayError::NotADirectory
         | GatewayError::IsADirectory
@@ -1735,7 +1740,7 @@ impl ServerImpl {
         let tenant = org_from_proto(req.tenant_id.as_ref())?;
         let _who = self.requester(principal, tenant).await?;
         // Both only grow, and a change of either is one of what is answered here.
-        let (changes, drains_for_ms) = self.lease_store().drain(now_ms());
+        let (changes, drains_for_ms) = self.lease_drain.now(now_ms());
         let current = self.topology.version.load(Ordering::SeqCst) + changes;
         if req.known_topology_version > 0 && req.known_topology_version == current {
             // 304-equivalent — empty payload, just the version stamp.
@@ -2976,7 +2981,7 @@ mod tests {
         let before = ask(0).await;
         assert_eq!(states(&before), (np::NodeState::Active, vec![None, None]));
 
-        server.lease_store().begin_drain(now_ms());
+        server.lease_drain.begin(now_ms());
         let during = ask(before.topology_version).await;
         assert!(during.topology_version > before.topology_version);
         let (state, drains) = states(&during);
@@ -2986,14 +2991,14 @@ mod tests {
             assert!(!drain.accepts_new_work && drain.quiesce_window_remaining_ms > 0);
         }
         // The same drain again is nothing new.
-        server.lease_store().begin_drain(now_ms());
+        server.lease_drain.begin(now_ms());
         assert_eq!(ask(during.topology_version).await.nodes, []);
 
-        server.lease_store().end_drain();
+        server.lease_drain.end();
         let after = ask(during.topology_version).await;
         assert!(after.topology_version > during.topology_version);
         assert_eq!(states(&after), (np::NodeState::Active, vec![None, None]));
-        server.lease_store().end_drain();
+        server.lease_drain.end();
         assert_eq!(ask(after.topology_version).await.nodes, []);
     }
 
@@ -3039,155 +3044,6 @@ mod tests {
         assert_eq!(
             resp.shards,
             [] as [kiseki_proto::v1::native::ShardLeadership; 0]
-        );
-    }
-
-    /// A file that whoever asks may write to.
-    async fn a_file(gw: &Arc<InMemoryGateway>, server: &ServerImpl) -> np::Node {
-        register_namespace(gw).await;
-        let put = np::PutObjectRequest {
-            control: Some(ctrl()),
-            namespace_id: Some(ns_to_proto(ns())),
-            name: "file".into(),
-            data: b"x".to_vec(),
-        };
-        let stored = server.put_object(&anon_principal(), put).await.unwrap();
-        let id = stored.composition_id.unwrap().value;
-        np::Node {
-            kind: np::NodeKind::File.into(),
-            id: uuid::Uuid::parse_str(&id).unwrap().as_bytes().to_vec(),
-        }
-    }
-
-    /// I-NG23: a granted acquire and a release each leave one
-    /// `NativeLease` record on the tenant's shard; an acquire answered
-    /// `Held` and a failed release leave none. Renewals are not audited.
-    #[tokio::test]
-    async fn lease_grant_and_release_are_audited() {
-        use kiseki_audit::event::AuditEventType;
-        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
-        let audit = Arc::new(AuditLog::new());
-        let (gw, server) = make_server();
-        let file = a_file(&gw, &server).await;
-        let id = uuid::Uuid::from_slice(&file.id).unwrap();
-        let server = server.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
-        let acquire = || np::AcquireLeaseRequest {
-            control: Some(ctrl()),
-            namespace_id: Some(ns_to_proto(ns())),
-            node: Some(file.clone()),
-            mode: np::LeaseMode::Write as i32,
-            requested_ttl_ms: 30_000,
-        };
-        let granted = server
-            .acquire_lease(&anon_principal(), acquire())
-            .await
-            .unwrap();
-        let Some(np::acquire_lease_response::Outcome::Grant(g)) = granted.outcome else {
-            panic!("first acquire is granted");
-        };
-        let held = server
-            .acquire_lease(&anon_principal(), acquire())
-            .await
-            .unwrap();
-        assert!(matches!(
-            held.outcome,
-            Some(np::acquire_lease_response::Outcome::Held(_))
-        ));
-        server
-            .renew_lease(
-                &anon_principal(),
-                np::RenewLeaseRequest {
-                    control: Some(ctrl()),
-                    lease_id: g.lease_id.clone(),
-                    ttl_ms: 30_000,
-                },
-            )
-            .await
-            .unwrap();
-        server
-            .release_lease(
-                &anon_principal(),
-                np::ReleaseLeaseRequest {
-                    control: Some(ctrl()),
-                    lease_id: g.lease_id.clone(),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(server
-            .release_lease(
-                &anon_principal(),
-                np::ReleaseLeaseRequest {
-                    control: Some(ctrl()),
-                    lease_id: g.lease_id.clone(),
-                },
-            )
-            .await
-            .is_err());
-        let tenant = org_from_proto(ctrl().tenant_id.as_ref()).unwrap();
-        let events = audit.query(&AuditQuery {
-            tenant_id: Some(tenant),
-            from: kiseki_common::ids::SequenceNumber(0),
-            limit: 100,
-            event_type: Some(AuditEventType::NativeLease),
-        });
-        let lease = uuid::Uuid::from_slice(&g.lease_id).unwrap();
-        let lines: Vec<&str> = events.iter().map(|e| e.description.as_str()).collect();
-        assert_eq!(
-            lines.len(),
-            8,
-            "a request and an outcome per call: {lines:?}"
-        );
-        let on = format!("object {id}");
-        assert!(lines[0].starts_with("AcquireLease requested") && lines[0].contains(&on));
-        assert!(
-            lines[1].starts_with("AcquireLease granted") && lines[1].contains(&lease.to_string())
-        );
-        assert!(lines[2].starts_with("AcquireLease requested"));
-        assert!(lines[3].starts_with(&format!("AcquireLease refused: {on} held")));
-        assert_eq!(lines[4], format!("ReleaseLease requested: lease {lease}"));
-        assert_eq!(lines[5], format!("ReleaseLease released: lease {lease}"));
-        assert_eq!(lines[6], format!("ReleaseLease requested: lease {lease}"));
-        assert_eq!(
-            lines[7],
-            format!("ReleaseLease refused: lease {lease} not found")
-        );
-    }
-
-    use kiseki_audit::testing::RefusingAudit;
-
-    /// D29d(d), route (a), for I-NG23: a lease the audit log cannot record
-    /// is not granted, so the file stays free for the next caller.
-    #[tokio::test]
-    async fn a_lease_the_audit_log_cannot_record_is_not_granted() {
-        use kiseki_audit::store::AuditOps;
-        let (gw, server) = make_server();
-        let file = a_file(&gw, &server).await;
-        let refusing =
-            server.with_audit(Arc::new(RefusingAudit) as Arc<dyn AuditOps + Send + Sync>);
-        let acquire = || np::AcquireLeaseRequest {
-            control: Some(ctrl()),
-            namespace_id: Some(ns_to_proto(ns())),
-            node: Some(file.clone()),
-            mode: np::LeaseMode::Write as i32,
-            requested_ttl_ms: 30_000,
-        };
-        let err = refusing
-            .acquire_lease(&anon_principal(), acquire())
-            .await
-            .expect_err("refused");
-        assert_eq!(err.code(), tonic::Code::Unavailable);
-        let unaudited = refusing.with_audit_cleared();
-        let again = unaudited
-            .acquire_lease(&anon_principal(), acquire())
-            .await
-            .expect("acquire");
-        assert!(
-            matches!(
-                again.outcome,
-                Some(np::acquire_lease_response::Outcome::Grant(_))
-            ),
-            "the unrecorded lease was granted: {again:?}"
         );
     }
 

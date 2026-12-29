@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1508,7 +1508,7 @@
+@@ -1866,7 +1866,7 @@
              Asked::New => None,
          };
          self.check_parent(&at).await?;
@@ -8,4 +9,4 @@
 +        let Some(there) = self.named(name).await? else {
              return self.gone(&names, by, again.is_some()).await;
          };
-         if is_directory(&there) {
+         self.leases_are_of(&[Some(there.file)])?;

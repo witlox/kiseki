@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -719,7 +719,7 @@
+@@ -1149,7 +1149,7 @@
          room.grow(edit.needs(now.size))?;
          now.size = edit.keeps(now.size);
          let data = self.contents(&now).await?;
--        let buffer = WriteBuffer::new(self.who.clone(), &now, data, room, edit);
-+        let buffer = WriteBuffer::new(Requester::unidentified(self.tenant_id), &now, data, room, edit);
+-        let mut buffer = WriteBuffer::new(self.who.clone(), &now, data, room, edit);
++        let mut buffer = WriteBuffer::new(Requester::unidentified(self.tenant_id), &now, data, room, edit);
+         buffer.under = self.proof_of(file);
          self.buffers().insert(file, buffer);
          Ok(())
-     }

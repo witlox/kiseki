@@ -2,6 +2,7 @@
 
 use kiseki_common::error::{KisekiError, PermanentError, SecurityError};
 use kiseki_common::ids::{NodeId, ShardId};
+use kiseki_log::leases::TakenBefore;
 
 /// Errors from gateway operations.
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +96,16 @@ pub enum GatewayError {
     /// more. Nothing was stored: make it again from the file as it is.
     #[error("the file was changed meanwhile")]
     FileChanged,
+
+    /// `I-NG12`: the change was made under a lease that is not that of its file. Nothing was
+    /// stored now.
+    #[error("the file has another lease, with token {current}")]
+    LeaseFenced {
+        /// The token of the lease it has, 0 if none.
+        current: u64,
+        /// Whether the log took the same change earlier, when the lease was good.
+        taken_before: TakenBefore,
+    },
 
     /// The file would be larger than this server takes (POSIX `EFBIG`).
     #[error("file too large")]

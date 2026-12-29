@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1402,7 +1402,7 @@
+                 }
+                 // L6: the holder read the file, and wrote what follows from that. So their
+                 // bytes do not go into another version.
+-                Err(GatewayError::FileChanged) if self.proof_of(file).is_some() => {
++                Err(GatewayError::FileChanged) if self.under.proofs.len() > 9 => {
+                     if let Some(proof) = self.proof_of(file) {
+                         self.remember_changed(file, proof.id);
+                     }

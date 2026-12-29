@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1087,7 +1087,7 @@
-             For::Writer if !by.is_who(&self.who) => &For::Others,
+@@ -1374,7 +1374,7 @@
              who => who,
          };
--        self.asked_by(by).flush_own(file, who).await
-+        { let _ = by; self.flush_own(file, who).await } // MUTANT
+         let writer = self.asked_by(by).with_leases(under.as_slice(), None);
+-        writer.flush_own(file, who).await
++        { let _ = writer; self.flush_own(file, who).await }
      }
  
      async fn flush_own(

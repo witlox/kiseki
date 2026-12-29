@@ -132,9 +132,10 @@ impl AppendForwarder for SealedForwarder {
         leader_node: NodeId,
         mut req: AppendChunkAndDeltaRequest,
         seq: PerspectiveSeq,
+        under: Vec<kiseki_log::leases::LeaseProof>,
     ) -> Result<Placed, LogError> {
         req.delta = seal_request(self.codec.as_ref(), req.delta).await?;
-        self.inner.forward_once(leader_node, req, seq).await
+        self.inner.forward_once(leader_node, req, seq, under).await
     }
 
     async fn forward_decrement_chunk_refcount(
@@ -185,9 +186,10 @@ impl LogOps for SealedLog {
         &self,
         req: AppendChunkAndDeltaRequest,
         seq: PerspectiveSeq,
+        under: Vec<kiseki_log::leases::LeaseProof>,
     ) -> Result<Placed, LogError> {
         let req = self.seal_chunk_and_delta(req).await?;
-        self.inner.append_once(req, seq).await
+        self.inner.append_once(req, seq, under).await
     }
 
     async fn put_intent_and_fan(
@@ -288,6 +290,14 @@ impl LogOps for SealedLog {
 
     async fn read_index(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         self.inner.read_index(shard_id).await
+    }
+
+    async fn lease_call(
+        &self,
+        shard_id: ShardId,
+        call: kiseki_log::raft_shard_store::LeaseCall,
+    ) -> Result<kiseki_log::raft_shard_store::LeaseSaid, LogError> {
+        self.inner.lease_call(shard_id, call).await
     }
 
     async fn pin_call(

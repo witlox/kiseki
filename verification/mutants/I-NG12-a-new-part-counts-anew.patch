@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -419,7 +419,6 @@
+                 .iter()
+                 .map(|(file, row)| (*file, row.0))
+                 .collect(),
+-            last_token: given.last_token,
+             ..Self::default()
+         }
+     }

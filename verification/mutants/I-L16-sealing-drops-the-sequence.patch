@@ -1,11 +1,11 @@
 --- a/crates/kiseki-composition/src/sealing.rs
 +++ b/crates/kiseki-composition/src/sealing.rs
-@@ -187,7 +187,9 @@
-         seq: PerspectiveSeq,
+@@ -189,7 +189,9 @@
+         under: Vec<kiseki_log::leases::LeaseProof>,
      ) -> Result<Placed, LogError> {
          let req = self.seal_chunk_and_delta(req).await?;
--        self.inner.append_once(req, seq).await
-+        let _ = seq;
+-        self.inner.append_once(req, seq, under).await
++        let _ = (seq, under);
 +        let at = self.inner.append_chunk_and_delta_with_forwarding(req).await;
 +        at.map(Placed::In)
      }

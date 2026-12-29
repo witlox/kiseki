@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/leases.rs
++++ b/crates/kiseki-log/src/leases.rs
+@@ -327,7 +327,7 @@
+                 0 | 1 if says_none => return Judged::Fenced { current },
+                 0 => there = false,
+                 1 => there = true,
+-                _ => return Judged::Fenced { current },
++                _ => there = is_there,
+             }
+         }
+         if there {

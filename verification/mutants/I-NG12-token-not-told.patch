@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -339,7 +339,7 @@
+         workflow_ref: record.workflow.map(value).unwrap_or_default(),
+         bytes: if hints { 0 } else { record.bytes },
+         hints: if hints { record.bytes } else { 0 },
+-        fencing_token: record.token,
++        fencing_token: None,
+     }
+ }
+ 

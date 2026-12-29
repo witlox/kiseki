@@ -58,6 +58,8 @@ pub struct Asked<'a> {
     pub principal: Arc<str>,
     /// The workflow that they say it belongs to.
     pub workflow: Option<uuid::Uuid>,
+    /// The token of the lease that it is made under.
+    pub token: Option<u64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -232,6 +234,7 @@ impl Edge {
                 identity: self.identity(asked.who).await,
             },
             workflow: asked.workflow,
+            token: asked.token,
         };
         self.recorder.place(request, need, WITHIN).await
     }

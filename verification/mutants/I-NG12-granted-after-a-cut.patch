@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -920,7 +920,7 @@
+     /// Apply `Lease`. A file leaves the shard by a cut only. So it is here if it was after the
+     /// shard's last one, and if not the whole range is gone (ADR-042 §9.1, L1).
+     fn lease(&mut self, change: &LeaseChange, cut: Option<u64>) -> LeaseAnswer {
+-        if self.has_given_all() || cut != self.splits.last_cut() {
++        if self.has_given_all() || cut > Some(u64::MAX) {
+             return LeaseAnswer::LookAgain;
+         }
+         self.leases.change(change)

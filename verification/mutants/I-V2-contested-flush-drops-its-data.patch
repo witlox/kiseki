@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -725,7 +725,7 @@
+@@ -1430,7 +1430,7 @@
                  }
                  Err(GatewayError::FileChanged) => {
                      let busy = "others keep changing the file";
 -                    return Err(GatewayError::ServiceUnavailable(busy.into()));
 +                    return Err(GatewayError::Upstream(busy.into()));
                  }
+                 Err(e) if last.is_some() => return Err(Self::part_may_be_stored(e)),
                  Err(e) => return Err(e),
-             }

@@ -16,6 +16,7 @@ use kiseki_composition::{log_bridge, CompositionError};
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
 use kiseki_log::intent::PerspectiveSeq;
+use kiseki_log::leases::{LeaseProof, TakenBefore};
 use kiseki_log::traits::{AppendForwarder, LogOps, Placed};
 
 pub(crate) type SharedLog = Arc<dyn LogOps + Send + Sync>;
@@ -58,6 +59,8 @@ pub(crate) struct LoggedChange {
     pub once: Option<PerspectiveSeq>,
     /// The object that reads wait for, because it is about to go.
     pub deletes: Option<CompositionId>,
+    /// The leases that it is made under. Only with `once`.
+    pub under: Vec<LeaseProof>,
 }
 
 pub(crate) struct ChangeSender {
@@ -91,7 +94,10 @@ impl ChangeSender {
         );
         let (log, forwarder) = (self.log.as_ref(), self.forwarder.as_deref());
         let placed = match change.once {
-            Some(seq) => log_bridge::append_once_forwarding_to(log, forwarder, &append, seq).await,
+            Some(seq) => {
+                let under = &change.under;
+                log_bridge::append_once_forwarding_to(log, forwarder, &append, seq, under).await
+            }
             None => {
                 (log_bridge::append_forwarding_to(log, forwarder, &append).await).map(Placed::In)
             }
@@ -100,6 +106,13 @@ impl ChangeSender {
             Ok(Placed::In(seq)) => (seq, false),
             Ok(Placed::RuledOut(seq)) => (seq, true),
             Err(LogError::KeyOutOfRange(_)) => return Ok(Became::Moved),
+            // The log looked, and does not have it.
+            Err(
+                e @ LogError::LeaseFenced {
+                    taken_before: TakenBefore::No,
+                    ..
+                },
+            ) => return Err(e),
             Err(e) => {
                 if let Some(id) = change.named {
                     tokio::spawn(self.release_late(shard, tenant_id, Judged::Change(id)));

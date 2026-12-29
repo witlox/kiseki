@@ -37,6 +37,8 @@ pub struct Request {
     pub who: Who,
     /// The workflow that the client says it belongs to.
     pub workflow: Option<uuid::Uuid>,
+    /// The token of the lease that it is made under.
+    pub token: Option<u64>,
 }
 
 /// What is known of it when it has ended.
@@ -332,6 +334,7 @@ impl Recorder {
             object: ended.object,
             workflow: request.workflow,
             bytes: ended.bytes,
+            token: request.token,
         };
         state.pending.push(record.clone());
         record

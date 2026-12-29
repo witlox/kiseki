@@ -52,6 +52,7 @@ fn request() -> Request {
             identity: None,
         },
         workflow: None,
+        token: None,
     }
 }
 

@@ -3356,6 +3356,9 @@ pub async fn run_main(
         metrics.identity_provider_fetch_failures.clone(),
     );
     let native_writes_unattributed = metrics.native_writes_unattributed_total.clone();
+    let native_leases_renewed = metrics.native_lease_renewals_total.clone();
+    // I-NG14: this node's replicated drain, for the leases that its shards give.
+    let lease_drain: Arc<kiseki_gateway::native::lease_drain::LeaseDrain> = Arc::default();
     tokio::spawn(async move {
         if let Err(e) = crate::metrics::run_metrics_server(
             metrics_addr,
@@ -3810,6 +3813,17 @@ pub async fn run_main(
                 let export = Arc::clone(&export);
                 Box::pin(async move { export.serve(shard, &req) })
             }));
+            // ADR-042 §9.1 L1: a shard's leader gives a lease of a file that the shard has.
+            let (files, drain) = (gw.compositions_handle(), Arc::clone(&lease_drain));
+            shard_store.set_lease_hooks(kiseki_log::raft_shard_store::LeaseHooks {
+                files_here: Arc::new(move |shard, at, asked| {
+                    let files = Arc::clone(&files);
+                    Box::pin(kiseki_composition::leased::files_here(
+                        files, shard, at, asked,
+                    ))
+                }),
+                drains_for: Arc::new(move || drain.left()),
+            });
             let call: kiseki_composition::base_transfer::PageCallFn =
                 Arc::new(|addr: String, shard, req| {
                     Box::pin(async move {
@@ -4532,14 +4546,15 @@ pub async fn run_main(
         .with_tokens_refused_counter(native_tokens_refused)
         // I-NG19: the default policy counts unattributed writes. No tenant
         // requires workflow_ref until the tenant store carries the flag (D34a).
-        .with_unattributed_writes_counter(native_writes_unattributed),
+        .with_unattributed_writes_counter(native_writes_unattributed)
+        .with_renewed_leases_counter(native_leases_renewed)
+        .with_lease_drain(Arc::clone(&lease_drain)),
     );
     native_server.files().insert(&bootstrap_files);
     // ADR-042 §16.1 phase 6 / I-NG14: this node's replicated drain puts
-    // its native lease store into drain mode (and a cancel takes it out).
-    // Before this, nothing called `begin_drain` outside tests.
+    // the leases into drain mode (and a cancel takes them out).
     if let Some(hook) = apply_hook_for_registry.as_ref() {
-        hook.attach_lease_drain(Arc::clone(native_server.lease_store()));
+        hook.attach_lease_drain(lease_drain);
     }
     // ADR-042 §3.1 + §16.1 phase 4: the BindingSelector orchestrates
     // the three-phase startup. Each binding ships a probe; the

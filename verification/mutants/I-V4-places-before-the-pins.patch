@@ -1,14 +1,14 @@
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -1815,7 +1815,6 @@
+@@ -1879,7 +1879,6 @@
          }
          let mut inner = self.state();
          // First: which rows count for the index of places is a question of the pins.
 -        inner.pins = pins.unwrap_or_default();
+         inner.leases = leases.unwrap_or_default();
          if let Some(c) = chunks {
              let key = |(t, c): ChunkKeyBytes| (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
-             inner.cluster_chunk_state = c.rows.into_iter().map(|(k, v)| (key(k), v)).collect();
-@@ -1826,6 +1825,7 @@
+@@ -1891,6 +1890,7 @@
              let dead = dead.filter(|(_, e)| e.tombstoned).map(|(k, _)| *k);
              inner.newly_tombstoned = dead.collect();
          }

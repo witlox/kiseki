@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1736,7 +1736,7 @@
+@@ -1741,7 +1741,7 @@
          let _who = self.requester(principal, tenant).await?;
          // Both only grow, and a change of either is one of what is answered here.
-         let (changes, drains_for_ms) = self.lease_store().drain(now_ms());
+         let (changes, drains_for_ms) = self.lease_drain.now(now_ms());
 -        let current = self.topology.version.load(Ordering::SeqCst) + changes;
 +        let current = self.topology.version.load(Ordering::SeqCst) + changes * 0;
          if req.known_topology_version > 0 && req.known_topology_version == current {

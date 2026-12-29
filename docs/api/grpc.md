@@ -255,7 +255,7 @@ The streams hold open subscriptions and emit nothing.
   ops (`PathLookup`, `Getattr`, `Access`, `Setattr`, `ReadDir`, `Create`, `Mkdir`,
   `Symlink`, `Readlink`, `Unlink`, `Rmdir`, `RenameWithinShard`, `Read`,
   `Write`, `Fsync`; an error's message is the name of an errno),
-  leases, `FetchDek` / `BatchFetchDek`, and `GetTopology`.
+  [leases](#leases-on-files), `FetchDek` / `BatchFetchDek`, and `GetTopology`.
 - **AuditExportService** (`audit.proto`, **not served**):
   `StreamTenantAudit`, `GetAuditConfig`, `SetAuditConfig`.
 
@@ -288,6 +288,39 @@ them to be of one time. Only the native API has them.
 | `UNAVAILABLE` | This node cannot answer by the pin, for instance because it has started since. Ask another node, and if none can, make another pin |
 | `RESOURCE_EXHAUSTED` | A shard has too many pins (1024, and a tenant as many as are still free) |
 | `INVALID_ARGUMENT` | `ttl_ms` is 0 |
+| `UNIMPLEMENTED` | A server of one node has none |
+
+### Leases on files
+
+A client that reads a file, changes it and writes it back can take a lease on it first
+([ADR-042 §9.1](../decisions/adr/042-native-gateway-data-service.md)). Nobody else gets one meanwhile, at any node. If the client is cut off
+until its lease is over and somebody else has one, what it sends or stores later is refused, so it does not overwrite what they wrote.
+
+| RPC | What it does |
+|---|---|
+| `AcquireLease` | Takes the lease of a file, for `requested_ttl_ms` (0: 30 seconds; at most 5 minutes). Others get it 5 to 10 seconds after that. Answers the lease's id, its fencing token and how long it lasts, or `held` with the time that is left, without saying who has it |
+| `RenewFileLease` | The time begins again. The token stays. Do it after a third of the time |
+| `ReleaseFileLease` | Gives it back |
+| `UnderLease` | One `Write`, `Fsync`, `Setattr` of the size, `Create` that truncates, `Unlink` or `RenameWithinShard` (the lease of the renamed file comes first), done only if the id and token that it names are those of the file's lease |
+
+- **A lease is advisory.** It keeps apart the clients that take one. A write that names none is taken as ever: over S3, NFS, a mount, or a native
+  verb outside of `UnderLease`. If one of these changed the file since the holder wrote to it, the holder's `Fsync` is refused (`ECHANGED`) instead of
+  mixing both.
+- A write is safe when its `Fsync` was answered with OK, under the same lease. An `Fsync` outside of `UnderLease` says nothing about what was written
+  under a lease, even if it is answered with OK. After a refusal, take a new lease and read the file again.
+- To get or renew a lease takes the right to write to the file. A shard has room for 65,536 leases, and one identity for 1,024 of them.
+- The audit log has the token of each request that was made under a lease (`fencing_token`, or `fencing=` in `kiseki-admin operation-records read`).
+- **Upgrade all nodes before the first client takes a lease.** A node of an older version cannot read what a lease writes to the log.
+- `RenewLease` and `ReleaseLease`, which name no file, are answered with `UNIMPLEMENTED`.
+
+| Status | Meaning |
+|---|---|
+| `ABORTED`, `EFENCED current=<token> taken=<yes\|no\|unknown>` | The lease is not that of the file any more. Nothing was changed now. `taken` says whether the same request was done earlier. For an `Fsync` it is never `no`: the server may have stored a part of the data already |
+| `ABORTED`, `ECHANGED` | Somebody without a lease changed the file since the holder wrote to it |
+| `NOT_FOUND` | There is no such lease of yours |
+| `FAILED_PRECONDITION`, `EISDIR` | It is a directory |
+| `INVALID_ARGUMENT` | The change cannot be made under a lease, or not under these |
+| `RESOURCE_EXHAUSTED` | There are too many leases |
 | `UNIMPLEMENTED` | A server of one node has none |
 
 ## Discovery

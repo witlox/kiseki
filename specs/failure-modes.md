@@ -555,10 +555,10 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 
 | Field | Value |
 |---|---|
-| **Description** | A native POSIX client holding an exclusive Write lease on a file (I-NG10) crashes, exits without `ReleaseLease`, or partitions away from the cluster before the next `RenewLease`. |
+| **Description** | A native POSIX client holding an exclusive Write lease on a file (I-NG10) crashes, exits without `ReleaseFileLease`, or partitions away from the cluster before the next `RenewFileLease`. |
 | **Blast radius** | The one file under lease. Other files in the same namespace continue to operate. |
-| **Detection** | Lease TTL (default 30 s) expires without renewal; server-side lease tracker fires expiry. |
-| **Degradation** | Uncommitted writes on the dead lease are invalidated server-side. Subsequent `AcquireLease` from any client succeeds after expiry. The file's last-fsync'd state remains visible. |
+| **Detection** | Lease TTL (default 30 s) expires without renewal, in the time of the file's shard. |
+| **Degradation** | What was written under the dead lease and not stored is refused once another lease was granted. Subsequent `AcquireLease` from any client succeeds after expiry. The file's last-fsync'd state remains visible. |
 | **Recovery** | Automatic on TTL expiry. Operator can also force-revoke via the admin RPC (out of ADR-042 scope; deferred). |
 | **Severity** | **P3** (single-inode, bounded by TTL) |
 
