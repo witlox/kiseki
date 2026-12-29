@@ -85,6 +85,7 @@ theorem step_audit_prefix (hx : ∀ t c x h, l ≠ .expire t c x h) :
   | setHold i t on => exact List.prefix_append _ _
   | takeOn i t => exact List.prefix_append _ _
   | setPipeline i t on => exact List.prefix_append _ _
+  | giveUp i r => exact List.prefix_append _ _
   | setReads i k on => exact List.prefix_append _ _
   | _ => exact List.prefix_refl _
 
@@ -155,6 +156,19 @@ theorem step_pipeline (h : (rstep cfg S l).pipeline t ≠ S.pipeline t) :
   | advanceDerived j w => exact absurd (by dsimp only [rstep]; split <;> rfl) h
   | _ => exact absurd rfl h
 
+/-- `I-A8`: and only a recorded step has a pipeline go without a record. -/
+theorem step_given {r : Record} (h : r ∈ (rstep cfg S l).givenUp) (hn : r ∉ S.givenUp) :
+    ∃ i, l = .giveUp i r := by
+  cases l with
+  | giveUp i r' =>
+    rcases List.mem_append.1 h with h | h
+    · exact absurd h hn
+    · rw [List.mem_singleton.1 h]; exact ⟨i, rfl⟩
+  | ackIntent s d => exact absurd (by revert h; dsimp only [rstep]; split <;> exact id) hn
+  | ackSync s d => exact absurd (by revert h; dsimp only [rstep]; split <;> exact id) hn
+  | advanceDerived j w => exact absurd (by revert h; dsimp only [rstep]; split <;> exact id) hn
+  | _ => exact absurd h hn
+
 /-- `I-NG7`: and the switch for reads. -/
 theorem step_reads (h : (rstep cfg S l).readsOn k ≠ S.readsOn k) :
     ∃ i, l = .setReads i k ((rstep cfg S l).readsOn k) := by
@@ -192,6 +206,7 @@ theorem step_marker (hx : ∀ t c x h, l ≠ .expire t c x h) {c : Cls} {t : Ten
   | setHold i t on => simpa [rstep] using h
   | takeOn i t => simpa [rstep] using h
   | setPipeline i t on => simpa [rstep] using h
+  | giveUp i r => simpa [rstep] using h
   | setReads i k on => simpa [rstep] using h
   | _ => exact h
 
@@ -280,6 +295,9 @@ theorem step_records (e : Event) (he : e ∈ l.events S.now) :
     simp only [Label.events, List.mem_singleton] at he; subst he
     simp [rstep]
   | setPipeline i t on =>
+    simp only [Label.events, List.mem_singleton] at he; subst he
+    simp [rstep]
+  | giveUp i r =>
     simp only [Label.events, List.mem_singleton] at he; subst he
     simp [rstep]
   | setReads i k on =>
@@ -838,7 +856,9 @@ theorem ref_A {E : Exec} (hR : Reference E) (hF : InF E)
       trace_away hR,
       fun t x h => by rw [(trace_step hR t).2] at h ⊢; exact step_away h,
       fun t ten h => by rw [(trace_step hR t).2] at h ⊢; exact step_hold h,
-      fun t ten h => by rw [(trace_step hR t).2] at h ⊢; exact step_pipeline h⟩,
+      fun t ten h => by rw [(trace_step hR t).2] at h ⊢; exact step_pipeline h,
+      fun t r h hn => by rw [(trace_step hR t).2] at h; exact step_given h hn,
+      by rw [hR.1]; rfl⟩,
     ⟨fun t r hl hs => ?_, fun t k h => by rw [(trace_step hR t).2] at h ⊢; exact step_reads h⟩,
     hR.2.2,
     fun t₀ t h e he _ hin => Or.inl (Or.inl ?_)⟩
@@ -854,7 +874,7 @@ theorem ref_A {E : Exec} (hR : Reference E) (hF : InF E)
   · obtain ⟨he, hs⟩ := trace_step hR t
     rw [hs] at hn ⊢
     have h1 := step_leaves he hr hn
-    exact ⟨h1.1, fun _ => h1.2⟩
+    exact ⟨h1.1, fun _ => Or.inl h1.2⟩
   · rw [(trace_step hR t).2]; exact step_piped_sub hr
   · have he := (trace_step hR t).1
     rw [hl] at he

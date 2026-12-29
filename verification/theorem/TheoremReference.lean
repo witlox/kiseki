@@ -126,7 +126,7 @@ def Sys.retopo (cfg : Cfg) (S : Sys) (retire fresh : List ShardId)
 def enabled (cfg : Cfg) (S : Sys) : Label → Prop
   | .noop | .tick | .writeChunk _ | .rotateKey _ | .destroyKey _ _ | .emit _ _ _ => True
   | .crash _ | .repair _ | .kmsLoss _ | .loseChunk _ | .setHold _ _ _ | .setPipeline _ _ _
-  | .setReads _ _ _ | .setFull _ _ _ | .auditAway _ | .noRoom _ _ | .takeOn _ _ => True
+  | .giveUp _ _ | .setReads _ _ _ | .setFull _ _ _ | .auditAway _ | .noRoom _ _ | .takeOn _ _ => True
   | .expire t c x h => S.auditHold t = false ∧ S.horizon t c x ≤ h ∧
       h + cfg.aggWindow ≤ S.now ∧ S.lastAway x + cfg.aggWindow ≤ S.now ∧
       (h + cfg.retain t c ≤ S.now ∨ (c.deferred = true ∧ S.auditFull t x = true))
@@ -212,6 +212,9 @@ def rstep (cfg : Cfg) (S : Sys) : Label → Sys
   | .setPipeline id t on =>
       { S with pipeline := fun y => if y = t then on else S.pipeline y,
                audit := S.audit ++ [.single id t .policy S.now] }
+  | .giveUp id r =>
+      { S with givenUp := S.givenUp ++ [r],
+               audit := S.audit ++ [.single id r.tenant .policy S.now] }
   | .setReads id k on =>
       { S with readsOn := fun y => if y = k then on else S.readsOn y,
                audit := S.audit ++ [.single id k.1 .policy S.now] }

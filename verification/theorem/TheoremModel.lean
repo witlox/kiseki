@@ -244,6 +244,10 @@ structure Sys where
   readsOn : Key → Bool := fun _ => false
   /-- What the audit pipelines outside of Kiseki have taken. -/
   piped : List Record := []
+  /-- Records that a tenant's pipeline goes without, because its admin said so (G54). The code
+      forgets it when the pipeline is turned off, and tells the receiver what is missing;
+      neither is in the model, nor that they cannot be read. -/
+  givenUp : List Record := []
 
 /-- D6. `σ(t) = ⨆_{s ∈ M(t)} σ_s(t)`. -/
 def Sys.sigma (S : Sys) : State := fun k => (S.shards (S.map k)).visible k
@@ -348,6 +352,8 @@ inductive Label where
   | setHold (id : Nat) (t : TenantId) (on : Bool)
   /-- A tenant's audit pipeline is set or taken away: a policy change. -/
   | setPipeline (id : Nat) (t : TenantId) (on : Bool)
+  /-- The admin of its tenant has the pipeline go on without `r`: a policy change (G54). -/
+  | giveUp (id : Nat) (r : Record)
   /-- Reads of `k` are to be recorded, or not any more: a policy change. -/
   | setReads (id : Nat) (k : Key) (on : Bool)
   /-- A node's records of a tenant pass their limit of room, or are below it. -/
@@ -372,6 +378,7 @@ def Label.events (now : Nat) : Label → List Event
   | .ackSync s d => [⟨d.idem, d.key.1, .dataPlane, now, some s⟩]
   | .setHold id t _ => [⟨id, t, .policy, now, none⟩]
   | .setPipeline id t _ => [⟨id, t, .policy, now, none⟩]
+  | .giveUp id r => [⟨id, r.tenant, .policy, now, none⟩]
   | .setReads id k _ => [⟨id, k.1, .policy, now, none⟩]
   | .read r => if r.recorded then [⟨r.op, r.key.1, .dataPlane, now, none⟩] else []
   | .destroyKey t id => [⟨id, t, .keyLifecycle, now, none⟩]

@@ -17,7 +17,11 @@
     a lower one counts for later records only (`Since`).
   - the last flag is `auditFull`. The code says so of the tenant that has the most, when all
     that nothing keeps is more than the node's share.
-  No receiver can be set yet, so the code gives `hasReceiver = false`.
+  - `confirmed` means that the receiver has the record, or that the tenant's admin gave it up
+    (`LeavesByKernel`). The code takes a segment for confirmed that ended before what the
+    receiver confirmed of the node. That this is all it takes stands on tests: the answer says
+    up to where it has everything (`fetch.rs`), nothing that comes late is passed over
+    (`OfNode::hear_of`), and a receiver confirms what is on its disk.
   The predicates are restated byte-identical under `kernel-bridge-sync` markers.
 -/
 import TheoremLemmas
@@ -56,13 +60,13 @@ def MovesByKernel (E : Exec) : Prop :=
       (E.sys t).lastAway x ≤ away ∧ E.cfg.retain ten c ≤ kept
 
 /-- How a record leaves: only as one that the kernel let go, with the hold and the receiver of
-    its tenant, and confirmed only if the receiver has it. -/
+    its tenant, and confirmed only if the receiver has it, or the tenant's admin gave it up before. -/
 def LeavesByKernel (E : Exec) : Prop :=
   ∀ t, ∀ r ∈ (E.sys t).audit, r ∉ (E.sys (t + 1)).audit →
     ∃ confirmed ended deferred over leaves,
       SatisfiesIA8Leave ((E.sys t).auditHold r.tenant) ((E.sys t).pipeline r.tenant)
         confirmed ended deferred over leaves ∧ leaves = true ∧
-      (confirmed = true → r ∈ (E.sys (t + 1)).piped)
+      (confirmed = true → r ∈ (E.sys (t + 1)).piped ∨ r ∈ (E.sys t).givenUp)
 
 /-- What the kernel does not decide: the other parts of `A_retention`. -/
 def Around (E : Exec) : Prop :=
@@ -78,7 +82,9 @@ def Around (E : Exec) : Prop :=
   (∀ t ten, (E.sys (t + 1)).auditHold ten ≠ (E.sys t).auditHold ten →
     ∃ i, E.label t = .setHold i ten ((E.sys (t + 1)).auditHold ten)) ∧
   (∀ t ten, (E.sys (t + 1)).pipeline ten ≠ (E.sys t).pipeline ten →
-    ∃ i, E.label t = .setPipeline i ten ((E.sys (t + 1)).pipeline ten))
+    ∃ i, E.label t = .setPipeline i ten ((E.sys (t + 1)).pipeline ten)) ∧
+  (∀ t, ∀ r ∈ (E.sys (t + 1)).givenUp, r ∉ (E.sys t).givenUp → ∃ i, E.label t = .giveUp i r) ∧
+  (E.sys 0).givenUp = []
 
 /-- **Bridge to `I_A8`.** -/
 theorem bridge_I_A8 (E : Exec) (hm : MovesByKernel E) (hl : LeavesByKernel E) (ha : Around E) :
