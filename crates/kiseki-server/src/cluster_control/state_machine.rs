@@ -1279,6 +1279,19 @@ impl ControlStateMachine {
         inner.rights.providers.get(&tenant.0).cloned()
     }
 
+    /// `I-A8`: all tenants to which HIPAA applies, by their own tag or by that of a namespace.
+    pub(crate) async fn hipaa_tenants(&self) -> Vec<OrgId> {
+        use kiseki_composition::namespace::ComplianceTag::Hipaa;
+        let inner = self.inner.read().await;
+        let tags = inner.staleness.tenant_tags.iter();
+        let own = tags.filter(|(_, tags)| tags.contains(&Hipaa));
+        let namespaces = inner.namespaces.values();
+        let theirs = namespaces.filter(|n| n.fidelity.compliance_tags.contains(&Hipaa));
+        let all = own.map(|(id, _)| *id).chain(theirs.map(|n| n.tenant_id.0));
+        let all: std::collections::BTreeSet<_> = all.collect();
+        all.into_iter().map(OrgId).collect()
+    }
+
     /// I-K9: what bounds the age of a read of `namespace`, which is
     /// `tenant`'s: its preference, and whether HIPAA applies to it, by its own
     /// tag or by its organisation's. One this node has not heard of is held to

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -153,7 +153,7 @@
+         let of_records = to.kept_ms.is_some() || to.share_ppm.is_some();
+         if to.events_kept_ms.is_some() {
+             // Two changes could be carried out by half.
+-            if of_records || to.node.is_some() {
++            if of_records && to.node.is_some() {
+                 return Err(Status::invalid_argument(
+                     "how long the log's own events are kept is set by itself, for the cluster",
+                 ));

@@ -18,6 +18,8 @@ pub enum AuditResponse {
     Duplicate,
     /// To [`AuditCommand::Operations`].
     Operations(crate::operations::ledger::Answer),
+    /// To [`AuditCommand::Age`]: whether it was carried out.
+    Age(bool),
 }
 
 impl std::fmt::Display for AuditResponse {
@@ -26,6 +28,7 @@ impl std::fmt::Display for AuditResponse {
             Self::Appended => write!(f, "Appended"),
             Self::Ok => write!(f, "Ok"),
             Self::Duplicate => write!(f, "Duplicate"),
+            Self::Age(done) => write!(f, "Age({done})"),
             Self::Operations(answer) => write!(f, "Operations({answer:?})"),
         }
     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -665,7 +665,7 @@
+     #[must_use]
+     pub fn query_told(&self, q: &AuditQuery) -> (Vec<AuditEvent>, u64) {
+         let inner = super::state_machine::lock(&self.state);
+-        (inner.query(q), inner.horizon_ms(q.tenant_id))
++        (inner.query(q), 0)
+     }
+ 
+     /// Get the tip (latest sequence number) for a tenant or system shard.

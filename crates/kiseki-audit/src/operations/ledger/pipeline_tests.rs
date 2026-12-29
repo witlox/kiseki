@@ -426,10 +426,14 @@ fn a_snapshot_has_the_pipelines() {
     let generation = turn(&mut ledger, ONE, true);
     let some = up_to(&ledger, day(2) + 10);
     assert!(confirm(&mut ledger, ONE, generation, some));
+    let by = ledger.pipeline(tenant(ONE)).last.unwrap();
+    ledger.confirm_events(tenant(ONE), 7, &by);
     let text = serde_json::to_string(&ledger).unwrap();
     let copy: Ledger = serde_json::from_str(&text).unwrap();
     assert_eq!(copy, ledger);
     let told = copy.pipeline(tenant(ONE));
     assert!(told.on && told.last.is_some_and(|last| last.by == "receiver"));
     assert_eq!(told.nodes[0].to_ms, day(2) + 10);
+    // Or this voter would keep what the others remove.
+    assert_eq!(copy.events_confirmed(tenant(ONE).0), 7);
 }

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/raft/receiver.rs
++++ b/crates/kiseki-audit/src/raft/receiver.rs
+@@ -125,7 +125,6 @@
+         by: &Confirmed,
+     ) -> Answer {
+         let (nodes, holds, _) = self.receives(tenant, generation, of, events);
+-        self.operations.confirm(tenant, generation, of, by);
+         if holds {
+             self.operations.confirm_events(tenant, events, by);
+         }

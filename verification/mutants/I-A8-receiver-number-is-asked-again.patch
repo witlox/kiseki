@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/events.rs
++++ b/crates/kiseki-audit/src/operations/events.rs
+@@ -80,7 +80,7 @@
+         if let Some(last) = last {
+             parts.push(Part::Told(told.events));
+             parts.push(Part::ToldTo {
+-                generation: pipeline.generation,
++                generation: lists.pipeline(tenant).await?.generation,
+                 last,
+             });
+         }

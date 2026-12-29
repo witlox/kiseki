@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/ages.rs
++++ b/crates/kiseki-server/src/operation_records/ages.rs
+@@ -52,7 +52,7 @@
+         if self.last_ms != last_ms {
+             (self.last_ms, self.since) = (last_ms, now);
+         }
+-        now.duration_since(self.since) > NO_MARK
++        now.duration_since(self.since) > NO_MARK * 2
+     }
+ }
+ 

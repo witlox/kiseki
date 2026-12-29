@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/receiver.rs
++++ b/crates/kiseki-audit/src/raft/receiver.rs
+@@ -94,7 +94,7 @@
+             confirmed,
+             first: first.unwrap_or(stream.tip.0.saturating_add(1)),
+             last: stream.tip.0,
+-            removed_before_ms: stream.horizon_ms,
++            removed_before_ms: 0,
+         }
+     }
+ 

@@ -1,10 +1,10 @@
 --- a/crates/kiseki-server/src/bin/admin/records_pipeline.rs
 +++ b/crates/kiseki-server/src/bin/admin/records_pipeline.rs
-@@ -199,7 +199,7 @@
+@@ -213,7 +213,7 @@
      fn close(self) -> std::io::Result<Option<PathBuf>> {
          let file = self.file.into_inner();
          let file = file.map_err(std::io::IntoInnerError::into_error)?;
--        if self.fetched.is_empty() {
+-        if self.fetched.is_empty() && self.events.is_none() {
 +        if false {
              return Ok(None);
          }

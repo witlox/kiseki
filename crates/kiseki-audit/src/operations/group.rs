@@ -6,6 +6,7 @@ use kiseki_common::ids::{CompositionId, NodeId, OrgId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::events::Streams;
 use super::ledger::{Answer, Change, Held, LimitsOf, PipelineOf, Told, Waiting};
 use super::limits::SetLimits;
 use super::merge::List;
@@ -13,6 +14,7 @@ use super::places::{Filled, Places};
 use super::read::Lists;
 use super::ship::{Group, HandOver, NotTaken, Position, Start, Stored};
 use super::Record;
+use crate::raft::EventsTold;
 
 /// A question. New ones come last: it is sent by position.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +52,19 @@ pub enum Ask {
     Pipeline(OrgId),
     /// [`Ledger::waiting`].
     Waiting,
+    /// So long are the events of the group's own streams to be kept.
+    KeepEvents(u64),
+    /// How long that is.
+    EventsKept,
+    /// Events of a tenant's own stream.
+    Events {
+        /// Whose.
+        tenant: OrgId,
+        /// Those after this number. `None`: after the last that the receiver has confirmed.
+        after: Option<u64>,
+        /// So many at most.
+        limit: usize,
+    },
 }
 
 impl Ask {
@@ -64,11 +79,15 @@ impl Ask {
             | Self::Held(_)
             | Self::Pipeline(_)
             | Self::Waiting
+            | Self::KeepEvents(_)
+            | Self::EventsKept
+            | Self::Events { .. }
             | Self::Change(
                 Change::Limits { .. }
                 | Change::Hold { .. }
                 | Change::Pipeline { .. }
                 | Change::Confirm { .. }
+                | Change::Received { .. }
                 | Change::GiveUp { .. },
             ) => return None,
             Self::Change(Change::HandOver(file) | Change::Taken { file, .. }) => file.node,
@@ -112,6 +131,10 @@ pub enum Reply {
     Pipeline(PipelineOf),
     /// To [`Ask::Waiting`].
     Waiting(Vec<Waiting>),
+    /// To [`Ask::EventsKept`], in milliseconds.
+    EventsKept(u64),
+    /// To [`Ask::Events`].
+    Events(EventsTold),
 }
 
 impl<L: Link> Asked<L> {
@@ -217,6 +240,25 @@ impl<L: Link> Lists for Asked<L> {
     async fn pipeline(&self, tenant: OrgId) -> Result<PipelineOf, NotTaken> {
         match self.0.ask(Ask::Pipeline(tenant)).await? {
             Reply::Pipeline(pipeline) => Ok(pipeline),
+            _ => Err(mixed_up()),
+        }
+    }
+}
+
+impl<L: Link> Streams for Asked<L> {
+    async fn events(
+        &self,
+        tenant: OrgId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<EventsTold, NotTaken> {
+        let ask = Ask::Events {
+            tenant,
+            after,
+            limit,
+        };
+        match self.0.ask(ask).await? {
+            Reply::Events(told) => Ok(told),
             _ => Err(mixed_up()),
         }
     }

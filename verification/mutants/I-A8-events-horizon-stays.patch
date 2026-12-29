@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -319,7 +319,6 @@
+         };
+         let stay = self.events.partition_point(|e| e.sequence <= mark.last);
+         self.events.drain(..stay);
+-        self.horizon_ms = at_ms;
+         true
+     }
+ }

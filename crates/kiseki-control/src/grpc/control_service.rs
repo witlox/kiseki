@@ -1733,7 +1733,7 @@ mod hold_audit_tests {
             *trail.log.lock().unwrap(),
             vec![
                 "audit CN=ops-alice set lit-1 Requested",
-                "audit CN=ops-alice set lit-1 Refused(\"not the leader\")",
+                "audit CN=ops-alice set lit-1 Refused(\"Unavailable; the server's log says why\")",
             ]
         );
     }
@@ -1752,7 +1752,7 @@ mod hold_audit_tests {
             *trail.log.lock().unwrap(),
             vec![
                 "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Requested",
-                "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Refused(\"not the leader\")",
+                "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Refused(\"Unavailable; the server's log says why\")",
             ]
         );
     }

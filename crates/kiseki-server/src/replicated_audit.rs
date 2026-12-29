@@ -187,6 +187,10 @@ impl AuditOps for ReplicatedAudit {
         self.store.query(q)
     }
 
+    fn query_told(&self, q: &AuditQuery) -> (Vec<AuditEvent>, u64) {
+        self.store.query_told(q)
+    }
+
     fn tip(&self, tenant_id: Option<OrgId>) -> SequenceNumber {
         self.store.tip(tenant_id)
     }
@@ -385,6 +389,48 @@ mod tests {
         assert_eq!(audit.tip(Some(tenant)), queried[0].sequence);
         // Every node serves this log: the admin view reads one replica.
         assert!(audit.is_replicated());
+    }
+
+    /// `I-A8`: whoever reads through this is told what has left, or nothing seems to have happened.
+    #[tokio::test]
+    async fn a_reader_is_told_what_has_left_the_group() {
+        use kiseki_audit::operations::ledger::{Change, WINDOW_MS};
+        use kiseki_audit::operations::ship::HandOver;
+        use kiseki_audit::raft::{Age, RemoveEvents, EVENTS_KEPT_MS};
+        let (store, audit) = single_node().await;
+        audit.append_committed(emitted("then")).await.unwrap();
+        let (then, of) = (EVENTS_KEPT_MS, Some(OrgId(uuid::Uuid::from_u128(7))));
+        let mark = then + WINDOW_MS;
+        let over = mark + EVENTS_KEPT_MS;
+        let remove = RemoveEvents {
+            of,
+            to_ms: mark,
+            at_ms: over,
+        };
+        let steps = [
+            (then, Age::Mark { at_ms: then }),
+            (over, Age::Remove(remove)),
+        ];
+        let q = AuditQuery {
+            tenant_id: of,
+            from: SequenceNumber(0),
+            limit: 10,
+            event_type: None,
+        };
+        assert_eq!(audit.query_told(&q), (audit.query(&q), 0));
+        for (number, (complete_to_ms, age)) in (1..).zip(steps) {
+            for node in [3, 4] {
+                let file = HandOver {
+                    complete_to_ms,
+                    segments: Vec::new(),
+                    ..crate::operation_records::tests::file(node, number)
+                };
+                let taken = store.change_operations(Change::HandOver(file)).await;
+                taken.unwrap();
+            }
+            assert!(store.age(age).await.unwrap());
+        }
+        assert_eq!(audit.query_told(&q), (Vec::new(), mark));
     }
 
     /// A background record is committed too, though nothing waits for it.

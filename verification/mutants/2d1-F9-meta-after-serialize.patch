@@ -1,6 +1,6 @@
 --- a/crates/kiseki-audit/src/raft/state_machine.rs
 +++ b/crates/kiseki-audit/src/raft/state_machine.rs
-@@ -332,20 +332,21 @@
+@@ -345,21 +345,22 @@
      async fn build_snapshot(&mut self) -> Result<SnapshotOf<C>, io::Error> {
          // Copy under the lock, serialize and persist after it: readers
          // (2d's synchronous `AuditOps`) never wait on the disk.
@@ -13,6 +13,7 @@
 -                    shards: inner.shards.clone(),
 -                    origins: inner.origins.clone(),
 -                    operations: inner.operations.clone(),
+-                    ages: inner.ages.clone(),
 -                },
 -                inner.last_applied_log,
 -                inner.last_membership.clone(),
@@ -22,6 +23,7 @@
 +                shards: inner.shards.clone(),
 +                origins: inner.origins.clone(),
 +                operations: inner.operations.clone(),
++                ages: inner.ages.clone(),
 +            }
          };
          let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;

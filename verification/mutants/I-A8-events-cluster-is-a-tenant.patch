@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/control_audit.rs
++++ b/crates/kiseki-server/src/control_audit.rs
+@@ -522,7 +522,7 @@
+     phase: &AuditPhase,
+ ) -> (AuditEventType, Option<OrgId>, AuditText) {
+     let (event_type, tenant, text) = describe(action, phase);
+-    (event_type, tenant.filter(|t| *t != OrgId::CLUSTER), text)
++    (event_type, tenant.filter(|_| true), text)
+ }
+ 
+ #[tonic::async_trait]

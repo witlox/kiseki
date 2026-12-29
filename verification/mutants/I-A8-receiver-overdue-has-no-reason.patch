@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -348,7 +348,7 @@
+             let (of, first) = (tenant(key), mark.at_ms);
+             let since_ms = first.saturating_add(self.ages.kept(of, first));
+             let (held, receiver) = keepers.of(of);
+-            let receiver = receiver.filter(|_| !keepers.confirmed(of, mark));
++            let receiver = receiver.filter(|_| false);
+             let (why, by) = match (held, receiver) {
+                 (Some(by), _) => (Stays::Held, Some(by)),
+                 (None, Some(by)) => (Stays::Pipeline, Some(by)),

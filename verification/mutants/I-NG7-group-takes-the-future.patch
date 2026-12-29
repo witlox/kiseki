@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audit/src/raft/openraft_store.rs
 --- a/crates/kiseki-audit/src/raft/openraft_store.rs
 +++ b/crates/kiseki-audit/src/raft/openraft_store.rs
-@@ -467,7 +467,7 @@
-                 > crate::store::now_ms().saturating_add(crate::operations::AHEAD_MS)
-             {
+@@ -477,7 +477,7 @@
+             let mut heard = self.heard.lock().lock_or_die("audit.heard");
+             heard.hear(tokio::time::Instant::now(), file.node, is_ahead);
+             drop(heard);
+-            if is_ahead {
++            if is_ahead && file.node.0 == 0 {
                  // Its records could not be removed for as long as it is ahead (`I-A8`).
--                return Ok(Answer::NotNow);
-+                let _ = Answer::NotNow;
+                 return Ok(Answer::NotNow);
              }
-         }
-         if let Change::HandOver(file) = change {

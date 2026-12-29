@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -177,7 +177,7 @@
+ 
+     /// Whether the receiver has all events of `of` up to `mark`.
+     fn confirmed(&self, of: Option<OrgId>, mark: &StreamMark) -> bool {
+-        of.is_some_and(|of| mark.last.0 <= self.ledger.events_confirmed(of.0))
++        of.is_some_and(|of| mark.last.0 <= self.ledger.events_confirmed(of.0)) || of.is_some()
+     }
+ }
+ 

@@ -2941,7 +2941,7 @@ async fn api_audit_query(
     };
 
     // Local query first — always.
-    let local_events = audit.query(&query);
+    let (local_events, removed_before_ms) = audit.query_told(&query);
     let total = audit.total_events();
 
     // D5: fan out to peers when not explicitly local-only and not in
@@ -2964,6 +2964,8 @@ async fn api_audit_query(
             "available": true,
             "aggregated": false,
             "node_id": state.node_info.node_id,
+            // I-A8: 0 if none has left.
+            "removed_before_ms": removed_before_ms,
         }))
         .into_response();
     }
@@ -3190,6 +3192,13 @@ fn decode_chunked_local(input: &str) -> String {
     result
 }
 
+/// What a reader must not take for nothing having happened (`I-A8`).
+fn removed_before(before_ms: u64, now_ms: u64) -> Option<String> {
+    let days = now_ms.saturating_sub(before_ms) / kiseki_audit::operations::limits::DAY_MS;
+    let text = format!("What was recorded more than {days} days ago may have been removed.");
+    (before_ms > 0).then_some(text)
+}
+
 async fn fragment_audit_table(
     State(state): State<UiState>,
     Query(params): Query<AuditQueryParams>,
@@ -3229,9 +3238,13 @@ The audit log could not record this read, so it is not shown.</span></div>",
         limit: params.limit.unwrap_or(50),
         event_type,
     };
-    let events = audit.query(&query);
+    let (events, removed_before_ms) = audit.query_told(&query);
+    let now_ms = crate::operation_records::running::now_ms();
 
-    let mut html = String::from(
+    let mut html = removed_before(removed_before_ms, now_ms).map_or_else(String::new, |before| {
+        format!("<div class=\"alert-row\"><span class=\"msg\">{before}</span></div>")
+    });
+    html.push_str(
         "<table><thead><tr><th>Seq</th><th>Type</th><th>Tenant</th><th>Actor</th><th>Description</th></tr></thead><tbody>",
     );
     if events.is_empty() {
@@ -5137,6 +5150,9 @@ mod tests {
         fn query(&self, q: &AuditQuery) -> Vec<kiseki_audit::AuditEvent> {
             self.0.query(q)
         }
+        fn query_told(&self, q: &AuditQuery) -> (Vec<kiseki_audit::AuditEvent>, u64) {
+            (self.0.query(q), 1000)
+        }
         fn tip(&self, t: Option<kiseki_common::ids::OrgId>) -> kiseki_common::ids::SequenceNumber {
             self.0.tip(t)
         }
@@ -5158,6 +5174,28 @@ mod tests {
             .await
             .expect("body");
         serde_json::from_slice(&body).expect("json")
+    }
+
+    /// `I-A8`: a reader who finds nothing is told that something may have been there.
+    #[tokio::test]
+    async fn a_reader_is_told_what_has_been_removed() {
+        let state = drain_state(Arc::new(Replicated(kiseki_audit::store::AuditLog::new()))).await;
+        let told = cluster_audit_query(state.clone()).await;
+        assert_eq!(
+            (&told["events"], &told["removed_before_ms"]),
+            (&serde_json::json!([]), &1000.into())
+        );
+        let params = || serde_json::from_value(serde_json::json!({})).expect("params");
+        let page = |state| fragment_audit_table(State(state), Query(params()));
+        let body = |r: axum::response::Response| axum::body::to_bytes(r.into_body(), usize::MAX);
+        let shown = body(page(state).await.into_response()).await.expect("body");
+        assert!(String::from_utf8_lossy(&shown).contains("days ago may have been removed"));
+        let kept = drain_state(Arc::new(kiseki_audit::store::AuditLog::new())).await;
+        let shown = body(page(kept).await.into_response()).await.expect("body");
+        assert!(!String::from_utf8_lossy(&shown).contains("removed"));
+        let day = kiseki_audit::operations::limits::DAY_MS;
+        let text = removed_before(day, 3 * day + 5).expect("told");
+        assert!(text.contains("more than 2 days ago"), "{text}");
     }
 
     /// D29a 2d-3c (2d-1 review F2): over the replicated log the cluster

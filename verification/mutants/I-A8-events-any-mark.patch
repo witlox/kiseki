@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -274,7 +274,7 @@
+             return false;
+         };
+         let now = remove.at_ms.min(reached);
+-        let is_first = stream.marks.front().map(|m| m.at_ms) == Some(remove.to_ms);
++        let is_first = stream.marks.front().is_some();
+         let (held, receiver) = keepers.of(remove.of);
+         let kept_ms = self.ages.kept(remove.of, remove.to_ms);
+         let ended = retention_has_ended(remove.to_ms, now, kept_ms);

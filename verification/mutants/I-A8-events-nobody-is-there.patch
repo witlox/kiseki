@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/removal.rs
++++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
+@@ -281,7 +281,7 @@
+     pub(crate) fn there(&self) -> Vec<NodeId> {
+         let there = self.nodes.iter();
+         let there = there.filter(|(_, node)| !node.gone && node.last.is_some());
+-        there.map(|(id, _)| NodeId(*id)).collect()
++        there.map(|(id, _)| NodeId(*id)).take(0).collect()
+     }
+ 
+     /// Whether `tenant` has the most of what is there, and all together more than there may be

@@ -6,7 +6,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kiseki_audit::operations::fetch::{fetch, Fetched, NoAnswer};
+use kiseki_audit::operations::events::answer;
+use kiseki_audit::operations::fetch::{Fetched, NoAnswer};
 use kiseki_audit::operations::group::{Asked, Link};
 use kiseki_audit::operations::read::{read, Part, Question};
 use kiseki_audit::operations::ship::Objects;
@@ -141,13 +142,13 @@ impl<L: Link + Clone, O: Objects> RecordsReader for Reading<L, O> {
         Ok(self.answer(tenant, reader, look, parts))
     }
 
-    async fn fetch(&self, tenant: OrgId) -> Result<Parts, Status> {
+    async fn fetch(&self, tenant: OrgId, with_events: bool) -> Result<Parts, Status> {
         let reader = self.readers.begin(tenant, Who::Receiver)?;
         let (way, segments) = (self.way.clone(), Arc::clone(&self.segments));
         let (found, parts) = mpsc::channel(1);
         let look = async move {
-            let looked = fetch(&way, &*segments, tenant, now_ms(), &found).await;
-            looked.map_err(|e| match e {
+            let looked = answer(&way, &*segments, tenant, with_events, now_ms(), &found);
+            looked.await.map_err(|e| match e {
                 NoAnswer::NoPipeline => Status::failed_precondition(e.to_string()),
                 NoAnswer::NotNow(_) => Status::unavailable(e.to_string()),
             })
@@ -192,6 +193,14 @@ async fn pass_on(
     to: mpsc::Sender<pb::OperationRecordsPart>,
 ) -> Result<(), Status> {
     while let Some(part) = parts.recv().await {
+        let part = match part {
+            // No key opens anything in them, so they are there without one.
+            events @ (Part::Events { .. } | Part::Told(_) | Part::ToldTo { .. }) => {
+                taken(told(events, None), &to).await?;
+                continue;
+            }
+            part => part,
+        };
         // For each part: nothing is opened with a key for longer than the cache keeps it
         // (`I-K15`), however long the reading takes.
         let keys = match keys.tenant(tenant).await {
@@ -204,12 +213,19 @@ async fn pass_on(
                 )))
             }
         };
-        let taken = tokio::time::timeout(PATIENCE, to.send(told(part, keys.as_deref()))).await;
-        let why = "nobody took the records for a minute";
-        let taken = taken.map_err(|_| Status::deadline_exceeded(why))?;
-        taken.map_err(|_| Status::cancelled("nobody takes the records"))?;
+        taken(told(part, keys.as_deref()), &to).await?;
     }
     Ok(())
+}
+
+async fn taken(
+    part: pb::OperationRecordsPart,
+    to: &mpsc::Sender<pb::OperationRecordsPart>,
+) -> Result<(), Status> {
+    let taken = tokio::time::timeout(PATIENCE, to.send(part)).await;
+    let why = "nobody took the records for a minute";
+    let taken = taken.map_err(|_| Status::deadline_exceeded(why))?;
+    taken.map_err(|_| Status::cancelled("nobody takes the records"))
 }
 
 fn told(part: Part, keys: Option<&TenantKeyMaterial>) -> pb::OperationRecordsPart {
@@ -266,6 +282,31 @@ fn told(part: Part, keys: Option<&TenantKeyMaterial>) -> pb::OperationRecordsPar
             late: up_to.late,
         }),
         Part::More => part::Part::More(part::More {}),
+        Part::Events {
+            confirmed,
+            first,
+            removed_before_ms,
+        } => part::Part::Events(part::Events {
+            confirmed,
+            first,
+            removed_before_ms,
+        }),
+        Part::Told(events) => {
+            let events = events.into_iter().map(|event| part::Event {
+                sequence: event.sequence,
+                at_ms: event.at_ms,
+                r#type: event.kind,
+                actor: event.actor,
+                text: event.description,
+            });
+            part::Part::Told(part::Told {
+                events: events.collect(),
+            })
+        }
+        Part::ToldTo { generation, last } => part::Part::EventsFetched(pb::EventsFetched {
+            pipeline: generation,
+            last,
+        }),
     };
     pb::OperationRecordsPart { part: Some(part) }
 }

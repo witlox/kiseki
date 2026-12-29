@@ -1,6 +1,6 @@
 //! openraft state machine for Audit shards — append-only (I-A1).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeSet;
 
+use super::ages::{Ages, StreamMark};
 use super::types::{AuditResponse, AuditTypeConfig};
 use crate::event::{AuditEvent, AuditEventType};
-use crate::operations::ledger::Ledger;
+use crate::operations::ledger::{Change, Ledger};
 use crate::raft_store::AuditCommand;
 use crate::store::AuditQuery;
 use crate::text::AuditText;
@@ -33,8 +34,14 @@ pub(crate) enum ShardKey {
 /// Per-shard state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SmShard {
-    events: Vec<AuditEvent>,
-    tip: SequenceNumber,
+    pub(super) events: Vec<AuditEvent>,
+    pub(super) tip: SequenceNumber,
+    /// The first ones are over first. Their times go up, as the numbers do.
+    #[serde(default)]
+    pub(super) marks: VecDeque<StreamMark>,
+    /// What was taken before this has left (`I-A8`). It only advances.
+    #[serde(default)]
+    pub(super) horizon_ms: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,6 +62,8 @@ struct AuditSnapshot {
     /// A snapshot from before there were any does not have it.
     #[serde(default)]
     operations: Ledger,
+    #[serde(default)]
+    ages: Ages,
 }
 
 /// How many recent `origin_seq`s the state machine remembers per origin
@@ -110,6 +119,7 @@ pub struct AuditSmInner {
     pub(crate) origins: HashMap<String, OriginWindows>,
     /// What nodes handed over of the records of operations.
     pub(crate) operations: Ledger,
+    pub(super) ages: Ages,
     last_applied_log: Option<LogIdOf<C>>,
     last_membership: StoredMembershipOf<C>,
 }
@@ -121,6 +131,7 @@ impl AuditSmInner {
             shards: HashMap::new(),
             origins: HashMap::new(),
             operations: Ledger::default(),
+            ages: Ages::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -176,7 +187,7 @@ impl AuditSmInner {
     ///
     /// Returns `false` for an `AppendEventFrom` whose origin key was
     /// already applied: the record is not appended a second time.
-    fn apply_command(&mut self, cmd: &AuditCommand) -> bool {
+    pub(super) fn apply_command(&mut self, cmd: &AuditCommand) -> bool {
         if let AuditCommand::AppendEventFrom {
             origin_node,
             origin_incarnation,
@@ -243,7 +254,7 @@ impl AuditSmInner {
                 Some(timestamp.clone()),
             ),
             // Not an event: `apply` gives it to the ledger.
-            AuditCommand::Operations(_) => return false,
+            AuditCommand::Operations(_) | AuditCommand::Age(_) => return false,
         };
 
         let org_id = tenant_id.map(|b| OrgId(uuid::Uuid::from_bytes(b)));
@@ -251,6 +262,8 @@ impl AuditSmInner {
         let shard = self.shards.entry(key).or_insert_with(|| SmShard {
             events: Vec::new(),
             tip: SequenceNumber(0),
+            marks: VecDeque::new(),
+            horizon_ms: 0,
         });
 
         // I-A1: the verified kernel, as `AuditLog::append` uses. This is the
@@ -340,6 +353,7 @@ impl RaftSnapshotBuilder<C> for AuditStateMachine {
                     shards: inner.shards.clone(),
                     origins: inner.origins.clone(),
                     operations: inner.operations.clone(),
+                    ages: inner.ages.clone(),
                 },
                 inner.last_applied_log,
                 inner.last_membership.clone(),
@@ -389,8 +403,18 @@ impl RaftStateMachine<C> for AuditStateMachine {
             let response = match &entry.payload {
                 EntryPayload::Blank => AuditResponse::Ok,
                 EntryPayload::Normal(AuditCommand::Operations(change)) => {
-                    AuditResponse::Operations(inner.operations.apply(change))
+                    AuditResponse::Operations(match change {
+                        Change::Received {
+                            tenant,
+                            generation,
+                            of,
+                            events,
+                            by,
+                        } => inner.received(*tenant, *generation, of, *events, by),
+                        change => inner.operations.apply(change),
+                    })
                 }
+                EntryPayload::Normal(AuditCommand::Age(age)) => AuditResponse::Age(inner.age(age)),
                 EntryPayload::Normal(cmd) => {
                     if inner.apply_command(cmd) {
                         AuditResponse::Appended
@@ -437,6 +461,7 @@ impl RaftStateMachine<C> for AuditStateMachine {
         inner.shards = snap.shards;
         inner.origins = snap.origins;
         inner.operations = snap.operations;
+        inner.ages = snap.ages;
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())
@@ -462,6 +487,7 @@ impl RaftStateMachine<C> for AuditStateMachine {
             shards: inner.shards.clone(),
             origins: inner.origins.clone(),
             operations: inner.operations.clone(),
+            ages: inner.ages.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
@@ -503,6 +529,7 @@ mod snapshot_tests {
             shards: inner.shards.clone(),
             origins: inner.origins.clone(),
             operations: inner.operations.clone(),
+            ages: inner.ages.clone(),
         };
         let bytes = serde_json::to_vec(&snap).expect("snapshot serializes");
         let back: AuditSnapshot = serde_json::from_slice(&bytes).expect("snapshot parses");
@@ -561,6 +588,7 @@ mod snapshot_tests {
             shards: inner.shards.clone(),
             origins: inner.origins.clone(),
             operations: inner.operations.clone(),
+            ages: inner.ages.clone(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serializes");
         let back: AuditSnapshot = serde_json::from_slice(&bytes).expect("parses");
@@ -811,6 +839,60 @@ mod snapshot_tests {
             "the installed snapshot forgot the idempotency window"
         );
         assert_eq!(inner.event_count, 1);
+    }
+
+    /// `I-A8`: a node that was given a snapshot goes by the same marks, limits, tags and horizons
+    /// as the others, or it would keep or lose what they do not. One that has none yet is read.
+    #[tokio::test]
+    async fn an_installed_snapshot_keeps_the_age_of_events() {
+        use crate::operations::ledger::removal::tests::{at, day, ledger};
+        use crate::operations::tests::tenant;
+        use crate::raft::Age;
+        let mut a = AuditSmInner::new();
+        a.operations = ledger(Vec::new());
+        for n in [1, 2] {
+            assert!(a.apply_command(&super::snapshot_tests::from_origin(2, n)));
+            a.operations = at(&a.operations, day(n * 1000));
+            let at_ms = day(n * 1000);
+            assert!(a.age(&Age::Mark { at_ms }));
+        }
+        let first = a.removable_events(day(2000));
+        assert!(a.age(&Age::Remove(first[0])));
+        assert!(a.age(&Age::Hipaa(vec![tenant(1)])));
+        let kept_ms = day(90);
+        assert!(a.age(&Age::Keep { kept_ms }));
+        let (ages, stream) = (a.ages.clone(), a.shards[&ShardKey::System].clone());
+        let mut from = AuditStateMachine::new(Arc::new(std::sync::Mutex::new(a)));
+        let built = from.build_snapshot().await.expect("build_snapshot");
+        let mut old: serde_json::Value = serde_json::from_slice(built.snapshot.get_ref()).unwrap();
+
+        let inner = Arc::new(std::sync::Mutex::new(AuditSmInner::new()));
+        let mut to = AuditStateMachine::new(Arc::clone(&inner));
+        let installed = to.install_snapshot(&built.meta, built.snapshot).await;
+        installed.expect("install");
+        let again = to.get_current_snapshot().await.expect("current");
+        assert!(again.is_none(), "it has applied nothing");
+        let inner = lock(&inner);
+        assert_eq!(
+            (&inner.ages, inner.last_mark_ms() > day(2000)),
+            (&ages, true)
+        );
+        let restored = &inner.shards[&ShardKey::System];
+        assert_eq!(restored.marks, stream.marks);
+        assert_eq!(
+            (restored.marks.len(), restored.horizon_ms),
+            (1, stream.horizon_ms)
+        );
+        assert!(stream.horizon_ms > day(1000));
+
+        old.as_object_mut().unwrap().remove("ages");
+        for shard in old["shards"].as_array_mut().unwrap() {
+            let shard = shard[1].as_object_mut().unwrap();
+            assert!(shard.remove("marks").is_some() && shard.remove("horizon_ms").is_some());
+        }
+        let old: AuditSnapshot = serde_json::from_value(old).expect("from before there were any");
+        assert_eq!(old.ages, Ages::default());
+        assert!(old.shards[&ShardKey::System].marks.is_empty());
     }
 
     /// 2d-1 review F9: a snapshot's data and its meta come from one state.

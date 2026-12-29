@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/ages.rs
++++ b/crates/kiseki-server/src/operation_records/ages.rs
+@@ -15,7 +15,7 @@
+ 
+ /// So many times [`EVENT_REMOVALS`](kiseki_audit::raft::EVENT_REMOVALS), and so many marks of a
+ /// stream, in a round at most.
+-const BATCHES: usize = 32;
++const BATCHES: usize = 1;
+ const EVERY: Duration = Duration::from_secs(60);
+ /// When the admin hears of it that no mark is set.
+ const NO_MARK: Duration = Duration::from_secs(2 * 24 * 60 * 60);

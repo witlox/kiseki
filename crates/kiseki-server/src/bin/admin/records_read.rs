@@ -212,8 +212,24 @@ pub fn lines(part: Part, node: &mut u64, json: bool) -> String {
                 )
             };
         }
+        Part::Events(of) => {
+            let removed = Some(of.removed_before_ms).filter(|ms| *ms > 0).map(shown);
+            let line = serde_json::json!({
+                "events_after": of.confirmed, "first": of.first, "removed_before": removed,
+            });
+            let _ = writeln!(text, "{line}");
+        }
+        Part::Told(some) => {
+            for event in &some.events {
+                let line = serde_json::json!({
+                    "event": event.sequence, "at": shown(event.at_ms), "type": event.r#type,
+                    "actor": event.actor, "text": event.text,
+                });
+                let _ = writeln!(text, "{line}");
+            }
+        }
         // Not a part of what was done.
-        Part::Fetched(_) | Part::More(_) => {}
+        Part::Fetched(_) | Part::EventsFetched(_) | Part::More(_) => {}
     }
     text
 }
@@ -227,7 +243,12 @@ fn is_incomplete(part: &Part, from_ms: u64, to_ms: u64) -> bool {
                 || of.complete_to_ms < to_ms.max(1)
                 || from_ms < of.removed_before_ms
         }
-        Part::Records(_) | Part::Fetched(_) | Part::More(_) => false,
+        Part::Records(_)
+        | Part::Fetched(_)
+        | Part::More(_)
+        | Part::Events(_)
+        | Part::Told(_)
+        | Part::EventsFetched(_) => false,
         Part::Unreadable(_) => true,
     }
 }

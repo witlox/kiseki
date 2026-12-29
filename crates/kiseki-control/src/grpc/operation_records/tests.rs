@@ -146,6 +146,9 @@ async fn only_the_tenants_admin_turns_one_and_only_at_the_leader() {
 /// Gives back whom and what it was asked.
 struct Reader(Mutex<Vec<(OrgId, u64, u64)>>);
 
+/// Stands for the beginning if the receiver takes events.
+const EVENTS: u64 = 77;
+
 #[tonic::async_trait]
 impl RecordsReader for Reader {
     async fn read(&self, tenant: OrgId, from_ms: u64, to_ms: u64) -> Result<Parts, Status> {
@@ -153,8 +156,8 @@ impl RecordsReader for Reader {
         Ok(Box::pin(tonic::codegen::tokio_stream::empty()))
     }
 
-    async fn fetch(&self, tenant: OrgId) -> Result<Parts, Status> {
-        self.read(tenant, 0, 0).await
+    async fn fetch(&self, tenant: OrgId, events: bool) -> Result<Parts, Status> {
+        self.read(tenant, if events { EVENTS } else { 0 }, 0).await
     }
 }
 
@@ -251,11 +254,12 @@ impl RecordsKeeper for Keeper {
         &self,
         tenant: OrgId,
         fetched: Vec<pb::RecordsFetched>,
+        events: Option<pb::EventsFetched>,
         by: String,
-    ) -> Result<Vec<u64>, Status> {
+    ) -> Result<(Vec<u64>, bool), Status> {
         let mut all = self.confirmed.lock().unwrap();
         all.extend(fetched.iter().map(|f| (tenant, f.node_id, by.clone())));
-        Ok(vec![3])
+        Ok((vec![3], events.is_some_and(|e| e.last == 9)))
     }
 
     async fn give_up(&self, tenant: OrgId, node: NodeId, segment: Uuid) -> Result<(), Status> {
@@ -280,6 +284,7 @@ const LIMITS: RecordLimits = RecordLimits {
     node: Some(NodeId(3)),
     kept_ms: Some(86_400_000),
     share_ppm: None,
+    events_kept_ms: None,
 };
 
 fn limits() -> pb::SetRecordLimitsRequest {
@@ -287,6 +292,7 @@ fn limits() -> pb::SetRecordLimitsRequest {
         node_id: Some(3),
         kept_ms: Some(86_400_000),
         share_ppm: None,
+        events_kept_ms: None,
     };
     pb::SetRecordLimitsRequest {
         limits: Some(limits),
@@ -324,6 +330,53 @@ async fn a_cluster_admin_sets_the_limits_with_a_record() {
     let shown = by(root, "CN=root", pb::GetRecordLimitsRequest {});
     let shown = svc.get_record_limits(shown).await.unwrap().into_inner();
     assert_eq!(shown.limits, [limits().limits.unwrap()]);
+}
+
+/// By itself: else half of a request could be carried out.
+#[tokio::test]
+async fn how_long_events_are_kept_is_set_by_itself() {
+    let (svc, trail, keeper) = kept_by(Kept::default());
+    let events = pb::RecordLimits {
+        events_kept_ms: Some(400 * 86_400_000),
+        ..Default::default()
+    };
+    let set = |limits: pb::RecordLimits| {
+        let limits = Some(limits);
+        let ask = pb::SetRecordLimitsRequest { limits };
+        svc.set_record_limits(by(CallerRole::ClusterAdmin, "CN=root", ask))
+    };
+    for with in [
+        pb::RecordLimits {
+            node_id: Some(3),
+            ..events
+        },
+        pb::RecordLimits {
+            kept_ms: Some(86_400_000),
+            ..events
+        },
+        pb::RecordLimits {
+            share_ppm: Some(1000),
+            ..events
+        },
+    ] {
+        assert_eq!(set(with).await.unwrap_err().code(), Code::InvalidArgument);
+    }
+    assert!(keeper.limits.lock().unwrap().is_empty());
+    set(events).await.unwrap();
+    let to = RecordLimits {
+        events_kept_ms: events.events_kept_ms,
+        ..RecordLimits::default()
+    };
+    assert_eq!(*keeper.limits.lock().unwrap(), [to]);
+    let recorded = ControlAuditAction::ChangeRecordLimits(to);
+    assert_eq!(trail.one("CN=root"), recorded);
+    let shown = by(
+        CallerRole::ClusterAdmin,
+        "CN=root",
+        pb::GetRecordLimitsRequest {},
+    );
+    let shown = svc.get_record_limits(shown).await.unwrap().into_inner();
+    assert_eq!(shown.limits, [events]);
 }
 
 fn hold(tenant: Option<OrgId>, on: bool) -> pb::SetRecordHoldRequest {
@@ -383,6 +436,11 @@ async fn a_hold_is_set_by_either_admin_as_their_own() {
             Code::PermissionDenied,
         ),
         (CallerRole::ClusterAdmin, None, Code::InvalidArgument),
+        (
+            CallerRole::ClusterAdmin,
+            Some(OrgId::CLUSTER),
+            Code::InvalidArgument,
+        ),
         (CallerRole::Sre, Some(TENANT), Code::PermissionDenied),
         (CallerRole::Unknown, Some(TENANT), Code::PermissionDenied),
     ] {
@@ -446,6 +504,7 @@ fn confirm(count: usize) -> pb::ConfirmOperationRecordsRequest {
     };
     pb::ConfirmOperationRecordsRequest {
         fetched: vec![one; count],
+        events: None,
     }
 }
 
@@ -485,6 +544,14 @@ async fn the_tenants_admin_has_the_pipeline_with_a_record() {
     let by = (TENANT, 3, ADMIN.to_owned());
     assert_eq!(*keeper.confirmed.lock().unwrap(), [by]);
     assert!(trail.seen.lock().unwrap().is_empty());
+    let events = |last| pb::ConfirmOperationRecordsRequest {
+        events: Some(pb::EventsFetched { pipeline: 1, last }),
+        ..confirm(1)
+    };
+    for (last, holds) in [(9, true), (8, false)] {
+        let answer = svc.confirm_operation_records(admin(events(last))).await;
+        assert_eq!(answer.unwrap().into_inner().events, holds);
+    }
     let many = svc.confirm_operation_records(admin(confirm(FETCHED_MAX + 1)));
     assert_eq!(many.await.unwrap_err().code(), Code::InvalidArgument);
 
@@ -519,7 +586,7 @@ async fn nobody_else_has_a_tenants_pipeline() {
                 .await
                 .err(),
             svc.give_up_records(by(role, "x", give_up())).await.err(),
-            svc.fetch_operation_records(by(role, "x", pb::FetchOperationRecordsRequest {}))
+            svc.fetch_operation_records(by(role, "x", pb::FetchOperationRecordsRequest::default()))
                 .await
                 .err(),
         ];
@@ -532,9 +599,12 @@ async fn nobody_else_has_a_tenants_pipeline() {
     assert!(keeper.given_up.lock().unwrap().is_empty());
     assert!(reader.0.lock().unwrap().is_empty());
     assert!(trail.seen.lock().unwrap().is_empty());
-    let ask = pb::FetchOperationRecordsRequest {};
+    let ask = pb::FetchOperationRecordsRequest::default();
     assert!(svc.fetch_operation_records(admin(ask)).await.is_ok());
-    assert_eq!(reader.0.lock().unwrap()[0].0, TENANT);
+    let ask = pb::FetchOperationRecordsRequest { events: true };
+    assert!(svc.fetch_operation_records(admin(ask)).await.is_ok());
+    let asked = [(TENANT, 0, 0), (TENANT, EVENTS, 0)];
+    assert_eq!(*reader.0.lock().unwrap(), asked);
 
     let waiting = |role| by(role, "x", pb::ListWaitingRecordsRequest {});
     let refused = svc

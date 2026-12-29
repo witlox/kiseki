@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/receiver.rs
++++ b/crates/kiseki-audit/src/raft/receiver.rs
+@@ -111,7 +111,7 @@
+         let has = self.operations.events_confirmed(tenant.0);
+         // The stream has to have got that far.
+         let holds = self.operations.is_pipeline(tenant, generation)
+-            && SequenceNumber(events) <= self.tip(Some(tenant));
++            ;
+         (nodes, holds, is_news || holds && has < events)
+     }
+ 

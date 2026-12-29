@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -130,7 +130,7 @@
+     fn kept(&self, of: Option<OrgId>, at_ms: u64) -> u64 {
+         let kept = self.marks.get(&at_ms).copied().unwrap_or(u64::MAX);
+         // The system's may matter to any tenant (`I-A2`).
+-        let hipaa = of.map_or(!self.hipaa.is_empty(), |of| self.hipaa.contains(&of.0));
++        let hipaa = of.map_or(false, |of| self.hipaa.contains(&of.0));
+         if hipaa {
+             kept.max(HIPAA_KEPT_MS)
+         } else {

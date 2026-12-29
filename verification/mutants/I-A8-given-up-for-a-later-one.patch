@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
 +++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
-@@ -178,7 +178,7 @@
-         segment: CompositionId,
-     ) -> bool {
+@@ -129,7 +129,7 @@
+     /// Whether the tenant has a pipeline, and that is `generation`.
+     pub(crate) fn is_pipeline(&self, tenant: OrgId, generation: u64) -> bool {
          let there = self.pipelines.get(&tenant.0);
--        if there.is_none_or(|p| !p.on || p.generation != generation) {
-+        if there.is_none_or(|p| !p.on) {
-             return false;
-         }
-         let node = self.nodes.get_mut(&node.0);
+-        there.is_some_and(|p| p.on && p.generation == generation)
++        there.is_some_and(|p| p.on)
+     }
+ 
+     /// The tenants that have a pipeline.

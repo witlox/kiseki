@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -20,7 +20,7 @@
+     generation: u64,
+     last: Option<Confirmed>,
+     /// The receiver has the events of the tenant's own stream up to this number.
+-    #[serde(default)]
++    #[serde(skip)]
+     events: u64,
+ }
+ 

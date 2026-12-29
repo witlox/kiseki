@@ -1,11 +1,16 @@
+diff --git a/crates/kiseki-server/src/operation_records/reading.rs b/crates/kiseki-server/src/operation_records/reading.rs
 --- a/crates/kiseki-server/src/operation_records/reading.rs
 +++ b/crates/kiseki-server/src/operation_records/reading.rs
-@@ -115,10 +115,11 @@
+@@ -192,6 +192,7 @@
      mut parts: mpsc::Receiver<Part>,
      to: mpsc::Sender<pb::OperationRecordsPart>,
  ) -> Result<(), Status> {
 +    let kept = keys.tenant(tenant).await;
      while let Some(part) = parts.recv().await {
+         let part = match part {
+             // No key opens anything in them, so they are there without one.
+@@ -203,7 +204,7 @@
+         };
          // For each part: nothing is opened with a key for longer than the cache keeps it
          // (`I-K15`), however long the reading takes.
 -        let keys = match keys.tenant(tenant).await {

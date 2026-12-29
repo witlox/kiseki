@@ -126,6 +126,16 @@ async fn then_none_left(w: &mut KisekiWorld) {
     w.people.filled[0] = metric(w, "kiseki_audit_records_device_permille").await;
 }
 
+/// That is what tells it later which of them are old enough to leave (ADR-009 §8). Only the group's
+/// leader has it.
+#[then("the audit log has set the time from which its own events grow old")]
+async fn then_marked(w: &mut KisekiWorld) {
+    let marked = metric(w, "kiseki_audit_events_marked_timestamp_seconds").await;
+    let latest = marked.into_iter().max().unwrap_or(0) * 1000;
+    let day = 24 * 60 * 60 * 1000;
+    assert!(latest.abs_diff(now_ms()) < day, "I-A8: {marked:?}");
+}
+
 #[when("the tenant's admin lifts the hold")]
 async fn when_lifted(w: &mut KisekiWorld) {
     let held = hold(w, "off");
@@ -212,6 +222,16 @@ async fn when_received(w: &mut KisekiWorld) {
     }
     let now = as_admin(w, &["pipeline", "show"]).expect("an answer");
     assert!(now["last_confirmed"].is_string(), "{now}");
+}
+
+/// The first of them is older than the pipeline, or is that it was turned on.
+#[then("the receiver has the tenant's own events too, once")]
+async fn then_events(w: &mut KisekiWorld) {
+    let events = told_by(&w.people.received).events;
+    let turned = |(_, text): &&(u64, String)| text == "SetRecordPipeline, on: applied";
+    assert_eq!(events.iter().filter(turned).count(), 1, "{events:?}");
+    let numbers = events.iter().map(|(number, _)| *number);
+    assert!(numbers.eq(1..=events.len() as u64), "{events:?}");
 }
 
 /// Also of those that the audit log does not have any more.

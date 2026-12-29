@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -193,7 +193,7 @@
+             return false;
+         };
+         let ages = &mut self.ages;
+-        ages.marks.insert(time, ages.highest_ms);
++        ages.marks.insert(time, ages.kept_ms);
+         ages.highest_ms = ages.kept_ms;
+         ages.last_mark_ms = time;
+         let mut first = time;

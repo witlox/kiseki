@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -610,7 +610,7 @@
+             }
+             Ask::KeepEvents(kept_ms) => {
+                 let kept = self.age(Age::Keep { kept_ms }).await?;
+-                Ok(Reply::Change(if kept {
++                Ok(Reply::Change(if kept || kept_ms > 0 {
+                     Answer::Done
+                 } else {
+                     Answer::NotNow

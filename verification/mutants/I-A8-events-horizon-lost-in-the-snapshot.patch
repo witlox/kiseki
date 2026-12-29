@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -40,7 +40,7 @@
+     #[serde(default)]
+     pub(super) marks: VecDeque<StreamMark>,
+     /// What was taken before this has left (`I-A8`). It only advances.
+-    #[serde(default)]
++    #[serde(skip)]
+     pub(super) horizon_ms: u64,
+ }
+ 

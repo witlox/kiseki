@@ -121,7 +121,7 @@ kiseki-admin topology namespace-set-read-staleness <namespace> <ms>|default
 
 A namespace given by name is the S3 bucket of that name. One given as a UUID is the namespace with that id, not the bucket named so. Tags (`hipaa`, `gdpr`, `revfadp`) can only be given at creation. A namespace may prefer
 how old an S3, object or native read may be: 2000 to 10000 ms, 5000 by default. A HIPAA tag on the namespace or its organization
-holds every read to 2000 ms, whatever the namespace prefers (I-K9). Send both commands to the leader of the control plane; another node refuses them.
+holds every read to 2000 ms, whatever the namespace prefers (I-K9), and keeps the tenant's audit events for 6 years at least (I-A8). Send both commands to the leader of the control plane; another node refuses them.
 
 ### audit query
 
@@ -131,7 +131,8 @@ kiseki-admin audit query [--tenant <uuid>] [--type key-rotation] [--limit 200] [
 
 Reads the responding node's replica of the replicated audit log (D29a). `--tenant` needs `KISEKI_AUDIT_CROSS_TENANT_READ=true` on the server: a tenant-scoped read from the admin surface is a documented downgrade per I-A3 and is logged in that tenant's audit shard. `--local-only` is also accepted. `--type` accepts any
 `AuditEventType` variant in kebab- or PascalCase (`key-rotation`,
-`KeyRotation`, `KEYROTATION`).
+`KeyRotation`, `KEYROTATION`). Old events leave the log (`operation-records limits events`); the last line then says before when
+(`removed_before_ms` in JSON), also if nothing is found.
 
 ### snapshot
 
@@ -483,6 +484,7 @@ kiseki-admin operation-records read <from> [<to>]
 kiseki-admin operation-records hold show|on|off [<tenant>]
 kiseki-admin operation-records limits show
 kiseki-admin operation-records limits [node <id>] [<n> days] [<n> percent]
+kiseki-admin operation-records limits events <n> days
 kiseki-admin operation-records pipeline show|on|off
 kiseki-admin operation-records receive <directory> [once]
 kiseki-admin operation-records pipeline give-up <node> <segment>
@@ -534,11 +536,19 @@ than 1% of its capacity. A cluster admin sets other limits with `limits`: `limit
 in front for the records of one node, whose own limits then count instead of the cluster's. At least 1 day, and 0.1 to 10
 percent. **A lower limit counts only for records that are made after it was set**, so nobody can use it to remove the record of what they did.
 
+What the audit log keeps besides the records of operations (keys, logins, admin actions, policies, workflows: `kiseki-admin audit query`
+shows them) leaves after 1 year. `limits events 730 days` sets that for the cluster, to 90 days at least and 3653 at most. A lower limit counts here too only for
+what comes after it, and a higher one for all that is there. For a tenant with the `hipaa` tag, or with a namespace that has it, they stay for 6 years,
+or the limit if that is longer, also after the tag is gone. Those of no tenant stay as long as the longest of any tenant's, and none
+of them leaves while there is a hold of any tenant.
+Of a tenant with a pipeline none leaves before the receiver has it. The age counts from a time that
+the nodes agree on about once a day, so they can stay a day longer. A server of one node never removes any.
+
 `hold on` keeps all records of a tenant, whatever the limits say. The tenant's admin sets it for the own tenant, a cluster admin
 names the tenant. Each lifts only their own hold: with both set, records stay until both are lifted. The answer says since when it holds
 and what had already been removed. What a hold keeps does not count towards the 1%. A change of the limits, and each hold that is set or lifted, is recorded.
 
-With the `pipeline` on, no record of your tenant leaves the audit log before your receiver has said that it has it. A
+With the `pipeline` on, no record of your tenant, of an operation or of what else the audit log keeps for it, leaves the audit log before your receiver has said that it has it. A
 receiver is any program that calls `FetchOperationRecords` and `ConfirmOperationRecords`; `receive` is one that comes with
 kiseki. It writes the records into files of JSON lines in `<directory>`, as `read --json` prints them, confirms what is on
 the disk, and asks again every minute. With `once` it ends when there is nothing more, and with an error if that is not all. Without
@@ -547,12 +557,14 @@ else goes wrong it prints, and tries again. Give it more than one address with `
 
 - A file that ends in `.jsonl` is whole. Take files away as you like; the receiver never reads them again. Only its owner can read it.
 - **Give each tenant a directory of its own**: the lines do not say whose they are.
-- A record can come twice: tell it by `node`, `sequence` and `at`. The last line about a gap that begins at the same time replaces
+- What admins did in your tenant, keys, logins and workflows come first, each a line with `event`, its number. These numbers go up one by one; if one is missing, an earlier file has it;
+  a line with `events_after` says which one comes next and up to when older ones had been removed.
+- A record can come twice: tell it by `node`, `sequence` and `at`, or by `event`. The last line about a gap that begins at the same time replaces
   the earlier ones.
 - **Run one receiver for a tenant.** What one confirms another may never get.
 - **It holds the certificate of the tenant's admin, which can also destroy the tenant's key.** Run it where you would keep that certificate.
 - While no receiver comes, records stay beyond their 30 days, until your tenant has no more room for records. Then new ones are missing, and
-  the audit log says so. `pipeline show` says up to when each node's records are confirmed, and by whom last.
+  the audit log says so. `pipeline show` says up to when each node's records are confirmed, up to which number the events, and by whom last.
 - If records of a node cannot be read, nothing after them is confirmed either. Most often that passes. If it does not, `pipeline give-up` goes
   on without that one segment; the receiver names it, and the next file has a line with `"given_up": true` in the place of its records. To give one up, and to turn the pipeline on or off, is recorded.
 - Off and on again begins from the beginning.

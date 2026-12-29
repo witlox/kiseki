@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-server/src/bin/admin/records_pipeline.rs b/crates/kiseki-server/src/bin/admin/records_pipeline.rs
 --- a/crates/kiseki-server/src/bin/admin/records_pipeline.rs
 +++ b/crates/kiseki-server/src/bin/admin/records_pipeline.rs
-@@ -186,7 +186,7 @@
-                 self.fetched.insert(up_to.node_id, *up_to);
+@@ -196,7 +196,7 @@
              }
+             Part::EventsFetched(up_to) => self.events = Some(*up_to),
              Part::More(_) => self.is_more = true,
 -            Part::Unreadable(what) if !what.given_up => {
 +            Part::Unreadable(what) if !what.given_up || true => {
                  self.unreadable.push((self.node, what.clone()));
              }
-             Part::Unreadable(_) | Part::Node(_) | Part::Records(_) => {}
+             Part::Unreadable(_)

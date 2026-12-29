@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/ages.rs
++++ b/crates/kiseki-server/src/operation_records/ages.rs
+@@ -49,7 +49,7 @@
+ 
+ impl Marks {
+     fn is_late(&mut self, last_ms: u64, now: Instant) -> bool {
+-        if self.last_ms != last_ms {
++        if self.last_ms < last_ms {
+             (self.last_ms, self.since) = (last_ms, now);
+         }
+         now.duration_since(self.since) > NO_MARK

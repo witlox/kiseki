@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -196,7 +196,7 @@
+         let lately = |at: Option<Instant>| at.is_some_and(|at| now.duration_since(at) < HEARD);
+         let agree = nodes.iter().filter(|node| {
+             let [taken, ahead] = self.0.get(node).copied().unwrap_or_default();
+-            lately(taken) && !lately(ahead)
++            !lately(ahead)
+         });
+         agree.count() * 2 > nodes.len()
+     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -603,7 +603,7 @@
+             format!("has to forward request to: {to}")
+         }
+         other => other.to_string(),
+-    };
++    } + "10.0.0.7";
+     std::io::Error::other(format!("control client_write: {why}"))
+ }
+ 

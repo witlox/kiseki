@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -603,7 +603,7 @@
+             Ask::Held(tenant) => {
+                 let look = move |state: &AuditSmInner| {
+                     let mut held = state.operations.held(tenant);
+-                    held.from_ms = held.from_ms.max(state.horizon_ms(Some(tenant)));
++                    let _ = state.horizon_ms(Some(tenant));
+                     Reply::Held(held)
+                 };
+                 self.now(look).await

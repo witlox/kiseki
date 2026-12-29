@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
 +++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
-@@ -138,7 +138,7 @@
- 
-     fn those_that_hold(&self, tenant: OrgId, generation: u64, of: &[UpTo]) -> Vec<UpTo> {
+@@ -129,7 +129,7 @@
+     /// Whether the tenant has a pipeline, and that is `generation`.
+     pub(crate) fn is_pipeline(&self, tenant: OrgId, generation: u64) -> bool {
          let there = self.pipelines.get(&tenant.0);
--        if there.is_none_or(|p| !p.on || p.generation != generation) {
-+        if there.is_none_or(|p| !p.on) {
-             return Vec::new();
-         }
-         let holds = of.iter().filter(|up_to| {
+-        there.is_some_and(|p| p.on && p.generation == generation)
++        there.is_some_and(|p| p.on)
+     }
+ 
+     /// The tenants that have a pipeline.

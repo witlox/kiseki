@@ -14,6 +14,7 @@ use super::ledger::{PipelineOf, Told};
 use super::record::Record;
 use super::segment::{hash, NotASegment, Segment};
 use super::ship::{NotTaken, Objects, Stored};
+use crate::raft::EventTold;
 
 /// So many records are given at a time.
 pub(super) const AT_ONCE: usize = 1000;
@@ -72,6 +73,24 @@ pub enum Part {
     },
     /// For the receiver of a pipeline.
     Fetched(Fetched),
+    /// For the receiver of a pipeline, before the events of the tenant's own stream.
+    Events {
+        /// It had those up to this number.
+        confirmed: u64,
+        /// The first that is still there, or the next one if there is none.
+        first: u64,
+        /// Before what time events may have left. 0: none has.
+        removed_before_ms: u64,
+    },
+    /// Events, in the order of their numbers.
+    Told(Vec<EventTold>),
+    /// Whoever has everything up to this part has all events up to this number.
+    ToldTo {
+        /// Of which pipeline.
+        generation: u64,
+        /// The number.
+        last: u64,
+    },
     /// The last part of an answer for the receiver of a pipeline, if there is more than it has.
     More,
 }

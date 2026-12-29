@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -171,7 +171,7 @@
+                 true
+             }
+             Age::Hipaa(tenants) => {
+-                self.ages.hipaa.extend(tenants.iter().map(|t| t.0));
++                self.ages.hipaa = tenants.iter().map(|t| t.0).collect();
+                 true
+             }
+             Age::Remove(remove) => self.remove_events(remove),

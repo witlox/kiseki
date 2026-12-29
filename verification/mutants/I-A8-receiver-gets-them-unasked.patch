@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/events.rs
++++ b/crates/kiseki-audit/src/operations/events.rs
+@@ -41,7 +41,7 @@
+     now_ms: u64,
+     to: &mpsc::Sender<Part>,
+ ) -> Result<(), NoAnswer> {
+-    let is_more = with_events && events(lists, tenant, to).await?;
++    let is_more = (with_events || true) && events(lists, tenant, to).await?;
+     fetch(lists, objects, tenant, now_ms, is_more, to).await
+ }
+ 

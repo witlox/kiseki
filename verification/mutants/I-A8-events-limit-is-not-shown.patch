@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/keeping.rs
++++ b/crates/kiseki-server/src/operation_records/keeping.rs
+@@ -48,7 +48,7 @@
+             return Err(mixed_up());
+         };
+         for cluster in limits.iter_mut().filter(|of| of.node.is_none()) {
+-            cluster.events_kept_ms = Some(events_ms);
++            cluster.events_kept_ms = Some(events_ms).filter(|ms| *ms == 0);
+         }
+         Ok(limits)
+     }

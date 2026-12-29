@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -2965,7 +2965,7 @@
+             "aggregated": false,
+             "node_id": state.node_info.node_id,
+             // I-A8: 0 if none has left.
+-            "removed_before_ms": removed_before_ms,
++            "removed_before_ms": 0 * removed_before_ms,
+         }))
+         .into_response();
+     }

@@ -27,13 +27,14 @@ pub const AUDIT_RAFT_GROUP_ID: ShardId = ShardId(Uuid::from_u128(
     0x6175_6469_745f_5261_6674_4772_6f75_7000_u128, // "audit_RaftGroup" ASCII
 ));
 
+use super::ages::{Age, EventsDue, Heard};
 use super::state_machine::{AuditSmInner, AuditStateMachine};
 use super::types::AuditTypeConfig;
 use crate::error::AuditError;
 use crate::event::AuditEvent;
 use crate::health::{AuditHealth, AuditStatus};
 use crate::operations::group::{Ask, Reply};
-use crate::operations::ledger::{Answer, Change, Ledger};
+use crate::operations::ledger::{Answer, Change, Ledger, Waiting};
 use crate::operations::places::Fills;
 use crate::raft_store::AuditCommand;
 use crate::store::AuditQuery;
@@ -123,6 +124,8 @@ pub struct OpenRaftAuditStore {
     seats: Option<std::path::PathBuf>,
     /// How full the nodes said their disks are, if this one leads.
     fills: std::sync::Mutex<Fills>,
+    /// What it said, as the group's leader, to those that hand over files.
+    heard: std::sync::Mutex<Heard>,
 }
 
 impl OpenRaftAuditStore {
@@ -246,6 +249,7 @@ impl OpenRaftAuditStore {
             node_id,
             seats,
             fills: std::sync::Mutex::default(),
+            heard: std::sync::Mutex::default(),
         })
     }
 
@@ -468,9 +472,12 @@ impl OpenRaftAuditStore {
     /// it may have been carried out.
     pub async fn change_operations(&self, mut change: Change) -> Result<Answer, AppendFromError> {
         if let Change::HandOver(file) | Change::Taken { file, .. } = &change {
-            if file.complete_to_ms
-                > crate::store::now_ms().saturating_add(crate::operations::AHEAD_MS)
-            {
+            let latest = crate::store::now_ms().saturating_add(crate::operations::AHEAD_MS);
+            let is_ahead = file.complete_to_ms > latest;
+            let mut heard = self.heard.lock().lock_or_die("audit.heard");
+            heard.hear(tokio::time::Instant::now(), file.node, is_ahead);
+            drop(heard);
+            if is_ahead {
                 // Its records could not be removed for as long as it is ahead (`I-A8`).
                 return Ok(Answer::NotNow);
             }
@@ -487,7 +494,9 @@ impl OpenRaftAuditStore {
                 since_ms: Some(when),
                 ..
             } => *when = crate::store::now_ms(),
-            Change::Confirm { by, .. } => by.at_ms = crate::store::now_ms(),
+            Change::Confirm { by, .. } | Change::Received { by, .. } => {
+                by.at_ms = crate::store::now_ms();
+            }
             _ => {}
         }
         let written = self.raft.client_write(AuditCommand::Operations(change));
@@ -507,6 +516,13 @@ impl OpenRaftAuditStore {
         &self,
         look: impl FnOnce(&Ledger) -> T + Send,
     ) -> Result<T, AppendFromError> {
+        self.now(|state| look(&state.operations)).await
+    }
+
+    async fn now<T>(
+        &self,
+        look: impl FnOnce(&AuditSmInner) -> T + Send,
+    ) -> Result<T, AppendFromError> {
         use openraft::errors::{LinearizableReadError, RaftError};
         let read = self
             .raft
@@ -517,7 +533,92 @@ impl OpenRaftAuditStore {
             }
             _ => AppendFromError::Unavailable,
         })?;
-        Ok(look(&super::state_machine::lock(&self.state).operations))
+        Ok(look(&super::state_machine::lock(&self.state)))
+    }
+
+    /// Carry out `age` in the group. For its leader, whose time is in it.
+    ///
+    /// # Errors
+    /// Like [`Self::change_operations`].
+    pub async fn age(&self, age: Age) -> Result<bool, AppendFromError> {
+        let written = self.raft.client_write(AuditCommand::Age(age)).await;
+        match written.map_err(map_append_error)?.response() {
+            super::types::AuditResponse::Age(done) => Ok(*done),
+            _ => Err(AppendFromError::Unavailable),
+        }
+    }
+
+    /// What is to be done about the age of the events at `now_ms`, if HIPAA applies to
+    /// `tenants`. For the group's leader.
+    ///
+    /// # Errors
+    /// Like [`Self::change_operations`].
+    pub async fn events_due(
+        &self,
+        now_ms: u64,
+        tenants: &[OrgId],
+    ) -> Result<EventsDue, AppendFromError> {
+        let look = |state: &AuditSmInner| EventsDue {
+            hipaa: state.not_known_for_hipaa(tenants),
+            may_mark: state.may_mark(now_ms) && {
+                let heard = self.heard.lock().lock_or_die("audit.heard");
+                heard.agree(tokio::time::Instant::now(), &state.operations.there())
+            },
+            removable: state.removable_events(now_ms),
+            last_mark_ms: state.last_mark_ms(),
+            overdue: state.overdue(),
+        };
+        self.now(look).await
+    }
+
+    /// What changes nothing has no place in the log: a receiver may confirm as often as it likes.
+    async fn change_if_news(&self, change: Change) -> Result<Answer, AppendFromError> {
+        match change {
+            Change::Confirm {
+                tenant,
+                generation,
+                of,
+                by,
+            } => {
+                let look = |ledger: &Ledger| ledger.holds(tenant, generation, &of);
+                let (holds, is_news) = self.operations(look).await?;
+                if !is_news {
+                    return Ok(Answer::Holds(holds));
+                }
+                let change = Change::Confirm {
+                    tenant,
+                    generation,
+                    of,
+                    by,
+                };
+                self.change_operations(change).await
+            }
+            Change::Received {
+                tenant,
+                generation,
+                of,
+                events,
+                by,
+            } => {
+                let look = |state: &AuditSmInner| state.receives(tenant, generation, &of, events);
+                let (nodes, holds, is_news) = self.now(look).await?;
+                if !is_news {
+                    return Ok(Answer::Received {
+                        nodes,
+                        events: holds,
+                    });
+                }
+                let change = Change::Received {
+                    tenant,
+                    generation,
+                    of,
+                    events,
+                    by,
+                };
+                self.change_operations(change).await
+            }
+            change => self.change_operations(change).await,
+        }
     }
 
     /// Answer a node's question about its records of operations. For the group's leader.
@@ -526,27 +627,17 @@ impl OpenRaftAuditStore {
     /// Like [`Self::change_operations`].
     pub async fn ask(&self, ask: Ask) -> Result<Reply, AppendFromError> {
         match ask {
-            Ask::Change(Change::Confirm {
+            Ask::Change(change) => self.change_if_news(change).await.map(Reply::Change),
+            Ask::Events {
                 tenant,
-                generation,
-                of,
-                by,
-            }) => {
-                let look = |ledger: &Ledger| ledger.holds(tenant, generation, &of);
-                let (holds, is_news) = self.operations(look).await?;
-                if !is_news {
-                    // The log has no place for what changes nothing: anyone may ask for it often.
-                    return Ok(Reply::Change(Answer::Holds(holds)));
-                }
-                let change = Change::Confirm {
-                    tenant,
-                    generation,
-                    of,
-                    by,
+                after,
+                limit,
+            } => {
+                let look = move |state: &AuditSmInner| {
+                    Reply::Events(state.events_after(tenant, after, limit))
                 };
-                self.change_operations(change).await.map(Reply::Change)
+                self.now(look).await
             }
-            Ask::Change(change) => self.change_operations(change).await.map(Reply::Change),
             Ask::Position { node, of } => {
                 let look = move |ledger: &Ledger| Reply::Position(ledger.position(node, of));
                 self.operations(look).await
@@ -561,17 +652,30 @@ impl OpenRaftAuditStore {
                 self.operations(look).await
             }
             Ask::Held(tenant) => {
-                let look = move |ledger: &Ledger| Reply::Held(ledger.held(tenant));
-                self.operations(look).await
+                let look = move |state: &AuditSmInner| {
+                    let mut held = state.operations.held(tenant);
+                    held.from_ms = held.from_ms.max(state.horizon_ms(Some(tenant)));
+                    Reply::Held(held)
+                };
+                self.now(look).await
+            }
+            Ask::KeepEvents(kept_ms) => {
+                let kept = self.age(Age::Keep { kept_ms }).await?;
+                Ok(Reply::Change(if kept {
+                    Answer::Done
+                } else {
+                    Answer::NotNow
+                }))
+            }
+            Ask::EventsKept => {
+                let look = |state: &AuditSmInner| Reply::EventsKept(state.events_kept_ms());
+                self.now(look).await
             }
             Ask::Pipeline(tenant) => {
                 let look = move |ledger: &Ledger| Reply::Pipeline(ledger.pipeline(tenant));
                 self.operations(look).await
             }
-            Ask::Waiting => {
-                let look = |ledger: &Ledger| Reply::Waiting(ledger.waiting());
-                self.operations(look).await
-            }
+            Ask::Waiting => self.waiting().await.map(Reply::Waiting),
             Ask::Filled { node, filled } => {
                 // One that does not lead any more forgets nothing, and does not answer.
                 let listed = self.operations(Ledger::listed).await?;
@@ -596,6 +700,14 @@ impl OpenRaftAuditStore {
         }
     }
 
+    /// What waits for the receivers of the tenants. For the group's leader.
+    ///
+    /// # Errors
+    /// Like [`Self::change_operations`].
+    pub async fn waiting(&self) -> Result<Vec<Waiting>, AppendFromError> {
+        self.now(AuditSmInner::waiting).await
+    }
+
     /// Query audit events from this replica's applied state.
     ///
     /// Synchronous, like `AuditOps::query`.
@@ -603,6 +715,13 @@ impl OpenRaftAuditStore {
     pub fn query(&self, q: &AuditQuery) -> Vec<AuditEvent> {
         let inner = super::state_machine::lock(&self.state);
         inner.query(q)
+    }
+
+    /// Like [`Self::query`], and before what time events may have left that stream (`I-A8`).
+    #[must_use]
+    pub fn query_told(&self, q: &AuditQuery) -> (Vec<AuditEvent>, u64) {
+        let inner = super::state_machine::lock(&self.state);
+        (inner.query(q), inner.horizon_ms(q.tenant_id))
     }
 
     /// Get the tip (latest sequence number) for a tenant or system shard.
@@ -936,9 +1055,38 @@ mod restart_tests {
             let written = store.raft.client_write(AuditCommand::Operations(nothing));
             written.await.expect("written").log_id.index
         };
+        let id = Some(*tenant(1).0.as_bytes());
+        let taken = store.append_event("KeyRotation", "a", id, "d").await;
+        taken.expect("an event");
+        let received = || {
+            let Ask::Change(Change::Confirm {
+                tenant,
+                generation,
+                of,
+                by,
+            }) = confirm(9)
+            else {
+                unreachable!()
+            };
+            Ask::Change(Change::Received {
+                tenant,
+                generation,
+                of,
+                events: 1,
+                by,
+            })
+        };
+        let both = Reply::Change(Answer::Received {
+            nodes: vec![NODE],
+            events: true,
+        });
+        assert_eq!(store.ask(received()).await, Ok(both.clone()));
+        let told = pipeline().await.last.expect("confirmed").at_ms;
+        assert!(told >= since, "{told}");
         let before = next().await;
         for _ in 0..5 {
             assert_eq!(store.ask(confirm(9)).await, Ok(holds.clone()));
+            assert_eq!(store.ask(received()).await, Ok(both.clone()));
         }
         assert_eq!(next().await, before + 1);
     }
@@ -1032,5 +1180,33 @@ mod restart_tests {
         assert_eq!(after, before);
         assert_eq!(after.of(tenant(1))[0].segments.len(), 2);
         assert_eq!(after.of(tenant(2))[0].begun.len(), 1);
+    }
+
+    /// `I-A8`: the leader's clock is behind. Then it takes the files of the others late, and what they
+    /// have reached follows its clock.
+    #[tokio::test]
+    async fn no_mark_while_the_files_of_the_others_are_refused() {
+        use crate::operations::ledger::tests::{handed, NODE};
+        use crate::operations::ship::HandOver;
+        use kiseki_common::ids::NodeId;
+        let nobody = std::collections::BTreeMap::new();
+        let store = OpenRaftAuditStore::new(1, &nobody, None).await.unwrap();
+        let now = crate::store::now_ms();
+        let hand = |node, number, complete_to_ms| {
+            let file = HandOver {
+                node: NodeId(node),
+                complete_to_ms,
+                ..handed(number, vec![])
+            };
+            store.change_operations(Change::HandOver(file))
+        };
+        for node in [NODE.0, 8] {
+            assert_eq!(hand(node, 1, now).await, Ok(Answer::Done));
+        }
+        let may_mark = || async { store.events_due(now, &[]).await.unwrap().may_mark };
+        assert!(may_mark().await);
+        let ahead = now + 2 * crate::operations::AHEAD_MS;
+        assert_eq!(hand(8, 2, ahead).await, Ok(Answer::NotNow));
+        assert!(!may_mark().await);
     }
 }

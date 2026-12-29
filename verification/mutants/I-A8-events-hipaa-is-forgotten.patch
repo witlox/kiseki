@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -132,7 +132,7 @@
+         // The system's may matter to any tenant (`I-A2`).
+         let hipaa = of.map_or(!self.hipaa.is_empty(), |of| self.hipaa.contains(&of.0));
+         if hipaa {
+-            kept.max(HIPAA_KEPT_MS)
++            kept
+         } else {
+             kept
+         }

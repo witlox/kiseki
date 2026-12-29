@@ -188,7 +188,7 @@ Architect default:
 
 **Owner's decisions** of 2026-12-26, in `specs/implementation/enforcement-parity.md`; the
 rest is an architect default and marked so. Spec: `specs/theorem.md` §4 (A) and §7 G48,
-`I-A8`, `I-NG7`. §2 is built, with the reader and the gap of a node that is taken out, and so are the limits for data operations (§3), §4, §5, and §7 for a tenant's records of data operations. The rest is not (issue #336).
+`I-A8`, `I-NG7`. §2 is built, with the reader and the gap of a node that is taken out, and so are the limits for data operations (§3), §4, §5, §7 for a tenant's records of data operations, and §8, the age of the other classes. The receiver for those, and the room of a stream (6), are not (issue #336).
 
 This replaces the note D29d-a and the sentence of the amendment of 2026-12-20 above where
 they say that nothing is ever deleted from 𝒜. What the note says about the capture watermark
@@ -479,8 +479,8 @@ tenant's question; that an admin asked is checked, and recorded, at the control 
 and one for the system's records. What it may have missed is sent again. A pipeline that is set up later gets what is
 there at that time.
 
-(Architect defaults, 2026-12-29, for a tenant's records of data operations; the system's own pipeline and the other
-classes are not built, and none of their records leaves today.)
+(Architect defaults, 2026-12-29, for a tenant's records of data operations; §8 has that of a tenant's
+other events; the system's own pipeline is not built.)
 
 - *The receiver fetches.* No node connects to an address that a tenant gave: it would let a tenant make the servers speak
   to anything that they can reach, and need the tenant's secrets on every node. `AuditExportService` in `audit.proto` is
@@ -517,6 +517,58 @@ classes are not built, and none of their records leaves today.)
   the state from a snapshot. So all nodes are stopped, upgraded and started. This is an exception to what ADR-004 says of
   two versions side by side. Once a pipeline has been on there is no way back to an older version, which would delete
   what was never confirmed.
+
+**8. The other classes.** (Architect defaults, 2026-12-29, rev 2 after a review; built.) The records that the audit group keeps itself: keys, logins, admin
+actions, policy changes, workflows. They are in one stream for each tenant and one for the system, in the memory of every voter, and
+until now nothing ever took one out.
+
+- *How old a record is.* Its own time is the clock of one node, which may be wrong, and it may have waited at that node for days. The group's time
+  (5) stands still while half of the nodes are away. So the group sets a *mark*: when the leader's clock and the time that most
+  nodes have reached are within a minute, and the last mark is a day old or more. That is judged when the command is carried out, and so is the last number of each stream that
+  has something new. The time of the mark is the later of the two, plus a minute: no record before it is of a later time. It is above that of the last mark.
+  A record's age counts from the first mark after it, so doubt keeps it longer, by a day or by as long as the doubt lasts.
+  A leader whose clock is behind takes no file that is ahead of it, so the group's time would follow that clock and agree with it. So the leader proposes a mark
+  only if it took a file from more than half of the nodes in the last two minutes and refused none of theirs for being ahead.
+- *The time shown* is that of the node where the event was, which can be wrong. An event of a node whose clock was ahead can be shown with a time after the horizon
+  and have left with those before it. The numbers of a stream have no holes, so what is missing at its front can be seen.
+- *Horizon.* One for each stream (G55): the time of the last mark whose records have left. Records leave from the front of the stream only,
+  all of one mark at once, by a command of the group that is judged when it is carried out. `record_may_leave` and `retention_has_ended` decide as in (5), and
+  `horizon_moves` gets the time of the last mark for what has been handed over, and 0 for the absence of a node, which these classes do not have. A stream that is empty stays, with its last number and its horizon.
+- *How long.* One setting of the cluster: 1 year, and never less than 90 days or more than 10 years (3653 days), since a longer one could not be taken back for what is there. A lower one counts for records that are taken after it, by their order in the log and by no clock: a mark
+  has the highest limit that was in force since the one before it. A higher one counts for all that is there.
+- *Compliance.* 6 years (2192 days), or the setting if that is longer, for a tenant that has the HIPAA tag, or has a namespace with it. The group does not know tags. Every minute the
+  group's leader looks at its own copy of the control plane, not older than what rights are judged by, and tells the group which tenants it finds; the group keeps that
+  and never forgets it: that a tag was taken away, or a namespace deleted, does not shorten what was promised for its records. Without a recent copy it proposes no removal.
+  A tag that comes within the minute before old records leave is too late for them. For records that are made after it, it never is.
+- *The system's stream* is of no tenant, and its records may matter to any (I-A2). It is kept as long as the longest of the tenants'. Nothing of it leaves
+  while anybody has a hold on audit records. So one tenant can keep it for ever. Accepted: it is small, and a cluster admin sees why it stays.
+- *A hold* on a tenant's audit records (5) covers these too. Whoever sets one, or a pipeline, is told the later of the two horizons.
+- *A pipeline.* While a tenant has one, nothing of its stream leaves until the receiver has it. How it gets them is below.
+- *What the log says.* Whoever reads a stream is told up to when its records have left, with every answer, also with an empty one, and both are read at one moment.
+- *When nothing leaves.* The leader has gauges of when the last mark was set and of since when the oldest record is past its limit, and warns if there was no mark for two days, with the reason.
+- *Versions.* As in (7): all nodes are stopped, upgraded and started. An older version drops the marks, the limit and to whom HIPAA applies. After a way back
+  and another upgrade the events age anew, but a tag that is gone by then, and a longer limit, are forgotten.
+- *A server of one node* has no marks, for the reason in (5), and keeps all.
+- *Not built:* a pipeline for the system's stream, and the room of a stream (6).
+
+*The receiver of the other classes* (architect defaults, 2026-12-29, rev 2 after a review; built).
+
+- *One pipeline.* A tenant has one receiver, one switch and one pipeline number for all its records (7). A receiver that takes events says so when it asks; one that does not gets none, and an answer
+  as before. An answer begins with the events of the tenant's own stream, from the first that is not confirmed on, by their number; then come the nodes. The events
+  have a time of their own, 30 s before the two minutes of the nodes, and there are 10,000 in an answer at most, so they never keep the records of operations back. A part has 1000 events or 1 MiB, but always one.
+  The leader of the group gives them.
+- *An event* has its number, the wall time at which it happened, its type, who did it and the text, as they are stored: an identity that is sealed in a text stays sealed. A tenant is not told which node brought it (D39d).
+  No key is needed for that, so events come also while the keys are away. The number of a node can be in who did it or in the text, as it is with the records of operations; an address never is:
+  of an error that can be that of a connection or of a Raft group a record says the kind alone, and the server's log has the rest.
+- *Head.* Before the events the answer says up to when events have left the stream, the number that the receiver had confirmed, and the first that is still there, or the next one if there is none. So a receiver that
+  is set up late knows what it will never get. If a number is missing in the middle of an answer, the receiver had confirmed that event a moment ago, and it has left since.
+- *What is confirmed* is a number of the stream: the receiver has every event up to it. It holds if it is of this pipeline and the stream has got that far; a lower one changes nothing. The numbers of a stream never begin anew, and nothing
+  comes in before one that is there, so there is nothing "late" and nothing goes back. A pipeline that is turned on anew has confirmed nothing. Events and nodes are confirmed by one command.
+- *Removal.* The events up to a mark may leave when the last of them is confirmed, beside everything else that §8 asks for. That goes into `record_may_leave` where a receiver's word goes for a segment.
+- *Nothing is given up.* The events are in the memory of the group, so they can always be read.
+- *What waits* is shown with the segments, and by the gauge: since the first mark after the first event that is not confirmed. Who looks at the pipeline sees the number that is confirmed and the last of the stream.
+- *The system's stream* waits for no tenant's receiver, since none ever gets it: what concerns a tenant carries its id (G40c). There are exceptions, a retention hold on a namespace that the node does not know, and those stay with the system's.
+  A hold of any tenant still keeps it. A pipeline of its own, for a cluster admin, comes later, and will have a place of its own in the state and not that of a tenant with a reserved id.
 
 **Consequences**
 - An auditor who asks for a time before the horizon is told that the records were removed, and

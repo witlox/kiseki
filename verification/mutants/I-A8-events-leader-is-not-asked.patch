@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -273,7 +273,7 @@
+         let Some(stream) = self.shards.get(&key(remove.of)) else {
+             return false;
+         };
+-        let now = remove.at_ms.min(reached);
++        let now = reached;
+         let is_first = stream.marks.front().map(|m| m.at_ms) == Some(remove.to_ms);
+         let (held, receiver) = keepers.of(remove.of);
+         let kept_ms = self.ages.kept(remove.of, remove.to_ms);

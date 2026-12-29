@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -202,7 +202,7 @@
+             first = first.min(stream.marks.front().map_or(time, |mark| mark.at_ms));
+         }
+         // No stream has these any more.
+-        self.ages.marks = self.ages.marks.split_off(&first);
++        self.ages.marks = self.ages.marks.split_off(&(first + 1));
+         true
+     }
+ 

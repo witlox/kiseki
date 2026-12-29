@@ -49,7 +49,7 @@ pub trait RecordsReader: Send + Sync {
     ///
     /// # Errors
     /// Like [`Self::read`]. `FAILED_PRECONDITION`: it has no pipeline.
-    async fn fetch(&self, tenant: OrgId) -> Result<Parts, Status>;
+    async fn fetch(&self, tenant: OrgId, events: bool) -> Result<Parts, Status>;
 }
 
 /// How long records are kept, and how much of a node's capacity they may take (`I-A8`).
@@ -61,6 +61,8 @@ pub struct RecordLimits {
     pub kept_ms: Option<u64>,
     /// In millionths. `None` leaves it as it is.
     pub share_ppm: Option<u64>,
+    /// How long the audit log keeps its own events, in milliseconds: the cluster's only.
+    pub events_kept_ms: Option<u64>,
 }
 
 /// Who holds a tenant's records.
@@ -112,7 +114,8 @@ pub trait RecordsKeeper: Send + Sync {
     /// Like [`Self::hold`].
     async fn set_pipeline(&self, tenant: OrgId, on: bool) -> Result<(), Status>;
 
-    /// The receiver, who is called `by`, has these. Gives the nodes for which that holds.
+    /// The receiver, who is called `by`, has these. Gives the nodes for which that holds, and
+    /// whether it does for the events.
     ///
     /// # Errors
     /// Like [`Self::hold`].
@@ -120,8 +123,9 @@ pub trait RecordsKeeper: Send + Sync {
         &self,
         tenant: OrgId,
         fetched: Vec<pb::RecordsFetched>,
+        events: Option<pb::EventsFetched>,
         by: String,
-    ) -> Result<Vec<u64>, Status>;
+    ) -> Result<(Vec<u64>, bool), Status>;
 
     /// The receiver goes on without a segment.
     ///

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
++++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
+@@ -145,7 +145,7 @@
+ 
+     pub(crate) fn confirm_events(&mut self, tenant: OrgId, events: u64, by: &Confirmed) {
+         if let Some(pipeline) = self.pipelines.get_mut(&tenant.0) {
+-            if pipeline.events < events {
++            if pipeline.events != events {
+                 pipeline.events = events;
+                 pipeline.last = Some(by.clone());
+             }

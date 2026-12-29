@@ -589,6 +589,24 @@ impl ApplyHook for ShardStoreApplyHook {
 
 /// Cluster-wide control-plane Raft store.
 ///
+/// Who asked can be a tenant's admin, and it can be on record for one: node numbers, and no address (D39d).
+/// `forward request to` is what callers look for.
+fn not_written(
+    error: openraft::errors::RaftError<C, openraft::errors::ClientWriteError<C>>,
+) -> std::io::Error {
+    use openraft::errors::{ClientWriteError, RaftError};
+    let why = match error {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(to)) => {
+            let to = to
+                .leader_id
+                .map_or("nobody yet".to_owned(), |n| format!("node {n}"));
+            format!("has to forward request to: {to}")
+        }
+        other => other.to_string(),
+    };
+    std::io::Error::other(format!("control client_write: {why}"))
+}
+
 /// Owns one `Raft<ControlTypeConfig>` handle plus the state machine
 /// `Arc`. Construction registers the group with the supplied
 /// `RegistryHandle` (the multiplexed listener) so cross-node RPCs
@@ -925,11 +943,7 @@ impl OpenRaftControlStore {
     pub async fn submit(&self, cmd: ControlCommand) -> Result<ControlResponse, std::io::Error> {
         let op = super::ClusterControlMetrics::op_label(&cmd);
         let started = std::time::Instant::now();
-        let result = self
-            .raft
-            .client_write(cmd)
-            .await
-            .map_err(|e| std::io::Error::other(format!("control client_write: {e}")));
+        let result = self.raft.client_write(cmd).await.map_err(not_written);
         let elapsed = started.elapsed();
         if let Some(m) = self.metrics.as_ref() {
             let outcome = match &result {
@@ -977,11 +991,7 @@ impl OpenRaftControlStore {
     ) -> Result<ControlResponse, std::io::Error> {
         let op = super::ClusterControlMetrics::op_label(&cmd);
         let started = std::time::Instant::now();
-        let result = self
-            .raft
-            .client_write(cmd)
-            .await
-            .map_err(|e| std::io::Error::other(format!("control client_write: {e}")));
+        let result = self.raft.client_write(cmd).await.map_err(not_written);
         let resp = match result {
             Ok(r) => r,
             Err(e) => {
@@ -1259,6 +1269,23 @@ impl OpenRaftControlStore {
 
 #[cfg(test)]
 mod tests {
+
+    /// D39d: the leader's address is not for whoever asked, nor for a tenant's trail.
+    #[test]
+    fn who_leads_is_told_without_an_address() {
+        use openraft::errors::{ClientWriteError, ForwardToLeader, RaftError};
+        let of = |leader_id| {
+            let node = kiseki_raft::KisekiNode::new("10.0.0.7:9300");
+            let to = ForwardToLeader {
+                leader_id,
+                leader_node: Some(node),
+            };
+            not_written(RaftError::APIError(ClientWriteError::ForwardToLeader(to))).to_string()
+        };
+        let told = "control client_write: has to forward request to: ";
+        assert_eq!(of(Some(2)), format!("{told}node 2"));
+        assert_eq!(of(None), format!("{told}nobody yet"));
+    }
 
     /// D28e: the fence opens only when this node has applied through a
     /// commit point of the current leader's term.

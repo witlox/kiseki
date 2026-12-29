@@ -1,8 +1,8 @@
 --- a/crates/kiseki-audit/src/operations/ledger/removal.rs
 +++ b/crates/kiseki-audit/src/operations/ledger/removal.rs
-@@ -168,7 +168,7 @@
+@@ -195,7 +195,7 @@
      /// as there are not two: nobody can tell then whether the one is right.
-     fn reached_ms(&self) -> Option<u64> {
+     pub(crate) fn reached_ms(&self) -> Option<u64> {
          let there = self.nodes.values();
 -        let there = there.filter(|node| !node.gone && node.last.is_some());
 +        let there = there.filter(|node| node.last.is_some());

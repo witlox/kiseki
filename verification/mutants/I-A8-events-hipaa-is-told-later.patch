@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/ages.rs
++++ b/crates/kiseki-server/src/operation_records/ages.rs
+@@ -152,7 +152,7 @@
+         };
+         // First: what is removed after it is judged by it.
+         let mut next = Vec::new();
+-        if !due.hipaa.is_empty() {
++        if !due.hipaa.is_empty() && due.removable.is_empty() {
+             next.push(Age::Hipaa(std::mem::take(&mut due.hipaa)));
+         }
+         if due.may_mark {

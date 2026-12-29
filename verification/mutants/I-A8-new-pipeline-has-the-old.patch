@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-audit/src/operations/ledger/pipeline.rs b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
 --- a/crates/kiseki-audit/src/operations/ledger/pipeline.rs
 +++ b/crates/kiseki-audit/src/operations/ledger/pipeline.rs
-@@ -110,7 +110,6 @@
-             pipeline.last = None;
+@@ -114,7 +114,6 @@
+             pipeline.events = 0;
              let nodes = self.nodes.values_mut();
              for of in nodes.filter_map(|n| n.tenants.get_mut(&tenant.0)) {
 -                of.confirmed_ms = 0;

@@ -12,9 +12,11 @@ use kiseki_common::ids::NodeId;
 use kiseki_gateway::ops::GatewayOps;
 use tokio::task::JoinHandle;
 
+use super::ages::Ages;
 use super::room::{Disks, Gauges, Telling};
 use super::segments::Segments;
 use super::ToTheLeader;
+use crate::cluster_control::current::Current;
 use crate::cluster_control::OpenRaftControlStore;
 
 /// Records in memory at a time: about 100 MB if every one names an identity.
@@ -34,10 +36,12 @@ pub struct Running {
     /// Only where there is a control plane, which takes nodes out.
     closing: Option<JoinHandle<()>>,
     removing: JoinHandle<()>,
+    /// Only where there is a control plane, which says to whom HIPAA applies.
+    aging: Option<JoinHandle<()>>,
     telling: JoinHandle<()>,
 }
 
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     now.map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
 }
@@ -52,7 +56,7 @@ impl Running {
         way: ToTheLeader,
         gateway: &Arc<G>,
         flush: Duration,
-        control: Option<Arc<OpenRaftControlStore>>,
+        control: Option<(Arc<OpenRaftControlStore>, Arc<Current>)>,
         (disks, gauges): (Disks, Option<Gauges>),
     ) -> std::io::Result<Self> {
         let segments = || Segments::new(Arc::clone(gateway), flush);
@@ -65,7 +69,12 @@ impl Running {
         let of_spool = disks.clone();
         let of_spool = Box::new(move || of_spool.of_spool());
         let writer = Writer::start(node, &dir, ROOM, Pace::default(), to, of_spool, now_ms)?;
-        let closing = control.map(|control| {
+        let ages = gauges.as_ref().map(|gauges| gauges.ages.clone());
+        let ages = control
+            .as_ref()
+            .map(|(_, copy)| Ages::new(Arc::clone(copy), ages));
+        let aging = ages.map(|ages| tokio::spawn(ages.watch(Arc::clone(&way.group))));
+        let closing = control.map(|(control, _)| {
             let group = Arc::clone(&way.group);
             tokio::spawn(super::gone::watch(group, segments(), control))
         });
@@ -93,6 +102,7 @@ impl Running {
             merging,
             closing,
             removing,
+            aging,
             telling,
         })
     }
@@ -125,6 +135,7 @@ impl Running {
         // The next leader does it.
         self.closing.inspect(JoinHandle::abort);
         self.removing.abort();
+        self.aging.inspect(JoinHandle::abort);
         self.telling.abort();
         self.writer.stop().await;
     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -307,7 +307,7 @@
+     fn mark(&mut self, at_ms: u64) {
+         let marked = self.marks.back().map(|mark| mark.last);
+         let last = self.events.last().map(|event| event.sequence);
+-        if let Some(last) = last.filter(|_| marked != last) {
++        if let Some(last) = last.filter(|_| marked != last || marked.is_some()) {
+             self.marks.push_back(StreamMark { last, at_ms });
+         }
+     }

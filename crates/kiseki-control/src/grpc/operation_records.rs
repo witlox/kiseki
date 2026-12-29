@@ -23,7 +23,9 @@ fn held_by<T>(
 ) -> Result<(OrgId, RecordHolder), Status> {
     let named = tenant.map(|t| {
         let not_one = || Status::invalid_argument("tenant_id must be a tenant's id");
-        org_id_of(&t.value).ok_or_else(not_one)
+        // What the cluster has there is no tenant's: every hold keeps it.
+        let tenant = org_id_of(&t.value).filter(|t| *t != OrgId::CLUSTER);
+        tenant.ok_or_else(not_one)
     });
     let named = named.transpose()?;
     if extract_role(request) == CallerRole::ClusterAdmin {
@@ -131,6 +133,7 @@ impl ControlGrpc {
             node_id: of.node.map(|node| node.0),
             kept_ms: of.kept_ms,
             share_ppm: of.share_ppm,
+            events_kept_ms: of.events_kept_ms,
         });
         let limits = limits.collect();
         Ok(Response::new(pb::GetRecordLimitsResponse { limits }))
@@ -147,8 +150,17 @@ impl ControlGrpc {
             node: to.node_id.map(NodeId),
             kept_ms: to.kept_ms,
             share_ppm: to.share_ppm,
+            events_kept_ms: to.events_kept_ms,
         };
-        if to.kept_ms.is_none() && to.share_ppm.is_none() {
+        let of_records = to.kept_ms.is_some() || to.share_ppm.is_some();
+        if to.events_kept_ms.is_some() {
+            // Two changes could be carried out by half.
+            if of_records || to.node.is_some() {
+                return Err(Status::invalid_argument(
+                    "how long the log's own events are kept is set by itself, for the cluster",
+                ));
+            }
+        } else if !of_records {
             return Err(Status::invalid_argument("no limit is named"));
         }
         let recorder = Arc::clone(self.require_audit("SetRecordLimits")?);
@@ -242,7 +254,8 @@ impl ControlGrpc {
         request: Request<pb::FetchOperationRecordsRequest>,
     ) -> Result<Response<Parts>, Status> {
         let tenant = require_tenant_admin(&request)?;
-        Ok(Response::new(self.reader()?.fetch(tenant).await?))
+        let events = request.into_inner().events;
+        Ok(Response::new(self.reader()?.fetch(tenant, events).await?))
     }
 
     /// It has no record in the audit log, where one a minute would push out what others did: the
@@ -253,13 +266,15 @@ impl ControlGrpc {
     ) -> Result<Response<pb::ConfirmOperationRecordsResponse>, Status> {
         let tenant = require_tenant_admin(&request)?;
         let by = control_actor(&request);
-        let fetched = request.into_inner().fetched;
+        let pb::ConfirmOperationRecordsRequest { fetched, events } = request.into_inner();
         if fetched.len() > FETCHED_MAX {
             return Err(Status::invalid_argument("only the last one of each node"));
         }
-        let node_ids = self.keeper()?.confirm(tenant, fetched, by).await?;
+        let confirmed = self.keeper()?.confirm(tenant, fetched, events, by).await;
+        let (node_ids, events) = confirmed?;
         Ok(Response::new(pb::ConfirmOperationRecordsResponse {
             node_ids,
+            events,
         }))
     }
 

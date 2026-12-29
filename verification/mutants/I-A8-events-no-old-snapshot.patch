@@ -1,0 +1,10 @@
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -62,7 +62,6 @@
+     /// A snapshot from before there were any does not have it.
+     #[serde(default)]
+     operations: Ledger,
+-    #[serde(default)]
+     ages: Ages,
+ }
+ 

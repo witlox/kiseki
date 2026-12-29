@@ -43,7 +43,8 @@ pub enum NoAnswer {
     NotNow(#[from] NotTaken),
 }
 
-/// Give what the receiver of `tenant` does not have. It ends early when nobody takes the answer any more.
+/// Give what the receiver of `tenant` does not have. `is_more`: there is something that is not in this answer.
+/// It ends early when nobody takes the answer any more.
 ///
 /// # Errors
 /// See [`NoAnswer`].
@@ -52,6 +53,7 @@ pub async fn fetch<L: Lists, O: Objects>(
     objects: &O,
     tenant: OrgId,
     now_ms: u64,
+    is_more: bool,
     to: &mpsc::Sender<Part>,
 ) -> Result<(), NoAnswer> {
     // Before the list: if it is turned off and on in between, what this answer says does not count.
@@ -71,7 +73,7 @@ pub async fn fetch<L: Lists, O: Objects>(
         to,
         until: Instant::now() + LASTS,
         left: OF_ALL,
-        is_more: false,
+        is_more,
     };
     for told in all {
         if answer.is_over() {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/ages.rs
++++ b/crates/kiseki-audit/src/raft/ages.rs
+@@ -198,7 +198,7 @@
+             let [taken, ahead] = self.0.get(node).copied().unwrap_or_default();
+             lately(taken) && !lately(ahead)
+         });
+-        agree.count() * 2 > nodes.len()
++        agree.count() * 2 >= nodes.len()
+     }
+ }
+ 

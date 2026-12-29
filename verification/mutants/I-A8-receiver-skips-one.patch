@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/receiver.rs
++++ b/crates/kiseki-audit/src/raft/receiver.rs
+@@ -80,7 +80,7 @@
+             };
+         };
+         let after = after.unwrap_or(confirmed);
+-        let from = stream.events.partition_point(|e| e.sequence.0 <= after);
++        let from = stream.events.partition_point(|e| e.sequence.0 <= after + 1);
+         let mut bytes = 0;
+         let fits = |(n, event): &(usize, &AuditEvent)| {
+             bytes += size(event);
