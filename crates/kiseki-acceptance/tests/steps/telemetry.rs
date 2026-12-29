@@ -1,5 +1,6 @@
 //! Steps for the telemetry of the advisory service of a real server (ADR-021 §12, I-WA5).
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,9 @@ const PATIENCE: Duration = Duration::from_secs(20);
 pub struct Telemetry(Vec<Tenant>);
 
 struct Tenant {
+    id: uuid::Uuid,
+    /// What became of its hints, as it was told: accepted, throttled, invalid.
+    hints: [u64; 3],
     advisory: WorkflowAdvisoryServiceClient<Channel>,
     workflow: pb::WorkflowCorrelation,
     events: Arc<Mutex<Vec<pb::TelemetryEvent>>>,
@@ -74,6 +78,8 @@ impl Tenant {
             }
         });
         Self {
+            id: tenant,
+            hints: [0; 3],
             advisory,
             workflow,
             events: seen,
@@ -278,4 +284,91 @@ async fn then_none(w: &mut KisekiWorld) {
     let status = pb::GetWorkflowStatusRequest { correlation };
     let still = first.advisory.get_workflow_status(status).await;
     still.expect("the first one's workflow has ended");
+}
+
+/// How many a tenant may send in a second (`BudgetConfig::hints_per_sec` of a server).
+const A_SECOND: usize = 100;
+
+impl Tenant {
+    /// Sends `many` hints one after the other, the last one too large, and counts what it is told.
+    async fn say(&mut self, many: usize) {
+        use pb::advisory_client_message::Payload;
+        let large = pb::PrefetchHint {
+            hint_id: vec![1; 1000],
+            ..pb::PrefetchHint::default()
+        };
+        let hint = |hint| pb::AdvisoryClientMessage {
+            correlation: Some(self.workflow.clone()),
+            payload: Some(Payload::Prefetch(hint)),
+        };
+        let mut all = vec![hint(pb::PrefetchHint::default()); many - 1];
+        all.push(hint(large));
+        let said = futures::stream::iter(all);
+        let answers = self.advisory.advisory_stream(said).await;
+        let mut answers = answers.expect("a stream").into_inner();
+        while let Some(answer) = answers.message().await.expect("an answer") {
+            let Some(pb::advisory_server_message::Payload::HintAck(ack)) = answer.payload else {
+                panic!("{answer:?}");
+            };
+            let at = match ack.outcome() {
+                pb::hint_ack::Outcome::Accepted => 0,
+                pb::hint_ack::Outcome::Throttled => 1,
+                _ => 2,
+            };
+            self.hints[at] += 1;
+        }
+    }
+
+    /// What its records say about hints: for each workflow what became of how many.
+    fn on_record(&self, w: &KisekiWorld) -> Result<BTreeMap<String, [u64; 3]>, String> {
+        let mut all = BTreeMap::<String, [u64; 3]>::new();
+        for record in super::identity::records::trail(w, self.id)?.records {
+            if record["operation"] != "hint" {
+                continue;
+            }
+            assert_eq!(record["surface"], "advisory");
+            let at = ["done", "unavailable", "invalid"];
+            let at = at.iter().position(|outcome| record["outcome"] == *outcome);
+            let at = at.unwrap_or_else(|| panic!("{record}"));
+            let of = record["workflow"].as_str().expect("a workflow");
+            let number = record["hints"].as_u64().expect("a number");
+            all.entry(of.to_owned()).or_default()[at] += number;
+        }
+        Ok(all)
+    }
+}
+
+#[when("each of them sends more hints in a second than it may")]
+async fn when_too_many(w: &mut KisekiWorld) {
+    let [first, second] = &mut w.telemetry.0[..] else {
+        panic!("two tenants");
+    };
+    // Not the same number, or one could have the other's.
+    tokio::join!(first.say(4 * A_SECOND), second.say(5 * A_SECOND));
+    for tenant in [first, second] {
+        let [accepted, throttled, invalid] = tenant.hints;
+        assert!(accepted > 0 && throttled > 0, "{:?}", tenant.hints);
+        assert!(invalid <= 1);
+    }
+}
+
+#[then("the records of each say how many of its own hints were accepted and throttled")]
+async fn then_counted(w: &mut KisekiWorld) {
+    for tenant in &w.telemetry.0 {
+        let handle = &tenant.workflow.workflow_ref.as_ref().expect("named").handle;
+        let handle = uuid::Uuid::from_slice(handle).expect("sixteen bytes");
+        let wanted = BTreeMap::from([(handle.to_string(), tenant.hints)]);
+        let deadline = Instant::now() + 3 * PATIENCE;
+        loop {
+            let told = tenant.on_record(w);
+            if told.as_ref() == Ok(&wanted) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "I-WA8: {told:?} and not {wanted:?}"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
 }

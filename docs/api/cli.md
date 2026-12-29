@@ -532,6 +532,8 @@ in which the requests ended there. `--json` prints one object for each line.
   comes later.
 - The fourth field says how it ended: `done`, `not-permitted`, `not-there`, `conflict`, `invalid`, `unavailable`, `failed`; `in-part`
   if something was changed before it failed, and `unknown` if the node cannot tell whether anything was.
+- `advisory hint`: so many hints of one workflow (`hints=100`) ended like this within about a second: `done` were taken, `unavailable`
+  were over your tenant's limit, `invalid` were too large or no hints. Hints over the framed TCP stream name no workflow.
 - `begun`: the record was made before the operation. How it ended is in the record that has `begun=#` with its
   number; if there is none, it is not known.
 - `identity=sealed`: the tenant's key was destroyed, or it was away when the record was made. The record stays, and who it was

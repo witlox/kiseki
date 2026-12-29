@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/begin.rs
++++ b/crates/kiseki-raft/src/begin.rs
+@@ -138,7 +138,7 @@
+         // Two addresses may lead to one node, and the first check does not see that.
+         let mut seen = std::collections::HashMap::new();
+         for id in self.voters.keys() {
+-            if let Some(other) = disk(id).and_then(|on| seen.insert(on, *id)) {
++            if let Some(other) = disk(id).and_then(|on| seen.insert(on, *id)).filter(|_| false) {
+                 return Err(format!("nodes {other} and {id} have the same disk"));
+             }
+         }

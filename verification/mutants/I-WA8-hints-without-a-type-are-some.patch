@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -277,7 +277,7 @@
+         return (false, Some("invalid_json".to_owned()));
+     };
+ 
+-    let Some(hint_type) = val.get("type").and_then(|v| v.as_str()) else {
++    let Some(hint_type) = val.get("type").and_then(|v| v.as_str()).or(Some("unknown")) else {
+         tenants.no_hint(caller.tenant, None);
+         return (false, Some("no_type".to_owned()));
+     };

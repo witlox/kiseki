@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -116,7 +116,6 @@
+     fn is_unused(&mut self, now: Instant) -> bool {
+         self.subscriptions == 0
+             && self.streams == 0
+-            && self.hints.is_empty()
+             && Arc::strong_count(&self.turn) == 1
+             && self.budget.is_unused(now)
+             && self.recorded.is_full(now)

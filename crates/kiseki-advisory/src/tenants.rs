@@ -3,14 +3,18 @@
 //! recorded in a second: the audit records of a node share one rate, and the data path needs it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use kiseki_common::advisory::WorkflowRef;
 use kiseki_common::ids::OrgId;
 use kiseki_common::locks::LockOrWarn;
 use tokio::time::Instant;
 
 use crate::budget::{BudgetConfig, BudgetEnforcer};
+use crate::counting::{Count, Hinted};
 use crate::error::AdvisoryError;
+use crate::telemetry::BatchedAuditCounter;
 
 /// So many a second, and so many at once.
 #[derive(Clone, Copy, Debug)]
@@ -101,6 +105,9 @@ struct Tenant {
     refused: Bucket,
     subscriptions: u32,
     streams: u32,
+    /// What became of its hints since [`Tenants::counted`]. Of its own workflows only, so they
+    /// are not many.
+    hints: HashMap<Option<WorkflowRef>, BatchedAuditCounter>,
     /// Calls that are recorded wait for each other.
     turn: Arc<tokio::sync::Mutex<()>>,
 }
@@ -109,6 +116,7 @@ impl Tenant {
     fn is_unused(&mut self, now: Instant) -> bool {
         self.subscriptions == 0
             && self.streams == 0
+            && self.hints.is_empty()
             && Arc::strong_count(&self.turn) == 1
             && self.budget.is_unused(now)
             && self.recorded.is_full(now)
@@ -126,6 +134,8 @@ struct Held {
 pub struct Tenants {
     limits: Limits,
     held: Mutex<Held>,
+    /// Changes and is asked only with `held` locked.
+    closed: AtomicBool,
 }
 
 impl Tenants {
@@ -140,7 +150,12 @@ impl Tenants {
             ends,
             tenants,
         });
-        Arc::new(Self { limits, held })
+        let closed = AtomicBool::new(false);
+        Arc::new(Self {
+            limits,
+            held,
+            closed,
+        })
     }
 
     fn with<T>(&self, who: Option<OrgId>, f: impl FnOnce(&mut Tenant, &mut Bucket) -> T) -> T {
@@ -158,6 +173,7 @@ impl Tenants {
             refused: Bucket::new(self.limits.refused, now),
             subscriptions: 0,
             streams: 0,
+            hints: HashMap::new(),
             turn: Arc::default(),
         });
         f(tenant, of_all)
@@ -190,12 +206,74 @@ impl Tenants {
         self.with(who, |of, _| Arc::clone(&of.turn))
     }
 
-    /// One hint of `who`.
+    /// One hint of `who`, which `fits` or is too large. It is counted, whatever becomes of it.
+    /// `of` is a workflow of `who`, if the hint names one.
     ///
     /// # Errors
-    /// The tenant's hints of this second are used up.
-    pub fn hint(&self, who: Option<OrgId>) -> Result<(), AdvisoryError> {
-        self.with(who, |of, _| of.budget.at(Instant::now()).try_hint())
+    /// The tenant's hints of this second are used up, it does not fit, or the node stops.
+    pub fn hint(
+        &self,
+        who: Option<OrgId>,
+        of: Option<WorkflowRef>,
+        fits: bool,
+    ) -> Result<(), AdvisoryError> {
+        self.with(who, |tenant, _| {
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(AdvisoryError::Stopping);
+            }
+            let taken = tenant.budget.at(Instant::now()).try_hint();
+            let hinted = match &taken {
+                Err(_) => Hinted::Throttled,
+                Ok(()) if !fits => Hinted::Invalid,
+                Ok(()) => Hinted::Accepted,
+            };
+            tenant.hints.entry(of).or_default().add(hinted);
+            taken?;
+            if fits {
+                Ok(())
+            } else {
+                Err(AdvisoryError::HintTooLarge)
+            }
+        })
+    }
+
+    /// `who` sent something that is no hint. `of` as in [`Self::hint`].
+    pub fn no_hint(&self, who: Option<OrgId>, of: Option<WorkflowRef>) {
+        self.with(who, |tenant, _| {
+            if !self.closed.load(Ordering::Relaxed) {
+                tenant.hints.entry(of).or_default().add(Hinted::Invalid);
+            }
+        });
+    }
+
+    /// The hints of all tenants since the last call, each counted once.
+    #[must_use]
+    pub fn counted(&self) -> Vec<Count> {
+        Self::drained(&mut self.held.lock().lock_or_warn("advisory.tenants"))
+    }
+
+    /// The last ones. From now on no hint is taken, so none is told that it was and then not
+    /// counted.
+    #[must_use]
+    pub fn close(&self) -> Vec<Count> {
+        let mut held = self.held.lock().lock_or_warn("advisory.tenants");
+        self.closed.store(true, Ordering::Relaxed);
+        Self::drained(&mut held)
+    }
+
+    fn drained(held: &mut Held) -> Vec<Count> {
+        let mut all = Vec::new();
+        for (who, tenant) in &mut held.tenants {
+            for (of, mut counter) in tenant.hints.drain() {
+                all.extend(counter.flush().map(|(hinted, number)| Count {
+                    who: *who,
+                    of,
+                    hinted,
+                    number,
+                }));
+            }
+        }
+        all
     }
 
     /// A place for one more workflow of `who`.

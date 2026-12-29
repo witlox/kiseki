@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -593,7 +593,6 @@
+                 (c.hint_id.clone(), HintSize::Bytes(c.encoded_len()))
+             }
+             None => {
+-                self.tenants.no_hint(caller.tenant, Some(*bound));
+                 // Such as one that only a later version knows.
+                 return Ok(Some(acknowledged(
+                     Vec::new(),

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-advisory/src/stream.rs
 +++ b/crates/kiseki-advisory/src/stream.rs
-@@ -304,7 +304,7 @@
+@@ -306,7 +306,7 @@
+         Some(tuples) if hint_type == "prefetch" => HintSize::Tuples(tuples.len()),
          _ => HintSize::Bytes(json_str.len()),
      };
-     match tenants.hint(caller.tenant) {
--        Ok(()) if !size.fits() => (false, Some(AdvisoryError::HintTooLarge.to_string())),
-+        Ok(()) if !size.fits() && false => (false, Some(AdvisoryError::HintTooLarge.to_string())),
+-    match tenants.hint(caller.tenant, None, size.fits()) {
++    match tenants.hint(caller.tenant, None, { let _ = size.fits(); true }) {
          Ok(()) => (true, None),
-         Err(e) => (false, Some(format!("budget_exceeded: {e}"))),
-     }
+         Err(e @ (AdvisoryError::HintTooLarge | AdvisoryError::Stopping)) => {
+             (false, Some(e.to_string()))

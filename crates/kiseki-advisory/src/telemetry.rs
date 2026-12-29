@@ -5,6 +5,8 @@
 
 use std::collections::HashSet;
 
+use crate::counting::Hinted;
+
 // =============================================================================
 // Locality classes (coarsely bucketed, I-WA5)
 // =============================================================================
@@ -258,38 +260,40 @@ pub struct OwnHotspotEvent {
 // Batched audit counter (I-WA8)
 // =============================================================================
 
-/// Batched audit counter for high-rate hint throttling.
+/// The hints of one workflow since they were last recorded.
 #[derive(Clone, Debug, Default)]
 pub struct BatchedAuditCounter {
-    /// Accepted hints per `(workflow_id, window)`.
     accepted: u64,
-    /// Throttled hints per `(workflow_id, rejection_reason, window)`.
     throttled: u64,
+    invalid: u64,
 }
 
 impl BatchedAuditCounter {
-    /// Record an accepted hint.
-    pub fn record_accepted(&mut self) {
-        self.accepted = self.accepted.saturating_add(1);
+    /// One more hint.
+    pub fn add(&mut self, hinted: Hinted) {
+        let count = match hinted {
+            Hinted::Accepted => &mut self.accepted,
+            Hinted::Throttled => &mut self.throttled,
+            Hinted::Invalid => &mut self.invalid,
+        };
+        *count = count.saturating_add(1);
     }
 
-    /// Record a throttled hint.
-    pub fn record_throttled(&mut self) {
-        self.throttled = self.throttled.saturating_add(1);
-    }
-
-    /// Flush the counter, returning (accepted, throttled) for audit emission.
-    pub fn flush(&mut self) -> (u64, u64) {
-        let result = (self.accepted, self.throttled);
-        self.accepted = 0;
-        self.throttled = 0;
-        result
-    }
-
-    /// Whether a batched audit event should be emitted (at least one event).
-    #[must_use]
-    pub fn should_emit(&self) -> bool {
-        crate::telemetry_budget_kernel::batched_audit_should_emit(self.accepted, self.throttled)
+    /// How many there are of each kind that is to be recorded. It counts from 0 again.
+    pub fn flush(&mut self) -> impl Iterator<Item = (Hinted, u64)> {
+        use crate::telemetry_budget_kernel::batched_audit_should_emit;
+        let all = std::mem::take(self);
+        let refused = [
+            (Hinted::Throttled, all.throttled),
+            (Hinted::Invalid, all.invalid),
+        ];
+        let refused = refused
+            .into_iter()
+            .filter(|(_, n)| batched_audit_should_emit(0, *n));
+        batched_audit_should_emit(all.accepted, 0)
+            .then_some((Hinted::Accepted, all.accepted))
+            .into_iter()
+            .chain(refused)
     }
 }
 

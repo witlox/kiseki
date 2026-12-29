@@ -39,7 +39,7 @@ pub mod stand;
 pub mod tend;
 pub mod voter_changes;
 
-pub use begin::{standing, Beginner, Standing};
+pub use begin::{share_an_address, standing, Beginner, Standing};
 pub use config::KisekiRaftConfig;
 pub use disk_id::DiskId;
 pub use log_store::MemLogStore;

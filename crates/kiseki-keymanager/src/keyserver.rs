@@ -126,6 +126,11 @@ fn parse_peers(raw: &str) -> Result<BTreeMap<u64, String>, KeyserverError> {
             )));
         }
     }
+    if let Some((one, other)) = kiseki_raft::share_an_address(&peers) {
+        return Err(KeyserverError::Config(format!(
+            "KISEKI_KEYSERVER_PEERS has the same address for {one} and {other}"
+        )));
+    }
     Ok(peers)
 }
 
@@ -559,28 +564,34 @@ mod tests {
 
     #[test]
     fn refuses_missing_tls_material_and_bad_peers() {
-        for drop in [
+        type Env = Vec<(&'static str, &'static str)>;
+        // A start that is refused for another reason would say nothing here.
+        let refused = |change: &dyn Fn(&mut Env), names: &str| {
+            let mut env = BASE.to_vec();
+            env.push(("KISEKI_KEYSERVER_AUDIT_ADDRS", "n1.example:9100"));
+            change(&mut env);
+            let config = KeyserverConfig::from_lookup(&lookup(&env));
+            let err = config.expect_err("started").to_string();
+            assert!(err.contains(names), "{err}, not {names}");
+        };
+        for name in [
             "KISEKI_CA_PATH",
             "KISEKI_CERT_PATH",
             "KISEKI_KEY_PATH",
             "KISEKI_DATA_DIR",
         ] {
-            let env: Vec<_> = BASE.iter().copied().filter(|(k, _)| *k != drop).collect();
-            assert!(
-                KeyserverConfig::from_lookup(&lookup(&env)).is_err(),
-                "started without {drop}"
-            );
+            refused(&|env| env.retain(|(k, _)| *k != name), name);
         }
-        for peers in ["1=a:1,3=c:3", "1=a:1,1=b:2", "x=a:1", "1:a"] {
-            let mut env = BASE.to_vec();
-            env.push(("KISEKI_KEYSERVER_PEERS", peers));
-            assert!(
-                KeyserverConfig::from_lookup(&lookup(&env)).is_err(),
-                "accepted peers {peers:?}"
-            );
+        for (peers, why) in [
+            ("1=a:1,3=c:3", "does not list this member"),
+            ("1=a:1,1=b:2", "twice"),
+            ("1=a:1,2=a:1", "same address"),
+            ("x=a:1", "not a number"),
+            ("1:a", "not id=host:port"),
+        ] {
+            refused(&|env| env.push(("KISEKI_KEYSERVER_PEERS", peers)), why);
         }
-        let mut env = BASE.to_vec();
-        env[0] = ("KISEKI_KEYSERVER_NODE_ID", "0");
-        assert!(KeyserverConfig::from_lookup(&lookup(&env)).is_err());
+        let zero = ("KISEKI_KEYSERVER_NODE_ID", "0");
+        refused(&|env| env[0] = zero, zero.0);
     }
 }

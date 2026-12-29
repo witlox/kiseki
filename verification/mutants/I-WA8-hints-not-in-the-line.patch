@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/records_read.rs
++++ b/crates/kiseki-server/src/bin/admin/records_read.rs
+@@ -124,7 +124,7 @@
+         record.bytes,
+         quoted(&record.principal),
+     );
+-    if record.hints > 0 {
++    if record.hints > 1_000_000 {
+         let _ = write!(line, " hints={}", record.hints);
+     }
+     if !record.workflow_ref.is_empty() {

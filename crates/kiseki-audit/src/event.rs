@@ -260,27 +260,6 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // Scenario: Advisory audit batching visible to operators
-    // ---------------------------------------------------------------
-    #[test]
-    fn advisory_audit_batching_ratio() {
-        let total_events: u64 = 10_000;
-        let emitted_events: u64 = 1_000; // after batching
-                                         // Precision loss is acceptable: these are event counts used for a ratio metric.
-        #[allow(clippy::cast_precision_loss)]
-        let batching_ratio = total_events as f64 / emitted_events as f64;
-
-        assert!(
-            batching_ratio > 1.0,
-            "batching ratio should be > 1 when batching is active"
-        );
-        assert!(
-            (batching_ratio - 10.0).abs() < f64::EPSILON,
-            "10:1 batching ratio expected"
-        );
-    }
-
-    // ---------------------------------------------------------------
     // Scenario: Writable shared mmap returns ENOTSUP
     // (structural test: the error value exists)
     // ---------------------------------------------------------------

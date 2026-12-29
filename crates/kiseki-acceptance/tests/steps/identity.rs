@@ -35,7 +35,7 @@ use crate::KisekiWorld;
 mod kerberos;
 mod nfs;
 mod objects;
-mod records;
+pub(super) mod records;
 mod retention;
 pub(super) use records::gaps_in_the_audit_log;
 

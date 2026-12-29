@@ -108,9 +108,19 @@ async fn key_material_never_reaches_disk_in_plaintext() {
     }
 }
 
+/// A port that nobody has, and another one at each call: a member that got the address of another
+/// would send itself what is meant for that one.
 fn free_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
+    static GIVEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap();
+    loop {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        if !given.contains(&addr) {
+            given.push(addr.clone());
+            return addr;
+        }
+    }
 }
 
 /// Three members of one group. Another process can take a port between

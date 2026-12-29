@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/reading.rs
++++ b/crates/kiseki-server/src/operation_records/reading.rs
+@@ -319,7 +319,7 @@
+         .and_then(|(text, keys)| opened(keys, text));
+     let identity = identity.map(|(issuer, subject)| Identity { issuer, subject });
+     let value = |id: uuid::Uuid| id.to_string();
+-    let hints = record.operation == Operation::Hint;
++    let hints = record.operation == Operation::Read;
+     pb::OperationRecord {
+         sequence: record.sequence,
+         at_ms: record.at_ms,

@@ -122,7 +122,7 @@ background and serves once the key arrives.
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `KISEKI_KEYSERVER_NODE_ID` | `u64` | (required) | Non-zero member id |
-| `KISEKI_KEYSERVER_PEERS` | `id=host:port,…` | (none = single member) | Key-group Raft addresses (port 9401), this member included |
+| `KISEKI_KEYSERVER_PEERS` | `id=host:port,…` | (none = single member) | Key-group Raft addresses (port 9401), this member included. No two members may have the same address |
 | `KISEKI_KEYSERVER_GRPC_ADDR` | `SocketAddr` | `0.0.0.0:9400` | `KeyManagerService` listener |
 | `KISEKI_DATA_DIR` | `PathBuf` | (required) | Key-group Raft log (sealed at rest) |
 | `KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH` | `PathBuf` | (required) | The keyserver's own certificate must carry the `keyserver` role |
@@ -139,7 +139,7 @@ background and serves once the key arrives.
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `KISEKI_RAFT_ADDR` | `SocketAddr` | (none) | Raft RPC listen address. Required for multi-node clusters. |
-| `KISEKI_RAFT_PEERS` | `String` | (empty) | Comma-separated peer list in `id=addr` format, e.g. `1=node1.kiseki.example:9200,2=node2.kiseki.example:9200,3=node3.kiseki.example:9200`. Under the production profile voters must be listed by FQDN (D32a); see `docs/admin/configuration.md`. |
+| `KISEKI_RAFT_PEERS` | `String` | (empty) | Comma-separated peer list in `id=addr` format, e.g. `1=node1.kiseki.example:9200,2=node2.kiseki.example:9200,3=node3.kiseki.example:9200`. No two nodes may have the same address: the node does not start then. Under the production profile voters must be listed by FQDN (D32a); see `docs/admin/configuration.md`. |
 
 ---
 

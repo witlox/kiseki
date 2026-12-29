@@ -402,10 +402,10 @@ async fn a_tenant_uses_up_its_own_limits_only() {
     }
     assert!(refused.is_some());
     for _ in 0..200 {
-        let _ = there.svc.tenants().hint(Some(HERE));
+        let _ = there.svc.tenants().hint(Some(HERE), None, true);
     }
-    assert!(there.svc.tenants().hint(Some(HERE)).is_err());
-    assert!(there.svc.tenants().hint(Some(OTHER)).is_ok());
+    assert!(there.svc.tenants().hint(Some(HERE), None, true).is_err());
+    assert!(there.svc.tenants().hint(Some(OTHER), None, true).is_ok());
     assert!(there.advance(OTHER, theirs, 2).await.expect("advanced"));
     there.declare(OTHER).await;
     assert!(there.records(HERE).len() <= 20, "no more than its burst");
@@ -687,13 +687,18 @@ async fn hints_are_counted_by_the_second() {
     let there = There::new(limits());
     let tenants = there.svc.tenants();
     for _ in 0..2 {
-        assert!((0..100).all(|_| tenants.hint(Some(HERE)).is_ok()));
-        assert!(tenants.hint(Some(HERE)).is_err());
+        assert!((0..100).all(|_| tenants.hint(Some(HERE), None, true).is_ok()));
+        assert!(tenants.hint(Some(HERE), None, true).is_err());
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     tokio::time::sleep(Duration::from_secs(60)).await;
-    assert!(tenants.hint(Some(OTHER)).is_ok());
-    assert_eq!(tenants.remembered(), 1, "who uses nothing is forgotten");
+    let third = OrgId(uuid::Uuid::from_u128(3));
+    assert!(tenants.hint(Some(third), None, true).is_ok());
+    assert_eq!(tenants.remembered(), 2, "its hints are not on record yet");
+    let counts: u64 = tenants.counted().iter().map(|c| c.number).sum();
+    assert_eq!(counts, 203);
+    assert!(tenants.hint(Some(OTHER), None, true).is_ok());
+    assert_eq!(tenants.remembered(), 2, "who uses nothing is forgotten");
 }
 
 #[tokio::test]

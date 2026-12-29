@@ -68,6 +68,14 @@ pub struct Beginner<'a> {
     pub tls: Option<&'a Arc<rustls::ClientConfig>>,
 }
 
+/// Two of these nodes that are said to have the same address.
+#[must_use]
+pub fn share_an_address(nodes: &BTreeMap<u64, String>) -> Option<(u64, u64)> {
+    let mut at = BTreeMap::new();
+    let mut nodes = nodes.iter();
+    nodes.find_map(|(id, addr)| at.insert(addr, *id).map(|other| (other, *id)))
+}
+
 impl Beginner<'_> {
     /// Begin the group, if that is safe now. One attempt, of a few seconds at
     /// most. A group that has begun stays as it is.
@@ -99,6 +107,10 @@ impl Beginner<'_> {
         answers: &BTreeMap<u64, Standing>,
     ) -> Result<BTreeMap<u64, KisekiNode>, String> {
         let group = self.group.0;
+        // One node would have two votes, and a write that it alone has would count as two copies.
+        if let Some((one, other)) = share_an_address(self.voters) {
+            return Err(format!("nodes {one} and {other} have the same address"));
+        }
         if let Some((id, _)) = answers.iter().find(|(_, a)| a.has_group) {
             return Err(format!("node {id} has group {group} already"));
         }
@@ -123,6 +135,13 @@ impl Beginner<'_> {
                 made_on(id).or_else(|| answers.get(id).and_then(|a| a.disk))
             }
         };
+        // Two addresses may lead to one node, and the first check does not see that.
+        let mut seen = std::collections::HashMap::new();
+        for id in self.voters.keys() {
+            if let Some(other) = disk(id).and_then(|on| seen.insert(on, *id)) {
+                return Err(format!("nodes {other} and {id} have the same disk"));
+            }
+        }
         let member = |(id, addr): (&u64, &String)| (*id, KisekiNode::new(addr).on_disk(disk(id)));
         Ok(self.voters.iter().map(member).collect())
     }
@@ -209,6 +228,38 @@ mod tests {
         assert_eq!(begins(other, Some(&made), &all[..1]), None);
         // It was away when the group was made, and has lost nothing.
         assert_eq!(begins(one, Some(&made), &all[..1]), named);
+    }
+
+    #[test]
+    fn no_node_is_two_voters() {
+        let [one, two, three, _] = disks();
+        let begins = |addrs: [&str; 3], on: [DiskId; 2]| {
+            let voters = (1..).zip(addrs.map(str::to_owned)).collect();
+            let beginner = Beginner {
+                group: ShardId(uuid::Uuid::from_u128(7)),
+                node: 1,
+                disk: Some(one),
+                voters: &voters,
+                made_on: None,
+                tls: None,
+            };
+            let answers = [(2, says(on[0], false)), (3, says(on[1], false))];
+            beginner
+                .members(&answers.into())
+                .map(|members| members.len())
+        };
+        assert_eq!(begins(["a:1", "b:1", "a:2"], [two, three]), Ok(3));
+        for twice in [
+            ["a:1", "a:1", "c:1"],
+            ["a:1", "b:1", "b:1"],
+            ["a:1", "b:1", "a:1"],
+        ] {
+            assert!(begins(twice, [two, three]).is_err(), "{twice:?}");
+        }
+        // Two names of one machine.
+        for on in [[two, two], [one, three], [two, one]] {
+            assert!(begins(["a:1", "b:1", "c:1"], on).is_err(), "{on:?}");
+        }
     }
 
     /// A member that lost its disk since the group was made cannot say that

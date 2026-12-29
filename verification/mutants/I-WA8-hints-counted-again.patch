@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/telemetry.rs
++++ b/crates/kiseki-advisory/src/telemetry.rs
+@@ -282,7 +282,7 @@
+     /// How many there are of each kind that is to be recorded. It counts from 0 again.
+     pub fn flush(&mut self) -> impl Iterator<Item = (Hinted, u64)> {
+         use crate::telemetry_budget_kernel::batched_audit_should_emit;
+-        let all = std::mem::take(self);
++        let all = self.clone();
+         let refused = [
+             (Hinted::Throttled, all.throttled),
+             (Hinted::Invalid, all.invalid),

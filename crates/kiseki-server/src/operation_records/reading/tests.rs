@@ -460,3 +460,31 @@ async fn an_answer_whose_reader_broke_off_ends_with_an_error() {
     let refused = parts(&over(Broken).0, TENANT).await.unwrap_err();
     assert_eq!(refused.code(), Code::Internal);
 }
+
+/// I-WA8: a record of hints says how many there were, and no other one says so.
+#[test]
+fn a_record_of_hints_says_how_many() {
+    let of = |operation| Record {
+        sequence: 1,
+        at_ms: 5,
+        surface: Surface::Advisory,
+        operation,
+        outcome: Outcome::Done,
+        begun: None,
+        tenant: OrgId(uuid::Uuid::from_u128(1)),
+        who: Who {
+            principal: Arc::from("-"),
+            identity: None,
+        },
+        namespace: None,
+        object: None,
+        workflow: None,
+        bytes: 41,
+    };
+    let told = |operation| {
+        let told = super::record(&of(operation), None);
+        (told.hints, told.bytes)
+    };
+    assert_eq!(told(Operation::Hint), (41, 0));
+    assert_eq!(told(Operation::Write), (0, 41));
+}

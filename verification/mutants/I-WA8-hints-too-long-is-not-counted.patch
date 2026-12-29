@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -213,7 +213,6 @@
+         let msg_len = u32::from_be_bytes(len_buf) as usize;
+         if msg_len > MAX_MSG_SIZE {
+             tracing::debug!(%peer, msg_len, "advisory TCP message too large, closing");
+-            tenants.no_hint(caller.tenant, None);
+             break;
+         }
+         // An empty message keeps the place for no longer than the certificate does.

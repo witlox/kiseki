@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -227,7 +227,7 @@
+                 Ok(()) if !fits => Hinted::Invalid,
+                 Ok(()) => Hinted::Accepted,
+             };
+-            tenant.hints.entry(of).or_default().add(hinted);
++            tenant.hints.entry(of.filter(|_| false)).or_default().add(hinted);
+             taken?;
+             if fits {
+                 Ok(())

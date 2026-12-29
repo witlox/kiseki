@@ -124,6 +124,9 @@ fn line_of(record: &pb::OperationRecord) -> String {
         record.bytes,
         quoted(&record.principal),
     );
+    if record.hints > 0 {
+        let _ = write!(line, " hints={}", record.hints);
+    }
     if !record.workflow_ref.is_empty() {
         let _ = write!(line, " workflow={}", quoted(&record.workflow_ref));
     }
@@ -154,6 +157,7 @@ fn json_of(node: u64, record: &pb::OperationRecord) -> String {
         "object": record.object.as_ref().map(|o| &o.value),
         "workflow": Some(&record.workflow_ref).filter(|w| !w.is_empty()),
         "bytes": record.bytes,
+        "hints": Some(record.hints).filter(|n| *n > 0),
     });
     format!("{line}\n")
 }
@@ -340,6 +344,23 @@ mod tests {
         let records = vec![record];
         let part = pb::operation_records_part::Records { records };
         lines(Part::Records(part), &mut 3, json)
+    }
+
+    /// I-WA8.
+    #[test]
+    fn a_count_of_hints_says_how_many() {
+        let hints = pb::OperationRecord {
+            surface: "advisory".into(),
+            operation: "hint".into(),
+            bytes: 0,
+            hints: 41,
+            ..record()
+        };
+        let json: serde_json::Value = serde_json::from_str(&one(hints.clone(), true)).unwrap();
+        assert_eq!(json["hints"], 41);
+        assert!(one(hints, false).contains(" bytes=0 by=\"key\\n1\" identity=- hints=41 #7"));
+        let other: serde_json::Value = serde_json::from_str(&one(record(), true)).unwrap();
+        assert!(other["hints"].is_null());
     }
 
     #[test]

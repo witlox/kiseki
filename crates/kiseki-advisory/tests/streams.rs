@@ -6,9 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kiseki_advisory::budget::BudgetConfig;
+use kiseki_advisory::counting::{Counts, RecorderSlot};
 use kiseki_advisory::grpc::{AdvisoryGrpc, Caller, CallerTenant, CallerUntil, MESSAGE_MAX};
 use kiseki_advisory::stream::{run_advisory_stream_server, Tls};
 use kiseki_advisory::tenants::{Limits, Tenants};
+use kiseki_audit::operations::record::{Operation, Outcome, Surface};
+use kiseki_audit::operations::recorder::Recorder;
 use kiseki_audit::AuditOps as _;
 use kiseki_common::ids::OrgId;
 use kiseki_proto::v1::advisory_client_message::Payload;
@@ -84,6 +87,7 @@ struct There {
     svc: AdvisoryGrpc,
     audit: Arc<kiseki_audit::store::AuditLog>,
     client: Client,
+    recorder: Arc<Recorder>,
     stop: tokio::sync::oneshot::Sender<()>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -99,8 +103,15 @@ impl There {
         let audit = Arc::new(kiseki_audit::store::AuditLog::new());
         let slot = kiseki_advisory::grpc::AuditSlot::default();
         assert!(slot.set(Arc::clone(&audit) as _).is_ok());
+        let recorder = Recorder::new(1000, 0, 0, now_ms);
+        let counts = Counts {
+            to: RecorderSlot::default(),
+            unnamed: OTHER,
+        };
+        let _ = counts.to.set(Arc::clone(&recorder));
         let svc = AdvisoryGrpc::new(limits.budget.clone())
             .with_limits(limits)
+            .with_counts(counts)
             .with_audit_slot(slot)
             .with_own_use(own_use);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
@@ -125,6 +136,7 @@ impl There {
         Self {
             svc,
             audit,
+            recorder,
             client: client.expect("connected"),
             stop,
             server,
@@ -491,9 +503,17 @@ async fn listens(tenants: &Arc<Tenants>, tls: Option<Tls>) -> SocketAddr {
 
 /// The answer to one hint, or `None` if the connection has ended.
 async fn hinted(on: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) -> Option<String> {
-    let hint = br#"{"type":"prefetch","file_id":1,"offset":0,"length":1}"#;
-    let len = u32::try_from(hint.len()).expect("fits").to_be_bytes();
-    on.write_all(&[&len[..], hint].concat()).await.ok()?;
+    said(
+        on,
+        br#"{"type":"prefetch","file_id":1,"offset":0,"length":1}"#,
+    )
+    .await
+}
+
+/// Sends this, and gives the answer.
+async fn said(on: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin), what: &[u8]) -> Option<String> {
+    let len = u32::try_from(what.len()).expect("fits").to_be_bytes();
+    on.write_all(&[&len[..], what].concat()).await.ok()?;
     on.flush().await.ok()?;
     let len = on.read_u32().await.ok()?;
     let mut answer = vec![0; len as usize];
@@ -518,7 +538,10 @@ async fn the_tcp_stream_counts_for_the_tenant_of_the_certificate() {
         last = accepted(hinted(&mut here).await);
     }
     assert!(!last, "its hints of this second are used up");
-    assert!(tenants.hint(Some(HERE)).is_err(), "over gRPC too");
+    assert!(
+        tenants.hint(Some(HERE), None, true).is_err(),
+        "over gRPC too"
+    );
     let mut other = certificates.connect(addr, "other").await;
     assert!(accepted(hinted(&mut other).await));
 
@@ -608,4 +631,183 @@ async fn a_tenant_has_a_limited_number_of_streams() {
     drop(held);
     let mut again = TcpStream::connect(addr).await.expect("connected");
     assert!(hinted(&mut again).await.is_some());
+}
+
+/// The hints on record since the last time: whose, of which workflow, how they ended, how many.
+fn hints_on_record(there: &There) -> Vec<(OrgId, Option<Vec<u8>>, Outcome, u64)> {
+    let mut all = Vec::new();
+    for r in there.recorder.take().records {
+        assert_eq!(
+            (r.surface, r.operation),
+            (Surface::Advisory, Operation::Hint)
+        );
+        assert!(r.who.identity.is_none() && r.object.is_none());
+        let of = r.workflow.map(|of| of.as_bytes().to_vec());
+        all.push((r.tenant, of, r.outcome, r.bytes));
+    }
+    all.sort_by_key(|(whose, of, outcome, _)| (whose.0, of.clone(), outcome.name()));
+    all
+}
+
+/// I-WA8: how many hints of each workflow were taken, throttled and refused in a second is on
+/// record in the tenant's own trail, exactly.
+#[tokio::test]
+async fn the_hints_of_a_second_are_counted_exactly() {
+    // A slow machine needs more than the second, and then the budget is a new one.
+    for _ in 0..20 {
+        if are_counted_in_a_second().await {
+            return;
+        }
+    }
+    panic!("never within a second");
+}
+
+async fn are_counted_in_a_second() -> bool {
+    let began = std::time::Instant::now();
+    let mut there = There::with(limits(5)).await;
+    let mine = there.declare(HERE).await;
+    let another = there.declare(HERE).await;
+    let theirs = there.declare(OTHER).await;
+    let accepted = hint_ack::Outcome::Accepted;
+
+    let mut open = there.stream(HERE, None, &mine).await;
+    assert_eq!(open.next().await.expect("served"), Some(accepted));
+    let mut large = hint(Some(&mine));
+    large.payload = Some(Payload::Prefetch(PrefetchHint {
+        hint_id: vec![0; 1000],
+        ..Default::default()
+    }));
+    open.say.send(large).await.expect("said");
+    let _ = open.next().await.expect("served");
+    let mut second = there.stream(HERE, None, &another).await;
+    let _ = second.next().await.expect("served");
+    for _ in 0..6 {
+        open.say.send(hint(Some(&mine))).await.expect("said");
+        let _ = open.next().await.expect("served");
+    }
+    let mut other = there.stream(OTHER, None, &theirs).await;
+    assert_eq!(other.next().await.expect("served"), Some(accepted));
+
+    if began.elapsed() >= Duration::from_secs(1) {
+        return false;
+    }
+    assert_eq!(hints_on_record(&there), vec![], "before the second is over");
+    there.svc.tick();
+    let id = |of: &WorkflowRef| Some(of.handle.clone());
+    let mut wanted = vec![
+        (HERE, id(&mine), Outcome::Done, 3),
+        (HERE, id(&mine), Outcome::Invalid, 1),
+        (HERE, id(&mine), Outcome::Unavailable, 4),
+        (HERE, id(&another), Outcome::Done, 1),
+        (OTHER, id(&theirs), Outcome::Done, 1),
+    ];
+    wanted.sort_by_key(|(whose, of, outcome, _)| (whose.0, of.clone(), outcome.name()));
+    assert_eq!(hints_on_record(&there), wanted);
+    there.svc.tick();
+    assert_eq!(hints_on_record(&there), vec![], "a second without hints");
+    open.say.send(hint(Some(&mine))).await.expect("said");
+    let _ = open.next().await.expect("served");
+    there.svc.stop();
+    assert_eq!(hints_on_record(&there).len(), 1, "of the last second too");
+    true
+}
+
+/// A node that stops tells nobody that a hint was taken that it does not count any more.
+#[tokio::test]
+async fn a_node_that_has_stopped_takes_no_hint() {
+    let there = There::new().await;
+    let tenants = there.svc.tenants();
+    let mut stream = TcpStream::connect(listens(&tenants, None).await)
+        .await
+        .expect("connected");
+    let taken = hinted(&mut stream).await.expect("an answer");
+    assert!(taken.contains("true"), "{taken}");
+    there.svc.stop();
+    assert_eq!(
+        hints_on_record(&there),
+        vec![(OTHER, None, Outcome::Done, 1)]
+    );
+    let refused = hinted(&mut stream).await.expect("an answer");
+    assert!(refused.contains("the node stops"), "{refused}");
+    there.svc.tick();
+    assert_eq!(hints_on_record(&there), vec![]);
+}
+
+/// While the hints of a second are being recorded, a node that stops waits for that.
+#[test]
+fn none_is_lost_between_the_last_second_and_the_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for _ in 0..20 {
+        let begun = Arc::new(AtomicBool::new(false));
+        let asked = Arc::clone(&begun);
+        // It is asked for the time of each record.
+        let recorder = Recorder::new(1000, 0, 0, move || {
+            asked.store(true, Ordering::SeqCst);
+            now_ms()
+        });
+        begun.store(false, Ordering::SeqCst);
+        let counts = Counts {
+            to: RecorderSlot::default(),
+            unnamed: OTHER,
+        };
+        let _ = counts.to.set(Arc::clone(&recorder));
+        let svc = AdvisoryGrpc::new(limits(100).budget).with_counts(counts);
+        for who in 0..900 {
+            let who = Some(OrgId(uuid::Uuid::from_u128(who)));
+            svc.tenants().hint(who, None, true).expect("taken");
+        }
+        let ticks = svc.clone();
+        let tick = std::thread::spawn(move || ticks.tick());
+        while !begun.load(Ordering::SeqCst) {
+            std::hint::spin_loop();
+        }
+        svc.stop();
+        let on_record = recorder.take().records.len();
+        tick.join().expect("ticked");
+        assert_eq!(on_record, 900, "the others came after the stop");
+    }
+}
+
+/// What has no payload, or no type, is no hint, and is counted as such.
+#[tokio::test]
+async fn what_is_no_hint_is_counted_as_none() {
+    let mut there = There::new().await;
+    let mine = there.declare(HERE).await;
+    let mut open = there.stream(HERE, None, &mine).await;
+    let _ = open.next().await.expect("served");
+    there.svc.tick();
+    let _ = hints_on_record(&there);
+    let mut empty = hint(Some(&mine));
+    empty.payload = None;
+    open.say.send(empty).await.expect("said");
+    let rejected = Some(hint_ack::Outcome::Rejected);
+    assert_eq!(open.next().await.expect("served"), rejected);
+
+    let addr = listens(&there.svc.tenants(), None).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connected");
+    for none in ["42", "[]", r#"{"file_id":1}"#] {
+        let answer = said(&mut stream, none.as_bytes()).await.expect("an answer");
+        assert!(answer.contains("no_type"), "{answer}");
+    }
+    let too_long = 65_537_u32.to_be_bytes();
+    stream.write_all(&too_long).await.expect("sent");
+    let _ = closed(stream).await;
+    there.svc.tick();
+    let of = Some(mine.handle.clone());
+    let mut wanted = vec![
+        (HERE, of, Outcome::Invalid, 1),
+        (OTHER, None, Outcome::Invalid, 4),
+    ];
+    wanted.sort_by_key(|(whose, ..)| whose.0);
+    assert_eq!(hints_on_record(&there), wanted);
+}
+
+/// A stream that asks about a workflow of another tenant leaves no count anywhere.
+#[tokio::test]
+async fn a_hint_for_somebody_elses_workflow_is_not_counted() {
+    let mut there = There::new().await;
+    let theirs = there.declare(OTHER).await;
+    let _ = told(there.stream(HERE, None, &theirs).await.next().await);
+    there.svc.tick();
+    assert_eq!(hints_on_record(&there), vec![]);
 }

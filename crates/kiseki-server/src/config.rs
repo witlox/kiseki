@@ -532,9 +532,11 @@ fn parse_backup_from_env() -> Option<BackupSettings> {
 /// profile, by `kiseki_transport::fabric_binding::raft_peer_verdict`.
 ///
 /// # Errors
-/// An entry without `=`, or whose id is not a `u64` (D38b S3b).
+/// An entry without `=`, or whose id is not a `u64` (D38b S3b). An address that two
+/// nodes have: one of them would have two votes.
 pub fn parse_raft_peers(raw: &str) -> Result<Vec<(u64, String)>, String> {
-    raw.split(',')
+    let peers = raw
+        .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|entry| {
@@ -547,7 +549,13 @@ pub fn parse_raft_peers(raw: &str) -> Result<Vec<(u64, String)>, String> {
                 .map_err(|_| format!("invalid KISEKI_RAFT_PEERS id {id:?} in {entry:?}"))?;
             Ok((id, addr.trim().to_owned()))
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    let by_id: std::collections::BTreeMap<_, _> = peers.iter().cloned().collect();
+    if let Some((one, other)) = kiseki_raft::share_an_address(&by_id) {
+        let both = format!("nodes {one} and {other}");
+        return Err(format!("KISEKI_RAFT_PEERS has the same address for {both}"));
+    }
+    Ok(peers)
 }
 
 #[cfg(test)]
@@ -569,6 +577,7 @@ mod raft_peers_tests {
         assert!(parse_raft_peers("1=n1.example:9300,n2.example:9300").is_err());
         assert!(parse_raft_peers("1=n1.example:9300,two=n2.example:9300").is_err());
         assert!(parse_raft_peers("-1=n1.example:9300").is_err());
+        assert!(parse_raft_peers("1=n1.example:9300,2=n1.example:9300").is_err());
     }
 }
 

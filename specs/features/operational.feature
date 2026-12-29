@@ -137,7 +137,7 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
 
   # @unit scenarios moved to crate-level unit tests:
   # "Advisory subsystem health" → kiseki-audit/src/event.rs::advisory_health_metrics_shape
-  # "Advisory audit batching" → kiseki-audit/src/event.rs::advisory_audit_batching_ratio
+  # "Advisory audit batching": see "How many hints of a workflow were taken is in its tenant's records" in workflow-advisory.feature
   # "Advisory audit growth triggers safety valve" → kiseki-audit/src/event.rs::audit_gc_safety_valve_triggers (same check; the rule is proven by `inplace_audit_policy_kernel`)
 
   @library

@@ -18,6 +18,8 @@ pub enum Surface {
     Nfs4,
     /// A pNFS data server.
     DataServer,
+    /// The advisory service.
+    Advisory,
 }
 
 impl Surface {
@@ -30,6 +32,7 @@ impl Surface {
             Self::Nfs3 => "nfs3",
             Self::Nfs4 => "nfs4",
             Self::DataServer => "pnfs-data-server",
+            Self::Advisory => "advisory",
         }
     }
 }
@@ -63,6 +66,9 @@ pub enum Operation {
     CompleteUpload,
     /// To give an upload up.
     AbortUpload,
+    /// To say what is planned. One record is of all hints of a second that belong to one
+    /// workflow and ended alike: [`Record::bytes`] is how many (`I-WA8`).
+    Hint,
 }
 
 impl Operation {
@@ -83,6 +89,7 @@ impl Operation {
             Self::UploadPart => "upload-part",
             Self::CompleteUpload => "complete-upload",
             Self::AbortUpload => "abort-upload",
+            Self::Hint => "hint",
         }
     }
 
@@ -184,6 +191,6 @@ pub struct Record {
     pub object: Option<CompositionId>,
     /// The workflow that the client says it belongs to; none is `unattributed`.
     pub workflow: Option<uuid::Uuid>,
-    /// How much content went in or out.
+    /// How much content went in or out; for [`Operation::Hint`] how many hints.
     pub bytes: u64,
 }
