@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -725,7 +725,7 @@
+             None => return Err(self.none_such(who, &of).await),
+             Some(outcome) => outcome.is_err(),
+         };
+-        if is_refused && !self.tenants.may_be_refused(who) {
++        if is_refused && false { // MUTANT
+             return Err(too_many());
+         }
+         let turn = self.turn(who).await?;

@@ -439,3 +439,9 @@ asks about that directory's name. D18 and `AccExec.mayKnow` say the same now. Wi
 a directory, and nothing else, made a correct "there is no such object" a violation. (b) The tenant's admin may name an object that never
 had a name (`I-Acc10`), and `need` had no such request. It is a change of rights now (`Ask.name`): it decides who reaches the object. The
 code was right in both cases and did not change.
+
+### G53 — whose a workflow is (2026-12-29)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G53 | `I-WA3`, `I-WA5`, `I-WA7`, `I-WA10`, `I-WA17`, `I-Auth3` | The rows of the advisory service speak of the *workload* that a caller's certificate names. `I-Auth3` says that no certificate names one: workloads are not encoded below the tenant. So nothing could check them as they were written, and nothing did: every workflow was everybody's | **Resolved 2026-12-29 (analyst default; the owner may reverse).** As long as no credential of the advisory service names a workload, the tenant stands for it in these rows. Between tenants they hold as written. Inside a tenant, whoever has a workflow's reference can use it, and the tenant's budgets are shared by its workloads. To tell them apart, the advisory service would have to take the token identities of ADR-059, as the native API does; it does not yet. The five rows say so (`I-WA17` too) |

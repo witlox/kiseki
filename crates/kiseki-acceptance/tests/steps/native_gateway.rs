@@ -81,9 +81,19 @@ pub(super) async fn dial_node(
     cert_pem: &str,
     key_pem: &str,
 ) -> Result<tonic::transport::Channel, String> {
+    let port = harness.node(node).ports.grpc_data;
+    dial_port(harness, port, cert_pem, key_pem).await
+}
+
+/// The same to a port of this machine.
+pub(super) async fn dial_port(
+    harness: &ClusterHarness,
+    port: u16,
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<tonic::transport::Channel, String> {
     let certs = harness.mtls_certs().expect("mTLS harness");
     let ca_pem = certs.ca_pem_text();
-    let port = harness.node(node).ports.grpc_data;
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(ca_pem))
         .identity(Identity::from_pem(cert_pem, key_pem))
@@ -99,7 +109,7 @@ pub(super) async fn dial_node(
     tokio::spawn(async move { endpoint.connect().await })
         .await
         .expect("dialling panicked")
-        .map_err(|e| format!("connect to node {node}: {e:?}"))
+        .map_err(|e| format!("connect to port {port}: {e:?}"))
 }
 
 /// Build a fresh `ControlFields` with the given tenant id + a unique

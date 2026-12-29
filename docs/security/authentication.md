@@ -301,9 +301,10 @@ The role is taken from the caller's certificate (ADR-025).
 - **Data-path services.** Any authenticated workload of the tenant,
   scoped to the tenant's own data.
 - **WorkflowAdvisoryService.** Any authenticated workload. Authorization
-  is per operation, not per stream: every request re-validates the
-  caller's current mTLS identity against the workflow's owning workload
-  (I-WA3).
+  is per operation, not per stream: every request and every message is
+  checked against the tenant that declared the workflow, and against the
+  end of the caller's certificate (I-WA3). Certificates name no workload,
+  so all workloads of a tenant share its workflows.
 
 ### Cluster admin isolation (I-T4)
 

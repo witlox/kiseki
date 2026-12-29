@@ -69,7 +69,7 @@ ACCEPTED_IMPLS = {
 # file -> {"Label(argument)": how often}
 ACCEPTED: dict[str, dict[str, int]] = {
     "crates/kiseki-advisory/src/grpc.rs": {
-        "Reported(&e)": 1,
+        "Reported(error)": 1,
         "Reported(e)": 1,
     },
     "crates/kiseki-audit/src/event.rs": {

@@ -299,10 +299,10 @@ The workflow advisory subsystem keeps tenants apart:
   is a caller-owned opaque reference, verified to belong to the caller,
   or an enum-bucketed classification. No field carries a cluster-internal
   identifier.
-- **Telemetry scoping** (I-WA5). Every telemetry value is computed over
-  resources the caller is authorized to read. Cluster-level aggregates,
-  if exposed at all, use k-anonymous neighbour bucketing (k ≥ 5), and
-  the response shape does not change under low k.
+- **Telemetry scoping** (I-WA5). A tenant is told what it holds itself of
+  the memory for unstored writes, in four steps, and nothing that is
+  computed from another tenant's use (ADR-021 §12). No aggregate over
+  neighbours is served.
 - **Covert-channel hardening** (I-WA15). Response timing, size and error
   codes do not vary with neighbour-workload state.
 - **No capability extension** (I-WA14). A hint cannot cross a namespace,

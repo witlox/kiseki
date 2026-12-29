@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -151,7 +151,7 @@
+             return None;
+         }
+         let of_one = all.entry(with).or_default();
+-        if *of_one >= HANDSHAKES_OF_ONE {
++        if *of_one >= HANDSHAKES { // MUTANT
+             return None;
+         }
+         *of_one += 1;

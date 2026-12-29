@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -400,7 +400,7 @@
+                 "the advisory service needs an authenticated tenant (I-WA8)",
+             ));
+         }
+-        caller.is_valid().then_some(caller).ok_or_else(expired)
++        Ok(caller) // MUTANT: the certificate's end is not asked
+     }
+ 
+     /// As [`Self::turn`], for a call about a workflow. One that `who` does not have is told so

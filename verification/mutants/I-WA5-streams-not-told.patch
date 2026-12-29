@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index 70735050..728668b1 100644
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -5219,7 +5219,7 @@ pub async fn run_advisory(
+     let shutdown = async move {
+         shutdown.await;
+         // Subscriptions have no end of their own for hours, and the server waits for each.
+-        stopping.stop();
++        drop(stopping); // MUTANT: open subscriptions are not told
+     };
+     let router = builder.add_service(advisory_svc);
+     match advisory_tls {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -544,7 +544,7 @@
+                 () = self.stops() => Some(stopping()),
+                 more = samples.changed() => match more {
+                     Err(_) => return,
+-                    Ok(()) if !caller.is_valid() => Some(expired()),
++                    // MUTANT: only when it subscribed
+                     Ok(()) => self
+                         .find(Some(tenant), &workflow, |_| ())
+                         .is_none()

@@ -3,6 +3,10 @@
 //! Rate-limits advisory operations (hints/sec, declare/sec) to prevent
 //! a single workload from overwhelming the advisory subsystem.
 
+use std::time::Duration;
+
+use tokio::time::Instant;
+
 use crate::error::AdvisoryError;
 
 /// Budget configuration for a workload.
@@ -21,9 +25,16 @@ pub struct BudgetEnforcer {
     config: BudgetConfig,
     /// Hints consumed in the current window.
     hints_this_window: u32,
+    /// Workflows declared in the current window.
+    declares_this_window: u32,
+    /// When the window began.
+    window: Option<Instant>,
     /// Active workflow count.
     active_workflows: u32,
 }
+
+/// Workflows that one tenant may declare in a second (I-WA17).
+pub const DECLARES_PER_SEC: u32 = 10;
 
 impl BudgetEnforcer {
     /// Create a new enforcer with the given budget.
@@ -32,6 +43,8 @@ impl BudgetEnforcer {
         Self {
             config,
             hints_this_window: 0,
+            declares_this_window: 0,
+            window: None,
             active_workflows: 0,
         }
     }
@@ -51,13 +64,19 @@ impl BudgetEnforcer {
     /// Try to declare a new workflow. Returns `Err` if at capacity.
     pub fn try_declare(&mut self) -> Result<(), AdvisoryError> {
         if !crate::telemetry_budget_kernel::workflow_declare_admitted(
-            0,
-            1,
+            self.declares_this_window,
+            DECLARES_PER_SEC,
             self.active_workflows,
             self.config.max_concurrent_workflows,
         ) {
-            return Err(AdvisoryError::BudgetExceeded("concurrent workflows".into()));
+            let what = if self.active_workflows < self.config.max_concurrent_workflows {
+                "workflows declared in a second"
+            } else {
+                "concurrent workflows"
+            };
+            return Err(AdvisoryError::BudgetExceeded(what.into()));
         }
+        self.declares_this_window += 1;
         self.active_workflows += 1;
         Ok(())
     }
@@ -67,9 +86,26 @@ impl BudgetEnforcer {
         self.active_workflows = self.active_workflows.saturating_sub(1);
     }
 
-    /// Reset the per-second hint counter (called by a 1-second ticker).
+    /// Begin a new window.
     pub fn reset_window(&mut self) {
         self.hints_this_window = 0;
+        self.declares_this_window = 0;
+    }
+
+    /// Begin a new window if the last one is a second old. Whoever counts asks this first.
+    pub fn at(&mut self, now: Instant) -> &mut Self {
+        let old = |from: Instant| now.duration_since(from) >= Duration::from_secs(1);
+        if self.window.is_none_or(old) {
+            self.window = Some(now);
+            self.reset_window();
+        }
+        self
+    }
+
+    /// Whether nothing of it is used at `now`.
+    pub fn is_unused(&mut self, now: Instant) -> bool {
+        self.at(now);
+        self.active_workflows == 0 && self.hints_this_window == 0 && self.declares_this_window == 0
     }
 
     /// Current hint usage in this window.

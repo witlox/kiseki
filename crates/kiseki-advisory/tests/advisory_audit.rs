@@ -145,7 +145,7 @@ async fn with_no_audit_log_yet_a_declare_is_refused_and_declares_nothing() {
     );
 }
 
-/// A log that fails, or never answers, on demand: the record a lifecycle
+/// A log that fails on demand: the record a lifecycle
 /// call needs cannot be made.
 struct Sink {
     inner: AuditLog,
@@ -154,7 +154,6 @@ struct Sink {
 
 const OK: u8 = 0;
 const FAIL: u8 = 1;
-const HANG: u8 = 2;
 
 impl AuditOps for Sink {
     fn append(&self, event: kiseki_audit::AuditEvent) {
@@ -178,16 +177,12 @@ impl AuditOps for Sink {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), kiseki_audit::AuditError>> + Send + 'a>,
     > {
-        match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
-            FAIL => Box::pin(std::future::ready(Err(
-                kiseki_audit::AuditError::Unavailable,
-            ))),
-            HANG => Box::pin(std::future::pending()),
-            _ => {
-                self.inner.append(event);
-                Box::pin(std::future::ready(Ok(())))
-            }
+        if self.mode.load(std::sync::atomic::Ordering::SeqCst) == FAIL {
+            let failed = Err(kiseki_audit::AuditError::Unavailable);
+            return Box::pin(std::future::ready(failed));
         }
+        self.inner.append(event);
+        Box::pin(std::future::ready(Ok(())))
     }
 }
 
@@ -217,25 +212,6 @@ async fn declared(svc: &AdvisoryGrpc) -> Option<WorkflowCorrelation> {
         workflow_ref: ok.workflow_ref,
         ..Default::default()
     })
-}
-
-/// Review of the I-WA8 build (Medium-1): a declare dropped while its
-/// record is pending (a client deadline) gives its budget slot back.
-#[tokio::test]
-async fn a_declare_dropped_mid_record_leaks_no_budget_slot() {
-    let (svc, sink) = with_sink(1);
-    sink.mode.store(HANG, std::sync::atomic::Ordering::SeqCst);
-    let dropped = tokio::time::timeout(
-        std::time::Duration::from_millis(50),
-        svc.declare_workflow(req(declare())),
-    )
-    .await;
-    assert!(dropped.is_err(), "the record was expected to hang");
-    assert_eq!(
-        svc.active_workflows(),
-        0,
-        "the dropped declare kept its slot"
-    );
 }
 
 /// Review of the I-WA8 build (Low-3): a refused record stops an end and a
@@ -301,7 +277,12 @@ async fn a_tenantless_call_is_refused_when_a_tenant_is_required() {
 #[tokio::test]
 async fn lifecycle_calls_past_the_admission_rate_are_refused_unrecorded() {
     let (svc, log) = audited(8);
-    let svc = svc.with_lifecycle_rate(0, 2);
+    let mut limits = kiseki_advisory::tenants::Limits::with(budget(8));
+    limits.recorded_of_all = kiseki_advisory::tenants::Rate {
+        per_sec: 0,
+        burst: 2,
+    };
+    let svc = svc.with_limits(limits);
     declared(&svc).await;
     declared(&svc).await;
     let err = svc

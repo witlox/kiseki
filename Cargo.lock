@@ -2034,11 +2034,14 @@ dependencies = [
 name = "kiseki-advisory"
 version = "2026.43.0"
 dependencies = [
+ "arc-swap",
  "kiseki-audit",
  "kiseki-common",
  "kiseki-proto",
  "kiseki-tracing",
  "proptest",
+ "prost",
+ "rcgen",
  "rustls",
  "serde_json",
  "thiserror 2.0.18",

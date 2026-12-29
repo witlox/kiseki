@@ -139,12 +139,45 @@ there are no advisory-policy RPCs, in `ControlService`.
 
 | RPC | Type | Description |
 |---|---|---|
-| `DeclareWorkflow` | Unary | Declare a new workflow with profile, initial phase, and TTL. Returns a `WorkflowRef` handle and authorized pool handles. |
-| `EndWorkflow` | Unary | End a declared workflow. Triggers audit summary and GC of workflow state. |
+| `DeclareWorkflow` | Unary | Declare a workflow with a profile and an initial phase. It lives for `ttl_seconds`: an hour if that is 0, and 86,400 at most. Returns a `WorkflowRef` handle. |
+| `EndWorkflow` | Unary | End a workflow before its time. |
 | `PhaseAdvance` | Unary | Advance to the next phase. Phase order is monotonic (I-WA13). |
-| `GetWorkflowStatus` | Unary | Query current workflow state, phase, and budget usage. |
-| `AdvisoryStream` | Bidirectional streaming | Multiplexed channel: hints in (client to storage), telemetry out (storage to client). |
-| `SubscribeTelemetry` | Server streaming | Subscribe to specific telemetry channels for a workflow. |
+| `GetWorkflowStatus` | Unary | The current phase. |
+| `AdvisoryStream` | Bidirectional streaming | Hints in, one answer for each. The first message names the workflow, and every one after it has to name the same one. |
+| `SubscribeTelemetry` | Server streaming | What the tenant uses itself, once a second (see below). |
+
+**Who has a workflow.** The tenant of the certificate that declared it (ADR-021 §12). For everybody
+else it is `NOT_FOUND`, with the same words as one that does not exist, and so is one whose time is
+over. Declarations, ends, advances, subscriptions and calls about a workflow that the caller does not
+have are in the tenant's audit log. A call that cannot be recorded is not done (`UNAVAILABLE`).
+
+**Limits.** Each tenant has its own on each node, and gets `RESOURCE_EXHAUSTED` above them:
+
+| What | Limit |
+|---|---|
+| calls that are recorded | 10 a second, 20 at once |
+| calls about a workflow that the tenant does not have, and refused advances | 1 a second, 10 at once |
+| hints, over this service and the TCP stream together | 100 a second |
+| workflows | 10 at once, 10 declared a second |
+| subscriptions | 4 at once |
+| streams of hints, over this service and the TCP stream together | 64 at once |
+
+All tenants of a node together can have 200 calls recorded a second. Above that the answer is
+`RESOURCE_EXHAUSTED` too.
+
+**Telemetry.** A subscription names one or both of two channels; others are `UNIMPLEMENTED`. Each sends
+one event of 128 bytes a second. It says how much of its share of the
+[memory for unstored writes](../admin/configuration.md#memory-for-unstored-writes) the tenant holds on
+this node, and nothing about other tenants or how busy the node is:
+
+| The tenant holds | `BACKPRESSURE` | `QOS_HEADROOM` |
+|---|---|---|
+| less than half | ok, retry after < 50 ms | ample |
+| from half | ok, retry after < 50 ms | moderate |
+| from three quarters | soft, 250–1000 ms | tight |
+| from 95 % | hard, 1–10 s | exhausted |
+
+A client needs a certificate that names its tenant: without TLS there is no telemetry.
 
 ### Advisory stream message types
 
@@ -159,14 +192,7 @@ there are no advisory-policy RPCs, in `ControlService`.
 - Collective checkpoint announcement
 - Deadline hint
 
-**Outbound telemetry** (storage to client):
-
-- Backpressure signal (ok / soft / hard severity with retry-after)
-- Placement locality class (local-node / local-rack / same-pool / remote / degraded)
-- Materialization lag
-- Prefetch effectiveness
-- QoS headroom
-- Hotspot detection (caller-owned compositions only)
+A hint is counted and answered. No storage decision uses one yet.
 
 ---
 

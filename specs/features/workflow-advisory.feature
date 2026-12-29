@@ -35,6 +35,19 @@ Feature: Workflow Advisory & Client Telemetry — bidirectional steering for HPC
     And a workflow "audited-run-1" declared via advisory gRPC
     Then the server's audit log records that workflow's declaration (I-WA8)
 
+  # ADR-021 §12. Another tenant's workflow is told as none, and telemetry says
+  # what a tenant itself holds of the memory for unstored files.
+  # Mutants: verification/mutants/I-WA5.patch, I-WA5-*.patch.
+  @integration @lemma:I-WA5
+  Scenario: A tenant is told what it uses itself, and nothing about others (I-WA5, I-WA6)
+    Given a storage node with TLS that holds at most 8 MiB of unstored files
+    And two tenants that each have a workflow and get telemetry about it
+    When the first of them has written 3 MiB and more that are not stored yet
+    Then the first of them is told to slow down
+    And the second is told the same as before
+    And what the second is told of the first one's workflow is what it is told of none
+    And the node stops within 5 seconds although both still listen
+
   @library
   Scenario: Advisory channel outage does not affect data path
     Given the advisory subsystem on the client's serving node becomes unresponsive

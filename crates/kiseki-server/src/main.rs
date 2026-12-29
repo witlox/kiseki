@@ -192,11 +192,16 @@ fn main() {
 
     // Construct the shared workflow table BEFORE spawning either
     // runtime. The advisory gRPC service mutates it; the data-path
-    // gateway reads it for `x-kiseki-workflow-ref` validation. Both
-    // hold the same `Arc` so a `DeclareWorkflow` RPC is observable
-    // to the next S3 PUT immediately (ADR-021 §3.b).
-    let shared_workflow_table =
-        std::sync::Arc::new(std::sync::Mutex::new(kiseki_advisory::WorkflowTable::new()));
+    // gateway reads its copy for `x-kiseki-workflow-ref` validation,
+    // which is replaced before a `DeclareWorkflow` is answered
+    // (ADR-021 §3.b, §12 D8).
+    let workflow_table = kiseki_advisory::WorkflowTable::new();
+    let advisory_links = runtime::AdvisoryLinks {
+        known: workflow_table.known(),
+        audit: std::sync::Arc::default(),
+        own_use: std::sync::Arc::default(),
+    };
+    let workflow_table = std::sync::Arc::new(std::sync::Mutex::new(workflow_table));
 
     // Start advisory gRPC on the isolated runtime.
     // Clone TLS files ref for the advisory thread (both runtimes use
@@ -209,18 +214,14 @@ fn main() {
         key_path: t.key_path.clone(),
         crl_path: t.crl_path.clone(),
     });
-    let advisory_table_for_grpc = shared_workflow_table.clone();
-    // I-WA8: set by `run_main` once the audit log exists.
-    let advisory_audit: kiseki_advisory::grpc::AuditSlot =
-        std::sync::Arc::new(std::sync::OnceLock::new());
-    let advisory_audit_for_grpc = std::sync::Arc::clone(&advisory_audit);
+    let links = advisory_links.clone();
     let advisory_handle = advisory_rt.spawn(async move {
         if let Err(e) = runtime::run_advisory(
             advisory_addr,
             advisory_stream_addr,
             advisory_tls.as_ref(),
-            advisory_table_for_grpc,
-            advisory_audit_for_grpc,
+            workflow_table,
+            links,
         )
         .await
         {
@@ -229,16 +230,21 @@ fn main() {
     });
 
     // Run the main server on the main runtime.
-    let main_workflow_table = shared_workflow_table.clone();
     main_rt.block_on(async move {
-        if let Err(e) = runtime::run_main(cfg, main_workflow_table, advisory_audit).await {
+        if let Err(e) = runtime::run_main(cfg, advisory_links).await {
             tracing::error!(error = %e, "server error");
             std::process::exit(1);
         }
     });
 
     // Clean shutdown.
-    advisory_rt.block_on(async { advisory_handle.await.ok() });
+    advisory_rt.block_on(async {
+        // Whoever holds a connection to it open does not hold the node up.
+        let limit = std::time::Duration::from_secs(10);
+        if tokio::time::timeout(limit, advisory_handle).await.is_err() {
+            tracing::warn!("advisory: not shut down within 10 s; stopping anyway");
+        }
+    });
 
     // Render the pprof flamegraph BEFORE telemetry shutdown so the
     // file lands even if OTLP flush hangs. The guard is dropped

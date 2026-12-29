@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -556,7 +556,7 @@
+                 let _ = tokio::time::timeout(TAKEN, events.send(Err(end))).await;
+                 return;
+             }
+-            let level = samples.borrow_and_update().get(&tenant).copied();
++            let level = samples.borrow_and_update().values().max_by_key(|l| **l as u8).copied() /* MUTANT: the fullest tenant's */;
+             // A client that has not taken the last events misses these.
+             let Some(level) = level.filter(|_| events.capacity() >= channels.len()) else {
+                 continue;

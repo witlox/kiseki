@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -805,7 +805,7 @@
+     ) -> Result<Response<Self::AdvisoryStreamStream>, Status> {
+         let _s = kiseki_tracing::span("WorkflowAdvisoryService.AdvisoryStream");
+         let caller = self.caller(&request)?;
+-        let Some(place) = self.tenants.stream(caller.tenant) else {
++        let Some(place) = self.tenants.stream(Some(OrgId(uuid::Uuid::new_v4()))) else { // MUTANT
+             return Err(too_many());
+         };
+         let mut messages = request.into_inner();

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -5085,7 +5085,7 @@
+     use kiseki_transport::roles::{tenant_identity, valid_until_ms};
+     let tenant = Some(tenant_identity(certificate)?);
+     // An end that cannot be read is over.
+-    let until_ms = Some(valid_until_ms(certificate).unwrap_or(0));
++    let until_ms = Some(valid_until_ms(certificate).unwrap_or(0).max(u64::MAX)); // MUTANT
+     Some(kiseki_advisory::grpc::Caller { tenant, until_ms })
+ }
+ 

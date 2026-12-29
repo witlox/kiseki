@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -154,7 +154,7 @@
+     #[must_use]
+     pub fn is_of(&self, caller: Option<OrgId>, workflow_ref: &WorkflowRef) -> bool {
+         let life = self.0.load().get(workflow_ref).copied();
+-        life.is_some_and(|life| life.is_of(caller, Instant::now()))
++        life.is_some_and(|life| life.is_of(caller.and(life.owner), Instant::now())) // MUTANT: another tenant's counts
+     }
+ }
+ 

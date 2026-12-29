@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -184,7 +184,7 @@
+     let stream = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await;
+     let stream = stream.ok()?.ok()?;
+     let certificates = stream.get_ref().1.peer_certificates();
+-    let caller = (tls.caller)(certificates?.first()?.as_ref())?;
++    let caller = (tls.caller)(certificates?.first()?.as_ref()).unwrap_or(Caller { tenant: None, until_ms: None }) /* MUTANT */;
+     Some((stream, caller))
+ }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -297,7 +297,7 @@
+         match self.what {
+             Some(What::Workflow) => self.tenants.is_gone(self.who),
+             Some(What::Subscription) => self.tenants.with(self.who, |of, _| {
+-                of.subscriptions = of.subscriptions.saturating_sub(1);
++                let _ = of; // MUTANT: a closed subscription keeps its place
+             }),
+             Some(What::Stream) => self.tenants.with(self.who, |of, _| {
+                 of.streams = of.streams.saturating_sub(1);

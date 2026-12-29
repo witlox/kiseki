@@ -1,10 +1,40 @@
 //! Workflow table — tracks active workflows per workload.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use kiseki_common::advisory::{PhaseId, Priority, WorkflowRef, WorkloadProfile};
+use kiseki_common::ids::OrgId;
+use tokio::time::Instant;
 
 use crate::error::AdvisoryError;
+
+/// Whose a workflow is, and until when it lives (ADR-021 §12 D4, D7).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Life {
+    /// The tenant that declared it. Without TLS there are none, and it is everybody's.
+    pub owner: Option<OrgId>,
+    /// `None`: until somebody ends it.
+    pub ends: Option<Instant>,
+}
+
+impl Life {
+    /// Whether `caller` has it at `now`.
+    #[must_use]
+    pub fn is_of(&self, caller: Option<OrgId>, now: Instant) -> bool {
+        self.owner.is_none_or(|owner| caller == Some(owner)) && !self.is_over(now)
+    }
+
+    /// Whether its time is over.
+    #[must_use]
+    pub fn is_over(&self, now: Instant) -> bool {
+        self.ends.is_some_and(|ends| now >= ends)
+    }
+}
+
+/// How many phases a workflow remembers.
+const HISTORY: usize = 10;
 
 /// A single active workflow entry.
 #[derive(Clone, Debug)]
@@ -29,6 +59,11 @@ pub struct WorkflowEntry {
     pub evicted_phase_count: u64,
     /// Snapshotted priority at declare time.
     pub snapshotted_priority: Option<Priority>,
+    /// Whose it is, and until when.
+    pub life: Life,
+    /// Something about it is being recorded that takes effect then: until that is done, its time
+    /// does not end it.
+    pub held: bool,
 }
 
 impl WorkflowEntry {
@@ -51,6 +86,8 @@ impl WorkflowEntry {
             end_reason: None,
             evicted_phase_count: 0,
             snapshotted_priority: None,
+            life: Life::default(),
+            held: false,
         }
     }
 
@@ -107,9 +144,24 @@ impl WorkflowEntry {
     }
 }
 
+/// Whose the workflows are, for the data path: a copy that is replaced as a whole, so that a
+/// write waits for nobody in the advisory service (ADR-021 §12 D8).
+#[derive(Debug, Default)]
+pub struct Known(ArcSwap<HashMap<WorkflowRef, Life>>);
+
+impl Known {
+    /// Whether `caller` has this workflow now.
+    #[must_use]
+    pub fn is_of(&self, caller: Option<OrgId>, workflow_ref: &WorkflowRef) -> bool {
+        let life = self.0.load().get(workflow_ref).copied();
+        life.is_some_and(|life| life.is_of(caller, Instant::now()))
+    }
+}
+
 /// Table of active workflows indexed by `WorkflowRef`.
 pub struct WorkflowTable {
     entries: HashMap<WorkflowRef, WorkflowEntry>,
+    known: Arc<Known>,
 }
 
 impl WorkflowTable {
@@ -118,10 +170,62 @@ impl WorkflowTable {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            known: Arc::default(),
         }
     }
 
-    /// Declare a new workflow.
+    /// The copy for the data path.
+    #[must_use]
+    pub fn known(&self) -> Arc<Known> {
+        Arc::clone(&self.known)
+    }
+
+    /// Whoever has locked the table does this, so no older copy comes after a newer one.
+    fn tell(&self) {
+        let lives = self.entries.iter().map(|(of, entry)| (*of, entry.life));
+        self.known.0.store(Arc::new(lives.collect()));
+    }
+
+    /// The workflow, if `caller` has it at `now`. For one of another tenant the answer is that of
+    /// one that is not there (I-WA6). It changes nothing.
+    pub fn of(
+        &mut self,
+        caller: Option<OrgId>,
+        workflow_ref: &WorkflowRef,
+        now: Instant,
+    ) -> Option<&mut WorkflowEntry> {
+        let entry = self.entries.get_mut(workflow_ref)?;
+        entry.life.is_of(caller, now).then_some(entry)
+    }
+
+    /// Those whose time is over, and marks them: whoever asked records their end.
+    pub fn take_over(&mut self, now: Instant) -> Vec<(Option<OrgId>, WorkflowRef)> {
+        let over = self.entries.values_mut();
+        let over = over.filter(|entry| entry.life.is_over(now) && !entry.held);
+        over.map(|entry| {
+            entry.held = true;
+            (entry.life.owner, entry.workflow_ref)
+        })
+        .collect()
+    }
+
+    /// Declare a workflow of `life`.
+    pub fn declare_for(
+        &mut self,
+        life: Life,
+        workflow_ref: WorkflowRef,
+        profile: WorkloadProfile,
+        initial_phase: PhaseId,
+    ) {
+        // With its owner from the first moment on.
+        let mut entry = WorkflowEntry::new(workflow_ref, profile, initial_phase, HISTORY);
+        entry.life = life;
+        self.entries.insert(workflow_ref, entry);
+        self.tell();
+    }
+
+    /// Declare a workflow that is everybody's and has no end. A server uses
+    /// [`Self::declare_for`].
     #[tracing::instrument(skip(self, profile), fields(workflow_ref = ?workflow_ref, initial_phase = ?initial_phase))]
     pub fn declare(
         &mut self,
@@ -129,8 +233,9 @@ impl WorkflowTable {
         profile: WorkloadProfile,
         initial_phase: PhaseId,
     ) -> &WorkflowEntry {
-        let entry = WorkflowEntry::new(workflow_ref, profile, initial_phase, 10);
+        let entry = WorkflowEntry::new(workflow_ref, profile, initial_phase, HISTORY);
         self.entries.insert(workflow_ref, entry);
+        self.tell();
         self.entries
             .get(&workflow_ref)
             .unwrap_or_else(|| unreachable!())
@@ -150,7 +255,9 @@ impl WorkflowTable {
     /// End a workflow (remove from table).
     #[tracing::instrument(skip(self), fields(workflow_ref = ?workflow_ref))]
     pub fn end(&mut self, workflow_ref: &WorkflowRef) -> bool {
-        self.entries.remove(workflow_ref).is_some()
+        let was = self.entries.remove(workflow_ref).is_some();
+        self.tell();
+        was
     }
 
     /// Number of active workflows.

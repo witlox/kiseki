@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -40,7 +40,7 @@
+ const MAX_MSG_SIZE: usize = 65_536;
+ 
+ /// How long a client has for the TLS handshake.
+-const HANDSHAKE: Duration = Duration::from_secs(10);
++const HANDSHAKE: Duration = Duration::from_secs(1000); // MUTANT
+ 
+ /// Connections of all tenants at a time.
+ const CONNECTIONS: usize = 1024;

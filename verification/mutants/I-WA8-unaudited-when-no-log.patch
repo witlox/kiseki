@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -192,6 +192,8 @@
+@@ -437,7 +437,7 @@
+         let Some(slot) = self.audit.as_ref() else {
              return Ok(());
          };
-         let Some(log) = slot.get() else {
-+            return Ok(()); // MUTANT: runs unaudited before the log exists
-+            #[allow(unreachable_code)]
-             return Err(Status::unavailable(
-                 "audit log not ready: advisory lifecycle refused (I-WA8)",
-             ));
+-        let log = slot.get().ok_or_else(not_recorded)?;
++        let Some(log) = slot.get() else { return Ok(()); }; // MUTANT: runs unaudited before the log exists
+         let event = advisory_event(who, event_type, description);
+         log.append_committed(event).await.map_err(|error| {
+             tracing::debug!(%error, "advisory audit record not durable");

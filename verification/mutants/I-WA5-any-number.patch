@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -214,7 +214,7 @@
+     pub fn subscribe(self: &Arc<Self>, who: Option<OrgId>) -> Option<Place> {
+         let most = self.limits.subscriptions;
+         let is_free = self.with(who, |of, _| {
+-            let is_free = of.subscriptions < most;
++            let is_free = of.subscriptions < most || true; // MUTANT
+             of.subscriptions += u32::from(is_free);
+             is_free
+         });
