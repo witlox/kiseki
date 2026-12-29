@@ -510,7 +510,7 @@ with the existing `kiseki_fabric_*` and `kiseki_gateway_*` patterns):
 
 | Metric | Type | Labels | Purpose |
 |--------|------|--------|---------|
-| `kiseki_raft_transport_rpc_total` | counter | `shard, op, outcome` | per-shard RPC count by `append_entries` / `vote` / `full_snapshot` and `ok` / `unknown_shard` / `parse_error` / `dispatcher_panic` |
+| `kiseki_raft_transport_rpc_total` | counter | `shard, op, outcome` | per-shard RPC count by `append_entries` / `vote` / `full_snapshot` and `ok` / `unknown_shard` / `parse_error` / `not_served` / `dispatcher_panic` / `other_disk`. `not_served` (2026-12-29): the node understood and could not answer, as one that does not lead the shard; on the wire that is `0x02` too |
 | `kiseki_raft_transport_rpc_duration_seconds` | histogram | `shard, op` | per-shard RPC latency on the server side |
 | `kiseki_raft_transport_registry_size` | gauge | — | active shard count on this listener |
 | `kiseki_raft_transport_unknown_shard_total` | counter | — | inbound RPCs targeted at a `shard_id` not in the registry (high values during in-flight membership changes; persistently high values indicate stale peer caches) |

@@ -412,8 +412,12 @@ async fn then_no_oversized_rejections(w: &mut KisekiWorld) {
                 .copied()
                 .unwrap_or(0.0);
             if now > baseline {
+                let which = text
+                    .lines()
+                    .filter(|line| line.contains(PARSE_ERROR_FRAGMENT));
+                let which: Vec<_> = which.collect();
                 offenders.push(format!(
-                    "node-{node_id}: parse_error outcome {baseline} -> {now}"
+                    "node-{node_id}: parse_error outcome {baseline} -> {now}: {which:?}"
                 ));
             }
         }

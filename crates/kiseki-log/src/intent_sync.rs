@@ -115,14 +115,14 @@ pub const CONSUMER_POSITIONS_TAG: &str = "consumer_positions";
 /// ADR-040 §D6.2 aux tag: one page of a shard base. The bytes are opaque
 /// here; `kiseki-composition` defines them, since this crate cannot name
 /// composition types. A node with no source registered answers
-/// `ParseError`, which the caller treats as "this peer cannot serve".
+/// `NotServed`, which the caller treats as "this peer cannot serve".
 pub const SHARD_BASE_PAGE_TAG: &str = "shard_base_page";
 
 /// I-V3 aux tag: the POSIX read barrier. A follower serving a POSIX read
 /// asks the shard leader for the delta position its store must have
 /// applied before the read may be answered. Request `()`, response
 /// `postcard(u64)`; a leader that cannot give one (not leader, recovery
-/// not done, drain timed out, `ReadIndex` failed) answers `ParseError`.
+/// not done, drain timed out, `ReadIndex` failed) answers `NotServed`.
 ///
 /// Wire-compat coupling: `kiseki_raft::transport_metrics::op::READ_BARRIER`
 /// MUST equal this string verbatim.
@@ -132,7 +132,7 @@ pub const READ_BARRIER_TAG: &str = "read_barrier";
 /// new acks, then return its pending set, as [`INTENT_GATHER_PENDING_TAG`]
 /// does. Sent by the shard leader before it removes this voter. Request
 /// `()`, response `postcard(Vec<WireIntent>)`; a store that cannot be
-/// sealed answers `ParseError`, and a peer that predates the tag answers
+/// sealed answers `NotServed`, and a peer that predates the tag answers
 /// `UnknownTag`, so the voter is not removed.
 ///
 /// Wire-compat coupling:
@@ -152,7 +152,7 @@ pub const INTENT_FENCE_TAG: &str = "intent_fence";
 /// openraft `ReadIndex`. Unlike [`READ_BARRIER_TAG`] it runs no recovery
 /// round and drains no intents: I-CS2 bounds the log, not pending intents.
 /// Request `()`, response `postcard(u64)`; a node that cannot confirm one
-/// (not leader, `ReadIndex` failed) answers `ParseError`.
+/// (not leader, `ReadIndex` failed) answers `NotServed`.
 ///
 /// Wire-compat coupling: `kiseki_raft::transport_metrics::op::READ_INDEX`
 /// MUST equal this string verbatim.
@@ -162,7 +162,7 @@ pub const READ_INDEX_TAG: &str = "read_index";
 /// these keys that was acknowledged before the call. As [`READ_BARRIER_TAG`],
 /// but it waits only for pending intents about one of them. The request is the
 /// `hashed_key`s; the answer is the position, or `None` if the shard does not
-/// have one of them now. A node that cannot tell answers `ParseError`.
+/// have one of them now. A node that cannot tell answers `NotServed`.
 ///
 /// `kiseki_raft::transport_metrics::op::RIGHTS_BARRIER` MUST equal this.
 pub const RIGHTS_BARRIER_TAG: &str = "rights_barrier";
@@ -186,7 +186,7 @@ pub const INTENT_GATHER_ABOUT_TAG: &str = "intent_gather_about";
 pub const INTENT_GIVE_UP_TAG: &str = "intent_give_up";
 
 /// Read pins (ADR-060): the request is a [`PinCall`], the answer a [`PinAnswer`]. A node that
-/// cannot tell answers `ParseError`.
+/// cannot tell answers `NotServed`.
 ///
 /// `kiseki_raft::transport_metrics::op::READ_PINS` MUST equal this.
 pub const READ_PINS_TAG: &str = "read_pins";
@@ -379,7 +379,7 @@ impl WireView {
 /// toward the producer's `min_acks`.
 ///
 /// A store [`IntentError`] is logged and mapped to
-/// [`DispatchOutcome::ParseError`]. For the read tag a non-`Ok` peer is skipped
+/// [`DispatchOutcome::NotServed`]. For the read tag a non-`Ok` peer is skipped
 /// by the client gatherer; for [`INTENT_PUT_TAG`] the producer counts a non-`Ok`
 /// reply as a non-ack (it does NOT credit a durable copy), so a failed store
 /// write can never inflate the ack count. A payload decode fault likewise
@@ -521,7 +521,7 @@ pub fn build_intent_dispatcher(
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, tag = %tag, "IntentSync intent_put store write failed");
-                                DispatchOutcome::ParseError
+                                DispatchOutcome::NotServed
                             }
                         }
                     }
@@ -552,7 +552,7 @@ fn encode_view(tag: &str, view: Result<VoterView, IntentError>) -> DispatchOutco
         Ok(view) => encode_ok(&WireView::from(&view)),
         Err(e) => {
             tracing::warn!(error = %e, tag, "IntentSync view failed");
-            DispatchOutcome::ParseError
+            DispatchOutcome::NotServed
         }
     }
 }
@@ -583,7 +583,7 @@ pub fn build_shard_aux_dispatcher(
                 return Box::pin(async move {
                     match read_index().await {
                         Some(tip) => encode_ok(&tip),
-                        None => DispatchOutcome::ParseError,
+                        None => DispatchOutcome::NotServed,
                     }
                 });
             }
@@ -592,7 +592,7 @@ pub fn build_shard_aux_dispatcher(
                 return Box::pin(async move {
                     match barrier().await {
                         Some(tip) => encode_ok(&tip),
-                        None => DispatchOutcome::ParseError,
+                        None => DispatchOutcome::NotServed,
                     }
                 });
             }
@@ -607,7 +607,7 @@ pub fn build_shard_aux_dispatcher(
                     match rights(keys).await {
                         Ok(tip) => encode_ok(&Some(tip)),
                         Err(LogError::KeyOutOfRange(_)) => encode_ok(&None::<u64>),
-                        Err(_) => DispatchOutcome::ParseError,
+                        Err(_) => DispatchOutcome::NotServed,
                     }
                 });
             }
@@ -620,7 +620,7 @@ pub fn build_shard_aux_dispatcher(
                     };
                     match pins(call).await {
                         Ok(answer) => encode_ok(&answer),
-                        Err(_) => DispatchOutcome::ParseError,
+                        Err(_) => DispatchOutcome::NotServed,
                     }
                 });
             }
@@ -634,14 +634,17 @@ pub fn build_shard_aux_dispatcher(
                 let source = payloads.clone();
                 let keys: Option<Vec<[u8; 32]>> = postcard::from_bytes(payload).ok();
                 return Box::pin(async move {
-                    let (Some(source), Some(keys)) = (source, keys) else {
+                    let Some(keys) = keys else {
                         return DispatchOutcome::ParseError;
+                    };
+                    let Some(source) = source else {
+                        return DispatchOutcome::NotServed;
                     };
                     match source.answer(keys).await {
                         Ok(answer) => encode_ok(&answer),
                         Err(e) => {
                             tracing::warn!(error = %e, "inline payloads not served");
-                            DispatchOutcome::ParseError
+                            DispatchOutcome::NotServed
                         }
                     }
                 });
@@ -654,12 +657,15 @@ pub fn build_shard_aux_dispatcher(
                 let source = base_source.get().cloned();
                 let request: Option<serde_bytes::ByteBuf> = postcard::from_bytes(payload).ok();
                 return Box::pin(async move {
-                    let (Some(source), Some(request)) = (source, request) else {
+                    let Some(request) = request else {
                         return DispatchOutcome::ParseError;
+                    };
+                    let Some(source) = source else {
+                        return DispatchOutcome::NotServed;
                     };
                     match source(shard_id, request.into_vec()).await {
                         Some(bytes) => encode_ok(&serde_bytes::ByteBuf::from(bytes)),
-                        None => DispatchOutcome::ParseError,
+                        None => DispatchOutcome::NotServed,
                     }
                 });
             }
@@ -877,7 +883,7 @@ pub fn build_read_index_dispatcher(read_index: ReadBarrierFn) -> ShardDispatch {
             Box::pin(async move {
                 match read_index().await {
                     Some(index) => encode_ok(&index),
-                    None => DispatchOutcome::ParseError,
+                    None => DispatchOutcome::NotServed,
                 }
             })
         },
@@ -1359,7 +1365,7 @@ mod tests {
 
     /// I-V3 (adversary F2): `intent_seal_and_gather` returns what the
     /// replica holds, and after it `intent_put` acks nothing. A store that
-    /// cannot be sealed answers `ParseError`, so its voter is not removed.
+    /// cannot be sealed answers `NotServed`, so its voter is not removed.
     #[tokio::test]
     async fn dispatcher_seal_and_gather_ends_the_replicas_acks() {
         let store: Arc<dyn IntentStore> = Arc::new(
@@ -1399,7 +1405,7 @@ mod tests {
         let plain_dispatch = build_intent_dispatcher(plain, VoterChanges::default());
         assert!(matches!(
             plain_dispatch(INTENT_SEAL_AND_GATHER_TAG, &[]).await,
-            DispatchOutcome::ParseError
+            DispatchOutcome::NotServed
         ));
     }
 
@@ -1525,8 +1531,24 @@ mod tests {
         let req = postcard::to_stdvec(&serde_bytes::ByteBuf::from(vec![1u8, 2, 3])).unwrap();
         assert!(matches!(
             dispatch(SHARD_BASE_PAGE_TAG, &req).await,
-            DispatchOutcome::ParseError
+            DispatchOutcome::NotServed
         ));
+        // Who does not lead says so for each question to a leader, and a
+        // broken question is another matter.
+        let keys = postcard::to_stdvec(&Vec::<[u8; 32]>::new()).unwrap();
+        let of_leader = [
+            (READ_INDEX_TAG, &[][..]),
+            (READ_BARRIER_TAG, &[]),
+            (RIGHTS_BARRIER_TAG, &keys),
+        ];
+        for (tag, asked) in of_leader {
+            let answer = dispatch(tag, asked).await;
+            assert!(matches!(answer, DispatchOutcome::NotServed), "{tag}");
+        }
+        for tag in [SHARD_BASE_PAGE_TAG, RIGHTS_BARRIER_TAG, READ_PINS_TAG] {
+            let answer = dispatch(tag, &[0xff; 3]).await;
+            assert!(matches!(answer, DispatchOutcome::ParseError), "{tag}");
+        }
         let _ = base.set(Arc::new(
             |s: ShardId, r: Vec<u8>| -> BoxFuture<'static, Option<Vec<u8>>> {
                 Box::pin(async move {

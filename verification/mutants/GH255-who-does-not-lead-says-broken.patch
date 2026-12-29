@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_sync.rs
++++ b/crates/kiseki-log/src/intent_sync.rs
+@@ -583,7 +583,7 @@
+                 return Box::pin(async move {
+                     match read_index().await {
+                         Some(tip) => encode_ok(&tip),
+-                        None => DispatchOutcome::NotServed,
++                        None => DispatchOutcome::ParseError,
+                     }
+                 });
+             }

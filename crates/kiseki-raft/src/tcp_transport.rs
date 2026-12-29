@@ -1619,6 +1619,10 @@ pub enum DispatchOutcome {
     Panicked,
     /// The request is for a member with another disk.
     OtherDisk,
+    /// The request was understood, and this node cannot answer it now: it does
+    /// not lead the shard, for one. On the wire this is `ParseError`, as it
+    /// always was; the metrics tell the two apart.
+    NotServed,
     /// The dispatcher does not recognize this tag — the listener may
     /// fall through to an auxiliary dispatcher; if none handles it,
     /// the wire status is `ParseError`.
@@ -2467,6 +2471,11 @@ where
             Vec::new(),
             crate::transport_metrics::outcome::PARSE_ERROR,
         ),
+        DispatchOutcome::NotServed => (
+            DispatchStatus::ParseError,
+            Vec::new(),
+            crate::transport_metrics::outcome::NOT_SERVED,
+        ),
         DispatchOutcome::OtherDisk => (
             DispatchStatus::OtherDisk,
             Vec::new(),
@@ -2583,6 +2592,11 @@ async fn serve_aux_mux_request<W>(
             DispatchStatus::ParseError,
             Vec::new(),
             crate::transport_metrics::outcome::PARSE_ERROR,
+        ),
+        DispatchOutcome::NotServed => (
+            DispatchStatus::ParseError,
+            Vec::new(),
+            crate::transport_metrics::outcome::NOT_SERVED,
         ),
         DispatchOutcome::OtherDisk => (
             DispatchStatus::OtherDisk,
@@ -3278,6 +3292,59 @@ mod tests {
             "unknown tag with no aux must map to ParseError (unchanged wire behavior)"
         );
         assert!(body.is_empty(), "ParseError carries no body");
+    }
+
+    /// Who cannot answer now is not told apart on the wire from who did not
+    /// understand, and is in the metrics, whichever way the request came.
+    #[tokio::test]
+    async fn who_cannot_answer_is_not_counted_as_a_broken_request() {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let metrics =
+            crate::transport_metrics::RaftTransportMetrics::register(&prometheus::Registry::new());
+        let metrics = Arc::new(metrics.unwrap());
+        let listener = RaftRpcListener::new(addr.clone(), None).with_metrics(Arc::clone(&metrics));
+        let registry = listener.registry();
+        tokio::spawn(async move { listener.run().await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let shard = ShardId(uuid::Uuid::from_u128(0x0A_0006));
+        registry.inner.insert(shard, stub_raft_dispatch());
+        let aux: ShardDispatch = Arc::new(
+            |tag: &str, _payload: &[u8]| -> futures::future::BoxFuture<'_, DispatchOutcome> {
+                let leads = tag != "read_index";
+                Box::pin(async move {
+                    if leads {
+                        DispatchOutcome::UnknownTag
+                    } else {
+                        DispatchOutcome::NotServed
+                    }
+                })
+            },
+        );
+        registry.register_aux(shard, aux);
+        let counted = |outcome: &str| {
+            let families = prometheus::core::Collector::collect(&metrics.rpc_total);
+            let all = families
+                .iter()
+                .flat_map(prometheus::proto::MetricFamily::get_metric);
+            let of = all.filter(|m| m.get_label().iter().any(|l| l.value() == outcome));
+            of.map(|m| m.get_counter().value()).sum::<f64>()
+        };
+
+        let (status, body) = raw_rpc(&addr, shard, "read_index", &[]).await;
+        assert_eq!(status, DispatchStatus::ParseError as u8);
+        assert_eq!(body, Vec::<u8>::new());
+        let asked = rpc_call_aux::<_, u64>(&addr, shard, "read_index", None, &()).await;
+        assert!(asked.is_err());
+        assert!((counted("not_served") - 2.0).abs() < 0.1);
+        assert!(counted("parse_error") < 0.1);
+
+        let _ = raw_rpc(&addr, shard, "something_unknown", &[]).await;
+        let unknown = rpc_call_aux::<_, u64>(&addr, shard, "something_unknown", None, &()).await;
+        assert!(unknown.is_err());
+        assert!((counted("parse_error") - 2.0).abs() < 0.1);
+        assert!((counted("not_served") - 2.0).abs() < 0.1);
     }
 
     /// An aux dispatcher that also returns `UnknownTag` for the tag
