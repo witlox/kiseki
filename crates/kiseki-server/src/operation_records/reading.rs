@@ -11,7 +11,7 @@ use kiseki_audit::operations::fetch::{Fetched, NoAnswer};
 use kiseki_audit::operations::group::{Asked, Link};
 use kiseki_audit::operations::read::{read, Part, Question};
 use kiseki_audit::operations::ship::Objects;
-use kiseki_audit::operations::Record;
+use kiseki_audit::operations::{Operation, Record};
 use kiseki_common::ids::OrgId;
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_composition::sealing::DeltaCodecError;
@@ -319,6 +319,7 @@ fn record(record: &Record, keys: Option<&TenantKeyMaterial>) -> pb::OperationRec
         .and_then(|(text, keys)| opened(keys, text));
     let identity = identity.map(|(issuer, subject)| Identity { issuer, subject });
     let value = |id: uuid::Uuid| id.to_string();
+    let hints = record.operation == Operation::Hint;
     pb::OperationRecord {
         sequence: record.sequence,
         at_ms: record.at_ms,
@@ -336,7 +337,8 @@ fn record(record: &Record, keys: Option<&TenantKeyMaterial>) -> pb::OperationRec
             .object
             .map(|id| pb::CompositionId { value: value(id.0) }),
         workflow_ref: record.workflow.map(value).unwrap_or_default(),
-        bytes: record.bytes,
+        bytes: if hints { 0 } else { record.bytes },
+        hints: if hints { record.bytes } else { 0 },
     }
 }
 

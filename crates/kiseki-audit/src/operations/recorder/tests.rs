@@ -225,3 +225,24 @@ async fn a_clock_that_is_corrected_is_followed() {
         (vec![10_000_000, 5000], 5000)
     );
 }
+
+/// Who notes something waits for nothing. Without room the log says that a record is missing.
+#[tokio::test]
+async fn a_note_takes_a_place_or_is_lost() {
+    let (recorder, _) = there(1);
+    let note = |outcome| {
+        let ended = Ended {
+            bytes: 7,
+            ..Ended::with(outcome)
+        };
+        recorder.note(request(1), ended);
+    };
+    note(Outcome::Unavailable);
+    note(Outcome::Done);
+    let taken = recorder.take();
+    assert_eq!(ends(&taken), [(1, Outcome::Unavailable, None)]);
+    assert_eq!((taken.records[0].bytes, taken.lost.len()), (7, 1));
+    recorder.close(SHORT).await;
+    note(Outcome::Done);
+    assert_eq!(ends(&recorder.take()), []);
+}

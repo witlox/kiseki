@@ -213,6 +213,7 @@ async fn handle_advisory_connection<S>(
         let msg_len = u32::from_be_bytes(len_buf) as usize;
         if msg_len > MAX_MSG_SIZE {
             tracing::debug!(%peer, msg_len, "advisory TCP message too large, closing");
+            tenants.no_hint(caller.tenant, None);
             break;
         }
         // An empty message keeps the place for no longer than the certificate does.
@@ -237,6 +238,7 @@ async fn handle_advisory_connection<S>(
             process_hint_json(json_str, &tenants, caller)
         } else {
             tracing::debug!(%peer, "advisory TCP invalid UTF-8");
+            tenants.no_hint(caller.tenant, None);
             (false, Some("invalid_utf8".to_owned()))
         };
 
@@ -270,15 +272,15 @@ async fn handle_advisory_connection<S>(
 fn process_hint_json(json_str: &str, tenants: &Tenants, caller: Caller) -> (bool, Option<String>) {
     // Parse just the "type" field to decide action. We use serde_json::Value
     // to avoid coupling to the client's AdvisoryHint enum.
-    let val: serde_json::Value = match serde_json::from_str(json_str) {
-        Ok(v) => v,
-        Err(_) => return (false, Some("invalid_json".to_owned())),
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        tenants.no_hint(caller.tenant, None);
+        return (false, Some("invalid_json".to_owned()));
     };
 
-    let hint_type = val
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+    let Some(hint_type) = val.get("type").and_then(|v| v.as_str()) else {
+        tenants.no_hint(caller.tenant, None);
+        return (false, Some("no_type".to_owned()));
+    };
 
     // Heartbeats are always accepted, no budget check.
     if hint_type == "heartbeat" {
@@ -292,6 +294,7 @@ fn process_hint_json(json_str: &str, tenants: &Tenants, caller: Caller) -> (bool
         hint_type,
         "phase_advance" | "declare_workflow" | "end_workflow"
     ) {
+        tenants.no_hint(caller.tenant, None);
         return (
             false,
             Some("lifecycle_not_on_stream: use the advisory gRPC service".to_owned()),
@@ -303,9 +306,11 @@ fn process_hint_json(json_str: &str, tenants: &Tenants, caller: Caller) -> (bool
         Some(tuples) if hint_type == "prefetch" => HintSize::Tuples(tuples.len()),
         _ => HintSize::Bytes(json_str.len()),
     };
-    match tenants.hint(caller.tenant) {
-        Ok(()) if !size.fits() => (false, Some(AdvisoryError::HintTooLarge.to_string())),
+    match tenants.hint(caller.tenant, None, size.fits()) {
         Ok(()) => (true, None),
+        Err(e @ (AdvisoryError::HintTooLarge | AdvisoryError::Stopping)) => {
+            (false, Some(e.to_string()))
+        }
         Err(e) => (false, Some(format!("budget_exceeded: {e}"))),
     }
 }
@@ -338,6 +343,7 @@ mod tests {
         );
     }
     use crate::budget::BudgetConfig;
+    use crate::counting::Hinted;
     use crate::tenants::Limits;
 
     const ANYBODY: Caller = Caller {
@@ -394,13 +400,43 @@ mod tests {
         // Exhaust budget first.
         {
             for _ in 0..5 {
-                budget.hint(None).unwrap();
+                budget.hint(None, None, true).unwrap();
             }
         }
         // Heartbeat should still be accepted.
         let (accepted, reason) = process_hint_json(r#"{"type":"heartbeat"}"#, &budget, ANYBODY);
         assert!(accepted);
         assert!(reason.is_none());
+    }
+
+    /// I-WA8: whatever becomes of a hint, it is counted, and a heartbeat is none.
+    #[test]
+    fn each_hint_is_counted_with_what_became_of_it() {
+        let tenants = hints(2);
+        let ask = |json: &str| process_hint_json(json, &tenants, ANYBODY);
+        let large = serde_json::json!({"type": "access_pattern", "x": "y".repeat(5000)});
+        for json in [
+            r#"{"type":"access_pattern"}"#,
+            &large.to_string(),
+            r#"{"type":"access_pattern"}"#,
+            "no json",
+            r#"{"type":"end_workflow"}"#,
+            r#"{"type":"heartbeat"}"#,
+        ] {
+            ask(json);
+        }
+        let all: Vec<_> = tenants
+            .counted()
+            .iter()
+            .map(|c| (c.hinted, c.number))
+            .collect();
+        let wanted = [
+            (Hinted::Accepted, 1),
+            (Hinted::Throttled, 1),
+            (Hinted::Invalid, 3),
+        ];
+        assert_eq!(all, wanted);
+        assert_eq!(tenants.counted(), []);
     }
 
     #[test]
@@ -417,7 +453,7 @@ mod tests {
         // Exhaust budget.
         {
             for _ in 0..5 {
-                budget.hint(None).unwrap();
+                budget.hint(None, None, true).unwrap();
             }
         }
         let (accepted, reason) = process_hint_json(
@@ -439,7 +475,7 @@ mod tests {
 
         // Consume the single allowed hint.
         {
-            budget.hint(None).unwrap();
+            budget.hint(None, None, true).unwrap();
         }
 
         // Submit a hint that will be rejected.

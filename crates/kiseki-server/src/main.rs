@@ -203,6 +203,8 @@ fn main() {
         known: workflow_table.known(),
         audit: std::sync::Arc::default(),
         own_use: std::sync::Arc::default(),
+        recorder: std::sync::Arc::default(),
+        service: std::sync::Arc::default(),
     };
     let workflow_table = std::sync::Arc::new(std::sync::Mutex::new(workflow_table));
 

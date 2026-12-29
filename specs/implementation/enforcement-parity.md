@@ -8851,7 +8851,8 @@ check passed.
   `assertion failed: self.leader.is_none()`). It passed 3/3 in isolation
   and on a full `make` re-run. Not seen before in `specs/`. An openraft
   internal assertion is not a test-timing bug, so record a second
-  occurrence before adding a retry.
+  occurrence before adding a retry. *Explained 2026-12-29 (Phase 30, gap 11): the test
+  had given two members one address.*
 - **D29a-ii, tuning (2026-12-19, stacked on #429):**
   - `SetTuningParams` validates first. It then commits one
     `"SetTuningParams <name>: <old> -> <new>: requested"` per planned
@@ -21697,3 +21698,23 @@ The running system reaches 126 of the 172 proven functions (`kernel-coverage.py`
 - *From the review:* **High, fixed:** the replacement of a voter whose disk is lost waited in the queue, so a shard stood with one copy too few behind shards that had none missing. Medium, fixed: a shard that a node had not seen yet counted as one with nothing to do. Medium, written down in ADR-035: what this costs when the node that leaves is dead.
 
 **Phase 30, gap 9: members that are far behind (`is_consumer_stalled`), built (2026-12-29).** The watermark round knows how far each member of a shard is. It now says so when one is more than `KISEKI_MEMBER_BEHIND_DELTAS` (100 000) behind: a warning once a minute for each shard, and the gauge `kiseki_log_member_behind_deltas` while it lasts. The scenario "Pruning never passes a learner's hydrator" asks for it on three servers and passes; with `I-L4-far-behind.patch` it fails (2026-12-29).
+
+**Phase 30, gap 11: hints are counted (2026-12-29).** `batched_audit_should_emit` has its caller, `BatchedAuditCounter::flush`. I-WA8 is one of the 52 and stays WIRED (D42: it is about recording). The design is ADR-021 §13.
+- *What was wrong:* I-WA8 asks for exact counts of accepted and throttled hints, by second and workflow. Nothing counted them. The two scenario steps and the unit test that spoke of it divided a number that they had made themselves.
+- *Now:* a node counts the hints of each workflow by what became of them, and once a second leaves a record of each count among the operations of the tenant (I-NG7), where its admin reads them. No events of the audit log: those share 1000 a second with what must not be lost.
+- *G57 (analyst, the owner may reverse):* that place, and that hints over the framed TCP stream, which names no workflow, are counted by tenant only.
+- *When a node stops,* it takes no hint any more and then records the last counts. That `run_main` does so in this order has no test of its own.
+- *Beside: one node with two votes.* On `main`, `keyserver_group a_leader_without_a_majority_says_that_it_does_not_lead` failed once in the assertion of openraft that was seen on 2026-12-19 too. The cause is found and was reproduced: the test had given two members the same port, so a node got its own append from "another". A peer list like that would do the same to a cluster, and one node would count as two copies. Now the lists of storage nodes and keyservers are refused if two members have the same address, and a group does not begin if two answer with the same disk, which catches two names of one machine.
+
+*Adversary (read only, 2026-12-29): 0 Critical, 0 High, 3 Medium, 6 Low.*
+- Medium, fixed: two names of one node passed the check of addresses, and its test expected that; a hint could be told "accepted" by a stopping node and not be counted, in three ways; the row promised a workflow for hints that name none.
+- Low, fixed: messages without a payload or type, and those that are too long, were counted as taken or not at all; the proven function decided nothing, because an empty counter never came to it; a test that needed to be done within a second; three texts of the ADR. Low, accepted and in the ADR: after a crash the hints of up to a second before the gap are missing too, and what comes in while a node starts is not counted.
+- Found by a mutant that survived: `refuses_missing_tls_material_and_bad_peers` of the keyserver passed whatever was deleted, because each of its starts was refused for want of an audit address. Each case now has to fail for its own reason.
+
+*Mutants, all killed 2026-12-29:* 24, `I-WA8-hints-*`, `I-L1-one-node-is-two-voters`, `I-L1-two-names-of-one-node`, `I-L1-peers-share-an-address` and `I-K21-keyservers-share-an-address`. Two survived at first: the one named above, and that a stop does not wait for the last second to be recorded, whose test had been too slow to see it.
+
+*Scenarios (on a cluster of three, 2026-12-29):* "How many hints of a workflow were taken is in its tenant's records" passed, 10 steps. With the kernel's decision inverted (`I-WA8-hints-never-emitted`) it failed at the step that reads the counts from the records.
+
+*Older mutants that no longer applied:* 11, of `I-L2`, `I-WA5`, `I-WA8` and `I-WA16`, were written again for the changed code and all killed again.
+
+With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions (`kernel-coverage.py --report`, 2026-12-29).

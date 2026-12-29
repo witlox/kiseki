@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -224,7 +224,7 @@
+             let taken = tenant.budget.at(Instant::now()).try_hint();
+             let hinted = match &taken {
+                 Err(_) => Hinted::Throttled,
+-                Ok(()) if !fits => Hinted::Invalid,
++                Ok(()) if !fits => Hinted::Accepted,
+                 Ok(()) => Hinted::Accepted,
+             };
+             tenant.hints.entry(of).or_default().add(hinted);

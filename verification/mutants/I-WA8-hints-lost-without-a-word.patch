@@ -1,0 +1,15 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -234,9 +234,12 @@
+         place
+     }
+ 
++    fn closed_or_full(&self) -> bool { self.state.lock().unwrap().held >= self.room }
++
+     /// Leaves a record of what has ended already and had no effect on data. Nobody waits: without
+     /// room it is counted as [`Lost`], and after [`Self::close`] nothing is recorded.
+     pub fn note(self: &Arc<Self>, request: Request, ended: Ended) {
++        if self.closed_or_full() { return; }
+         if let Ok(Some((place, _))) = self.give(request, Need::Deferred) {
+             place.fill(ended);
+         }

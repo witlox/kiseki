@@ -4,6 +4,7 @@
 //! Grouped by theme to avoid duplication. Each scenario is cross-referenced
 //! by its feature-file title.
 
+use kiseki_advisory::counting::Hinted;
 use kiseki_advisory::policy::{
     AdvisoryState, BudgetCeiling, ClientRegistrar, CollectiveAnnouncement, DeadlineHint,
     PrefetchBudget, PriorityCap, ProfileAllowList, RetentionHoldGuard, ScopeValidator,
@@ -585,22 +586,20 @@ fn batched_audit_counters() {
 
     // Simulate 200 hints/sec, 150 throttled.
     for _ in 0..50 {
-        counter.record_accepted();
+        counter.add(Hinted::Accepted);
     }
     for _ in 0..150 {
-        counter.record_throttled();
+        counter.add(Hinted::Throttled);
     }
 
-    assert!(counter.should_emit());
-    let (accepted, throttled) = counter.flush();
-    assert_eq!(accepted, 50);
-    assert_eq!(throttled, 150);
-
-    // After flush, counter is zeroed — bounded audit volume.
-    assert!(!counter.should_emit());
-    let (a, t) = counter.flush();
-    assert_eq!(a, 0);
-    assert_eq!(t, 0);
+    let all = vec![(Hinted::Accepted, 50), (Hinted::Throttled, 150)];
+    assert_eq!(counter.flush().collect::<Vec<_>>(), all);
+    // Nothing is told twice, and a second without hints leaves no record.
+    assert_eq!(counter.flush().count(), 0);
+    // One that is no accepted hint and was not throttled is told too.
+    counter.add(Hinted::Invalid);
+    let last: Vec<_> = counter.flush().collect();
+    assert_eq!(last, [(Hinted::Invalid, 1)]);
 }
 
 // =============================================================================

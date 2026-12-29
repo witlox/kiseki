@@ -381,7 +381,7 @@ define no stronger NFS credential.
 |--------|---------------|------------|-----------|
 | Admin denies action | Control plane | Tuning changes are recorded with parameter, old and new value, timestamp and admin identity. Cluster-admin access to tenant data is recorded with its approval | I-A6, I-A7 |
 | Tenant denies access | Data path | Every change and every refusal on the tenant's data plane is in `E_sec`, and reads where they are switched on or the tenant is strict (specified, not built). The tenant audit export gives a coherent trail for compliance | I-NG7, I-A2 |
-| Advisory abuse denied | Workflow advisory | Advisory lifecycle events are logged; high-volume events may be sampled, with at least one per `(workflow_id, rejection_reason)` per second | I-WA8 |
+| Advisory abuse denied | Workflow advisory | Advisory lifecycle events are logged. Hints are counted for each workflow and second, in the tenant's operation records | I-WA8 |
 | Device state change denied | Storage | Device transitions are recorded with timestamp, reason and admin identity | I-D2 |
 | Crypto-shred denied | Key management | Crypto-shred and the post-shred cache wipe are key-lifecycle events in `E_sec` | I-A7, I-K5, I-CC12 |
 

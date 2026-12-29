@@ -671,7 +671,7 @@ message OperationRecord {
   // Among the tenant's records of this node. They only go up, with holes after a restart.
   uint64 sequence = 1;
   uint64 at_ms = 2;
-  // `s3`, `native`, `nfs3`, `nfs4` or `pnfs-data-server`.
+  // `s3`, `native`, `nfs3`, `nfs4`, `pnfs-data-server` or `advisory`.
   string surface = 3;
   // `read`, `write`, ... (ADR-009, 2026-12-28).
   string operation = 4;
@@ -679,7 +679,7 @@ message OperationRecord {
   string outcome = 5;
   // The sequence of the record that says that it was begun.
   optional uint64 begun = 6;
-  // The certificate, or the id of the key.
+  // The certificate, or the id of the key. `-` for `hint`: the record is of all who hinted.
   string principal = 7;
   // Unset if the credential showed none, or if it cannot be opened.
   Identity identity = 8;
@@ -690,6 +690,10 @@ message OperationRecord {
   // Empty: unattributed.
   string workflow_ref = 12;
   uint64 bytes = 13;
+  // For `hint`: so many hints of this workflow ended like this within a second (I-WA8). The TCP
+  // stream names no workflow. `done` were taken, `unavailable` were over the tenant's limit,
+  // `invalid` were too large or no hints.
+  uint64 hints = 14;
 }
 
 // The parts of one node come one after the other, and `node` is the first of them.

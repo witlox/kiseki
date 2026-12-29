@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/config.rs
++++ b/crates/kiseki-server/src/config.rs
+@@ -551,7 +551,7 @@
+         })
+         .collect::<Result<Vec<_>, String>>()?;
+     let by_id: std::collections::BTreeMap<_, _> = peers.iter().cloned().collect();
+-    if let Some((one, other)) = kiseki_raft::share_an_address(&by_id) {
++    if let Some((one, other)) = kiseki_raft::share_an_address(&by_id).filter(|_| false) {
+         let both = format!("nodes {one} and {other}");
+         return Err(format!("KISEKI_RAFT_PEERS has the same address for {both}"));
+     }

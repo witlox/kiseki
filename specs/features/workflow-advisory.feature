@@ -48,6 +48,15 @@ Feature: Workflow Advisory & Client Telemetry — bidirectional steering for HPC
     And what the second is told of the first one's workflow is what it is told of none
     And the node stops within 5 seconds although both still listen
 
+  # I-WA8's other half: hints are too many for a record each, so a node writes one a second for
+  # each workflow and what became of them, with their number.
+  @integration @multi-node @lemma:I-WA8
+  Scenario: How many hints of a workflow were taken is in its tenant's records (I-WA8)
+    Given a 3-node mTLS kiseki cluster
+    And two tenants that each have a workflow and get telemetry about it
+    When each of them sends more hints in a second than it may
+    Then the records of each say how many of its own hints were accepted and throttled
+
   @library
   Scenario: Advisory channel outage does not affect data path
     Given the advisory subsystem on the client's serving node becomes unresponsive

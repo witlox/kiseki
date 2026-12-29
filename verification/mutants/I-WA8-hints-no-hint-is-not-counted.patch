@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -241,7 +241,7 @@
+     pub fn no_hint(&self, who: Option<OrgId>, of: Option<WorkflowRef>) {
+         self.with(who, |tenant, _| {
+             if !self.closed.load(Ordering::Relaxed) {
+-                tenant.hints.entry(of).or_default().add(Hinted::Invalid);
++                let _ = &tenant.hints;
+             }
+         });
+     }

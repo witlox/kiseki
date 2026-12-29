@@ -17,6 +17,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod budget;
+pub mod counting;
 pub mod error;
 pub mod grpc;
 pub mod lookup;

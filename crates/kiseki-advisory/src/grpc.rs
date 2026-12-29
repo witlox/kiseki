@@ -23,6 +23,7 @@ use prost::Message as _;
 use tonic::{Request, Response, Status};
 
 use crate::budget::BudgetConfig;
+use crate::counting::{Count, Counts};
 use crate::error::AdvisoryError;
 use crate::served::{Channel, OwnUseSlot, Samples};
 use crate::telemetry_budget_kernel::hint_payload_admissible;
@@ -73,7 +74,7 @@ fn domain_error_to_proto(e: &AdvisoryError) -> kiseki_proto::v1::AdvisoryError {
         AdvisoryError::DeclareRateExceeded => Code::DeclareRateExceeded,
         AdvisoryError::ProfileNotAllowed(_) => Code::ProfileNotAllowed,
         AdvisoryError::PhaseNotMonotonic { .. } => Code::PhaseNotMonotonic,
-        AdvisoryError::AdvisoryDisabled => Code::AdvisoryDisabled,
+        AdvisoryError::AdvisoryDisabled | AdvisoryError::Stopping => Code::AdvisoryDisabled,
         AdvisoryError::RetentionPolicyConflict => Code::RetentionPolicyConflict,
         AdvisoryError::PriorityNotAllowed => Code::PriorityNotAllowed,
         AdvisoryError::PrefetchBudgetExceeded => Code::PrefetchBudgetExceeded,
@@ -85,6 +86,23 @@ fn domain_error_to_proto(e: &AdvisoryError) -> kiseki_proto::v1::AdvisoryError {
     kiseki_proto::v1::AdvisoryError {
         code: code.into(),
         message: e.to_string(),
+        padding: Vec::new(),
+    }
+}
+
+fn acknowledged(
+    hint_id: Vec<u8>,
+    outcome: kiseki_proto::v1::hint_ack::Outcome,
+    error: Option<kiseki_proto::v1::AdvisoryError>,
+) -> AdvisoryServerMessage {
+    AdvisoryServerMessage {
+        payload: Some(kiseki_proto::v1::advisory_server_message::Payload::HintAck(
+            kiseki_proto::v1::HintAck {
+                hint_id,
+                outcome: outcome.into(),
+                error,
+            },
+        )),
         padding: Vec::new(),
     }
 }
@@ -283,6 +301,10 @@ pub struct AdvisoryGrpc {
     /// I-WA8 under the production profile: a call with no authenticated
     /// tenant is refused rather than recorded unattributed.
     tenant_required: bool,
+    /// I-WA8: where the number of hints goes. `None` only in tests.
+    counts: Option<Counts>,
+    /// Held from taking the counts until they are recorded.
+    recording: Arc<Mutex<()>>,
     /// Whether the node stops: streams end then, or it would wait for them.
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
@@ -324,6 +346,8 @@ impl AdvisoryGrpc {
             samples: Arc::new(Samples::new(OwnUseSlot::default())),
             audit: None,
             tenant_required: false,
+            counts: None,
+            recording: Arc::default(),
             stopping: Arc::default(),
         }
     }
@@ -358,6 +382,13 @@ impl AdvisoryGrpc {
         self
     }
 
+    /// Record how many hints there were (I-WA8).
+    #[must_use]
+    pub fn with_counts(mut self, counts: Counts) -> Self {
+        self.counts = Some(counts);
+        self
+    }
+
     /// Workflows currently holding a budget slot.
     #[must_use]
     pub fn active_workflows(&self) -> u32 {
@@ -379,6 +410,15 @@ impl AdvisoryGrpc {
     /// Ends all streams, now and from now on.
     pub fn stop(&self) {
         self.stopping.send_replace(true);
+        self.record_hints(Tenants::close);
+    }
+
+    fn record_hints(&self, taken: impl FnOnce(&Tenants) -> Vec<Count>) {
+        if let Some(counts) = &self.counts {
+            // What was taken is on record before somebody else finds nothing left to record.
+            let _turn = self.recording.lock().lock_or_warn("grpc.recording");
+            counts.record(taken(&self.tenants));
+        }
     }
 
     /// Resolves when the node stops.
@@ -388,9 +428,10 @@ impl AdvisoryGrpc {
         let _ = stopping.wait_for(|stops| *stops).await;
     }
 
-    /// To be called once a second: takes one sample for all subscribers, and has the ends of
-    /// workflows recorded whose time is over, for each tenant apart.
+    /// To be called once a second: takes one sample for all subscribers, has the hints of that
+    /// second recorded, and the ends of workflows whose time is over, for each tenant apart.
     pub fn tick(&self) {
+        self.record_hints(Tenants::counted);
         self.samples.take(&self.tenants.subscribed());
         let over = {
             let mut table = self.table.lock().lock_or_warn("grpc.table");
@@ -532,7 +573,6 @@ impl AdvisoryGrpc {
         msg: &AdvisoryClientMessage,
     ) -> Result<Option<AdvisoryServerMessage>, Status> {
         use kiseki_proto::v1::advisory_client_message::Payload;
-        use kiseki_proto::v1::advisory_server_message::Payload as ServerPayload;
         use kiseki_proto::v1::hint_ack;
 
         if !caller.is_valid() {
@@ -552,33 +592,32 @@ impl AdvisoryGrpc {
             Some(Payload::CollectiveAnnouncement(ref c)) => {
                 (c.hint_id.clone(), HintSize::Bytes(c.encoded_len()))
             }
-            None => (Vec::new(), HintSize::Bytes(0)),
-        };
-        let (outcome, error) = match self.tenants.hint(caller.tenant) {
-            Ok(()) if size.fits() && hint_id.len() <= HINT_ID_MAX => {
-                (hint_ack::Outcome::Accepted, None)
+            None => {
+                self.tenants.no_hint(caller.tenant, Some(*bound));
+                // Such as one that only a later version knows.
+                return Ok(Some(acknowledged(
+                    Vec::new(),
+                    hint_ack::Outcome::Rejected,
+                    None,
+                )));
             }
+        };
+        let fits = size.fits() && hint_id.len() <= HINT_ID_MAX;
+        let (outcome, error) = match self.tenants.hint(caller.tenant, Some(*bound), fits) {
+            Ok(()) => (hint_ack::Outcome::Accepted, None),
             // A record for each, so not more than the tenant gets of those.
-            Ok(()) if self.tenants.may_record(caller.tenant) => {
-                let why = AdvisoryError::HintTooLarge;
+            Err(why @ AdvisoryError::HintTooLarge) if self.tenants.may_record(caller.tenant) => {
                 self.over_budget(caller.tenant, "hint", &why).await?;
                 (
                     hint_ack::Outcome::Rejected,
                     Some(domain_error_to_proto(&why)),
                 )
             }
-            Ok(()) | Err(_) => (hint_ack::Outcome::Throttled, None),
+            Err(_) => (hint_ack::Outcome::Throttled, None),
         };
         // The client knows its hint by this. It is not sent back at any length.
         hint_id.truncate(HINT_ID_MAX);
-        Ok(Some(AdvisoryServerMessage {
-            payload: Some(ServerPayload::HintAck(kiseki_proto::v1::HintAck {
-                hint_id,
-                outcome: outcome.into(),
-                error,
-            })),
-            padding: Vec::new(),
-        }))
+        Ok(Some(acknowledged(hint_id, outcome, error)))
     }
 
     /// Sends one event for each channel and sample, until the workflow or the certificate ends or
@@ -634,6 +673,7 @@ impl AdvisoryGrpc {
     ) {
         loop {
             let answer = tokio::select! {
+                biased;
                 () = self.stops() => Err(stopping()),
                 () = answers.closed() => return,
                 message = tokio::time::timeout(caller.patience(), messages.message()) => {

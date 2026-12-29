@@ -203,14 +203,15 @@ review them (I-T4c).
 
 ### Advisory audit scoping (I-WA8)
 
-Workflow advisory events (declare, end, phase-advance, hint
-accept/reject, and others) are written to the tenant's audit shard.
+Workflow advisory events (declare, end, phase-advance, a budget exceeded,
+and others) are written to the tenant's audit shard.
 
 - Semantic phase tags and workflow IDs are tenant-scoped.
 - Cluster-admin views see opaque hashes only, consistent with I-A3.
-- High-volume events (hint-accepted, hint-throttled) may be batched or
-  sampled. At least one event per unique
-  `(workflow_id, rejection_reason)` tuple is written per second.
+- Hints are counted, not recorded one by one. The tenant's operation records
+  (`kiseki-admin operation-records read`) have one line a second for each
+  workflow and outcome, with their number: `advisory hint done … hints=100`.
+  `unavailable` are the throttled ones, `invalid` those that were too large.
 
 ---
 

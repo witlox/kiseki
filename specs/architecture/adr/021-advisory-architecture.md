@@ -393,9 +393,34 @@ the mutant reads the bytes of all.
   the gRPC listener (as for the node's other gRPC listeners). They share two threads that serve
   nothing else (§1), but also the node's open files.
 - Not built: opt-out (I-WA12), the other seven channels, `workload` below the tenant (G53), the fixed
-  answer times of §8, the counts of hints (I-WA8).
+  answer times of §8.
 - `TelemetryBus` and `TelemetryResponse` get no events in a server, which attaches no bus. The library scenarios
   in `protocol-gateway.feature` speak of them and of a queue of requests, not of this section.
+
+### 13. How many hints there were (2026-12-29; I-WA8, G57)
+
+*Architect default.* A hint has no record of its own: a tenant may send a hundred a second. The node
+counts them by tenant, workflow and what became of them, and once a second it leaves one record for
+each count that is not zero, with the number. `batched_audit_should_emit`, which is verified, says of each count whether there is one.
+The second is the node's: the budget of a tenant has its own, so one record can say more than the limit of one second.
+
+- **Where.** In the log of the tenant's operations (ADR-009 §2, I-NG7), with surface `advisory` and operation `hint`. The outcome is
+  `done` for accepted, `unavailable` for throttled and `invalid` for one that is too large or no hint at all: no payload, no type, no JSON. A gRPC
+  message over 512 KiB is refused before anybody looks at it, and is not counted. The events
+  of the audit log were the other choice. They share 1000 a second of a node with what must not be lost, and a tenant has up to
+  as many workflows as its budget allows.
+- **Whose.** Of the tenant whose certificate it is. Without TLS they are the bootstrap tenant's. The principal is `-`, because
+  a count is of all who hinted. A hint that names another tenant's workflow is no hint of that workflow: it is the
+  `scope_violation` event of §12 D4. The TCP stream names no workflow, so its counts have none.
+- **Nobody waits.** The counting is in memory, under the lock that the budget takes anyway. When the records of a node have no room, or
+  it dies, the log says of which node and time some are missing; hints of up to a second before that time are missing then too.
+  When it stops in order, it takes no hint any more, and then records the last counts. What comes in
+  while it starts, before its log is open, is not counted.
+- **A node without a data directory** records nothing, as for every other operation.
+- *Upgrade:* a node of an earlier version cannot read a segment with such records. If the node that answers is one, it says that
+  this is not all, until it is upgraded. Nobody should give up a segment (`pipeline give-up`) in the middle of an upgrade. To go
+  back to the earlier version, stop the node in order first: it would take what is left in the spool from the first
+  such record on for damaged, and say that records are missing.
 
 ## Consequences
 

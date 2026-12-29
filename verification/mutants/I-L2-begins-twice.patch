@@ -1,9 +1,9 @@
 --- a/crates/kiseki-raft/src/begin.rs
 +++ b/crates/kiseki-raft/src/begin.rs
-@@ -99,7 +99,7 @@
-         answers: &BTreeMap<u64, Standing>,
-     ) -> Result<BTreeMap<u64, KisekiNode>, String> {
-         let group = self.group.0;
+@@ -111,7 +111,7 @@
+         if let Some((one, other)) = share_an_address(self.voters) {
+             return Err(format!("nodes {one} and {other} have the same address"));
+         }
 -        if let Some((id, _)) = answers.iter().find(|(_, a)| a.has_group) {
 +        if let Some((id, _)) = answers.iter().find(|(_, a)| a.has_group && a.disk.is_none()) {
              return Err(format!("node {id} has group {group} already"));

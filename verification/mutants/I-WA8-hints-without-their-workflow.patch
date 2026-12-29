@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/counting.rs
++++ b/crates/kiseki-advisory/src/counting.rs
+@@ -72,7 +72,7 @@
+                     principal: Arc::from("-"),
+                     identity: None,
+                 },
+-                workflow: count.of.map(|of| uuid::Uuid::from_bytes(of.0)),
++                workflow: None,
+             };
+             recorder.note(
+                 request,

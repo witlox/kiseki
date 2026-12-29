@@ -68,8 +68,8 @@ fn ms_of(text: &str) -> u64 {
 
 /// What `kiseki-admin operation-records read` tells the admin of a tenant.
 #[derive(Debug, Default)]
-pub(super) struct Trail {
-    pub(super) records: Vec<serde_json::Value>,
+pub(in crate::steps) struct Trail {
+    pub(in crate::steps) records: Vec<serde_json::Value>,
     /// Up to when each node's records are there.
     complete: std::collections::BTreeMap<u64, u64>,
     /// The node, and from when to when.
@@ -80,7 +80,7 @@ pub(super) struct Trail {
     pub(super) events: Vec<(u64, String)>,
 }
 
-pub(super) fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String> {
+pub(in crate::steps) fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String> {
     let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
     let admin = certs.mint_tenant_admin_cert(&tenant.to_string());
     let read = ["operation-records", "read", "2026-01-01"];

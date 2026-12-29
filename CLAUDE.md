@@ -122,7 +122,8 @@ an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
 Kernel coverage is **157/172** referenced from production (15 orphaned,
-15 allowlisted, 5 wrapper-only, 19 test-only, so 133 are reached, re-measured 2026-12-29, after
+15 allowlisted, 5 wrapper-only, 18 test-only, so 134 are reached, re-measured 2026-12-29, after
+`batched_audit_should_emit` gained its caller `kiseki_advisory`'s `BatchedAuditCounter`, and before that
 `migration_within_concurrency_cap` and `is_consumer_stalled` gained their callers `kiseki-server`'s `drain_queue` and `kiseki_log`'s `member_behind`, and before that
 `is_system_disk_hard_breached`, `select_threshold_under_disk_pressure`, `classify_threshold_reason_code` and `is_system_disk_soft_reached` gained their caller `kiseki-server`'s `inline_threshold`, and before that
 `can_remove_device_state` gained its caller `kiseki_chunk`'s `Evacuator`, and before that

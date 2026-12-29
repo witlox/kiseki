@@ -3,6 +3,10 @@
 /// Errors from advisory operations.
 #[derive(Debug, thiserror::Error)]
 pub enum AdvisoryError {
+    /// The node stops, and counts no hint any more.
+    #[error("the node stops")]
+    Stopping,
+
     /// Workflow not found.
     #[error("workflow not found")]
     WorkflowNotFound,

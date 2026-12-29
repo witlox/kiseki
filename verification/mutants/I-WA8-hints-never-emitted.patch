@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/telemetry_budget_kernel.rs
++++ b/crates/kiseki-advisory/src/telemetry_budget_kernel.rs
+@@ -74,7 +74,7 @@
+ /// throttled hint occurred.
+ #[must_use]
+ pub const fn batched_audit_should_emit(accepted_count: u64, throttled_count: u64) -> bool {
+-    accepted_count > 0 || throttled_count > 0
++    accepted_count == 0 && throttled_count == 0
+ }
+ 
+ /// `I-WA16`: Per-hint payload size and prefetch-tuple hard admission gate.

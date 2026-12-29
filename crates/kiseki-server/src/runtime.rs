@@ -3066,6 +3066,7 @@ pub async fn run_main(
         )
         .map_err(|e| format!("the audit spool in {}: {e}", dir.display()))?;
         running.report(&metrics);
+        let _ = advisory.recorder.set(Arc::clone(running.recorder()));
         Some(running)
     } else {
         tracing::warn!("without KISEKI_DATA_DIR operations on data leave no audit records");
@@ -4766,6 +4767,10 @@ pub async fn run_main(
 
     // I-NG7: what happened here is handed over before the process ends, whatever ends it.
     if let Some(running) = operation_records {
+        // I-WA8: the other runtime may not have heard of the end yet.
+        if let Some(advisory) = advisory.service.get() {
+            advisory.stop();
+        }
         running.stop().await;
     }
     served?;
@@ -4877,6 +4882,10 @@ pub struct AdvisoryLinks {
     pub audit: kiseki_advisory::grpc::AuditSlot,
     /// I-WA5: set once the gateway exists.
     pub own_use: kiseki_advisory::served::OwnUseSlot,
+    /// I-WA8: set once there is where the records of operations go.
+    pub recorder: kiseki_advisory::counting::RecorderSlot,
+    /// The service, once it runs. Its last counts are recorded before the recorder closes.
+    pub service: Arc<std::sync::OnceLock<AdvisoryGrpc>>,
 }
 
 /// Run the advisory runtime on its isolated tokio runtime.
@@ -4903,6 +4912,10 @@ pub async fn run_advisory(
     let advisory = AdvisoryGrpc::with_table(workflow_table, budget)
         .with_audit_slot(links.audit)
         .with_own_use(links.own_use)
+        .with_counts(kiseki_advisory::counting::Counts {
+            to: links.recorder,
+            unnamed: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)),
+        })
         // Review of the I-WA8 build (Medium-2): a production node never
         // records a lifecycle event without its tenant, even if it
         // serves advisory without TLS.
@@ -4915,6 +4928,7 @@ pub async fn run_advisory(
     let tenants = advisory.tenants();
     let ticking = advisory.clone();
     let stopping = advisory.clone();
+    let _ = links.service.set(advisory.clone());
     tokio::spawn(async move {
         let mut seconds = tokio::time::interval(std::time::Duration::from_secs(1));
         seconds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

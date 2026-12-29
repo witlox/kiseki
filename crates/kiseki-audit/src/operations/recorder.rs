@@ -234,6 +234,14 @@ impl Recorder {
         place
     }
 
+    /// Leaves a record of what has ended already and had no effect on data. Nobody waits: without
+    /// room it is counted as [`Lost`], and after [`Self::close`] nothing is recorded.
+    pub fn note(self: &Arc<Self>, request: Request, ended: Ended) {
+        if let Ok(Some((place, _))) = self.give(request, Need::Deferred) {
+            place.fill(ended);
+        }
+    }
+
     /// So many requests were refused because there could be no record of them. No record
     /// says so either.
     pub fn refused(&self) -> u64 {

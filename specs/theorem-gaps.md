@@ -463,3 +463,9 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G56 | `I-D2` | The row wrote one chain, Healthy → Degraded → Evacuating → Failed → Removed. Read as an order it lets a failed device be given up without an evacuation, which `I-D5` forbids, and has no way back to Healthy, which `I-D3` has. The proven `device_transition_valid` never followed it (escalation of 2026-12-16, item 2) | **Resolved 2026-12-29 (analyst default; the owner may reverse).** The row names the states and the one way to Removed, which is from Evacuating. What it asks for is unchanged: every transition is on record. The kernel is unchanged |
+
+### G57 — where the counts of hints go (2026-12-29)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G57 | `I-WA8` | "Exact counts of accepted and throttled hints per second per workflow are preserved" did not say where. As events of the audit log they would share its 1000 a second of a node (D32b) with what must not be lost, and one tenant with many workflows could use that up. Nothing wrote them, and `batched_audit_should_emit` had no caller | **Resolved 2026-12-29 (analyst default; the owner may reverse).** They are records of the tenant's operations, as `I-NG7`'s are: its admin reads them, they go through its pipeline, and they leave with the others (`I-A8`). The three outcomes stand for `rejection_reason`. The framed TCP stream names no workflow, so its hints are counted by tenant only; before, the row promised more than its messages say. If there is no room for a record, or the node dies within the second, the log says of which node and time records are missing, as for every such record. No clause changes: hints stay outside E_sec (G40a) |

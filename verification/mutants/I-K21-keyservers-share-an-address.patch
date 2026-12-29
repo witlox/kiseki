@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/keyserver.rs
++++ b/crates/kiseki-keymanager/src/keyserver.rs
+@@ -126,7 +126,7 @@
+             )));
+         }
+     }
+-    if let Some((one, other)) = kiseki_raft::share_an_address(&peers) {
++    if let Some((one, other)) = kiseki_raft::share_an_address(&peers).filter(|_| false) {
+         return Err(KeyserverError::Config(format!(
+             "KISEKI_KEYSERVER_PEERS has the same address for {one} and {other}"
+         )));

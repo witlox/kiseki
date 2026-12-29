@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/counting.rs
++++ b/crates/kiseki-advisory/src/counting.rs
+@@ -77,7 +77,7 @@
+             recorder.note(
+                 request,
+                 Ended {
+-                    bytes: count.number,
++                    bytes: 1,
+                     ..Ended::with(count.hinted.outcome())
+                 },
+             );

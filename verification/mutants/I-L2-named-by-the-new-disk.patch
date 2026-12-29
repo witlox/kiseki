@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-raft/src/begin.rs b/crates/kiseki-raft/src/begin.rs
 --- a/crates/kiseki-raft/src/begin.rs
 +++ b/crates/kiseki-raft/src/begin.rs
-@@ -120,7 +120,7 @@
+@@ -132,7 +132,7 @@
              if *id == self.node {
                  self.disk
              } else {
@@ -8,4 +9,4 @@
 +                answers.get(id).and_then(|a| a.disk)
              }
          };
-         let member = |(id, addr): (&u64, &String)| (*id, KisekiNode::new(addr).on_disk(disk(id)));
+         // Two addresses may lead to one node, and the first check does not see that.

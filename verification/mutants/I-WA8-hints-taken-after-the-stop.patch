@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -257,7 +257,6 @@
+     #[must_use]
+     pub fn close(&self) -> Vec<Count> {
+         let mut held = self.held.lock().lock_or_warn("advisory.tenants");
+-        self.closed.store(true, Ordering::Relaxed);
+         Self::drained(&mut held)
+     }
+ 

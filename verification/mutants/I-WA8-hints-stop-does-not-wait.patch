@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -416,7 +416,6 @@
+     fn record_hints(&self, taken: impl FnOnce(&Tenants) -> Vec<Count>) {
+         if let Some(counts) = &self.counts {
+             // What was taken is on record before somebody else finds nothing left to record.
+-            let _turn = self.recording.lock().lock_or_warn("grpc.recording");
+             counts.record(taken(&self.tenants));
+         }
+     }
