@@ -223,7 +223,7 @@ def I_A6 (E : Exec) : Prop :=
 def I_T4c (E : Exec) : Prop :=
   Recorded E .adminPoolModification
 
-/-- **I-D2**: Device state transitions (Healthy → Degraded → Evacuating → Failed → Removed) are recorded in the audit log with timestamp, reason, and admin identity (if manual). -/
+/-- **I-D2**: Device state transitions (between Healthy, Degraded, Evacuating and Failed, and from Evacuating to Removed, which is final) are recorded in the audit log with timestamp, reason, and admin identity (if manual). -/
 def I_D2 (E : Exec) : Prop :=
   Recorded E .device
 

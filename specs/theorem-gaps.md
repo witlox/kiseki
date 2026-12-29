@@ -457,3 +457,9 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G55 | (A) `A_retention`, `I-A8` | The row gave every class a horizon for each node, in that node's time, which does not pass what the node has handed over. That fits the segments of data-plane records, which nodes write. The other classes are in one stream of the group for each tenant: no node hands over a time up to which they are complete, and a node that is away for ever would have kept everybody's records for ever | **Resolved 2026-12-29 (analyst default; the owner may reverse).** Those classes have one horizon for all nodes, in the time at which the group took a record. That is never before the event, so nothing leaves early, and what was brought late stays longer. That a limit counts for records "made" after it was set means for them "taken" after that. In Lean the part of `A_retention` about a node that was away is for the deferred class only, which is the data-plane one; that no horizon comes nearer to now than `δ_A` holds for all |
+
+### G56 — the order of a device's states (2026-12-29)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G56 | `I-D2` | The row wrote one chain, Healthy → Degraded → Evacuating → Failed → Removed. Read as an order it lets a failed device be given up without an evacuation, which `I-D5` forbids, and has no way back to Healthy, which `I-D3` has. The proven `device_transition_valid` never followed it (escalation of 2026-12-16, item 2) | **Resolved 2026-12-29 (analyst default; the owner may reverse).** The row names the states and the one way to Removed, which is from Evacuating. What it asks for is unchanged: every transition is on record. The kernel is unchanged |
