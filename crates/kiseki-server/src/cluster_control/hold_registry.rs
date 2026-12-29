@@ -356,6 +356,15 @@ impl kiseki_control::tenant::TenantTagRegistry for ControlRaftRegistry {
     }
 }
 
+impl From<RetentionHoldScope> for DurableHoldScope {
+    fn from(scope: RetentionHoldScope) -> Self {
+        match scope {
+            RetentionHoldScope::Org(o) => Self::Org(o),
+            RetentionHoldScope::Namespace(n) => Self::Namespace(n),
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl RetentionHoldRegistry for ControlRaftRegistry {
     async fn set_hold(&self, hold: DurableHold) -> Result<(), Status> {
@@ -394,10 +403,7 @@ impl RetentionHoldRegistry for ControlRaftRegistry {
         self.store
             .retention_hold_scope(hold_id)
             .await
-            .map(|scope| match scope {
-                RetentionHoldScope::Org(o) => DurableHoldScope::Org(o),
-                RetentionHoldScope::Namespace(n) => DurableHoldScope::Namespace(n),
-            })
+            .map(DurableHoldScope::from)
     }
 
     async fn hold_tenant(&self, scope: &DurableHoldScope) -> Option<kiseki_common::ids::OrgId> {

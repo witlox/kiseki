@@ -25,6 +25,7 @@ use kiseki_common::ids::ChunkId;
 use kiseki_crypto::envelope::Envelope;
 
 use crate::error::ChunkError;
+use crate::reclaim_fence::Cover;
 use crate::store::{ChunkOps, FragmentSet};
 
 /// The answer to [`AsyncChunkOps::is_held`].
@@ -232,9 +233,9 @@ pub trait AsyncChunkOps: Send + Sync {
         ))
     }
 
-    /// Whether this node may free anything now (I-C2b). A refusal is no
-    /// verdict on any single chunk.
-    async fn may_reclaim(&self) -> bool {
+    /// Whether this node may free any such chunk now (I-C2b). A refusal is no
+    /// verdict on any single one.
+    async fn may_reclaim(&self, _cover: Cover) -> bool {
         true
     }
 
@@ -243,6 +244,7 @@ pub trait AsyncChunkOps: Send + Sync {
     /// `false` if it was not, or nothing was here.
     async fn free_dying(
         &self,
+        _cover: Cover,
         _chunk_id: &ChunkId,
         _then: std::time::Instant,
     ) -> Result<bool, ChunkError> {
@@ -451,6 +453,7 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
     /// fence writer).
     fn fenced(
         &self,
+        cover: Cover,
         chunk_id: &ChunkId,
         op: impl FnOnce(&mut T) -> Result<bool, ChunkError>,
     ) -> Result<bool, ChunkError> {
@@ -460,7 +463,7 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
         };
         let mut op = Some(op);
         let mut out = None;
-        let ran = f.reclaim(&mut || {
+        let ran = f.reclaim(cover, &mut || {
             if let Some(op) = op.take() {
                 out = Some(op(&mut inner));
             }
@@ -559,7 +562,10 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         match self.fence.as_ref() {
             // I-C2b: each chunk is freed inside the fence, so a hold that
             // arrives mid-sweep stops the sweep.
-            Some(f) => self.inner.write().gc_fenced(&|free| f.reclaim(free)),
+            Some(f) => self
+                .inner
+                .write()
+                .gc_fenced(&|free| f.reclaim(Cover::Holds, free)),
             None => self.inner.write().gc(),
         }
     }
@@ -615,7 +621,7 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         chunk_id: &ChunkId,
         fragment_index: u32,
     ) -> Result<bool, ChunkError> {
-        self.fenced(chunk_id, |inner| {
+        self.fenced(Cover::Holds, chunk_id, |inner| {
             inner.delete_fragment(chunk_id, fragment_index)
         })
     }
@@ -623,7 +629,9 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
     async fn delete_chunk_force(&self, chunk_id: &ChunkId) -> Result<bool, ChunkError> {
         // Review of the I-C2b build (M1): the test-knob force delete is a
         // reclaim too, and is fenced like the rest.
-        self.fenced(chunk_id, |inner| inner.delete_chunk_force(chunk_id))
+        self.fenced(Cover::Holds, chunk_id, |inner| {
+            inner.delete_chunk_force(chunk_id)
+        })
     }
 
     async fn list_fragments(&self, chunk_id: &ChunkId) -> Vec<u32> {
@@ -645,6 +653,7 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
 
     async fn free_dying(
         &self,
+        cover: Cover,
         chunk_id: &ChunkId,
         then: std::time::Instant,
     ) -> Result<bool, ChunkError> {
@@ -653,7 +662,7 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         };
         // Looked at again under the store's exclusive lock. A write that comes
         // after this look stores its bytes after the free.
-        self.fenced(chunk_id, |inner| {
+        self.fenced(cover, chunk_id, |inner| {
             if !dying.is_due(chunk_id, then) {
                 return Ok(false);
             }
@@ -663,8 +672,9 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         })
     }
 
-    async fn may_reclaim(&self) -> bool {
-        self.fence.as_ref().is_none_or(|f| f.reclaim_allowed())
+    async fn may_reclaim(&self, cover: Cover) -> bool {
+        let fence = self.fence.as_ref();
+        fence.is_none_or(|f| f.reclaim_allowed(cover))
     }
 
     async fn is_held(&self, chunk_id: &ChunkId) -> Held {
@@ -859,7 +869,7 @@ mod tests {
         let held = inner.write();
         let b = std::sync::Arc::clone(&bridge);
         let deleter = std::thread::spawn(move || {
-            let _ = b.fenced(&ChunkId([0xE1; 32]), |_| Ok(false));
+            let _ = b.fenced(crate::Cover::Holds, &ChunkId([0xE1; 32]), |_| Ok(false));
         });
         std::thread::sleep(std::time::Duration::from_millis(200));
         let f = std::sync::Arc::clone(&fence);

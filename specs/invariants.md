@@ -44,7 +44,7 @@ found when the theorem was stated are recorded in its §7.
 |---|---|---|
 | I-C1 | Chunks are immutable. New versions are new chunks. | Confirmed |
 | I-C2 | A chunk is not GC'd while any composition references it (refcount > 0). | Confirmed |
-| I-C2b | A chunk is not GC'd while a retention hold is active, regardless of refcount. Retention hold must be set before crypto-shred to prevent GC race. Ordering: set hold → crypto-shred → hold expires → GC eligible. | Confirmed |
+| I-C2b | A chunk is not GC'd while a retention hold is active, regardless of refcount. Retention hold must be set before crypto-shred to prevent GC race. Ordering: set hold → crypto-shred → hold expires → GC eligible. No hold can be placed on what is the cluster's own (the segments of the audit log, ADR-009 §4), so none keeps that. | Confirmed |
 | I-C3 | Chunks are placed according to affinity policy derived from the referencing composition's view descriptor. | Confirmed |
 | I-C4 | Chunk durability strategy is per affinity pool. EC is the default. Replication (N-copy) available for pools where EC overhead is unacceptable. Pool-level policy set by cluster admin. | Confirmed |
 | I-C5 | Pool capacity states are per device class (ADR-024): Warning at SSD 75% / HDD 85%, Critical at 85% / 92%, ReadOnly at 92% / 97%, Full at 97% / 99%. At Critical, new placements are rejected; at ReadOnly, in-flight writes drain and no new writes are accepted; at Full, clients receive ENOSPC. The headroom above Critical is reserved for compaction and EC repair. Pool redirection stays within the same device class only. | Confirmed |

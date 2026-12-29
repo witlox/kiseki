@@ -20,6 +20,19 @@ pub enum DurableHoldScope {
     Namespace(String),
 }
 
+impl DurableHoldScope {
+    /// Whether it names the cluster's own tenant, or its namespace.
+    #[must_use]
+    pub fn is_the_clusters_own(&self) -> bool {
+        use kiseki_common::ids::{NamespaceId, OrgId};
+        match self {
+            Self::Org(org) => *org == OrgId::CLUSTER,
+            Self::Namespace(name) => uuid::Uuid::parse_str(name)
+                .is_ok_and(|id| NamespaceId(id) == NamespaceId::AUDIT_SEGMENTS),
+        }
+    }
+}
+
 /// A retention hold to record durably (D28e).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DurableHold {

@@ -10,6 +10,9 @@
 //! 2. Its grace period is over: this node catches up with the leader of every
 //!    shard, looks again, and frees what still has no live row.
 //!
+//! While a retention hold exists only the cluster's own chunks are freed (I-C2b,
+//! [`Cover`]).
+//!
 //! Nothing here is remembered over a restart: the rows are read again and
 //! the grace period starts anew.
 
@@ -18,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kiseki_chunk::dying::DyingChunks;
-use kiseki_chunk::AsyncChunkOps;
+use kiseki_chunk::{AsyncChunkOps, Cover};
 use kiseki_common::ids::{ChunkId, OrgId, ShardId};
 use kiseki_log::error::LogError;
 use kiseki_log::traits::LogOps;
@@ -84,8 +87,12 @@ impl ReclaimSweep {
         // What a write asked for since then may have a row that the shards'
         // logs, as read below, do not show yet.
         let then = std::time::Instant::now();
-        let due = self.dying.due(then);
-        if due.is_empty() || !self.local.may_reclaim().await {
+        let mut due = self.dying.due(then);
+        if !self.local.may_reclaim(Cover::Holds).await {
+            let whose = |id: &ChunkId| tenants.get(id).into_iter().flatten();
+            due.retain(|id| Cover::of(whose(id)) == Cover::Nothing);
+        }
+        if due.is_empty() || !self.local.may_reclaim(Cover::Nothing).await {
             return Ok(0);
         }
         // Only now does this node have what the control plane's log says: it
@@ -103,23 +110,30 @@ impl ReclaimSweep {
             }
         }
         let mut freed = 0;
+        // A hold may come meanwhile. It does not end the pass for what it cannot cover.
+        let mut is_held = false;
         for chunk_id in due {
             // Without a tenant to ask for, nothing says that it is unused.
             let Some(of) = tenants.get(&chunk_id).cloned() else {
                 continue;
             };
+            let cover = Cover::of(&of);
+            if is_held && cover == Cover::Holds {
+                continue;
+            }
             if self.is_referenced(&shards, &of, chunk_id).await? {
                 self.dying.unmark(&chunk_id);
                 tenants.remove(&chunk_id);
                 continue;
             }
-            match self.local.free_dying(&chunk_id, then).await {
+            match self.local.free_dying(cover, &chunk_id, then).await {
                 Ok(here) => freed += u64::from(here),
                 Err(e) => {
                     tracing::debug!(%chunk_id, error = %e, "reclaim: kept for now");
-                    if !self.local.may_reclaim().await {
+                    if !self.local.may_reclaim(Cover::Nothing).await {
                         break;
                     }
+                    is_held = !self.local.may_reclaim(Cover::Holds).await;
                 }
             }
             if !self.dying.contains(&chunk_id) {
@@ -189,12 +203,16 @@ mod tests {
         leader: bool,
         child: Child,
         fence: Arc<ReclaimFence>,
+        /// Whose rows the chunk had.
+        of: Vec<OrgId>,
     }
 
     /// Another shard, with the chunk's live row.
     #[derive(Clone, Copy, PartialEq)]
     enum Child {
         None,
+        /// None, and nothing uses the chunk any more.
+        Unused,
         /// The first one was split into it.
         Here,
         NotHere,
@@ -203,6 +221,7 @@ mod tests {
         New,
     }
 
+    const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(5));
     const SPLIT_OFF: ShardId = ShardId(uuid::Uuid::from_u128(2));
 
     #[async_trait::async_trait]
@@ -237,7 +256,7 @@ mod tests {
                 range_end: [0xff; 32],
                 born: Vec::new(),
                 children: match self.child {
-                    Child::None | Child::New => Vec::new(),
+                    Child::None | Child::Unused | Child::New => Vec::new(),
                     Child::Here | Child::NotHere => vec![SPLIT_OFF],
                 },
             })
@@ -246,7 +265,7 @@ mod tests {
             &self,
             _: ShardId,
         ) -> Result<Vec<(OrgId, ChunkId)>, LogError> {
-            Ok(vec![(OrgId(uuid::Uuid::nil()), CHUNK)])
+            Ok(self.of.iter().map(|tenant| (*tenant, CHUNK)).collect())
         }
         async fn cluster_chunk_state_get(
             &self,
@@ -259,6 +278,7 @@ mod tests {
             }
             let live = match self.child {
                 Child::None => self.here.load(SeqCst) > TIP,
+                Child::Unused => false,
                 _ => shard == SPLIT_OFF,
             };
             Ok(Some(ClusterChunkStateEntry {
@@ -329,6 +349,15 @@ mod tests {
         holds: usize,
         child: Child,
     ) -> (Result<u64, LogError>, bool) {
+        sweep_of(vec![TENANT], leader, holds, child).await
+    }
+
+    async fn sweep_of(
+        of: Vec<OrgId>,
+        leader: bool,
+        holds: usize,
+        child: Child,
+    ) -> (Result<u64, LogError>, bool) {
         let fence = Arc::new(ReclaimFence::open_without_holds());
         fence.set_held(holds);
         fence.set_caught_up(child != Child::New);
@@ -352,11 +381,12 @@ mod tests {
             here: AtomicU64::new(0),
             leader,
             child,
+            of,
             fence: Arc::clone(&fence),
         });
         // The control plane's log opens a new shard before the fence.
         let shards: ShardSource = Arc::new(move || {
-            let new = child == Child::New && fence.reclaim_allowed();
+            let new = child == Child::New && fence.reclaim_allowed(Cover::Holds);
             let old = ShardId(uuid::Uuid::from_u128(1));
             [old].into_iter().chain(new.then_some(SPLIT_OFF)).collect()
         });
@@ -405,5 +435,20 @@ mod tests {
         let (pass, there) = sweep_once(false, 1).await;
         assert_eq!(pass.unwrap(), 0);
         assert!(there);
+    }
+
+    /// @lemma I-C2b, I-A8. ADR-009 §4: no hold covers the segments of the audit log. They are freed
+    /// like everything else: not on a replica that lags, and not if a tenant has the chunk too.
+    #[tokio::test]
+    async fn a_hold_does_not_keep_the_clusters_own_chunks() {
+        let of = |of: &[OrgId], child| sweep_of(of.to_vec(), true, 1, child);
+        let (pass, there) = of(&[OrgId::CLUSTER], Child::Unused).await;
+        assert_eq!((pass.unwrap(), there), (1, false));
+        let (pass, there) = of(&[TENANT], Child::Unused).await;
+        assert_eq!((pass.unwrap(), there), (0, true));
+        let (pass, there) = of(&[OrgId::CLUSTER, TENANT], Child::Unused).await;
+        assert_eq!((pass.unwrap(), there), (0, true));
+        let (pass, there) = of(&[OrgId::CLUSTER], Child::None).await;
+        assert_eq!((pass.unwrap(), there), (0, true), "it is used again");
     }
 }

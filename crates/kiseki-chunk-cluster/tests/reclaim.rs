@@ -204,7 +204,11 @@ fn a_node_keeps_what_it_said_it_has() {
             };
             assert!(said, "way {way}");
             let then = std::time::Instant::now();
-            assert!(!node.local.free_dying(&CHUNK, then).await.unwrap());
+            assert!(!node
+                .local
+                .free_dying(kiseki_chunk::Cover::Holds, &CHUNK, then)
+                .await
+                .unwrap());
             assert_eq!(node.sweep().await, 0, "way {way}");
         }
         assert!(node.has_bytes().await);
@@ -229,10 +233,18 @@ fn a_slow_pass_does_not_free_what_was_asked_for_meanwhile() {
         let looked = std::time::Instant::now();
         assert_eq!(node.local.is_held(&CHUNK).await, Held::Yes);
         tokio::time::sleep(GRACE).await;
-        assert!(!node.local.free_dying(&CHUNK, looked).await.unwrap());
+        assert!(!node
+            .local
+            .free_dying(kiseki_chunk::Cover::Holds, &CHUNK, looked)
+            .await
+            .unwrap());
         assert!(node.has_bytes().await);
         let now = std::time::Instant::now();
-        assert!(node.local.free_dying(&CHUNK, now).await.unwrap());
+        assert!(node
+            .local
+            .free_dying(kiseki_chunk::Cover::Holds, &CHUNK, now)
+            .await
+            .unwrap());
     });
 }
 

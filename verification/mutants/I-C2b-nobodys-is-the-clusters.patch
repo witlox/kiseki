@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/reclaim_fence.rs
++++ b/crates/kiseki-chunk/src/reclaim_fence.rs
+@@ -55,7 +55,7 @@
+     #[must_use]
+     pub fn of<'a>(tenants: impl IntoIterator<Item = &'a OrgId>) -> Self {
+         let mut tenants = tenants.into_iter().peekable();
+-        if tenants.peek().is_some() && tenants.all(|tenant| *tenant == OrgId::CLUSTER) {
++        if tenants.all(|tenant| *tenant == OrgId::CLUSTER) {
+             Self::Nothing
+         } else {
+             Self::Holds

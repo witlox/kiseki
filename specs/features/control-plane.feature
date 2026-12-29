@@ -199,17 +199,20 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
 
   # ADR-009 (2026-12-28), I-A8. A segment is removed as a whole, the oldest first, and only when
   # nobody holds it. This is for want of room: the least age is a day, so that part is in tests
-  # of the ledger only. Mutant: I-A8.
+  # of the ledger only. No retention hold on data covers the segments, so their bytes go too
+  # (ADR-009 §4, ADR-051). Mutants: I-A8, I-C2b-holds-keep-segments.
   @integration @s3 @lemma:I-A8
   Scenario: Records of operations leave the audit log when they may, and it says up to when (I-A8)
     Given a 3-node mTLS kiseki cluster of its own with small disks
     When anyone of the tenant that NFS serves may do everything
     And a cluster admin limits the records of operations to 0.1 percent of a node
     And the tenant's admin holds the tenant's records
+    And a cluster admin sets a retention hold on the data of a namespace
     And clients store more at every node than there is room for records
     Then none of the tenant's records has left when it is time
     When the tenant's admin lifts the hold
     Then the oldest records leave at every node, and the audit log says up to when
+    And the disks get that room back, for no retention hold covers the audit log
 
   # ADR-009 §4 (2026-12-29), the ceiling. Nothing that is held is removed for it, so new
   # records have to stay out. Mutant: I-A8-nobody-is-told.

@@ -1878,9 +1878,11 @@ impl StorageAdminService for StorageAdminGrpc {
         &self,
         req: Request<pb::SubmitControlCommandRequest>,
     ) -> Result<Response<pb::SubmitControlCommandResponse>, Status> {
+        use crate::cluster_control::ControlCommand;
+        use kiseki_control::retention::DurableHoldScope;
         self.with_obs("StorageAdminService.SubmitControlCommand", || async move {
             let fabric_id = fabric_caller(&req, SUBMIT_CONTROL_COMMAND)?;
-            let cmd: crate::cluster_control::ControlCommand =
+            let cmd: ControlCommand =
                 serde_json::from_slice(&req.get_ref().command_json).map_err(|e| {
                     Status::invalid_argument(format!("SubmitControlCommand: bad command: {e}"))
                 })?;
@@ -1893,6 +1895,14 @@ impl StorageAdminService for StorageAdminGrpc {
                     "SubmitControlCommand: {cmd} is not forwarded; it is proposed only \
                      by the node that decides it"
                 )));
+            }
+            // A node of an older version does not refuse it itself (ADR-009 §4).
+            if let ControlCommand::SetRetentionHold { record, .. } = &cmd {
+                if DurableHoldScope::from(record.scope.clone()).is_the_clusters_own() {
+                    return Err(Status::invalid_argument(
+                        "SubmitControlCommand: no retention hold covers the audit log's own",
+                    ));
+                }
             }
             // Admission before the control-plane lookup, so a refused caller
             // learns nothing about this node. Without a control plane there
@@ -6659,6 +6669,41 @@ mod tests {
             .await
             .expect_err("no control plane");
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    }
+
+    /// A node of an older version forwards a hold on the audit log's own, which would not be
+    /// kept: the leader refuses it.
+    #[tokio::test]
+    async fn a_forwarded_hold_on_the_clusters_own_is_refused() {
+        use crate::cluster_control::commands::{RetentionHoldRecord, RetentionHoldScope};
+        use kiseki_common::ids::{NamespaceId, OrgId};
+        let (grpc, _shard) = fixture_with_log();
+        let ask = |scope| {
+            let cmd = crate::cluster_control::ControlCommand::SetRetentionHold {
+                hold_id: "h".into(),
+                record: RetentionHoldRecord {
+                    scope,
+                    at_ms: 1,
+                    ttl_seconds: 0,
+                    reason: String::new(),
+                },
+            };
+            grpc.submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                command_json: serde_json::to_vec(&cmd).unwrap(),
+                wait_for_voters: true,
+            }))
+        };
+        let own = NamespaceId::AUDIT_SEGMENTS.0.to_string();
+        for scope in [
+            RetentionHoldScope::Org(OrgId::CLUSTER),
+            RetentionHoldScope::Namespace(own),
+        ] {
+            let refused = ask(scope).await.expect_err("the cluster's own");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+        }
+        let tenants = ask(RetentionHoldScope::Namespace("trials".into())).await;
+        let refused = tenants.expect_err("no control plane");
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     }
 
     /// The same at the handler. Sent again, a creation that committed is

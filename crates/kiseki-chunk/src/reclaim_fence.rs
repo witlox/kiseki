@@ -27,12 +27,41 @@
 //!   yet count it in `held`, so the fence stays closed while
 //!   `applied < appended` (review of the I-C2b build, H1).
 //!
+//! One kind of chunk no hold can cover: those of the cluster's own tenant,
+//! the segments of the audit log ([`Cover`]; ADR-009 §4). For them the number
+//! of holds that count is 0, and everything else is as above.
+//!
 //! Reclaim is allowed only when caught up, everything appended has been
 //! applied, **and** no hold is present.
 //! Over-enforcing is permitted: under the theorem (I) is safety and
 //! reclamation is progress (P).
 
+use kiseki_common::ids::OrgId;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+/// Whether a retention hold can cover a chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    /// Nobody here knows which, so any hold may.
+    Holds,
+    /// None can: `SetRetentionHold` refuses one on what is the cluster's own.
+    Nothing,
+}
+
+impl Cover {
+    /// Of a chunk that lost rows of these tenants. A chunk without a known tenant may be
+    /// anybody's. That no other tenant has it now is known from its id, which is made with a key
+    /// of the tenant's own (`DedupPolicy::TenantIsolated`), and not from here.
+    #[must_use]
+    pub fn of<'a>(tenants: impl IntoIterator<Item = &'a OrgId>) -> Self {
+        let mut tenants = tenants.into_iter().peekable();
+        if tenants.peek().is_some() && tenants.all(|tenant| *tenant == OrgId::CLUSTER) {
+            Self::Nothing
+        } else {
+            Self::Holds
+        }
+    }
+}
 
 /// Shared between the control-plane state machine (writes) and the local
 /// chunk store (reads).
@@ -101,11 +130,11 @@ impl ReclaimFence {
         self.applied.fetch_max(index, Ordering::SeqCst);
     }
 
-    /// Run `free` only if reclaim is allowed, holding the fence open until
+    /// Run `free` only if reclaim of such a chunk is allowed, holding the fence open until
     /// it returns. Returns whether it ran.
-    pub fn reclaim(&self, free: &mut dyn FnMut()) -> bool {
+    pub fn reclaim(&self, cover: Cover, free: &mut dyn FnMut()) -> bool {
         let _open = self.gate.read();
-        if self.reclaim_allowed() {
+        if self.reclaim_allowed(cover) {
             free();
             true
         } else {
@@ -113,10 +142,13 @@ impl ReclaimFence {
         }
     }
 
-    /// Whether chunk data may be physically reclaimed on this node now.
+    /// Whether the data of such a chunk may be physically reclaimed on this node now.
     #[must_use]
-    pub fn reclaim_allowed(&self) -> bool {
-        let holds = u64::try_from(self.held.load(Ordering::SeqCst)).unwrap_or(u64::MAX);
+    pub fn reclaim_allowed(&self, cover: Cover) -> bool {
+        let holds = match cover {
+            Cover::Holds => u64::try_from(self.held.load(Ordering::SeqCst)).unwrap_or(u64::MAX),
+            Cover::Nothing => 0,
+        };
         let unapplied = self.applied.load(Ordering::SeqCst) < self.appended.load(Ordering::SeqCst);
         crate::reclaim_fence_kernel::reclaim_permitted(
             holds,
@@ -144,16 +176,53 @@ mod tests {
     #[test]
     fn closed_until_caught_up_and_closed_while_any_hold_exists() {
         let f = ReclaimFence::new();
-        assert!(!f.reclaim_allowed(), "a new fence must be closed");
+        assert!(
+            !f.reclaim_allowed(Cover::Holds),
+            "a new fence must be closed"
+        );
         f.set_caught_up(true);
-        assert!(f.reclaim_allowed());
+        assert!(f.reclaim_allowed(Cover::Holds));
         f.set_held(1);
-        assert!(!f.reclaim_allowed(), "a hold must close the fence");
+        assert!(
+            !f.reclaim_allowed(Cover::Holds),
+            "a hold must close the fence"
+        );
         f.set_held(0);
-        assert!(f.reclaim_allowed());
+        assert!(f.reclaim_allowed(Cover::Holds));
         f.set_caught_up(false);
-        assert!(!f.reclaim_allowed(), "lagging must close the fence");
-        assert!(ReclaimFence::open_without_holds().reclaim_allowed());
+        assert!(
+            !f.reclaim_allowed(Cover::Holds),
+            "lagging must close the fence"
+        );
+        assert!(ReclaimFence::open_without_holds().reclaim_allowed(Cover::Holds));
+    }
+
+    /// ADR-009 §4: what is the cluster's own no hold covers. A node that is behind frees none of
+    /// it either: another row may have come.
+    #[test]
+    fn a_hold_does_not_keep_what_no_hold_can_cover() {
+        let f = ReclaimFence::new();
+        f.set_held(1);
+        assert!(!f.reclaim_allowed(Cover::Nothing), "it is behind");
+        f.set_caught_up(true);
+        assert!(f.reclaim_allowed(Cover::Nothing));
+        assert!(!f.reclaim_allowed(Cover::Holds));
+        let mut freed = 0;
+        assert!(f.reclaim(Cover::Nothing, &mut || freed += 1));
+        assert!(!f.reclaim(Cover::Holds, &mut || freed += 1));
+        assert_eq!(freed, 1);
+        f.note_appended(3);
+        assert!(!f.reclaim_allowed(Cover::Nothing), "not applied yet");
+    }
+
+    #[test]
+    fn only_the_clusters_own_is_covered_by_nothing() {
+        let tenant = OrgId(uuid::Uuid::from_u128(1));
+        assert_eq!(Cover::of([&OrgId::CLUSTER]), Cover::Nothing);
+        assert_eq!(Cover::of([&tenant]), Cover::Holds);
+        assert_eq!(Cover::of([&OrgId::CLUSTER, &tenant]), Cover::Holds);
+        assert_eq!(Cover::of([&tenant, &OrgId::CLUSTER]), Cover::Holds);
+        assert_eq!(Cover::of([]), Cover::Holds);
     }
 
     /// Review of the I-C2b build (H1): the leader acks a hold once every
@@ -165,17 +234,17 @@ mod tests {
         let f = ReclaimFence::new();
         f.set_caught_up(true);
         f.set_applied(7);
-        assert!(f.reclaim_allowed());
+        assert!(f.reclaim_allowed(Cover::Holds));
         f.note_appended(8);
         assert!(
-            !f.reclaim_allowed(),
+            !f.reclaim_allowed(Cover::Holds),
             "entry 8 may be a hold this node has not applied"
         );
         f.set_applied(8);
-        assert!(f.reclaim_allowed());
+        assert!(f.reclaim_allowed(Cover::Holds));
         f.note_appended(5);
         assert!(
-            f.reclaim_allowed(),
+            f.reclaim_allowed(Cover::Holds),
             "a retransmitted older append is not new"
         );
     }

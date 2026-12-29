@@ -1,0 +1,20 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -90,7 +90,7 @@
+         let mut due = self.dying.due(then);
+         if !self.local.may_reclaim(Cover::Holds).await {
+             let whose = |id: &ChunkId| tenants.get(id).into_iter().flatten();
+-            due.retain(|id| Cover::of(whose(id)) == Cover::Nothing);
++            due.retain(|id| Cover::of(whose(id)) == Cover::Nothing || true);
+         }
+         if due.is_empty() || !self.local.may_reclaim(Cover::Nothing).await {
+             return Ok(0);
+@@ -117,7 +117,7 @@
+             let Some(of) = tenants.get(&chunk_id).cloned() else {
+                 continue;
+             };
+-            let cover = Cover::of(&of);
++            let cover = Cover::of(&[OrgId::CLUSTER]);
+             if is_held && cover == Cover::Holds {
+                 continue;
+             }

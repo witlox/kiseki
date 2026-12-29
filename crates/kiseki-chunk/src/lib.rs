@@ -46,7 +46,7 @@ pub use error::ChunkError;
 pub use gpu_direct::{GpuBackend, GpuDmaAllocator, GpuDmaBuffer, MockDmaAllocator};
 pub use persistent_store::{ChunkFlusher, PersistentChunkStore};
 pub use pool::{select_pool_for_write, AffinityPool, DeviceClass, DurabilityStrategy};
-pub use reclaim_fence::ReclaimFence;
+pub use reclaim_fence::{Cover, ReclaimFence};
 pub use small_object_store::{SmallObjectFlusher, SmallObjectStore};
 pub use store::{
     pool_of, ChunkOps, ChunkStore, FragmentSet, OnDevice, SegmentPart, StorageStats,

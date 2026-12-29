@@ -49,6 +49,10 @@ reproduced one level down. Checked against `specs/theorem.md` clause (I)
    under-enforcing it is not. This also answers open question 4:
    `SetRetentionHold` need not fail closed, because with C in force its
    success is true.
+   *Amended 2026-12-29 (ADR-009 §4):* the segments of the audit log are the
+   cluster's own, and no hold can be placed on them: `SetRetentionHold`
+   refuses the cluster's tenant and namespace. So the count of holds that may
+   cover such a chunk is 0, and they are freed while others are held.
 
 Open question 2 (a hold pinning bytes another namespace also references)
 stands, narrowed: while the other namespace references the chunk its own

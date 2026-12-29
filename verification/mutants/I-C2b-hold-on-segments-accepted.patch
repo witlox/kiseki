@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -807,7 +807,7 @@
+         };
+         // ADR-009 §4: the audit log's segments are freed whatever holds there are, so one on
+         // them would not be kept. A hold on audit records is another thing.
+-        if scope.is_the_clusters_own() {
++        if false && scope.is_the_clusters_own() {
+             return Err(Status::invalid_argument(
+                 "that is the audit log's own: no retention hold covers it, see \
+                  `kiseki-admin operation-records hold`",
