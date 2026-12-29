@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1782,7 +1782,7 @@
+     /// then lift this refusal.
+     pub async fn guard_replica_add(&self) -> Result<(), LogError> {
+         let boundary = self.gc_boundary().await;
+-        if !can_replay_unpruned_delta_log(boundary.0) {
++        if can_replay_unpruned_delta_log(boundary.0) && boundary.0 > 1 {
+             tracing::error!(
+                 shard_id = %self.shard_id.0,
+                 gc_boundary = boundary.0,

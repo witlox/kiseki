@@ -1,25 +1,19 @@
 /-
   Phase 24 step 2: kernel ⇒ lemma bridge for `I-L4`, from two Anneal units:
   - `inplace_log_shard_kernel` (`crates/kiseki-log/src/shard_kernel.rs`):
-    `is_gc_eligible`-style consumer check `SatisfiesIL4AndIA4`;
-  - `inplace_view_pin_kernel` (`crates/kiseki-common/src/view_pin_kernel.rs`):
-    `pin_protects_sequence` and `is_pin_expired`, restated in
-    `BridgeViewPinKernel.lean`.
+    `is_delta_gc_eligible`, `SatisfiesIL4Gc`;
+  - `inplace_view_pin_kernel`, restated in `BridgeViewPinKernel.lean`.
 
   `I_L4` has five conjuncts for a step that advances a shard's GC boundary
   `b` to `b'`: `b'` is at most every derived view's watermark, every live
   pin's prefix and the audit watermark, and the shard keeps a quorum and a
-  transferable base. The kernels bear on the first three. `bridge_I_L4_retention`
-  proves those three. The last two are not the kernels'.
-
-  **Finding: the pin rule is stricter than `I_L4`, and freezes GC.** The
-  kernel protects a sequence `cand` while the pin is live and
-  `cand ≤ pin_pos`. `I_L4` needs only `b' ≤ p.w`: entries below the pin
-  may be folded into the base. Under the kernel's rule the first pruned
-  sequence, `b`, is protected by every live pin whose prefix the base has
-  not passed, so **no live pin can coexist with an advance**
-  (`gc_frozen_by_live_pin`). That is safe for (I). Under a steady stream of
-  pins it is a progress concern for GC, recorded and not settled here.
+  transferable base. The kernel bears on the first three. `bridge_I_L4_retention`
+  proves them: the state machine asks `is_delta_gc_eligible` for each entry
+  that it drops, with the lowest watermark and the lowest position of a pin
+  (2026-12-29; before, the function knew no pin and had no caller, and this
+  file showed that `pin_protects_sequence` alone, asked for the first entry
+  above the base, would let no live pin coexist with an advance). A read
+  pin is a consumer that stands at its position.
 
   **`I-CS1`, ack conjunct (Phase 25), `bridge_I_CS1_ack_kernel`.** The
   intent coalescer acks iff `intent_quorum_met(durable, min_acks, voters)`.
@@ -111,60 +105,35 @@ def SatisfiesIX3Admits (candidate current voterPos : Nat) (admits : Bool) : Prop
 def SatisfiesIC2Tombstone (refcount : Nat) (tomb : Bool) : Prop :=
   tomb = true ↔ refcount = 0
 
--- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIL4AndIA4
-def SatisfiesIL4AndIA4 (seq wmNfs wmS3 wmAudit : Nat) (eligible : Bool) : Prop :=
-  (eligible = true ↔ (seq < wmNfs ∧ seq < wmS3 ∧ seq < wmAudit)) ∧
-  ((wmNfs ≤ seq ∨ wmS3 ≤ seq ∨ wmAudit ≤ seq) → eligible = false)
+-- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIL4Gc
+def SatisfiesIL4Gc (seq consumers pins : Nat) (eligible : Bool) : Prop :=
+  eligible = true ↔ (seq < consumers ∧ seq < pins)
 
-/-! ## Views and audit: the consumer check -/
+/-! ## The entries that are dropped -/
 
-/-- The highest sequence an advance to `b'` folds is `b' - 1`. If the kernel
-    calls it eligible against consumer watermarks, `b'` is at most each. -/
-theorem eligible_top_bounds (b' wmN wmS wmA : Nat) (elig : Bool)
-    (hk : SatisfiesIL4AndIA4 (b' - 1) wmN wmS wmA elig) (he : elig = true) :
-    b' ≤ wmN ∧ b' ≤ wmS ∧ b' ≤ wmA := by
-  obtain ⟨h1, h2, h3⟩ := hk.1.mp he
-  exact ⟨Nat.le_of_pred_lt h1, Nat.le_of_pred_lt h2, Nat.le_of_pred_lt h3⟩
-
-/-! ## Pins: the kernel's rule freezes GC under a live pin -/
-
-/-- If the first folded sequence `b` is unprotected by the kernel for a
-    pin whose prefix the base has not passed (`b ≤ p.w`), the pin is not
-    live. -/
-theorem gc_frozen_by_live_pin (k : KPin) (now b pw : Nat) (exp prot : Bool)
-    (he : SatisfiesIV4Expired k.acquired k.ttl now exp)
-    (hp : SatisfiesIV4Protects pw exp b prot) (hun : prot = false) (hb : b ≤ pw) :
-    ¬ now < k.expiry := by
-  intro hlive
-  have := (protects_iff_live_prefix k now pw b exp prot he hp).mpr ⟨hlive, hb⟩
-  rw [hun] at this
-  cases this
-
-/-! ## The bridge -/
+/-- The highest entry an advance to `b'` folds is `b' - 1`. If the kernel lets
+    it go, `b'` is at most the lowest watermark and the lowest pin. -/
+theorem eligible_top_bounds (b' consumers pins : Nat) (elig : Bool)
+    (hk : SatisfiesIL4Gc (b' - 1) consumers pins elig) (he : elig = true) :
+    b' ≤ consumers ∧ b' ≤ pins :=
+  ⟨Nat.le_of_pred_lt (hk.mp he).1, Nat.le_of_pred_lt (hk.mp he).2⟩
 
 /-- **Bridge to `I_L4`'s first three conjuncts.** For a step `t` that
-    advances shard `s`'s boundary from `b` to `b'`:
-    - `hcons`: GC checked `b' - 1` with `SatisfiesIL4AndIA4` and got
-      eligible, against an NFS and an S3 watermark each at most the
-      watermark of every derived view of `s` of that family, and an audit
-      watermark at most `s`'s `auditW`, all at `t + 1`;
-    - `hpin`: GC checked `b` against every live pin of `s` at `t + 1` with
-      the view-pin kernel and found it unprotected;
-    - `hinv`: every pin of `s` at `t + 1` has a prefix the old base has not
-      passed. That is `I_L4`'s own pin conjunct, inductively, plus the rule
-      that a new pin is taken at or above the base. -/
+    advances shard `s`'s boundary from `b` to `b'`, the kernel let `b' - 1` go
+    against a `consumers` and a `pins` that are, at `t + 1`:
+    - at most the watermark of every derived view of `s`, and at most `s`'s
+      `auditW` (that the audit's capture point is among what the lowest
+      watermark stands for is a hypothesis, as `haudit` of
+      `bridge_I_L4_members` is);
+    - at most the prefix of every live pin of `s`. -/
 theorem bridge_I_L4_retention (E : Exec)
-    (hcons : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
-      ∃ wmN wmS wmA elig,
-        SatisfiesIL4AndIA4 (((E.sys (t + 1)).shards s).b - 1) wmN wmS wmA elig ∧ elig = true ∧
-        (∀ X ∈ (E.sys (t + 1)).derived, X.shard = s → wmN ≤ X.w ∨ wmS ≤ X.w) ∧
-        wmA ≤ ((E.sys (t + 1)).shards s).auditW)
-    (hpin : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
-      ∀ p ∈ (E.sys (t + 1)).pins, p.shard = s →
-        ∃ k : KPin, p.expiry = k.expiry ∧ ∃ exp prot,
-          SatisfiesIV4Expired k.acquired k.ttl (E.sys (t + 1)).now exp ∧
-          SatisfiesIV4Protects p.w exp ((E.sys t).shards s).b prot ∧ prot = false)
-    (hinv : ∀ t s, ∀ p ∈ (E.sys (t + 1)).pins, p.shard = s → ((E.sys t).shards s).b ≤ p.w) :
+    (hgc : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
+      ∃ consumers pins elig,
+        SatisfiesIL4Gc (((E.sys (t + 1)).shards s).b - 1) consumers pins elig ∧ elig = true ∧
+        (∀ X ∈ (E.sys (t + 1)).derived, X.shard = s → consumers ≤ X.w) ∧
+        consumers ≤ ((E.sys (t + 1)).shards s).auditW ∧
+        (∀ p ∈ (E.sys (t + 1)).pins, p.shard = s → (E.sys (t + 1)).now < p.expiry →
+          pins ≤ p.w)) :
     ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
       (∀ X ∈ (E.sys (t + 1)).derived, X.shard = s →
           ((E.sys (t + 1)).shards s).b ≤ X.w) ∧
@@ -172,37 +141,19 @@ theorem bridge_I_L4_retention (E : Exec)
           ((E.sys (t + 1)).shards s).b ≤ p.w) ∧
       ((E.sys (t + 1)).shards s).b ≤ ((E.sys (t + 1)).shards s).auditW := by
   intro t s hlt
-  obtain ⟨wmN, wmS, wmA, elig, hk, he, hX, hA⟩ := hcons t s hlt
-  obtain ⟨hN, hS, hAw⟩ := eligible_top_bounds _ wmN wmS wmA elig hk he
-  refine ⟨?_, ?_, Nat.le_trans hAw hA⟩
-  · intro X hXm hXs
-    rcases hX X hXm hXs with h | h
-    · exact Nat.le_trans hN h
-    · exact Nat.le_trans hS h
-  · intro p hp hps hlive
-    obtain ⟨k, hk', exp, prot, hexp, hprot, hun⟩ := hpin t s hlt p hp hps
-    rw [hk'] at hlive
-    exact absurd hlive (gc_frozen_by_live_pin k _ _ _ exp prot hexp hprot hun (hinv t s p hp hps))
+  obtain ⟨c, p, elig, hk, he, hX, hA, hP⟩ := hgc t s hlt
+  obtain ⟨hc, hp⟩ := eligible_top_bounds _ c p elig hk he
+  exact ⟨fun X hXm hXs => Nat.le_trans hc (hX X hXm hXs),
+    fun q hq hqs hlive => Nat.le_trans hp (hP q hq hqs hlive), Nat.le_trans hc hA⟩
 
 /-! ## Non-vacuity -/
 
-/-- Consumers at 10, 12 and 11 admit folding through sequence 9: an
-    advance to `b' = 10` is eligible, and 10 is at most each watermark. -/
+/-- A lowest watermark of 12 and a lowest pin of 10 let entry 9 go and not
+    entry 10: an advance to 10 is allowed, and not one to 11. -/
 theorem witness_advance :
-    SatisfiesIL4AndIA4 9 10 12 11 true ∧ (10 ≤ 10 ∧ 10 ≤ 12 ∧ 10 ≤ 11) := by
-  refine ⟨⟨⟨fun _ => ⟨by decide, by decide, by decide⟩, fun _ => rfl⟩, ?_⟩, by decide⟩
-  intro h
-  rcases h with h | h | h <;> exact absurd h (by decide)
-
-/-- The finding, concretely: a pin acquired at 0 with TTL 5, prefix 20, is
-    live at 3, and protects base 4. An advance from 4 is refused even though
-    `I_L4` would allow any `b' ≤ 20`. -/
-theorem witness_frozen :
-    SatisfiesIV4Expired 0 5 3 false ∧ SatisfiesIV4Protects 20 false 4 true := by
-  refine ⟨?_, ?_, ?_⟩
-  · simp [SatisfiesIV4Expired]
-  · intro h; cases h
-  · simp
+    SatisfiesIL4Gc 9 12 10 true ∧ SatisfiesIL4Gc 10 12 10 false := by
+  exact ⟨⟨fun _ => ⟨by decide, by decide⟩, fun _ => rfl⟩,
+    ⟨fun h => (by cases h), fun h => absurd h.2 (Nat.lt_irrefl _)⟩⟩
 
 /-! ## `I-CS1`: the intent quorum is a voter majority -/
 
@@ -333,8 +284,8 @@ theorem bridge_I_X3 (E : Exec) (voters held : Nat → ShardId → List Nat)
     position (`hstep`), and a reported position is at most the reporting
     member's view watermark after the step (`hderived`: reports lag the
     applied position). The other four conjuncts are named hypotheses
-    rather than kernel results: no pin is live on the shipped path
-    (`hpins`, D2: pins are unbuilt), the audit capture point bounds the
+    rather than kernel results: no pin is live in the shard (`hpins`; for a
+    shard with pins `bridge_I_L4_retention` stands), the audit capture point bounds the
     boundary (`haudit`, D1), the advance is a quorum-committed proposal
     (`hquorum`), and the shard base is transferable (`htransfer`,
     ADR-040 §D6.2). `members t s` are the bounds of the round that took

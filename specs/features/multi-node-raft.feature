@@ -217,24 +217,6 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then the request is rejected with "node identity is Evicted; re-add requires fresh node identity"
     And node-1 remains in state Evicted
 
-  # @deferred-feature: there is no auto-split trigger to fire. Both split
-  # planners (kiseki-log/src/auto_split.rs, kiseki-log/src/split.rs) have
-  # zero production callers -- the live path is the operator-driven
-  # SplitShard RPC -- and I-L12's leader placement engine is UNBUILT
-  # (enforcement-map.md:103,146). This scenario's steps previously
-  # fabricated both halves: the When pushed the string "AutoSplitFired:s5"
-  # and the Then for "leader is placed ... NOT on node-1" assigned the
-  # leader to node-2 itself. Goes green when the placement engine lands.
-  # See specs/escalations/2026-12-12-split-midpoint-carry-loss-and-absent-placement-subsystem.md
-  @library @slow @deferred-feature
-  Scenario: Split fires during active drain — leader not placed on draining node (ADV-033-8)
-    Given node-1 is in state Draining
-    And shard "s5" exceeds its hard ceiling (I-L6)
-    When the auto-split trigger fires for "s5"
-    Then a new shard "s5-b" is created
-    And "s5-b"'s leader is placed on a node in {Active, Degraded} state — NOT on node-1
-    And the I-L12 placement engine excludes Failed, Draining, and Evicted nodes
-
   @library @slow
   Scenario: Degraded node is eligible as drain replacement target (ADV-035-10)
     Given the cluster has 4 nodes: node-1 (Active), node-2 (Active), node-3 (Degraded), node-4 (Active)
@@ -990,6 +972,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # reads back. D28k (I-N5): the drained node's chunk fragments are copied
   # to the node each chunk left free before it is evicted. Seven nodes,
   # since EC 4+2 on six leaves no free node and I-N4 refuses that drain.
+  # A shard that is split meanwhile gets its leader among the nodes that stay (ADV-033-8).
   @integration @multi-node @cross-node @lemma:I-N3
   Scenario: A drained node's voter slots move to caught-up learners (I-N3, GH #342)
     Given a 7-node kiseki cluster of its own for draining
@@ -999,6 +982,8 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And somebody looks at the voters of the namespace's shards all the time
     And the operator drains node-2
     Then node-2 tells the clients of its native API that it drains, on every binding (I-NG28)
+    When a shard that node-2 still votes in is split
+    Then node-2 votes in the new shard and is not given it to lead (I-N2, I-L12)
     And the shards that lose node-2 as a voter took their turns, one at a time (I-SF4)
     And node-2 holds no slot in any shard of the namespace, which keep 3 voters each, seen from node-1
     And each object reads back identically from node-3

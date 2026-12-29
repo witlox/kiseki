@@ -1,7 +1,6 @@
 //! Telemetry types for the advisory subsystem.
 //!
-//! Telemetry is caller-scoped (I-WA5), bucketed for k-anonymity (I-WA6),
-//! and never leaks cross-tenant information.
+//! What a caller is told is made in `served` (ADR-021 §12).
 
 use std::collections::HashSet;
 
@@ -24,19 +23,6 @@ pub enum LocalityClass {
     Remote,
     /// Degraded (reconstructed from parity or fallback).
     Degraded,
-}
-
-// =============================================================================
-// Backpressure severity
-// =============================================================================
-
-/// Backpressure severity level.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BackpressureSeverity {
-    /// Approaching budget — caller should slow down.
-    Soft,
-    /// At budget — caller should stop.
-    Hard,
 }
 
 // =============================================================================
@@ -90,94 +76,6 @@ pub enum ContentionLevel {
     Moderate,
     /// Tight (high contention).
     Tight,
-}
-
-// =============================================================================
-// Telemetry response (fixed-size bucketed, I-WA15)
-// =============================================================================
-
-/// K-anonymity sentinel for low-k telemetry responses.
-pub const LOW_K_SENTINEL: f64 = -1.0;
-
-/// Minimum k-anonymity threshold.
-pub const K_ANONYMITY_THRESHOLD: usize = 5;
-
-/// Telemetry response with fixed-size bucketing.
-#[derive(Clone, Debug)]
-pub struct TelemetryResponse {
-    /// Backpressure severity (if subscribed).
-    pub backpressure: Option<BackpressureSeverity>,
-    /// Retry-after hint in milliseconds (for soft backpressure).
-    pub retry_after_ms: Option<u64>,
-    /// Locality distribution for caller's compositions.
-    pub locality: Vec<LocalityClass>,
-    /// Neighbour-derived aggregate saturation.
-    /// Sentinel value `LOW_K_SENTINEL` when k < `K_ANONYMITY_THRESHOLD`.
-    pub aggregate_saturation: f64,
-    /// Number of neighbour workloads contributing (for k-anonymity check).
-    pub neighbour_count: usize,
-    /// Padded size bucket (fixed set of sizes to prevent size side-channel).
-    pub size_bucket: usize,
-}
-
-impl TelemetryResponse {
-    /// Fixed set of allowed response sizes (padded).
-    const SIZE_BUCKETS: [usize; 4] = [128, 256, 512, 1024];
-
-    /// Create a telemetry response with proper k-anonymity and size bucketing.
-    #[must_use]
-    pub fn new(
-        backpressure: Option<BackpressureSeverity>,
-        retry_after_ms: Option<u64>,
-        locality: Vec<LocalityClass>,
-        raw_saturation: f64,
-        neighbour_count: usize,
-    ) -> Self {
-        let is_low = crate::telemetry_budget_kernel::is_low_k_anonymous(
-            neighbour_count as u64,
-            K_ANONYMITY_THRESHOLD as u64,
-        );
-        let aggregate_saturation = if is_low {
-            LOW_K_SENTINEL
-        } else {
-            raw_saturation
-        };
-
-        // Pick the smallest bucket that fits (formal kernel I-WA5 / I-WA15).
-        let estimated_size = 64 + locality.len() * 8;
-        // Checked rather than `as usize`: the kernel returns a u64 bucket, and
-        // on a 32-bit target a bare cast could truncate. Buckets are small
-        // constants so the fallback is unreachable in practice, but a checked
-        // conversion keeps that true by construction instead of by assumption.
-        let size_bucket = usize::try_from(
-            crate::telemetry_budget_kernel::select_telemetry_size_bucket(estimated_size as u64),
-        )
-        .unwrap_or(usize::MAX);
-
-        Self {
-            backpressure,
-            retry_after_ms,
-            locality,
-            aggregate_saturation,
-            neighbour_count,
-            size_bucket,
-        }
-    }
-
-    /// Whether neighbour-derived fields use the sentinel value.
-    #[must_use]
-    pub fn is_low_k(&self) -> bool {
-        crate::telemetry_budget_kernel::is_low_k_anonymous(
-            self.neighbour_count as u64,
-            K_ANONYMITY_THRESHOLD as u64,
-        )
-    }
-
-    /// Whether the size is in the fixed bucket set.
-    #[must_use]
-    pub fn size_is_bucketed(&self) -> bool {
-        Self::SIZE_BUCKETS.contains(&self.size_bucket)
-    }
 }
 
 // =============================================================================

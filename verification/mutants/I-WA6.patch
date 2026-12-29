@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -34,7 +34,7 @@
+     /// answered as if there were none (I-WA6).
+     fn is_theirs(life: Option<&Self>, caller: Option<OrgId>, now: Instant) -> bool {
+         let owns = life.is_some_and(|life| life.is_of(caller, now));
+-        uniform_scope_error_code(life.is_some(), owns) == 0
++        uniform_scope_error_code(life.is_some(), true) == 0
+     }
+ 
+     /// Whether its time is over.

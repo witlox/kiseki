@@ -1,12 +1,9 @@
-//! Pure, `core`-only workflow advisory telemetry k-anonymity, wire-size
+//! Pure, `core`-only workflow advisory telemetry wire-size
 //! padding, batched audit sampling, payload bounds, and rate-budget decision
-//! kernel (`I-WA5`, `I-WA7`, `I-WA8`, `I-WA15`, `I-WA16`, `I-WA17`).
+//! kernel (`I-WA7`, `I-WA8`, `I-WA15`, `I-WA16`, `I-WA17`).
 //!
 //! Formally verified via Anneal (`lean-miri` Profile v1 `CrateTheorem`) in
 //! `verification/inplace_advisory_telemetry_budget_kernel/`.
-
-/// Minimum k-anonymity floor across all policies (`I-WA5`).
-pub const MIN_K_ANONYMITY_FLOOR: u64 = 5;
 
 /// Policy-configurable hard ceiling on prefetch tuples per hint (`I-WA16`).
 pub const MAX_PREFETCH_TUPLES_CEILING: u32 = 16_384;
@@ -16,28 +13,6 @@ pub const DEFAULT_PREFETCH_TUPLES_CAP: u32 = 4_096;
 
 /// Maximum serialized byte size for non-prefetch hints (`I-WA16`: 4 KiB).
 pub const MAX_NON_PREFETCH_HINT_BYTES: u32 = 4_096;
-
-/// `I-WA5`: Effective k-anonymity threshold (`max(5, policy_k)`).
-#[must_use]
-pub const fn effective_k_threshold(policy_k: u64) -> u64 {
-    if policy_k >= MIN_K_ANONYMITY_FLOOR {
-        policy_k
-    } else {
-        MIN_K_ANONYMITY_FLOOR
-    }
-}
-
-/// `I-WA5`: Low-k predicate triggering fixed sentinel substitution for
-/// neighbour-derived fields while preserving exact response shape and size.
-#[must_use]
-pub const fn is_low_k_anonymous(neighbour_count: u64, policy_k: u64) -> bool {
-    let k = if policy_k >= MIN_K_ANONYMITY_FLOOR {
-        policy_k
-    } else {
-        MIN_K_ANONYMITY_FLOOR
-    };
-    neighbour_count < k
-}
 
 /// `I-WA5`, `I-WA15`: Fixed power-of-two padded telemetry wire-size bucket
 /// selector (`{128, 256, 512, 1024}` bytes) preventing size covert channels.
@@ -51,21 +26,6 @@ pub const fn select_telemetry_size_bucket(estimated_bytes: u64) -> u64 {
         512
     } else {
         1024
-    }
-}
-
-/// `I-WA5`, `I-WA15`: Coarsened soft-backpressure retry-after bucket selector
-/// (`{50, 100, 250, 500}` ms) preventing raw queue-depth disclosure.
-#[must_use]
-pub const fn select_retry_after_bucket_ms(raw_ms: u64) -> u64 {
-    if raw_ms <= 50 {
-        50
-    } else if raw_ms <= 100 {
-        100
-    } else if raw_ms <= 250 {
-        250
-    } else {
-        500
     }
 }
 

@@ -7,7 +7,7 @@ invariants across 23 families (`I-A8` added by G48, 2026-12-28; ten added by `th
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
 
-- **28 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 180
+- **28 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 170
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
 - **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
@@ -57,14 +57,14 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **165 of 232 invariants are claimed** by a README row that the
+- **161 of 232 invariants are claimed** by a README row that the
   attribution gate checks.
-- **189 of 232 are named** by some `.lean` file (2026-12-28). This includes docstring
+- **185 of 232 are named** by some `.lean` file (2026-12-29). This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 67 unclaimed IDs are:
+supported. It is not lost proof. The 71 unclaimed IDs are:
 
 - 6 of the family `I-Acc` (2026-12-26), of which 2 are lemma hypotheses; `I-Acc2` to `I-Acc5` are claimed by unit 27.
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
@@ -72,6 +72,7 @@ supported. It is not lost proof. The 67 unclaimed IDs are:
   `verification/README.md` §"Invariants deliberately not mechanized" gives
   the reason per ID.
 - The other G34 invariant (`I-V5`, `I-L16` and `I-L17` are claimed since 2026-12-23, -24 and -25), which is named only as a lemma hypothesis.
+- `I-A4`, `I-O2`, `I-O5` and `I-WA5`: their only proven functions had no use in the running system and left the proofs (Phase 30, 2026-12-29).
 - `I-K21` (Phase 23e, G39a), named only as a lemma hypothesis.
 - `I-O10`, `I-Auth6` and `I-K22`, added 2026-12-19 for the owner's D26
   decisions. They are Π obligations with no Lean model yet; their code
@@ -93,7 +94,7 @@ complete inside 2026-12-14 without the proofs underneath changing. Today 0
 of 23 families are fully claimed and 20 partly. Phase 23c's trims took X,
 WA and CC from full to partial.
 
-The gate, `verification/invariant-attribution.py`, reports **186 claims
+The gate, `verification/invariant-attribution.py`, reports **180 claims
 supported, 0 unsupported, 0 allowlisted** across 38 rows. It was 228
 across 38 rows before the review.
 
@@ -121,8 +122,13 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **157/172** referenced from production (15 orphaned,
-15 allowlisted, 5 wrapper-only, 18 test-only, so 134 are reached, re-measured 2026-12-29, after
+**126 of 162** proven functions are in the finished programs (2026-12-29: `nm` on
+debug builds of the server, the keyserver, the admin tools, the client with all its features and the C library,
+where the linker has dropped what no entry point leads to). This is the figure to quote; no gate checks it yet.
+`kernel-coverage.py` counts by names and one step deep, and is too kind:
+it says **155/162** referenced from production (7 orphaned,
+7 allowlisted, 2 wrapper-only, 10 test-only, which would be 143 reached), re-measured 2026-12-29, after
+Phase 30 gave eleven functions callers and took ten that others had superseded out of the proofs, and before that
 `batched_audit_should_emit` gained its caller `kiseki_advisory`'s `BatchedAuditCounter`, and before that
 `migration_within_concurrency_cap` and `is_consumer_stalled` gained their callers `kiseki-server`'s `drain_queue` and `kiseki_log`'s `member_behind`, and before that
 `is_system_disk_hard_breached`, `select_threshold_under_disk_pressure`, `classify_threshold_reason_code` and `is_system_disk_soft_reached` gained their caller `kiseki-server`'s `inline_threshold`, and before that

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/extent.rs
++++ b/crates/kiseki-block/src/extent.rs
+@@ -55,7 +55,7 @@
+     #[must_use]
+     pub const fn merge(&self, other: &Self) -> Option<Self> {
+         if extent_can_merge(self.offset, self.length, other.offset, other.length) {
+-            let start = extent_merged_offset(self.offset, self.length, other.offset);
++            let start = extent_merged_offset(other.offset, other.length, self.offset); let start = if start == self.offset { other.offset } else { start };
+             Some(Self {
+                 offset: start,
+                 length: self.length + other.length,

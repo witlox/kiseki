@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/node_drain_kernel.rs
++++ b/crates/kiseki-control/src/node_drain_kernel.rs
+@@ -93,7 +93,7 @@
+ /// shard/leader assignments).
+ #[must_use]
+ pub const fn node_accepts_new_leadership(state_code: u8) -> bool {
+-    state_code == 0
++    state_code != 0
+ }
+ 
+ /// Whether a `Draining` node may complete eviction into `Evicted (4)`

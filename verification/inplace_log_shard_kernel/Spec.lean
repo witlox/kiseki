@@ -1,32 +1,31 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-log/src/shard_kernel.rs` (12/12 bodies):
+  for `crates/kiseki-log/src/shard_kernel.rs` (11/11 bodies):
   1. `shard_code_accepts_writes` (`I-O6` / `F-O6` / `ADR-033` / `ADR-034`):
      Maintenance (`6`), Election (`1`), QuorumLost (`2`), and Retiring (`5`) reject writes;
      writes accepted iff state code ∈ `{0 (Healthy), 3 (Splitting), 4 (Merging)}`.
-  2. `shard_code_is_busy` (`F-O6`):
-     Shard rejects concurrent lifecycle operations iff state code ∈ `{3 (Splitting), 4 (Merging)}`.
-  3. `is_delta_gc_eligible` (`I-L4` & `I-A4`):
-     Delta `seq` is GC-eligible iff strictly below ALL consumer view watermarks AND the audit log.
-  4. `is_consumer_stalled` (`I-L4`):
+  2. `is_delta_gc_eligible` (`I-L4`):
+     Delta `seq` may leave the log iff it is strictly below the lowest consumer watermark and
+     below the lowest position that a read pin holds.
+  3. `is_consumer_stalled` (`I-L4`):
      Consumer at `consumer_pos` is stalled iff `consumer_pos + threshold_behind < max_pos`
      in exact unbounded natural-number arithmetic (no underflow when `consumer_pos >= max_pos`).
-  5. `intent_quorum_met` (`I-CS1`, `I-L2`): `durable` copies ack iff they reach
+  4. `intent_quorum_met` (`I-CS1`, `I-L2`): `durable` copies ack iff they reach
      `min_acks` and a strict majority of the shard's `voters`.
-  6. `watermark_admits` (`I-X3`, `I-V1`): a prune boundary `candidate` is admitted against one
+  5. `watermark_admits` (`I-X3`, `I-V1`): a prune boundary `candidate` is admitted against one
      voter iff it moves forward (`current < candidate`) and does not pass that voter's
      applied position (`candidate ≤ voter_pos`).
-  7. `chunk_tombstones` (`I-C2`): a chunk's cluster row is tombstoned (released for
+  6. `chunk_tombstones` (`I-C2`): a chunk's cluster row is tombstoned (released for
      reclaim) iff its refcount is `0`.
-  8. `split_admits` (`I-O6`, `ADR-034` §5, serving `I-L17`): a split may start iff the
+  7. `split_admits` (`I-O6`, `ADR-034` §5, serving `I-L17`): a split may start iff the
      shard is `Healthy` (code `0`); Maintenance (`6`) and a busy shard (`3`, `4`) refuse it.
-  9. `next_delta_sequence` (`I-L3`, `I-L1`): the next committed delta's sequence is `tip + 1`,
+  8. `next_delta_sequence` (`I-L3`, `I-L1`): the next committed delta's sequence is `tip + 1`,
      strictly above the tip, saturating only at `u64::MAX`.
-  10. `hydrator_admits` (`I-V2`, `I-CP1`): a composition store that holds every delta through
+  9. `hydrator_admits` (`I-V2`, `I-CP1`): a composition store that holds every delta through
      `applied` applies `seq` next iff `seq = applied + 1`.
-  11. `intent_follows` (`I-L16`): an intent follows another one in a batch iff its perspective
+  10. `intent_follows` (`I-L16`): an intent follows another one in a batch iff its perspective
      sequence is higher, by clock, then counter, then node.
-  12. `intent_enters` (`I-L16`): an intent enters the log iff it is not in it and the settled
+  11. `intent_enters` (`I-L16`): an intent enters the log iff it is not in it and the settled
      floor has not ruled it out.
 -/
 module
@@ -41,7 +40,6 @@ namespace Spec
 open Trusted.MirAst Trusted.MirSemantics
 
 def idAcceptsWrites : String := "rust-path-v1::shard_code_accepts_writes"
-def idIsBusy : String := "rust-path-v1::shard_code_is_busy"
 def idGcEligible : String := "rust-path-v1::is_delta_gc_eligible"
 def idStalled : String := "rust-path-v1::is_consumer_stalled"
 def idIntentQuorum : String := "rust-path-v1::intent_quorum_met"
@@ -102,12 +100,8 @@ def SatisfiesIO6 (code : Nat) (accepts : Bool) : Prop :=
   ((code = 1 ∨ code = 2 ∨ code = 5) → accepts = false) ∧
   (accepts = true ↔ (code = 0 ∨ code = 3 ∨ code = 4))
 
-def SatisfiesFO6Busy (code : Nat) (busy : Bool) : Prop :=
-  busy = true ↔ (code = 3 ∨ code = 4)
-
-def SatisfiesIL4AndIA4 (seq wmNfs wmS3 wmAudit : Nat) (eligible : Bool) : Prop :=
-  (eligible = true ↔ (seq < wmNfs ∧ seq < wmS3 ∧ seq < wmAudit)) ∧
-  ((wmNfs ≤ seq ∨ wmS3 ≤ seq ∨ wmAudit ≤ seq) → eligible = false)
+def SatisfiesIL4Gc (seq consumers pins : Nat) (eligible : Bool) : Prop :=
+  eligible = true ↔ (seq < consumers ∧ seq < pins)
 
 def SatisfiesIL4Stalled (consumerPos maxPos thresholdBehind : Nat) (stalled : Bool) : Prop :=
   stalled = true ↔ consumerPos + thresholdBehind < maxPos
@@ -156,12 +150,12 @@ theorem chunk_tombstones_nonvacuous :
 theorem shard_kernel_nonvacuous :
     SatisfiesIO6 0 true ∧
     SatisfiesIO6 6 false ∧
-    SatisfiesFO6Busy 3 true ∧
-    SatisfiesIL4AndIA4 7999 9500 8000 9000 true ∧
-    SatisfiesIL4AndIA4 8000 9500 8000 9000 false ∧
+    SatisfiesIL4Gc 7999 8000 9000 true ∧
+    SatisfiesIL4Gc 8000 8000 9000 false ∧
+    SatisfiesIL4Gc 7999 8000 7999 false ∧
     SatisfiesIL4Stalled 1000 50000 10000 true ∧
     SatisfiesIL4Stalled 50000 1000 10000 false := by
-  dsimp only [SatisfiesIO6, SatisfiesFO6Busy, SatisfiesIL4AndIA4, SatisfiesIL4Stalled]
+  dsimp only [SatisfiesIO6, SatisfiesIL4Gc, SatisfiesIL4Stalled]
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · exact ⟨fun h => (by cases h),
            (fun h => by cases h with | inl h => cases h | inr h => cases h with | inl h => cases h | inr h => cases h),
@@ -169,14 +163,9 @@ theorem shard_kernel_nonvacuous :
   · exact ⟨fun _ => rfl, fun _ => rfl,
            ⟨fun h => (by cases h),
             fun h => by cases h with | inl h => cases h | inr h => cases h with | inl h => cases h | inr h => cases h⟩⟩
-  · exact ⟨fun _ => Or.inl rfl, fun _ => rfl⟩
-  · exact ⟨⟨fun _ => ⟨by decide, by decide, by decide⟩, fun _ => rfl⟩,
-           fun h => by cases h with
-             | inl h1 => exact absurd h1 (by decide)
-             | inr h2 => cases h2 with
-               | inl h3 => exact absurd h3 (by decide)
-               | inr h4 => exact absurd h4 (by decide)⟩
-  · exact ⟨⟨fun h => (by cases h), fun h => absurd h.2.1 (Nat.lt_irrefl _)⟩, fun _ => rfl⟩
+  · exact ⟨fun _ => ⟨by decide, by decide⟩, fun _ => rfl⟩
+  · exact ⟨fun h => (by cases h), fun h => absurd h.1 (Nat.lt_irrefl _)⟩
+  · exact ⟨fun h => (by cases h), fun h => absurd h.2 (Nat.lt_irrefl _)⟩
   · exact ⟨fun _ => by decide, fun _ => rfl⟩
   · exact ⟨fun h => (by cases h), fun h => absurd h (by decide)⟩
 
@@ -197,23 +186,6 @@ noncomputable def ShardAcceptsWritesContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool accepts, ⟨[]⟩⟩)
       | _ => False
 
-noncomputable def ShardIsBusyContract (p : Program) : Prop :=
-  ∃ (defId : DefId) (body : Body),
-    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
-    body.identity = idIsBusy ∧
-    ∀ (args : List Val),
-      ValidEntryArgs body args →
-      match args with
-      | [.scalar sCode] =>
-        let q : Query := { args := args }
-        let ep := entryProgForBody p defId
-        WellFormed ep q ∧ (¬ Diverges ep q) ∧
-        ∃ busy : Bool,
-          SatisfiesFO6Busy sCode.bits.toNat busy ∧
-          Behavior ep q (.returned ⟨.bool busy, ⟨[]⟩⟩) ∧
-          SatisfiesPost ep q (fun out => out = .returned ⟨.bool busy, ⟨[]⟩⟩)
-      | _ => False
-
 noncomputable def WatermarkGcContract (p : Program) : Prop :=
   ∃ (defId : DefId) (body : Body),
     Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
@@ -221,14 +193,12 @@ noncomputable def WatermarkGcContract (p : Program) : Prop :=
     ∀ (args : List Val),
       ValidEntryArgs body args →
       match args with
-      | [.scalar sSeq, .scalar sNfs, .scalar sS3, .scalar sAudit] =>
+      | [.scalar sSeq, .scalar sCons, .scalar sPins] =>
         let q : Query := { args := args }
         let ep := entryProgForBody p defId
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ eligible : Bool,
-          SatisfiesIL4AndIA4
-            sSeq.bits.toNat sNfs.bits.toNat sS3.bits.toNat sAudit.bits.toNat
-            eligible ∧
+          SatisfiesIL4Gc sSeq.bits.toNat sCons.bits.toNat sPins.bits.toNat eligible ∧
           Behavior ep q (.returned ⟨.bool eligible, ⟨[]⟩⟩) ∧
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool eligible, ⟨[]⟩⟩)
       | _ => False
@@ -392,7 +362,6 @@ noncomputable def IntentEntersContract (p : Program) : Prop :=
 
 noncomputable def property (p : Program) : Prop :=
   ShardAcceptsWritesContract p ∧
-  ShardIsBusyContract p ∧
   WatermarkGcContract p ∧
   ConsumerStalledContract p ∧
   IntentQuorumContract p ∧

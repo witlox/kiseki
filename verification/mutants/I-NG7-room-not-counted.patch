@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/recorder.rs
 +++ b/crates/kiseki-audit/src/operations/recorder.rs
-@@ -272,7 +272,7 @@
-         let room = state.held + places <= self.room
-             && !state.full.iter().any(|full| full.is_for(&request.tenant));
+@@ -284,7 +284,7 @@
+             return Err(Refused::NoRoom);
+         }
          if room {
 -            state.held += places;
 +            state.held += places - places;
-         } else if need == Need::First {
-             return Err(Refused::NoRoom);
          }
+         let (mut begun, mut wait) = (None, None);
+         if need == Need::First {

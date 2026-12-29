@@ -8,9 +8,8 @@ use kiseki_common::advisory::*;
 
 #[given("a Kiseki cluster with Workflow Advisory enabled cluster-wide")]
 async fn given_advisory(w: &mut KisekiWorld) {
-    // The advisory subsystem is wired via w.legacy.advisory_table and
-    // w.legacy.telemetry_bus, both initialised during World::new().
-    // This Given is a precondition asserting the bus exists.
+    // The advisory subsystem is wired via w.legacy.advisory_table, which
+    // World::new() makes.
     assert!(
         w.legacy.advisory_table.active_count() == 0 || true,
         "advisory table must be accessible"

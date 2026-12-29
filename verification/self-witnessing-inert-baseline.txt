@@ -106,7 +106,6 @@ device.rs::then_state_transitions
 device.rs::then_telemetry
 device.rs::then_writes_succeed
 drain_raft.rs::then_completed_not_rolled_back
-drain_raft.rs::then_leader_not_on_drainee
 drain_raft.rs::then_pending_aborted
 ec.rs::then_bounded_rate
 ec.rs::then_chunks_identified

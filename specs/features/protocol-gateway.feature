@@ -222,8 +222,7 @@ Feature: Protocol Gateway — Wire protocol translation and tenant-layer encrypt
 
   # --- Workflow Advisory integration (ADR-020) ---
   # Gateways act on priority-class, access-pattern, and deadline hints
-  # and emit request-level backpressure and QoS-headroom telemetry to the
-  # caller's workflow. Protocol clients (NFS/S3) carry the workflow_ref
+  # (what a caller is told of its own use is in workflow-advisory.feature). Protocol clients (NFS/S3) carry the workflow_ref
   # via a lightweight header; correlation to a workflow is optional and
   # never a precondition for the request (I-WA1, I-WA2).
 
@@ -253,15 +252,6 @@ Feature: Protocol Gateway — Wire protocol translation and tenant-layer encrypt
     And a hint requesting { priority: interactive } is rejected with hint-rejected reason "priority_not_allowed" without affecting the underlying request (I-WA14)
 
   @library
-  Scenario: Request-level backpressure telemetry emitted on sustained saturation
-    Given the gateway serves "training-run-42" with 200 concurrent in-flight requests
-    And the workload has subscribed to backpressure telemetry
-    When the gateway's per-caller queue depth crosses the soft threshold
-    Then a backpressure event { severity: soft, retry_after_ms: <bucketed> } is emitted to the workflow (I-WA5)
-    And only the caller's own queue state contributes to the signal; neighbour callers do not leak through this channel (I-WA5)
-    And data-path requests continue to be accepted
-
-  @library
   Scenario: Access-pattern hint routed from protocol metadata
     Given an NFSv4.1 client submits read with `io_advise` hints indicating sequential access
     When the gateway maps the advisory to a Workflow Advisory hint { access_pattern: sequential }
@@ -279,10 +269,3 @@ Feature: Protocol Gateway — Wire protocol translation and tenant-layer encrypt
     And all RPCs on that mount inherit that workflow_ref internally (translated to the gRPC binary header at the kiseki-server ingress)
     And mounts without `workflow-ref` proceed with no advisory correlation — data-path behavior is identical to pre-advisory NFS (I-WA1, I-WA2)
     And the gateway MAY refuse a mount whose workflow_ref is unknown or belongs to a different workload; that refusal is a mount-time error, not mid-session
-
-  @library
-  Scenario: QoS-headroom telemetry caller-scoped
-    Given workload "training-run-42" is subscribed to QoS-headroom telemetry
-    When the gateway computes headroom within the workload's I-T2 quota
-    Then the value is a bucketed fraction ∈ {ample, moderate, tight, exhausted}
-    And no neighbour workload's headroom is disclosed (I-WA5)

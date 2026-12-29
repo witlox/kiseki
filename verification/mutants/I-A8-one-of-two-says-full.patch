@@ -1,11 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/recorder.rs
 +++ b/crates/kiseki-audit/src/operations/recorder.rs
-@@ -270,7 +270,7 @@
+@@ -279,7 +279,7 @@
              return Ok(None);
          }
          let room = state.held + places <= self.room
 -            && !state.full.iter().any(|full| full.is_for(&request.tenant));
-+            && !state.full.iter().all(|full| full.is_for(&request.tenant)) /* MUTANT */;
-         if room {
-             state.held += places;
-         } else if need == Need::First {
++            && !state.full.iter().all(|full| full.is_for(&request.tenant));
+         if backpressure_should_throttle(need == Need::First, !room) {
+             return Err(Refused::NoRoom);
+         }

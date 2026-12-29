@@ -786,162 +786,27 @@ private theorem prefer_leader_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## 4. `key_in_shard_range_u64` (`body_4`) -/
-
-private noncomputable def keyRangeArgs : List SymVal :=
-  [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false),
-   .scalar (.var 2 .i64 false), .bool (.var 3)]
-
-private noncomputable def treeKeyRange : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 4) [] 32
-      (symProgEntry 4 Captured.body_4 keyRangeArgs) with
-  | some t => t
-  | none => .ret (.conc .unit) []
-
-private theorem key_in_range_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_4 args →
-      WellFormed (entryProgForBody Captured.program 4) { args := args }) ∧
-    Spec.KeyInRangeContract Captured.program := by
-  have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_4 args →
-      match args with
-      | [.scalar sKey, .scalar sStart, .scalar sEnd, .bool isLast] =>
-        let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 4
-        WellFormed ep q ∧ (¬ Diverges ep q) ∧
-        ∃ ok : Bool,
-          Spec.SatisfiesKeyInRange sKey.bits.toNat sStart.bits.toNat sEnd.bits.toNat isLast ok ∧
-          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
-          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
-      | _ => False := by
-    intro args hMatch
-    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
-    let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-    let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
-    let ⟨v3, r3, hr3, hc3, hm3⟩ := checkArgsMatch_cons_iff.mp hm2
-    have hr4 : r3 = [] := checkArgsMatch_nil_iff.mp hm3
-    let ⟨bK, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
-    let ⟨bS, hv1, hTr1⟩ := checkVal_int_iff.mp hc1
-    let ⟨bE, hv2, hTr2⟩ := checkVal_int_iff.mp hc2
-    let ⟨isL, hv3⟩ := checkVal_bool_iff.mp hc3
-    have hArgsEq : args = [
-        .scalar ⟨.i64, false, bK⟩, .scalar ⟨.i64, false, bS⟩,
-        .scalar ⟨.i64, false, bE⟩, .bool isL] := by
-      rw [hr0, hr1, hr2, hr3, hr4, hv0, hv1, hv2, hv3]
-    rw [hArgsEq] at hMatch ⊢
-    dsimp only
-    have hM0 : bK.toNat < intWidthModulus .i64 := toNat_lt_modulus_of_trunc hTr0
-    have hM1 : bS.toNat < intWidthModulus .i64 := toNat_lt_modulus_of_trunc hTr1
-    have hM2 : bE.toNat < intWidthModulus .i64 := toNat_lt_modulus_of_trunc hTr2
-    let env : SymEnv := fun i =>
-      match i with
-      | 0 => .scalar ⟨.i64, false, bK⟩
-      | 1 => .scalar ⟨.i64, false, bS⟩
-      | 2 => .scalar ⟨.i64, false, bE⟩
-      | _ => .bool isL
-    have hEv0 := symScalar_var_eval env 0 .i64 bK rfl hTr0
-    have hEv1 := symScalar_var_eval env 1 .i64 bS rfl hTr1
-    have hEv2 := symScalar_var_eval env 2 .i64 bE rfl hTr2
-    have hEv3 := symBool_var_eval env 3 isL rfl
-    have hMap : keyRangeArgs.map (SymVal.eval env) = [
-        .scalar ⟨.i64, false, bK⟩, .scalar ⟨.i64, false, bS⟩,
-        .scalar ⟨.i64, false, bE⟩, .bool isL] := by
-      dsimp only [keyRangeArgs, List.map]
-      rw [symVal_var_eval env 0 .i64 bK rfl hTr0,
-          symVal_var_eval env 1 .i64 bS rfl hTr1,
-          symVal_var_eval env 2 .i64 bE rfl hTr2,
-          symVal_bool_var_eval env 3 isL rfl]
-    have hVE : ValidEntryArgs Captured.body_4 (keyRangeArgs.map (SymVal.eval env)) := by
-      rw [hMap]; exact hMatch
-    let ok : Bool :=
-      if bK.toNat < bS.toNat then false
-      else if isL = true then decide (bK.toNat ≤ bE.toNat)
-      else decide (bK.toNat < bE.toNat)
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 4) env
-        (fun v => v = .bool ok) treeKeyRange := by
-      dsimp only [treeKeyRange, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
-      refine ⟨fun hNotLtS => ?_, fun hLtS => ?_⟩
-      · rw [symBool_cmp_lt_uint hEv0 hEv1 hM0 hM1] at hNotLtS
-        have p1 := of_decide_eq_false hNotLtS
-        refine ⟨fun hNotLast => ?_, fun hLast => ?_⟩
-        · rw [hEv3] at hNotLast
-          have p2 : ¬ (isL = true) := by rw [hNotLast]; decide
-          refine ⟨rfl, ?_⟩
-          dsimp only [SymVal.eval, ok]
-          rw [symBool_cmp_lt_uint hEv0 hEv2 hM0 hM2, ite_prop_false p1, ite_prop_false p2]
-        · rw [hEv3] at hLast
-          refine ⟨rfl, ?_⟩
-          dsimp only [SymVal.eval, ok]
-          rw [symBool_cmp_le_uint hEv0 hEv2 hM0 hM2, ite_prop_false p1, ite_prop_true hLast]
-      · rw [symBool_cmp_lt_uint hEv0 hEv1 hM0 hM1] at hLtS
-        have p1 := of_decide_eq_true hLtS
-        refine ⟨rfl, ?_⟩
-        dsimp only [SymVal.eval, ok]
-        rw [ite_prop_true p1]
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 4)
-      (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeKeyRange) rfl hHolds
-    dsimp only at hRes
-    rw [hMap] at hRes
-    have hSat : Spec.SatisfiesKeyInRange bK.toNat bS.toNat bE.toNat isL ok := by
-      dsimp only [Spec.SatisfiesKeyInRange, ok]
-      cases Decidable.em (bK.toNat < bS.toNat) with
-      | inl hLtS =>
-        rw [ite_prop_true hLtS]
-        exact ⟨fun _ => ⟨fun h => (by cases h), fun h => absurd hLtS (Nat.not_lt_of_ge h.1)⟩,
-               fun _ => ⟨fun h => (by cases h), fun h => absurd hLtS (Nat.not_lt_of_ge h.1)⟩⟩
-      | inr hNotLtS =>
-        rw [ite_prop_false hNotLtS]
-        have hGeS := Nat.le_of_not_lt hNotLtS
-        cases isL with
-        | false =>
-          rw [ite_prop_false (by decide)]
-          exact ⟨fun _ => ⟨fun h => ⟨hGeS, of_decide_eq_true h⟩, fun h => decide_eq_true h.2⟩,
-                 fun h => (by cases h)⟩
-        | true =>
-          rw [ite_prop_true rfl]
-          exact ⟨fun h => (by cases h),
-                 fun _ => ⟨fun h => ⟨hGeS, of_decide_eq_true h⟩, fun h => decide_eq_true h.2⟩⟩
-    exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨4, Captured.body_4, rfl, by decide, hCore⟩⟩
-  intro args hV
-  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
-  let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-  let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
-  let ⟨v3, r3, hr3, hc3, hm3⟩ := checkArgsMatch_cons_iff.mp hm2
-  have hr4 : r3 = [] := checkArgsMatch_nil_iff.mp hm3
-  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
-  let ⟨b1, hv1, _⟩ := checkVal_int_iff.mp hc1
-  let ⟨b2, hv2, _⟩ := checkVal_int_iff.mp hc2
-  let ⟨b3, hv3⟩ := checkVal_bool_iff.mp hc3
-  have hEq : args = [
-      .scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩,
-      .scalar ⟨.i64, false, b2⟩, .bool b3] := by
-    rw [hr0, hr1, hr2, hr3, hr4, hv0, hv1, hv2, hv3]
-  have hC := hCore args hV
-  rw [hEq] at hC ⊢
-  exact hC.1
-
-/-! ## 5. `next_placement_backoff_secs` (`body_5`) -/
+/-! ## 5. `next_placement_backoff_secs` (`body_4`) -/
 
 private noncomputable def threeU64Args : List SymVal :=
   [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false), .scalar (.var 2 .i64 false)]
 
 private noncomputable def treeBackoff : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 5) [] 64
-      (symProgEntry 5 Captured.body_5 threeU64Args) with
+  match symProgExecTree (entryProgForBody Captured.program 4) [] 64
+      (symProgEntry 4 Captured.body_4 threeU64Args) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private theorem next_backoff_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_5 args →
-      WellFormed (entryProgForBody Captured.program 5) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_4 args →
+      WellFormed (entryProgForBody Captured.program 4) { args := args }) ∧
     Spec.NextBackoffContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_5 args →
+      ValidEntryArgs Captured.body_4 args →
       match args with
       | [.scalar sCurr, .scalar sFloor, .scalar sCap] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 5
+        let ep := entryProgForBody Captured.program 4
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ sOut : ScalarVal,
           sOut.width = .i64 ∧ sOut.signed = false ∧ sOut.wf = true ∧
@@ -980,7 +845,7 @@ private theorem next_backoff_proof :
       rw [symVal_var_eval env 0 .i64 bCurr rfl hTr0,
           symVal_var_eval env 1 .i64 bFloor rfl hTr1,
           symVal_var_eval env 2 .i64 bCap rfl hTr2]
-    have hVE : ValidEntryArgs Captured.body_5 (threeU64Args.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_4 (threeU64Args.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let outNat : Nat :=
       if bCap.toNat < bFloor.toNat then bFloor.toNat
@@ -992,7 +857,7 @@ private theorem next_backoff_proof :
       bitVec_eq_of_toNat_eq (Nat.mod_eq_of_lt bCap.isLt)
     have hTwoMul : ∀ n : Nat, 2 * n = n + n := fun n => by
       rw [Nat.succ_mul, Nat.one_mul]
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 5) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 4) env
         (fun v => v = .scalar sOut) treeBackoff := by
       dsimp only [treeBackoff, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       refine ⟨fun hNotCapLtF => ?_, fun hCapLtF => ?_⟩
@@ -1072,7 +937,7 @@ private theorem next_backoff_proof :
         refine ⟨rfl, ?_⟩
         dsimp only [SymVal.eval, sOut, outNat]
         rw [hEv1, ite_prop_true p1, hOfToNatF]
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 5)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 4)
       (cuts := []) (fuel := 64) rfl rfl env hVE (t := treeBackoff) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
@@ -1126,7 +991,7 @@ private theorem next_backoff_proof :
             | inr h2 => rw [ite_prop_false h2]; exact hFLeCap
         exact ⟨hFloorLe, fun _ => ⟨hLeCap, rfl⟩, fun hLt => False.elim (hNotCapLt hLt)⟩
     exact ⟨hRes.1, hRes.2.2.1, sOut, rfl, rfl, hWfOut, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨5, Captured.body_5, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨4, Captured.body_4, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -1145,10 +1010,9 @@ public theorem verify : Expected.claim := by
   have h0 := initial_shards_proof
   have h12 := tenant_and_ratio_proof
   have h3 := prefer_leader_proof
-  have h4 := key_in_range_proof
   have h5 := next_backoff_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨h0.2, h12.2.2.1, h12.2.2.2, h3.2, h4.2, h5.2⟩⟩
+          ⟨h0.2, h12.2.2.1, h12.2.2.2, h3.2, h5.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -1173,12 +1037,7 @@ public theorem verify : Expected.claim := by
           cases d4 with
           | zero =>
             have hEq : Captured.body_4 = body := Option.some.inj hFound
-            subst hEq; exact ⟨hFound, by decide, fun args hV _ => h4.1 args hV⟩
-          | succ d5 =>
-            cases d5 with
-            | zero =>
-              have hEq : Captured.body_5 = body := Option.some.inj hFound
-              subst hEq; exact ⟨hFound, by decide, fun args hV _ => h5.1 args hV⟩
-            | succ _ => cases hFound
+            subst hEq; exact ⟨hFound, by decide, fun args hV _ => h5.1 args hV⟩
+          | succ _ => cases hFound
 
 end Proof

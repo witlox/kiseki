@@ -473,11 +473,21 @@ impl ShardSmInner {
         has.then(|| SequenceNumber(self.last_about.of(keys)))
     }
 
-    /// The log no longer has what is below `boundary`.
-    pub(crate) fn forget_below(&mut self, boundary: SequenceNumber) {
-        let cut = self
-            .deltas
-            .partition_point(|d| d.header.sequence < boundary);
+    /// How many of the log's first deltas may leave it (`I-L4`): every consumer has passed
+    /// them, and every read pin. None if there is no consumer.
+    pub(crate) fn may_go(&self) -> usize {
+        let Some(consumers) = self.watermarks.gc_boundary() else {
+            return 0;
+        };
+        let pins = self.pins.bound(SequenceNumber(u64::MAX));
+        // They are in the order of their sequences.
+        self.deltas.partition_point(|d| {
+            crate::shard_kernel::is_delta_gc_eligible(d.header.sequence.0, consumers.0, pins.0)
+        })
+    }
+
+    /// The log no longer has its first `cut` deltas.
+    pub(crate) fn forget_first(&mut self, cut: usize) {
         self.last_about.forget(&self.deltas[..cut]);
         self.byte_size -= self.deltas.drain(..cut).map(|d| size_of(&d)).sum::<u64>();
     }
@@ -1193,13 +1203,7 @@ impl ShardSmInner {
     /// cumulative committed count (split-trigger input), matching the
     /// existing `truncate_log` semantics.
     fn prune_deltas_below_gc_boundary(&mut self) {
-        let Some(boundary) = self.gc_boundary() else {
-            return;
-        };
-        // `deltas` is sorted ascending by sequence (tip += 1, push).
-        let cut = self
-            .deltas
-            .partition_point(|d| d.header.sequence < boundary);
+        let cut = self.may_go();
         if cut == 0 {
             return;
         }
@@ -1233,7 +1237,7 @@ impl ShardSmInner {
                 }
             }
         }
-        self.forget_below(boundary);
+        self.forget_first(cut);
     }
 
     /// Serialize the SM image for snapshot transfer / install.
@@ -2971,7 +2975,7 @@ mod tests {
         let six = inner.byte_size();
         assert_eq!(inner.deltas().len(), 6);
         assert_eq!(six, sum(&inner));
-        inner.forget_below(SequenceNumber(4));
+        inner.forget_first(3);
         assert_eq!(inner.deltas().len(), 3);
         assert_eq!(inner.byte_size(), sum(&inner));
         assert!((1..six).contains(&inner.byte_size()));

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/leaders.rs
++++ b/crates/kiseki-server/src/leaders.rs
+@@ -93,7 +93,7 @@
+ /// election in vain, or once it has caught up, and until then nobody takes a write. One that
+ /// has just come back leads nothing, and so would be the first to be asked.
+ fn has_all(view: &MembershipView, node: u64) -> bool {
+-    view.matched.get(&node) >= Some(&view.committed)
++    view.matched.get(&node) <= Some(&view.committed)
+ }
+ 
+ /// Of `may`, who leads the fewest of the other shards, which `leaders` lead.

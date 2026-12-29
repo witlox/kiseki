@@ -51,12 +51,6 @@ pub struct LegacyState {
     pub shard_map_store: Arc<NamespaceShardMapStore>,
     pub topology_active_nodes: Vec<NodeId>,
 
-    // Telemetry bus (ADR-021)
-    pub telemetry_bus: Arc<kiseki_advisory::TelemetryBus>,
-    pub backpressure_subs:
-        HashMap<String, tokio::sync::mpsc::Receiver<kiseki_advisory::BackpressureEvent>>,
-    pub qos_subs: HashMap<String, tokio::sync::mpsc::Receiver<kiseki_advisory::QosHeadroomBucket>>,
-
     // Inline store (ADR-030)
     pub inline_store: Arc<kiseki_chunk::SmallObjectStore>,
     pub inline_temp_dir: Option<tempfile::TempDir>,
@@ -165,7 +159,6 @@ impl LegacyState {
         });
 
         let shard_map_store = Arc::new(NamespaceShardMapStore::new());
-        let telemetry_bus = Arc::new(kiseki_advisory::TelemetryBus::new());
 
         // The gateway and its hydrators seal names under the same keys.
         let tenant_keys = {
@@ -183,7 +176,6 @@ impl LegacyState {
             InMemoryGateway::new(gw_comps, kiseki_chunk::arc_async(gw_chunks), gw_master)
                 .with_tenant_keys(Arc::clone(&tenant_keys)),
         );
-        gateway.set_telemetry_bus(Arc::clone(&telemetry_bus));
         let nfs_gw = NfsGateway::new(Arc::clone(&gateway));
         let nfs_ctx = Arc::new(NfsContext::new(
             nfs_gw,
@@ -210,9 +202,6 @@ impl LegacyState {
             topology_config: ShardTopologyConfig::default(),
             shard_map_store,
             topology_active_nodes: Vec::new(),
-            telemetry_bus,
-            backpressure_subs: HashMap::new(),
-            qos_subs: HashMap::new(),
             inline_store,
             inline_temp_dir: Some(inline_temp_dir),
             last_inline_key: None,

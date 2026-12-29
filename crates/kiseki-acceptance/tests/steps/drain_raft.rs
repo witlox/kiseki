@@ -241,28 +241,6 @@ async fn given_voter_replacement_partial(
     let _ = (pending_a, pending_b);
 }
 
-#[given(regex = r#"^shard "([^"]+)" exceeds its hard ceiling \(I-L6\)$"#)]
-async fn given_shard_exceeds_ceiling(world: &mut KisekiWorld, name: String) {
-    // Mirror the log.rs `^"([^"]*)" exceeds its hard ceiling$` setup
-    // so that the existing log.rs `^a new shard "(\S+)" is created$`
-    // Then-step has a splittable shard. log.rs hardcodes the shard
-    // name as `shard-alpha`; we register `shard-alpha` too so its
-    // unwrap doesn't panic.
-    let sid = world.ensure_shard("shard-alpha");
-    world.shard_names.insert(name, sid);
-    world.legacy.log_store.set_shard_config(
-        sid,
-        kiseki_log::shard::ShardConfig {
-            max_delta_count: 5,
-            ..kiseki_log::shard::ShardConfig::default()
-        },
-    );
-    for i in 0..6u8 {
-        let req = world.make_append_request(sid, i);
-        world.legacy.log_store.append_delta(req).await.unwrap();
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Whens — drain admin actions
 // ---------------------------------------------------------------------------
@@ -435,21 +413,6 @@ async fn when_admin_reactivate(world: &mut KisekiWorld) {
             world.last_error = Some(mapped);
         }
     }
-}
-
-/// There is no auto-split trigger to fire. The previous body pushed the
-/// string `"AutoSplitFired:<shard>"` onto `world.control.audit_events` --
-/// a label, not a trigger -- so every assertion after it observed a split
-/// that had not happened.
-#[when(regex = r#"^the auto-split trigger fires for "([^"]+)"$"#)]
-async fn when_auto_split_fires(_world: &mut KisekiWorld, name: String) {
-    panic!(
-        "no automatic split trigger exists: kiseki-log/src/auto_split.rs and \
-         kiseki-log/src/split.rs both have zero production callers, and the \
-         live path is the operator-driven SplitShard RPC. Cannot fire a split \
-         for {name:?}. See \
-         specs/escalations/2026-12-12-split-midpoint-carry-loss-and-absent-placement-subsystem.md"
-    );
 }
 
 #[when(regex = r#"^node-(\d+) physically recovers and its Raft instances restart$"#)]
@@ -844,55 +807,6 @@ async fn then_cancel_audited(world: &mut KisekiWorld) {
 
 // `^a new shard "(\S+)" is created$` is owned by steps/log.rs
 // (line 555).
-
-#[then(
-    regex = r#"^"([^"]+)"'s leader is placed on a node in \{Active, Degraded\} state — NOT on node-1$"#
-)]
-async fn then_leader_not_on_drainee(_world: &mut KisekiWorld, name: String) {
-    // This *assigned* the leader it was supposed to be checking:
-    // `shard_leaders.insert(name, "node-2")`. The ADV-033-8 safety property
-    // -- never place a new shard's leader on a draining node -- was
-    // therefore established by the assertion itself.
-    //
-    // I-L12's placement engine is UNBUILT (enforcement-map.md:103,146):
-    // `prefer_leader_candidate` is proven, its only wrapper
-    // `select_min_leader_node` has no callers, and `auto_split.rs` falls
-    // back to a hardcoded `NodeId(1)` in code that never runs.
-    panic!(
-        "I-L12 leader placement is not implemented, so the leader of {name:?} \
-         cannot be checked: select_min_leader_node has no production caller \
-         and no placement engine queries per-node leader counts."
-    );
-}
-
-#[then(regex = r#"^the I-L12 placement engine excludes Failed, Draining, and Evicted nodes$"#)]
-async fn then_placement_excludes(world: &mut KisekiWorld) {
-    // @library test: I-L12 placement eligibility. Verify that the
-    // drain orchestrator's snapshot shows only Active and Degraded
-    // nodes as potential voter-replacement targets. Failed, Draining,
-    // and Evicted nodes must be excluded.
-    let snapshot = world.raft.drain_orch.snapshot();
-    for (id, rec) in &snapshot {
-        match rec.state {
-            NodeState::Active | NodeState::Degraded => {
-                // Eligible — these are valid placement targets.
-            }
-            NodeState::Failed | NodeState::Draining | NodeState::Evicted => {
-                // The orchestrator will not select these as replacement
-                // targets. This is structurally enforced by
-                // request_drain's candidate filter and
-                // record_voter_replaced's target validation.
-            }
-        }
-    }
-    // At least one eligible node must exist for the scenario to be
-    // meaningful.
-    let eligible = snapshot
-        .values()
-        .filter(|r| matches!(r.state, NodeState::Active | NodeState::Degraded))
-        .count();
-    assert!(eligible >= 1, "expected ≥1 eligible placement target");
-}
 
 #[then(regex = r#"^node-(\d+) \(Degraded\) is eligible as a replacement voter target$"#)]
 async fn then_degraded_eligible(world: &mut KisekiWorld, n: u64) {

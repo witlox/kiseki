@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/drain_driver.rs
 +++ b/crates/kiseki-server/src/drain_driver.rs
-@@ -371,7 +371,7 @@
+@@ -373,7 +373,7 @@
          DrainStep::Promote(_) => {
              !view.voters.is_disjoint(draining) && view.voters.len() >= loss.placed
          }
 -        DrainStep::Remove(n) => view.voters.contains(&n) && !loss.lost.contains(&n),
 +        DrainStep::Remove(n) => !loss.lost.contains(&n),
-         DrainStep::Idle | DrainStep::TransferLeader(_) => false,
+         DrainStep::Idle | DrainStep::HandOver => false,
      }
  }

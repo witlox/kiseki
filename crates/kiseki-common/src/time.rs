@@ -191,8 +191,23 @@ pub struct DeltaTimestamp {
     pub quality: ClockQuality,
 }
 
+/// Whether a write is refused because its time is more than `most_ms` ahead of the clock of
+/// who takes it, which says `now_ms`. What is behind is not refused for that.
+#[must_use]
+pub const fn is_too_far_ahead(time_ms: u64, now_ms: u64, most_ms: u64) -> bool {
+    crate::time_kernel::should_refuse_skew_writes(time_ms.saturating_sub(now_ms), most_ms, most_ms)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_time_too_far_ahead_is_refused() {
+        assert!(!super::is_too_far_ahead(1_020, 1_000, 20));
+        assert!(super::is_too_far_ahead(1_021, 1_000, 20));
+        assert!(!super::is_too_far_ahead(0, 1_000, 20), "it is behind");
+        assert!(super::is_too_far_ahead(u64::MAX, 1_000, 20));
+    }
+
     use super::*;
 
     #[test]

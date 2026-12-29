@@ -100,8 +100,8 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.witness_members_admit
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_V1_members
 #print axioms Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_K9
-#print axioms Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_C2
-#print axioms Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_C2b
+#print axioms Kiseki.Theorem.BridgeReclaimFenceKernel.bridge_I_C2
+#print axioms Kiseki.Theorem.BridgeReclaimFenceKernel.bridge_I_C2b_sweep
 #print axioms Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_T1
 #print axioms Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_K15
 #print axioms Kiseki.Theorem.BridgeClientCacheKernel.bridge_I_CC12

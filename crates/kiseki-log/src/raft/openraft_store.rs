@@ -33,6 +33,7 @@ use crate::raft_store::LogCommand;
 use crate::round::Voters;
 use crate::settled::Settled;
 use crate::shard::{ShardInfo, ShardState};
+use crate::split_merge_kernel::can_replay_unpruned_delta_log;
 use crate::splitting::{Child, Splits};
 use crate::traits::{AppendDeltaRequest, Placed, ReadDeltasRequest};
 use kiseki_common::locks::LockOrDie;
@@ -1133,9 +1134,10 @@ impl OpenRaftLogStore {
         // The floor waits for the time that a sequence names, and forgets none
         // before. Judged here and not when it is applied: nodes have their own
         // clocks. What the log knows already costs nothing more.
-        let ahead = crate::voter::wall_ms().saturating_add(crate::voter::MAX_AHEAD_MS);
         let (known, above) = (self.with_settled(|s| (s.covers(seq), s.len_above()))).await;
-        if !known && (seq.0.physical_ms > ahead || above >= crate::settled::ABOVE_MAX) {
+        let (now, most) = (crate::voter::wall_ms(), crate::voter::MAX_AHEAD_MS);
+        let ahead = kiseki_common::time::is_too_far_ahead(seq.0.physical_ms, now, most);
+        if !known && (ahead || above >= crate::settled::ABOVE_MAX) {
             tracing::error!(shard = %self.shard_id.0, above, "append refused: its clock is ahead, or the settled floor does not move");
             return Err(LogError::Unavailable);
         }
@@ -1780,7 +1782,7 @@ impl OpenRaftLogStore {
     /// then lift this refusal.
     pub async fn guard_replica_add(&self) -> Result<(), LogError> {
         let boundary = self.gc_boundary().await;
-        if boundary.0 > 1 {
+        if !can_replay_unpruned_delta_log(boundary.0) {
             tracing::error!(
                 shard_id = %self.shard_id.0,
                 gc_boundary = boundary.0,
@@ -1875,10 +1877,11 @@ impl OpenRaftLogStore {
     pub async fn truncate_log(&self) -> Result<SequenceNumber, LogError> {
         let mut inner = self.state().await;
         let gc_boundary = inner.gc_boundary().unwrap_or(SequenceNumber(0));
+        let cut = inner.may_go();
         // Delete inline store entries for GC'd inline deltas (I-SF6).
         if let Some(ref store) = inner.inline_store {
-            for d in inner.deltas() {
-                if d.header.sequence < gc_boundary && d.header.has_inline_data {
+            for d in &inner.deltas()[..cut] {
+                if d.header.has_inline_data {
                     let _ = store.delete(&derive_inline_key(
                         d.header.shard_id,
                         &d.header.hashed_key,
@@ -1887,7 +1890,7 @@ impl OpenRaftLogStore {
                 }
             }
         }
-        inner.forget_below(gc_boundary);
+        inner.forget_first(cut);
         Ok(gc_boundary)
     }
 
@@ -2015,6 +2018,51 @@ mod adr044_tests {
             payload: vec![1],
             has_inline_data: false,
         }
+    }
+
+    /// `I-L2`: who is told to lead without a vote does not stand, whoever tells it. The one
+    /// that is told is a learner here; a voter whose disk is not that of its membership is
+    /// refused by the same question.
+    #[tokio::test]
+    async fn a_member_without_a_vote_does_not_stand_when_told_to_lead() {
+        use openraft::network::v2::RaftNetworkV2 as _;
+        use openraft::RaftNetworkFactory;
+
+        let (shard, tenant) = (dummy_shard(), OrgId(uuid::Uuid::from_u128(1)));
+        let ports = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let addrs = ports.map(|l| l.local_addr().unwrap().to_string());
+        let peers: BTreeMap<u64, String> = (1..).zip(addrs).collect();
+        let up = [1, 2].map(|id| {
+            let store = crate::RaftShardStore::new(id, peers.clone(), None);
+            store.set_shard_voters(shard, [1].into());
+            let config = crate::shard::ShardConfig::default();
+            let addr = Some(peers[&id].as_str());
+            store.create_shard(shard, tenant, NodeId(id), config, addr);
+            store
+        });
+        up[0].initialize_shard_async(shard).await.unwrap();
+        let [leader, learner] = [0, 1].map(|n: usize| up[n].get_shard(shard).unwrap());
+        let elected = leader.raft.wait(SOON);
+        elected.current_leader(1, "elected").await.unwrap();
+        let joins = KisekiNode::new(&peers[&2]);
+        leader.raft.add_learner(2, joins, true).await.unwrap();
+
+        let before = leader.raft.metrics().borrow_watched().clone();
+        let me = before.membership_config.membership().get_node(&2).unwrap();
+        let mut network = kiseki_raft::TcpNetworkFactory::<C>::new(shard);
+        let mut network = RaftNetworkFactory::<C>::new_client(&mut network, 2, me).await;
+        let last = learner.raft.metrics().borrow_watched().last_applied;
+        let told = openraft::raft::TransferLeaderRequest::<C>::new(before.vote, 2, last);
+        let option = openraft::network::RPCOption::new(std::time::Duration::from_secs(5));
+        network.transfer_leader(told, option).await.unwrap();
+        let stands = learner.raft.wait(Some(std::time::Duration::from_secs(1)));
+        let stands = stands.metrics(|m| m.current_term > before.current_term, "it stands");
+        assert!(stands.await.is_err(), "a term of its own");
+        // openraft panics if it lets one stand that the members do not know as a voter.
+        let goes_on = learner.raft.with_raft_state(|_| ()).await;
+        assert!(goes_on.is_ok(), "{goes_on:?}");
+        // Their runtimes must not end in async code.
+        up.into_iter().for_each(std::mem::forget);
     }
 
     /// The only node that is up of a shard, which it leads. The other voter

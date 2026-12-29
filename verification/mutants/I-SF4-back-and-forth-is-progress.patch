@@ -1,7 +1,7 @@
 --- a/crates/kiseki-server/src/drain_driver.rs
 +++ b/crates/kiseki-server/src/drain_driver.rs
-@@ -820,9 +820,7 @@
-     let now = std::time::Instant::now();
+@@ -844,9 +844,7 @@
+     let now = Instant::now();
      let (since, least) = stands.entry(node).or_insert((now, None));
      let goes_on = left.is_some_and(|left| least.is_none_or(|least| left < least));
 -    if goes_on {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/advisory_policy_kernel.rs
++++ b/crates/kiseki-common/src/advisory_policy_kernel.rs
+@@ -102,7 +102,7 @@
+ /// `I-WA10`: Workflow capability handle TTL expiry predicate (`ttl > 0 && elapsed > ttl`).
+ #[must_use]
+ pub const fn workflow_ttl_is_expired(ttl_secs: u64, elapsed_secs: u64) -> bool {
+-    ttl_secs > 0 && elapsed_secs > ttl_secs
++    ttl_secs <= elapsed_secs
+ }
+ 
+ /// `I-WA1`, `I-WA14`, `I-WA18`: Capability containment check ensuring hints

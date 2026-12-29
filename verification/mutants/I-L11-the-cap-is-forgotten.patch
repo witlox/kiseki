@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -72,7 +72,6 @@
+ /// No more than the cap are asked for, however many nodes there are (ADR-033 §3).
+ fn leaves_enough(config: &ShardTopologyConfig, shards: u32, nodes: u32) -> bool {
+     can_merge_post_ratio_milli(shards, nodes, config.ratio_floor_milli())
+-        || shards > config.shard_cap
+ }
+ 
+ impl StateMachineInner {

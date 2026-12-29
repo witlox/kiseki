@@ -33,7 +33,7 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
   # --- Audit GC safety valve (ADR-009 revised, I-A5) ---
 
   # @unit scenarios moved to crate-level unit tests:
-  # "Audit export stalls — safety valve" → kiseki-audit/src/event.rs::audit_gc_safety_valve_triggers
+  # (No GC waits for an export, so there is no valve: I-A5 as amended 2026-12-29.)
   # "Audit backpressure mode" → kiseki-audit/src/event.rs::audit_backpressure_tenant_scoped (its throttle half; the rule is proven by `inplace_audit_policy_kernel`)
   # "Audit backpressure does not affect other tenants" → kiseki-audit/src/event.rs::audit_backpressure_tenant_scoped
 
@@ -138,7 +138,6 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
   # @unit scenarios moved to crate-level unit tests:
   # "Advisory subsystem health" → kiseki-audit/src/event.rs::advisory_health_metrics_shape
   # "Advisory audit batching": see "How many hints of a workflow were taken is in its tenant's records" in workflow-advisory.feature
-  # "Advisory audit growth triggers safety valve" → kiseki-audit/src/event.rs::audit_gc_safety_valve_triggers (same check; the rule is proven by `inplace_audit_policy_kernel`)
 
   @library
   Scenario: Advisory subsystem isolation verified operationally

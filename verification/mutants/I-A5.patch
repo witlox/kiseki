@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -272,7 +272,7 @@
+         }
+         let room = state.held + places <= self.room
+             && !state.full.iter().any(|full| full.is_for(&request.tenant));
+-        if backpressure_should_throttle(need == Need::First, !room) {
++        if backpressure_should_throttle(need != Need::First, !room) {
+             return Err(Refused::NoRoom);
+         }
+         if room {

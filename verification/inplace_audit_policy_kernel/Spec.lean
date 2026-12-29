@@ -1,14 +1,11 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-audit/src/audit_policy_kernel.rs` (6/6 bodies, `I-A1..I-A5`,
+  for `crates/kiseki-audit/src/audit_policy_kernel.rs` (4/4 bodies, `I-A1..I-A5`,
   `ADR-009`, `ADR-015`):
   1. `next_audit_sequence` (`I-A1`): strictly monotonic per-shard sequence `tip + 1`.
   2. `include_in_tenant_export` (`I-A2`): tenant-scoped export filter with zero cross-tenant leak.
   3. `visible_in_cluster_admin_view` (`I-A3`): cluster admin sees system-only events (`¬hasTenant`).
-  4. `audit_consumer_allows_delta_gc` (`I-A4`): delta GC blocked until audit captured `≥ delta_seq`
-     or `I-A5` safety valve triggers.
-  5. `safety_valve_proceeds_with_gap` (`I-A5`): `threshold_hours < stall_hours`.
-  6. `backpressure_should_throttle` (`I-A5`): tenant-scoped write throttling
+  4. `backpressure_should_throttle` (`I-A5`): tenant-scoped write throttling
      (`backpressure_enabled ∧ export_falling_behind`).
 -/
 module
@@ -27,8 +24,6 @@ def u64Max : Nat := 18446744073709551615
 def idNextSeq : String := "rust-path-v1::next_audit_sequence"
 def idTenantExport : String := "rust-path-v1::include_in_tenant_export"
 def idAdminView : String := "rust-path-v1::visible_in_cluster_admin_view"
-def idAuditGc : String := "rust-path-v1::audit_consumer_allows_delta_gc"
-def idSafetyValve : String := "rust-path-v1::safety_valve_proceeds_with_gap"
 def idBackpressure : String := "rust-path-v1::backpressure_should_throttle"
 
 def SatisfiesIA1NextSeq (tip next : Nat) : Prop :=
@@ -42,13 +37,6 @@ def SatisfiesIA2Export
 
 def SatisfiesIA3AdminView (hasTenant vis : Bool) : Prop :=
   vis = true ↔ hasTenant = false
-
-def SatisfiesIA4AuditGc (deltaSeq auditSeq : Nat) (valve ok : Bool) : Prop :=
-  (valve = false → (ok = true ↔ deltaSeq ≤ auditSeq)) ∧
-  (ok = true ↔ (deltaSeq ≤ auditSeq ∨ valve = true))
-
-def SatisfiesIA5SafetyValve (stall thresh : Nat) (proceed : Bool) : Prop :=
-  proceed = true ↔ thresh < stall
 
 def SatisfiesIA5Backpressure (enabled behind throttle : Bool) : Prop :=
   (enabled = false → throttle = false) ∧
@@ -69,15 +57,11 @@ theorem audit_policy_kernel_nonvacuous :
     SatisfiesIA2Export true 0 7 0 8 false ∧
     SatisfiesIA3AdminView false true ∧
     SatisfiesIA3AdminView true false ∧
-    SatisfiesIA4AuditGc 10 9 false false ∧
-    SatisfiesIA4AuditGc 10 10 false true ∧
-    SatisfiesIA5SafetyValve 25 24 true ∧
-    SatisfiesIA5SafetyValve 24 24 false ∧
     SatisfiesIA5Backpressure true true true ∧
     SatisfiesIA5Backpressure false true false := by
   dsimp only [SatisfiesIA1NextSeq, SatisfiesIA2Export, SatisfiesIA3AdminView,
-    SatisfiesIA4AuditGc, SatisfiesIA5SafetyValve, SatisfiesIA5Backpressure, u64Max]
-  refine ⟨by decide, by decide, by decide, by decide, by decide,
+    SatisfiesIA5Backpressure, u64Max]
+  refine ⟨by decide,
           by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 noncomputable def NextSeqContract (p : Program) : Prop :=
@@ -132,40 +116,6 @@ noncomputable def AdminViewContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool vis, ⟨[]⟩⟩)
       | _ => False
 
-noncomputable def AuditGcContract (p : Program) : Prop :=
-  ∃ (defId : DefId) (body : Body),
-    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
-    body.identity = idAuditGc ∧
-    ∀ (args : List Val),
-      ValidEntryArgs body args →
-      match args with
-      | [.scalar sDelta, .scalar sAudit, .bool valve] =>
-        let q : Query := { args := args }
-        let ep := entryProgForBody p defId
-        WellFormed ep q ∧ (¬ Diverges ep q) ∧
-        ∃ ok : Bool,
-          SatisfiesIA4AuditGc sDelta.bits.toNat sAudit.bits.toNat valve ok ∧
-          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
-          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
-      | _ => False
-
-noncomputable def SafetyValveContract (p : Program) : Prop :=
-  ∃ (defId : DefId) (body : Body),
-    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
-    body.identity = idSafetyValve ∧
-    ∀ (args : List Val),
-      ValidEntryArgs body args →
-      match args with
-      | [.scalar sStall, .scalar sThresh] =>
-        let q : Query := { args := args }
-        let ep := entryProgForBody p defId
-        WellFormed ep q ∧ (¬ Diverges ep q) ∧
-        ∃ proceed : Bool,
-          SatisfiesIA5SafetyValve sStall.bits.toNat sThresh.bits.toNat proceed ∧
-          Behavior ep q (.returned ⟨.bool proceed, ⟨[]⟩⟩) ∧
-          SatisfiesPost ep q (fun out => out = .returned ⟨.bool proceed, ⟨[]⟩⟩)
-      | _ => False
-
 noncomputable def BackpressureContract (p : Program) : Prop :=
   ∃ (defId : DefId) (body : Body),
     Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
@@ -187,8 +137,6 @@ noncomputable def property (p : Program) : Prop :=
   NextSeqContract p ∧
   TenantExportContract p ∧
   AdminViewContract p ∧
-  AuditGcContract p ∧
-  SafetyValveContract p ∧
   BackpressureContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩

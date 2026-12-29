@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/leaders.rs
++++ b/crates/kiseki-server/src/leaders.rs
+@@ -96,7 +96,7 @@
+ ) -> Option<u64> {
+     let mut leads: BTreeMap<u64, u32> = BTreeMap::new();
+     for leader in leaders {
+-        *leads.entry(leader).or_default() += 1;
++        let _ = leads.entry(leader).or_default();
+     }
+     let may = may.filter(|n| takes_leadership(draining.contains(n)));
+     let candidates: Vec<(NodeId, u32)> = may

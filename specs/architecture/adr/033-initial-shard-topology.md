@@ -97,6 +97,15 @@ are eligible because they are still serving traffic. `Failed`,
 `Draining`, and `Evicted` nodes are excluded. `Degraded` nodes are
 also eligible as drain replacement targets (ADV-035-10).
 
+**Amended 2026-12-29 (spec precedence).** `I-N1` gives a `Degraded` node no new shard, so it is given none to lead either; the
+verified `node_accepts_new_leadership` says the same. It stays eligible as a replacement voter. Nothing records a node as `Degraded` yet.
+
+**Built 2026-12-29** for a split and a drain (`kiseki-server/src/leaders.rs`). The leader of the shard that is split starts the new shard's
+group, as §3a has it, because it is known to be up. Once the map has the new shard, it hands it to the voter that leads the fewest shards of the
+namespace. One attempt: what does not work out stays as it is. A new namespace gets its leaders in turn from the list
+of nodes (`I-L10`), and a bucket that is made by its first use has one shard, on the leader of the control plane. A merge makes no shard, and the upper
+one keeps its leader.
+
 ### 3. Ratio-floor auto-split trigger (I-L11)
 
 A background evaluator in `kiseki-control` monitors the shards-per-node

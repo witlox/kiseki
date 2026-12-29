@@ -1769,6 +1769,18 @@ impl RaftShardStore {
         self.get_shard(shard_id).ok().map(|s| s.membership_view())
     }
 
+    /// The other members of `shard_id` that have answered this node, its leader, within the
+    /// last `within`.
+    #[must_use]
+    pub fn members_that_answer(&self, shard_id: ShardId, within: Duration) -> BTreeSet<u64> {
+        let Ok(shard) = self.get_shard(shard_id) else {
+            return BTreeSet::new();
+        };
+        let answered = shard.acknowledged_at().into_iter();
+        let lately = answered.filter(|(_, at)| at.elapsed() < within);
+        lately.map(|(node, _)| node).collect()
+    }
+
     /// How many copies an acknowledged write of `shard_id` has: `None` as long
     /// as that is not known here, 0 for a shard that takes no intents. With
     /// fewer voters than this the shard takes no writes.
@@ -4829,7 +4841,7 @@ async fn redistribute_upper_half(
     // (latest delta per hashed_key) instead of raw history, then
     // lift this refusal.
     let boundary = source.gc_boundary().await;
-    if boundary.0 > 1 {
+    if !crate::split_merge_kernel::can_replay_unpruned_delta_log(boundary.0) {
         return Err(LogError::DeltaLogPruned {
             shard_id: source_id,
             gc_boundary: boundary.0,

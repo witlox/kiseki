@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use kiseki_common::advisory::{PhaseId, Priority, WorkflowRef, WorkloadProfile};
+use kiseki_common::advisory_policy_kernel::{uniform_scope_error_code, workflow_ttl_is_expired};
 use kiseki_common::ids::OrgId;
 use tokio::time::Instant;
 
@@ -15,8 +17,10 @@ use crate::error::AdvisoryError;
 pub struct Life {
     /// The tenant that declared it. Without TLS there are none, and it is everybody's.
     pub owner: Option<OrgId>,
-    /// `None`: until somebody ends it.
-    pub ends: Option<Instant>,
+    /// When it was declared.
+    pub since: Option<Instant>,
+    /// For how long it lives from then on. 0: until somebody ends it.
+    pub ttl: Duration,
 }
 
 impl Life {
@@ -26,10 +30,21 @@ impl Life {
         self.owner.is_none_or(|owner| caller == Some(owner)) && !self.is_over(now)
     }
 
+    /// Whether `caller` may hear of this workflow, if it is one at all. That it is not the caller's is
+    /// answered as if there were none (I-WA6).
+    fn is_theirs(life: Option<&Self>, caller: Option<OrgId>, now: Instant) -> bool {
+        let owns = life.is_some_and(|life| life.is_of(caller, now));
+        uniform_scope_error_code(life.is_some(), owns) == 0
+    }
+
     /// Whether its time is over.
     #[must_use]
     pub fn is_over(&self, now: Instant) -> bool {
-        self.ends.is_some_and(|ends| now >= ends)
+        let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        self.since.is_some_and(|since| {
+            // Any unit does, if it is the same.
+            workflow_ttl_is_expired(ms(self.ttl), ms(now.duration_since(since)))
+        })
     }
 }
 
@@ -49,8 +64,6 @@ pub struct WorkflowEntry {
     pub phase_history: Vec<PhaseId>,
     /// Max phases to retain in history.
     max_history: usize,
-    /// TTL in seconds (0 = no TTL).
-    pub ttl_seconds: u64,
     /// Whether this workflow has been ended.
     pub ended: bool,
     /// End reason (if ended).
@@ -81,7 +94,6 @@ impl WorkflowEntry {
             current_phase: initial_phase,
             phase_history: vec![initial_phase],
             max_history,
-            ttl_seconds: 0,
             ended: false,
             end_reason: None,
             evicted_phase_count: 0,
@@ -89,13 +101,6 @@ impl WorkflowEntry {
             life: Life::default(),
             held: false,
         }
-    }
-
-    /// Create with TTL.
-    #[must_use]
-    pub fn with_ttl(mut self, ttl_seconds: u64) -> Self {
-        self.ttl_seconds = ttl_seconds;
-        self
     }
 
     /// Create with snapshotted priority.
@@ -109,15 +114,6 @@ impl WorkflowEntry {
     pub fn end(&mut self, reason: &str) {
         self.ended = true;
         self.end_reason = Some(reason.to_owned());
-    }
-
-    /// Check TTL expiry. Returns true if expired.
-    #[must_use]
-    pub fn is_ttl_expired(&self, elapsed_seconds: u64) -> bool {
-        kiseki_common::advisory_policy_kernel::workflow_ttl_is_expired(
-            self.ttl_seconds,
-            elapsed_seconds,
-        )
     }
 
     /// Advance to a new phase. Must be strictly greater than current (I-WA13).
@@ -154,7 +150,7 @@ impl Known {
     #[must_use]
     pub fn is_of(&self, caller: Option<OrgId>, workflow_ref: &WorkflowRef) -> bool {
         let life = self.0.load().get(workflow_ref).copied();
-        life.is_some_and(|life| life.is_of(caller, Instant::now()))
+        Life::is_theirs(life.as_ref(), caller, Instant::now())
     }
 }
 
@@ -194,8 +190,9 @@ impl WorkflowTable {
         workflow_ref: &WorkflowRef,
         now: Instant,
     ) -> Option<&mut WorkflowEntry> {
-        let entry = self.entries.get_mut(workflow_ref)?;
-        entry.life.is_of(caller, now).then_some(entry)
+        let entry = self.entries.get_mut(workflow_ref);
+        let is_theirs = Life::is_theirs(entry.as_ref().map(|e| &e.life), caller, now);
+        entry.filter(|_| is_theirs)
     }
 
     /// Those whose time is over, and marks them: whoever asked records their end.
@@ -279,6 +276,22 @@ mod tests {
 
     fn test_ref() -> WorkflowRef {
         WorkflowRef([0x01; 16])
+    }
+
+    /// It is over when more than its time has passed, and one without a time never is.
+    #[test]
+    fn a_workflow_lives_as_long_as_was_asked() {
+        let since = Instant::now();
+        let of = |ttl| Life {
+            owner: None,
+            since: Some(since),
+            ttl: Duration::from_millis(ttl),
+        };
+        let after = |ms| since + Duration::from_millis(ms);
+        assert!(!of(1500).is_over(after(1500)));
+        assert!(of(1500).is_over(after(1501)));
+        assert!(!of(0).is_over(after(u64::from(u32::MAX))));
+        assert!(!Life::default().is_over(since));
     }
 
     #[test]

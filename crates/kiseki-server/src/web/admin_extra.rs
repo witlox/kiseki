@@ -640,7 +640,7 @@ async fn api_create_sharded_namespace(
         .collect();
     // #342 (I-N1/I-N2): a draining node takes no new shard placements.
     let draining = cluster_control.draining_nodes().await;
-    active_nodes.retain(|n| !draining.contains(n));
+    active_nodes.retain(|n| crate::leaders::takes_leadership(draining.contains(n)));
     if active_nodes.is_empty() {
         active_nodes.push(NodeId(state.node_info.node_id));
     }

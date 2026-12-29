@@ -15,25 +15,16 @@ pub const fn shard_code_accepts_writes(state_code: u8) -> bool {
     state_code == 0 || state_code == 3 || state_code == 4
 }
 
-/// Whether a shard encoded as [`crate::shard::ShardState::as_u8`] (`0..=6`)
-/// is busy with an active split or merge (`F-O6`).
+/// `I-L4`: Whether the delta with `delta_seq` may leave the log: every consumer has passed it
+/// (`consumers` is the lowest watermark), and every read pin (`pins` is the lowest position of
+/// one that still holds, `u64::MAX` if there is none).
 #[must_use]
-pub const fn shard_code_is_busy(state_code: u8) -> bool {
-    state_code == 3 || state_code == 4
-}
-
-/// Multi-consumer + audit log delta GC eligibility (`I-L4` & `I-A4`):
-/// returns `true` iff `delta_seq` is strictly below every view watermark and
-/// the audit watermark.
-#[must_use]
-pub const fn is_delta_gc_eligible(delta_seq: u64, wm_nfs: u64, wm_s3: u64, wm_audit: u64) -> bool {
-    let min_views = if wm_nfs <= wm_s3 { wm_nfs } else { wm_s3 };
-    let gc_boundary = if min_views <= wm_audit {
-        min_views
+pub const fn is_delta_gc_eligible(delta_seq: u64, consumers: u64, pins: u64) -> bool {
+    if consumers <= delta_seq {
+        false
     } else {
-        wm_audit
-    };
-    delta_seq < gc_boundary
+        delta_seq < pins
+    }
 }
 
 /// Whether a consumer at `consumer_pos` is stalled strictly more than

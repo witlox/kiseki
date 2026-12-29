@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1557,7 +1557,7 @@
+                     // P3a (GH #223): this split replays the log from sequence 1,
+                     // and a pruned one would silently lose keys.
+                     // If it does not say how far it is pruned, nobody knows that it is not.
+-                    let boundary = log.gc_boundary(shard).await.map_err(source)?.0;
++                    let boundary = log.gc_boundary(shard).await.map_or(0, |b| b.0);
+                     if !kiseki_log::split_merge_kernel::can_replay_unpruned_delta_log(boundary) {
+                         return Err(Status::failed_precondition(
+                             kiseki_log::error::LogError::DeltaLogPruned {

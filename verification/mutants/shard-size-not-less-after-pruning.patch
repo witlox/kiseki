@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -467,7 +467,7 @@
-             .deltas
-             .partition_point(|d| d.header.sequence < boundary);
+@@ -489,7 +489,7 @@
+     /// The log no longer has its first `cut` deltas.
+     pub(crate) fn forget_first(&mut self, cut: usize) {
          self.last_about.forget(&self.deltas[..cut]);
 -        self.byte_size -= self.deltas.drain(..cut).map(|d| size_of(&d)).sum::<u64>();
 +        self.deltas.drain(..cut);

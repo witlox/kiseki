@@ -345,29 +345,28 @@ impl BitmapAllocator {
     }
 
     fn coalesce(&mut self, block_offset: u64) {
-        // Try merge with previous extent.
-        if let Some((&prev_offset, &prev_len)) = self.free_list.range(..block_offset).next_back() {
-            if prev_offset + prev_len == block_offset {
-                let cur_len = self.free_list.remove(&block_offset).unwrap_or(0);
-                let merged_len = prev_len + cur_len;
-                self.free_list.insert(prev_offset, merged_len);
-                // Recurse to check if merged extent coalesces with next.
-                self.coalesce_next(prev_offset);
-                return;
-            }
-        }
-        self.coalesce_next(block_offset);
+        let before = self.free_list.range(..block_offset).next_back();
+        let before = before.map(|(&offset, _)| offset);
+        let first = match before {
+            Some(before) if self.join_next(before) => before,
+            _ => block_offset,
+        };
+        self.join_next(first);
     }
 
-    fn coalesce_next(&mut self, block_offset: u64) {
-        let Some(&cur_len) = self.free_list.get(&block_offset) else {
-            return;
+    /// Makes one run of the free run at `first` and the next one, if they touch.
+    fn join_next(&mut self, first: u64) -> bool {
+        let mut runs = self.free_list.range(first..);
+        let (Some(a), Some(b)) = (runs.next(), runs.next()) else {
+            return false;
         };
-        let next_offset = block_offset + cur_len;
-        if let Some(&next_len) = self.free_list.get(&next_offset) {
-            self.free_list.remove(&next_offset);
-            self.free_list.insert(block_offset, cur_len + next_len);
-        }
+        let (a, b) = (Extent::new(*a.0, *a.1), Extent::new(*b.0, *b.1));
+        let Some(both) = a.merge(&b) else {
+            return false;
+        };
+        self.free_list.remove(&b.offset);
+        self.free_list.insert(both.offset, both.length);
+        true
     }
 }
 
@@ -431,6 +430,19 @@ mod tests {
         alloc.free(&c).unwrap();
         assert_eq!(alloc.free_blocks(), 100);
         assert_eq!(alloc.free_list.len(), 1); // Single contiguous free extent.
+    }
+
+    /// What is still in use between two free runs keeps them apart.
+    #[test]
+    fn free_runs_that_do_not_touch_stay_apart() {
+        let mut alloc = BitmapAllocator::new(3, 4096);
+        let [a, b, c] = [(); 3].map(|()| alloc.alloc(4096).unwrap());
+        alloc.free(&a).unwrap();
+        alloc.free(&c).unwrap();
+        assert_eq!(alloc.free_list, BTreeMap::from([(0, 1), (2, 1)]));
+        assert!(alloc.alloc(2 * 4096).is_err(), "it would take {b:?} too");
+        alloc.free(&b).unwrap();
+        assert_eq!(alloc.free_list, BTreeMap::from([(0, 3)]));
     }
 
     #[test]

@@ -1556,8 +1556,9 @@ impl StorageAdminService for StorageAdminGrpc {
 
                     // P3a (GH #223): this split replays the log from sequence 1,
                     // and a pruned one would silently lose keys.
-                    let boundary = log.gc_boundary(shard).await.map_or(0, |b| b.0);
-                    if boundary > 1 {
+                    // If it does not say how far it is pruned, nobody knows that it is not.
+                    let boundary = log.gc_boundary(shard).await.map_err(source)?.0;
+                    if !kiseki_log::split_merge_kernel::can_replay_unpruned_delta_log(boundary) {
                         return Err(Status::failed_precondition(
                             kiseki_log::error::LogError::DeltaLogPruned {
                                 shard_id: shard,
@@ -5607,7 +5608,8 @@ mod tests {
     /// so BEFORE any topology mutation.
     struct PrunedBoundaryLog {
         inner: Arc<dyn LogOps + Send + Sync>,
-        boundary: u64,
+        /// `None`: it does not say.
+        boundary: Option<u64>,
     }
 
     #[async_trait::async_trait]
@@ -5650,7 +5652,8 @@ mod tests {
             &self,
             _shard_id: ShardId,
         ) -> Result<kiseki_common::ids::SequenceNumber, kiseki_log::error::LogError> {
-            Ok(kiseki_common::ids::SequenceNumber(self.boundary))
+            let boundary = self.boundary.map(kiseki_common::ids::SequenceNumber);
+            boundary.ok_or(kiseki_log::error::LogError::Unavailable)
         }
         async fn set_maintenance(
             &self,
@@ -5737,10 +5740,22 @@ mod tests {
             kiseki_common::ids::NodeId(0),
             ShardConfig::default(),
         );
+        let over = |boundary| {
+            let inner = Arc::clone(&inner);
+            let log: Arc<dyn LogOps + Send + Sync> =
+                Arc::new(PrunedBoundaryLog { inner, boundary });
+            StorageAdminGrpc::for_tests().with_log_store(log)
+        };
+        // A log that does not say how far it is pruned is not split either.
+        let silent = over(None);
+        let unknown = silent.split_shard(Request::new(pb::SplitShardRequest {
+            shard_id: shard.0.to_string(),
+            pivot_key: String::new(),
+        }));
+        unknown.await.expect_err("it may be pruned");
         // Boundary 8 echoes the 2026-06-10 Tier-2 run's observed
         // bootstrap-shard boundary; any value > 1 trips the gate.
-        let log: Arc<dyn LogOps + Send + Sync> = Arc::new(PrunedBoundaryLog { inner, boundary: 8 });
-        let grpc = StorageAdminGrpc::for_tests().with_log_store(log);
+        let grpc = over(Some(8));
         let err = grpc
             .split_shard(Request::new(pb::SplitShardRequest {
                 shard_id: shard.0.to_string(),

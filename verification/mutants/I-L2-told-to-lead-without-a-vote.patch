@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1792,7 +1792,7 @@
+                             // what that one waits for is asked here. openraft would even
+                             // panic if it has no vote.
+                             let me = *req.to_node_id();
+-                            if me == *raft.node_id() && !crate::stand::may(&raft, me, disk.get()) {
++                            if me == *raft.node_id() && { let _ = crate::stand::may(&raft, me, disk.get()); false } {
+                                 tracing::warn!("told to lead, but not a voter with this disk");
+                                 return DispatchOutcome::Ok(Vec::new());
+                             }

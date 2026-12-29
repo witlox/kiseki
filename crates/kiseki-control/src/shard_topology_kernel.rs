@@ -101,25 +101,6 @@ pub const fn prefer_leader_candidate(
     }
 }
 
-/// Check whether `key_prefix` falls inside a shard's key range
-/// `[range_start, range_end)` (or inclusive `[range_start, range_end]` on the
-/// final shard absorbing the key-space tail) (`I-L10`, `I-L15`).
-#[must_use]
-pub const fn key_in_shard_range_u64(
-    key_prefix: u64,
-    range_start: u64,
-    range_end: u64,
-    is_last_shard: bool,
-) -> bool {
-    if key_prefix < range_start {
-        false
-    } else if is_last_shard {
-        key_prefix <= range_end
-    } else {
-        key_prefix < range_end
-    }
-}
-
 /// Advance per-shard placement backoff exponentially (`2 * current_secs`)
 /// clamped to `[floor_secs, cap_secs]`, with `floor_secs` taking precedence if
 /// `cap_secs < floor_secs` (`I-SF4`: default `[7200s (2h), 86400s (24h)]`).

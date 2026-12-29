@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -260,7 +260,7 @@
+ impl Turns {
+     /// Whether the shard is to be given away now. If so it is not for some time.
+     fn gives(&mut self, now: Instant) -> bool {
+-        let under_way = |at: Instant| now.duration_since(at) < GIVE_AGAIN_AFTER;
++        let under_way = |at: Instant| now.duration_since(at) > GIVE_AGAIN_AFTER;
+         let gives = !self.gave.is_some_and(under_way);
+         if gives {
+             self.gave = Some(now);

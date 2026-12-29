@@ -37,12 +37,13 @@ use kiseki_audit::{audit_text, AuditText, Reported};
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cluster_control::forced::admin::Word;
 use crate::cluster_control::forced::ForcedRemoval;
 use crate::cluster_control::splits::PreparedSplit;
 use crate::drain_queue::DrainQueue;
+use crate::leaders::Leaders;
 use kiseki_common::ids::ShardId;
 use kiseki_control::node_drain_kernel::can_promote_caught_up_learner;
 use kiseki_log::raft::MembershipView;
@@ -67,8 +68,8 @@ pub(crate) enum DrainStep {
     /// Nothing to do (not the leader, no draining member, or waiting for a
     /// learner to catch up).
     Idle,
-    /// Hand leadership to this voter (`I-N2`).
-    TransferLeader(u64),
+    /// Hand the leadership to a voter that stays (`I-N2`). [`Leaders::heir`] says to which.
+    HandOver,
     /// Promote this caught-up learner to voter (`I-N3`).
     Promote(u64),
     /// Remove this draining member entirely.
@@ -159,10 +160,11 @@ pub(crate) fn plan(
         );
     }
     if draining.contains(&view.local) {
-        return healthy
-            .first()
-            .copied()
-            .map_or(DrainStep::Idle, DrainStep::TransferLeader);
+        return if healthy.is_empty() {
+            DrainStep::Idle
+        } else {
+            DrainStep::HandOver
+        };
     }
     // I-N3: the proven floor check decides removal.
     if kiseki_control::node_drain_kernel::voter_removal_keeps_floor(
@@ -247,9 +249,25 @@ struct Turns {
     /// Whoever failed last is last, and so nobody waits for one that never gets out.
     failed: Vec<u64>,
     forced: Option<(u64, tokio::task::JoinHandle<()>)>,
+    /// When this node last gave the shard away, or found nobody to give it to.
+    gave: Option<Instant>,
 }
 
+/// Until the one that was named has been elected, or an election without it, the shard is
+/// not given to another: the two would stand against each other.
+const GIVE_AGAIN_AFTER: Duration = Duration::from_secs(3);
+
 impl Turns {
+    /// Whether the shard is to be given away now. If so it is not for some time.
+    fn gives(&mut self, now: Instant) -> bool {
+        let under_way = |at: Instant| now.duration_since(at) < GIVE_AGAIN_AFTER;
+        let gives = !self.gave.is_some_and(under_way);
+        if gives {
+            self.gave = Some(now);
+        }
+        gives
+    }
+
     fn failed(&mut self, node: u64) {
         self.failed.retain(|n| *n != node);
         self.failed.push(node);
@@ -372,7 +390,7 @@ fn is_queued(
             !view.voters.is_disjoint(draining) && view.voters.len() >= loss.placed
         }
         DrainStep::Remove(n) => view.voters.contains(&n) && !loss.lost.contains(&n),
-        DrainStep::Idle | DrainStep::TransferLeader(_) => false,
+        DrainStep::Idle | DrainStep::HandOver => false,
     }
 }
 
@@ -400,7 +418,8 @@ pub(crate) fn spawn(
             turns.retain(|shard, _| shards.contains(shard));
             let keep = |shard| voters_to_keep(store.shard_min_acks(shard).unwrap_or(0));
             let views = views_in_line(&store, &draining, &requests);
-            let turn = queue.next(&views, &draining, keep, std::time::Instant::now());
+            let turn = queue.next(&views, &draining, keep, Instant::now());
+            let mut leaders = Leaders::new(control.as_deref());
             for shard in shards {
                 if turns.get(&shard).is_some_and(Turns::forcing) {
                     continue;
@@ -461,9 +480,14 @@ pub(crate) fn spawn(
                         continue;
                     }
                 }
+                if step == DrainStep::HandOver
+                    && !turns.entry(shard).or_default().gives(Instant::now())
+                {
+                    continue;
+                }
                 let res = match step {
                     DrainStep::Idle => continue,
-                    DrainStep::TransferLeader(to) => store.transfer_leader(shard, to).await,
+                    DrainStep::HandOver => leaders.hand_over(&store, shard, &draining).await,
                     DrainStep::Promote(n) => store.promote_learner(shard, n).await,
                     // I-V3 (adversary F2): a voter is sealed and its intents
                     // incorporated before it is removed.
@@ -810,14 +834,14 @@ fn drain_timeout() -> Duration {
 
 /// Since when each drain has made no progress, as the leader of the control plane saw it, and
 /// the least that was left until then, if that could be told yet.
-type StandsSince = HashMap<u64, (std::time::Instant, Option<usize>)>;
+type StandsSince = HashMap<u64, (Instant, Option<usize>)>;
 
 /// For how long nothing more has left `node`, on which `left` shards and chunks are. A drain
 /// that goes on is not given up, however much there is to move. While two admins are `asked`
 /// to force it out, the time does not run, and begins anew after that (ADR-047 R3-13).
 /// While it cannot be told how much is `left`, the time runs on.
 fn stands_for(stands: &mut StandsSince, node: u64, left: Option<usize>, asked: bool) -> Duration {
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     let (since, least) = stands.entry(node).or_insert((now, None));
     let goes_on = left.is_some_and(|left| least.is_none_or(|least| left < least));
     if goes_on {
@@ -1031,10 +1055,10 @@ pub(crate) fn spawn_self_eviction_watch(
 
 /// How long an evicted node has to stop. Its recorder closes at once, so no operation is
 /// carried out meanwhile that would have to be recorded.
-const EVICTED_STOP: std::time::Duration = std::time::Duration::from_secs(10);
+const EVICTED_STOP: Duration = Duration::from_secs(10);
 
 /// How often a node checks whether it has been evicted.
-const SELF_EVICTION_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+const SELF_EVICTION_TICK: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
 mod tests {
@@ -1092,7 +1116,7 @@ mod tests {
     #[test]
     fn a_drain_waits_for_two_admins() {
         let hour = Duration::from_secs(3600);
-        let long_ago = std::time::Instant::now().checked_sub(hour).unwrap();
+        let long_ago = Instant::now().checked_sub(hour).unwrap();
         let mut stands = StandsSince::from([(5, (long_ago, Some(7)))]);
         assert!(stands_for(&mut stands, 5, Some(7), false) >= hour);
         assert!(stands_for(&mut stands, 5, Some(7), true) < Duration::from_secs(60));
@@ -1105,7 +1129,7 @@ mod tests {
     #[test]
     fn a_drain_that_goes_on_is_not_given_up() {
         let hour = Duration::from_secs(3600);
-        let long_ago = std::time::Instant::now().checked_sub(hour).unwrap();
+        let long_ago = Instant::now().checked_sub(hour).unwrap();
         let mut stands = StandsSince::from([(5, (long_ago, Some(7)))]);
         assert!(stands_for(&mut stands, 5, Some(6), false) < Duration::from_secs(60));
         // What comes and goes again is no progress.
@@ -1136,7 +1160,7 @@ mod tests {
         assert!(!queued(DrainStep::Remove(3), &[3], &lost(&[3])));
         assert!(!queued(DrainStep::Remove(4), &[4], &lost(&[])));
         assert!(!queued(DrainStep::Promote(4), &[], &lost(&[])));
-        assert!(!queued(DrainStep::TransferLeader(2), &[1], &lost(&[])));
+        assert!(!queued(DrainStep::HandOver, &[1], &lost(&[])));
         // The one with the lost disk is out: until it is replaced, one more that fails ends
         // the majority.
         let of_three = Loss {
@@ -1147,6 +1171,18 @@ mod tests {
         let next = DrainStep::Promote(4);
         assert!(!is_queued(next, &two, &set(&[2]), &of_three));
         assert!(is_queued(next, &all, &set(&[2]), &of_three));
+    }
+
+    /// A hand-over takes a moment, and so does it to find somebody.
+    #[test]
+    fn a_shard_is_not_given_away_twice_at_once() {
+        let mut turns = Turns::default();
+        let now = Instant::now();
+        assert!(turns.gives(now));
+        assert!(!turns.gives(now + DRAIN_TICK));
+        assert!(!turns.gives(now + 5 * DRAIN_TICK));
+        assert!(turns.gives(now + GIVE_AGAIN_AFTER));
+        assert!(!turns.gives(now + GIVE_AGAIN_AFTER + DRAIN_TICK));
     }
 
     /// What cannot be read is not nothing.
@@ -1489,7 +1525,7 @@ mod tests {
         let v = view(2, &[1, 2, 3], &[4], &[(4, 10)]);
         assert_eq!(
             plan(&v, &set(&[2]), &Loss::default(), 3),
-            DrainStep::TransferLeader(1)
+            DrainStep::HandOver
         );
     }
 

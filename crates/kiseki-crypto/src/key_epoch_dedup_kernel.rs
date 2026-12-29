@@ -18,26 +18,6 @@ pub const CIRCUIT_OPEN: u8 = 1;
 /// `CircuitState::HalfOpen` code (`ADR-028`).
 pub const CIRCUIT_HALF_OPEN: u8 = 2;
 
-/// `I-K5`, `I-K6`: Key-epoch admissibility check within the active rotation window
-/// and above any crypto-shred fence.
-///
-/// An epoch is admissible iff:
-/// - `epoch > 0` (epoch 0 is uninitialized/sentinel),
-/// - `min_retained_epoch <= epoch <= current_epoch` (coexisting rotation window), and
-/// - `shredded_before_epoch <= epoch` (not fenced out by prior crypto-shred / cutover).
-#[must_use]
-pub const fn epoch_admissible_in_window(
-    epoch: u64,
-    current_epoch: u64,
-    min_retained_epoch: u64,
-    shredded_before_epoch: u64,
-) -> bool {
-    epoch > 0
-        && epoch <= current_epoch
-        && epoch >= min_retained_epoch
-        && epoch >= shredded_before_epoch
-}
-
 /// `I-K6`: Overflow-safe strictly monotonic epoch increment on key rotation.
 #[must_use]
 pub const fn next_rotated_epoch(current_max_epoch: u64) -> u64 {

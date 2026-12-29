@@ -190,6 +190,7 @@ use crate::ops::{
 };
 use judge::Wants;
 use kiseki_common::locks::LockOrDie;
+use kiseki_common::time::is_too_far_ahead;
 use seal::Sealed;
 
 mod asked;
@@ -516,10 +517,6 @@ pub struct InMemoryGateway {
             Option<NamespaceId>,
         )>,
     >,
-    /// Optional telemetry bus (ADR-021). When attached, the gateway emits
-    /// per-workload backpressure events on saturation and QoS-headroom
-    /// updates as quota is consumed (I-WA5: per-caller scoping).
-    telemetry_bus: std::sync::RwLock<Option<Arc<kiseki_advisory::TelemetryBus>>>,
     /// Optional shared workflow table (ADR-021 §3.b). When attached,
     /// the data-path validates `x-kiseki-workflow-ref` headers against
     /// active workflows declared via the advisory gRPC service. Hits
@@ -944,7 +941,6 @@ impl InMemoryGateway {
             )),
             small_store: None,
             shard_map: std::sync::RwLock::new(None),
-            telemetry_bus: std::sync::RwLock::new(None),
             known_workflows: std::sync::RwLock::new(None),
             workflow_ref_writes: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             workflow_ref_writes_metric: std::sync::RwLock::new(None),
@@ -1186,45 +1182,6 @@ impl InMemoryGateway {
                 }
             }
         }
-    }
-
-    /// Attach a telemetry bus (ADR-021). Once attached, the gateway emits
-    /// per-workload backpressure events when a write hits a saturation
-    /// signal (e.g. `LogError::QuorumLost`, `KeyManagerError::Unavailable`)
-    /// so subscribed workloads can react. No-op when the bus is absent
-    /// (data path never blocks on advisory delivery — I-WA1/I-WA2).
-    pub fn set_telemetry_bus(&self, bus: Arc<kiseki_advisory::TelemetryBus>) {
-        *self
-            .telemetry_bus
-            .write()
-            .lock_or_die("mem_gateway.unknown") = Some(bus);
-    }
-
-    /// Emit a per-workload backpressure event through the attached bus.
-    /// `workload` is opaque (typically the `WorkloadId` from a workflow
-    /// hint header). No-op when no bus is attached. Errors are
-    /// swallowed — advisory must never block the data path (I-WA2).
-    pub fn report_backpressure(
-        &self,
-        workload: &str,
-        severity: kiseki_advisory::BackpressureSeverity,
-        retry_after_ms: u64,
-    ) {
-        let Some(bus) = self
-            .telemetry_bus
-            .read()
-            .lock_or_die("mem_gateway.unknown")
-            .clone()
-        else {
-            return;
-        };
-        bus.emit_backpressure(
-            workload,
-            kiseki_advisory::BackpressureEvent {
-                severity,
-                retry_after_ms: kiseki_advisory::bucket_retry_after_ms(retry_after_ms),
-            },
-        );
     }
 
     /// Clear the shard map (simulates stale cache — falls back to namespace `shard_id`).
@@ -4354,7 +4311,7 @@ impl GatewayOps for InMemoryGateway {
         seq: kiseki_log::intent::PerspectiveSeq,
     ) -> Result<(), GatewayError> {
         let now_ms = self.ingress_ms();
-        if seq.0.physical_ms > now_ms.saturating_add(MAX_PRESENTED_AHEAD_MS) {
+        if is_too_far_ahead(seq.0.physical_ms, now_ms, MAX_PRESENTED_AHEAD_MS) {
             return Err(GatewayError::ServiceUnavailable(
                 "the presented perspective sequence is too far ahead of this node's clock".into(),
             ));
@@ -6206,24 +6163,6 @@ impl InMemoryGateway {
                         error = %e,
                         "gateway write: emit_chunk_and_delta failed — rolling back composition",
                     );
-                    // ADR-021 / I-WA5: emit a per-tenant backpressure
-                    // signal whenever the data path returns a retriable
-                    // error. Subscribers (workloads with active workflow
-                    // declarations on this tenant) can react. The emit
-                    // is non-blocking — it never delays the data path
-                    // (I-WA1, I-WA2). Only retriable errors produce a
-                    // signal; permanent errors do not.
-                    if append_retriable(&e) {
-                        // Use the tenant id as the workload key — production
-                        // deployments will swap this for the workflow_ref
-                        // once ADR-021 hint headers reach the data path.
-                        let workload = req.who.tenant().0.to_string();
-                        self.report_backpressure(
-                            &workload,
-                            kiseki_advisory::BackpressureSeverity::Soft,
-                            100,
-                        );
-                    }
                     return Err(append_error("delta emission failed", &e));
                 }
             }
@@ -6318,74 +6257,6 @@ mod read_bound_tests {
         assert_eq!(ms(Some("soon")), 1000);
         assert_eq!(ms(Some("30000")), 1000);
         assert_eq!(MIN_READ_STALENESS_MS, 2000);
-    }
-}
-
-#[cfg(test)]
-mod telemetry_wiring_tests {
-    use super::*;
-    use kiseki_chunk::store::ChunkStore;
-    use kiseki_common::tenancy::KeyEpoch;
-    use kiseki_composition::composition::CompositionStore;
-    use kiseki_crypto::keys::SystemMasterKey;
-
-    /// `report_backpressure` is a no-op when no telemetry bus is attached
-    /// — proves the data path doesn't depend on the bus (I-WA1, I-WA2).
-    #[tokio::test]
-    async fn report_backpressure_is_noop_without_bus() {
-        let gw = InMemoryGateway::new(
-            CompositionStore::new(),
-            kiseki_chunk::arc_async(ChunkStore::new()),
-            SystemMasterKey::new([0; 32], KeyEpoch(1)),
-        );
-        // Must not panic, must not block, must not allocate a channel.
-        gw.report_backpressure(
-            "any-tenant",
-            kiseki_advisory::BackpressureSeverity::Soft,
-            42,
-        );
-    }
-
-    /// `report_backpressure` delivers a bucketed event to the named
-    /// workload's subscriber — proves the wiring from gateway → bus →
-    /// subscriber works end-to-end.
-    #[tokio::test]
-    async fn report_backpressure_delivers_bucketed_event_to_subscriber() {
-        let bus = Arc::new(kiseki_advisory::TelemetryBus::new());
-        let gw = InMemoryGateway::new(
-            CompositionStore::new(),
-            kiseki_chunk::arc_async(ChunkStore::new()),
-            SystemMasterKey::new([0; 32], KeyEpoch(1)),
-        );
-        gw.set_telemetry_bus(Arc::clone(&bus));
-        let mut rx = bus.subscribe_backpressure("tenant-x");
-
-        gw.report_backpressure("tenant-x", kiseki_advisory::BackpressureSeverity::Soft, 75);
-
-        let evt = rx.try_recv().expect("subscriber must receive event");
-        assert_eq!(evt.severity, kiseki_advisory::BackpressureSeverity::Soft);
-        // Raw 75ms must have been bucketed to the next fixed bucket (100).
-        assert_eq!(evt.retry_after_ms, 100);
-    }
-
-    /// A neighbouring tenant's subscriber must NOT see another tenant's
-    /// backpressure (I-WA5: per-caller scoping).
-    #[tokio::test]
-    async fn neighbour_tenant_does_not_see_emit() {
-        let bus = Arc::new(kiseki_advisory::TelemetryBus::new());
-        let gw = InMemoryGateway::new(
-            CompositionStore::new(),
-            kiseki_chunk::arc_async(ChunkStore::new()),
-            SystemMasterKey::new([0; 32], KeyEpoch(1)),
-        );
-        gw.set_telemetry_bus(Arc::clone(&bus));
-        let mut alice = bus.subscribe_backpressure("alice");
-        let mut bob = bus.subscribe_backpressure("bob");
-
-        gw.report_backpressure("alice", kiseki_advisory::BackpressureSeverity::Hard, 500);
-
-        assert!(alice.try_recv().is_ok(), "alice receives her event");
-        assert!(bob.try_recv().is_err(), "bob must not see alice's event");
     }
 }
 
@@ -6750,7 +6621,8 @@ mod chunking_tests {
         for (of, id) in [(Some(tenant), 1), (Some(other), 2), (None, 3)] {
             let life = Life {
                 owner: of,
-                ends: None,
+                since: None,
+                ttl: std::time::Duration::ZERO,
             };
             let profile = WorkloadProfile::AiTraining;
             table.declare_for(life, WorkflowRef([id; 16]), profile, PhaseId(1));

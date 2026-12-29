@@ -756,7 +756,8 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
             this.record(who, LIFECYCLE, what).await?;
             let life = Life {
                 owner: who,
-                ends: Some(Instant::now() + Duration::from_secs(ttl)),
+                since: Some(Instant::now()),
+                ttl: Duration::from_secs(ttl),
             };
             let mut table = this.table.lock().lock_or_warn("grpc.table");
             table.declare_for(life, wf_ref, profile, phase);

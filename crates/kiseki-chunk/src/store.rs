@@ -9,6 +9,7 @@ use crate::ec;
 use crate::error::ChunkError;
 use crate::placement::{self, DeviceInfo};
 use crate::pool::{AffinityPool, DurabilityStrategy, PoolDevice};
+use crate::reclaim_fence_kernel::can_gc_chunk_with_hold;
 
 /// EC metadata for a stored chunk.
 #[derive(Clone, Debug)]
@@ -760,7 +761,7 @@ impl ChunkOps for ChunkStore {
         let mut chunks = self.chunks.lock();
         let to_remove: Vec<ChunkId> = chunks
             .iter()
-            .filter(|(_, e)| e.refcount == 0 && e.retention_holds.is_empty())
+            .filter(|(_, e)| can_gc_chunk_with_hold(e.refcount, !e.retention_holds.is_empty()))
             .map(|(id, _)| *id)
             .collect();
 

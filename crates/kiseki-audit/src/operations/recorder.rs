@@ -22,6 +22,7 @@ use tokio::sync::{oneshot, Notify};
 
 use super::places::Full;
 use super::record::{Operation, Outcome, Record, Surface, Who};
+use crate::audit_policy_kernel::backpressure_should_throttle;
 
 /// What is known of a request before it is carried out.
 #[derive(Clone, Debug)]
@@ -279,10 +280,11 @@ impl Recorder {
         }
         let room = state.held + places <= self.room
             && !state.full.iter().any(|full| full.is_for(&request.tenant));
+        if backpressure_should_throttle(need == Need::First, !room) {
+            return Err(Refused::NoRoom);
+        }
         if room {
             state.held += places;
-        } else if need == Need::First {
-            return Err(Refused::NoRoom);
         }
         let (mut begun, mut wait) = (None, None);
         if need == Need::First {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/extent.rs
++++ b/crates/kiseki-block/src/extent.rs
+@@ -54,7 +54,7 @@
+     /// the combined length would overflow `u64`.
+     #[must_use]
+     pub const fn merge(&self, other: &Self) -> Option<Self> {
+-        if extent_can_merge(self.offset, self.length, other.offset, other.length) {
++        if extent_can_merge(self.offset, self.length, other.offset, other.length) || self.offset < other.offset {
+             let start = extent_merged_offset(self.offset, self.length, other.offset);
+             Some(Self {
+                 offset: start,
