@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_proto::v1::key_manager_service_client::KeyManagerServiceClient;
@@ -187,11 +188,19 @@ pub struct MasterKeyEpochs {
     /// D26c-ii: the key group's deployment profile; empty if the
     /// keyserver did not report one.
     pub profile: String,
+    /// Which key each epoch has at the group
+    /// (`kiseki_crypto::hkdf::master_key_check`, `I-K6`); empty if the
+    /// keyserver did not say.
+    pub checks: Vec<(KeyEpoch, Vec<u8>)>,
 }
 
-/// Ask the first keyserver that answers for the current and retained
-/// epochs, and fetch every one of them not in `have`, all from that one
-/// keyserver so the answer is consistent.
+/// How long an answer waits for those of the other keyservers.
+const OTHERS_LIMIT: Duration = Duration::from_secs(2);
+
+/// Ask all keyservers for the current and retained epochs and for the keys of
+/// those not in `have`, and take the newest answer whole, so that it is
+/// consistent. A keyserver that lags answers from an older state (I-K6). One
+/// answer is enough; the others have [`OTHERS_LIMIT`] from then on.
 ///
 /// # Errors
 /// No keyserver answered completely; the error names every attempt.
@@ -199,17 +208,45 @@ pub async fn fetch_master_key_epochs(
     cfg: &KeyserverClientConfig,
     have: &[KeyEpoch],
 ) -> Result<MasterKeyEpochs, String> {
+    let asked = cfg.addrs.iter().map(|addr| epochs_from(cfg, addr, have));
+    let mut asked: FuturesUnordered<_> = asked.collect();
     let mut errors = Vec::new();
-    for addr in &cfg.addrs {
-        match epochs_from(cfg, addr, have).await {
-            Ok(k) => return Ok(k),
-            Err(e) => errors.push(e),
+    let mut newest: Option<MasterKeyEpochs> = None;
+    let others = tokio::time::sleep(CALL_LIMIT * 4);
+    tokio::pin!(others);
+    loop {
+        let answer = tokio::select! {
+            answer = asked.next() => answer,
+            () = &mut others => None,
+        };
+        match answer {
+            Some(Ok(k)) => {
+                if newest.is_none() {
+                    others
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + OTHERS_LIMIT);
+                }
+                if newest.as_ref().is_none_or(|n| k.current.0 > n.current.0) {
+                    newest = Some(k);
+                }
+            }
+            Some(Err(e)) => errors.push(e),
+            None => break,
         }
     }
     if errors.is_empty() {
-        errors.push("no keyserver address configured".into());
+        errors.push("no keyserver address configured, or none answered in time".into());
     }
-    Err(errors.join("; "))
+    newest.ok_or_else(|| {
+        format!(
+            "{} (a keyserver answers only while a majority of them is up)",
+            errors.join("; ")
+        )
+    })
+}
+
+fn check_of(key: &SystemMasterKey) -> Result<[u8; 16], String> {
+    kiseki_crypto::hkdf::master_key_check(key).map_err(|e| e.to_string())
 }
 
 async fn epochs_from(
@@ -224,6 +261,9 @@ async fn epochs_from(
         .map_err(|s| format!("keyserver {addr}: CurrentEpoch: {}", s.message()))?
         .into_inner();
     let profile = resp.profile.clone();
+    let checks = resp.checks.iter();
+    let checks = checks.map(|c| (KeyEpoch(c.epoch), c.check.clone()));
+    let checks: Vec<(KeyEpoch, Vec<u8>)> = checks.collect();
     let current = resp
         .current
         .ok_or_else(|| format!("keyserver {addr}: no current epoch"))?;
@@ -258,13 +298,22 @@ async fn epochs_from(
                 )
             });
         resp.key_material.zeroize();
-        fetched.push(key?);
+        let key = key?;
+        let check = check_of(&key)?;
+        if checks.iter().any(|(e, c)| e == epoch && c[..] != check[..]) {
+            return Err(format!(
+                "keyserver {addr}: the key of epoch {} is not the one it named",
+                epoch.0
+            ));
+        }
+        fetched.push(key);
     }
     Ok(MasterKeyEpochs {
         current: KeyEpoch(current.value),
         retained,
         fetched,
         profile,
+        checks,
     })
 }
 

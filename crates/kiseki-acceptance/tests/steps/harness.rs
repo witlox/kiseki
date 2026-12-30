@@ -300,6 +300,23 @@ impl ServerHarness {
     /// # Errors
     /// The server did not come back.
     pub async fn restart_with_env(&mut self, overrides: &[(&str, &str)]) -> Result<(), String> {
+        self.start_again(overrides, true).await
+    }
+
+    /// As [`Self::restart_with_env`], of a node that is not expected to
+    /// take a write yet.
+    ///
+    /// # Errors
+    /// The server did not come back.
+    pub async fn restart_unready(&mut self, overrides: &[(&str, &str)]) -> Result<(), String> {
+        self.start_again(overrides, false).await
+    }
+
+    async fn start_again(
+        &mut self,
+        overrides: &[(&str, &str)],
+        await_s3: bool,
+    ) -> Result<(), String> {
         for (k, v) in overrides {
             self.extra_env.retain(|(ek, _)| ek != k);
             self.extra_env.push(((*k).to_owned(), (*v).to_owned()));
@@ -312,7 +329,7 @@ impl ServerHarness {
             true,
             &self.extra_env,
         )?;
-        self.wait_ready(true).await
+        self.wait_ready(await_s3).await
     }
 
     /// Build an S3 URL for the given path.

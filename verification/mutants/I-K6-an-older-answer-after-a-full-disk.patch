@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/master_key.rs
++++ b/crates/kiseki-server/src/master_key.rs
+@@ -231,7 +231,7 @@
+     if let Some(held) = held {
+         // The latest that it holds: while its disk is full it seals under an
+         // earlier one (`next_ring`).
+-        let own = held.epochs().last().copied();
++        let own = Some(held.current_epoch());
+         let own = own.unwrap_or_else(|| held.current_epoch());
+         if current.0 < own.0 {
+             return Err(goes_back(current.0, own.0));

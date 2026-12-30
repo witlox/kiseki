@@ -114,6 +114,20 @@ fn find_binary(name: &str, env_var: &str) -> Result<PathBuf, ()> {
     Err(())
 }
 
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
 impl KeyserverFixture {
     /// Generate the certificates and the keyserver's material, without
     /// starting it (see [`Self::start_process`]).
@@ -363,6 +377,30 @@ impl KeyserverFixture {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+
+    /// Keep a backup of its data under `name`: it is stopped for that.
+    ///
+    /// # Errors
+    /// The data cannot be copied, or it does not start again.
+    pub async fn back_up(&self, name: &str) -> Result<(), String> {
+        self.stop_process();
+        let (data, copy) = (self.dir.path().join("data"), self.dir.path().join(name));
+        copy_dir(&data, &copy).map_err(|e| format!("{}: {e}", copy.display()))?;
+        self.start_process().await
+    }
+
+    /// Run on the backup `from`, and keep what it has now under `aside`.
+    ///
+    /// # Errors
+    /// There is no such backup, or it does not start on it.
+    pub async fn restore(&self, from: &str, aside: &str) -> Result<(), String> {
+        self.stop_process();
+        let dir = self.dir.path();
+        let moved = std::fs::rename(dir.join("data"), dir.join(aside))
+            .and_then(|()| std::fs::rename(dir.join(from), dir.join("data")));
+        moved.map_err(|e| format!("{from}: {e}"))?;
+        self.start_process().await
     }
 
     /// Rotate the system master key on this keyserver as an operator does

@@ -2602,9 +2602,16 @@ pub async fn run_main(
     // that must exist at boot (native signing keys, the pNFS layout MAC)
     // start from a random ephemeral key that never seals data and is
     // replaced when the real key arrives. See `master_key.rs`.
-    let boot_key =
-        crate::master_key::acquire_at_boot(&key_source, crate::master_key::boot_wait_from_env())
-            .await;
+    let latest_epoch = Arc::new(match &cfg.data_dir {
+        Some(dir) => crate::master_key::LatestEpoch::open(dir)?,
+        None => crate::master_key::LatestEpoch::in_memory(),
+    });
+    let boot_key = crate::master_key::acquire_at_boot(
+        &key_source,
+        &latest_epoch,
+        crate::master_key::boot_wait_from_env(),
+    )
+    .await;
     let master_key_ready = Arc::new(std::sync::atomic::AtomicBool::new(boot_key.is_some()));
     let master_key = boot_key
         .as_ref()
@@ -3547,6 +3554,7 @@ pub async fn run_main(
         let tenant = bootstrap_tenant;
         crate::master_key::spawn_background_acquisition(
             key_source.clone(),
+            Arc::clone(&latest_epoch),
             Arc::new(move |ring: kiseki_gateway::master_keys::MasterKeyRing| {
                 let k = ring.current();
                 signing.replace(&k);
@@ -3594,6 +3602,7 @@ pub async fn run_main(
         crate::master_key::spawn_rotation_watch(
             &key_source,
             gw.master_key_slot(),
+            latest_epoch,
             crate::master_key::poll_interval_from_env(),
             Arc::new(move |k: &kiseki_crypto::keys::SystemMasterKey| {
                 let now = kiseki_gateway::pnfs_ds_server::default_now_ms();

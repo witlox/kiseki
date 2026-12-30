@@ -20,7 +20,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Description** | Internal HA system key manager loses Raft quorum |
 | **Blast radius** | Cluster-wide write outage. All chunk encryption blocked. |
 | **Detection** | System key manager heartbeat / health check |
-| **Degradation** | Reads continue using cached system DEKs (bounded TTL). Writes rejected with retriable error. |
+| **Degradation** | Reads continue using cached system DEKs (bounded TTL). Writes rejected with retriable error. A storage node that starts meanwhile gets no key and stays not ready (`I-K6`, ADR-003 "A node never goes back"). |
 | **Recovery** | Restore system key manager quorum. No data loss if quorum restored before cache TTL expires. |
 | **Severity** | **P0** |
 

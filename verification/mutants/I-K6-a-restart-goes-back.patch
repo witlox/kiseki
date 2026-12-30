@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/master_key.rs
++++ b/crates/kiseki-server/src/master_key.rs
+@@ -365,7 +365,7 @@
+         let now = ring.current_epoch();
+         let mut latest = self.latest.lock().lock_or_die("master_key.latest_epoch");
+         if let Some((epoch, its)) = *latest {
+-            if now.0 < epoch.0 {
++            if now.0 < epoch.0 && self.at.is_none() {
+                 return Err(Unfit::Keys(goes_back(now.0, epoch.0)));
+             }
+             if let Some(key) = ring.get(epoch) {

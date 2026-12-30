@@ -30,6 +30,27 @@ const HKDF_NONCE_INFO: &[u8] = b"kiseki-chunk-nonce-v1";
 /// Domain-separated from the chunk DEK/nonce labels.
 const HKDF_TENANT_DEDUP_INFO: &[u8] = b"kiseki-tenant-dedup-hmac-v1";
 
+/// HKDF info string for the check value of a master key (`I-K6`).
+const HKDF_CHECK_INFO: &[u8] = b"kiseki-master-key-check-v1";
+
+/// What tells two master keys of the same epoch apart and says nothing about
+/// either (`I-K6`): 16 bytes that only the key itself leads to. A key group
+/// that was restored from an older backup makes another key under a number that
+/// was used before.
+///
+/// # Errors
+/// The derivation failed.
+pub fn master_key_check(master: &SystemMasterKey) -> Result<[u8; 16], CryptoError> {
+    let prk = Salt::new(HKDF_SHA256, &master.epoch.0.to_be_bytes()).extract(master.material());
+    let mut check = [0u8; 32];
+    prk.expand(&[HKDF_CHECK_INFO], HkdfLen)
+        .and_then(|okm| okm.fill(&mut check))
+        .map_err(|_| CryptoError::HkdfFailed)?;
+    let mut short = [0u8; 16];
+    short.copy_from_slice(&check[..16]);
+    Ok(short)
+}
+
 /// Derive a per-chunk system DEK from the master key and chunk ID.
 ///
 /// Deterministic: same `(master_key, chunk_id)` always yields the same
@@ -291,5 +312,15 @@ mod tests {
             *dedup, *dek,
             "tenant dedup key must be domain-separated from the chunk DEK"
         );
+    }
+
+    /// `I-K6`: a check says which key it is, and of which epoch.
+    #[test]
+    fn a_check_tells_keys_and_epochs_apart() {
+        use kiseki_common::tenancy::KeyEpoch;
+        let of = |m: u8, e| master_key_check(&SystemMasterKey::new([m; 32], KeyEpoch(e))).unwrap();
+        assert_eq!(of(1, 2), of(1, 2));
+        assert_ne!(of(1, 2), of(3, 2));
+        assert_ne!(of(1, 2), of(1, 3));
     }
 }

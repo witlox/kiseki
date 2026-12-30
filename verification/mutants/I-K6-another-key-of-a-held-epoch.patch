@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/master_key.rs
++++ b/crates/kiseki-server/src/master_key.rs
+@@ -240,7 +240,7 @@
+             let Some(key) = held.get(*epoch) else {
+                 continue;
+             };
+-            if master_key_check(&key).map_err(|e| e.to_string())?[..] != check[..] {
++            if master_key_check(&key).map_err(|e| e.to_string())?[..] != check[..] && check.is_empty() {
+                 return Err(another_key(epoch.0));
+             }
+         }

@@ -6,6 +6,9 @@
 
 ## Revision history
 
+- **Rev 3** (2026-12-29, D26f): how old data is sealed again after a
+  rotation, and how an epoch is retired. See "Retiring an epoch". Rev 2 is
+  kept whole.
 - **Rev 2** (2026-12-15): the derivation takes a **tenant-protected secret**
   as a second input.
   - **Why:** Rev 1 derived every DEK from the system master key and the
@@ -237,3 +240,171 @@ refcount data we explicitly decided not to store (ADR-017).
 - **ADR-044's nonce** is unchanged: `HKDF(master, chunk_id)`. Its
   GCM-safety argument still holds, because the DEK is still unique per
   content.
+
+## Retiring an epoch (Rev 3, 2026-12-29)
+
+A rotation seals what is new under the new epoch and leaves everything else
+as it is (`I-K6`). So the old master key is still worth stealing. This is how
+it stops being that. A cluster admin asks for it; nothing does it by itself
+after a rotation. Of this, "A node never goes back" is built (2026-12-29); the
+rest is not.
+
+### What is sealed under an epoch
+
+| What | Where | How it leaves the epoch |
+|---|---|---|
+| chunks: fragments and whole copies, also of devices that are away | the chunk store of each holder | sealed again |
+| chunks of a write that is not complete (multipart) | the same; no row names them yet | with the upload's end; until then they stand in the way |
+| slabs | an EC chunk that holds whole old envelopes, itself labelled epoch 0 | not at all: a cluster with a slab pool cannot retire an epoch |
+| small objects | the small store of each member of the shard | sealed again |
+| payloads of deltas | the shard's state, its Raft log, its snapshots, intents that wait, and the files of a shard that is retired | not sealed again: they leave with the log |
+| segments of operation records | they are objects, of the cluster's own tenant | as chunks |
+| exports that include data | outside of the cluster | not at all: who retires an epoch is told that they become unreadable |
+
+Names, tags and rights are sealed under keys from the tenant's root, not under
+an epoch. Tokens of sessions and pNFS handles are signed with a key of the
+current epoch, and change with a rotation already.
+
+### Sealing again gives the same bytes everywhere
+
+The DEK and the nonce of a chunk follow from the master key, the chunk's id and
+its secret. Whoever seals a chunk under one epoch gets the same ciphertext, the
+same tag and the same fragments. So two nodes may do it at once, one may stop
+in the middle, and the whole pass may start again: nothing has to be agreed.
+A delta is different, since its id and secret are drawn. Two copies of a log
+would differ, therefore deltas are never sealed again.
+
+### A node never goes back
+
+A node takes the current epoch from the keyserver member that answers it. That
+one can lag, or have been restored. So:
+- only the leader of the key group says what the current epoch is, and only
+  after its majority has confirmed it. Without a majority a node that starts
+  gets no key and stays not ready; one that runs goes on with what it holds;
+- a node asks all members, and takes the newest answer whole;
+- a node keeps on its disk the latest epoch that it has sealed under, and
+  seals under none before it, whatever it is told;
+- a number is not enough to know a key by. A key group that is restored from an
+  older backup and rotated again makes another key under a number that was used
+  before. So an answer says which key each epoch has, by 16 bytes that are
+  derived one way from it, and the node keeps those of its latest epoch next to
+  the number. If a key that the node holds, or its latest, is not the one that
+  the group has, the node refuses the answer: one that runs goes on with what
+  it holds, one that starts stays not ready;
+- an answer whose current epoch is before the node's own is refused and logged.
+  Any other that has the same keys comes from a state as new as the node's: an
+  epoch that it leaves out, and that the node has, was destroyed, and only then
+  is the key dropped;
+- the key group refuses to make an earlier epoch current, or to create one;
+- a node whose disk does not take the new epoch opens what others seal under
+  it, and goes on sealing under the old one.
+
+A node that never had the lost epoch cannot tell: a new one, one that was down
+during that rotation, or one whose disk was full and that restarts. It takes the
+second key of the number. To close that, the cluster would have to keep the
+check of each epoch in the control plane's log; that is not built.
+
+The repair after a bad restore is a newer backup. Nothing joins two histories
+that have gone apart: what was sealed under a lost key is lost.
+
+This holds for every rotation, with or without a retirement.
+
+### The steps
+
+1. **Asked for.** A cluster admin asks the keyserver to retire all epochs up
+   to `e`; `e` is below the current one. It is an entry in the key group's log
+   with an id, who asked and why, and is recorded for audit first (`I-A7`).
+2. **Everybody seals later.** Each node confirms that its latest epoch is
+   above `e` and that the writes which it had begun earlier have ended. Nothing
+   goes on until all nodes that are not evicted have.
+3. **Sealed again.** The leader of each shard walks the chunks that its rows
+   and compositions name. A chunk is done when **one and the same set** (same
+   tag, epoch above `e`) is on every slot of **every live row** of the chunk,
+   in whichever shard. If not, the leader reads the chunk, opens it with the
+   tenant's key, seals it under the current epoch, and writes to each holder
+   what it lacks. The gateway of that node acts for the tenant, as for a read
+   (`I-T4`, D26c). Sets of different epochs never make one chunk together, so
+   "every holder has a later one" is not enough: after a second rotation some
+   can have one and the others another.
+4. **The old set goes** when the chunk is done, and each holder has made its
+   part of the new set durable, data and record, and has read it back. That is
+   more than a write asks for (`I-L5` lets a write be lost with all nodes that
+   have it only in memory), because what is replaced was durable already. The
+   rows of all shards are looked at after having caught up, as reclaiming does
+   (`I-C2`). A whole copy needs no second set: a read takes all of it from one
+   node, and the holder changes its record from the old bytes to the new ones
+   after those are durable.
+5. **The log lets go.** When a member's state holds no payload of `e` or below
+   any more, it takes a snapshot and purges its Raft log. On a shard where
+   nothing is written the last delta stays; the leader appends one without an
+   effect. **Then** the member seals its small objects again. In the other
+   order a restart would replay the log and put the old ones back.
+6. **Counted.** A node says how many things of each kind it holds under `e` or
+   below, and of which kinds. It counts what is on its disks, the raw log and
+   devices that are away included, not what the walk did.
+7. **Quiet.** From the first count in which all nodes have none, the key is
+   kept and served for 7 days more (`KISEKI_KEYSERVER_RETIRED_KEEP_DAYS`, at
+   least 1 under `production`). Nodes count again each day. A node that meets
+   something sealed under `e` or below, wherever it comes from, takes it, as
+   it takes everything, and says so; the 7 days then begin anew. So nobody has
+   to refuse anything: a replica that refuses an entry of the log would stop
+   the shard (`I-CS1`). A cluster admin can cancel at any time.
+8. **Destroyed.** `rewrap_ready_for_atomic_switch` decides on the last count:
+   all nodes have none, none failed, nobody has cancelled. The number of nodes
+   is that of the members which the control plane has not evicted, and is not
+   zero; one that does not answer has failed. The counts are entries of the
+   control plane's log with the id of the retirement, so that a leader that was
+   deposed cannot bring an old one. The keyserver checks the id, and measures
+   the days in the time that its leader puts in the entries.
+
+### Destroying the key
+
+The key group keeps its whole log and never takes a snapshot, because a purge
+without one would lose all epochs (`I-K21`). The entry that made an epoch has
+its key in it. So taking it out of the state destroys nothing. It needs what
+D26b decided for the keys of tenants (GH #362): each entry's key is sealed
+under a key of its own that can be erased. **Until that is built, a retirement
+ends with "nothing needs it any more"**, and says that the key is still on the
+disks of the keyservers.
+
+### What stands in the way, and what is told
+
+A retirement that does not get on says what is left, by kind, node and tenant,
+with numbers and not with names of objects:
+- **a tenant whose key cannot be had** (Rev 2): its objects stay on the old
+  epoch, and so does the epoch;
+- **a tenant that was shredded:** nobody can open its chunks, so nobody can
+  seal them again. A chunk that only shredded tenants refer to is counted apart
+  and does not stand in the way;
+- **a chunk under a hold that nothing refers to any more:** nobody has its
+  secret. It stands in the way until the hold is taken away;
+- **a chunk that cannot be read,** a holder that is away, an upload that is
+  not complete;
+- **a forced cutover,** which makes objects unreadable, is not built. Rev 2
+  asks that it names them.
+
+### What has to be right first
+
+Found by the review of this design, in what runs today:
+- small objects that are kept by their chunk's id are never deleted, so no
+  count would reach none;
+- the orphan scrub measures an orphan's age from the start of its own pass,
+  and so never frees one;
+- a node goes back to an earlier epoch if a keyserver that lags says so.
+
+### Load
+
+One chunk at a time for each shard, and not while the node is over its limit
+of the system disk or a device is being emptied. While both sets are there a
+chunk takes twice its room: a node which has less than a twentieth of its
+devices free takes no new sets, and says so. What the pass costs is not
+measured.
+
+### Rev 2's owed item
+
+Rev 2 asked that an existing `chunk_id` is sealed under the epoch recorded for
+it, because two writers with different epochs could tear a chunk (GH #102).
+A holder keeps sets of different epochs side by side since, and a read never
+mixes them (`I-L5`). That does what the rule was for, and Rev 3 needs that the
+rule does not hold. `I-C1` (a chunk is not changed) is about the content: its
+envelope is replaced, its id and its plaintext are not.

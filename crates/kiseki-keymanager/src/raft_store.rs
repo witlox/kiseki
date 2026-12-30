@@ -217,8 +217,8 @@ impl StateMachine {
                 epoch,
                 key_material,
             } => {
-                if self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch)) {
-                    return; // already exists
+                if self.epochs.iter().any(|e| e.key.epoch.0 >= *epoch) {
+                    return; // it exists, or is an earlier one (I-K6)
                 }
                 let mut material = [0u8; 32];
                 let len = key_material.len().min(32);

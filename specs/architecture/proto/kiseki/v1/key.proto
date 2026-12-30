@@ -110,6 +110,15 @@ message CurrentEpochResponse {
   // D26c-ii: the key group's deployment profile (production, test, dev).
   // Empty from a keyserver that does not report one.
   string profile = 3;
+  // I-K6: which key each epoch above has, without saying anything about it. A
+  // node that holds another one under the same number refuses the answer. Empty
+  // from a keyserver of an earlier version.
+  repeated KeyCheck checks = 4;
+}
+
+message KeyCheck {
+  uint64 epoch = 1;
+  bytes check = 2; // 16 bytes, derived one way from the key
 }
 
 message RotateSystemKeyRequest {

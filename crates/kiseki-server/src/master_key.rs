@@ -27,14 +27,17 @@
 //! epoch opens. At boot it fetches them all; afterwards a watch mirrors
 //! the keyserver's list every `KISEKI_MASTER_KEY_POLL_SECS`, adding new
 //! epochs, promoting the current one and dropping epochs the keyserver no
-//! longer retains (explicit cutover). If the keyserver cannot be reached
+//! longer retains (explicit cutover). It never goes back to an earlier
+//! epoch, whichever keyserver answers. If the keyserver cannot be reached
 //! the node keeps the keys it holds.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::tenancy::KeyEpoch;
+use kiseki_crypto::hkdf::master_key_check;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::master_keys::{MasterKeyRing, MasterKeySlot};
 use kiseki_keymanager::keyserver_client::{
@@ -137,7 +140,10 @@ pub fn boot_wait_from_env() -> Duration {
 }
 
 /// One attempt. `Ok(None)` for an unconfigured source.
-async fn try_once(source: &MasterKeySource) -> Result<Option<MasterKeyRing>, String> {
+async fn try_once(
+    source: &MasterKeySource,
+    latest: &LatestEpoch,
+) -> Result<Option<MasterKeyRing>, String> {
     match source {
         MasterKeySource::Keyserver(cfg) => {
             let update = fetch_master_key_epochs(cfg, &[]).await?;
@@ -149,7 +155,9 @@ async fn try_once(source: &MasterKeySource) -> Result<Option<MasterKeyRing>, Str
                 tracing::error!("{why}; exiting");
                 std::process::exit(1);
             }
-            advance(None, update).map(Some)
+            let ring = advance(None, update)?;
+            latest.reaches(&ring).map_err(|e| e.to_string())?;
+            Ok(Some(ring))
         }
         MasterKeySource::DevInsecure => Ok(Some(MasterKeyRing::single(SystemMasterKey::new(
             DEV_INSECURE_KEY,
@@ -205,7 +213,9 @@ pub fn keygroup_profile_verdict(
 /// epochs the keyserver no longer retains.
 ///
 /// # Errors
-/// The keyserver's current epoch is neither held nor fetched.
+/// The keyserver's current epoch is neither held nor fetched; it is before the
+/// node's own; or the keyserver has another key under an epoch that the node
+/// holds (both `I-K6`: it was restored from an older state).
 pub fn advance(
     held: Option<&MasterKeyRing>,
     update: MasterKeyEpochs,
@@ -214,9 +224,27 @@ pub fn advance(
         current,
         retained,
         fetched,
+        checks,
         ..
     } = update;
     let mut ring = held.cloned();
+    if let Some(held) = held {
+        // The latest that it holds: while its disk is full it seals under an
+        // earlier one (`next_ring`).
+        let own = held.epochs().last().copied();
+        let own = own.unwrap_or_else(|| held.current_epoch());
+        if current.0 < own.0 {
+            return Err(goes_back(current.0, own.0));
+        }
+        for (epoch, check) in &checks {
+            let Some(key) = held.get(*epoch) else {
+                continue;
+            };
+            if master_key_check(&key).map_err(|e| e.to_string())?[..] != check[..] {
+                return Err(another_key(epoch.0));
+            }
+        }
+    }
     for k in fetched {
         ring = Some(match ring {
             Some(r) => r.with(k),
@@ -233,6 +261,133 @@ pub fn advance(
     Ok(ring.retain(&retained))
 }
 
+fn goes_back(now: u64, latest: u64) -> String {
+    format!(
+        "the keyserver's current epoch is {now}, and this node knows {latest} already: the \
+         keyservers lag, or were restored from a backup that is too old, or this node's data is \
+         of another cluster. Restore a newer backup, and do not rotate before that (I-K6)"
+    )
+}
+
+fn another_key(epoch: u64) -> String {
+    format!(
+        "the keyserver has another key under epoch {epoch} than this node: the keyservers were \
+         restored from a backup that is too old, and rotated since, or this node's data is of \
+         another cluster. What was sealed under epoch {epoch} needs its own key: restore a newer \
+         backup (I-K6)"
+    )
+}
+
+/// Why a node may not seal under a ring's current epoch.
+#[derive(Debug)]
+pub enum Unfit {
+    /// The keys are from an older state of the keyservers.
+    Keys(String),
+    /// The node's own disk did not take the epoch.
+    Disk(String),
+}
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Keys(why) => f.write_str(why),
+            Self::Disk(why) => write!(
+                f,
+                "the keyservers answered, but this node's own disk does not take the epoch: {why}"
+            ),
+        }
+    }
+}
+
+/// The file of [`LatestEpoch`] in the data directory.
+const LATEST_EPOCH: &str = "latest-key-epoch";
+
+/// The latest epoch that this node has sealed under, and which key it had, kept
+/// on its disk. After a restart the keyservers may lag or have been restored,
+/// and the node seals under no earlier epoch and under no other key of the same
+/// one (I-K6, ADR-003 "A node never goes back"). The file does not hold the key,
+/// only its [`master_key_check`].
+#[derive(Debug)]
+pub struct LatestEpoch {
+    /// `None`: a node without a data directory keeps nothing.
+    at: Option<PathBuf>,
+    latest: std::sync::Mutex<Option<(KeyEpoch, [u8; 16])>>,
+}
+
+/// `<epoch> <check in hex>`.
+fn parse_latest(text: &str) -> Option<(KeyEpoch, [u8; 16])> {
+    let (epoch, check) = text.trim().split_once(' ')?;
+    let check = u128::from_str_radix(check, 16).ok()?;
+    Some((KeyEpoch(epoch.parse().ok()?), check.to_be_bytes()))
+}
+
+impl LatestEpoch {
+    /// As the node in `dir` left it.
+    ///
+    /// # Errors
+    /// The file is there and cannot be read: it may say a later epoch.
+    pub fn open(dir: &Path) -> std::io::Result<Self> {
+        let at = dir.join(LATEST_EPOCH);
+        let named = |why: String| std::io::Error::other(format!("{}: {why}", at.display()));
+        let latest = match std::fs::read_to_string(&at) {
+            Ok(text) => {
+                let read = parse_latest(&text);
+                Some(read.ok_or_else(|| named("no epoch with the check of its key".into()))?)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(named(e.to_string())),
+        };
+        Ok(Self {
+            at: Some(at),
+            latest: std::sync::Mutex::new(latest),
+        })
+    }
+
+    /// Of a node that keeps no data.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self {
+            at: None,
+            latest: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The node may seal under `ring`'s current epoch, and has it on its disk
+    /// that it did.
+    ///
+    /// # Errors
+    /// The node has sealed under a later one or under another key of the latest,
+    /// or its disk does not take it.
+    pub fn reaches(&self, ring: &MasterKeyRing) -> Result<(), Unfit> {
+        let check = |key: &SystemMasterKey| {
+            master_key_check(key).map_err(|e| Unfit::Keys(format!("check of a master key: {e}")))
+        };
+        let now = ring.current_epoch();
+        let mut latest = self.latest.lock().lock_or_die("master_key.latest_epoch");
+        if let Some((epoch, its)) = *latest {
+            if now.0 < epoch.0 {
+                return Err(Unfit::Keys(goes_back(now.0, epoch.0)));
+            }
+            if let Some(key) = ring.get(epoch) {
+                if check(&key)? != its {
+                    return Err(Unfit::Keys(another_key(epoch.0)));
+                }
+            }
+            if now == epoch {
+                return Ok(());
+            }
+        }
+        let its = check(&ring.current())?;
+        if let Some(at) = &self.at {
+            let text = format!("{} {:032x}\n", now.0, u128::from_be_bytes(its));
+            kiseki_common::durable_file::replace(at, text.as_bytes())
+                .map_err(|e| Unfit::Disk(format!("{}: {e}", at.display())))?;
+        }
+        *latest = Some((now, its));
+        Ok(())
+    }
+}
+
 /// `KISEKI_MASTER_KEY_POLL_SECS`, default 30 s, at least 1 s.
 #[must_use]
 pub fn poll_interval_from_env() -> Duration {
@@ -242,6 +397,25 @@ pub fn poll_interval_from_env() -> Duration {
         .map_or(DEFAULT_POLL, |s| Duration::from_secs(s.max(1)))
 }
 
+/// The ring of a running node after `update`. If its disk does not take the new
+/// epoch, it goes on sealing under the old one, and opens what others sealed
+/// under the new one.
+fn next_ring(
+    held: &MasterKeyRing,
+    update: MasterKeyEpochs,
+    latest: &LatestEpoch,
+) -> Result<MasterKeyRing, String> {
+    let next = advance(Some(held), update)?;
+    match latest.reaches(&next) {
+        Ok(()) => Ok(next),
+        Err(e @ Unfit::Disk(_)) => {
+            tracing::error!(error = %e, "going on under the epoch before");
+            Ok(held.clone().opening_also(&next))
+        }
+        Err(e @ Unfit::Keys(_)) => Err(e.to_string()),
+    }
+}
+
 /// After the node holds its keys: every `interval`, mirror the
 /// keyserver's epochs into `slot` (GH #358). `on_promote` runs with the
 /// new current key whenever the sealing epoch changes. Only for a
@@ -249,6 +423,7 @@ pub fn poll_interval_from_env() -> Duration {
 pub fn spawn_rotation_watch(
     source: &MasterKeySource,
     slot: MasterKeySlot,
+    latest: Arc<LatestEpoch>,
     interval: Duration,
     on_promote: Arc<dyn Fn(&SystemMasterKey) + Send + Sync>,
 ) {
@@ -264,7 +439,7 @@ pub fn spawn_rotation_watch(
                 continue;
             };
             let next = match fetch_master_key_epochs(&cfg, &held.epochs()).await {
-                Ok(update) => advance(Some(&held), update),
+                Ok(update) => next_ring(&held, update, &latest),
                 Err(e) => Err(e),
             };
             match next {
@@ -293,7 +468,11 @@ pub fn spawn_rotation_watch(
 }
 
 /// Boot: try for up to `wait`. `None` means the node comes up keyless.
-pub async fn acquire_at_boot(source: &MasterKeySource, wait: Duration) -> Option<MasterKeyRing> {
+pub async fn acquire_at_boot(
+    source: &MasterKeySource,
+    latest: &LatestEpoch,
+    wait: Duration,
+) -> Option<MasterKeyRing> {
     match source {
         MasterKeySource::DevInsecure => {
             tracing::error!(
@@ -315,7 +494,7 @@ pub async fn acquire_at_boot(source: &MasterKeySource, wait: Duration) -> Option
     let deadline = Instant::now() + wait;
     let mut backoff = Duration::from_millis(250);
     loop {
-        match try_once(source).await {
+        match try_once(source, latest).await {
             Ok(Some(k)) => {
                 tracing::info!(
                     epoch = k.current_epoch().0,
@@ -347,6 +526,7 @@ pub async fn acquire_at_boot(source: &MasterKeySource, wait: Duration) -> Option
 /// key. Does nothing for an unconfigured source.
 pub fn spawn_background_acquisition(
     source: MasterKeySource,
+    latest: Arc<LatestEpoch>,
     install: Arc<dyn Fn(MasterKeyRing) + Send + Sync>,
 ) {
     if matches!(source, MasterKeySource::Unconfigured(_)) {
@@ -355,7 +535,7 @@ pub fn spawn_background_acquisition(
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
         loop {
-            match try_once(&source).await {
+            match try_once(&source, &latest).await {
                 Ok(Some(k)) => {
                     tracing::info!(
                         epoch = k.current_epoch().0,
@@ -422,8 +602,10 @@ mod tests {
     }
 
     fn update(current: u64, retained: &[u64], fetched: &[u64]) -> MasterKeyEpochs {
+        let of = |e: &u64| (KeyEpoch(*e), master_key_check(&k(*e)).unwrap().to_vec());
         MasterKeyEpochs {
             profile: String::new(),
+            checks: retained.iter().map(of).collect(),
             current: KeyEpoch(current),
             retained: retained.iter().map(|e| KeyEpoch(*e)).collect(),
             fetched: fetched.iter().map(|e| k(*e)).collect(),
@@ -452,6 +634,107 @@ mod tests {
         let held = advance(None, update(2, &[1, 2], &[1, 2])).unwrap();
         let r = advance(Some(&held), update(2, &[2], &[])).unwrap();
         assert_eq!(epochs(&r), vec![2]);
+    }
+
+    /// I-K6: a keyserver that lags, or was restored, answers from an older
+    /// state. The node says so, and keeps what it holds.
+    #[test]
+    fn an_answer_from_an_older_state_is_refused() {
+        let held = advance(None, update(2, &[1, 2], &[1, 2])).unwrap();
+        let e = advance(Some(&held), update(1, &[1], &[])).unwrap_err();
+        assert!(e.contains("knows 2 already"), "{e}");
+    }
+
+    /// Another key under the number that `k(e)` has.
+    fn other(e: u64) -> SystemMasterKey {
+        SystemMasterKey::new([99; 32], KeyEpoch(e))
+    }
+
+    /// I-K6: restored from an older backup and rotated since, the keyservers
+    /// have another key under an epoch that the node holds.
+    #[test]
+    fn another_key_under_a_held_epoch_is_refused() {
+        let held = advance(None, update(2, &[1, 2], &[1, 2])).unwrap();
+        for current in [2, 3] {
+            let mut u = update(current, &[1, 2, 3], &[3]);
+            u.checks[1].1 = master_key_check(&other(2)).unwrap().to_vec();
+            let e = advance(Some(&held), u).unwrap_err();
+            assert!(e.contains("another key under epoch 2"), "{e}");
+        }
+        let mut old = update(3, &[1, 2, 3], &[3]);
+        old.checks.clear();
+        assert!(advance(Some(&held), old).is_ok(), "an older keyserver");
+    }
+
+    /// The same after a restart, when only the disk knows which key it was.
+    #[test]
+    fn another_key_under_the_latest_epoch_is_refused_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || LatestEpoch::open(dir.path()).unwrap();
+        open().reaches(&MasterKeyRing::single(k(2))).unwrap();
+        let rotated_again = MasterKeyRing::single(other(2)).with(k(3));
+        for ring in [MasterKeyRing::single(other(2)), rotated_again] {
+            let e = open().reaches(&ring).unwrap_err().to_string();
+            assert!(e.contains("another key under epoch 2"), "{e}");
+        }
+        let kept = std::fs::read_to_string(dir.path().join(LATEST_EPOCH)).unwrap();
+        assert!(kept.starts_with("2 "), "{kept}");
+        open()
+            .reaches(&MasterKeyRing::single(k(2)).with(k(3)))
+            .unwrap();
+        open().reaches(&MasterKeyRing::single(k(3))).unwrap();
+    }
+
+    /// A node whose disk is full still opens what the others seal under the new
+    /// epoch, and seals under the old one until its disk takes the new one.
+    #[test]
+    fn a_disk_that_does_not_take_the_epoch_keeps_no_key_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        let latest = LatestEpoch::open(&gone).unwrap();
+        let held = MasterKeyRing::single(k(1));
+        latest.reaches(&held).unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let held = next_ring(&held, update(2, &[1, 2], &[2]), &latest).unwrap();
+        assert_eq!((held.current_epoch().0, epochs(&held)), (1, vec![1, 2]));
+        // An answer from before the new epoch does not take its key away.
+        let older = next_ring(&held, update(1, &[1], &[]), &latest);
+        assert!(older.unwrap_err().contains("knows 2 already"));
+        std::fs::create_dir(&gone).unwrap();
+        let held = next_ring(&held, update(2, &[1, 2], &[]), &latest).unwrap();
+        assert_eq!((held.current_epoch().0, epochs(&held)), (2, vec![1, 2]));
+    }
+
+    /// I-K6: after a restart too, a node seals under no epoch before its latest.
+    #[test]
+    fn a_node_that_restarts_does_not_go_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = |e: u64| MasterKeyRing::single(k(e));
+        LatestEpoch::open(dir.path())
+            .unwrap()
+            .reaches(&ring(3))
+            .unwrap();
+        let again = LatestEpoch::open(dir.path()).unwrap();
+        assert!(again.reaches(&ring(2)).is_err());
+        again.reaches(&ring(3)).unwrap();
+        again.reaches(&ring(4)).unwrap();
+        assert!(again.reaches(&ring(3)).is_err(), "without a restart");
+        assert!(LatestEpoch::open(dir.path())
+            .unwrap()
+            .reaches(&ring(3))
+            .is_err());
+    }
+
+    /// What cannot be read may say a later epoch.
+    #[test]
+    fn a_latest_epoch_that_cannot_be_read_is_not_none() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in ["x", "3", "3 x", ""] {
+            std::fs::write(dir.path().join(LATEST_EPOCH), text).unwrap();
+            let e = LatestEpoch::open(dir.path()).unwrap_err().to_string();
+            assert!(e.contains(LATEST_EPOCH), "{e}");
+        }
     }
 
     #[test]
