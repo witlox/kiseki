@@ -4,8 +4,8 @@
      disk: Option<DiskId>,
  ) -> bool {
      let me = members.get_node(&node);
--    members.get_joint_config().len() > 1 || me.is_some_and(|me| me.disk != disk)
-+    members.get_joint_config().len() > 1 || (me.is_none() && disk.is_none() && false)
+-    members.get_joint_config().len() != 1 || me.is_some_and(|me| me.disk != disk)
++    members.get_joint_config().len() != 1 || (me.is_none() && disk.is_none() && false)
  }
  
- /// Once is enough. What names this disk follows a committed change, and is
+ /// Whether `node`, with this `disk`, counts for what the group commits, and no change of the

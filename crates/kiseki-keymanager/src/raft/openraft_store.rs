@@ -112,6 +112,7 @@ pub struct KeyGroupTls {
 /// only; reads come from the member's applied state.
 pub struct OpenRaftKeyStore {
     pub(crate) node_id: u64,
+    disk: Option<DiskId>,
     pub(crate) raft: Raft<C, KeyStateMachine>,
     pub(crate) state: Arc<tokio::sync::Mutex<StateMachineInner>>,
     /// The member's Raft listener (multi-member groups only); aborted on
@@ -329,6 +330,7 @@ impl OpenRaftKeyStore {
 
         let store = Self {
             node_id,
+            disk,
             raft,
             state: state_inner,
             listener,
@@ -352,8 +354,7 @@ impl OpenRaftKeyStore {
             .borrow_watched()
             .membership_config
             .clone();
-        let voters = membership.membership().get_joint_config();
-        voters.iter().all(|voters| voters.contains(&self.node_id))
+        kiseki_raft::votes(membership.membership(), self.node_id, self.disk)
     }
 
     /// Wait until the group has elected a leader (the tenant group has

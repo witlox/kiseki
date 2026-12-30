@@ -69,8 +69,8 @@ where
 }
 
 /// Whether the voters that `node` has in its log cannot be relied on yet: a change of them is half
-/// made, or it lost its `disk` and has got no further than what was before that. Until this is over
-/// the group may need every other voter.
+/// made, or it lost its `disk` and has got no further than what was before that, or it does not know
+/// of any voter yet. Until this is over the group may need every other voter.
 #[must_use]
 pub fn voters_change(
     members: &Membership<u64, KisekiNode>,
@@ -78,7 +78,14 @@ pub fn voters_change(
     disk: Option<DiskId>,
 ) -> bool {
     let me = members.get_node(&node);
-    members.get_joint_config().len() > 1 || me.is_some_and(|me| me.disk != disk)
+    members.get_joint_config().len() != 1 || me.is_some_and(|me| me.disk != disk)
+}
+
+/// Whether `node`, with this `disk`, counts for what the group commits, and no change of the
+/// voters is half made.
+#[must_use]
+pub fn votes(members: &Membership<u64, KisekiNode>, node: u64, disk: Option<DiskId>) -> bool {
+    members.voter_ids().any(|id| id == node) && !voters_change(members, node, disk)
 }
 
 /// Once is enough. What names this disk follows a committed change, and is
@@ -130,5 +137,22 @@ mod tests {
         assert!(voters_change(&members(&[&[1, 3], &[1, 2, 3]], new), 2, new));
         assert!(!voters_change(&members(&[&[1, 2, 3]], new), 2, new));
         assert!(!voters_change(&members(&[&[1, 2, 3]], None), 2, None));
+
+        assert!(votes(&before, 2, old));
+        assert!(!votes(&before, 2, new), "with the disk that it lost");
+        assert!(!votes(&members(&[&[1, 3]], new), 2, new));
+        assert!(!votes(&members(&[&[1, 3], &[1, 2, 3]], new), 2, new));
+        assert!(votes(&members(&[&[1, 2, 3]], new), 2, new));
+    }
+
+    /// A member that has just started knows nobody, which is not that all is well.
+    #[test]
+    fn a_member_that_knows_no_voter_yet_waits() {
+        let nobody = Membership::default();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Some(DiskId::of(dir.path()).unwrap());
+        assert!(voters_change(&nobody, 2, disk));
+        assert!(!votes(&nobody, 2, disk));
+        assert!(!votes(&nobody, 2, None));
     }
 }
