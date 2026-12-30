@@ -1,0 +1,10 @@
+--- a/crates/kiseki-block/src/pool.rs
++++ b/crates/kiseki-block/src/pool.rs
+@@ -263,7 +263,6 @@
+         let _counted = self.syncing.read().unwrap_or_else(PoisonError::into_inner);
+         let synced = member.device().map_or(Ok(()), |d| d.sync());
+         if synced.is_err() {
+-            self.failed_syncs.fetch_add(1, Ordering::SeqCst);
+             if !member.apart.load(Ordering::Acquire) {
+                 self.owes_an_error.store(true, Ordering::Release);
+             }

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use kiseki_chunk::FragmentSet;
+use kiseki_chunk::{FragmentSet, StoredSet};
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 use kiseki_proto::v1 as pb;
@@ -30,7 +30,7 @@ use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use crate::metrics::{op as op_label, outcome, FabricMetrics};
-use crate::peer::{FabricPeer, FabricPeerError};
+use crate::peer::{FabricPeer, FabricPeerError, ResealStep, Resealed};
 
 /// Backoff before the single retry attempt.
 const RETRY_BACKOFF: Duration = Duration::from_millis(100);
@@ -369,11 +369,62 @@ impl FabricPeer for GrpcFabricPeer {
         }
     }
 
+    async fn reseal(&self, step: ResealStep) -> Result<Resealed, FabricPeerError> {
+        use pb::reseal_request::{DropOlder, Keep, SealsUnder, Step};
+        let started = Instant::now();
+        let step = match step {
+            ResealStep::SealsUnder => Step::SealsUnder(SealsUnder {}),
+            ResealStep::Keep {
+                index,
+                pool,
+                part,
+                digest,
+            } => Step::Keep(Keep {
+                fragment_index: index,
+                pool_id: Some(pb::AffinityPoolId {
+                    value: pool.into_bytes(),
+                }),
+                part: Some(Self::rust_envelope_to_proto(&part)),
+                digest: digest.to_vec(),
+            }),
+            ResealStep::DropOlder {
+                chunk_id,
+                index,
+                kept,
+                up_to,
+            } => Step::DropOlder(DropOlder {
+                chunk_id: Some(pb::ChunkId {
+                    value: chunk_id.0.to_vec(),
+                }),
+                fragment_index: index,
+                kept: kept.to_vec(),
+                up_to,
+            }),
+        };
+        let result = with_retry(|| {
+            let mut client = self.client.clone();
+            let req = pb::ResealRequest {
+                step: Some(step.clone()),
+            };
+            async move { client.reseal(req).await }
+        });
+        let result = result.await.map_err(|s| status_to_fabric_err(&s));
+        let outcome = result.as_ref().err().map_or(outcome::OK, Self::outcome_for);
+        self.record(op_label::RESEAL, started, outcome);
+        result.map(|resp| {
+            let resp = resp.into_inner();
+            Resealed {
+                done: resp.done,
+                epoch: resp.epoch,
+            }
+        })
+    }
+
     async fn fragment_sets(
         &self,
         chunk_id: ChunkId,
         fragment_index: u32,
-    ) -> Result<Vec<FragmentSet>, FabricPeerError> {
+    ) -> Result<Vec<StoredSet>, FabricPeerError> {
         let started = Instant::now();
         let result = with_retry(|| {
             let mut client = self.client.clone();
@@ -388,8 +439,10 @@ impl FabricPeer for GrpcFabricPeer {
         .await
         .map_err(|s| status_to_fabric_err(&s))
         .and_then(|resp| {
-            let tags = resp.into_inner().auth_tags.into_iter();
-            tags.map(FragmentSet::try_from)
+            let resp = resp.into_inner();
+            let epochs = resp.epochs.into_iter().chain(std::iter::repeat(0));
+            let sets = resp.auth_tags.into_iter().zip(epochs);
+            sets.map(|(tag, epoch)| FragmentSet::try_from(tag).map(|set| StoredSet { epoch, set }))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| FabricPeerError::Transport("auth_tag is not 16 bytes".into()))
         });

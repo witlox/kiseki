@@ -24,7 +24,7 @@ ADR-027). gRPC is used for inter-process and network boundaries.
 | `WorkflowAdvisoryService` | Rust server (kiseki-advisory) | Rust client (and any tenant-authorized caller) | Data fabric (separate listener, ADR-021 §1) |
 | `LogService` | Rust server (kiseki-log) | Rust client, gateways | Data fabric |
 | `StorageAdminService` | Rust server (kiseki-server) | Cluster admin, SRE | Management network (ADR-025) |
-| `ClusterChunkService` | Rust server (kiseki-chunk-cluster) | **Internal only** — peer Rust servers, never tenants | Data-path port (9100), mTLS, SAN-role gated to `spiffe://cluster/fabric/<node-id>` (Phase 16a, I-Auth4). Operations: `PutFragment` / `GetFragment` / `DeleteFragment` / `HasFragment`. |
+| `ClusterChunkService` | Rust server (kiseki-chunk-cluster) | **Internal only** — peer Rust servers, never tenants | Data-path port (9100), mTLS, SAN-role gated to `spiffe://cluster/fabric/<node-id>` (Phase 16a, I-Auth4). Operations: `PutFragment` / `GetFragment` / `DeleteFragment` / `HasFragment` / `Reseal` (ADR-003 Rev 3). |
 
 ### Services that are intra-process (Rust trait calls)
 
@@ -93,6 +93,7 @@ that carries them is `LogCommandSet` in `data-models/log.rs`.
 | Command | `FetchMasterKey(epoch) → master_key` | Server (startup/rotation) | key-management.feature#SystemDEK |
 | Local | `DeriveSystemDek(chunk_id, epoch) → dek` | kiseki-server (local HKDF, no RPC) | ADR-003, ADV-ARCH-01 |
 | Command | `RotateSystemKey() → new_epoch` | Admin | key-management.feature#SystemKEKRotation |
+| Command | `RetireSystemKeys(up_to, reason) → id`, `CancelRetirement(id, reason)` | Admin | key-management.feature, the scenarios on a retired system key (#365) |
 | Command | `RotateTenantKey(tenant) → new_epoch` | Tenant Admin | key-management.feature#EpochRotation |
 | Command | `CryptoShred(tenant) → result` | Tenant Admin | key-management.feature#CryptoShred |
 | Command | `FullReEncrypt(tenant, reason)` | Tenant Admin | key-management.feature#FullReEncrypt |

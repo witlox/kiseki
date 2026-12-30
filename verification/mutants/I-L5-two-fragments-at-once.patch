@@ -1,9 +1,9 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -1192,7 +1192,6 @@
-         };
- 
-         let set = record.auth_tag;
+@@ -847,7 +847,6 @@
+     fn record_fragment(&self, record: FragmentRecord) -> Result<(), ChunkError> {
+         let (chunk_id, index) = (ChunkId(record.chunk_id), record.fragment_index);
+         let (set, pool) = (record.auth_tag, record.pool_name.clone());
 -        let _changing = self.one_at_a_time(&chunk_id);
          self.meta.put_fragment(&record)?;
          let old = {

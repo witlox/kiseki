@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -138,7 +138,6 @@
+             drop(changing);
+             store.release(&gone);
+         } else {
+-            written.given_up();
+             still?;
+         }
+     }

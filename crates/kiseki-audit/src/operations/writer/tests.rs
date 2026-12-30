@@ -248,8 +248,10 @@ async fn a_group_that_does_not_answer_does_not_hold_the_stop_up() {
     let dir = tempfile::tempdir().unwrap();
     let there = There::default();
     there.0.lock().unwrap().silent = true;
+    // Longer than a slow disk takes for the end of the spool.
     let pace = Pace {
         stop: Duration::from_millis(50),
+        close: LONG * 10,
         ..QUICK
     };
     let writer = start(dir.path(), &there, pace);
@@ -259,7 +261,7 @@ async fn a_group_that_does_not_answer_does_not_hold_the_stop_up() {
         given.map(drop)
     });
     eventually("it is told", || there.0.lock().unwrap().asked > 0).await;
-    let stopped = tokio::time::timeout(LONG / 2, writer.stop()).await;
+    let stopped = tokio::time::timeout(LONG * 5, writer.stop()).await;
     assert!(stopped.is_ok());
     assert_eq!(waits.await.unwrap(), Err(Refused::NotConfirmed));
 }

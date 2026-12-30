@@ -53,6 +53,7 @@ pub(crate) mod tenant_keys;
 // binary sees its symbols only via the in-module test fns. Mark
 // dead_code so the production-only main bin's clippy stays clean.
 mod orphan_chunks;
+mod reseal;
 mod shared_disk;
 mod small_reclaim;
 #[allow(dead_code)]

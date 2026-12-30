@@ -1,22 +1,24 @@
 //! Clusters that got more nodes, or others, since a chunk was stored (I-L5).
 //! Every node has the store that ships, behind the handlers that ship.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use kiseki_chunk::{
-    AsyncChunkOps, ChunkError, FragmentSet, Held, PersistentChunkStore, WHOLE_COPY,
+    AsyncChunkOps, ChunkError, FragmentSet, Held, PersistentChunkStore, StoredSet, WHOLE_COPY,
 };
 use kiseki_common::ids::{ChunkId, OrgId, ShardId};
 use kiseki_common::placement_overrides::PlacementOverrides;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::envelope::Envelope;
 
-use crate::peer::{FabricPeer, FabricPeerError};
+use crate::peer::{FabricPeer, FabricPeerError, ResealStep, Resealed};
 use crate::scrub::{FragmentAvailabilityOracle, Repairer};
 use crate::scrub_adapters::{FabricAvailabilityOracle, FabricRepairer};
 use crate::server::ClusterChunkServer;
 use crate::{defaults_for, pick_placement, ClusterCfg, ClusteredChunkStore};
+
+mod resealed;
 
 const LEN: usize = 512;
 
@@ -34,6 +36,7 @@ struct Peer {
     asked: Arc<Mutex<Vec<u64>>>,
     /// Who was asked whether it has a chunk, and keeps it for that.
     told: Arc<Mutex<Vec<u64>>>,
+    refuses: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl Peer {
@@ -92,10 +95,18 @@ impl FabricPeer for Peer {
         &self,
         id: ChunkId,
         index: u32,
-    ) -> Result<Vec<FragmentSet>, FabricPeerError> {
+    ) -> Result<Vec<StoredSet>, FabricPeerError> {
         self.told.lock().unwrap().push(self.id);
         self.reach()?;
         Ok(self.node.server.handle_fragment_sets(id, index).await)
+    }
+    async fn reseal(&self, step: ResealStep) -> Result<Resealed, FabricPeerError> {
+        self.reach()?;
+        let keep = matches!(step, ResealStep::Keep { .. });
+        if keep && self.refuses.lock().unwrap().contains(&self.id) {
+            return Err(FabricPeerError::Unavailable("its disk is broken".into()));
+        }
+        answer(self.node.server.handle_reseal(step).await)
     }
 }
 
@@ -104,6 +115,10 @@ struct Cluster {
     away: Arc<Mutex<HashSet<u64>>>,
     asked: Arc<Mutex<Vec<u64>>>,
     told: Arc<Mutex<Vec<u64>>>,
+    /// These keep no part that is sealed again, and say that they do.
+    refuses: Arc<Mutex<HashSet<u64>>>,
+    /// Under which epoch a node seals.
+    seals: Arc<Mutex<HashMap<u64, u64>>>,
     dir: tempfile::TempDir,
 }
 
@@ -118,12 +133,15 @@ fn owner(shard: u128) -> (ShardId, OrgId) {
 impl Cluster {
     fn new(n: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let seals = Arc::<Mutex<HashMap<u64, u64>>>::default();
         let node = |i: usize| {
             let at = dir.path().join(i.to_string());
             std::fs::create_dir(&at).unwrap();
             let store = PersistentChunkStore::init(&at.join("device"), &at.join("meta"), 64 << 20);
             let local = kiseki_chunk::arc_async(store.unwrap());
-            let server = ClusterChunkServer::new(Arc::clone(&local), "default");
+            let (its, id) = (Arc::clone(&seals), i as u64 + 1);
+            let server = ClusterChunkServer::new(Arc::clone(&local), "default")
+                .with_seals_under(Arc::new(move || its.lock().unwrap().get(&id).copied()));
             Arc::new(Node { local, server })
         };
         Self {
@@ -131,6 +149,8 @@ impl Cluster {
             away: Arc::default(),
             asked: Arc::default(),
             told: Arc::default(),
+            refuses: Arc::default(),
+            seals,
             dir,
         }
     }
@@ -148,6 +168,7 @@ impl Cluster {
                 away: Arc::clone(&self.away),
                 asked: Arc::clone(&self.asked),
                 told: Arc::clone(&self.told),
+                refuses: Arc::clone(&self.refuses),
             }) as Arc<dyn FabricPeer>
         };
         ids.iter().map(peer).collect()
@@ -160,6 +181,15 @@ impl Cluster {
         members: &[u64],
         rows: &Arc<PlacementOverrides>,
     ) -> impl AsyncChunkOps {
+        self.store_of(id, members, rows)
+    }
+
+    fn store_of(
+        &self,
+        id: u64,
+        members: &[u64],
+        rows: &Arc<PlacementOverrides>,
+    ) -> ClusteredChunkStore {
         let form = defaults_for(members.len());
         let cfg = ClusterCfg::new(tenant(), "default")
             .with_ec_strategy(form.strategy)

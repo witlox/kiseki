@@ -62,8 +62,10 @@ Split and merge are exposed through `StorageAdminService`
 | RPC | Description (from `key.proto`) |
 |---|---|
 | `FetchMasterKey` | Fetch the master key for an epoch. Called at server startup and on rotation. |
-| `CurrentEpoch` | Current epoch, retained epochs, and the key group's deployment profile (D26c-ii; empty if not reported). |
+| `CurrentEpoch` | Current epoch, retained epochs, and the key group's deployment profile (D26c-ii; empty if not reported). Also which epochs are being retired. |
 | `RotateSystemKey` | Rotate the system key; creates a new epoch. On the keyserver, for a cluster admin (`OU=admin`) who gives a reason; recorded in the audit log first (I-A7); a storage node's own `KeyManagerService` refuses it. |
+| `RetireSystemKeys` | Have the storage nodes seal again what is sealed under an epoch or an earlier one. Destroys no key. As `RotateSystemKey`: on the keyserver, for a cluster admin who gives a reason, and recorded first. |
+| `CancelRetirement` | Take that back, by its id. The same. |
 | `Health` | Health check. |
 
 The key manager never sees individual chunk IDs (ADR-003). System DEK
@@ -248,7 +250,7 @@ The streams hold open subscriptions and emit nothing.
   `RestoreSnapshot`, `ListSnapshots`.
 - **ClusterChunkService** (`cluster_chunks.proto`, served on 9100):
   node-to-node fragment RPCs `PutFragment`, `GetFragment`,
-  `DeleteFragment`, `HasFragment`. When a TLS bundle is configured the
+  `DeleteFragment`, `HasFragment`, `Reseal`. When a TLS bundle is configured the
   server wraps it with a SAN check.
 - **GatewayDataService** (`gateway_data.proto`, package
   `kiseki.v1.native`, ADR-042): the native client data path. Covers

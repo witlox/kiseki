@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -273,7 +273,7 @@
+         if !here.iter().any(|f| is_kept(&f) && f.system_epoch > up_to) {
+             return Ok(false);
+         }
+-        let old = |f: &&FragmentRecord| f.system_epoch <= up_to;
++        let old = |f: &&FragmentRecord| f.auth_tag != kept;
+         // Also those of a device that is away: they must not come back with it.
+         let mut gone: Vec<_> = {
+             let away = self.away.lock().lock_or_die("persistent_store.away");

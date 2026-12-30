@@ -35,6 +35,10 @@ pub(crate) struct Log {
     pub(crate) then: Mutex<Option<Hook>>,
     /// The chunks that have a row, and whether it is a live one.
     pub(crate) chunks: Mutex<Vec<(ChunkId, bool)>>,
+    /// Other shards with a leader, and how many entries they have.
+    pub(crate) others: Mutex<HashMap<ShardId, u64>>,
+    /// Of each shard.
+    pub(crate) first_key: AtomicU64,
 }
 
 impl Log {
@@ -53,7 +57,16 @@ impl Log {
             looks: AtomicU64::new(0),
             then: Mutex::new(None),
             chunks: Mutex::default(),
+            others: Mutex::default(),
+            first_key: AtomicU64::new(0),
         }
+    }
+}
+
+impl Log {
+    fn tip_of(&self, shard: ShardId) -> SequenceNumber {
+        let other = self.others.lock().unwrap().get(&shard).copied();
+        SequenceNumber(other.unwrap_or_else(|| self.tip.load(SeqCst)))
     }
 }
 
@@ -68,6 +81,9 @@ impl LogOps for Log {
             self.noted.fetch_add(1, SeqCst);
         }
         self.looks.fetch_add(1, SeqCst);
+        if self.others.lock().unwrap().contains_key(&shard) {
+            return Ok(self.tip_of(shard));
+        }
         if shard != SHARD || !self.has_leader.load(SeqCst) {
             return Err(LogError::LeaderUnavailable(shard));
         }
@@ -81,12 +97,12 @@ impl LogOps for Log {
             raft_members: vec![NodeId(1)],
             voters: vec![NodeId(1)],
             leader: None,
-            tip: SequenceNumber(self.tip.load(SeqCst)),
+            tip: self.tip_of(shard_id),
             delta_count: 0,
             byte_size: 0,
             state: ShardState::Healthy,
             config: ShardConfig::default(),
-            range_start: [0; 32],
+            range_start: [u8::try_from(self.first_key.load(SeqCst)).unwrap(); 32],
             range_end: [0xff; 32],
             born: Vec::new(),
             children: children.into_iter().collect(),

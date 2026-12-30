@@ -76,6 +76,7 @@ use crate::error::KeyManagerError;
 use crate::health::{KeyManagerHealth, KeyManagerStatus};
 use crate::node_identity::NodeIdentitySource;
 use crate::raft_store::KeyCommand;
+use crate::retirement::Retirement;
 
 type C = KeyTypeConfig;
 
@@ -494,6 +495,19 @@ impl OpenRaftKeyStore {
     }
 }
 
+impl OpenRaftKeyStore {
+    async fn change_retirement(&self, cmd: KeyCommand) -> Result<(), KeyManagerError> {
+        let answer = self.raft.client_write(cmd).await;
+        match answer.map_err(|_| KeyManagerError::Unavailable)?.data {
+            super::types::KeyResponse::Ok => Ok(()),
+            super::types::KeyResponse::RetirementRefused(why) => {
+                Err(KeyManagerError::RetirementRefused(why))
+            }
+            other => Err(KeyManagerError::RetirementRefused(other.to_string())),
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl KeyManagerOps for OpenRaftKeyStore {
     async fn fetch_master_key(
@@ -592,5 +606,19 @@ impl KeyManagerOps for OpenRaftKeyStore {
                 migration_complete: e.migration_complete,
             })
             .collect()
+    }
+
+    async fn retire(&self, wanted: Retirement) -> Result<(), KeyManagerError> {
+        self.change_retirement(KeyCommand::RetireEpochs(wanted))
+            .await
+    }
+
+    async fn cancel_retirement(&self, id: uuid::Uuid) -> Result<(), KeyManagerError> {
+        self.change_retirement(KeyCommand::CancelRetirement { id })
+            .await
+    }
+
+    async fn retirement(&self) -> Option<Retirement> {
+        self.state.lock().await.retirement.clone()
     }
 }

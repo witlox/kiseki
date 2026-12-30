@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -408,7 +408,7 @@
+             Some(its) if its.in_a_row >= FAILS && its.at.elapsed() < self.rest => {
+                 Err(its.why.clone())
+             }
+-            its => Ok(its.is_some()),
++            _ => Ok(false),
+         }
+     }
+ 

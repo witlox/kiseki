@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -273,7 +273,7 @@
+         let log = self.log.as_ref();
+         let caught_up = all_caught_up(log, vec![shard]).await;
+         caught_up.map_err(|e| format!("shard {}: {e}", shard.0))?;
+-        rows_caught_up(log, &self.rows, shard).await
++        let _ = rows_caught_up(log, &self.rows, shard).await; Ok(())
+     }
+ 
+     /// A pass asks all holders of all chunks. So while nothing can be done, each waits longer.

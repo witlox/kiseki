@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -202,7 +202,6 @@
+         let led = self.led().await;
+         if led.is_empty() {
+             *before = None;
+-            self.left.set(0);
+             return false;
+         }
+         let before_it = before.take().filter(|p| p.request == request);

@@ -71,6 +71,13 @@ pub struct LiveRows {
     deleted: HashSet<ChunkId>,
 }
 
+impl LiveRows {
+    /// Where the chunk is, as its live rows say. `None`: it has none.
+    pub(crate) fn places(&self, chunk_id: &ChunkId) -> Option<&[ChunkPlacementWithLen]> {
+        self.of.get(chunk_id).map(Vec::as_slice)
+    }
+}
+
 /// What becomes of a copy or fragment that this node cannot read any more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wanted {
@@ -219,16 +226,7 @@ impl ScrubScheduler {
     /// A shard cannot be read, or not be caught up with: what a row says that is not here
     /// yet would be missing.
     pub async fn live_rows(&self) -> Result<LiveRows, kiseki_log::error::LogError> {
-        // The control plane may have made a shard that this node does not have yet.
-        if !self.local.may_reclaim(kiseki_chunk::Cover::Nothing).await {
-            return Err(kiseki_log::error::LogError::Unavailable);
-        }
-        let shards = (self.shards)();
-        if shards.is_empty() || !self.log.counts_chunk_references() {
-            // Otherwise it would look as if nothing were used.
-            return Err(kiseki_log::error::LogError::Unavailable);
-        }
-        let shards = crate::reclaim::all_caught_up(self.log.as_ref(), shards).await?;
+        let shards = self.shards_caught_up().await?;
         let (mut of, mut deleted) = (HashMap::<_, Vec<_>>::new(), HashSet::new());
         for (tenant, chunk_id, row) in self.rows(&shards).await? {
             if row.tombstoned {
@@ -239,6 +237,43 @@ impl ScrubScheduler {
             }
         }
         Ok(LiveRows { of, deleted })
+    }
+
+    /// Where the live rows of the tenant say now that the chunk is. `None`: there is none.
+    pub(crate) async fn places_now(
+        &self,
+        tenant: OrgId,
+        chunk_id: ChunkId,
+    ) -> Result<Option<Vec<ChunkPlacementWithLen>>, kiseki_log::error::LogError> {
+        let mut places = None;
+        for shard in (self.shards)() {
+            let row = self.log.cluster_chunk_state_get(shard, tenant, chunk_id);
+            if let Some(row) = row.await?.filter(|row| !row.tombstoned) {
+                let places = places.get_or_insert_with(Vec::new);
+                places.extend(candidate((tenant, chunk_id, row)));
+            }
+        }
+        Ok(places)
+    }
+
+    pub(crate) fn log(&self) -> &dyn LogOps {
+        self.log.as_ref()
+    }
+
+    /// All shards, each with every write acknowledged before now.
+    pub(crate) async fn shards_caught_up(
+        &self,
+    ) -> Result<Vec<ShardId>, kiseki_log::error::LogError> {
+        // The control plane may have made a shard that this node does not have yet.
+        if !self.local.may_reclaim(kiseki_chunk::Cover::Nothing).await {
+            return Err(kiseki_log::error::LogError::Unavailable);
+        }
+        let shards = (self.shards)();
+        if shards.is_empty() || !self.log.counts_chunk_references() {
+            // Otherwise it would look as if nothing were used.
+            return Err(kiseki_log::error::LogError::Unavailable);
+        }
+        crate::reclaim::all_caught_up(self.log.as_ref(), shards).await
     }
 
     /// Whether this node's piece of a chunk that no row asks for may go: the chunk was deleted,

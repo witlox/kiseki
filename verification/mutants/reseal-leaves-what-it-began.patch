@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -719,7 +719,7 @@
+             Ok(()) => None,
+             // What is there twice does not stay so for that, unless nobody wants it any more.
+             Err(why) => match self
+-                .finish(&mut batch, up_to, pace, wanted, &mut round)
++                .finish(&mut Batch::default(), up_to, pace, wanted, &mut round)
+                 .await
+             {
+                 Ok(()) => Some(why),

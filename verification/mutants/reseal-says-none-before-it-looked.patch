@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -237,7 +237,7 @@
+             pass.in_vain += 1;
+         }
+         let left = pass.left + pass.in_slabs;
+-        let left = if is_last { left } else { left.max(1) };
++        let left = left;
+         self.left.set(i64::try_from(left).unwrap_or(i64::MAX));
+         *before = Some(if is_over {
+             Pass {

@@ -55,6 +55,18 @@ impl KeyManagerService for Keyserver {
             new_epoch: Some(pb::KeyEpoch { value }),
         }))
     }
+    async fn retire_system_keys(
+        &self,
+        _: Request<pb::RetireSystemKeysRequest>,
+    ) -> Result<Response<pb::RetireSystemKeysResponse>, Status> {
+        Err(Status::unimplemented("not asked"))
+    }
+    async fn cancel_retirement(
+        &self,
+        _: Request<pb::CancelRetirementRequest>,
+    ) -> Result<Response<pb::CancelRetirementResponse>, Status> {
+        Err(Status::unimplemented("not asked"))
+    }
 }
 
 /// Run the command against one server per answer. Returns what it said and

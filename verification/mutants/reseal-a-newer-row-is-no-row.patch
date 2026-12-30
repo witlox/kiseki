@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -476,7 +476,7 @@
+             now = self.scrub.places_now(tenant, id).await;
+             of_chunk = match &now {
+                 Ok(None) => return Ok(Kept::NotStored),
+-                Ok(Some(now)) => Some(now),
++                Ok(Some(_)) => return Ok(Kept::NotStored),
+                 Err(e) => return Err(NotKept::This(e.to_string())),
+             };
+         }

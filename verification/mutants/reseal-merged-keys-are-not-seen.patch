@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -137,7 +137,7 @@
+     /// There is a shard, or a range of one, that `now` has and this pass had not.
+     fn lacks(&self, now: &Shards) -> bool {
+         now.iter()
+-            .any(|(shard, keys)| self.led.get(shard) != Some(keys))
++            .any(|(shard, keys)| { let _ = keys; !self.led.contains_key(shard) })
+     }
+ }
+ 

@@ -1,25 +1,25 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index f9911d87..b4c55b46 100644
+index 475b70a4..ecfbc291 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2187,6 +2187,12 @@ impl InMemoryGateway {
+@@ -2242,6 +2242,12 @@ impl InMemoryGateway {
+         chunk: &kiseki_common::ids::ChunkRef,
          env: &envelope::Envelope,
      ) -> Result<(Vec<u8>, std::time::Instant), GatewayError> {
-         use kiseki_crypto::object_key::{open_object, unwrap_object_secret, wrapped_secret_epoch};
 +        // MUTANT (I-K4): ADR-003 Rev 1 read, the master key alone opens the chunk.
 +        if true {
 +            let p = envelope::open_envelope(&self.aead, &*self.master_key()?, env)
 +                .map_err(|e| GatewayError::Upstream(e.to_string()))?;
 +            return Ok((p, std::time::Instant::now() + std::time::Duration::from_secs(30)));
 +        }
-         if chunk.wrapped_secret.is_empty() {
-             return Err(GatewayError::Upstream(format!(
-                 "chunk {:?} has no wrapped secret; only ADR-003 Rev 2 data is readable (GH #332)",
+         let (secret, not_after) = self.secret_of(tenant, chunk).await?;
+         let master = self.master_key_for(env.system_epoch)?;
+         let opened = kiseki_crypto::object_key::open_object(&self.aead, &master, &secret, env);
 diff --git a/crates/kiseki-gateway/src/mem_gateway/seal.rs b/crates/kiseki-gateway/src/mem_gateway/seal.rs
-index 432ea80b..4ad83708 100644
+index 8c9690fb..ce2c850c 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/seal.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/seal.rs
-@@ -140,13 +140,9 @@ impl InMemoryGateway {
+@@ -205,13 +205,9 @@ impl InMemoryGateway {
              // seal + write_chunk path.
  
              let encrypt_started = std::time::Instant::now();

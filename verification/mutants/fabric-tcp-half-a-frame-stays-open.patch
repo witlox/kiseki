@@ -1,0 +1,12 @@
+--- a/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
++++ b/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
+@@ -87,8 +87,7 @@
+         };
+         runtime.spawn(async move {
+             tokio::time::sleep(wait).await;
+-            reader.abort();
+-            drop(write_half);
++            let _ = &reader; std::mem::forget(write_half);
+         });
+     }
+ }

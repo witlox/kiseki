@@ -10,7 +10,7 @@
 //!   is on a binary with the TCP-framed listener wired in.
 
 use async_trait::async_trait;
-use kiseki_chunk::FragmentSet;
+use kiseki_chunk::{FragmentSet, StoredSet};
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 use thiserror::Error;
@@ -87,5 +87,50 @@ pub trait FabricPeer: Send + Sync {
         &self,
         chunk_id: ChunkId,
         fragment_index: u32,
-    ) -> Result<Vec<FragmentSet>, FabricPeerError>;
+    ) -> Result<Vec<StoredSet>, FabricPeerError>;
+
+    /// One step of sealing a chunk again (ADR-003 Rev 3).
+    async fn reseal(&self, _step: ResealStep) -> Result<Resealed, FabricPeerError> {
+        Err(FabricPeerError::Unavailable(
+            "it cannot seal a chunk again".into(),
+        ))
+    }
+}
+
+/// What the leader of a shard asks a node for while a chunk is sealed again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResealStep {
+    /// Under which epoch it seals, and whether it takes parts now.
+    SealsUnder,
+    /// See [`kiseki_chunk::AsyncChunkOps::keep_durably`].
+    Keep {
+        /// Which part it is.
+        index: u32,
+        /// Where fragments go.
+        pool: String,
+        /// The part, sealed under the later key.
+        part: Envelope,
+        /// Of its ciphertext.
+        digest: [u8; 32],
+    },
+    /// See [`kiseki_chunk::AsyncChunkOps::drop_older`].
+    DropOlder {
+        /// The chunk.
+        chunk_id: ChunkId,
+        /// Which fragment of it.
+        index: u32,
+        /// What stays.
+        kept: FragmentSet,
+        /// The last epoch of which nothing stays.
+        up_to: u64,
+    },
+}
+
+/// The answer to a [`ResealStep`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Resealed {
+    /// It was done, or there was nothing to do. Of [`ResealStep::SealsUnder`]: it takes parts now.
+    pub done: bool,
+    /// Under which it seals, if that was asked. 0: it has no key.
+    pub epoch: u64,
 }

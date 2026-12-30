@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -384,7 +384,7 @@
+                     let why = format!("node {node} seals under epoch {its}, and this one {epoch}");
+                     return not(why);
+                 }
+-                Err(why) => return not(format!("node {node}: {why}")),
++                Err(_) => {}
+             }
+         }
+         *self.full.lock().lock_or_die("reseal.full") = full;

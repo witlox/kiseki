@@ -1,0 +1,19 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -175,7 +175,7 @@
+         }
+         // A sync of somebody else may be told about a failed write of ours.
+         let failed = pool.failed_syncs();
+-        let (extents, error) = write(&store.read(), bytes)?;
++        let locked = store.read(); let (extents, error) = write(&locked, bytes)?;
+         let written = Self {
+             extents,
+             pool,
+@@ -184,6 +184,7 @@
+         let on_disk = error.map_or(Ok(()), |e| Err(ChunkError::Io(e.to_string())));
+         let on_disk = on_disk.and_then(|()| written.flusher.flush());
+         let on_disk = on_disk.and_then(|()| written.reads_as(bytes.len(), digest, failed));
++        drop(locked);
+         match on_disk {
+             Ok(()) => Ok(written),
+             Err(e) => {

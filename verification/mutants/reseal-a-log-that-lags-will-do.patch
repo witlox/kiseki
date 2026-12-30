@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -272,7 +272,7 @@
+     async fn caught_up(&self, shard: ShardId) -> Result<(), String> {
+         let log = self.log.as_ref();
+         let caught_up = all_caught_up(log, vec![shard]).await;
+-        caught_up.map_err(|e| format!("shard {}: {e}", shard.0))?;
++        let _ = caught_up;
+         rows_caught_up(log, &self.rows, shard).await
+     }
+ 

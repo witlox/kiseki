@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -270,7 +270,7 @@
+         let changing = self.one_at_a_time(chunk_id);
+         let here = self.fragments_of(chunk_id, index);
+         let is_kept = |f: &&FragmentRecord| f.auth_tag == kept && f.durable;
+-        if !here.iter().any(|f| is_kept(&f) && f.system_epoch > up_to) {
++        if here.is_empty() {
+             return Ok(false);
+         }
+         let old = |f: &&FragmentRecord| f.system_epoch <= up_to;

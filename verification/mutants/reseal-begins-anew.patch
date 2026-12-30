@@ -1,0 +1,13 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -708,8 +708,9 @@
+         pace: Pace,
+         wanted: &(dyn Fn() -> bool + Send + Sync),
+     ) -> Round {
++        let _ = after;
+         let mut round = Round {
+-            at: after,
++            at: None,
+             ..Round::default()
+         };
+         let mut batch = Batch::default();

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -796,6 +796,9 @@
+                 return Ok(());
+             }
+             round.at = page.last;
++            if round.at.is_some() {
++                return self.finish(batch, up_to, pace, wanted, round).await;
++            }
+         }
+     }
+ 

@@ -79,6 +79,8 @@ each `ServerMetrics` field.
 | `kiseki_replaced_objects_waiting` | Gauge | (none) | Objects that another one has replaced, in the shards that this node leads, and that have not left yet ([why space does not come back](../operations/troubleshooting.md)). It falls by itself; if it does not, look for a retention hold. |
 | `kiseki_replaced_objects_removed_total` | Counter | (none) | Such objects that this node has removed. |
 | `kiseki_small_objects_freed_total` | Counter | (none) | Small objects whose bytes this node has freed, because no object has them any more. |
+| `kiseki_chunks_sealed_again_total` | Counter | (none) | Chunks that this node sealed again under a later system key and that have nothing under the old one any more ([retiring old epochs](key-management.md#retiring-old-epochs)). |
+| `kiseki_chunks_under_retiring_keys` | Gauge | (none) | While old epochs are being retired: chunks of the shards that this node leads which it had to leave under them, and at least 1 until it has looked at all of them. The log says why. 0 on all nodes does not mean that the old key can go. |
 | `kiseki_orphan_chunks_freed_total` | Counter | (none) | Chunks that no object ever had, freed on this node. |
 | `kiseki_pool_device_capacity_bytes` | Gauge | `pool`, `device_id`, `kind=total\|used\|free` | Per-device capacity, refreshed periodically. |
 

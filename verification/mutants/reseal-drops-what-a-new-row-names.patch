@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -660,7 +660,7 @@
+         let mut finished = Finished::default();
+         for (chunk_id, waiting) in std::mem::take(batch).waiting {
+             let now = self.slots(rows.places(&chunk_id).unwrap_or_default());
+-            let asked = now.iter().all(|slot| waiting.slots.contains(slot));
++            let asked = true;
+             let went = asked && self.drop_one(chunk_id, &waiting, up_to).await;
+             // Of a chunk that was deleted meanwhile nothing comes round.
+             if went || now.is_empty() {

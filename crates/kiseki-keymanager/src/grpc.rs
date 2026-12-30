@@ -5,13 +5,14 @@
 
 use std::sync::Arc;
 
-use kiseki_audit::{audit_text, Principal, Typed};
+use kiseki_audit::{audit_text, AuditText, Principal, Typed};
 use kiseki_common::tenancy::KeyEpoch as DomainKeyEpoch;
 use kiseki_proto::v1::key_manager_service_server::KeyManagerService;
 use kiseki_proto::v1::{
-    CurrentEpochRequest, CurrentEpochResponse, FetchMasterKeyRequest, FetchMasterKeyResponse,
-    KeyManagerHealthRequest, KeyManagerHealthResponse, RotateSystemKeyRequest,
-    RotateSystemKeyResponse,
+    CancelRetirementRequest, CancelRetirementResponse, CurrentEpochRequest, CurrentEpochResponse,
+    FetchMasterKeyRequest, FetchMasterKeyResponse, KeyManagerHealthRequest,
+    KeyManagerHealthResponse, RetireSystemKeysRequest, RetireSystemKeysResponse,
+    RotateSystemKeyRequest, RotateSystemKeyResponse,
 };
 use kiseki_transport::roles::{ROLE_FABRIC, ROLE_KEYSERVER};
 use tonic::{Request, Response, Status};
@@ -19,6 +20,7 @@ use tonic::{Request, Response, Status};
 use crate::epoch::KeyManagerOps;
 use crate::error::KeyManagerError;
 use crate::key_audit::{audited, InFlight, KeyAction, KeyAudit, KeyEventKind};
+use crate::retirement::Retirement;
 
 /// What a member that does not lead the key group says to an operator's
 /// call. It has attempted nothing, so the caller may ask the next one.
@@ -115,6 +117,76 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
 }
 
 impl<T: KeyManagerOps + ?Sized + 'static> KeyManagerGrpc<T> {
+    fn only_the_keyserver(&self, call: &str) -> Result<Arc<dyn KeyAudit>, Status> {
+        self.audit.clone().ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "{call}: only the keyserver changes the system key"
+            ))
+        })
+    }
+
+    /// One change of the system key at a time.
+    fn of_the_system_key(&self, admin: &str, what: AuditText) -> Result<KeyAction, Status> {
+        let slot = self
+            .rotating
+            .enter("rotation".into())
+            .map_err(|_| to_status(&KeyManagerError::RotationInProgress))?;
+        Ok(KeyAction {
+            kind: KeyEventKind::Rotation,
+            tenant: None,
+            actor: audit_text![Principal(admin)],
+            what,
+            slot: Some(slot),
+        })
+    }
+
+    /// Ask that nothing needs the epochs any more, recorded first (I-A7).
+    async fn retire_recorded(
+        &self,
+        audit: Arc<dyn KeyAudit>,
+        wanted: Retirement,
+    ) -> Result<(), Status> {
+        if !self.ops.leads().await {
+            return Err(not_leader());
+        }
+        let what = audit_text![
+            "retire the system key's epochs up to ",
+            wanted.up_to,
+            " (",
+            Typed(&wanted.reason),
+            "): retirement ",
+            wanted.id
+        ];
+        let action = self.of_the_system_key(&wanted.by, what)?;
+        let ops = self.ops.clone();
+        let retire = move || async move { ops.retire(wanted).await.map_err(|e| to_status(&e)) };
+        audited(audit, action, retire, |()| audit_text!["applied"]).await
+    }
+
+    async fn cancel_recorded(
+        &self,
+        audit: Arc<dyn KeyAudit>,
+        id: uuid::Uuid,
+        by: &str,
+        reason: &str,
+    ) -> Result<(), Status> {
+        if !self.ops.leads().await {
+            return Err(not_leader());
+        }
+        let what = audit_text![
+            "cancel the retirement ",
+            id,
+            " of the system key's epochs (",
+            Typed(reason),
+            ")"
+        ];
+        let action = self.of_the_system_key(by, what)?;
+        let ops = self.ops.clone();
+        let cancel =
+            move || async move { ops.cancel_retirement(id).await.map_err(|e| to_status(&e)) };
+        audited(audit, action, cancel, |()| audit_text!["applied"]).await
+    }
+
     /// Rotate, recorded first (I-A7). A follower's write would be refused:
     /// nothing is attempted, so nothing is recorded.
     async fn rotate_recorded(
@@ -126,17 +198,8 @@ impl<T: KeyManagerOps + ?Sized + 'static> KeyManagerGrpc<T> {
         if !self.ops.leads().await {
             return Err(not_leader());
         }
-        let slot = self
-            .rotating
-            .enter("rotation".into())
-            .map_err(|_| to_status(&KeyManagerError::RotationInProgress))?;
-        let action = KeyAction {
-            kind: KeyEventKind::Rotation,
-            tenant: None,
-            actor: audit_text![Principal(admin)],
-            what: audit_text!["rotate the system key (", Typed(reason), ")"],
-            slot: Some(slot),
-        };
+        let what = audit_text!["rotate the system key (", Typed(reason), ")"];
+        let action = self.of_the_system_key(admin, what)?;
         let ops = self.ops.clone();
         let rotate = move || async move { ops.rotate().await.map_err(|e| to_status(&e)) };
         audited(audit, action, rotate, |e| {
@@ -144,6 +207,28 @@ impl<T: KeyManagerOps + ?Sized + 'static> KeyManagerGrpc<T> {
         })
         .await
     }
+}
+
+/// A person changes the system key, not a machine (D26a, ADR-007 amendment
+/// 2026-12-26): no cluster role is enough. And says why.
+fn person_with_a_reason<R>(
+    request: &Request<R>,
+    what: &str,
+    reason: &str,
+) -> Result<String, Status> {
+    let admin = request
+        .peer_certs()
+        .and_then(|c| kiseki_transport::roles::admin_person(c.first()?.as_ref()))
+        .ok_or_else(|| {
+            Status::permission_denied(format!(
+                "{what} needs a cluster admin's own certificate (OU=admin, a name, and no SPIFFE \
+                 URI)"
+            ))
+        })?;
+    if reason.trim().is_empty() {
+        return Err(Status::invalid_argument(format!("{what} needs a reason")));
+    }
+    Ok(admin)
 }
 
 fn to_status(e: &KeyManagerError) -> Status {
@@ -158,7 +243,15 @@ fn to_status(e: &KeyManagerError) -> Status {
         // NOT_FOUND, so a caller cannot mistake it for one not yet created.
         KeyManagerError::Misconfigured(_)
         | KeyManagerError::TenantShredded
-        | KeyManagerError::ShredRefused(_) => Status::failed_precondition(e.to_string()),
+        | KeyManagerError::ShredRefused(_)
+        | KeyManagerError::RetirementRefused(_) => Status::failed_precondition(e.to_string()),
+    }
+}
+
+fn to_proto_retirement(r: &Retirement) -> kiseki_proto::v1::SystemKeyRetirement {
+    kiseki_proto::v1::SystemKeyRetirement {
+        id: r.id.as_bytes().to_vec(),
+        up_to: r.up_to,
     }
 }
 
@@ -239,6 +332,12 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
             retained,
             profile: self.profile.clone(),
             checks,
+            retirement: self
+                .ops
+                .retirement()
+                .await
+                .as_ref()
+                .map(to_proto_retirement),
         }))
     }
 
@@ -249,32 +348,47 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
         let _s = kiseki_tracing::span("KeyManagerService.RotateSystemKey");
         // A storage node's own handler would only mint an epoch the group
         // does not have, with no audit record (I-A7).
-        let Some(audit) = &self.audit else {
-            return Err(Status::failed_precondition(
-                "RotateSystemKey: only the keyserver rotates the system key",
-            ));
-        };
-        // A person rotates, not a machine (D26a, ADR-007 amendment
-        // 2026-12-26): no cluster role is enough.
-        let admin = request
-            .peer_certs()
-            .and_then(|c| kiseki_transport::roles::admin_person(c.first()?.as_ref()))
-            .ok_or_else(|| {
-                Status::permission_denied(
-                    "a system key rotation needs a cluster admin's own certificate (OU=admin, a \
-                     name, and no SPIFFE URI)",
-                )
-            })?;
+        let audit = self.only_the_keyserver("RotateSystemKey")?;
         let reason = &request.get_ref().triggered_by;
-        if reason.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "a system key rotation needs a reason",
-            ));
-        }
-        let new_epoch = self.rotate_recorded(audit.clone(), &admin, reason).await?;
+        let admin = person_with_a_reason(&request, "a system key rotation", reason)?;
+        let new_epoch = self.rotate_recorded(audit, &admin, reason).await?;
         Ok(Response::new(RotateSystemKeyResponse {
             new_epoch: Some(to_proto_epoch(new_epoch)),
         }))
+    }
+
+    async fn retire_system_keys(
+        &self,
+        request: Request<RetireSystemKeysRequest>,
+    ) -> Result<Response<RetireSystemKeysResponse>, Status> {
+        let _s = kiseki_tracing::span("KeyManagerService.RetireSystemKeys");
+        let audit = self.only_the_keyserver("RetireSystemKeys")?;
+        let RetireSystemKeysRequest { up_to, reason } = request.get_ref();
+        let by = person_with_a_reason(&request, "the retirement of a system key", reason)?;
+        let wanted = Retirement {
+            id: uuid::Uuid::new_v4(),
+            up_to: *up_to,
+            by,
+            reason: reason.clone(),
+            at_ms: crate::tenant_grpc::now_ms(),
+        };
+        let retirement = Some(to_proto_retirement(&wanted));
+        self.retire_recorded(audit, wanted).await?;
+        Ok(Response::new(RetireSystemKeysResponse { retirement }))
+    }
+
+    async fn cancel_retirement(
+        &self,
+        request: Request<CancelRetirementRequest>,
+    ) -> Result<Response<CancelRetirementResponse>, Status> {
+        let _s = kiseki_tracing::span("KeyManagerService.CancelRetirement");
+        let audit = self.only_the_keyserver("CancelRetirement")?;
+        let CancelRetirementRequest { id, reason } = request.get_ref();
+        let by = person_with_a_reason(&request, "to cancel a retirement", reason)?;
+        let id = uuid::Uuid::from_slice(id)
+            .map_err(|_| Status::invalid_argument("the id of a retirement has 16 bytes"))?;
+        self.cancel_recorded(audit, id, &by, reason).await?;
+        Ok(Response::new(CancelRetirementResponse {}))
     }
 
     async fn health(

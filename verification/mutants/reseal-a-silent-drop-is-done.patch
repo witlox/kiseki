@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -689,7 +689,6 @@
+                 Ok(answer) => all &= answer.done,
+                 Err(why) => {
+                     tracing::debug!(%chunk_id, %why, "a part under an old key stays for now");
+-                    all = false;
+                 }
+             }
+         }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2308,7 +2308,7 @@
+         let (secret, _) = self.secret_of(tenant, chunk).await?;
+         let old_master = self.master_key_for(old.system_epoch)?;
+         let master = self.master_key()?;
+-        if master.epoch.0 != epoch || old.chunk_id != chunk.chunk_id {
++        if old.chunk_id != chunk.chunk_id {
+             let why = "the key or the chunk is another one than was asked for";
+             return Err(GatewayError::ServiceUnavailable(why.into()));
+         }

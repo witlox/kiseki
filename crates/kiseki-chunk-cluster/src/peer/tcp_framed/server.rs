@@ -27,8 +27,8 @@ use tokio_rustls::TlsAcceptor;
 use crate::peer::tcp_framed::wire::{
     DeleteFragmentMeta, DeleteFragmentResponse, EnvelopeMeta, GetFragmentMeta,
     GetFragmentResponseMeta, HasFragmentMeta, HasFragmentResponse, PutFragmentMeta,
-    PutFragmentResponse, FABRIC_VERB_DELETE_FRAGMENT, FABRIC_VERB_GET_FRAGMENT,
-    FABRIC_VERB_HAS_FRAGMENT, FABRIC_VERB_PUT_FRAGMENT,
+    PutFragmentResponse, ResealMeta, FABRIC_VERB_DELETE_FRAGMENT, FABRIC_VERB_GET_FRAGMENT,
+    FABRIC_VERB_HAS_FRAGMENT, FABRIC_VERB_PUT_FRAGMENT, FABRIC_VERB_RESEAL,
 };
 use crate::server::ClusterChunkServer;
 
@@ -216,6 +216,7 @@ async fn dispatch(
         FABRIC_VERB_GET_FRAGMENT => handle_get_fragment(handler, view).await,
         FABRIC_VERB_DELETE_FRAGMENT => handle_delete_fragment(handler, view).await,
         FABRIC_VERB_HAS_FRAGMENT => handle_has_fragment(handler, view).await,
+        FABRIC_VERB_RESEAL => handle_reseal(handler, view).await,
         other => err_outcome(
             WireStatus::UnknownVerb,
             &format!("unknown fabric verb: {other}"),
@@ -323,7 +324,26 @@ async fn handle_has_fragment(
         Err(e) => return err_outcome(WireStatus::InvalidArgument, &format!("bad meta: {e}")),
     };
     let sets = handler.handle_fragment_sets(meta.chunk_id, meta.fragment_index);
-    ok_with(&HasFragmentResponse { sets: sets.await })
+    ok_with(&HasFragmentResponse::of(&sets.await))
+}
+
+// -- reseal ----------------------------------------------------------
+
+async fn handle_reseal(
+    handler: &ClusterChunkServer,
+    view: RequestFrameView<'_>,
+) -> (WireStatus, Vec<u8>, Vec<u8>) {
+    let meta: ResealMeta = match postcard::from_bytes(view.meta) {
+        Ok(m) => m,
+        Err(e) => return err_outcome(WireStatus::InvalidArgument, &format!("bad meta: {e}")),
+    };
+    match handler
+        .handle_reseal(meta.with_bulk(view.bulk.to_vec()))
+        .await
+    {
+        Ok(resealed) => ok_with(&resealed),
+        Err(e) => err_from_chunk(&e),
+    }
 }
 
 fn ok_with<T: serde::Serialize>(resp: &T) -> (WireStatus, Vec<u8>, Vec<u8>) {

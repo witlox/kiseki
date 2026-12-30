@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/sets.rs
++++ b/crates/kiseki-chunk-cluster/src/sets.rs
+@@ -18,7 +18,7 @@
+         held.iter().map(one)
+     };
+     let best = held.iter().flatten();
+-    let best = best.max_by_key(|s| (has(s.set).filter(|has| *has).count(), **s))?;
++    let best = best.max_by_key(|s| (has(s.set).filter(|has| *has).count(), s.set))?;
+     Some((best.set, has(best.set).collect()))
+ }
+ 

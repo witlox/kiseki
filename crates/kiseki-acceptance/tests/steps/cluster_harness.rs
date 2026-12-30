@@ -982,7 +982,10 @@ where
 /// together hardly fit into the memory of CI's machine: about 130 servers left
 /// 0.6 of 16 GB (run 52629137068), and the machine of run 52651053832 was shut
 /// down in the middle of it. One that more scenarios use is [`acquire_cached`].
-async fn acquire_own<F, Fut>(label: &str, start: F) -> Result<Arc<Mutex<ClusterHarness>>, String>
+pub async fn acquire_own<F, Fut>(
+    label: &str,
+    start: F,
+) -> Result<Arc<Mutex<ClusterHarness>>, String>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<ClusterHarness, String>>,

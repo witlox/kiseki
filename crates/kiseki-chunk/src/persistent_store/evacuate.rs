@@ -186,7 +186,8 @@ pub struct Evacuator {
 
 impl Evacuator {
     /// Of the store behind a [`SyncBridge`](crate::SyncBridge), whose lock every write has
-    /// from before it chooses a device until its record is in memory. See
+    /// from before it chooses a device until its record is in memory. Only `keep_durably` lets go of
+    /// it while the disk works, so it looks at the device's state again before it records. See
     /// [`SyncBridge::evacuator`](crate::SyncBridge::evacuator).
     pub(crate) fn new(
         store: Arc<RwLock<PersistentChunkStore>>,
@@ -423,7 +424,8 @@ impl Evacuator {
         }
         let changes = self.changes.load(Ordering::SeqCst);
         if *synced != Some(changes) {
-            // Who chose this device before it was closed has a record now, or gave up.
+            // Who chose this device before it was closed has a record now, or gave up, or will
+            // see that it is closed (`keep_durably`).
             drop(self.store.write());
             if let Err(e) = self.pool.sync_apart(device) {
                 tracing::warn!(error = %e, "a device that is emptied does not sync");
@@ -859,4 +861,4 @@ impl PersistentChunkStore {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

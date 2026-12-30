@@ -179,6 +179,10 @@ pub struct FragmentRecord {
     /// stored without it.
     #[serde(skip)]
     pub pool_name: String,
+    /// The bytes were read back after a sync that held (`ChunkOps::keep_durably`). Not
+    /// known any more after a restart.
+    #[serde(skip)]
+    pub durable: bool,
 }
 
 /// `[1 byte: version][postcard payload][pool name]` — same layout as
@@ -297,6 +301,7 @@ mod tests {
             tenant_epoch: Some(3),
             tenant_wrapped_material: Some(vec![4; 8]),
             pool_name: "pool-fast".into(),
+            durable: false,
         };
         let bytes = encode_fragment(&r).unwrap();
         assert_eq!(bytes[0], CHUNK_RECORD_SCHEMA_VERSION);
@@ -309,6 +314,7 @@ mod tests {
         assert!(bytes.starts_with(&old));
         let nameless = FragmentRecord {
             pool_name: String::new(),
+            durable: false,
             ..r
         };
         assert_eq!(decode_fragment(&old).unwrap(), nameless);

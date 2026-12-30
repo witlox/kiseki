@@ -41,7 +41,7 @@ use kiseki_crypto::hkdf::master_key_check;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::master_keys::{MasterKeyRing, MasterKeySlot};
 use kiseki_keymanager::keyserver_client::{
-    fetch_master_key_epochs, KeyserverClientConfig, MasterKeyEpochs,
+    fetch_master_key_epochs, KeyserverClientConfig, MasterKeyEpochs, Retiring,
 };
 
 use crate::config::TlsFiles;
@@ -418,13 +418,15 @@ fn next_ring(
 
 /// After the node holds its keys: every `interval`, mirror the
 /// keyserver's epochs into `slot` (GH #358). `on_promote` runs with the
-/// new current key whenever the sealing epoch changes. Only for a
+/// new current key whenever the sealing epoch changes. `retiring` gets what is asked for
+/// of the older ones. Only for a
 /// keyserver source; an unreachable keyserver leaves the slot as it is.
 pub fn spawn_rotation_watch(
     source: &MasterKeySource,
     slot: MasterKeySlot,
     latest: Arc<LatestEpoch>,
     interval: Duration,
+    retiring: tokio::sync::watch::Sender<Option<Retiring>>,
     on_promote: Arc<dyn Fn(&SystemMasterKey) + Send + Sync>,
 ) {
     let MasterKeySource::Keyserver(cfg) = source.clone() else {
@@ -439,7 +441,12 @@ pub fn spawn_rotation_watch(
                 continue;
             };
             let next = match fetch_master_key_epochs(&cfg, &held.epochs()).await {
-                Ok(update) => next_ring(&held, update, &latest),
+                Ok(update) => {
+                    let wanted = update.retiring;
+                    next_ring(&held, update, &latest).inspect(|_| {
+                        retiring.send_if_modified(|now| std::mem::replace(now, wanted) != wanted);
+                    })
+                }
                 Err(e) => Err(e),
             };
             match next {
@@ -609,6 +616,7 @@ mod tests {
             current: KeyEpoch(current),
             retained: retained.iter().map(|e| KeyEpoch(*e)).collect(),
             fetched: fetched.iter().map(|e| k(*e)).collect(),
+            retiring: None,
         }
     }
 

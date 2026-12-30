@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -651,7 +651,7 @@
+         let shards = self.scrub.shards_caught_up().await?;
+         if !std::mem::replace(&mut batch.clocks_known, true) {
+             // This node may have heard only now how far the clocks of the writers are.
+-            last_yes.wall_ms = last_yes.wall_ms.max(self.scrub.log().settled_ms());
++            let _ = self.scrub.log().settled_ms();
+         }
+         if !all_decided(self.scrub.log(), &shards, *last_yes).await? {
+             return Ok(None);

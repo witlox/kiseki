@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -205,7 +205,7 @@
+             self.left.set(0);
+             return false;
+         }
+-        let before_it = before.take().filter(|p| p.request == request);
++        let before_it = before.take().filter(|p| p.request == request && !p.lacks(&led));
+         let mut pass = if let Some(mut pass) = before_it {
+             pass.has_gaps |= pass.at.is_some() && pass.lacks(&led);
+             pass.led = led;

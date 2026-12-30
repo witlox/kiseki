@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -187,7 +187,6 @@
+         match on_disk {
+             Ok(()) => Ok(written),
+             Err(e) => {
+-                written.given_up();
+                 Err(e)
+             }
+         }

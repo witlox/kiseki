@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -819,7 +819,7 @@
+             .clamp(Duration::from_millis(20), Duration::from_secs(5));
+         let began = Instant::now();
+         while !batch.is_empty() {
+-            let why = if wanted() {
++            let why = if true {
+                 match self.drop_older(batch, up_to).await {
+                     Ok(Some(finished)) => {
+                         round.done += finished.done as u64;

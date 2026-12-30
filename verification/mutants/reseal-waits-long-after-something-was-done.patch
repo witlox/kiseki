@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -231,7 +231,7 @@
+         // to do is not the last.
+         let nothing = pass.left + pass.done == 0;
+         let is_last = is_over && nothing && !pass.has_gaps && !pass.left_one_out;
+-        if pass.done > 0 || pass.has_gaps || is_last {
++        if pass.has_gaps || is_last {
+             pass.in_vain = 0;
+         } else if is_over {
+             pass.in_vain += 1;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -374,7 +374,7 @@
+         let mut full = BTreeSet::new();
+         for (node, answer) in join_all(asked).await {
+             match answer {
+-                Ok(its) if its.epoch == epoch => {
++                Ok(its) if its.epoch == epoch || true => {
+                     if !its.done {
+                         full.insert(*node);
+                     }

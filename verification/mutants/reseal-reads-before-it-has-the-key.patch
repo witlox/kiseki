@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -520,7 +520,7 @@
+         }
+         // Before all of it is read for nothing.
+         let can_open = self.sealing.can_open(tenant, named).await;
+-        can_open.map_err(NotKept::This)?;
++        let _ = can_open;
+         let old = self.read(&id, of_chunk).await.map_err(NotKept::This)?;
+         let new = self.sealing.seal_again(tenant, named, &old, epoch).await;
+         let new = new.map_err(NotKept::This)?;

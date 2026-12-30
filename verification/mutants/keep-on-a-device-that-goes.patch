@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -216,7 +216,7 @@
+             let device = self.pool.shown(&self.pool.device_of(e));
+             device.is_none_or(|d| d.place.state != PlaceState::Healthy)
+         };
+-        if self.extents.iter().any(apart) {
++        if self.extents.iter().any(apart) && false {
+             self.given_up();
+             return Err(ChunkError::Io("the device is emptied now".into()));
+         }

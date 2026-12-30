@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -451,7 +451,7 @@
+                 why: why.clone(),
+             };
+             failing.insert(node, its);
+-            all = Err(why);
++            all = Ok(()); drop(why);
+         }
+         all
+     }

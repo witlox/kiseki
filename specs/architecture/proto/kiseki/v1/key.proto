@@ -26,6 +26,14 @@ service KeyManagerService {
   // cluster admin (OU=admin); `triggered_by` is the reason, required.
   rpc RotateSystemKey(RotateSystemKeyRequest) returns (RotateSystemKeyResponse);
 
+  // Ask that nothing needs an epoch and those before it any more (ADR-003
+  // Rev 3): the storage nodes seal again what is under them. Destroys no key.
+  // The keyserver only, for a cluster admin (OU=admin).
+  rpc RetireSystemKeys(RetireSystemKeysRequest) returns (RetireSystemKeysResponse);
+
+  // Give a retirement up. What is sealed again already stays so.
+  rpc CancelRetirement(CancelRetirementRequest) returns (CancelRetirementResponse);
+
   // Health check.
   rpc Health(KeyManagerHealthRequest) returns (KeyManagerHealthResponse);
 }
@@ -114,7 +122,30 @@ message CurrentEpochResponse {
   // node that holds another one under the same number refuses the answer. Empty
   // from a keyserver of an earlier version.
   repeated KeyCheck checks = 4;
+  // Which epochs are being retired, if any are.
+  SystemKeyRetirement retirement = 5;
 }
+
+message SystemKeyRetirement {
+  bytes id = 1; // 16 bytes
+  uint64 up_to = 2; // this epoch and all before it
+}
+
+message RetireSystemKeysRequest {
+  uint64 up_to = 1; // below the current epoch
+  string reason = 2; // required
+}
+
+message RetireSystemKeysResponse {
+  SystemKeyRetirement retirement = 1;
+}
+
+message CancelRetirementRequest {
+  bytes id = 1; // 16 bytes
+  string reason = 2; // required
+}
+
+message CancelRetirementResponse {}
 
 message KeyCheck {
   uint64 epoch = 1;

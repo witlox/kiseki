@@ -1,8 +1,8 @@
 --- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
 +++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
-@@ -244,7 +244,7 @@
-     /// yet would be missing.
-     pub async fn live_rows(&self) -> Result<LiveRows, kiseki_log::error::LogError> {
+@@ -248,7 +248,7 @@
+         &self,
+     ) -> Result<Vec<ShardId>, kiseki_log::error::LogError> {
          // The control plane may have made a shard that this node does not have yet.
 -        if !self.local.may_reclaim(kiseki_chunk::Cover::Nothing).await {
 +        if false {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/frozen.rs
++++ b/crates/kiseki-composition/src/persistent/frozen.rs
+@@ -216,7 +216,7 @@
+         after: Option<CompositionId>,
+         at_most: usize,
+     ) -> Read<Vec<(Composition, Option<ShardId>)>> {
+-        let behind = |id: &&CompositionId| after.is_none_or(|after| id.0 > after.0);
++        let behind = |id: &&CompositionId| after.is_none_or(|after| id.0 >= after.0);
+         let mut ids: Vec<_> = self.rows.keys().filter(behind).collect();
+         ids.sort_unstable_by_key(|id| id.0);
+         let row = |id: &CompositionId| (self.rows[id].clone(), self.owner.get(id).copied());

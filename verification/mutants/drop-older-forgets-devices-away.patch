@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -279,7 +279,7 @@
+             let away = self.away.lock().lock_or_die("persistent_store.away");
+             let there = away.get(chunk_id).into_iter().flat_map(|a| &a.fragments);
+             let there = there.filter(|f| f.fragment_index == index).filter(old);
+-            there.map(part_of).collect()
++            there.map(part_of).take(0).collect()
+         };
+         let old: Vec<&FragmentRecord> = here.iter().filter(old).collect();
+         if gone.is_empty() && old.is_empty() {

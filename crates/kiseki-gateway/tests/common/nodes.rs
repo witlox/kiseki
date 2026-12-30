@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use kiseki_chunk::persistent_store::PersistentChunkStore;
-use kiseki_chunk::{AsyncChunkOps, FragmentSet, WHOLE_COPY};
+use kiseki_chunk::{AsyncChunkOps, FragmentSet, StoredSet, WHOLE_COPY};
 use kiseki_chunk_cluster::ec::EcStrategy;
 use kiseki_chunk_cluster::peer::{FabricPeer, FabricPeerError};
 use kiseki_chunk_cluster::{ClusterCfg, ClusteredChunkStore};
@@ -99,7 +99,7 @@ impl FabricPeer for NodePeer {
         &self,
         id: ChunkId,
         index: u32,
-    ) -> Result<Vec<FragmentSet>, FabricPeerError> {
+    ) -> Result<Vec<StoredSet>, FabricPeerError> {
         self.reach()?;
         Ok(self.local.fragment_sets(&id, index).await)
     }

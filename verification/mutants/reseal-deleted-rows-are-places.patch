@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -248,7 +248,7 @@
+         let mut places = None;
+         for shard in (self.shards)() {
+             let row = self.log.cluster_chunk_state_get(shard, tenant, chunk_id);
+-            if let Some(row) = row.await?.filter(|row| !row.tombstoned) {
++            if let Some(row) = row.await? {
+                 let places = places.get_or_insert_with(Vec::new);
+                 places.extend(candidate((tenant, chunk_id, row)));
+             }

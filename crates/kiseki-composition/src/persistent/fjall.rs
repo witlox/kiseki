@@ -2553,6 +2553,31 @@ mod tests {
         assert_eq!(base.last_applied, SequenceNumber(8));
     }
 
+    /// Page after page, each row once, with the shard that wrote it.
+    #[test]
+    fn the_rows_of_a_frozen_store_come_by_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallStorage::open(dir.path()).unwrap();
+        let shard = ShardId(uuid::Uuid::from_u128(10));
+        let three = [1, 2, 4].map(make_comp).to_vec();
+        let batch = hyd_batch(shard, three, Vec::new(), 7);
+        store.apply_hydration_batch(batch).unwrap();
+        // No log wrote this one.
+        store.put(make_comp(3)).unwrap();
+        let frozen = store.freeze().unwrap();
+        store.put(make_comp(5)).unwrap();
+
+        let page = |after: Option<u8>, at_most| -> Vec<_> {
+            let after = after.map(|n| make_comp(n).id);
+            let rows = frozen.rows_after(after, at_most).unwrap();
+            rows.into_iter().map(|(row, of)| (row.id, of)).collect()
+        };
+        let [one, two, three, four] = [1, 2, 3, 4].map(|n| make_comp(n).id);
+        assert_eq!(page(None, 2), [(one, Some(shard)), (two, Some(shard))]);
+        assert_eq!(page(Some(2), 2), [(three, None), (four, Some(shard))]);
+        assert_eq!(page(Some(4), 2), []);
+    }
+
     /// Whichever way a directory comes into the store, and after a restart.
     #[test]
     fn a_store_knows_that_it_has_directories() {

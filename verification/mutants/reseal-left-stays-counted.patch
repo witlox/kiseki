@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -176,7 +176,6 @@
+                 let request = *self.retiring.borrow_and_update();
+                 let Some(request) = request else {
+                     pass = None;
+-                    self.left.set(0);
+                     if self.retiring.changed().await.is_err() {
+                         return;
+                     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/grpc.rs
++++ b/crates/kiseki-keymanager/src/grpc.rs
+@@ -373,7 +373,7 @@
+             at_ms: crate::tenant_grpc::now_ms(),
+         };
+         let retirement = Some(to_proto_retirement(&wanted));
+-        self.retire_recorded(audit, wanted).await?;
++        let _ = audit; self.ops.retire(wanted).await.map_err(|e| to_status(&e))?;
+         Ok(Response::new(RetireSystemKeysResponse { retirement }))
+     }
+ 
