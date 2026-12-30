@@ -2567,6 +2567,7 @@ impl CompositionStore {
         if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
             return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
         }
+        upload.used = std::time::Instant::now();
         if let Some(listed) = listed {
             upload.choose(listed)?;
         }
@@ -2677,11 +2678,51 @@ impl CompositionStore {
             return;
         }
         if let Some((upload, _)) = multiparts.remove(upload_id) {
-            let mut sent = self.sent_completions.lock();
-            for try_ in upload.sent {
-                sent.remove(&try_.object);
-            }
+            self.forget_tries(upload);
         }
+    }
+
+    fn forget_tries(&self, upload: MultipartUpload) {
+        let mut sent = self.sent_completions.lock();
+        for try_ in upload.sent {
+            sent.remove(&try_.object);
+        }
+    }
+
+    /// Drop the uploads for which their clients have done nothing for so long: most are of clients
+    /// that are gone, and the parts would stay for ever. Returns their ids. One that is being
+    /// completed is left alone, and so is one with a try that the log may still take
+    /// ([`Self::completion_failed`] ends that).
+    pub fn retire_idle_uploads(&self, at_least: std::time::Duration) -> Vec<String> {
+        let mut ids = self.idle_uploads(at_least);
+        let mut multiparts = self.multiparts.lock();
+        ids.retain(|id| {
+            let ended = |u: &MultipartUpload| u.is_idle_for(at_least) && u.sent.is_empty();
+            let ends = multiparts.get(id).is_some_and(|(u, _)| ended(u));
+            if ends {
+                multiparts.remove(id);
+            }
+            ends
+        });
+        ids
+    }
+
+    /// The uploads for which their clients have done nothing for so long, and that are not being
+    /// completed.
+    #[must_use]
+    pub fn idle_uploads(&self, at_least: std::time::Duration) -> Vec<String> {
+        let multiparts = self.multiparts.lock();
+        let idle = multiparts.iter();
+        let idle = idle.filter(|(_, (upload, _))| upload.is_idle_for(at_least));
+        idle.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The chunks of all parts of uploads that go on here. No row names them yet.
+    #[must_use]
+    pub fn open_parts(&self) -> Vec<ChunkId> {
+        let multiparts = self.multiparts.lock();
+        let parts = multiparts.values().flat_map(|(upload, _)| &upload.parts);
+        parts.map(|part| part.chunk_id).collect()
     }
 
     /// Return a snapshot of the parts uploaded for a multipart
@@ -3203,6 +3244,36 @@ mod tests {
         assert!(matches!(
             result,
             Err(CompositionError::ReadOnlyNamespace(_))
+        ));
+    }
+
+    /// F-D7: an upload that its client gave up without a word goes, one that goes on stays.
+    #[test]
+    fn an_idle_upload_is_dropped_and_one_in_use_is_not() {
+        use std::time::Duration;
+        const IDLE: Duration = Duration::from_millis(300);
+        let store = setup();
+        let start = || store.start_multipart(test_ns()).unwrap();
+        let [idle, fed, tried, ending] = [start(), start(), start(), start()];
+        let part = |upload: &str, n: u8| {
+            let chunk = ChunkRef::new(ChunkId([n; 32]), Vec::new());
+            store.upload_part(upload, u32::from(n), chunk, 1)
+        };
+        for upload in [&idle, &fed, &tried, &ending] {
+            part(upload, 1).unwrap();
+        }
+        // Its completion is under way, however long it takes.
+        store.finalize_multipart(&ending).unwrap();
+        assert_eq!(store.retire_idle_uploads(IDLE), [] as [String; 0]);
+        std::thread::sleep(IDLE);
+        part(&fed, 2).unwrap();
+        store.begin_completion(&tried, None, None).unwrap();
+        let dropped = store.retire_idle_uploads(IDLE);
+        assert_eq!(dropped, std::slice::from_ref(&idle));
+        assert_eq!(store.open_parts().len(), 4);
+        assert!(matches!(
+            part(&idle, 2),
+            Err(CompositionError::MultipartNotFound(_))
         ));
     }
 

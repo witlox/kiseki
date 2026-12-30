@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2697,7 +2697,7 @@
+         let mut ids = self.idle_uploads(at_least);
+         let mut multiparts = self.multiparts.lock();
+         ids.retain(|id| {
+-            let ended = |u: &MultipartUpload| u.is_idle_for(at_least) && u.sent.is_empty();
++            let ended = |u: &MultipartUpload| u.is_idle_for(at_least);
+             let ends = multiparts.get(id).is_some_and(|(u, _)| ended(u));
+             if ends {
+                 multiparts.remove(id);

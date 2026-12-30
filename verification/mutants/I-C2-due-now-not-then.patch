@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -150,7 +150,7 @@
+         let step = shared_step(self.dying.grace());
+         let mut moment = kept.unwrap_or_else(|| now.at_full(step));
+         *waits = None;
+-        let then = moment.at;
++        let then = now.at;
+         let mut due = self.dying.due(then);
+         if !self.local.may_reclaim(Cover::Holds).await {
+             let whose = |id: &ChunkId| tenants.get(id).into_iter().flatten();

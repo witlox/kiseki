@@ -1,9 +1,6 @@
 //! Production adapters for the [`crate::scrub_scheduler::ScrubScheduler`]
 //! trait dependencies (Phase 16d step 4).
 //!
-//! - [`LocalChunkDeleter`] wraps an `Arc<dyn AsyncChunkOps>` and
-//!   implements [`crate::OrphanDeleter`] by deleting every locally-
-//!   held fragment of a confirmed-orphan chunk.
 //! - [`FabricAvailabilityOracle`] wraps a peer list +
 //!   `Vec<Arc<dyn FabricPeer>>` and implements
 //!   [`crate::FragmentAvailabilityOracle`] via per-peer
@@ -12,7 +9,7 @@
 //!   [`crate::Repairer`] via `GetFragment` from the healthy source
 //!   + `PutFragment` to the missing destination.
 //!
-//! All three are thin (~30 LOC each); the heavy lifting lives in
+//! Both are thin (~30 LOC each); the heavy lifting lives in
 //! the orchestrators and the scrub primitives shipped in 16b/16c.
 
 use std::collections::HashMap;
@@ -23,42 +20,8 @@ use kiseki_chunk::{pool_of, AsyncChunkOps, FragmentSet, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId, OrgId};
 
 use crate::peer::FabricPeer;
-use crate::scrub::{FragmentAvailabilityOracle, OrphanDeleter, Repairer};
+use crate::scrub::{FragmentAvailabilityOracle, Repairer};
 use crate::sets::most_complete;
-
-/// Production [`OrphanDeleter`] backed by an `AsyncChunkOps`. On
-/// reclaim it lists every `fragment_index` held locally for the
-/// chunk and deletes each one. Whole-envelope chunks aren't
-/// reclaimed here (the orphan-fragment scrub specifically targets
-/// fragments — whole envelopes always have a `cluster_chunk_state`
-/// pairing because the gateway emits `ChunkAndDelta` on every write).
-pub struct LocalChunkDeleter {
-    local: Arc<dyn AsyncChunkOps>,
-}
-
-impl LocalChunkDeleter {
-    /// Wrap a local store as a deleter.
-    #[must_use]
-    pub fn new(local: Arc<dyn AsyncChunkOps>) -> Self {
-        Self { local }
-    }
-}
-
-#[async_trait]
-impl OrphanDeleter for LocalChunkDeleter {
-    async fn delete(&self, chunk_id: ChunkId) -> Result<bool, String> {
-        let fragments = self.local.list_fragments(&chunk_id).await;
-        let mut deleted_any = false;
-        for index in fragments {
-            match self.local.delete_fragment(&chunk_id, index).await {
-                Ok(true) => deleted_any = true,
-                Ok(false) => {} // already absent (race with another scrub pass)
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Ok(deleted_any)
-    }
-}
 
 /// Production [`FragmentAvailabilityOracle`] that runs
 /// `HasFragment` against every peer in the placement list. Peers
@@ -356,47 +319,6 @@ mod tests {
             ..Default::default()
         });
         Arc::new(SyncBridge::new(store))
-    }
-
-    fn fragment(chunk: u8) -> Envelope {
-        Envelope {
-            chunk_id: cid(chunk),
-            ciphertext: vec![chunk; 2],
-            auth_tag: [1; 16],
-            nonce: [1; 12],
-            system_epoch: kiseki_common::tenancy::KeyEpoch(1),
-            tenant_epoch: None,
-            tenant_wrapped_material: None,
-        }
-    }
-
-    /// Phase 16d step 4: deleter walks `list_fragments` + drops each
-    /// index. After the call `list_fragments` returns empty for the
-    /// chunk.
-    #[tokio::test]
-    async fn local_chunk_deleter_drops_every_fragment_index() {
-        let store = local();
-        store.write_fragment(0, fragment(0xA1), "p").await.unwrap();
-        store.write_fragment(2, fragment(0xA1), "p").await.unwrap();
-        store.write_fragment(5, fragment(0xA1), "p").await.unwrap();
-
-        let deleter = LocalChunkDeleter::new(Arc::clone(&store));
-        let removed = deleter.delete(cid(0xA1)).await.expect("delete");
-        assert!(removed, "should report at least one fragment deleted");
-
-        assert!(
-            store.list_fragments(&cid(0xA1)).await.is_empty(),
-            "all fragments must be gone after deleter sweep",
-        );
-    }
-
-    /// Idempotent delete — no fragments, no-op, returns false.
-    #[tokio::test]
-    async fn local_chunk_deleter_is_idempotent_on_absent() {
-        let store = local();
-        let deleter = LocalChunkDeleter::new(store);
-        let removed = deleter.delete(cid(0xBA)).await.expect("absent");
-        assert!(!removed, "no fragments → reports not-removed");
     }
 
     /// Test peer that only answers `has_fragment` + `delete`/`put` for

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -1217,7 +1217,7 @@
+                 }
+             }
+         });
+-        futures::future::join_all(asked).await;
++        asked.take(2).collect::<FuturesUnordered<_>>().next().await;
+     }
+ 
+     async fn delete_distributed(

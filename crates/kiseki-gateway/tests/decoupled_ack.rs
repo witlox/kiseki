@@ -237,8 +237,10 @@ impl LogOps for DecoupledSpyLog {
         &self,
         shard_id: ShardId,
         chunk_id: kiseki_common::ids::ChunkId,
+        lost: bool,
     ) -> Result<Option<Vec<u8>>, LogError> {
         assert_eq!(shard_id, test_shard());
+        assert!(lost, "the row needs the bytes");
         let elsewhere = self.elsewhere.lock().unwrap();
         let found = elsewhere.iter().find(|(id, _)| *id == chunk_id);
         Ok(found.map(|(_, bytes)| bytes.clone()))
@@ -2738,6 +2740,34 @@ async fn an_abort_waits_for_the_tries_before_it() {
             assert!(matches!(again, Err(GatewayError::NotFound(_))), "{again:?}");
         }
     }
+}
+
+/// F-D7. An upload that its client left is given up after its time, but not while the log may still
+/// take a try of its completion: the object would have lost its parts.
+#[tokio::test]
+async fn an_idle_upload_waits_for_the_tries_before_it() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let up = refused_completion(&log, &gw).await;
+    let landed = refused_completion(&log, &gw).await;
+    hydrate::apply(&gw, sent(&log)[1].append.clone()).await;
+    let idle = std::time::Duration::ZERO;
+    gw.keep_open_uploads(idle).await;
+    assert_eq!(
+        gw.compositions_handle().open_parts().len(),
+        1,
+        "the first one's"
+    );
+    let gone = gw.abort_multipart(&landed).await;
+    assert!(matches!(gone, Err(GatewayError::NotFound(_))), "{gone:?}");
+    let asked = log.given_up.lock().unwrap().clone();
+    assert_eq!(asked, [sent(&log)[0].perspective_seq]);
+
+    *log.decided.lock().unwrap() = Some(0);
+    gw.keep_open_uploads(idle).await;
+    assert_eq!(gw.compositions_handle().open_parts().len(), 0);
+    let gone = gw.abort_multipart(&up).await;
+    assert!(matches!(gone, Err(GatewayError::NotFound(_))), "{gone:?}");
 }
 
 /// ADR-047 R3-6: a shard that does not take the key has stored nothing. The

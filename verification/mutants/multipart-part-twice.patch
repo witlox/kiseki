@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-composition/src/multipart.rs b/crates/kiseki-composition/src/multipart.rs
 --- a/crates/kiseki-composition/src/multipart.rs
 +++ b/crates/kiseki-composition/src/multipart.rs
-@@ -88,7 +88,7 @@
-         }
+@@ -102,7 +102,7 @@
+         self.used = std::time::Instant::now();
          let number = part.part_number;
          match self.parts.binary_search_by_key(&number, |p| p.part_number) {
 -            Ok(at) => self.parts[at] = part,

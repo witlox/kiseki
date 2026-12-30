@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -87,7 +87,7 @@
+         let past = self.wall_ms % step;
+         let at = self.at.checked_sub(Duration::from_millis(past));
+         at.map_or(self, |at| Self {
+-            at,
++            at: at + Duration::from_millis(past),
+             wall_ms: self.wall_ms - past,
+         })
+     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -184,7 +184,7 @@
+         // A node that was away can bring back a write that nobody acknowledged, however old it is.
+         // Before the rows are looked at: those of the ones that got in are there then.
+         let decided = all_decided(self.log.as_ref(), &shards, first_look.moment).await;
+-        if !decided.map_err(text)? {
++        if !decided.map_err(text)? && shards.is_empty() {
+             return Ok(Step::Wait(
+                 "a shard can still take a write from before the search",
+             ));

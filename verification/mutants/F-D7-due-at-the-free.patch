@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -204,7 +204,7 @@
+         self.stays(old, &named);
+         let (mut freed, mut stay) = (0, 0);
+         for id in old.iter() {
+-            match self.local.free_orphan(id, then, self.ttl).await {
++            match self.local.free_orphan(id, then.max(Instant::now()), self.ttl).await {
+                 Ok(here) => {
+                     let here = u64::from(here == Some(true));
+                     freed += here;

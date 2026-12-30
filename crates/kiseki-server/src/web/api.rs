@@ -34,6 +34,8 @@ pub struct UiState {
     /// presence by calling `list_fragments` on this handle. Operators
     /// use the endpoint to debug placement / GC / under-replication.
     pub local_chunk_store: Option<Arc<dyn kiseki_chunk::AsyncChunkOps>>,
+    /// The small objects of this node, for the same route.
+    pub small_objects: Option<Arc<kiseki_chunk::SmallObjectStore>>,
     /// Cluster-control state machine handle (ADR-033 §4): exposes the
     /// per-namespace shard maps the `/cluster/info` `shards` field
     /// (ADR-008 rev 2) projects. `None` on single-node deployments.
@@ -839,7 +841,7 @@ async fn admin_test_chunk(
 
     let (has_chunk, fragments_local, fragment0_bytes) = match state.local_chunk_store.as_ref() {
         Some(store) => {
-            let has = store.list_chunk_ids().await.contains(&chunk_id);
+            let has = store.refcount(&chunk_id).await.is_ok();
             // EC mode tracks fragment indices separately; Replication
             // mode stores the whole chunk under one key (so this is
             // empty even when has_chunk == true). Both are useful for
@@ -859,6 +861,8 @@ async fn admin_test_chunk(
         }
         None => (false, Vec::new(), None),
     };
+    let small = state.small_objects.as_ref();
+    let small = small.and_then(|store| store.get(&chunk_id).ok().flatten());
 
     (
         axum::http::StatusCode::OK,
@@ -869,6 +873,7 @@ async fn admin_test_chunk(
             "has_chunk_local": has_chunk,
             "fragments_local": fragments_local,
             "fragment0_bytes": fragment0_bytes,
+            "small_object_bytes": small.map(|bytes| bytes.len()),
         })),
     )
 }
@@ -1367,6 +1372,7 @@ mod cluster_info_rev2_tests {
             },
             compositions: None,
             local_chunk_store: None,
+            small_objects: None,
             cluster_control: Some(Arc::new(state)),
             cluster_control_store: None,
             rights: None,
@@ -1458,6 +1464,7 @@ mod cluster_info_rev2_tests {
             },
             compositions: None,
             local_chunk_store: None,
+            small_objects: None,
             cluster_control: None,
             cluster_control_store: None,
             rights: None,
@@ -1549,6 +1556,7 @@ mod ui_router_auth_tests {
             },
             compositions: None,
             local_chunk_store: None,
+            small_objects: None,
             cluster_control: None,
             cluster_control_store: None,
             rights: None,
@@ -1855,6 +1863,7 @@ mod admin_inspect_composition_tests {
             },
             compositions: Some(store),
             local_chunk_store: None,
+            small_objects: None,
             cluster_control: None,
             cluster_control_store: None,
             rights: None,

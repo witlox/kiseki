@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -211,7 +211,7 @@
+                     self.freed.inc_by(here);
+                 }
+                 // This one is held, or cannot be freed now. The others can.
+-                Err(e) if self.local.may_reclaim(Cover::Holds).await => {
++                Err(e) if !self.local.may_reclaim(Cover::Holds).await => {
+                     tracing::debug!(chunk = %id, error = %e, "an orphaned chunk stays");
+                     stay += 1;
+                 }

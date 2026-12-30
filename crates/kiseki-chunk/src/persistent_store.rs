@@ -1362,12 +1362,20 @@ impl ChunkOps for PersistentChunkStore {
             .ok_or(ChunkError::NotFound(*chunk_id))
     }
 
-    /// Enumerate every chunk whose envelope metadata is currently
-    /// loaded for this node. Used by the orphan-fragment scrub and by
-    /// `/admin/test/chunk/{id}` to answer "is this chunk present locally?".
+    /// Every chunk of which this node has something: a copy, a fragment, or
+    /// the record of an EC chunk that was written here. Used by the search
+    /// for orphaned chunks (F-D7).
     fn list_chunk_ids(&self) -> Vec<ChunkId> {
-        let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-        chunks.keys().copied().collect()
+        let mut ids: HashSet<ChunkId> = {
+            let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+            chunks.keys().copied().collect()
+        };
+        let fragments = self
+            .fragments
+            .lock()
+            .lock_or_die("persistent_store.fragments");
+        ids.extend(fragments.keys().map(|(id, _)| *id));
+        ids.into_iter().collect()
     }
 
     fn write_fragment(&self, index: u32, fragment: Envelope, pool: &str) -> Result<(), ChunkError> {
@@ -1970,7 +1978,12 @@ mod tests {
         let mut listed: Vec<u8> = store.list_chunk_ids().iter().map(|id| id.0[0]).collect();
         listed.retain(|n| chunks.iter().any(|c| c.chunk_id.0[0] == *n));
         listed.sort_unstable();
-        assert_eq!(listed, here, "the scrub goes by this list");
+        let has = |c: &&Envelope| {
+            let n = c.chunk_id.0[0];
+            here.contains(&n) || !store.list_fragments(&c.chunk_id).is_empty()
+        };
+        let any: Vec<u8> = chunks.iter().filter(has).map(|c| c.chunk_id.0[0]).collect();
+        assert_eq!(listed, any, "the search for orphans goes by this list");
         here
     }
 
@@ -2341,6 +2354,8 @@ mod tests {
             sets.sort_unstable();
             assert_eq!(sets, [[1; 16], [2; 16]], "{opened}");
             assert_eq!(store.list_fragments(&id), [3]);
+            // F-D7: the search for orphans has to hear of it.
+            assert_eq!(store.list_chunk_ids(), [id]);
             drop(store);
             store = open_devices(dir.path(), &["a"]);
         }

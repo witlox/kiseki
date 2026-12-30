@@ -124,8 +124,7 @@ async fn then_payload_offloaded(w: &mut KisekiWorld) {
     .expect("inline store get must not error");
     assert!(
         stored.is_some(),
-        "payload must be offloaded to small/objects.redb (key={:02x?})",
-        &key[..4]
+        "payload must be offloaded to small/objects.redb (key={key:02x?})"
     );
 }
 

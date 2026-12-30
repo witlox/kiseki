@@ -227,6 +227,9 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     When the first key is deleted via S3 DELETE
     Then within 30 seconds the shared chunk's refcount on the leader drops to 1 and no node tombstones it
 
+  # Where a chunk must stay, the wait is longer than a node takes to free one: the grace period of
+  # 2 s here, and 10 s until the shards have decided on every older write (ADR-030).
+  #
   # A chunk's id is the same in all of a tenant's buckets, but each bucket's
   # shard counts its own references. The default bucket is on the bootstrap
   # shard, the other on a shard of its own.
@@ -235,7 +238,7 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     Given a 3-node kiseki cluster whose chunk GC runs every second
     When a client writes the same 1MB to a new bucket and to the default bucket through node-1
     And the object in the new bucket is deleted through node-1
-    Then after 8 seconds every node still holds the other object's chunk
+    Then after 40 seconds every node still holds the other object's chunk
     And the other object is read back from every node
 
   @integration @multi-node @cross-node @lemma:I-C2
@@ -243,11 +246,11 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     Given a 3-node kiseki cluster whose chunk GC runs every second
     When a client writes the same 1MB to a new bucket and to the default bucket through node-1
     And the object in the default bucket is deleted through node-1
-    Then after 8 seconds every node still holds the other object's chunk
+    Then after 40 seconds every node still holds the other object's chunk
     And the other object is read back from every node
     # Nothing uses the content any more: every node gives up its copy.
     When the other object is deleted through node-2
-    Then within 30 seconds no node holds its chunk
+    Then within 60 seconds no node holds its chunk
 
   # GH #263. The bytes of the small object are with its log entry, and no
   # reference is counted for it. Its delete lowered the row all the same.
@@ -256,10 +259,33 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     Given a 3-node kiseki cluster whose chunk GC runs every second
     When a client writes the same 100 bytes to the default bucket and as an upload to a new bucket
     And the object in the default bucket is deleted through node-1
-    Then after 8 seconds every node still holds the other object's chunk
+    Then after 40 seconds every node still holds the other object's chunk
     And the other object is read back from every node
     When the other object is deleted through node-2
-    Then within 30 seconds no node holds its chunk
+    Then within 60 seconds no node holds its chunk
+
+  # I-SF6 as amended by G60. The log counts no reference to a small object's
+  # bytes, so each node looks for itself which of them no object has.
+  @integration @multi-node @cross-node
+  Scenario: The bytes of a small object leave when no object has them (I-SF6)
+    Given a 3-node kiseki cluster whose chunk GC runs every second
+    When a client writes two small objects with the same content and a third with its own
+    And one of the two is deleted and so is the third
+    Then within 60 seconds no node has the third object's bytes
+    And every node still has the bytes that the other of the two needs
+    And the other object is read back from every node
+    When the other object is deleted through node-2
+    Then within 60 seconds no node has the bytes that the two shared
+
+  # F-D7, ADR-030 (amendment of 2026-12-30). No row ever named such a chunk, so no delete does
+  # either. Here an orphan is one after 8 seconds, not after a day.
+  @integration @multi-node @cross-node
+  Scenario: A chunk that no object ever had leaves, and the part of an upload that goes on does not (F-D7)
+    Given a 3-node kiseki cluster whose chunk GC runs every second
+    When a client stores a part of each of two uploads and gives up the first
+    Then within 90 seconds no node has the part of the upload that was given up
+    And 20 seconds later the nodes that had the other part still have it
+    And the other upload completes and is read back from every node
 
   # I-C2b, ADR-051 rev 2 Alternative C (D28e): while any retention hold
   # is in force no node reclaims chunk data, on any path. The hold is
@@ -277,9 +303,9 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     And the composition's chunks are recorded
     And retention hold "litigation-1" is placed on namespace "default" through a control-plane follower
     And the composition is deleted via S3 DELETE on node-1
-    Then after 5 seconds every node still holds the chunk
+    Then after 40 seconds every node still holds the chunk
     When retention hold "litigation-1" is released through the control-plane leader
-    Then within 30 seconds node-1 no longer holds the chunk
+    Then within 60 seconds node-1 no longer holds the chunk
 
   # I-V4, ADR-060: a client makes a read pin, and what is deleted after it stays readable by
   # it on every node while the chunk GC runs. It goes when the pin does.
@@ -292,11 +318,11 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     And the composition's chunks are recorded
     And a client makes a read pin of the bucket at node-1
     And the composition is deleted via S3 DELETE on node-1
-    Then after 5 seconds every node still holds the chunk
+    Then after 40 seconds every node still holds the chunk
     And every node serves the object by the pin, and none without it
     When the client releases the pin at node-2
     Then within 15 seconds no node answers by the pin
-    And within 30 seconds node-1 no longer holds the chunk
+    And within 60 seconds node-1 no longer holds the chunk
 
   # --- Multi-node integration (requires multi-server harness) ---
 

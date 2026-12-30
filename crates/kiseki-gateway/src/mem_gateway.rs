@@ -95,6 +95,10 @@ fn pieces_of(data: &[u8]) -> impl Iterator<Item = &[u8]> + Send {
 /// metadata / refcount overhead.
 pub const MAX_PLAINTEXT_PER_CHUNK: usize = 64 * 1024 * 1024;
 
+/// A chunk up to this size may be a small object, whose bytes came with the log. Well above
+/// `inline_ceiling_bytes`; a row does not say which kind it is.
+const SMALL_AT_MOST: usize = 1 << 20;
+
 /// Map a chunk-store write failure to a gateway error, surfacing an
 /// out-of-space condition as a clean [`GatewayError::InsufficientStorage`]
 /// (HTTP 507 / POSIX `ENOSPC`) rather than a generic 500. A full device
@@ -2008,10 +2012,14 @@ impl InMemoryGateway {
         &self,
         shard: kiseki_common::ids::ShardId,
         chunk: &kiseki_common::ids::ChunkId,
+        is_small: bool,
     ) -> Option<envelope::Envelope> {
         self.small_store.as_ref()?;
         let log = self.compositions.log()?;
-        let bytes = log.fetch_inline_payload(shard, *chunk).await.ok()??;
+        let bytes = log
+            .fetch_inline_payload(shard, *chunk, is_small)
+            .await
+            .ok()??;
         postcard::from_bytes(&bytes).ok()
     }
 
@@ -3241,6 +3249,40 @@ impl InMemoryGateway {
         }
     }
 
+    /// F-D7: the nodes free a chunk that no row names after a while. The parts of the uploads that
+    /// go on here are such chunks, and only this gateway knows of them: it asks for them again.
+    /// Uploads for which nothing was done for `idle` are dropped.
+    pub async fn keep_open_uploads(&self, idle: std::time::Duration) {
+        use futures::StreamExt as _;
+        let parts = futures::stream::iter(self.compositions.open_parts());
+        let keep = |id| async move { self.chunks.keep(&id, &self.placement_of(&id)).await };
+        parts.for_each_concurrent(16, keep).await;
+        // After the others: each of these can take a second.
+        for id in self.compositions.idle_uploads(idle) {
+            let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+            for sent in self.compositions.completions_sent(&id) {
+                match self.end_completion(&id, &sent, deadline).await {
+                    // The object is there, and its client never asked again.
+                    Ok(true) => self
+                        .compositions
+                        .retire_multipart(&id, MultipartState::InProgress),
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::debug!(error = %e, "an idle upload stays until its completion is decided");
+                    }
+                }
+            }
+        }
+        let dropped = self.compositions.retire_idle_uploads(idle).len();
+        if dropped > 0 {
+            tracing::info!(
+                dropped,
+                ?idle,
+                "uploads that nobody went on with were given up"
+            );
+        }
+    }
+
     /// As [`Self::keep_whole`] for a completion that relies on its parts
     /// `since`. Their bytes are with the client.
     async fn parts_kept(&self, since: Stopwatch, parts: &[ChunkAt]) -> Result<(), GatewayError> {
@@ -4179,7 +4221,7 @@ impl InMemoryGateway {
                 None
             } else if let Some(ref store) = self.small_store {
                 store
-                    .get(&chunk_id.0)
+                    .get(&kiseki_common::inline_store::InlineKey::Object(chunk_id.0))
                     .ok()
                     .flatten()
                     .and_then(|d| postcard::from_bytes::<envelope::Envelope>(&d).ok())
@@ -4201,7 +4243,13 @@ impl InMemoryGateway {
                     Ok(env) => env,
                     Err(e) => {
                         let shard = self.shard_of(&comp)?;
-                        let sent = self.inline_from_member(shard, chunk_id).await;
+                        let sent = self
+                            .inline_from_member(
+                                shard,
+                                chunk_id,
+                                chunk_plaintext_len <= SMALL_AT_MOST,
+                            )
+                            .await;
                         sent.ok_or_else(|| {
                             tracing::warn!(?chunk_id, error = %e, "gateway read: chunks.read_chunk failed");
                             GatewayError::Upstream(e.to_string())
@@ -7500,7 +7548,9 @@ mod inline_ack_path_tests {
     /// tests can assert whether the ack path wrote synchronously.
     #[derive(Default)]
     struct MemInlineStore {
-        map: parking_lot::Mutex<std::collections::HashMap<[u8; 32], Vec<u8>>>,
+        map: parking_lot::Mutex<
+            std::collections::HashMap<kiseki_common::inline_store::InlineKey, Vec<u8>>,
+        >,
         full: std::sync::atomic::AtomicBool,
     }
 
@@ -7511,16 +7561,23 @@ mod inline_ack_path_tests {
     }
 
     impl kiseki_common::inline_store::InlineStore for MemInlineStore {
-        fn put(&self, key: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+        fn put(
+            &self,
+            key: &kiseki_common::inline_store::InlineKey,
+            data: &[u8],
+        ) -> std::io::Result<bool> {
             if self.full.load(Ordering::SeqCst) {
                 return Err(std::io::ErrorKind::StorageFull.into());
             }
             Ok(self.map.lock().insert(*key, data.to_vec()).is_none())
         }
-        fn get(&self, key: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+        fn get(
+            &self,
+            key: &kiseki_common::inline_store::InlineKey,
+        ) -> std::io::Result<Option<Vec<u8>>> {
             Ok(self.map.lock().get(key).cloned())
         }
-        fn delete(&self, key: &[u8; 32]) -> std::io::Result<bool> {
+        fn delete(&self, key: &kiseki_common::inline_store::InlineKey) -> std::io::Result<bool> {
             Ok(self.map.lock().remove(key).is_some())
         }
     }

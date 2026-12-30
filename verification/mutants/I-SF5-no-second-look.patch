@@ -1,11 +1,11 @@
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -4152,6 +4152,8 @@
-         if let Some(upto) = self.payloads_owed(shard_id) {
-             let keys = vec![chunk_id.0];
-             self.fetch_missing_payloads(shard_id, keys, upto).await?;
+@@ -4530,6 +4530,8 @@
+                 tracing::error!(shard_id = %shard_id.0, %chunk_id, "a small object's bytes were lost here; looking for more");
+                 self.owe_payloads(shard_id, tip)?;
+             }
 +        } else {
 +            return Ok(None);
          }
-         store.get(&chunk_id.0).map_err(|e| {
+         store.get(&InlineKey::Object(chunk_id.0)).map_err(|e| {
              tracing::warn!(shard_id = %shard_id.0, error = %e, "payloads: store not readable");

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -4554,7 +4554,7 @@
+             if owed.is_none() && got.left.is_empty() {
+                 let tip = self.get_shard(shard_id)?.shard_health().await.tip;
+                 tracing::error!(shard_id = %shard_id.0, %chunk_id, "a small object's bytes were lost here; looking for more");
+-                self.owe_payloads(shard_id, tip)?;
++                let _ = tip;
+             }
+         }
+         store.get(&InlineKey::Object(chunk_id.0)).map_err(|e| {

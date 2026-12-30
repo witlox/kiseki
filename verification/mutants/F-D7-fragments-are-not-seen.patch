@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1374,7 +1374,7 @@
+             .fragments
+             .lock()
+             .lock_or_die("persistent_store.fragments");
+-        ids.extend(fragments.keys().map(|(id, _)| *id));
++        ids.extend(fragments.keys().take(0).map(|(id, _)| *id));
+         ids.into_iter().collect()
+     }
+ 

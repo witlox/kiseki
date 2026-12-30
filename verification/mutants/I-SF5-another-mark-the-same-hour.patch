@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/payload_repair.rs
++++ b/crates/kiseki-server/src/payload_repair.rs
+@@ -151,7 +151,7 @@
+             return false;
+         }
+         let known = self.0.entry(shard).or_insert((upto, silent.clone(), now));
+-        if known.0 != upto || !silent.is_subset(&known.1) {
++        if !silent.is_subset(&known.1) {
+             known.2 = now;
+         }
+         (known.0, known.1) = (upto, silent.clone());

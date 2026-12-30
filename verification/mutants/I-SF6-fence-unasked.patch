@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/small_object_store.rs
++++ b/crates/kiseki-chunk/src/small_object_store.rs
+@@ -208,7 +208,7 @@
+         let due = ids.iter().filter(|id| self.dying.is_due(id, then));
+         let due: Vec<_> = due.map(|id| InlineKey::Object(id.0)).collect();
+         let mut freed = None;
+-        fence.reclaim(Cover::Holds, &mut || freed = Some(self.delete_many(&due)));
++        let _ = fence; freed = Some(self.delete_many(&due));
+         let Some(freed) = freed.transpose()? else {
+             return Ok(None);
+         };

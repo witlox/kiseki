@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -170,7 +170,7 @@
+             moment.wall_ms = moment.wall_ms.max(self.log.settled_ms());
+             *waits = Some(moment);
+         }
+-        if !all_decided(self.log.as_ref(), &shards, moment).await? {
++        if !all_decided(self.log.as_ref(), &shards, moment).await? && shards.is_empty() {
+             return Ok(0);
+         }
+         let mut freed = 0;

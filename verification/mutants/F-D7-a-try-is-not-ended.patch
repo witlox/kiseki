@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3258,7 +3258,7 @@
+         let keep = |id| async move { self.chunks.keep(&id, &self.placement_of(&id)).await };
+         parts.for_each_concurrent(16, keep).await;
+         // After the others: each of these can take a second.
+-        for id in self.compositions.idle_uploads(idle) {
++        for id in self.compositions.idle_uploads(idle).into_iter().take(0) {
+             let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+             for sent in self.compositions.completions_sent(&id) {
+                 match self.end_completion(&id, &sent, deadline).await {

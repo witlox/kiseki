@@ -509,6 +509,50 @@ fn a_write_given_up_is_decided_on_an_idle_shard() {
     }
 }
 
+/// ADR-030: whoever frees what no row names asks first whether a write from before can still come. A
+/// node that was away brings one that nobody acknowledged: it gets into the log, however old it is,
+/// unless the others have decided meanwhile. Nothing else is written.
+#[test]
+#[ignore = "slow: 3-node Raft with restarts, waits for the settled floor"]
+fn an_old_write_gets_in_until_the_shard_has_decided() {
+    let mut cluster = Cluster::new(3);
+    let first = intent(now_ms(), 1);
+    eventually("a write", || cluster.write(1, first.clone()).is_ok());
+    eventually("nothing is left to settle", || {
+        cluster.up[&1].settled_ms() > first.perspective_seq.0.physical_ms + 10_000
+    });
+    let away_with = |cluster: &mut Cluster, key: u8| {
+        cluster.stop(3);
+        let held = FjallIntentStore::open(&cluster.intents(3)).unwrap();
+        held.put(intent(now_ms(), key)).unwrap();
+        held.flush().unwrap();
+    };
+
+    away_with(&mut cluster, 2);
+    // Longer than a time that is settled needs.
+    std::thread::sleep(Duration::from_secs(15));
+    cluster.start(3);
+    eventually("the old write is in", || cluster.log(1) == [1, 2]);
+
+    away_with(&mut cluster, 3);
+    let until = now_ms();
+    let decided = |cluster: &Cluster, node: u64| {
+        let asked = cluster.up[&node].is_decided_up_to(SHARD, until);
+        cluster.rt.block_on(asked).unwrap()
+    };
+    assert!(!decided(&cluster, 1), "it takes 10 s");
+    eventually("two of three decide", || {
+        decided(&cluster, 1) && decided(&cluster, 2)
+    });
+    cluster.start(3);
+    eventually("node 3 has it too", || decided(&cluster, 3));
+    eventually("a barrier", || cluster.barrier().is_ok());
+    std::thread::sleep(Duration::from_secs(5));
+    for node in 1..=3 {
+        assert_eq!(cluster.log(node), [1, 2]);
+    }
+}
+
 /// A drain leaves a shard three voters, however many it began with. It still
 /// takes writes then with one of them down.
 #[test]

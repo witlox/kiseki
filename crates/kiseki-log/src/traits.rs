@@ -310,6 +310,24 @@ pub trait LogOps: Send + Sync {
         let _ = (shard_id, seq);
     }
 
+    /// Whether no intent stamped up to `wall_ms` can get into the log here any
+    /// more, and those that did are applied here. A node that comes back can
+    /// bring one that nobody acknowledged, and [`Self::read_barrier`] does not
+    /// wait for that: whoever is about to free bytes asks this too. `false`
+    /// asks the leader to decide, which takes 10 s from the time that is asked
+    /// for: ask again.
+    ///
+    /// # Errors
+    /// [`LogError::ShardNotFound`] if this node does not have the shard.
+    async fn is_decided_up_to(&self, shard_id: ShardId, wall_ms: u64) -> Result<bool, LogError> {
+        let last = crate::round::last_of(wall_ms);
+        let decided = self.settled_at(shard_id, last).await?.is_some();
+        if !decided {
+            self.give_up(shard_id, last).await;
+        }
+        Ok(decided)
+    }
+
     /// Seal `intent` as [`Self::put_intent_and_fan`] would, for a caller that
     /// may have to send the same bytes again: sealed twice, they differ.
     ///
@@ -453,6 +471,16 @@ pub trait LogOps: Send + Sync {
     async fn pins_here(&self, shard_id: ShardId) -> Result<Vec<crate::pins::PinEntry>, LogError> {
         let _ = shard_id;
         Ok(Vec::new())
+    }
+
+    /// I-V4: the lowest position that a pin of the shard holds, as far as this node has applied its
+    /// log. One that ended a moment ago counts: a node that was cut off may still read by it.
+    ///
+    /// # Errors
+    /// Shard lookup failure.
+    async fn lowest_pin(&self, shard_id: ShardId) -> Result<Option<SequenceNumber>, LogError> {
+        let _ = shard_id;
+        Ok(None)
     }
 
     /// The lowest sequence number still visible to readers of this
@@ -602,7 +630,7 @@ pub trait LogOps: Send + Sync {
     }
 
     /// Phase 16c step 3: read a single `cluster_chunk_state` row.
-    /// Used by the orphan-fragment scrub (does this chunk have any
+    /// Used by the search for orphaned chunks (does this chunk have any
     /// metadata?) and the under-replication scrub (is this entry
     /// tombstoned? what's its placement?). Default returns `None`
     /// so in-memory stores stay pass-through.
@@ -650,6 +678,14 @@ pub trait LogOps: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The chunks that a row of the shard needs: those that live, and those that
+    /// a read pin keeps.
+    async fn needed_chunks(&self, shard_id: ShardId) -> Result<Vec<ChunkId>, LogError> {
+        let rows = self.cluster_chunk_state_iter(shard_id).await?.into_iter();
+        let needed = rows.filter(|(_, _, row)| !row.tombstoned);
+        Ok(needed.map(|(_, id, _)| id).collect())
+    }
+
     /// The last entry that this node's Raft log of the shard no longer has, and
     /// the last one that it has. `None` without a Raft log.
     fn raft_log_range(&self, _shard_id: ShardId) -> Option<(u64, u64)> {
@@ -677,6 +713,12 @@ pub trait LogOps: Send + Sync {
         Ok(())
     }
 
+    /// I-SF5: how often [`Self::payloads_owed`] was noted since this node started. Rows that did not
+    /// come through the shard's log are noted before they come.
+    fn payloads_noted(&self, _shard_id: ShardId) -> u64 {
+        0
+    }
+
     /// I-SF5: how many small objects' bytes other members have sent this node
     /// since it started.
     fn payloads_fetched(&self, _shard_id: ShardId) -> u64 {
@@ -686,11 +728,13 @@ pub trait LogOps: Send + Sync {
     /// I-SF5: the bytes of a small object that this node's store did not
     /// have a moment ago. Another member of the shard is asked for them if any
     /// may be missing here, and what it sends is kept. `None` if they are not
-    /// here after that.
+    /// here after that. `lost`: there is a row that needs them, so a member is asked in any case, and
+    /// if it had them, more may be missing here.
     async fn fetch_inline_payload(
         &self,
         _shard_id: ShardId,
         _chunk_id: ChunkId,
+        _lost: bool,
     ) -> Result<Option<Vec<u8>>, LogError> {
         Ok(None)
     }

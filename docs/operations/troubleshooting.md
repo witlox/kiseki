@@ -174,8 +174,15 @@ df -h /var/lib/kiseki
 4. **Delete data**: Remove compositions/objects to free space. Chunk GC
    runs every `KISEKI_CHUNK_GC_INTERVAL_S` seconds (default 60) and frees
    a chunk `KISEKI_CHUNK_RECLAIM_GRACE_S` seconds (default 300) after its
-   last reference is gone, or after a write last asked for it. It frees nothing while a shard has no leader.
+   last reference is gone, or after a write last asked for it. It frees nothing while a shard has no leader,
+   or while most of a shard's voters do not answer.
    A chunk under a retention hold stays (I-C2b).
+   The bytes of small objects leave a node's `small` store within one to two hours (`KISEKI_SMALL_GC_INTERVAL_S`,
+   default 3600), with the same grace period and the same conditions, and not before read pins from the time of the delete have ended.
+   `kiseki_small_objects_freed_total` counts them.
+   Chunks of writes that failed and of uploads that were given up leave after a day (`KISEKI_ORPHAN_TTL_S`, default 86400, the same on
+   every node; a restart begins the day anew). An upload that its client does not abort is given up after 7 days without a new part
+   (`KISEKI_UPLOAD_IDLE_S`, default 604800). `kiseki_orphan_chunks_freed_total` counts them. A server alone does not free them.
 5. **Adjust thresholds** if the defaults are too conservative for your
    deployment:
    ```bash

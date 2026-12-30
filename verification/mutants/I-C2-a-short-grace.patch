@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -158,7 +158,7 @@
+ fn grace_of(set: Option<u64>, is_test: bool) -> std::time::Duration {
+     let least = if is_test { 0 } else { MIN_GRACE_S };
+     set.map_or(kiseki_chunk::dying::DEFAULT_GRACE, |s| {
+-        std::time::Duration::from_secs(s.max(least))
++        std::time::Duration::from_secs(s.max(least.min(1)))
+     })
+ }
+ 

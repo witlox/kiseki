@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -55,7 +55,7 @@
+ /// How often a gateway asks for the parts of its open uploads: four times in the TTL. A longer TTL
+ /// here than elsewhere does not make it seldomer than the others' default needs.
+ pub(crate) fn ask_every(ttl: Duration) -> Duration {
+-    (ttl / 4).min(DEFAULT_TTL / 4)
++    ttl / 4
+ }
+ 
+ fn text(e: impl std::fmt::Display) -> String {

@@ -1,0 +1,19 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -163,14 +163,15 @@
+         // may have been cut off, and hear of a new bucket's shard since.
+         // Until it has freed what was due then, also after an error: with another time in each pass
+         // the shards would have to decide again.
+-        *waits = Some(moment);
+         let shards = all_caught_up(self.log.as_ref(), (self.shards)()).await?;
+         if kept.is_none() {
+             // It may have heard only now how far the clocks of the writers are.
+             moment.wall_ms = moment.wall_ms.max(self.log.settled_ms());
+             *waits = Some(moment);
+         }
++        *waits = None;
+         if !all_decided(self.log.as_ref(), &shards, moment).await? {
++            *waits = Some(moment);
+             return Ok(0);
+         }
+         let mut freed = 0;

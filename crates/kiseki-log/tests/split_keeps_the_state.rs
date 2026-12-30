@@ -75,16 +75,25 @@ fn intent(shard_id: ShardId, n: u32, upper: bool) -> WriteIntent {
 }
 
 #[derive(Default)]
-struct Bytes(std::sync::Mutex<BTreeMap<[u8; 32], Vec<u8>>>);
+struct Bytes(
+    std::sync::Mutex<std::collections::HashMap<kiseki_common::inline_store::InlineKey, Vec<u8>>>,
+);
 
 impl InlineStore for Bytes {
-    fn put(&self, key: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+    fn put(
+        &self,
+        key: &kiseki_common::inline_store::InlineKey,
+        data: &[u8],
+    ) -> std::io::Result<bool> {
         Ok(self.0.lock().unwrap().insert(*key, data.to_vec()).is_none())
     }
-    fn get(&self, key: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+    fn get(
+        &self,
+        key: &kiseki_common::inline_store::InlineKey,
+    ) -> std::io::Result<Option<Vec<u8>>> {
         Ok(self.0.lock().unwrap().get(key).cloned())
     }
-    fn delete(&self, key: &[u8; 32]) -> std::io::Result<bool> {
+    fn delete(&self, key: &kiseki_common::inline_store::InlineKey) -> std::io::Result<bool> {
         Ok(self.0.lock().unwrap().remove(key).is_some())
     }
 }

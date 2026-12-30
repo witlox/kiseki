@@ -45,6 +45,9 @@ pub trait Frozen: Send + Sync {
     /// A backend read or decode failure, as in all of these.
     fn row(&self, id: CompositionId) -> Read<Option<(Composition, ShardId)>>;
 
+    /// All rows, one after the other, also those that no log wrote.
+    fn rows(&self, each: &mut dyn FnMut(&Composition)) -> Read<()>;
+
     /// The name that led to the object.
     fn name_of(&self, id: CompositionId) -> Read<Option<(NamespaceId, NameToken)>>;
 
@@ -98,6 +101,13 @@ impl Frozen for FrozenFjall {
             return Ok(None);
         };
         Ok(Some((decode_composition(&row)?, shard_from_bytes(&owner)?)))
+    }
+
+    fn rows(&self, each: &mut dyn FnMut(&Composition)) -> Read<()> {
+        for entry in self.snap.iter(&self.of.comps) {
+            each(&decode_composition(&entry.into_inner()?.1)?);
+        }
+        Ok(())
     }
 
     fn name_of(&self, id: CompositionId) -> Read<Option<(NamespaceId, NameToken)>> {
@@ -167,6 +177,11 @@ impl Frozen for FrozenMemory {
     fn row(&self, id: CompositionId) -> Read<Option<(Composition, ShardId)>> {
         let row = self.rows.get(&id).cloned();
         Ok(row.zip(self.owner.get(&id).copied()))
+    }
+
+    fn rows(&self, each: &mut dyn FnMut(&Composition)) -> Read<()> {
+        self.rows.values().for_each(each);
+        Ok(())
     }
 
     fn name_of(&self, id: CompositionId) -> Read<Option<(NamespaceId, NameToken)>> {

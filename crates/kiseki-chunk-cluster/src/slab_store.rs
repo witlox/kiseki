@@ -155,7 +155,7 @@ fn deserialise_slab(slab_id: SlabId, bytes: &[u8]) -> Result<Slab, ChunkError> {
 /// low 16 so a slab id never collides with a content-addressed chunk
 /// id (the latter is a `sha256` output spanning the full 32 bytes).
 #[must_use]
-fn slab_id_as_chunk_id(slab_id: SlabId) -> ChunkId {
+pub fn slab_id_as_chunk_id(slab_id: SlabId) -> ChunkId {
     let mut out = [0u8; 32];
     out[0..16].copy_from_slice(slab_id.0.as_bytes());
     // Marker bytes "SLAB" + zeros in the second half; tells the

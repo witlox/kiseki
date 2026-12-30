@@ -8,7 +8,10 @@
 //! 1. A row lost its last reference: unless another shard has a live row,
 //!    the chunk is *dying* ([`kiseki_chunk::dying`]).
 //! 2. Its grace period is over: this node catches up with the leader of every
-//!    shard, looks again, and frees what still has no live row.
+//!    shard, looks again, and frees what still has no live row. Before that look
+//!    each shard has decided on every write from before the grace period ended,
+//!    also on one that nobody acknowledged and that a node which was away
+//!    brings back.
 //!
 //! While a retention hold exists only the cluster's own chunks are freed (I-C2b,
 //! [`Cover`]).
@@ -18,9 +21,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
-use kiseki_chunk::dying::DyingChunks;
+use kiseki_chunk::dying::{DyingChunks, ASK_AGAIN_AFTER, SAFE_GRACE};
 use kiseki_chunk::{AsyncChunkOps, Cover};
 use kiseki_common::ids::{ChunkId, OrgId, ShardId};
 use kiseki_log::error::LogError;
@@ -31,6 +34,19 @@ use crate::ShardSource;
 /// How long one shard may take to confirm its tip and to be caught up with.
 const CATCH_UP_LIMIT: Duration = Duration::from_secs(5);
 
+/// Whoever waits this long for a shard to decide says so.
+const SLOW_DECISION: Duration = Duration::from_secs(600);
+
+/// See [`Moment::at_full`]. What was due in the last minute can wait for the next one, but a grace
+/// period that is set short is meant to be short.
+fn shared_step(grace: Duration) -> Duration {
+    if grace < SAFE_GRACE {
+        Duration::ZERO
+    } else {
+        ASK_AGAIN_AFTER
+    }
+}
+
 /// One per node.
 pub struct ReclaimSweep {
     log: Arc<dyn LogOps>,
@@ -39,6 +55,42 @@ pub struct ReclaimSweep {
     shards: ShardSource,
     /// Under which tenants a dying chunk had a row.
     tenants: tokio::sync::Mutex<HashMap<ChunkId, HashSet<OrgId>>>,
+    /// What was due then waits until the shards have decided on what is older.
+    waits: tokio::sync::Mutex<Option<Moment>>,
+}
+
+/// A time by both clocks: this node's own, and that of the writes.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    /// By the clock that does not jump.
+    pub at: Instant,
+    /// By the wall clock, or by the shards' floors if that is behind them.
+    pub wall_ms: u64,
+}
+
+impl Moment {
+    /// Now.
+    #[must_use]
+    pub fn now(log: &dyn LogOps) -> Self {
+        let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let wall_ms = wall.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        Self {
+            at: Instant::now(),
+            wall_ms: wall_ms.max(log.settled_ms()),
+        }
+    }
+
+    /// The last full `step` before it. All nodes ask a shard about the same time then, and it decides
+    /// once for all of them: each time costs it an entry of its log.
+    fn at_full(self, step: Duration) -> Self {
+        let step = u64::try_from(step.as_millis()).unwrap_or(u64::MAX).max(1);
+        let past = self.wall_ms % step;
+        let at = self.at.checked_sub(Duration::from_millis(past));
+        at.map_or(self, |at| Self {
+            at,
+            wall_ms: self.wall_ms - past,
+        })
+    }
 }
 
 impl ReclaimSweep {
@@ -56,6 +108,7 @@ impl ReclaimSweep {
             dying,
             shards,
             tenants: tokio::sync::Mutex::new(HashMap::new()),
+            waits: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -84,9 +137,20 @@ impl ReclaimSweep {
             self.dying.unmark(&chunk_id);
             tenants.remove(&chunk_id);
         }
+        // The search for orphans marks chunks too, and takes its marks back.
+        for chunk_id in tenants.keys().filter(|id| !self.dying.contains(id)) {
+            self.dying.mark(*chunk_id);
+        }
         // What a write asked for since then may have a row that the shards'
         // logs, as read below, do not show yet.
-        let then = std::time::Instant::now();
+        let mut waits = self.waits.lock().await;
+        let now = Moment::now(self.log.as_ref());
+        // One that is still to come was taken before the clock was set back.
+        let kept = waits.filter(|m| m.wall_ms <= now.wall_ms);
+        let step = shared_step(self.dying.grace());
+        let mut moment = kept.unwrap_or_else(|| now.at_full(step));
+        *waits = None;
+        let then = moment.at;
         let mut due = self.dying.due(then);
         if !self.local.may_reclaim(Cover::Holds).await {
             let whose = |id: &ChunkId| tenants.get(id).into_iter().flatten();
@@ -97,7 +161,18 @@ impl ReclaimSweep {
         }
         // Only now does this node have what the control plane's log says: it
         // may have been cut off, and hear of a new bucket's shard since.
+        // Until it has freed what was due then, also after an error: with another time in each pass
+        // the shards would have to decide again.
+        *waits = Some(moment);
         let shards = all_caught_up(self.log.as_ref(), (self.shards)()).await?;
+        if kept.is_none() {
+            // It may have heard only now how far the clocks of the writers are.
+            moment.wall_ms = moment.wall_ms.max(self.log.settled_ms());
+            *waits = Some(moment);
+        }
+        if !all_decided(self.log.as_ref(), &shards, moment).await? {
+            return Ok(0);
+        }
         let mut freed = 0;
         // A hold may come meanwhile. It does not end the pass for what it cannot cover.
         let mut is_held = false;
@@ -116,7 +191,12 @@ impl ReclaimSweep {
                 continue;
             }
             match self.local.free_dying(cover, &chunk_id, then).await {
-                Ok(here) => freed += u64::from(here),
+                // A write asked for it, or the search for orphans took its mark back.
+                Ok(None) => {}
+                Ok(Some(here)) => {
+                    freed += u64::from(here);
+                    tenants.remove(&chunk_id);
+                }
                 Err(e) => {
                     tracing::debug!(%chunk_id, error = %e, "reclaim: kept for now");
                     if !self.local.may_reclaim(Cover::Nothing).await {
@@ -125,10 +205,8 @@ impl ReclaimSweep {
                     is_held = !self.local.may_reclaim(Cover::Holds).await;
                 }
             }
-            if !self.dying.contains(&chunk_id) {
-                tenants.remove(&chunk_id);
-            }
         }
+        *waits = None;
         Ok(freed)
     }
 
@@ -153,7 +231,10 @@ impl ReclaimSweep {
 /// Until this node's replica of each has every write acknowledged before now. Returns them
 /// with those that they were split into: such a shard has its later rows in another one. If
 /// that is not here, it cannot be caught up with, and that is an error.
-pub(crate) async fn all_caught_up(
+///
+/// # Errors
+/// A shard could not be caught up with.
+pub async fn all_caught_up(
     log: &dyn LogOps,
     mut shards: Vec<ShardId>,
 ) -> Result<Vec<ShardId>, LogError> {
@@ -167,6 +248,31 @@ pub(crate) async fn all_caught_up(
         }
     }
     Ok(shards)
+}
+
+/// Whether no write from before `moment` can get into the logs of `shards` any more, and all that
+/// did are applied here. If not, they are asked to decide: ask again later.
+///
+/// # Errors
+/// This node does not have one of the shards.
+pub async fn all_decided(
+    log: &dyn LogOps,
+    shards: &[ShardId],
+    moment: Moment,
+) -> Result<bool, LogError> {
+    let mut all = true;
+    for shard in shards {
+        let asked = log.is_decided_up_to(*shard, moment.wall_ms);
+        // A leader that does not answer has not decided.
+        let decided = tokio::time::timeout(CATCH_UP_LIMIT, asked);
+        let decided = decided.await.unwrap_or(Ok(false))?;
+        let waited = moment.at.elapsed();
+        if !decided && waited > SLOW_DECISION {
+            tracing::warn!(shard = %shard.0, ?waited, "nothing is freed: this shard can still take older writes; do most of its voters answer?");
+        }
+        all &= decided;
+    }
+    Ok(all)
 }
 
 /// One that lags may not have the row that keeps a chunk. Returns the shards that this one
@@ -190,6 +296,7 @@ async fn catch_up(log: &dyn LogOps, shard: ShardId) -> Result<Vec<ShardId>, LogE
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::sync::Mutex;
 
     use kiseki_chunk::{ChunkStore, ReclaimFence, SyncBridge};
     use kiseki_common::ids::{NodeId, SequenceNumber};
@@ -210,8 +317,11 @@ mod tests {
         leader: bool,
         child: Child,
         fence: Arc<ReclaimFence>,
-        /// Whose rows the chunk had.
-        of: Vec<OrgId>,
+        dying: Arc<DyingChunks>,
+        /// Up to when the shard was asked to decide.
+        asked: Arc<Mutex<Vec<u64>>>,
+        /// Whose rows the chunk had. Told once.
+        of: Mutex<Vec<OrgId>>,
     }
 
     /// Another shard, with the chunk's live row.
@@ -220,6 +330,14 @@ mod tests {
         None,
         /// None, and nothing uses the chunk any more.
         Unused,
+        /// As `Unused`, but the shard has not decided on older writes when it is first asked.
+        Undecided,
+        /// As `Undecided`, and the next question fails.
+        Fails,
+        /// As `Undecided`. One of those writes uses the chunk, and gets into the log.
+        Returned,
+        /// As `Unused`. The search for orphans takes its marks back while the first pass catches up.
+        Unmarked,
         /// The first one was split into it.
         Here,
         NotHere,
@@ -243,7 +361,22 @@ mod tests {
             Ok(kiseki_log::traits::Placed::In(at))
         }
 
+        async fn is_decided_up_to(&self, _: ShardId, wall_ms: u64) -> Result<bool, LogError> {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(wall_ms);
+            let decides_at = match self.child {
+                Child::Undecided | Child::Returned => 2,
+                Child::Fails if asked.len() == 2 => return Err(LogError::Unavailable),
+                Child::Fails => 3,
+                _ => 1,
+            };
+            Ok(asked.len() >= decides_at)
+        }
+
         async fn read_barrier(&self, shard: ShardId) -> Result<SequenceNumber, LogError> {
+            if self.child == Child::Unmarked && self.here.load(SeqCst) == 0 {
+                self.dying.unmark(&CHUNK);
+            }
             let led = self.leader && (shard != SPLIT_OFF || self.child != Child::NotHere);
             let tip = led.then_some(SequenceNumber(TIP));
             tip.ok_or(LogError::LeaderUnavailable(shard))
@@ -264,8 +397,8 @@ mod tests {
                 range_end: [0xff; 32],
                 born: Vec::new(),
                 children: match self.child {
-                    Child::None | Child::Unused | Child::New => Vec::new(),
                     Child::Here | Child::NotHere => vec![SPLIT_OFF],
+                    _ => Vec::new(),
                 },
             })
         }
@@ -273,7 +406,8 @@ mod tests {
             &self,
             _: ShardId,
         ) -> Result<Vec<(OrgId, ChunkId)>, LogError> {
-            Ok(self.of.iter().map(|tenant| (*tenant, CHUNK)).collect())
+            let of = std::mem::take(&mut *self.of.lock().unwrap());
+            Ok(of.into_iter().map(|tenant| (tenant, CHUNK)).collect())
         }
         async fn cluster_chunk_state_get(
             &self,
@@ -286,7 +420,8 @@ mod tests {
             }
             let live = match self.child {
                 Child::None => self.here.load(SeqCst) > TIP,
-                Child::Unused => false,
+                Child::Unused | Child::Unmarked | Child::Undecided | Child::Fails => false,
+                Child::Returned => self.asked.lock().unwrap().len() > 1,
                 _ => shard == SPLIT_OFF,
             };
             Ok(Some(ClusterChunkStateEntry {
@@ -366,6 +501,33 @@ mod tests {
         holds: usize,
         child: Child,
     ) -> (Result<u64, LogError>, bool) {
+        let (sweep, local, _) = sweep_with(of, leader, holds, child).await;
+        let pass = sweep.run_once().await;
+        (pass, local.read_chunk(&CHUNK, None).await.is_ok())
+    }
+
+    async fn sweep_with(
+        of: Vec<OrgId>,
+        leader: bool,
+        holds: usize,
+        child: Child,
+    ) -> (ReclaimSweep, Arc<dyn AsyncChunkOps>, Arc<ReclaimFence>) {
+        let (sweep, local, fence, _) = sweep_and_log(of, leader, holds, child).await;
+        (sweep, local, fence)
+    }
+
+    async fn sweep_and_log(
+        of: Vec<OrgId>,
+        leader: bool,
+        holds: usize,
+        child: Child,
+    ) -> (
+        ReclaimSweep,
+        Arc<dyn AsyncChunkOps>,
+        Arc<ReclaimFence>,
+        Arc<Mutex<Vec<u64>>>,
+    ) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
         let fence = Arc::new(ReclaimFence::open_without_holds());
         fence.set_held(holds);
         fence.set_caught_up(child != Child::New);
@@ -389,9 +551,12 @@ mod tests {
             here: AtomicU64::new(0),
             leader,
             child,
-            of,
+            of: Mutex::new(of),
             fence: Arc::clone(&fence),
+            dying: Arc::clone(&dying),
+            asked: Arc::clone(&asked),
         });
+        let its_fence = Arc::clone(&fence);
         // The control plane's log opens a new shard before the fence.
         let shards: ShardSource = Arc::new(move || {
             let new = child == Child::New && fence.reclaim_allowed(Cover::Holds);
@@ -399,8 +564,119 @@ mod tests {
             [old].into_iter().chain(new.then_some(SPLIT_OFF)).collect()
         });
         let sweep = ReclaimSweep::new(log, Arc::clone(&local), dying, shards);
-        let pass = sweep.run_once().await;
-        (pass, local.read_chunk(&CHUNK, None).await.is_ok())
+        (sweep, local, its_fence, asked)
+    }
+
+    /// I-C2, ADR-030. A write that nobody acknowledged is on a node that is away. It can still get
+    /// into the log, and what it names must be there then.
+    #[tokio::test]
+    async fn an_older_write_that_can_still_come_keeps_its_chunk() {
+        let (sweep, local, _) = sweep_with(vec![TENANT], true, 0, Child::Returned).await;
+        for _ in 0..3 {
+            assert_eq!(sweep.run_once().await.unwrap(), 0);
+        }
+        local.read_chunk(&CHUNK, None).await.unwrap();
+        assert!(!sweep.dying.contains(&CHUNK), "it has a row again");
+    }
+
+    /// The shard is asked about one time until it has decided. With a later one each pass it never
+    /// would have: it needs 10 s.
+    #[tokio::test]
+    async fn a_shard_that_decided_lets_the_chunk_go() {
+        let (sweep, local, _, asked) = sweep_and_log(vec![TENANT], true, 0, Child::Undecided).await;
+        assert_eq!(sweep.run_once().await.unwrap(), 0);
+        local.read_chunk(&CHUNK, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(sweep.run_once().await.unwrap(), 1);
+        local.read_chunk(&CHUNK, None).await.unwrap_err();
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[0], asked[1]);
+    }
+
+    /// What was asked for while the shard decided is not older than the time that it decided on.
+    #[tokio::test]
+    async fn a_chunk_that_was_asked_for_meanwhile_waits_for_the_next_time() {
+        let (sweep, local, _) = sweep_with(vec![TENANT], true, 0, Child::Undecided).await;
+        assert_eq!(sweep.run_once().await.unwrap(), 0);
+        local.keep(&CHUNK, &[1]).await;
+        assert_eq!(sweep.run_once().await.unwrap(), 0);
+        local.read_chunk(&CHUNK, None).await.unwrap();
+        assert_eq!(sweep.run_once().await.unwrap(), 1);
+    }
+
+    /// Nor does an error in between begin it again.
+    #[tokio::test]
+    async fn an_error_does_not_change_the_time_that_is_asked_for() {
+        let (sweep, local, _, asked) = sweep_and_log(vec![TENANT], true, 0, Child::Fails).await;
+        assert_eq!(sweep.run_once().await.unwrap(), 0);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        sweep.run_once().await.unwrap_err();
+        assert_eq!(sweep.run_once().await.unwrap(), 1);
+        local.read_chunk(&CHUNK, None).await.unwrap_err();
+        assert!(sweep.waits.lock().await.is_none(), "the next one begins");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[0], asked[2], "{asked:?}");
+    }
+
+    #[test]
+    fn nodes_ask_about_the_same_time() {
+        let minute = shared_step(kiseki_chunk::dying::DEFAULT_GRACE);
+        let at = Instant::now();
+        let ask = |ms| {
+            let late = Duration::from_millis(ms);
+            let now = Moment {
+                at: at + Duration::from_secs(120) + late,
+                wall_ms: 1_200_000 + ms,
+            };
+            now.at_full(minute)
+        };
+        for late in [0, 1, 59_999] {
+            let asked = ask(late);
+            assert_eq!(asked.wall_ms, 1_200_000);
+            assert_eq!(
+                asked.at,
+                at + Duration::from_secs(120),
+                "both clocks go back"
+            );
+        }
+        assert_eq!(ask(60_000).wall_ms, 1_260_000);
+        assert_eq!(shared_step(Duration::from_secs(2)), Duration::ZERO);
+    }
+
+    /// This node's clock was ahead, and is set back: the shard would not decide for as long.
+    #[tokio::test]
+    async fn a_time_that_is_still_to_come_is_not_waited_for() {
+        let (sweep, _, _, asked) = sweep_and_log(vec![TENANT], true, 0, Child::Undecided).await;
+        let ahead = Moment {
+            at: Instant::now(),
+            wall_ms: u64::MAX,
+        };
+        *sweep.waits.lock().await = Some(ahead);
+        assert_eq!(sweep.run_once().await.unwrap(), 0);
+        assert!(asked.lock().unwrap()[0] < u64::MAX);
+    }
+
+    /// The search for orphans takes its marks back when it is over, and with them that of a
+    /// chunk that had a row meanwhile and lost it. The log tells of that once.
+    #[tokio::test]
+    async fn a_chunk_that_somebody_unmarked_is_freed_all_the_same() {
+        let (sweep, local, fence) = sweep_with(vec![TENANT], true, 1, Child::Unused).await;
+        assert_eq!(sweep.run_once().await.unwrap(), 0, "there is a hold");
+        sweep.dying.unmark(&CHUNK);
+        fence.set_held(0);
+        assert_eq!(sweep.run_once().await.unwrap(), 1);
+        local.read_chunk(&CHUNK, None).await.unwrap_err();
+    }
+
+    /// It was due, and is not any more when it is freed. That is not to say that it is gone.
+    #[tokio::test]
+    async fn a_chunk_that_is_unmarked_during_the_pass_is_not_forgotten() {
+        let (sweep, local, _) = sweep_with(vec![TENANT], true, 0, Child::Unmarked).await;
+        assert_eq!(sweep.run_once().await.unwrap(), 0);
+        local.read_chunk(&CHUNK, None).await.unwrap();
+        assert_eq!(sweep.run_once().await.unwrap(), 1);
+        assert_eq!(sweep.run_once().await.unwrap(), 0);
+        assert!(sweep.tenants.lock().await.is_empty(), "now it is");
     }
 
     #[tokio::test]

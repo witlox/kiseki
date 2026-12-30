@@ -170,7 +170,7 @@ pub trait AsyncChunkOps: Send + Sync {
     }
 
     /// Phase 16c step 4: enumerate every chunk currently held by
-    /// the local store. Used by the orphan-fragment scrub to walk
+    /// the local store. Used by the search for orphaned chunks to walk
     /// the candidate set. Default empty.
     async fn list_chunk_ids(&self) -> Vec<ChunkId> {
         Vec::new()
@@ -241,14 +241,25 @@ pub trait AsyncChunkOps: Send + Sync {
 
     /// Free this node's copy of a chunk whose grace period was over at `then`
     /// ([`crate::dying`]), when the caller last made sure of its references.
-    /// `false` if it was not, or nothing was here.
+    /// `None` if it was not; else whether something was here.
     async fn free_dying(
         &self,
         _cover: Cover,
         _chunk_id: &ChunkId,
         _then: std::time::Instant,
-    ) -> Result<bool, ChunkError> {
-        Ok(false)
+    ) -> Result<Option<bool>, ChunkError> {
+        Ok(None)
+    }
+
+    /// As [`Self::free_dying`], for a chunk that no row ever named (F-D7): only
+    /// if nobody has relied on it for `ttl` either.
+    async fn free_orphan(
+        &self,
+        _chunk_id: &ChunkId,
+        _then: std::time::Instant,
+        _ttl: std::time::Duration,
+    ) -> Result<Option<bool>, ChunkError> {
+        Ok(None)
     }
 
     /// The nodes that hold the chunk's slots, if they are not the ones that a
@@ -266,6 +277,12 @@ pub trait AsyncChunkOps: Send + Sync {
     /// As [`Self::is_held`], for a write whose row will say `place`.
     async fn is_held_at(&self, chunk_id: &ChunkId, _place: &[u64]) -> Held {
         self.is_held(chunk_id).await
+    }
+
+    /// Asks **every** node that has the chunk for it, so that each keeps what it has for as long
+    /// as if it had been written now: for one that will be named much later.
+    async fn keep(&self, chunk_id: &ChunkId, place: &[u64]) {
+        self.is_held_at(chunk_id, place).await;
     }
 
     /// As [`Self::try_increment_if_exists`], for a write whose row will say
@@ -432,12 +449,12 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
     /// holds the gate while waiting for the store (re-review of the I-C2b
     /// fix, C1: the reverse order deadlocked against a GC sweep and a
     /// fence writer).
-    fn fenced(
+    fn fenced<R>(
         &self,
         cover: Cover,
         chunk_id: &ChunkId,
-        op: impl FnOnce(&mut T) -> Result<bool, ChunkError>,
-    ) -> Result<bool, ChunkError> {
+        op: impl FnOnce(&mut T) -> Result<R, ChunkError>,
+    ) -> Result<R, ChunkError> {
         let mut inner = self.inner.write();
         let Some(f) = self.fence.as_ref() else {
             return op(&mut inner);
@@ -449,10 +466,30 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
                 out = Some(op(&mut inner));
             }
         });
-        if !ran {
-            return Err(ChunkError::RetentionHoldActive(*chunk_id));
-        }
-        out.unwrap_or(Ok(false))
+        let refused = Err(ChunkError::RetentionHoldActive(*chunk_id));
+        out.filter(|_| ran).unwrap_or(refused)
+    }
+
+    /// Free the chunk if it is `due`. That is looked at again under the
+    /// store's exclusive lock: a write that comes after this look stores its
+    /// bytes after the free.
+    fn free_if(
+        &self,
+        cover: Cover,
+        chunk_id: &ChunkId,
+        due: impl FnOnce(&crate::dying::DyingChunks) -> bool,
+    ) -> Result<Option<bool>, ChunkError> {
+        let Some(dying) = self.dying.as_ref() else {
+            return Ok(None);
+        };
+        self.fenced(cover, chunk_id, |inner| {
+            if !due(dying) {
+                return Ok(None);
+            }
+            let freed = inner.reclaim(chunk_id)?;
+            dying.unmark(chunk_id);
+            Ok(Some(freed))
+        })
     }
 
     /// Borrow the inner lock (test helper / integration glue).
@@ -645,19 +682,18 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         cover: Cover,
         chunk_id: &ChunkId,
         then: std::time::Instant,
-    ) -> Result<bool, ChunkError> {
-        let Some(dying) = self.dying.as_ref() else {
-            return Ok(false);
-        };
-        // Looked at again under the store's exclusive lock. A write that comes
-        // after this look stores its bytes after the free.
-        self.fenced(cover, chunk_id, |inner| {
-            if !dying.is_due(chunk_id, then) {
-                return Ok(false);
-            }
-            let freed = inner.reclaim(chunk_id)?;
-            dying.unmark(chunk_id);
-            Ok(freed)
+    ) -> Result<Option<bool>, ChunkError> {
+        self.free_if(cover, chunk_id, |dying| dying.is_due(chunk_id, then))
+    }
+
+    async fn free_orphan(
+        &self,
+        chunk_id: &ChunkId,
+        then: std::time::Instant,
+        ttl: std::time::Duration,
+    ) -> Result<Option<bool>, ChunkError> {
+        self.free_if(Cover::Holds, chunk_id, |dying| {
+            dying.is_due(chunk_id, then) && dying.is_unnamed_for(chunk_id, ttl)
         })
     }
 

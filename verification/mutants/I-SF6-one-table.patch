@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/small_object_store.rs
++++ b/crates/kiseki-chunk/src/small_object_store.rs
+@@ -164,7 +164,7 @@
+     fn table<'a>(&self, key: &'a InlineKey) -> (&Keyspace, &'a [u8; 32]) {
+         match key {
+             InlineKey::Object(id) => (&self.objects, id),
+-            InlineKey::Delta(key) => (&self.deltas, key),
++            InlineKey::Delta(key) => (&self.objects, key),
+         }
+     }
+ 

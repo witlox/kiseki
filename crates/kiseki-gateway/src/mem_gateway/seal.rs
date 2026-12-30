@@ -62,7 +62,7 @@ impl Drop for Hits {
 impl InMemoryGateway {
     /// Without the decrypt cache nothing would serve an inline write until the log is
     /// applied, so its bytes go in the small store at once. Only when it is known that
-    /// it may be made: nothing takes them out again.
+    /// it may be made: what nothing names stays for more than an hour (I-SF6).
     pub(super) fn keep_inline(&self, sealed: &mut Sealed) -> Result<(), GatewayError> {
         let (Some(store), Some((chunk_id, bytes))) =
             (&self.small_store, sealed.inline_payloads.first())
@@ -75,7 +75,10 @@ impl InMemoryGateway {
             return Ok(());
         }
         let started = std::time::Instant::now();
-        let stored = store.put(&chunk_id.0, bytes);
+        let stored = store.put(
+            &kiseki_common::inline_store::InlineKey::Object(chunk_id.0),
+            bytes,
+        );
         self.observe_put_phase("inline_store_put", started.elapsed());
         if let Err(e) = stored {
             // Small tier full / over budget → spill to the chunk tier (ADR-030

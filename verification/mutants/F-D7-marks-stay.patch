@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -140,9 +140,6 @@
+         tokio::time::sleep(self.dying.grace()).await;
+         let freed = self.finish(&mut old, &first_look).await;
+         // What has got a row and lost it meanwhile is marked again by the sweep that saw it.
+-        for id in &old {
+-            self.dying.unmark(id);
+-        }
+         freed
+     }
+ 

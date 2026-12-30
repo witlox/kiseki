@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -275,7 +275,7 @@
+         );
+         let look = move || {
+             let (named, frozen) = named(&rows, found.salt)?;
+-            for id in found.ids.iter().filter(|id| named.may_have(id)) {
++            for id in found.ids.iter().filter(|id| named.may_have(id)).take(0) {
+                 small.dying().unmark(id);
+             }
+             let at = shards.into_iter().map(|shard| {

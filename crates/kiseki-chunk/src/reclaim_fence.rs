@@ -3,9 +3,10 @@
 //!
 //! While any retention hold exists anywhere in the cluster, no node
 //! reclaims chunk data. (A chunk is reclaimed when its record is removed. Its
-//! space can be free a moment later, when that removal is synced.) Every reclaim path ends in the node's
-//! local store ([`crate::SyncBridge`]) through `delete_fragment` or `gc`,
-//! so the fence is consulted there and nothing can go around it.
+//! space can be free a moment later, when that removal is synced.) Every reclaim path ends in one of the
+//! node's two stores: the chunk store ([`crate::SyncBridge`]), through `delete_fragment` or `gc`, or the
+//! small objects' ([`crate::SmallObjectStore::free_dying`]). The fence is consulted there, and nothing can
+//! go around it.
 //!
 //! Two inputs, both written by the server, never by a client:
 //!

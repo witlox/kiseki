@@ -1290,6 +1290,11 @@ impl OpenRaftLogStore {
             .collect()
     }
 
+    /// See [`crate::traits::LogOps::needed_chunks`].
+    pub async fn needed_chunks(&self) -> Vec<kiseki_common::ids::ChunkId> {
+        self.state().await.needed_chunks()
+    }
+
     /// Read deltas in `[from, to]` inclusive from the shard.
     ///
     /// For inline deltas (`has_inline_data=true`), reconstructs the
@@ -1673,6 +1678,11 @@ impl OpenRaftLogStore {
     /// The read pins that are there, as far as this replica has applied the log.
     pub async fn pins(&self) -> Vec<crate::pins::PinEntry> {
         self.state().await.pins.iter().cloned().collect()
+    }
+
+    /// See [`crate::traits::LogOps::lowest_pin`].
+    pub(crate) async fn lowest_pin(&self) -> Option<SequenceNumber> {
+        self.state().await.pins.lowest()
     }
 
     /// The number of the last addition to their age, if there is anything to count.

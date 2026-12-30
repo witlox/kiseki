@@ -90,7 +90,10 @@ impl Shard {
 
     /// Whether the chunk's row says that nobody needs it.
     fn is_free(&self, chunk: ChunkId) -> bool {
-        self.row(chunk).tombstoned
+        let free = self.row(chunk).tombstoned;
+        let needed = self.state.needed_chunks().contains(&chunk);
+        assert_ne!(free, needed, "the two ways to ask");
+        free
     }
 
     /// What the reclaim sweep hears of.

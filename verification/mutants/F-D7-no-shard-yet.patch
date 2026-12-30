@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -227,7 +227,7 @@
+     /// The shards that this node hosts, if these are all.
+     async fn all_shards(&self) -> Result<Vec<ShardId>, String> {
+         let here = (self.shards)();
+-        if here.is_empty() {
++        if here.len() > 1000 {
+             return Err("this node has no shard yet".into());
+         }
+         if let Some(control) = &self.control {

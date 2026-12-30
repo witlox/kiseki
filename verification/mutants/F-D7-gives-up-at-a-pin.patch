@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -164,7 +164,7 @@
+                 Step::Freed(freed) => return Ok(freed),
+                 Step::Wait(why) => why,
+             };
+-            if began.elapsed() >= self.pins_end {
++            if began.elapsed() >= self.pins_end.min(Duration::ZERO) {
+                 return Err(why.into());
+             }
+             let again = self.dying.grace().min(Duration::from_secs(60));

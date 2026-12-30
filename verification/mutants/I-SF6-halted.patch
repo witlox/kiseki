@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -392,8 +392,7 @@
+             ))
+         })?;
+         match here {
+-            (_, true) => return Err(format!("shard {}: its hydrator has halted", shard.0)),
+-            (at, false) if at >= tip => return Ok(()),
++            (at, _) if at >= tip => return Ok(()),
+             _ if Instant::now() >= deadline => {
+                 return Err(format!("shard {}: its rows are behind its log", shard.0));
+             }

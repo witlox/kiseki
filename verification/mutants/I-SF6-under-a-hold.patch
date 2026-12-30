@@ -1,0 +1,23 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -175,10 +175,6 @@
+ 
+     /// One round. Returns how many it freed, and whether there may be more.
+     async fn round(&self, pace: Pace) -> Result<(u64, bool), String> {
+-        if !self.fence.reclaim_allowed(Cover::Holds) {
+-            tracing::debug!("small objects: none is freed while there is a hold");
+-            return Ok((0, false));
+-        }
+         let found = Arc::new(self.first_look(pace.ids).await?);
+         let began = Moment::now(self.log.as_ref());
+         let mut done = 0;
+@@ -259,9 +255,6 @@
+ 
+     /// With all that was acknowledged before it: what is named now is not dying any more.
+     async fn second_look(&self, found: &Arc<Found>, began: Moment) -> Result<Look, String> {
+-        if !self.fence.reclaim_allowed(Cover::Holds) {
+-            return Err("there is a hold, or this node lags behind the control plane".into());
+-        }
+         let then = Instant::now();
+         // Before the catching up: rows that were already on their way past the log then are waited for by it, and
+         // for those that come later the count is another one.

@@ -385,7 +385,8 @@ with numbers and not with names of objects:
 
 ### What has to be right first
 
-Found by the review of this design, in what runs today:
+Found by the review of this design, in what ran then (the first two are
+answered in ADR-030's amendment of 2026-12-30):
 - small objects that are kept by their chunk's id are never deleted, so no
   count would reach none;
 - the orphan scrub measures an orphan's age from the start of its own pass,

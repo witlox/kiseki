@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/payload_repair.rs
++++ b/crates/kiseki-server/src/payload_repair.rs
+@@ -162,7 +162,7 @@
+ /// Whether no more answers are waited for. For [`SILENT_MAX`] one that is silent is waited for, and
+ /// after that only if no other says that it has all (`nowhere`).
+ fn has_asked_enough(all_answered: bool, nowhere: bool, waited: bool) -> bool {
+-    all_answered || (nowhere && waited)
++    all_answered || nowhere || waited
+ }
+ 
+ /// Whether asking again would bring nothing. I-SF5: until then this node does not count as one

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1889,7 +1889,7 @@
+             left = rest;
+             match heard {
+                 // The next one is asked all the same: this one may have lost some, and not know.
+-                Heard::All => one_has_all = true,
++                Heard::All => { one_has_all = true; break; }
+                 Heard::Some => {}
+                 Heard::No => {
+                     silent.insert(addr);

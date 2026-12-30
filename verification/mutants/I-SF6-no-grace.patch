@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -185,7 +185,6 @@
+         let end = if found.ids.is_empty() {
+             Ok(())
+         } else {
+-            tokio::time::sleep(self.small.dying().grace()).await;
+             self.finish(&found, began, pace, &mut done).await
+         };
+         for id in &found.ids {

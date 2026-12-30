@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -124,7 +124,6 @@
+         self.dying.set_unnamed(&unnamed);
+         let mut old = self.dying.unnamed_for(self.ttl);
+         // The other sweep has these in hand: a mark from here would begin their grace anew.
+-        old.retain(|id| !self.dying.contains(id));
+         if old.is_empty() || !self.local.may_reclaim(Cover::Holds).await {
+             return Ok(0);
+         }

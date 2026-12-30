@@ -18,7 +18,8 @@
 //! `FjallMetaStore` rev-4):
 //!   - Single fjall database at the resolver-supplied path
 //!     (`<resolved SmallObject mount>/kiseki/small-object`).
-//!   - One keyspace, `objects` (`chunk_id` 32 B → encrypted envelope).
+//!   - Two keyspaces: `objects` (`chunk_id` 32 B → encrypted envelope) and `deltas` (the payloads
+//!     of the logs' entries), because they leave in different ways (I-SF6).
 //!   - Optional `SmallObjectStore::set_sync_per_write(false)` to
 //!     queue WAL bytes; a periodic flusher fsyncs at a bounded
 //!     cadence (mirrors `PersistentChunkStore::sync_per_write`).
@@ -36,11 +37,22 @@
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use kiseki_common::ids::ChunkId;
+use kiseki_common::inline_store::{InlineKey, InlineStore};
+
+use crate::dying::{DyingChunks, DEFAULT_GRACE};
+use crate::reclaim_fence::{Cover, ReclaimFence};
 
 const KS_OBJECTS: &str = "objects";
+/// The payloads of the logs' entries.
+const KS_DELTAS: &str = "deltas";
+
+fn other(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
 
 /// Fjall-backed store for inline small-file content (ADR-022 rev-5).
 ///
@@ -51,6 +63,12 @@ const KS_OBJECTS: &str = "objects";
 pub struct SmallObjectStore {
     db: Database,
     objects: Keyspace,
+    deltas: Keyspace,
+    /// The objects' bytes that nothing needed when somebody last looked (ADR-030, amendment of
+    /// 2026-12-30).
+    dying: DyingChunks,
+    /// Writes hold it shared, [`Self::free_dying`] alone.
+    freeing: parking_lot::RwLock<()>,
     /// Mirrors `PersistentChunkStore::sync_per_write`. Defaults to
     /// `true` so POSIX-immediate durability holds out-of-the-box;
     /// the runtime opts into group-commit by calling
@@ -83,6 +101,9 @@ impl SmallObjectStore {
         let objects = db
             .keyspace(KS_OBJECTS, KeyspaceCreateOptions::default)
             .map_err(|e| io::Error::other(e.to_string()))?;
+        let deltas = db
+            .keyspace(KS_DELTAS, KeyspaceCreateOptions::default)
+            .map_err(other)?;
         let mut initial_len = 0u64;
         for entry in objects.iter() {
             if entry.into_inner().is_ok() {
@@ -93,6 +114,9 @@ impl SmallObjectStore {
         Ok(Self {
             db,
             objects,
+            deltas,
+            dying: DyingChunks::new(DEFAULT_GRACE),
+            freeing: parking_lot::RwLock::new(()),
             sync_per_write: AtomicBool::new(true),
             approx_len,
         })
@@ -129,6 +153,73 @@ impl SmallObjectStore {
         }
     }
 
+    /// With another time than [`DEFAULT_GRACE`] between the finding that nothing needs an object's bytes and
+    /// their end.
+    #[must_use]
+    pub fn with_grace(mut self, grace: Duration) -> Self {
+        self.dying = DyingChunks::new(grace);
+        self
+    }
+
+    fn table<'a>(&self, key: &'a InlineKey) -> (&Keyspace, &'a [u8; 32]) {
+        match key {
+            InlineKey::Object(id) => (&self.objects, id),
+            InlineKey::Delta(key) => (&self.deltas, key),
+        }
+    }
+
+    /// Shows `f` the id of each object, until it says `false`. What is written meanwhile may be left
+    /// out.
+    ///
+    /// # Errors
+    /// The table cannot be read.
+    pub fn each_object(&self, mut f: impl FnMut(ChunkId) -> bool) -> io::Result<()> {
+        use fjall::Readable as _;
+        for entry in self.db.snapshot().iter(&self.objects) {
+            let key = entry.key().map_err(other)?;
+            let id = <[u8; 32]>::try_from(key.as_ref()).map_err(other)?;
+            if !f(ChunkId(id)) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Those that will be freed soon, unless somebody stores them again.
+    #[must_use]
+    pub fn dying(&self) -> &DyingChunks {
+        &self.dying
+    }
+
+    /// Frees those of `ids` whose grace was over at `then`, when the caller began to look whether
+    /// anything needs them. Returns how many, and `None` if `fence` lets nothing go. Every write
+    /// waits meanwhile, so there should not be many.
+    ///
+    /// # Errors
+    /// Nothing was freed.
+    pub fn free_dying(
+        &self,
+        ids: &[ChunkId],
+        then: Instant,
+        fence: &ReclaimFence,
+    ) -> io::Result<Option<u64>> {
+        // This lock before the fence's, as in the chunk store.
+        let _alone = self.freeing.write();
+        let due = ids.iter().filter(|id| self.dying.is_due(id, then));
+        let due: Vec<_> = due.map(|id| InlineKey::Object(id.0)).collect();
+        let mut freed = None;
+        fence.reclaim(Cover::Holds, &mut || freed = Some(self.delete_many(&due)));
+        let Some(freed) = freed.transpose()? else {
+            return Ok(None);
+        };
+        for key in &due {
+            if let InlineKey::Object(id) = key {
+                self.dying.unmark(&ChunkId(*id));
+            }
+        }
+        Ok(Some(freed))
+    }
+
     fn batch_durability(&self) -> PersistMode {
         if self.sync_per_write.load(Ordering::Relaxed) {
             PersistMode::SyncAll
@@ -163,12 +254,7 @@ impl SmallObjectStore {
         // the overwrite is value-stable). No production caller
         // consumes the newness bool (verified: all `let _ =` /
         // Err-only).
-        let mut batch = self.db.batch().durability(Some(self.batch_durability()));
-        batch.insert(&self.objects, chunk_id.0.to_vec(), data.to_vec());
-        batch
-            .commit()
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        self.approx_len.fetch_add(1, Ordering::Relaxed);
+        self.put_many(&[(InlineKey::Object(chunk_id.0), data)])?;
         Ok(true)
     }
 
@@ -183,7 +269,7 @@ impl SmallObjectStore {
     ///
     /// # Errors
     /// Returns the underlying `io::Error` on read or commit failure.
-    pub fn put_many(&self, items: &[(&[u8; 32], &[u8])]) -> io::Result<u64> {
+    pub fn put_many(&self, items: &[(InlineKey, &[u8])]) -> io::Result<u64> {
         // BLIND WRITE (#267 wall-1 lever 1) — see [`Self::put`]. This
         // is the SM-apply hot path: every replica paid one LSM point
         // read PER INLINE PAYLOAD here, inside the apply mutex.
@@ -194,16 +280,23 @@ impl SmallObjectStore {
         if items.is_empty() {
             return Ok(0);
         }
+        // Not while [`Self::free_dying`] looks which ones are due.
+        let _no_free = self.freeing.read();
         let mut batch = self.db.batch().durability(Some(self.batch_durability()));
+        let mut n = 0;
         for (key, data) in items {
-            batch.insert(&self.objects, key.to_vec(), data.to_vec());
+            let (table, id) = self.table(key);
+            batch.insert(table, id.to_vec(), data.to_vec());
+            n += u64::from(matches!(key, InlineKey::Object(_)));
         }
-        let n = items.len() as u64;
-        batch
-            .commit()
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        batch.commit().map_err(other)?;
+        for (key, _) in items {
+            if let InlineKey::Object(id) = key {
+                self.dying.renew(&ChunkId(*id));
+            }
+        }
         self.approx_len.fetch_add(n, Ordering::Relaxed);
-        Ok(n)
+        Ok(items.len() as u64)
     }
 
     /// Retrieve inline content for a chunk.
@@ -252,7 +345,7 @@ impl SmallObjectStore {
     ///
     /// # Errors
     /// Returns the underlying `io::Error` on read or commit failure.
-    pub fn delete_many(&self, keys: &[[u8; 32]]) -> io::Result<u64> {
+    pub fn delete_many(&self, keys: &[InlineKey]) -> io::Result<u64> {
         // BLIND DELETE (#267 wall-1 lever 1): the per-key existence
         // gets ran INSIDE the SM apply lock on every watermark
         // advance (~100k keys at rate) against the deepening LSM.
@@ -265,16 +358,20 @@ impl SmallObjectStore {
         }
         let mut batch = self.db.batch().durability(Some(self.batch_durability()));
         for key in keys {
-            batch.remove(&self.objects, key.to_vec());
+            let (table, id) = self.table(key);
+            batch.remove(table, id.to_vec());
         }
-        let n = keys.len() as u64;
+        let objects = keys
+            .iter()
+            .filter(|key| matches!(key, InlineKey::Object(_)));
+        let n = objects.count() as u64;
         batch
             .commit()
             .map_err(|e| io::Error::other(e.to_string()))?;
         let cur = self.approx_len.load(Ordering::Relaxed);
         self.approx_len
             .store(cur.saturating_sub(n), Ordering::Relaxed);
-        Ok(n)
+        Ok(keys.len() as u64)
     }
 
     /// Check if a chunk exists in the inline store.
@@ -309,24 +406,30 @@ impl SmallObjectStore {
     }
 }
 
-impl kiseki_common::inline_store::InlineStore for SmallObjectStore {
-    fn put(&self, key: &[u8; 32], data: &[u8]) -> io::Result<bool> {
-        self.put(&ChunkId(*key), data)
+impl InlineStore for SmallObjectStore {
+    fn put(&self, key: &InlineKey, data: &[u8]) -> io::Result<bool> {
+        self.put_many(&[(*key, data)]).map(|_| true)
     }
 
-    fn put_many(&self, items: &[(&[u8; 32], &[u8])]) -> io::Result<u64> {
+    fn put_many(&self, items: &[(InlineKey, &[u8])]) -> io::Result<u64> {
         Self::put_many(self, items)
     }
 
-    fn get(&self, key: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
-        self.get(&ChunkId(*key))
+    fn get(&self, key: &InlineKey) -> io::Result<Option<Vec<u8>>> {
+        let (table, key) = self.table(key);
+        let found = table.get(key.as_slice()).map_err(other)?;
+        Ok(found.map(|bytes| bytes.to_vec()))
     }
 
-    fn delete(&self, key: &[u8; 32]) -> io::Result<bool> {
-        self.delete(&ChunkId(*key))
+    fn delete(&self, key: &InlineKey) -> io::Result<bool> {
+        let there = InlineStore::get(self, key)?.is_some();
+        if there {
+            self.delete_many(&[*key])?;
+        }
+        Ok(there)
     }
 
-    fn delete_many(&self, keys: &[[u8; 32]]) -> io::Result<u64> {
+    fn delete_many(&self, keys: &[InlineKey]) -> io::Result<u64> {
         Self::delete_many(self, keys)
     }
 
@@ -503,15 +606,15 @@ mod tests {
         // Pre-existing entry: blind-overwritten value-stably.
         store.put(&test_chunk_id(0x20), b"existing").unwrap();
 
-        let k_existing = [0x20u8; 32];
-        let k_new_a = [0x21u8; 32];
-        let k_new_b = [0x22u8; 32];
-        let items: Vec<(&[u8; 32], &[u8])> = vec![
-            (&k_existing, b"existing"),
-            (&k_new_a, b"a"),
-            (&k_new_b, b"b"),
+        let k_existing = InlineKey::Object([0x20u8; 32]);
+        let k_new_a = InlineKey::Object([0x21u8; 32]);
+        let k_new_b = InlineKey::Object([0x22u8; 32]);
+        let items: Vec<(InlineKey, &[u8])> = vec![
+            (k_existing, b"existing"),
+            (k_new_a, b"a"),
+            (k_new_b, b"b"),
             // Repeated within the same batch: counted once.
-            (&k_new_a, b"a"),
+            (k_new_a, b"a"),
         ];
         let new_count = store.put_many(&items).unwrap();
         // Blind-write contract (#267 lever 1): every item is written
@@ -538,8 +641,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = open_at(&dir, "test-put-many-dups");
         store.put(&test_chunk_id(0x30), b"x").unwrap();
-        let k = [0x30u8; 32];
-        let items: Vec<(&[u8; 32], &[u8])> = vec![(&k, b"x")];
+        let k = InlineKey::Object([0x30u8; 32]);
+        let items: Vec<(InlineKey, &[u8])> = vec![(k, b"x")];
         assert_eq!(store.put_many(&items).unwrap(), 1);
         assert_eq!(
             store.get(&test_chunk_id(0x30)).unwrap().as_deref(),
@@ -554,12 +657,12 @@ mod tests {
         // flush must make the batch durable across reopen.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test-buffered-reopen");
-        let k_a = [0x40u8; 32];
-        let k_b = [0x41u8; 32];
+        let k_a = InlineKey::Object([0x40u8; 32]);
+        let k_b = InlineKey::Object([0x41u8; 32]);
         {
             let store = SmallObjectStore::open(&path).expect("open ok");
             store.set_sync_per_write(false);
-            let items: Vec<(&[u8; 32], &[u8])> = vec![(&k_a, b"a"), (&k_b, b"b")];
+            let items: Vec<(InlineKey, &[u8])> = vec![(k_a, b"a"), (k_b, b"b")];
             assert_eq!(store.put_many(&items).unwrap(), 2);
             store.flush().unwrap();
         }
@@ -579,10 +682,9 @@ mod tests {
 
     #[test]
     fn inline_store_trait_round_trips() {
-        use kiseki_common::inline_store::InlineStore;
         let dir = tempfile::tempdir().unwrap();
         let store = open_at(&dir, "test-trait");
-        let key: [u8; 32] = [0x42; 32];
+        let key = InlineKey::Object([0x42; 32]);
         assert!(InlineStore::put(&store, &key, b"trait-data").unwrap());
         assert_eq!(
             InlineStore::get(&store, &key).unwrap(),
@@ -590,5 +692,59 @@ mod tests {
         );
         assert!(InlineStore::delete(&store, &key).unwrap());
         assert!(!InlineStore::delete(&store, &key).unwrap());
+    }
+
+    /// The two kinds have tables of their own: the same 32 bytes can be the key of both.
+    #[test]
+    fn an_entrys_payload_and_an_object_do_not_meet() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_at(&dir, "kinds");
+        let (object, delta) = (InlineKey::Object([7; 32]), InlineKey::Delta([7; 32]));
+        store
+            .put_many(&[(object, b"object"), (delta, b"entry")])
+            .unwrap();
+        let has = |key| InlineStore::get(&store, &key).unwrap();
+        assert_eq!(has(object).as_deref(), Some(&b"object"[..]));
+        assert_eq!(has(delta).as_deref(), Some(&b"entry"[..]));
+        let mut seen = Vec::new();
+        let each = |id| {
+            seen.push(id);
+            true
+        };
+        store.each_object(each).unwrap();
+        assert_eq!(seen, [ChunkId([7; 32])]);
+        assert_eq!(store.delete_many(&[delta]).unwrap(), 1);
+        assert_eq!((has(object).is_some(), has(delta)), (true, None));
+        assert_eq!(store.len().unwrap(), 1, "only objects are counted");
+    }
+
+    #[test]
+    fn only_what_was_due_then_and_not_stored_since_is_freed() {
+        let dir = tempfile::tempdir().unwrap();
+        let grace = Duration::from_millis(20);
+        let store = open_at(&dir, "dying").with_grace(grace);
+        let [due, renewed, late, unmarked] = [1, 2, 3, 4].map(test_chunk_id);
+        let all = [due, renewed, late, unmarked];
+        for id in &all {
+            store.put(id, b"data").unwrap();
+        }
+        for id in &all[..2] {
+            store.dying().mark(*id);
+        }
+        std::thread::sleep(grace * 2);
+        let then = Instant::now();
+        store.dying().mark(late);
+        store.put(&renewed, b"data").unwrap();
+        std::thread::sleep(grace * 2);
+
+        let fence = ReclaimFence::open_without_holds();
+        fence.set_held(1);
+        assert_eq!(store.free_dying(&all, then, &fence).unwrap(), None);
+        let there = || all.map(|id| store.get(&id).unwrap().is_some());
+        assert_eq!(there(), [true; 4]);
+        fence.set_held(0);
+        assert_eq!(store.free_dying(&all, then, &fence).unwrap(), Some(1));
+        assert_eq!(there(), [false, true, true, true]);
+        assert!(!store.dying().contains(&due));
     }
 }

@@ -247,7 +247,7 @@ pub trait ChunkOps {
     }
 
     /// Phase 16c step 4: enumerate every chunk currently held
-    /// locally. Used by the orphan-fragment scrub to walk the
+    /// locally. Used by the search for orphaned chunks to walk the
     /// candidate set. Default empty so existing impls compile;
     /// `ChunkStore` overrides with the live keys.
     fn list_chunk_ids(&self) -> Vec<ChunkId> {
@@ -793,7 +793,9 @@ impl ChunkOps for ChunkStore {
     }
 
     fn list_chunk_ids(&self) -> Vec<ChunkId> {
-        self.chunks.lock().keys().copied().collect()
+        let mut ids: HashSet<ChunkId> = self.chunks.lock().keys().copied().collect();
+        ids.extend(self.fragments.lock().keys().map(|(id, _)| *id));
+        ids.into_iter().collect()
     }
 
     fn write_fragment(
@@ -986,7 +988,7 @@ mod tests {
     }
 
     /// Phase 16c step 4: `list_chunk_ids` enumerates exactly the
-    /// keys the orphan-fragment scrub needs to walk. Pinned so a
+    /// keys the search for orphaned chunks needs to walk. Pinned so a
     /// future "lazy iterator" rewrite still satisfies the contract.
     #[test]
     fn list_chunk_ids_returns_all_stored_keys() {
@@ -1002,6 +1004,20 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&id_a));
         assert!(ids.contains(&id_b));
+    }
+
+    /// F-D7: a holder of an EC chunk that did not write it has only a fragment.
+    #[test]
+    fn list_chunk_ids_has_chunks_of_which_only_fragments_are_here() {
+        let store = setup_store();
+        for index in [1, 4] {
+            let fragment = test_envelope(0x30);
+            store.write_fragment(index, fragment, "fast-nvme").unwrap();
+        }
+        store.write_chunk(test_envelope(0x10), "fast-nvme").unwrap();
+        let mut ids: Vec<u8> = store.list_chunk_ids().iter().map(|id| id.0[0]).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [0x10, 0x30]);
     }
 
     #[test]

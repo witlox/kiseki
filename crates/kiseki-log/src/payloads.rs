@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use kiseki_common::ids::ShardId;
-use kiseki_common::inline_store::InlineStore;
+use kiseki_common::inline_store::{InlineKey, InlineStore};
 use kiseki_common::locks::LockOrDie as _;
 
 /// The name under which a member tells others that payloads may be missing,
@@ -42,9 +42,12 @@ pub type Payload = ([u8; 32], serde_bytes::ByteBuf);
 pub struct Fetched {
     /// Those that no member sent.
     pub left: Vec<[u8; 32]>,
-    /// No other member can have them: one that has everything was asked, or
-    /// all were.
+    /// No other member seems to have them: one that says it has everything
+    /// was asked, or all were.
     pub nowhere: bool,
+    /// The members that did not answer, or could not be asked. One of them
+    /// may have what the others lost.
+    pub silent: std::collections::BTreeSet<String>,
 }
 
 /// One member's answer.
@@ -135,7 +138,7 @@ pub(crate) fn serve(store: &dyn InlineStore, keys: &[[u8; 32]]) -> io::Result<Ve
     let mut answer: Vec<Payload> = Vec::new();
     let mut size = 0;
     for key in keys.iter().take(REQUEST_KEYS) {
-        let Some(bytes) = store.get(key)? else {
+        let Some(bytes) = store.get(&InlineKey::Object(*key))? else {
             continue;
         };
         size += bytes.len();
@@ -155,6 +158,8 @@ pub(crate) struct PayloadMark {
     upto: Mutex<Option<u64>>,
     /// Payloads other members have sent since this process started.
     pub fetched: AtomicU64,
+    /// How often [`Self::owe`] was called since then.
+    pub noted: AtomicU64,
 }
 
 impl PayloadMark {
@@ -173,6 +178,7 @@ impl PayloadMark {
             path,
             upto: Mutex::new(upto),
             fetched: AtomicU64::new(0),
+            noted: AtomicU64::new(0),
         }))
     }
 
@@ -186,6 +192,7 @@ impl PayloadMark {
         let upto = now.map_or(upto, |n| n.max(upto));
         // First, so that it holds for this process if the disk is full.
         *now = Some(upto);
+        self.noted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let new = self.path.with_extension("payloads-new");
         let mut file = std::fs::File::create(&new)?;
         write!(file, "{upto}")?;
@@ -212,20 +219,19 @@ impl PayloadMark {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     #[derive(Default)]
-    struct Store(Mutex<HashMap<[u8; 32], Vec<u8>>>);
+    struct Store(Mutex<std::collections::HashMap<InlineKey, Vec<u8>>>);
 
     impl InlineStore for Store {
-        fn put(&self, key: &[u8; 32], data: &[u8]) -> io::Result<bool> {
+        fn put(&self, key: &InlineKey, data: &[u8]) -> io::Result<bool> {
             let old = self.0.lock().unwrap().insert(*key, data.to_vec());
             Ok(old.is_none())
         }
-        fn get(&self, key: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
+        fn get(&self, key: &InlineKey) -> io::Result<Option<Vec<u8>>> {
             Ok(self.0.lock().unwrap().get(key).cloned())
         }
-        fn delete(&self, key: &[u8; 32]) -> io::Result<bool> {
+        fn delete(&self, key: &InlineKey) -> io::Result<bool> {
             Ok(self.0.lock().unwrap().remove(key).is_some())
         }
     }
@@ -234,8 +240,10 @@ mod tests {
     fn an_answer_is_bounded_and_never_empty_while_there_is_something_to_send() {
         let store = Store::default();
         let keys: Vec<[u8; 32]> = (0..4).map(|i| [i; 32]).collect();
-        store.put(&keys[1], &vec![1; ANSWER_BYTES + 1]).unwrap();
-        store.put(&keys[2], b"small").unwrap();
+        store
+            .put(&InlineKey::Object(keys[1]), &vec![1; ANSWER_BYTES + 1])
+            .unwrap();
+        store.put(&InlineKey::Object(keys[2]), b"small").unwrap();
         let sent = |keys: &[[u8; 32]]| -> Vec<u8> {
             let answer = serve(&store, keys).unwrap();
             answer.iter().map(|(k, _)| k[0]).collect()

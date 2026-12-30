@@ -1538,6 +1538,13 @@ impl ControlStateMachine {
         (shards, inner.prepared_splits.values().cloned().collect())
     }
 
+    /// The shards that are in a map.
+    pub(crate) async fn mapped_shards(&self) -> Vec<ShardId> {
+        let inner = self.inner.read().await;
+        let mapped = inner.namespaces.values().flat_map(|ns| &ns.shards);
+        mapped.map(|s| s.shard_id).collect()
+    }
+
     /// I-L17: the splits in progress.
     pub async fn prepared_splits(&self) -> Vec<PreparedSplit> {
         let inner = self.inner.read().await;

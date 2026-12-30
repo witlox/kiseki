@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -270,7 +270,7 @@
+         if !decided && waited > SLOW_DECISION {
+             tracing::warn!(shard = %shard.0, ?waited, "nothing is freed: this shard can still take older writes; do most of its voters answer?");
+         }
+-        all &= decided;
++        all |= decided;
+     }
+     Ok(all)
+ }

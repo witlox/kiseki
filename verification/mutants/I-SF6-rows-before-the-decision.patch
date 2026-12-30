@@ -1,0 +1,16 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -267,7 +267,12 @@
+         // for those that come later the count is another one.
+         let noted = (self.shards)().into_iter();
+         let noted = noted.map(|s| (s, self.log.payloads_noted(s))).collect();
+-        let shards = self.caught_up(began).await?;
++        let shards = self.caught_up(began).await;
++        let shards = match shards {
++            Ok(shards) => shards,
++            Err(why) if why.contains("still take a write") => (self.shards)(),
++            Err(why) => return Err(why),
++        };
+         let (rows, small, found) = (
+             Arc::clone(&self.rows),
+             Arc::clone(&self.small),

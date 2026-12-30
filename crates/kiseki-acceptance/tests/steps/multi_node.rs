@@ -1126,10 +1126,10 @@ async fn when_other_object_deleted(w: &mut KisekiWorld) {
     assert!(resp.status().is_success(), "{}", resp.status());
 }
 
-#[then("within 30 seconds no node holds its chunk")]
+#[then("within 60 seconds no node holds its chunk")]
 async fn then_no_node_holds_the_chunk(w: &mut KisekiWorld) {
     let chunk = w.cluster.name_index_state["two_buckets_chunk"].clone();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let on = holders(w, &chunk).await;
         if on.is_empty() {
@@ -1156,6 +1156,174 @@ async fn then_other_object_reads(w: &mut KisekiWorld) {
             n.node_id
         );
     }
+}
+
+/// The nodes that keep these bytes as those of a small object (I-SF6).
+async fn small_holders(w: &KisekiWorld, id: &str) -> Vec<u64> {
+    let mut on = Vec::new();
+    for n in cluster(w).nodes() {
+        let told = inspect_chunk(n, id).await;
+        let bytes = told.get("small_object_bytes").expect("the node answers");
+        if bytes.is_u64() {
+            on.push(n.node_id);
+        }
+    }
+    on
+}
+
+/// Until just the nodes that `wanted` says have the bytes.
+async fn small_bytes_on(w: &KisekiWorld, id: &str, wanted: &[u64], secs: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let on = small_holders(w, id).await;
+        if on == wanted {
+            return;
+        }
+        let late = std::time::Instant::now() >= deadline;
+        assert!(!late, "I-SF6: the bytes are on {on:?}, not {wanted:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+#[when("a client writes two small objects with the same content and a third with its own")]
+async fn when_three_small_objects(w: &mut KisekiWorld) {
+    let (shared, own) = (body_of_its_own(100), body_of_its_own(100));
+    let mut ids = Vec::new();
+    for (which, body) in [("one", &shared), ("two", &shared), ("three", &own)] {
+        let key = unique_key();
+        let etag = put_body_to_leader(w, &key, body).await;
+        ids.push(chunks_of(w, &etag).await.remove(0));
+        let s = &mut w.cluster.name_index_state;
+        s.insert(format!("small_{which}"), key);
+    }
+    assert_eq!(ids[0], ids[1], "one content, or the scenario shows nothing");
+    for id in &ids[1..] {
+        small_bytes_on(w, id, &[1, 2, 3], 15).await;
+    }
+    let s = &mut w.cluster.name_index_state;
+    s.insert("small_own_id".to_owned(), ids.remove(2));
+    s.insert("small_shared_id".to_owned(), ids.remove(1));
+    s.insert(
+        "two_buckets_left".to_owned(),
+        format!("default/{}", s["small_two"]),
+    );
+    w.cluster.expected_body = Some(shared);
+}
+
+#[when("one of the two is deleted and so is the third")]
+async fn when_one_of_two_goes_and_the_third(w: &mut KisekiWorld) {
+    let s = &w.cluster.name_index_state;
+    let (one, three) = (s["small_one"].clone(), s["small_three"].clone());
+    let n1 = cluster(w).node(1);
+    for key in [one, three] {
+        let gone = n1.http.delete(s3_node_url(n1, &key)).send().await;
+        let status = gone.expect("DELETE").status();
+        assert!(status.is_success(), "{status}");
+    }
+}
+
+#[then("within 60 seconds no node has the third object's bytes")]
+async fn then_own_bytes_leave(w: &mut KisekiWorld) {
+    let id = w.cluster.name_index_state["small_own_id"].clone();
+    small_bytes_on(w, &id, &[], 60).await;
+}
+
+/// The same rounds that freed the third's bytes looked at these.
+#[then("every node still has the bytes that the other of the two needs")]
+async fn then_needed_bytes_stay(w: &mut KisekiWorld) {
+    let id = &w.cluster.name_index_state["small_shared_id"];
+    assert_eq!(small_holders(w, id).await, [1, 2, 3], "I-SF6: gone from");
+}
+
+#[then("within 60 seconds no node has the bytes that the two shared")]
+async fn then_shared_bytes_leave(w: &mut KisekiWorld) {
+    let id = w.cluster.name_index_state["small_shared_id"].clone();
+    small_bytes_on(w, &id, &[], 60).await;
+}
+
+/// Starts an upload and stores one part. Returns where, its id, and the part's `ETag`, which is
+/// the id of its chunk.
+async fn upload_one_part(n: &NodeHandle, body: &[u8]) -> (String, String, String) {
+    let url = s3_node_url(n, &unique_key());
+    let begun = n.http.post(format!("{url}?uploads")).send().await;
+    let begun = begun.expect("CreateMultipartUpload").text().await;
+    let upload = super::helpers::upload_id_in(&begun.expect("a body"));
+    let part = n
+        .http
+        .put(format!("{url}?partNumber=1&uploadId={upload}"))
+        .body(body.to_vec())
+        .send()
+        .await
+        .expect("UploadPart");
+    assert!(part.status().is_success(), "{}", part.status());
+    let etag = part.headers()["etag"].to_str().expect("text");
+    let chunk = etag.trim_matches('"').to_owned();
+    (url, upload, chunk)
+}
+
+#[when("a client stores a part of each of two uploads and gives up the first")]
+async fn when_two_uploads(w: &mut KisekiWorld) {
+    let (first, second) = (body_of_its_own(200_000), body_of_its_own(200_000));
+    let (given_up, goes_on) = {
+        let guard = cluster(w);
+        let n1 = guard.node(1);
+        let (url, upload, chunk) = upload_one_part(n1, &first).await;
+        let ended = n1.http.delete(format!("{url}?uploadId={upload}"));
+        let ended = ended.send().await.expect("AbortMultipartUpload").status();
+        assert!(ended.is_success(), "{ended}");
+        (chunk, upload_one_part(n1, &second).await)
+    };
+    for chunk in [&given_up, &goes_on.2] {
+        let on = holders(w, chunk).await;
+        assert!(on.len() >= 2, "a part is stored on {on:?}");
+    }
+    let s = &mut w.cluster.name_index_state;
+    s.insert("part_given_up".to_owned(), given_up);
+    s.insert("upload_url".to_owned(), goes_on.0);
+    s.insert("upload_id".to_owned(), goes_on.1);
+    s.insert("part_that_goes_on".to_owned(), goes_on.2);
+    w.cluster.expected_body = Some(second);
+}
+
+#[then("within 90 seconds no node has the part of the upload that was given up")]
+async fn then_the_orphan_leaves(w: &mut KisekiWorld) {
+    let chunk = w.cluster.name_index_state["part_given_up"].clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let on = holders(w, &chunk).await;
+        if on.is_empty() {
+            return;
+        }
+        let late = std::time::Instant::now() >= deadline;
+        assert!(!late, "F-D7: the orphan is still on {on:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// More than twice the time after which a chunk without a name is an orphan here.
+#[then("20 seconds later the nodes that had the other part still have it")]
+async fn then_the_open_part_stays(w: &mut KisekiWorld) {
+    let chunk = w.cluster.name_index_state["part_that_goes_on"].clone();
+    let before = holders(w, &chunk).await;
+    assert!(before.len() >= 2, "the part is on {before:?} only");
+    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    assert_eq!(holders(w, &chunk).await, before);
+}
+
+#[then("the other upload completes and is read back from every node")]
+async fn then_the_open_upload_completes(w: &mut KisekiWorld) {
+    let s = &w.cluster.name_index_state;
+    let (url, upload) = (s["upload_url"].clone(), s["upload_id"].clone());
+    let object = url.rsplit_once("/default/").expect("a key").1.to_owned();
+    {
+        let guard = cluster(w);
+        let done = guard.node(1).http.post(format!("{url}?uploadId={upload}"));
+        let status = done.send().await.expect("CompleteMultipartUpload").status();
+        assert!(status.is_success(), "{status}");
+    }
+    let s = &mut w.cluster.name_index_state;
+    s.insert("two_buckets_left".to_owned(), format!("default/{object}"));
+    then_other_object_reads(w).await;
 }
 
 #[then("both keys share one chunk with refcount 2 on the leader")]

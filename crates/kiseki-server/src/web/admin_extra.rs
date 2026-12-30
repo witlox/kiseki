@@ -4445,6 +4445,7 @@ mod tests {
             },
             compositions: None,
             local_chunk_store: None,
+            small_objects: None,
             cluster_control: Some(Arc::new(store.state())),
             cluster_control_store: Some(Arc::new(store)),
             rights: None,

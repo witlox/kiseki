@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -146,7 +146,7 @@
+         let mut waits = self.waits.lock().await;
+         let now = Moment::now(self.log.as_ref());
+         // One that is still to come was taken before the clock was set back.
+-        let kept = waits.filter(|m| m.wall_ms <= now.wall_ms);
++        let kept = *waits;
+         let step = shared_step(self.dying.grace());
+         let mut moment = kept.unwrap_or_else(|| now.at_full(step));
+         *waits = None;

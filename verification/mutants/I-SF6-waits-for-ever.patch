@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -222,7 +222,7 @@
+                     Err(why) => why,
+                 }
+             };
+-            if began.at.elapsed() >= pace.at_most {
++            if began.at.elapsed() >= pace.at_most * 1000 {
+                 return Err(why);
+             }
+             tracing::debug!(why, "small objects: none is freed now");

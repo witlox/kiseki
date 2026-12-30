@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/async_ops.rs
++++ b/crates/kiseki-chunk/src/async_ops.rs
+@@ -693,7 +693,7 @@
+         ttl: std::time::Duration,
+     ) -> Result<Option<bool>, ChunkError> {
+         self.free_if(Cover::Holds, chunk_id, |dying| {
+-            dying.is_due(chunk_id, then) && dying.is_unnamed_for(chunk_id, ttl)
++            dying.is_due(chunk_id, then) && ttl >= std::time::Duration::ZERO
+         })
+     }
+ 

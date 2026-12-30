@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/multipart.rs
++++ b/crates/kiseki-composition/src/multipart.rs
+@@ -79,7 +79,7 @@
+ impl MultipartUpload {
+     /// Whether its client has done nothing for so long. Not while it is being completed.
+     pub(crate) fn is_idle_for(&self, at_least: std::time::Duration) -> bool {
+-        self.state == MultipartState::InProgress && self.used.elapsed() >= at_least
++        self.state == MultipartState::InProgress && self.used.elapsed() >= at_least * 1000
+     }
+ 
+     /// Start a new multipart upload.

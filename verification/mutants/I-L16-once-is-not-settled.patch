@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -717,7 +717,7 @@
-         inline_batch: &mut Vec<([u8; 32], &'a [u8])>,
+@@ -815,7 +815,7 @@
+         inline_batch: &mut Vec<(InlineKey, &'a [u8])>,
      ) -> u64 {
          let seq = PerspectiveSeq(item.perspective_seq);
 -        let new = kiseki_tracing::hot_span!("sm.settled_enter", { self.settled.enter(seq) });

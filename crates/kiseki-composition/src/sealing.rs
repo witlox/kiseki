@@ -201,6 +201,10 @@ impl LogOps for SealedLog {
         self.put_sealed_intent(shard_id, sealed).await
     }
 
+    async fn is_decided_up_to(&self, shard_id: ShardId, wall_ms: u64) -> Result<bool, LogError> {
+        self.inner.is_decided_up_to(shard_id, wall_ms).await
+    }
+
     async fn give_up(&self, shard_id: ShardId, seq: kiseki_log::intent::PerspectiveSeq) {
         self.inner.give_up(shard_id, seq).await;
     }
@@ -425,12 +429,24 @@ impl LogOps for SealedLog {
         self.inner.cluster_chunk_state_iter(shard_id).await
     }
 
+    async fn needed_chunks(&self, shard_id: ShardId) -> Result<Vec<ChunkId>, LogError> {
+        self.inner.needed_chunks(shard_id).await
+    }
+
     fn raft_log_range(&self, shard_id: ShardId) -> Option<(u64, u64)> {
         self.inner.raft_log_range(shard_id)
     }
 
     fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {
         self.inner.payloads_owed(shard_id)
+    }
+
+    fn payloads_noted(&self, shard_id: ShardId) -> u64 {
+        self.inner.payloads_noted(shard_id)
+    }
+
+    async fn lowest_pin(&self, shard_id: ShardId) -> Result<Option<SequenceNumber>, LogError> {
+        self.inner.lowest_pin(shard_id).await
     }
 
     fn owe_payloads(&self, shard_id: ShardId, upto: SequenceNumber) -> Result<(), LogError> {
@@ -445,7 +461,10 @@ impl LogOps for SealedLog {
         &self,
         shard_id: ShardId,
         chunk_id: ChunkId,
+        lost: bool,
     ) -> Result<Option<Vec<u8>>, LogError> {
-        self.inner.fetch_inline_payload(shard_id, chunk_id).await
+        self.inner
+            .fetch_inline_payload(shard_id, chunk_id, lost)
+            .await
     }
 }

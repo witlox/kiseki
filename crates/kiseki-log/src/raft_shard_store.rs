@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::inline_store::InlineKey;
 
 use crate::delta::Delta;
 use crate::error::LogError;
@@ -1850,8 +1851,9 @@ impl RaftShardStore {
                 Box::pin(async move {
                     let count = found.len() as u64;
                     let put = tokio::task::spawn_blocking(move || {
-                        let items: Vec<(&[u8; 32], &[u8])> =
-                            found.iter().map(|(k, b)| (k, b.as_slice())).collect();
+                        let object = InlineKey::Object;
+                        let items = found.iter().map(|(k, b)| (object(*k), b.as_slice()));
+                        let items: Vec<_> = items.collect();
                         store.put_many(&items)
                     });
                     put.await.map_err(std::io::Error::other)??;
@@ -1862,12 +1864,9 @@ impl RaftShardStore {
                     Ok(())
                 })
             };
-        let view = shard.membership_view();
-        // A member without an address was not asked, nor is anyone while this
-        // node does not know the members.
-        let mut others = round_members(&view).into_iter();
-        let mut all_heard = !view.voters.is_empty() && others.all(|m| self.peers.contains_key(&m));
+        let mut silent = not_to_be_asked(&shard.membership_view(), &self.peers);
         let mut left = missing;
+        let mut one_has_all = false;
         for addr in self.shard_peer_addrs(shard_id)? {
             if left.is_empty() {
                 break;
@@ -1880,16 +1879,17 @@ impl RaftShardStore {
                 })?;
             left = rest;
             match heard {
-                Heard::All => {
-                    all_heard = true;
-                    break;
-                }
+                // The next one is asked all the same: this one may have lost some, and not know.
+                Heard::All => one_has_all = true,
                 Heard::Some => {}
-                Heard::No => all_heard = false,
+                Heard::No => {
+                    silent.insert(addr);
+                }
             }
         }
         Ok(Fetched {
-            nowhere: all_heard || left.is_empty(),
+            nowhere: one_has_all || silent.is_empty() || left.is_empty(),
+            silent,
             left,
         })
     }
@@ -2828,6 +2828,22 @@ async fn advance_hydrator_watermark_round(
             );
         }
     }
+}
+
+/// Who of the shard's members cannot be asked: those without an address, and
+/// nobody can while this node does not know the members.
+fn not_to_be_asked<A>(
+    view: &crate::raft::MembershipView,
+    peers: &BTreeMap<u64, A>,
+) -> std::collections::BTreeSet<String> {
+    let members = round_members(view).into_iter();
+    let unknown = members.filter(|m| !peers.contains_key(m));
+    let mut not_asked: std::collections::BTreeSet<_> =
+        unknown.map(|m| format!("node {m}")).collect();
+    if view.voters.is_empty() {
+        not_asked.insert("the members are not known".into());
+    }
+    not_asked
 }
 
 /// I-L4 (D4, 2026-12-22): the members whose positions bound the round:
@@ -4298,6 +4314,25 @@ impl LogOps for RaftShardStore {
         Ok(self.get_shard(shard_id)?.settled_at(seq).await)
     }
 
+    async fn is_decided_up_to(&self, shard_id: ShardId, wall_ms: u64) -> Result<bool, LogError> {
+        let shard = self.get_shard(shard_id)?;
+        let durable = &self.durable_intent_shards;
+        let durable = durable.lock();
+        let takes_intents = durable
+            .lock_or_die("raft_shard_store.durable_intent_shards")
+            .contains(&shard_id);
+        if !takes_intents {
+            // Each write is an entry of the log at once.
+            return Ok(true);
+        }
+        let last = crate::round::last_of(wall_ms);
+        let decided = shard.settled_at(last).await.is_some();
+        if !decided {
+            self.give_up(shard_id, last).await;
+        }
+        Ok(decided)
+    }
+
     /// The leader does not move the floor of a shard without writes unless it
     /// is asked to. It keeps that in memory, so a new one has to be asked
     /// again.
@@ -4465,6 +4500,10 @@ impl LogOps for RaftShardStore {
         Ok(store.cluster_chunk_state_iter().await)
     }
 
+    async fn needed_chunks(&self, shard_id: ShardId) -> Result<Vec<ChunkId>, LogError> {
+        Ok(self.get_shard(shard_id)?.needed_chunks().await)
+    }
+
     fn raft_log_range(&self, shard_id: ShardId) -> Option<(u64, u64)> {
         Some(self.get_shard(shard_id).ok()?.log_range())
     }
@@ -4491,6 +4530,12 @@ impl LogOps for RaftShardStore {
         })
     }
 
+    fn payloads_noted(&self, shard_id: ShardId) -> u64 {
+        let shard = self.get_shard(shard_id).ok();
+        let mark = shard.and_then(|s| s.payload_mark.clone());
+        mark.map_or(0, |m| m.noted.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     fn payloads_fetched(&self, shard_id: ShardId) -> u64 {
         let shard = self.get_shard(shard_id).ok();
         let mark = shard.and_then(|s| s.payload_mark.clone());
@@ -4501,17 +4546,25 @@ impl LogOps for RaftShardStore {
         &self,
         shard_id: ShardId,
         chunk_id: ChunkId,
+        lost: bool,
     ) -> Result<Option<Vec<u8>>, LogError> {
         let Some(store) = &self.inline_store else {
             return Ok(None);
         };
         // A node that lacks none does not ask. It may have got the bytes since
         // the caller looked for them.
-        if let Some(upto) = self.payloads_owed(shard_id) {
+        let owed = self.payloads_owed(shard_id);
+        if owed.is_some() || lost {
             let keys = vec![chunk_id.0];
-            self.fetch_missing_payloads(shard_id, keys, upto).await?;
+            let upto = owed.unwrap_or(0);
+            let got = self.fetch_missing_payloads(shard_id, keys, upto).await?;
+            if owed.is_none() && got.left.is_empty() {
+                let tip = self.get_shard(shard_id)?.shard_health().await.tip;
+                tracing::error!(shard_id = %shard_id.0, %chunk_id, "a small object's bytes were lost here; looking for more");
+                self.owe_payloads(shard_id, tip)?;
+            }
         }
-        store.get(&chunk_id.0).map_err(|e| {
+        store.get(&InlineKey::Object(chunk_id.0)).map_err(|e| {
             tracing::warn!(shard_id = %shard_id.0, error = %e, "payloads: store not readable");
             LogError::Unavailable
         })
@@ -4568,6 +4621,10 @@ impl LogOps for RaftShardStore {
 
     async fn pins_here(&self, shard_id: ShardId) -> Result<Vec<crate::pins::PinEntry>, LogError> {
         Ok(self.get_shard(shard_id)?.pins().await)
+    }
+
+    async fn lowest_pin(&self, shard_id: ShardId) -> Result<Option<SequenceNumber>, LogError> {
+        Ok(self.get_shard(shard_id)?.lowest_pin().await)
     }
 
     async fn transfer_shard_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {
@@ -5317,6 +5374,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(round_members(&view), vec![1, 2, 3, 4]);
+        let peers = |ids: &[u64]| ids.iter().map(|id| (*id, "at")).collect::<BTreeMap<_, _>>();
+        assert!(super::not_to_be_asked(&view, &peers(&[1, 2, 3, 4])).is_empty());
+        let one = super::not_to_be_asked(&view, &peers(&[1, 2, 4]));
+        assert_eq!(one, ["node 3".to_owned()].into());
     }
 
     /// I-V1: a node's floor is the slowest of its hydrator and its views,

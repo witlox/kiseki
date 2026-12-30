@@ -1243,7 +1243,9 @@ pub async fn acquire_cluster_3_fast_gc() -> Result<Arc<Mutex<ClusterHarness>>, S
             NODE_COUNT_3,
             vec![
                 ("KISEKI_CHUNK_GC_INTERVAL_S".to_owned(), "1".to_owned()),
+                ("KISEKI_SMALL_GC_INTERVAL_S".to_owned(), "1".to_owned()),
                 ("KISEKI_CHUNK_RECLAIM_GRACE_S".to_owned(), "2".to_owned()),
+                ("KISEKI_ORPHAN_TTL_S".to_owned(), "8".to_owned()),
             ],
         )
     })

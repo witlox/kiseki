@@ -2012,8 +2012,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     match scrub_handle.await {
                         Ok(report) => {
                             let detail = format!(
-                                "orphan_deleted={} repaired={} critical={} lost={}",
-                                report.orphan.deleted,
+                                "repaired={} critical={} lost={}",
                                 report.under_replication.repaired,
                                 report.under_replication.critical,
                                 report.under_replication.lost,
