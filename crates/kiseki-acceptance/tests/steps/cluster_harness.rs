@@ -168,6 +168,24 @@ pub struct ClusterHarness {
     keyserver: Arc<KeyserverFixture>,
 }
 
+impl Drop for ClusterHarness {
+    /// Up to a second for each node, and all scenarios share one task: so it is
+    /// done beside them, and the keyserver goes last.
+    fn drop(&mut self) {
+        let nodes = std::mem::take(&mut self.nodes);
+        let keyserver = Arc::clone(&self.keyserver);
+        std::thread::spawn(move || {
+            let ends = nodes
+                .into_values()
+                .map(|node| std::thread::spawn(move || drop(node)));
+            for end in ends.collect::<Vec<_>>() {
+                let _ = end.join();
+            }
+            drop(keyserver);
+        });
+    }
+}
+
 /// Phase 24, `I-K2`: a recording TCP forwarder on the inter-node hops.
 ///
 /// Peers are told to dial the tap's ports (`KISEKI_RAFT_PEERS`,
@@ -960,6 +978,22 @@ where
     .clone()
 }
 
+/// Boot a cluster for one scenario, which ends with it. All clusters of a run
+/// together hardly fit into the memory of CI's machine: about 130 servers left
+/// 0.6 of 16 GB (run 52629137068), and the machine of run 52651053832 was shut
+/// down in the middle of it. One that more scenarios use is [`acquire_cached`].
+async fn acquire_own<F, Fut>(label: &str, start: F) -> Result<Arc<Mutex<ClusterHarness>>, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<ClusterHarness, String>>,
+{
+    let _boot = BOOT_LOCK.lock().await;
+    let made = start()
+        .await
+        .map_err(|e| format!("cluster `{label}`: {e}"))?;
+    Ok(Arc::new(Mutex::new(made)))
+}
+
 static CLUSTER_3: ClusterCell = OnceCell::const_new();
 static CLUSTER_6: ClusterCell = OnceCell::const_new();
 
@@ -991,23 +1025,17 @@ pub async fn acquire_cluster_3_mtls() -> Result<Arc<Mutex<ClusterHarness>>, Stri
     .await
 }
 
-static CLUSTER_3_MTLS_MGMT: ClusterCell = OnceCell::const_new();
-
 /// Acquire a 3-node mTLS cluster in which every node serves the cluster
 /// management services on its own listener (`KISEKI_MGMT_ADDR`, D38b S1)
 /// and knows the others' (`KISEKI_MGMT_PEERS`).
 pub async fn acquire_cluster_3_mtls_mgmt() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(
-        &CLUSTER_3_MTLS_MGMT,
-        "3-node mTLS with management listeners",
-        || {
-            ClusterHarness::start_mtls_with(
-                NODE_COUNT_3,
-                Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&[1, 2, 3])),
-                vec![("KISEKI_MGMT_ADDR".to_owned(), "per-node".to_owned())],
-            )
-        },
-    )
+    acquire_own("3-node mTLS with management listeners", || {
+        ClusterHarness::start_mtls_with(
+            NODE_COUNT_3,
+            Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&[1, 2, 3])),
+            vec![("KISEKI_MGMT_ADDR".to_owned(), "per-node".to_owned())],
+        )
+    })
     .await
 }
 
@@ -1046,14 +1074,12 @@ pub async fn acquire_cluster_3_mtls_audit_xread() -> Result<Arc<Mutex<ClusterHar
     .await
 }
 
-static CLUSTER_3_EPOCH_WATCH: ClusterCell = OnceCell::const_new();
-
 /// Acquire a 3-node cluster whose nodes check their master-key epochs
 /// every second (GH #358). Distinct singleton because its scenario
 /// rotates the keyserver's system master key, which no other scenario
 /// on a shared cluster expects.
 pub async fn acquire_cluster_3_epoch_watch() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_3_EPOCH_WATCH, "3-node epoch watch", || {
+    acquire_own("3-node epoch watch", || {
         ClusterHarness::start_with_env(
             NODE_COUNT_3,
             vec![("KISEKI_MASTER_KEY_POLL_SECS".to_owned(), "1".to_owned())],
@@ -1062,13 +1088,11 @@ pub async fn acquire_cluster_3_epoch_watch() -> Result<Arc<Mutex<ClusterHarness>
     .await
 }
 
-static CLUSTER_3_NO_INTENT_PULL: ClusterCell = OnceCell::const_new();
-
 /// Acquire a 3-node cluster whose leader never runs its periodic intent pull
 /// (I-L2), so that only a read barrier can fetch a write the leader missed.
 /// Used by I-V3.
 pub async fn acquire_cluster_3_no_intent_pull() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_3_NO_INTENT_PULL, "3-node no intent pull", || {
+    acquire_own("3-node no intent pull", || {
         ClusterHarness::start_with_env(
             NODE_COUNT_3,
             vec![(
@@ -1098,14 +1122,12 @@ pub async fn acquire_cluster_3_fast_watermark() -> Result<Arc<Mutex<ClusterHarne
     .await
 }
 
-static CLUSTER_4_FAST_WATERMARK: ClusterCell = OnceCell::const_new();
-
 /// Acquire a 4-node cluster with a 500 ms watermark round (I-L4, D4): a
 /// namespace shard there has 3 voters and one learner (ADR-026), so the
 /// round's member set can be seen to include the learner. A member that lacks
 /// more than 3 deltas is reported.
 pub async fn acquire_cluster_4_fast_watermark() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_4_FAST_WATERMARK, "4-node fast watermark", || {
+    acquire_own("4-node fast watermark", || {
         let env = [
             ("KISEKI_WATERMARK_ADVANCE_INTERVAL_MS", "500"),
             ("KISEKI_MEMBER_BEHIND_DELTAS", "3"),
@@ -1116,38 +1138,30 @@ pub async fn acquire_cluster_4_fast_watermark() -> Result<Arc<Mutex<ClusterHarne
     .await
 }
 
-static CLUSTER_4_SHORT_MEMBER_WAIT: ClusterCell = OnceCell::const_new();
-
 /// As [`acquire_cluster_4_fast_watermark`], with pruning that waits 2 s
 /// for a member it cannot reach instead of a day (GH #540). A singleton of
 /// its own: the scenario stops a node.
 pub async fn acquire_cluster_4_short_member_wait() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(
-        &CLUSTER_4_SHORT_MEMBER_WAIT,
-        "4-node short member wait",
-        || {
-            ClusterHarness::start_with_env(
-                4,
-                vec![
-                    (
-                        "KISEKI_WATERMARK_ADVANCE_INTERVAL_MS".to_owned(),
-                        "500".to_owned(),
-                    ),
-                    ("KISEKI_PRUNE_MEMBER_WAIT_S".to_owned(), "2".to_owned()),
-                ],
-            )
-        },
-    )
+    acquire_own("4-node short member wait", || {
+        ClusterHarness::start_with_env(
+            4,
+            vec![
+                (
+                    "KISEKI_WATERMARK_ADVANCE_INTERVAL_MS".to_owned(),
+                    "500".to_owned(),
+                ),
+                ("KISEKI_PRUNE_MEMBER_WAIT_S".to_owned(), "2".to_owned()),
+            ],
+        )
+    })
     .await
 }
-
-static CLUSTER_3_BASE_TRANSFER: ClusterCell = OnceCell::const_new();
 
 /// Acquire a 3-node cluster for the shard-base-transfer scenario (ADR-040
 /// §D6.2): a 500 ms watermark round, as for I-X3, in a singleton of its
 /// own because the scenario destroys a node's composition store.
 pub async fn acquire_cluster_3_base_transfer() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_3_BASE_TRANSFER, "3-node base transfer", || {
+    acquire_own("3-node base transfer", || {
         ClusterHarness::start_with_env(
             NODE_COUNT_3,
             vec![(
@@ -1159,37 +1173,29 @@ pub async fn acquire_cluster_3_base_transfer() -> Result<Arc<Mutex<ClusterHarnes
     .await
 }
 
-static CLUSTER_3_SNAPSHOTS: ClusterCell = OnceCell::const_new();
-
 /// Acquire a 3-node cluster whose shards build a Raft snapshot every 5
 /// entries, so that a member that was away soon needs one to catch up. A
 /// singleton of its own: the scenario stops a node.
 pub async fn acquire_cluster_3_snapshots() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_3_SNAPSHOTS, "3-node snapshots", || {
+    acquire_own("3-node snapshots", || {
         let often = ("KISEKI_RAFT_SNAPSHOT_LOGS".to_owned(), "5".to_owned());
         ClusterHarness::start_with_env(NODE_COUNT_3, vec![often])
     })
     .await
 }
 
-static CLUSTER_3_FULL_SYSTEM_DISKS: ClusterCell = OnceCell::const_new();
-
 /// Acquire a 3-node cluster whose system disks are over their hard limit: that is 1 %, and the
 /// disk of any machine has more than that on it.
 pub async fn acquire_cluster_3_full_system_disks() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(
-        &CLUSTER_3_FULL_SYSTEM_DISKS,
-        "3-node full system disks",
-        || {
-            let limits = [
-                ("KISEKI_META_SOFT_LIMIT_PCT", "1"),
-                ("KISEKI_META_HARD_LIMIT_PCT", "1"),
-                ("KISEKI_INLINE_THRESHOLD_RECOMPUTE_S", "2"),
-            ];
-            let env = limits.map(|(k, v)| (k.to_owned(), v.to_owned()));
-            ClusterHarness::start_with_env(NODE_COUNT_3, env.into())
-        },
-    )
+    acquire_own("3-node full system disks", || {
+        let limits = [
+            ("KISEKI_META_SOFT_LIMIT_PCT", "1"),
+            ("KISEKI_META_HARD_LIMIT_PCT", "1"),
+            ("KISEKI_INLINE_THRESHOLD_RECOMPUTE_S", "2"),
+        ];
+        let env = limits.map(|(k, v)| (k.to_owned(), v.to_owned()));
+        ClusterHarness::start_with_env(NODE_COUNT_3, env.into())
+    })
     .await
 }
 
@@ -1205,26 +1211,19 @@ pub async fn acquire_cluster_3_split_routing() -> Result<Arc<Mutex<ClusterHarnes
     .await
 }
 
-static CLUSTER_6_DRAIN: ClusterCell = OnceCell::const_new();
-
 /// A 7-node cluster (D28k: a 6-node drain is refused) for the #342 drain
 /// scenario. A drain leaves the node
 /// without a slot, so sharing the 6-node singleton left the next scenario
 /// on it (GH #255) writing through a drained node: Tier 2 on #391 timed
 /// out twice that way.
 pub async fn acquire_cluster_6_drain() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_6_DRAIN, "7-node drain", || {
-        ClusterHarness::start(NODE_COUNT_7)
-    })
-    .await
+    acquire_own("7-node drain", || ClusterHarness::start(NODE_COUNT_7)).await
 }
-
-static CLUSTER_6_DRAIN_ABORT: ClusterCell = OnceCell::const_new();
 
 /// A 7-node cluster whose drains time out at once
 /// (`KISEKI_DRAIN_TIMEOUT_SECS=0`), for the ADR-035 abort scenario.
 pub async fn acquire_cluster_6_drain_abort() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_6_DRAIN_ABORT, "7-node drain abort", || {
+    acquire_own("7-node drain abort", || {
         ClusterHarness::start_with_env(
             NODE_COUNT_7,
             vec![("KISEKI_DRAIN_TIMEOUT_SECS".to_owned(), "0".to_owned())],
@@ -1277,31 +1276,19 @@ pub async fn acquire_cluster_1_mtls() -> Result<Arc<Mutex<ClusterHarness>>, Stri
     .await
 }
 
-static CLUSTER_5_GROWS: ClusterCell = OnceCell::const_new();
-
 /// Acquire a 5-node cluster of its own (three whole copies per chunk) for the
 /// scenario that adds a sixth node, from which on chunks are EC 4+2.
 pub async fn acquire_cluster_5_grows() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_5_GROWS, "5-node that grows", || {
-        ClusterHarness::start(5)
-    })
-    .await
+    acquire_own("5-node that grows", || ClusterHarness::start(5)).await
 }
-
-static CLUSTER_20: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared 20-node cluster handle. Same EC 4+2 strategy
 /// as the 6-node singleton but exercises the non-degenerate
 /// placement-routing path: each chunk lands on a `pick_placement`-
 /// chosen subset of 6 from 20 (vs the full set on 6-node).
 pub async fn acquire_cluster_20() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_20, "20-node", || {
-        ClusterHarness::start(NODE_COUNT_20)
-    })
-    .await
+    acquire_own("20-node", || ClusterHarness::start(NODE_COUNT_20)).await
 }
-
-static CLUSTER_3_TAPPED: ClusterCell = OnceCell::const_new();
 
 /// Acquire a dedicated 3-node cluster whose inter-node traffic passes
 /// through a recording [`WireTap`] scanning for `marker` (Phase 24,
@@ -1310,13 +1297,11 @@ static CLUSTER_3_TAPPED: ClusterCell = OnceCell::const_new();
 pub async fn acquire_cluster_3_tapped(
     marker: &'static [u8],
 ) -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_3_TAPPED, "3-node wire-tapped", || {
+    acquire_own("3-node wire-tapped", || {
         ClusterHarness::start_tapped(NODE_COUNT_3, WireTap::new(marker))
     })
     .await
 }
-
-static CLUSTER_ENOSPC: ClusterCell = OnceCell::const_new();
 
 /// Acquire a dedicated single-node cluster whose chunk-store device is
 /// capped to 16 MiB (`KISEKI_CHUNK_DEVICE_BYTES`). Used only by the
@@ -1325,7 +1310,7 @@ static CLUSTER_ENOSPC: ClusterCell = OnceCell::const_new();
 /// `quorum lost`). Distinct singleton so filling it can't starve any
 /// other scenario's cluster.
 pub async fn acquire_cluster_enospc() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_ENOSPC, "1-node ENOSPC", || {
+    acquire_own("1-node ENOSPC", || {
         ClusterHarness::start_with_device_cap(1, 16 * 1024 * 1024)
     })
     .await
