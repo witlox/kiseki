@@ -139,7 +139,8 @@ are not documented here.
   true while a change of the shard's voters is half made: stop no other
   node until it is false, because the shard still needs a majority of its
   old voters as well. After a node came back with an empty disk ask that
-  node: it is true there until the node has got as far as its return.
+  node: it is true there until the node has got as far as its return, and
+  while it does not know of any voter yet.
   Before that `voters` are those from before the loss.
 - Admin tier:
   - `/admin/whoami`, `/admin/config`

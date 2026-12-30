@@ -48,7 +48,7 @@ pub use membership::{
     MembershipError, MembershipResult,
 };
 pub use peer_disks::PeerDisks;
-pub use stand::{open, voters_change};
+pub use stand::{open, voters_change, votes};
 pub use tend::{finish_change, seats, Tended};
 pub use voter_changes::VoterChanges;
 #[allow(

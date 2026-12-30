@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/stand.rs
++++ b/crates/kiseki-raft/src/stand.rs
+@@ -85,7 +85,7 @@
+ /// voters is half made.
+ #[must_use]
+ pub fn votes(members: &Membership<u64, KisekiNode>, node: u64, disk: Option<DiskId>) -> bool {
+-    members.voter_ids().any(|id| id == node) && !voters_change(members, node, disk)
++    members.voter_ids().any(|id| id == node)
+ }
+ 
+ /// Once is enough. What names this disk follows a committed change, and is
