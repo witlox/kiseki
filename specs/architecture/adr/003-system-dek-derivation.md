@@ -247,11 +247,10 @@ A rotation seals what is new under the new epoch and leaves everything else
 as it is (`I-K6`). So the old master key is still worth stealing. This is how
 it stops being that. A cluster admin asks for it; nothing does it by itself
 after a rotation. Built are "A node never goes back" (2026-12-29) and steps 1
-to 5 (2026-12-30), with the limits under "The walk" and "What a member does
-with its own copy". The counts (6), the quiet days (7) and destroying the key
-(8) are not. **Until they are, no epoch can be retired to its end:** steps 1 to
-5 take the chunks, the logs and the small objects off the old key, and nothing
-counts yet what is on the disks.
+to 7 (2026-12-30), with the limits under "The walk", "What a member does
+with its own copy" and "The counts". Destroying the key (8) is not. **Until it is,
+no epoch can be retired to its end:** the cluster gets to where nobody needs the old key,
+and the keyservers keep it.
 
 ### What is sealed under an epoch
 
@@ -384,9 +383,10 @@ This holds for every rotation, with or without a retirement.
    devices that are away included, not what the walk did.
 7. **Quiet.** From the first count in which all nodes have none, the key is
    kept and served for 7 days more (`KISEKI_KEYSERVER_RETIRED_KEEP_DAYS`, at
-   least 1 under `production`). Nodes count again each day. A node that meets
+   least 3 under `production`). Nodes count again each hour. A node that meets
    something sealed under `e` or below, wherever it comes from, takes it, as
-   it takes everything, and says so; the 7 days then begin anew. So nobody has
+   it takes everything, and says so; the 7 days then begin anew. While a node
+   does not know, they stand still ("The counts"). So nobody has
    to refuse anything: a replica that refuses an entry of the log would stop
    the shard (`I-CS1`). A cluster admin can cancel at any time.
 8. **Destroyed.** `rewrap_ready_for_atomic_switch` decides on the last count:
@@ -559,11 +559,113 @@ whether it leads it or not.
   looked) and `kiseki_small_objects_sealed_again_total`.
 - *Limits.* A server alone keeps its log for ever, so its log never lets go, and
   it says so. The files of a shard that this node is no member of any more are
-  not looked at; they belong to step 6. A payload that a failed deletion, or a
+  not this worker's; step 6 counts them. A payload that a failed deletion, or a
   crash before it, has left in the small store is not looked for: no state names it, so nobody needs the
   key for it. What a purge or a replacement has taken
   out of the tables is still in the files of the store until it compacts them.
   That is under the old key, which step 8 destroys.
+
+### The counts (2026-12-30)
+
+Steps 6 and 7.
+
+- *What a node counts:* what its disks have under `e` or below, whoever put it
+  there and whether anything names it.
+  - *Chunks:* each set and each whole copy that the chunk store has a record of.
+    The records name the epoch, so no data is read. Those on a device that is
+    away count, and so do parts of uploads, what only a pin or a hold keeps, and
+    what is dying. So the count needs no list of such cases. The parts of a chunk
+    that only crypto-shredded tenants have a row of are counted apart. To know
+    whose they are takes a look at all rows, so the node asks only when nothing
+    else is known to be left and the number of parts is the same as at the last count: before that
+    they are still being sealed again. A chunk that no row names counts.
+  - *Slabs:* apart, since they stay for good.
+  - *Small objects:* read from their bytes, as the worker of step 5 does it. Bytes
+    that cannot be read as a sealed object say nothing about their key, so they
+    count.
+  - *Logs:* what each shard that the node has says of itself (step 5), with the
+    payloads that its state keeps in the small store.
+  - *Files of shards that the node has no more:* a Raft log, a snapshot or an
+    intent store of a shard that is not open here. They count as they are, unread.
+- *Such files go.* They come from splits that were given up. No client's write is
+  ever in one, since a shard is given up only before its parent was cut, and
+  its id is never used again. A node looks for them with each count, and removes
+  those of the shards that the control plane has recorded as given up, on the
+  thread that opens and closes shards, after what that has to do before. Until
+  the next look finds them gone the node's count is not complete. It removes no others: files of a
+  shard that nobody can explain are counted and named in the log, and stay.
+- *When:* a node's count is worth something only from the moment at which all
+  nodes seal under a later epoch and its shards have decided on all that is older
+  (step 2 and 5). Before that it says that its count has failed. So it does while it does
+  not know something: a log that has not decided, small objects that are on their
+  way, a snapshot of which the member cannot tell what is in it, as after each
+  start. After that it
+  counts at the end of each pass of the worker of step 5 that found something
+  else, and at least once an hour. What that worker did not read again, since
+  nothing can have changed, is as old as its last look: the count began then. The
+  chunk store's records are gone through apart from the threads that answer
+  clients, and a node rests for twenty times as long as a count took.
+- *It is an entry of the control plane's log:* the id of the retirement, the node,
+  when the count began, how many of each kind, and whether something could not be
+  counted, and when the leader took it. The control plane keeps the last one of each node:
+  - *Something* always replaces what is there. Nobody may miss it, whatever the clocks say.
+  - *Nothing* is refused if one that began later is there, since entries can come late.
+    One of another retirement, or of more than an hour from now, is no such one: it would hide
+    all that come after it.
+  - *Not known* leaves an earlier nothing of the same retirement in place for as long as that holds
+    anyway (two days). It is worth as much as no word at all, and a node that is
+    away sends none either. In a cluster of a hundred nodes there is nearly always
+    one that has just started, or that could not reach another one.
+
+  A node enters a count if it differs from its last, or began
+  six hours later. Ids have no order and need none: whoever decides takes only the counts
+  of the retirement that the key group has now.
+- *Who decides:* the leader of the control plane, at least once an hour, asks
+  `rewrap_ready_for_atomic_switch`. The total is the number of nodes that are not
+  evicted, and zero is never ready. A node is done if its last count has nothing
+  and began in the last two days. It has failed if there is no such count, if
+  something could not be counted, or if it began more than an hour from now by the
+  leader's clock. The retirement is cancelled if the key group has
+  another one, or none.
+- *What a node may enter:* a count of its own only; the certificate says who it
+  is, as with a split. If a count began more than an hour ahead of the
+  leader's clock, one of the two is wrong, and nobody knows how old it is. It is taken as one
+  that began now and is not complete: what the node found is there all the same.
+- *Quiet:* the leader tells the key group what came out, with the id, when that has
+  changed and once an hour: *yes* if all nodes have nothing, *no* if one of them has
+  something. If neither is known, it says nothing.
+  The key group's leader puts its own time into the entry. The first yes begins
+  the quiet days. Only a no ends them, or a gap of more than two days between
+  two entries, since nobody knows what was there meanwhile. A yes stands for the
+  time since the last one, and for two hours at most. So the days stand still while nobody
+  knows, and a leader whose clock is ahead cannot make them pass. One whose clock is behind adds
+  nothing. A no is no entry if there was no yes before it: the log of this group is
+  kept for ever. The group keeps the first and the last yes and how much time they cover, and
+  not whether that is long enough: each member may have another setting, and all
+  must come to the same state. Whoever is asked compares them with its
+  `KISEKI_KEYSERVER_RETIRED_KEEP_DAYS` (7; at least 3 under `production`: a node's count may be two days old, and
+  repair can take an old part from one node to another between their counts, so all
+  that count at the end must have begun after the quiet days did). So
+  "through" is an answer about now, and a later no takes it back. Step 8 will ask
+  once more before it begins.
+- *Whom the key group believes:* any storage node's certificate. It cannot know which node leads
+  the control plane. A stolen one can hold up a retirement for good, and it can say yes while the real
+  leader is silent, as in a cluster that is shut down (`D26c`: a node is trusted with all that it
+  serves). So each word is in the keyserver's log with the node's name, and **step 8
+  must not rest on this word alone**: before a key goes, the nodes are asked themselves.
+- *Not with deduplication across tenants:* what only shredded tenants have does not stand in the way. If tenants
+  shared chunks, a living one could store the same content later and get the old bytes, which
+  nobody can open by then. The server always keeps them apart (`TenantIsolated`). Whoever lets a
+  tenant opt in has to make the check for an existing chunk pass over sets of retired epochs first.
+- *Decided after the review (2026-12-30).* In the first version whatever was not a yes ended the quiet days.
+  Then each start of a node, and each minute in which one could not reach another, would have
+  begun them anew, and a large cluster would never have come to the end.
+- *A server alone* has no control plane that keeps entries, and its log lets go
+  of nothing. It says so, and its retirement does not end.
+- *Told:* `kiseki-admin keys status` says which epochs are being retired, by whom
+  and why, since when it is quiet, how much of the time is over, when the keyservers said so, and what is left, for each node by kind. If no
+  node is known to have something (`rewrap_progress_is_done`), it says which ones
+  have not told, since then nothing is to do but to look after those.
 
 ### Rev 2's owed item
 

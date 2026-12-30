@@ -26,10 +26,8 @@ kiseki_log::split_merge_kernel::should_split_3d
 kiseki_control::tenant_policy_kernel::compression_allowed
 kiseki_control::tenant_policy_kernel::quota_op_admitted
 
-# Sealing again after a rotation (I-K20, #365), and an external KMS (I-K16)
+# An external KMS (I-K16)
 kiseki_crypto::key_epoch_dedup_kernel::circuit_breaker_allows_request
-kiseki_crypto::key_epoch_dedup_kernel::rewrap_progress_is_done
-kiseki_crypto::key_epoch_dedup_kernel::rewrap_ready_for_atomic_switch
 
 # CXI and trusted compute (I-NG26, I-NG6c)
 kiseki_proto::native_gateway_kernel::cxi_pre_decode_dos_admitted

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-keymanager/src/grpc.rs
 +++ b/crates/kiseki-keymanager/src/grpc.rs
-@@ -331,7 +331,7 @@
+@@ -361,7 +361,7 @@
              current: Some(to_proto_epoch(epoch)),
              retained,
              profile: self.profile.clone(),
 -            checks,
 +            checks: checks.into_iter().take(0).collect(),
-             retirement: self
-                 .ops
-                 .retirement()
+             retirement: retirement.as_ref().map(shown),
+         }))
+     }

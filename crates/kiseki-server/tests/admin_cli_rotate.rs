@@ -67,6 +67,12 @@ impl KeyManagerService for Keyserver {
     ) -> Result<Response<pb::CancelRetirementResponse>, Status> {
         Err(Status::unimplemented("not asked"))
     }
+    async fn report_retirement(
+        &self,
+        _: Request<pb::ReportRetirementRequest>,
+    ) -> Result<Response<pb::ReportRetirementResponse>, Status> {
+        Err(Status::unimplemented("not asked"))
+    }
 }
 
 /// Run the command against one server per answer. Returns what it said and

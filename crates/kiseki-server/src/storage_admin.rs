@@ -1744,8 +1744,11 @@ impl StorageAdminService for StorageAdminGrpc {
             let cmd = cmd
                 .stamped_by_leader(kiseki_control::iam::wall_clock_ms())
                 .map_err(|e| Status::failed_precondition(format!("SubmitControlCommand: {e}")))?;
-            self.record_relay(&ctrl.state(), fabric_id.as_deref(), &cmd)
-                .await?;
+            // What a node says of its disks is nobody's action.
+            if !matches!(cmd, ControlCommand::RecordKeyCount { .. }) {
+                self.record_relay(&ctrl.state(), fabric_id.as_deref(), &cmd)
+                    .await?;
+            }
             let submitted = if req.get_ref().wait_for_voters {
                 ctrl.submit_and_wait_for_voters(cmd, CONTROL_VOTER_WAIT)
                     .await
@@ -2668,7 +2671,9 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::SetRetentionHold { .. }
         | C::ReleaseRetentionHold { .. }
         | C::RecordAccessRequest { .. }
-        | C::AnswerAccessRequest { .. } => true,
+        | C::AnswerAccessRequest { .. }
+        // What a node has on its own disks (ADR-003 Rev 3).
+        | C::RecordKeyCount { .. } => true,
         // An operator's, submitted by the node that is asked.
         C::CreateNamespace { .. }
         // Proposed locally by the node that decides them, or (placement
@@ -2931,6 +2936,7 @@ async fn first_touch_shape(
 /// - A `PrepareSplit` names its new shard's leader; the source leader that
 ///   forwards it names itself, so `new_leader` must be the caller. What
 ///   follows is bound by the reservation that it makes.
+/// - A `RecordKeyCount` is about the caller's own disks.
 ///
 /// Returns the caller's voter id, or `None` for an unbound dev/test call.
 fn admit_control_forward(
@@ -2957,6 +2963,14 @@ fn admit_control_forward(
                 "a forwarded split must name its caller (node {caller}) as the new \
                  shard's leader, not node {}",
                 new_leader.0
+            )));
+        }
+    }
+    if let crate::cluster_control::ControlCommand::RecordKeyCount { node, .. } = cmd {
+        if node.0 != caller {
+            return Err(denied(format!(
+                "node {caller} cannot say what node {} has on its disks",
+                node.0
             )));
         }
     }
@@ -6254,6 +6268,27 @@ mod tests {
             )),
             Err(tonic::Code::PermissionDenied)
         );
+        // Nobody says that another one's disks have nothing.
+        let mine = |node| crate::cluster_control::ControlCommand::RecordKeyCount {
+            node: NodeId(node),
+            counted: crate::cluster_control::key_counts::Counted {
+                retirement: uuid::Uuid::from_u128(1),
+                began_ms: 1,
+                found: crate::cluster_control::key_counts::KeyCount::default(),
+            },
+            at_ms: 1,
+        };
+        let by_2 = |cmd| {
+            code(admit_control_forward(
+                Some("node-2.cluster"),
+                true,
+                &voters,
+                1,
+                &cmd,
+            ))
+        };
+        assert_eq!(by_2(mine(2)), Ok(Some(2)));
+        assert_eq!(by_2(mine(3)), Err(tonic::Code::PermissionDenied));
     }
 
     /// D41 at the handler: under the production profile a plaintext call is
@@ -6829,6 +6864,18 @@ mod tests {
                 false,
             ),
             (
+                C::RecordKeyCount {
+                    node: NodeId(1),
+                    counted: crate::cluster_control::key_counts::Counted {
+                        retirement: uuid::Uuid::from_u128(1),
+                        began_ms: 1,
+                        found: crate::cluster_control::key_counts::KeyCount::default(),
+                    },
+                    at_ms: 1,
+                },
+                true,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -6877,7 +6924,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 31, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 32, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -6921,6 +6968,7 @@ mod tests {
             "SetOperationRecords",
             "SetLongestPin",
             "SetAdvisoryPolicy",
+            "RecordKeyCount",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/reseal/count.rs
++++ b/crates/kiseki-server/src/reseal/count.rs
+@@ -231,7 +231,6 @@
+         match self.of_shredded(&under.parts).await {
+             Ok(chunks) => {
+                 let parts: u64 = chunks.iter().map(|chunk| under.parts[chunk]).sum();
+-                found.parts -= parts;
+                 found.of_shredded += parts;
+             }
+             Err(why) => tracing::warn!(why, "retiring old system keys: whose chunks these are"),

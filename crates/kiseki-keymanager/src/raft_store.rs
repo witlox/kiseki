@@ -153,6 +153,16 @@ pub enum KeyCommand {
         /// The retirement's id.
         id: uuid::Uuid,
     },
+    /// System key group: what the storage nodes have under the epochs of a
+    /// retirement, as their control plane's leader finds it.
+    StorageSaid {
+        /// The retirement's id.
+        id: uuid::Uuid,
+        /// No node has anything, and each has said so.
+        has_nothing: bool,
+        /// This group's leader's clock.
+        at_ms: u64,
+    },
 }
 
 // I-K8: Display never prints key material.
@@ -185,6 +195,11 @@ impl std::fmt::Display for KeyCommand {
             } => write!(f, "ProposeTenantShredUnchecked({tenant}, by {proposer})"),
             Self::RetireEpochs(r) => write!(f, "RetireEpochs(up to {}, by {})", r.up_to, r.by),
             Self::CancelRetirement { id } => write!(f, "CancelRetirement({id})"),
+            Self::StorageSaid {
+                id, has_nothing, ..
+            } => {
+                write!(f, "StorageSaid({id}, has nothing: {has_nothing})")
+            }
         }
     }
 }
@@ -275,7 +290,8 @@ impl StateMachine {
             | KeyCommand::ExecuteTenantShred { .. }
             | KeyCommand::SetGroupProfile { .. }
             | KeyCommand::RetireEpochs(_)
-            | KeyCommand::CancelRetirement { .. } => {}
+            | KeyCommand::CancelRetirement { .. }
+            | KeyCommand::StorageSaid { .. } => {}
         }
     }
 }

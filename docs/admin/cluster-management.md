@@ -548,6 +548,8 @@ without it: it would remove records that the tenant's receiver never had.
 The same holds for leases on files (`AcquireLease` of the native API). Upgrade all nodes before the first client takes one, and do not go back
 afterwards: an older node cannot follow the log of a shard that has one.
 
+And for the retirement of system keys (`kiseki-admin keys retire`): upgrade all nodes and keyservers before the first one.
+
 1. Do not drain the node: a drain is for good. Clients are not steered
    away first, so expect their requests to that node to fail over while
    it is down.

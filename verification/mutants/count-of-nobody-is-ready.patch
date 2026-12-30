@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/key_counts.rs
++++ b/crates/kiseki-server/src/cluster_control/key_counts.rs
+@@ -108,7 +108,7 @@
+     pub fn is_ready(&self, is_cancelled: bool) -> bool {
+         let (done, failed) = (self.done.len() as u64, self.failed.len() as u64);
+         let total = self.total();
+-        total > 0 && rewrap_ready_for_atomic_switch(done, failed, total, is_cancelled)
++        rewrap_ready_for_atomic_switch(done, failed, total, is_cancelled)
+     }
+ 
+     /// What to tell the key group. Nothing as long as no node has something and not all are known:

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/count.rs
++++ b/crates/kiseki-server/src/reseal/count.rs
+@@ -173,7 +173,7 @@
+ 
+     async fn count(&self, seen: &Seen, last: &mut Option<LastParts>) -> KeyCount {
+         let left = &seen.left;
+-        let has = |still: &Option<StillOld>| still.is_some_and(|still| still.is_something());
++        let has = |still: &Option<StillOld>| still.is_some_and(|still| !still.is_nothing());
+         let mut found = KeyCount {
+             logs: left.shards.iter().filter(|(_, still)| has(still)).count() as u64,
+             small: left.small.filter(|_| !left.is_guess).unwrap_or(0),

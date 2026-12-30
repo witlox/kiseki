@@ -53,6 +53,8 @@ pub struct UiState {
     /// The system keys this node seals and opens data with, as the
     /// keyserver gave them. Powers `kiseki-admin keys status`.
     pub master_keys: kiseki_gateway::master_keys::MasterKeySlot,
+    /// How far it is with old system keys that are being retired. For the same command.
+    pub(crate) key_status: Arc<crate::reseal::count::KeyStatus>,
     /// Tenant store — orgs, projects, workloads.
     pub tenants: Option<super::admin_extra::TenantHandle>,
     /// Namespace store — exposed for the Tenants tab's namespace list.
@@ -1388,6 +1390,7 @@ mod cluster_info_rev2_tests {
             rights: None,
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
+            key_status: Arc::default(),
             tenants: None,
             namespaces: None,
             access_requests: None,
@@ -1480,6 +1483,7 @@ mod cluster_info_rev2_tests {
             rights: None,
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
+            key_status: Arc::default(),
             tenants: None,
             namespaces: None,
             access_requests: None,
@@ -1572,6 +1576,7 @@ mod ui_router_auth_tests {
             rights: None,
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
+            key_status: Arc::default(),
             tenants: None,
             namespaces: None,
             access_requests: None,
@@ -1879,6 +1884,7 @@ mod admin_inspect_composition_tests {
             rights: None,
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
+            key_status: Arc::default(),
             tenants: None,
             namespaces: None,
             access_requests: None,

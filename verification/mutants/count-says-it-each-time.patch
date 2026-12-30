@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/reseal/count.rs
++++ b/crates/kiseki-server/src/reseal/count.rs
+@@ -144,6 +144,7 @@
+                     (before.retirement, before.found) == (counted.retirement, counted.found)
+                         && counted.began_ms < before.began_ms.saturating_add(SAYS_AGAIN_MS)
+                 });
++                let is_said = is_said && false;
+                 in_vain = if is_said { in_vain + 1 } else { 0 };
+                 if !is_said {
+                     match self.counts.say(counted).await {

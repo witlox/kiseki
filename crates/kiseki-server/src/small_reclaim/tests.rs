@@ -45,6 +45,8 @@ pub(crate) struct Log {
     pub(crate) lets_go: AtomicU64,
     /// What it was told of the disk then.
     pub(crate) had_room: AtomicBool,
+    /// Another tenant has a row of these too.
+    pub(crate) of_another: Mutex<Vec<ChunkId>>,
     /// This shard's log cannot be asked what it has.
     pub(crate) cannot_say: Mutex<Option<ShardId>>,
 }
@@ -70,6 +72,7 @@ impl Log {
             old: Mutex::default(),
             lets_go: AtomicU64::new(0),
             had_room: AtomicBool::new(true),
+            of_another: Mutex::default(),
             cannot_say: Mutex::default(),
         }
     }
@@ -137,18 +140,21 @@ impl LogOps for Log {
         _: ShardId,
     ) -> Result<Vec<(OrgId, ChunkId, ClusterChunkStateEntry)>, LogError> {
         let chunks = self.chunks.lock().unwrap();
-        let row = |(id, live): &(ChunkId, bool)| {
+        let row = |tenant: u128, id: &ChunkId, live: bool| {
             let entry = ClusterChunkStateEntry {
                 relocated: false,
-                refcount: u64::from(*live),
+                refcount: u64::from(live),
                 tombstoned: !live,
                 placement: vec![1],
                 created_ms: 0,
                 original_len: 1,
             };
-            (OrgId(uuid::Uuid::from_u128(5)), *id, entry)
+            (OrgId(uuid::Uuid::from_u128(tenant)), *id, entry)
         };
-        Ok(chunks.iter().map(row).collect())
+        let of_another = self.of_another.lock().unwrap();
+        let of_another = of_another.iter().map(|id| row(6, id, false));
+        let rows = chunks.iter().map(|(id, live)| row(5, id, *live));
+        Ok(rows.chain(of_another).collect())
     }
     fn payloads_owed(&self, _: ShardId) -> Option<u64> {
         self.owed.load(SeqCst).then_some(1)

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1764,7 +1764,7 @@
+         looked.has_seen |= last_old.is_some();
+         left.in_log = last_old.is_some_and(|old| old > purged);
+         left.in_snapshot = looked.clean_at.is_none_or(|clean| snapshot < clean);
+-        left.is_guess = left.in_snapshot && !looked.has_seen;
++        left.is_guess = left.in_snapshot;
+         let Some(clean) = looked.clean_at else {
+             return Ok(left);
+         };

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/key_counts.rs
++++ b/crates/kiseki-server/src/cluster_control/key_counts.rs
+@@ -190,7 +190,7 @@
+             let counted = self
+                 .0
+                 .get(&node)
+-                .filter(|c| c.retirement == retirement && c.is_fresh(now_ms));
++                .filter(|c| c.retirement != Uuid::nil() && c.is_fresh(now_ms));
+             match counted.map(|c| c.found) {
+                 Some(found) if found.is_nothing() => {
+                     verdict.done.insert(node);

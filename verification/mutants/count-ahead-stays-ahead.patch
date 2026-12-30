@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/commands.rs
++++ b/crates/kiseki-server/src/cluster_control/commands.rs
+@@ -385,7 +385,6 @@
+                 if counted.began_ms > now_ms.saturating_add(AHEAD_MS) {
+                     // One of the two clocks is wrong, and nobody can say how old the count is. What
+                     // the node has found is there all the same, and what it said before is over.
+-                    counted.began_ms = now_ms;
+                     counted.found.failed = true;
+                 }
+                 return Ok(self);

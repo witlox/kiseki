@@ -1,0 +1,10 @@
+--- a/crates/kiseki-keymanager/src/grpc.rs
++++ b/crates/kiseki-keymanager/src/grpc.rs
+@@ -422,7 +422,6 @@
+     ) -> Result<Response<ReportRetirementResponse>, Status> {
+         let _s = kiseki_tracing::span("KeyManagerService.ReportRetirement");
+         self.only_the_keyserver("ReportRetirement")?;
+-        self.require_role(&request, &[ROLE_FABRIC])?;
+         if !self.ops.leads().await {
+             return Err(not_leader());
+         }

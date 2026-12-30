@@ -59,6 +59,9 @@ impl Sealing for Fake {
             .then_some(())
             .ok_or_else(|| CannotSeal::Now("no key".into()))
     }
+    async fn is_shredded(&self, of: OrgId) -> bool {
+        *self.shredded.lock().unwrap() || *self.shredded_one.lock().unwrap() == Some(of)
+    }
 
     async fn seal_again(
         &self,
@@ -173,7 +176,7 @@ pub(super) struct There {
     pub(super) keys: Arc<Fake>,
     pub(super) log: Arc<Log>,
     pub(super) rows: Arc<CompositionStore>,
-    chunks: Arc<dyn AsyncChunkOps>,
+    pub(super) chunks: Arc<dyn AsyncChunkOps>,
     leads: Arc<Mutex<Vec<ShardId>>>,
     pub(super) retiring: watch::Sender<Option<Retiring>>,
     left: prometheus::IntGauge,

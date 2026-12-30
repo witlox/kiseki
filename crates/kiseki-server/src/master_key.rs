@@ -419,14 +419,17 @@ fn next_ring(
 /// After the node holds its keys: every `interval`, mirror the
 /// keyserver's epochs into `slot` (GH #358). `on_promote` runs with the
 /// new current key whenever the sealing epoch changes. `retiring` gets what is asked for
-/// of the older ones. Only for a
+/// of the older ones, and `status` all that is said of it. Only for a
 /// keyserver source; an unreachable keyserver leaves the slot as it is.
 pub fn spawn_rotation_watch(
     source: &MasterKeySource,
     slot: MasterKeySlot,
     latest: Arc<LatestEpoch>,
     interval: Duration,
-    retiring: tokio::sync::watch::Sender<Option<Retiring>>,
+    (retiring, status): (
+        tokio::sync::watch::Sender<Option<Retiring>>,
+        Arc<crate::reseal::count::KeyStatus>,
+    ),
     on_promote: Arc<dyn Fn(&SystemMasterKey) + Send + Sync>,
 ) {
     let MasterKeySource::Keyserver(cfg) = source.clone() else {
@@ -443,8 +446,14 @@ pub fn spawn_rotation_watch(
             let next = match fetch_master_key_epochs(&cfg, &held.epochs()).await {
                 Ok(update) => {
                     let wanted = update.retiring;
+                    let said = update.retirement.clone().map(Arc::new);
                     next_ring(&held, update, &latest).inspect(|_| {
                         retiring.send_if_modified(|now| std::mem::replace(now, wanted) != wanted);
+                        status.said.store(said);
+                        let now = kiseki_control::iam::wall_clock_ms();
+                        status
+                            .heard_ms
+                            .store(now, std::sync::atomic::Ordering::Relaxed);
                     })
                 }
                 Err(e) => Err(e),
@@ -617,6 +626,7 @@ mod tests {
             retained: retained.iter().map(|e| KeyEpoch(*e)).collect(),
             fetched: fetched.iter().map(|e| k(*e)).collect(),
             retiring: None,
+            retirement: None,
         }
     }
 

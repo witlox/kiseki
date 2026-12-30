@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/key_counts.rs
++++ b/crates/kiseki-server/src/cluster_control/key_counts.rs
+@@ -165,7 +165,7 @@
+             is_fresh && last.found.is_nothing()
+         };
+         let says_something = counted.found.is_nothing() || counted.found.is_something();
+-        if says_something || !self.of(node.0).is_some_and(holds) {
++        if true || says_something || !self.of(node.0).is_some_and(holds) {
+             self.0.insert(node.0, counted);
+         }
+         Ok(())

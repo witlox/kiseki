@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -265,7 +265,7 @@
+ 
+     /// What the storage nodes say about a retirement.
+     fn hear(&mut self, id: &uuid::Uuid, has_nothing: bool, at_ms: u64) -> KeyResponse {
+-        if self.retirement.as_ref().is_none_or(|r| r.id != *id) {
++        if self.retirement.is_none() {
+             return KeyResponse::RetirementRefused(format!("no retirement {id} goes on"));
+         }
+         self.quiet = Quiet::after(self.quiet, has_nothing, at_ms);

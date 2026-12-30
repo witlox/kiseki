@@ -18,6 +18,7 @@ struct Own {
     shards_left: prometheus::IntGauge,
     small_left: prometheus::IntGauge,
     has_room: Arc<AtomicBool>,
+    seen: watch::Receiver<Option<Seen>>,
 }
 
 const LOG: StillOld = StillOld {
@@ -25,6 +26,7 @@ const LOG: StillOld = StillOld {
     in_state: 0,
     in_snapshot: false,
     in_log: true,
+    is_guess: false,
 };
 
 /// The small objects 1 of [`SHARD`] and 10 of [`OTHER`], under epoch 1.
@@ -39,6 +41,7 @@ async fn own_that(late: Duration, at_once: usize) -> Own {
     let hosts = Arc::new(Mutex::new(vec![SHARD, OTHER]));
     let hosted = Arc::clone(&hosts);
     let gauge = |name| prometheus::IntGauge::new(name, name).unwrap();
+    let (seen, _) = watch::channel(None);
     let own = Own {
         dir,
         small: Arc::clone(&small),
@@ -47,6 +50,7 @@ async fn own_that(late: Duration, at_once: usize) -> Own {
         shards_left: gauge("logs"),
         small_left: gauge("objects"),
         has_room: Arc::new(AtomicBool::new(true)),
+        seen: seen.subscribe(),
         there,
     };
     let has_room = Arc::clone(&own.has_room);
@@ -67,6 +71,7 @@ async fn own_that(late: Duration, at_once: usize) -> Own {
         sealed_again: own.sealed_again.clone(),
         shards_left: own.shards_left.clone(),
         small_left: own.small_left.clone(),
+        seen,
     }
     .spawn();
     own
@@ -258,6 +263,55 @@ async fn it_waits_anew_when_the_nodes_did_not_agree_for_a_while() {
     assert!(begin.elapsed() >= late, "{:?}", begin.elapsed());
 }
 
+/// They do not say which key they need.
+#[tokio::test]
+async fn bytes_that_cannot_be_read_count() {
+    let own = own().await;
+    own.small.put(&ChunkId([77; 32]), &[0xFF; 9]).unwrap();
+    own.asks();
+    own.says(0, 1).await;
+    assert_eq!(own.epoch(1), 2);
+}
+
+/// What the count says of this pass (ADR-003 Rev 3, "The counts").
+#[tokio::test]
+async fn each_pass_says_what_it_found_and_when_it_looked() {
+    let own = own().await;
+    let mut seen = own.seen.clone();
+    let before = wall_clock_ms();
+    own.log_has(OTHER, LOG);
+    own.asks();
+    let request = own.there.retiring.borrow().unwrap();
+    let wants = |shards: usize, small| {
+        move |seen: &Option<Seen>| {
+            let left = seen.as_ref().map(|s| (s.left.shards.len(), s.left.small));
+            left == Some((shards, small))
+        }
+    };
+    let first = seen.wait_for(wants(1, None)).await.unwrap().clone();
+    let first = first.unwrap();
+    assert_eq!(first.request, request);
+    assert!(first.began_ms >= before);
+    own.log_has(OTHER, StillOld::default());
+    seen.wait_for(wants(0, Some(0))).await.unwrap();
+
+    // It does not read the small objects again, so what it says of them is as old as that.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let later = wall_clock_ms();
+    own.there.retiring.send_replace(Some(request));
+    seen.changed().await.unwrap();
+    let again = seen.borrow_and_update().clone().unwrap();
+    assert_eq!(again.left.small, Some(0));
+    assert!(again.began_ms < later);
+    // One that is new can have brought some.
+    *own.hosts.lock().unwrap() = vec![OTHER, SHARD];
+    own.there.retiring.send_replace(Some(request));
+    let looks_anew = |seen: &Option<Seen>| seen.as_ref().is_some_and(|s| s.began_ms >= later);
+    seen.wait_for(looks_anew).await.unwrap();
+    own.there.retiring.send_replace(None);
+    seen.wait_for(Option::is_none).await.unwrap();
+}
+
 /// The one of the last object, behind those of a whole page.
 #[tokio::test]
 async fn the_objects_of_all_pages_are_looked_at() {
@@ -354,6 +408,8 @@ async fn small_objects_that_are_on_their_way_are_waited_for() {
     own.has_sealed(2).await;
     own.some_passes().await;
     own.says(0, 1).await;
+    let left = own.seen.borrow().clone().unwrap().left;
+    assert!(left.is_guess, "nobody has seen an old one: {left:?}");
     own.there.log.owed.store(false, SeqCst);
     own.says(0, 0).await;
 

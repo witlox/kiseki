@@ -338,7 +338,7 @@ impl NamespaceProvisioner for LocalNamespaces {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cluster_control::ControlResponse;
     use crate::control_audit::ControlAuditLog;
@@ -434,7 +434,7 @@ mod tests {
         control_with(Arc::new(crate::cluster_control::NoopApplyHook), None).await
     }
 
-    async fn control_with(
+    pub(crate) async fn control_with(
         hook: Arc<dyn crate::cluster_control::ApplyHook>,
         maps: Option<Arc<NamespaceShardMapStore>>,
     ) -> Arc<OpenRaftControlStore> {

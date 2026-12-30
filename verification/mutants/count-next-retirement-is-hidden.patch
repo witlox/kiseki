@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/key_counts.rs
++++ b/crates/kiseki-server/src/cluster_control/key_counts.rs
+@@ -148,8 +148,7 @@
+         at_ms: u64,
+     ) -> Result<(), String> {
+         let is_later = |last: &&Counted| {
+-            last.retirement == counted.retirement
+-                && last.began_ms > counted.began_ms
++            last.began_ms > counted.began_ms
+                 // Else it is of a clock that was wrong, and would hide all others.
+                 && last.began_ms <= at_ms.saturating_add(AHEAD_MS)
+         };

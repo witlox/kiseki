@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -311,7 +311,6 @@
+         if in_the_way == 0 && (from.or(still_from).is_some() || noted_now != noted) {
+             left.why = Some("small objects are still on their way to this node".into());
+             in_the_way = 1;
+-            left.is_guess = true;
+         }
+         left.small = Some(in_the_way);
+         work.none = (in_the_way == 0).then(|| NoneLeft {

@@ -25,6 +25,7 @@ pub(crate) use own_copy::{OwnCopy, AT_ONCE, LATE};
 use crate::cluster_control::OpenRaftControlStore;
 use crate::small_reclaim::rows_caught_up;
 
+pub(crate) mod count;
 mod own_copy;
 
 /// So many objects are looked up at once.
@@ -47,7 +48,7 @@ pub(crate) struct Here {
 #[derive(Default)]
 pub(crate) struct Closed(Mutex<HashMap<TenantKey, (Instant, CannotSeal)>>);
 
-/// The epoch is 0 if an object does not say which key it needs.
+/// The epoch is 0 for the key that the tenant has now, and if an object does not say which it needs.
 type TenantKey = (OrgId, u64);
 
 fn key_of(tenant: OrgId, named: &ChunkRef) -> TenantKey {
@@ -104,6 +105,19 @@ impl Sealing for Here {
         self.closed.check(key, Instant::now())?;
         let can = self.gateway.can_open(tenant, named).await;
         can.map_err(|e| self.closed.note(key, Instant::now(), &e))
+    }
+
+    async fn is_shredded(&self, tenant: OrgId) -> bool {
+        // That of the key that it has now.
+        let key = (tenant, 0);
+        let known = match self.closed.check(key, Instant::now()) {
+            Ok(()) => {
+                let has = self.gateway.has_tenant_key(tenant).await;
+                has.map_err(|e| self.closed.note(key, Instant::now(), &e))
+            }
+            closed => closed,
+        };
+        known == Err(CannotSeal::Shredded)
     }
 
     async fn seal_again(

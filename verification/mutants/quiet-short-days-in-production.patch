@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/keyserver.rs
++++ b/crates/kiseki-keymanager/src/keyserver.rs
+@@ -204,7 +204,7 @@
+         })?,
+         _ => return Ok(crate::retirement::DEFAULT_RETIRED_KEEP),
+     };
+-    if days < AT_LEAST && is_production {
++    if days < 1 && is_production {
+         return Err(KeyserverError::Config(format!(
+             "{NAME} is at least {AT_LEAST} under the production profile"
+         )));

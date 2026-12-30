@@ -11,8 +11,9 @@ use kiseki_proto::v1::key_manager_service_server::KeyManagerService;
 use kiseki_proto::v1::{
     CancelRetirementRequest, CancelRetirementResponse, CurrentEpochRequest, CurrentEpochResponse,
     FetchMasterKeyRequest, FetchMasterKeyResponse, KeyManagerHealthRequest,
-    KeyManagerHealthResponse, RetireSystemKeysRequest, RetireSystemKeysResponse,
-    RotateSystemKeyRequest, RotateSystemKeyResponse,
+    KeyManagerHealthResponse, ReportRetirementRequest, ReportRetirementResponse,
+    RetireSystemKeysRequest, RetireSystemKeysResponse, RotateSystemKeyRequest,
+    RotateSystemKeyResponse,
 };
 use kiseki_transport::roles::{ROLE_FABRIC, ROLE_KEYSERVER};
 use tonic::{Request, Response, Status};
@@ -20,7 +21,7 @@ use tonic::{Request, Response, Status};
 use crate::epoch::KeyManagerOps;
 use crate::error::KeyManagerError;
 use crate::key_audit::{audited, InFlight, KeyAction, KeyAudit, KeyEventKind};
-use crate::retirement::Retirement;
+use crate::retirement::{Quiet, Retirement, DEFAULT_RETIRED_KEEP};
 
 /// What a member that does not lead the key group says to an operator's
 /// call. It has attempted nothing, so the caller may ask the next one.
@@ -49,6 +50,8 @@ pub struct KeyManagerGrpc<T: KeyManagerOps + ?Sized> {
     /// D26c-ii: the key group's profile, reported in `CurrentEpoch`.
     /// Empty when not set.
     profile: String,
+    /// How long nobody may have anything under a retired epoch.
+    retired_keep: std::time::Duration,
     /// One rotation at a time, whoever asks.
     rotating: InFlight,
 }
@@ -62,6 +65,7 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
             audit: None,
             delivering: false,
             profile: String::new(),
+            retired_keep: DEFAULT_RETIRED_KEEP,
             rotating: InFlight::default(),
         }
     }
@@ -78,6 +82,7 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
             audit: Some(audit),
             delivering: true,
             profile: String::new(),
+            retired_keep: DEFAULT_RETIRED_KEEP,
             rotating: InFlight::default(),
         }
     }
@@ -87,6 +92,13 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
     #[must_use]
     pub fn with_profile(mut self, profile: &str) -> Self {
         profile.clone_into(&mut self.profile);
+        self
+    }
+
+    /// A retired epoch is through once nobody had anything under it for `keep`.
+    #[must_use]
+    pub const fn with_retired_keep(mut self, keep: std::time::Duration) -> Self {
+        self.retired_keep = keep;
         self
     }
 
@@ -248,10 +260,24 @@ fn to_status(e: &KeyManagerError) -> Status {
     }
 }
 
-fn to_proto_retirement(r: &Retirement) -> kiseki_proto::v1::SystemKeyRetirement {
+fn to_proto_retirement(
+    r: &Retirement,
+    quiet: Option<Quiet>,
+    keep: std::time::Duration,
+) -> kiseki_proto::v1::SystemKeyRetirement {
+    let keep_ms = u64::try_from(keep.as_millis()).unwrap_or(u64::MAX);
+    let now_ms = crate::tenant_grpc::now_ms();
     kiseki_proto::v1::SystemKeyRetirement {
         id: r.id.as_bytes().to_vec(),
         up_to: r.up_to,
+        by: r.by.clone(),
+        reason: r.reason.clone(),
+        at_ms: r.at_ms,
+        quiet_since_ms: quiet.map_or(0, |q| q.since_ms),
+        quiet_last_ms: quiet.map_or(0, |q| q.last_ms),
+        quiet_ms: quiet.map_or(0, |q| q.lasted_ms),
+        keep_ms,
+        through: quiet.is_some_and(|q| q.is_through(keep_ms, now_ms)),
     }
 }
 
@@ -327,17 +353,16 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
             .map(|e| to_proto_epoch(e.epoch))
             .collect();
 
+        let retirement = self.ops.retirement().await;
+        let quiet = self.ops.quiet().await;
+        let shown = |r| to_proto_retirement(r, quiet, self.retired_keep);
+
         Ok(Response::new(CurrentEpochResponse {
             current: Some(to_proto_epoch(epoch)),
             retained,
             profile: self.profile.clone(),
             checks,
-            retirement: self
-                .ops
-                .retirement()
-                .await
-                .as_ref()
-                .map(to_proto_retirement),
+            retirement: retirement.as_ref().map(shown),
         }))
     }
 
@@ -372,7 +397,7 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
             reason: reason.clone(),
             at_ms: crate::tenant_grpc::now_ms(),
         };
-        let retirement = Some(to_proto_retirement(&wanted));
+        let retirement = Some(to_proto_retirement(&wanted, None, self.retired_keep));
         self.retire_recorded(audit, wanted).await?;
         Ok(Response::new(RetireSystemKeysResponse { retirement }))
     }
@@ -389,6 +414,29 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
             .map_err(|_| Status::invalid_argument("the id of a retirement has 16 bytes"))?;
         self.cancel_recorded(audit, id, &by, reason).await?;
         Ok(Response::new(CancelRetirementResponse {}))
+    }
+
+    async fn report_retirement(
+        &self,
+        request: Request<ReportRetirementRequest>,
+    ) -> Result<Response<ReportRetirementResponse>, Status> {
+        let _s = kiseki_tracing::span("KeyManagerService.ReportRetirement");
+        self.only_the_keyserver("ReportRetirement")?;
+        self.require_role(&request, &[ROLE_FABRIC])?;
+        if !self.ops.leads().await {
+            return Err(not_leader());
+        }
+        let leaf = request.peer_certs().and_then(|c| c.first().cloned());
+        let node = leaf.and_then(|c| kiseki_transport::roles::cluster_role_id(&c, ROLE_FABRIC));
+        let ReportRetirementRequest { id, has_nothing } = request.into_inner();
+        let id = uuid::Uuid::from_slice(&id)
+            .map_err(|_| Status::invalid_argument("the id of a retirement has 16 bytes"))?;
+        let now = crate::tenant_grpc::now_ms();
+        let said = self.ops.storage_said(id, has_nothing, now).await;
+        said.map_err(|e| to_status(&e))?;
+        let node = node.unwrap_or_default();
+        tracing::info!(retirement = %id, node, has_nothing, "a storage node says what all have under the retired keys");
+        Ok(Response::new(ReportRetirementResponse {}))
     }
 
     async fn health(

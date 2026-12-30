@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/retirement.rs
++++ b/crates/kiseki-keymanager/src/retirement.rs
+@@ -51,7 +51,7 @@
+     #[must_use]
+     pub fn after(now: Option<Self>, has_nothing: bool, at_ms: u64) -> Option<Self> {
+         if !has_nothing {
+-            return None;
++            return now;
+         }
+         // Another leader's clock may be behind. Then no time has passed.
+         let passed = |now: Self| at_ms.saturating_sub(now.last_ms);

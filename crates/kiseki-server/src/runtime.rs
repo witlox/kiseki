@@ -3413,6 +3413,8 @@ pub async fn run_main(
     );
     let native_writes_unattributed = metrics.native_writes_unattributed_total.clone();
     let native_leases_renewed = metrics.native_lease_renewals_total.clone();
+    let key_status: Arc<crate::reseal::count::KeyStatus> = Arc::default();
+    let key_status_for_ui = Arc::clone(&key_status);
     // I-NG14: this node's replicated drain, for the leases that its shards give.
     let lease_drain: Arc<kiseki_gateway::native::lease_drain::LeaseDrain> = Arc::default();
     tokio::spawn(async move {
@@ -3430,6 +3432,7 @@ pub async fn run_main(
             rights_for_spawn,
             Some(audit_for_spawn),
             master_keys_for_ui,
+            key_status_for_ui,
             Some(tenants_for_spawn),
             Some(namespaces_for_spawn),
             access_requests_for_spawn,
@@ -3628,7 +3631,7 @@ pub async fn run_main(
             gw.master_key_slot(),
             latest_epoch,
             crate::master_key::poll_interval_from_env(),
-            retiring_tx,
+            (retiring_tx, Arc::clone(&key_status)),
             Arc::new(move |k: &kiseki_crypto::keys::SystemMasterKey| {
                 let now = kiseki_gateway::pnfs_ds_server::default_now_ms();
                 signing.rotate(k, now);
@@ -4120,6 +4123,44 @@ pub async fn run_main(
                 .is_none_or(crate::system_disk::has_room_for_a_snapshot)
         })
     };
+    let (seen_tx, seen) = tokio::sync::watch::channel(None);
+    if let (Some(control), Some(registry), Some(shards), Some(opener)) = (
+        cluster_control_store.as_ref(),
+        control_registry.as_ref(),
+        raft_shard_store_for_admin.as_ref(),
+        apply_hook_for_registry.as_ref(),
+    ) {
+        use crate::reseal::count::{Counting, Deciding, OnThisDisk};
+        let _ = key_status
+            .cluster
+            .set((Arc::clone(control), Arc::clone(&sealing) as _));
+        Counting {
+            chunks: Arc::clone(&local_chunk_store),
+            log: Arc::clone(&log_store) as _,
+            sealing: Arc::clone(&sealing) as _,
+            hosts: Arc::clone(&hosts),
+            leftovers: Arc::new(OnThisDisk {
+                shards: Arc::clone(shards),
+                control: Arc::clone(control),
+                opener: Arc::clone(opener),
+            }),
+            seen,
+            counts: Arc::clone(registry) as _,
+            between: crate::reseal::between(dying_chunks.grace()),
+        }
+        .spawn();
+        if let crate::master_key::MasterKeySource::Keyserver(group) = &key_source {
+            Deciding {
+                control: Arc::clone(control),
+                node: cfg.node_id,
+                sealing: Arc::clone(&sealing) as _,
+                retiring: retiring.clone(),
+                group: Arc::new(group.clone()),
+                between: crate::reseal::between(dying_chunks.grace()),
+            }
+            .spawn();
+        }
+    }
     crate::reseal::OwnCopy {
         log: Arc::clone(&log_store) as _,
         rows: gw.compositions_handle(),
@@ -4135,6 +4176,7 @@ pub async fn run_main(
         sealed_again: small_sealed_again,
         shards_left: logs_with_retiring_keys,
         small_left: small_under_retiring_keys,
+        seen: seen_tx,
     }
     .spawn();
     crate::reseal::Walk {

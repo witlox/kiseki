@@ -9,11 +9,13 @@
 
 use std::sync::Arc;
 
+use kiseki_common::ids::NodeId;
 use kiseki_control::iam::{wall_clock_ms, AccessRequest, AccessRequestRegistry};
 use kiseki_control::retention::{DurableHold, DurableHoldScope, RetentionHoldRegistry};
 use tonic::Status;
 
 use super::commands::{RetentionHoldRecord, RetentionHoldScope};
+use super::key_counts::Counted;
 use super::{ControlCommand, OpenRaftControlStore};
 
 /// How long a hold waits for every voter to match it.
@@ -216,6 +218,23 @@ impl ControlRaftRegistry {
         }
     }
 
+    /// Says what this node has under system keys that are being retired (ADR-003 Rev 3).
+    ///
+    /// # Errors
+    /// There is no leader, or it did not take the count.
+    pub(crate) async fn record_key_count(&self, counted: Counted) -> Result<(), Status> {
+        let node = NodeId(self.self_node_id);
+        let cmd = ControlCommand::RecordKeyCount {
+            node,
+            counted,
+            at_ms: 0,
+        };
+        // For the leader's own. It stamps those of the others again.
+        let cmd = cmd.stamped_by_leader(wall_clock_ms());
+        let cmd = cmd.map_err(Status::failed_precondition)?;
+        self.submit("RecordKeyCount", cmd, Reach::Majority).await
+    }
+
     async fn submit(&self, op: &str, cmd: ControlCommand, reach: Reach) -> Result<(), Status> {
         match self.store.raft().current_leader().await {
             Some(l) if l == self.self_node_id => {}
@@ -289,6 +308,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "SetOperationRecords"
                     | "SetLongestPin"
                     | "SetAdvisoryPolicy"
+                    | "RecordKeyCount"
             ) =>
         {
             ("not confirmed", "Retry")

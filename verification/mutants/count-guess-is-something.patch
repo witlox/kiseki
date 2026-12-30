@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/count.rs
++++ b/crates/kiseki-server/src/reseal/count.rs
+@@ -176,7 +176,7 @@
+         let has = |still: &Option<StillOld>| still.is_some_and(|still| still.is_something());
+         let mut found = KeyCount {
+             logs: left.shards.iter().filter(|(_, still)| has(still)).count() as u64,
+-            small: left.small.filter(|_| !left.is_guess).unwrap_or(0),
++            small: left.small.unwrap_or(0),
+             of_shredded: left.of_shredded,
+             // A log that could not be asked or has not decided yet, or a pass that did not come to
+             // the small objects.

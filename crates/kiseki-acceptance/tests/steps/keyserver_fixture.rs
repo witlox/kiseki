@@ -341,6 +341,11 @@ impl KeyserverFixture {
         // A test keyserver: the production profile would refuse the short
         // break-glass windows these scenarios use (D26a-iv).
         cmd.env("KISEKI_PROFILE", "test");
+        // It counts at once that the nodes have nothing under a retired key. The production profile
+        // refuses that.
+        if !self.extra_env.iter().any(|(_, v)| v == "production") {
+            cmd.env("KISEKI_KEYSERVER_RETIRED_KEEP_DAYS", "0");
+        }
         if let Some(secs) = self.shred_window_secs {
             cmd.env("KISEKI_KEYSERVER_SHRED_WINDOW_SECS", secs.to_string());
         }

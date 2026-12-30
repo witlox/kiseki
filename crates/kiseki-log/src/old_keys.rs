@@ -22,6 +22,9 @@ pub struct StillOld {
     pub in_snapshot: bool,
     /// Entries of the Raft log have some.
     pub in_log: bool,
+    /// Of the snapshot that is only a guess. The member has not seen an old one since it started,
+    /// and does not know what was in the entries that are gone.
+    pub is_guess: bool,
 }
 
 impl StillOld {
@@ -29,6 +32,12 @@ impl StillOld {
     #[must_use]
     pub fn is_nothing(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether something is known to be there.
+    #[must_use]
+    pub fn is_something(&self) -> bool {
+        !self.is_nothing() && !self.is_guess
     }
 }
 
@@ -43,6 +52,13 @@ pub(crate) fn is_old(payload: &[u8], up_to: u64) -> bool {
 pub fn is_old_object(bytes: &[u8], up_to: u64) -> bool {
     let sealed = postcard::from_bytes::<Envelope>(bytes);
     sealed.is_ok_and(|sealed| sealed.system_epoch.0 <= up_to)
+}
+
+/// The same of what is in a small store. Bytes that cannot be read do not say which key they need.
+#[must_use]
+pub fn may_be_old_object(bytes: &[u8], up_to: u64) -> bool {
+    let sealed = postcard::from_bytes::<Envelope>(bytes);
+    sealed.map_or(true, |sealed| sealed.system_epoch.0 <= up_to)
 }
 
 /// The same of a write that waits.
@@ -111,6 +127,8 @@ pub(crate) struct Looked {
     /// The last one of them that brings something old. Only of those that are applied: another
     /// leader can put others in the place of the rest.
     pub(crate) last_old: Option<u64>,
+    /// It has met something old, in the state or in an entry.
+    pub(crate) has_seen: bool,
     /// Since this entry the state has nothing old.
     pub(crate) clean_at: Option<u64>,
 }

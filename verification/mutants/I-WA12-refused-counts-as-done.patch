@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -859,9 +859,7 @@
+@@ -867,9 +867,7 @@
                          self.advisory.store(Arc::new(all));
                          ControlResponse::Applied
                      }
@@ -10,4 +11,4 @@
 +                    Err(_) => ControlResponse::Applied,
                  }
              }
-             ControlCommand::SetReadStaleness {
+             ControlCommand::RecordKeyCount {
