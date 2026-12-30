@@ -460,6 +460,17 @@ pub trait CompositionStorage: Send + Sync {
     /// A backend read or decode failure.
     fn owner_of(&self, id: CompositionId) -> Result<Option<ShardId>, PersistentStoreError>;
 
+    /// The rows that are marked as replaced (ADR-040 §D12), by their ids: at most so many, from
+    /// the one behind `after`.
+    ///
+    /// # Errors
+    /// A backend read failure.
+    fn replaced(
+        &self,
+        after: Option<CompositionId>,
+        at_most: usize,
+    ) -> Result<Vec<CompositionId>, PersistentStoreError>;
+
     /// The store as it is now, for as long as the answer is held (`I-V4`). It has every
     /// batch as a whole or not at all.
     ///
@@ -1386,6 +1397,20 @@ impl CompositionStorage for MemoryStorage {
 
     fn owner_of(&self, id: CompositionId) -> Result<Option<ShardId>, PersistentStoreError> {
         Ok(self.owner.lock().get(&id).copied())
+    }
+
+    fn replaced(
+        &self,
+        after: Option<CompositionId>,
+        at_most: usize,
+    ) -> Result<Vec<CompositionId>, PersistentStoreError> {
+        let rows = self.compositions.lock();
+        let rows = rows.values().filter(|row| row.node.replaced_by.is_some());
+        let rows = rows.filter(|row| after.is_none_or(|after| row.id.0 > after.0));
+        let mut ids: Vec<_> = rows.map(|row| row.id).collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids.truncate(at_most);
+        Ok(ids)
     }
 
     fn give_rows(&self, part: &GivenPart) -> Result<(), PersistentStoreError> {

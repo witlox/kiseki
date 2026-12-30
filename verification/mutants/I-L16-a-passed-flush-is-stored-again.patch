@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3641,7 +3641,7 @@
+@@ -3919,7 +3919,7 @@
          id: kiseki_common::ids::CompositionId,
-         file: kiseki_common::ids::CompositionId,
-     ) -> Result<bool, GatewayError> {
+         next: &NextVersion,
+     ) -> Result<Fate, GatewayError> {
 -        if self.outcome(id.0).is_some() || self.has_row(id)? {
 +        if false && (self.outcome(id.0).is_some() || self.has_row(id)?) {
-             return Ok(true);
+             return Ok(Fate::Judged);
          }
-         let there = (self.compositions).with_storage_locked(|s| s.file_lookup(file));
+         let store = self.compositions.as_ref();

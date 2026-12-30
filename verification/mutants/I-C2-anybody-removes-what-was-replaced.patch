@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/replaced.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/replaced.rs
+@@ -130,7 +130,7 @@
+                 after = Some(*last);
+                 for id in part {
+                     let owner = store.with_storage_locked(|s| s.owner_of(id))?;
+-                    if !owner.is_some_and(|shard| leads.contains(&shard)) {
++                    if owner.is_none() {
+                         continue;
+                     }
+                     let row = store.with_storage_locked(|s| s.get(id))?;

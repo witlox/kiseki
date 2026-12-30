@@ -252,6 +252,8 @@ pub struct NfsShared<G: GatewayOps> {
     /// Files that others stored while something written under this lease was held, so that
     /// it was dropped.
     changed_under: Mutex<HashMap<(CompositionId, LeaseId), Heard>>,
+    /// Files of which something may be stored or not ([`GatewayError::MayBeStored`]), since when.
+    may_be_stored: Mutex<HashMap<CompositionId, Instant>>,
     /// Files made by an exclusive create of NFSv3, which has no room for a mode. The client
     /// sends it next, and it is no `chmod`.
     made_bare: Mutex<AllMadeBare>,
@@ -479,6 +481,7 @@ impl<G: GatewayOps> NfsContext<G> {
             namespace_id,
             write_buffers: Mutex::new(HashMap::new()),
             changed_under: Mutex::new(HashMap::new()),
+            may_be_stored: Mutex::default(),
             write_verifier: Mutex::new(new_write_verifier()),
         };
         Self {
@@ -594,6 +597,35 @@ impl<G: GatewayOps> NfsContext<G> {
             Heard::By(_) => return Ok(()),
         }
         Err(GatewayError::FileChanged)
+    }
+
+    fn may_be_stored(&self) -> std::sync::MutexGuard<'_, HashMap<CompositionId, Instant>> {
+        self.may_be_stored
+            .lock()
+            .lock_or_die("nfs_ops.may_be_stored")
+    }
+
+    /// Every COMMIT of the file says so for a while. Another verifier would have the clients send
+    /// it again, over what others made of the file since. And several clients can have written
+    /// some of it, which this server cannot tell apart: each has to hear it.
+    fn remember_may_be_stored(&self, file: CompositionId) {
+        let mut there = self.may_be_stored();
+        there.retain(|_, since| since.elapsed() < NOT_KNOWN_FOR);
+        if there.len() >= MAX_UNANSWERED {
+            // Better sent again than taken for stored.
+            self.renew_verifier();
+            there.clear();
+        }
+        there.insert(file, Instant::now());
+    }
+
+    /// # Errors
+    /// [`GatewayError::MayBeStored`]
+    fn is_stored(&self, file: CompositionId) -> Result<(), GatewayError> {
+        match self.may_be_stored().get(&file) {
+            Some(since) if since.elapsed() < NOT_KNOWN_FOR => Err(GatewayError::MayBeStored),
+            _ => Ok(()),
+        }
     }
 
     /// The same, for a client that calls whoever asks by this number.
@@ -1059,6 +1091,9 @@ impl<G: GatewayOps> NfsContext<G> {
             }
             self.flush_of_others(fh).await?;
         }
+        if let Ok(file) = self.file_of(fh) {
+            self.is_stored(file)?;
+        }
         self.gateway.fsync_pending().await
     }
 
@@ -1335,7 +1370,8 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// After a flush: a client that is told to ask again finds its data here.
     /// After any other error it is dropped, and every client that wrote some
-    /// of it sees another verifier on its COMMIT, and sends it again.
+    /// of it sees another verifier on its COMMIT, and sends it again; or an error, if it
+    /// may be stored.
     fn keep_or_drop<T>(&self, file: CompositionId, stored: &Result<T, GatewayError>) {
         if matches!(stored, Ok(_) | Err(GatewayError::ServiceUnavailable(_))) {
             return;
@@ -1349,7 +1385,9 @@ impl<G: GatewayOps> NfsContext<G> {
                 stored,
                 Err(GatewayError::LeaseFenced { .. } | GatewayError::FileChanged)
             );
-            if !(buffer.under.is_some() && known) {
+            if matches!(stored, Err(GatewayError::MayBeStored)) {
+                self.remember_may_be_stored(file);
+            } else if !(buffer.under.is_some() && known) {
                 // Before the data goes: a COMMIT that finds none reads this next.
                 self.renew_verifier();
             }
@@ -2461,6 +2499,10 @@ type ChangedName = (String, Option<String>);
 /// How many changes of names without an answer are remembered.
 const MAX_UNANSWERED: usize = 4096;
 
+/// For so long each COMMIT of a file is told that some of it may not be stored. A client that
+/// wrote before it was lost has asked by then: it does not hold for long what is not on disk.
+const NOT_KNOWN_FOR: Duration = Duration::from_secs(120);
+
 /// How long the same request is taken for its repetition. After that somebody
 /// else may mean another file by the name.
 const REPEATED_WITHIN: Duration = Duration::from_secs(60);
@@ -3135,6 +3177,29 @@ mod tests {
         assert_eq!(ctx.write_verifier(), before);
         ctx.remember_changed(file, uuid::Uuid::from_u128(0));
         assert_ne!(ctx.write_verifier(), before);
+    }
+
+    /// ADR-040 D12. Whoever asks is told that nobody knows whether it was stored, but not for ever.
+    #[test]
+    fn what_may_be_stored_is_said_to_everybody_for_a_while() {
+        let ctx = ctx();
+        let [file, other] = [7, 8].map(|n| CompositionId(uuid::Uuid::from_u128(n)));
+        let before = ctx.write_verifier();
+        ctx.remember_may_be_stored(file);
+        for _ in 0..2 {
+            assert!(ctx.is_stored(file).is_err());
+        }
+        assert!(ctx.is_stored(other).is_ok());
+        let long_ago = Instant::now().checked_sub(NOT_KNOWN_FOR);
+        let long_ago = long_ago.expect("this machine runs for two minutes");
+        ctx.may_be_stored().insert(file, long_ago);
+        assert!(ctx.is_stored(file).is_ok());
+        for n in 100..100 + MAX_UNANSWERED as u128 {
+            ctx.remember_may_be_stored(CompositionId(uuid::Uuid::from_u128(n)));
+        }
+        assert_eq!(ctx.write_verifier(), before, "the old one made room");
+        ctx.remember_may_be_stored(other);
+        assert_ne!(ctx.write_verifier(), before, "no room: all send again");
     }
 
     fn context_over<G: GatewayOps>(gw: G) -> NfsContext<G> {

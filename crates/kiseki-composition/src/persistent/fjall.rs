@@ -84,6 +84,8 @@ const KS_META: &str = "meta";
 const KS_OWNER: &str = "owner";
 /// Row attribution, reverse: `comp(16)` → `shard(16)`.
 const KS_OWNER_REV: &str = "owner_rev";
+/// The ids of the rows that are marked as replaced (ADR-040 §D12).
+const KS_REPLACED: &str = "replaced";
 
 /// Store layout this binary writes and requires. 2 = per-shard row
 /// attribution (ADR-040 §D6.2); 3 = names and attributes sealed (I-L7);
@@ -91,7 +93,7 @@ const KS_OWNER_REV: &str = "owner_rev";
 /// 5 = a name row says which file has the name (I-V2); 6 = a row keeps the
 /// `hashed_key` of its Create (I-V2).
 /// A store without the stamp is layout 1.
-pub const STORE_LAYOUT: u8 = 7;
+pub const STORE_LAYOUT: u8 = 8;
 
 fn owner_key(shard: ShardId, id: CompositionId) -> Vec<u8> {
     let mut k = Vec::with_capacity(32);
@@ -291,6 +293,7 @@ pub struct FjallStorage {
     meta: Keyspace,
     owner: Keyspace,
     owner_rev: Keyspace,
+    replaced: Keyspace,
     /// Held from reading what a `gone` entry has until the batch with more of it is
     /// committed: in a merge two hydrators add to the same one.
     noting_gone: parking_lot::Mutex<()>,
@@ -475,9 +478,8 @@ impl FjallStorage {
         }
     }
 
-    /// Record (or, with `None`, clear) which log shard last wrote `id`,
-    /// inside the caller's batch (ADR-040 §D6.2).
-    fn note_directory(&self, wb: &mut fjall::OwnedWriteBatch, comp: &Composition) {
+    /// What a row that is written says beside itself, inside the caller's batch.
+    fn note(&self, wb: &mut fjall::OwnedWriteBatch, comp: &Composition) {
         if comp.node.is_directory() {
             wb.insert(
                 &self.meta,
@@ -485,8 +487,13 @@ impl FjallStorage {
                 Vec::new(),
             );
         }
+        if comp.node.replaced_by.is_some() {
+            wb.insert(&self.replaced, comp.id.0.as_bytes().to_vec(), Vec::new());
+        }
     }
 
+    /// Record (or, with `None`, clear) which log shard last wrote `id`,
+    /// inside the caller's batch (ADR-040 §D6.2).
     fn attribute(
         &self,
         wb: &mut fjall::OwnedWriteBatch,
@@ -526,6 +533,7 @@ impl FjallStorage {
         let meta = db.keyspace(KS_META, KeyspaceCreateOptions::default)?;
         let owner = db.keyspace(KS_OWNER, KeyspaceCreateOptions::default)?;
         let owner_rev = db.keyspace(KS_OWNER_REV, KeyspaceCreateOptions::default)?;
+        let replaced = db.keyspace(KS_REPLACED, KeyspaceCreateOptions::default)?;
 
         // First-open: stamp the schema version. Subsequent opens
         // verify it matches what this binary supports — a future
@@ -578,6 +586,7 @@ impl FjallStorage {
             meta,
             owner,
             owner_rev,
+            replaced,
             noting_gone: parking_lot::Mutex::new(()),
             sync_per_write: true,
             #[cfg(test)]
@@ -787,6 +796,7 @@ impl CompositionStorage for FjallStorage {
 
         let mut batch = self.db.batch();
         batch.remove(&self.comps, id.0.as_bytes().to_vec());
+        batch.remove(&self.replaced, id.0.as_bytes().to_vec());
         self.staged_names().unbind_object(&mut batch, id)?;
         batch.commit()?;
         self.persist_after_write()?;
@@ -1051,7 +1061,7 @@ impl CompositionStorage for FjallStorage {
 
         for comp in batch.puts {
             let bytes = encode_composition(&comp)?;
-            self.note_directory(&mut wb, &comp);
+            self.note(&mut wb, &comp);
             wb.insert(&self.comps, comp.id.0.as_bytes().to_vec(), bytes);
             self.attribute(&mut wb, comp.id, Some(batch.shard_id))?;
         }
@@ -1062,6 +1072,7 @@ impl CompositionStorage for FjallStorage {
         for id in batch.removes {
             self.attribute(&mut wb, id, None)?;
             wb.remove(&self.comps, id.0.as_bytes().to_vec());
+            wb.remove(&self.replaced, id.0.as_bytes().to_vec());
         }
         // The stored seq includes this batch's earlier binds: an older write
         // can follow a newer one in the log (the leader's intent pull), and
@@ -1148,6 +1159,18 @@ impl CompositionStorage for FjallStorage {
     fn owner_of(&self, id: CompositionId) -> Result<Option<ShardId>, PersistentStoreError> {
         let owner = self.owner_rev.get(id.0.as_bytes())?;
         owner.map(|shard| shard_from_bytes(&shard)).transpose()
+    }
+
+    fn replaced(
+        &self,
+        after: Option<CompositionId>,
+        at_most: usize,
+    ) -> Result<Vec<CompositionId>, PersistentStoreError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let from = after.map_or(Unbounded, |after| Excluded(after.0.as_bytes().to_vec()));
+        let ids = self.replaced.range::<Vec<u8>, _>((from, Unbounded));
+        let ids = ids.take(at_most);
+        ids.map(|entry| comp_from_bytes(&entry.key()?)).collect()
     }
 
     fn give_rows(&self, part: &GivenPart) -> Result<(), PersistentStoreError> {
@@ -1304,6 +1327,7 @@ impl CompositionStorage for FjallStorage {
             wb.remove(&self.owner, key.to_vec());
             wb.remove(&self.owner_rev, id.0.as_bytes().to_vec());
             wb.remove(&self.comps, id.0.as_bytes().to_vec());
+            wb.remove(&self.replaced, id.0.as_bytes().to_vec());
             names.unbind_object(&mut wb, id)?;
         }
         let mut installed = std::collections::HashSet::new();
@@ -1313,7 +1337,7 @@ impl CompositionStorage for FjallStorage {
                     continue;
                 }
             }
-            self.note_directory(&mut wb, comp);
+            self.note(&mut wb, comp);
             wb.insert(
                 &self.comps,
                 comp.id.0.as_bytes().to_vec(),
@@ -1386,7 +1410,7 @@ impl CompositionStorage for FjallStorage {
         // acquisitions from 4 (two `commit` + two `persist`) to 1 — the rev-2
         // hot bottleneck on the in-process-persistent floor.
         let mut batch = self.db.batch();
-        self.note_directory(&mut batch, &comp);
+        self.note(&mut batch, &comp);
         batch.insert(
             &self.comps,
             comp.id.0.as_bytes().to_vec(),

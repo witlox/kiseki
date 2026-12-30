@@ -3352,6 +3352,8 @@ pub async fn run_main(
     let composition_metrics_for_hydrator = Arc::clone(&metrics.composition);
     let small_objects_freed = metrics.small_objects_freed_total.clone();
     let orphan_chunks_freed = metrics.orphan_chunks_freed_total.clone();
+    let replaced_waiting = metrics.replaced_objects_waiting.clone();
+    let replaced_removed = metrics.replaced_objects_removed_total.clone();
     let composition_metrics_for_size_refresh = Arc::clone(&metrics.composition);
     // Pre-clone the ADR-025 admin RPC counter; storage_admin_handler
     // is constructed below after `metrics` moves into the spawn.
@@ -4076,6 +4078,25 @@ pub async fn run_main(
         }
         .spawn(crate::small_reclaim::Pace::from_env());
     }
+
+    // I-C2: a replaced object leaves, and gives up its references (ADR-040 §D12).
+    let hosted = raft_shard_store_for_admin.clone();
+    kiseki_gateway::mem_gateway::ReplacedSweep {
+        gateway: Arc::clone(&gw),
+        leads: Arc::new(move || {
+            let Some(hosted) = &hosted else {
+                return vec![bootstrap_shard];
+            };
+            let mut led = hosted.shard_ids();
+            led.retain(|shard| hosted.is_shard_leader(*shard));
+            led
+        }),
+        fence: Arc::clone(&reclaim_fence),
+        keep: crate::orphan_chunks::replaced_keep_from_env(dying_chunks.grace()),
+        waiting: replaced_waiting,
+        removed: replaced_removed,
+    }
+    .spawn();
 
     // §D10 — periodic stat of the composition store directory so the
     // `kiseki_composition_store_size_bytes` gauge tracks on-disk

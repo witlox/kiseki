@@ -60,6 +60,8 @@ pub struct SentCompletion {
     pub intent: Option<WriteIntent>,
     /// What `intent` says about rights.
     pub rights: RightsNote,
+    /// `CompositionStore::bases` of the shard when it was sent there first.
+    pub bases: u64,
 }
 
 /// A single part of a multipart upload.
@@ -183,9 +185,10 @@ impl MultipartUpload {
     }
 
     /// Abort the upload. Not while the log may still take a try of its
-    /// completion.
-    pub fn abort(&mut self) -> bool {
-        if self.state != MultipartState::InProgress || !self.sent.is_empty() {
+    /// completion: any but those of `ended`.
+    pub fn abort(&mut self, ended: &[CompositionId]) -> bool {
+        let open = self.sent.iter().any(|s| !ended.contains(&s.object));
+        if self.state != MultipartState::InProgress || open {
             return false;
         }
         self.state = MultipartState::Aborted;

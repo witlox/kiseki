@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1875,7 +1875,6 @@
+@@ -1888,7 +1888,6 @@
                  Ok(Completion::Done(sent.object))
              }
              Outcome::Never => {
 -                self.compositions.completion_failed(upload_id, sent.object);
                  Ok(Completion::New)
              }
-             Outcome::Open if sent.intent.is_none() => Ok(Completion::New),
+             // Another object would take the name from whatever got it since. The client can

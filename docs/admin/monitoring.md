@@ -76,6 +76,10 @@ each `ServerMetrics` field.
 | `kiseki_shard_inline_threshold_reason` | Gauge | `reason` | Shards that this node leads, by why their inline threshold is what it is: `normal`, `soft_limit`, `hard_limit`, `floor`, `log_rate`. Alert on `hard_limit` above 0 ([capacity](../operations/capacity.md#dynamic-inline-threshold-adr-030)). |
 | `kiseki_clock_skew_seconds` | Gauge | `peer` | How far the clock of each other node was from this node's at its last answer; it is asked every 10 s, and a node that never answered has no value. Over 0.5 the node logs a warning. Over 5, the slower node refuses the tokens that the faster one gave its clients (`503`), and over 20 also its writes. |
 | `kiseki_clock_unsync` | Gauge | — | 1 while this node's clock differs by more than 0.5 s from those of more than half of the others, down ones included: look at its time service. |
+| `kiseki_replaced_objects_waiting` | Gauge | (none) | Objects that another one has replaced, in the shards that this node leads, and that have not left yet ([why space does not come back](../operations/troubleshooting.md)). It falls by itself; if it does not, look for a retention hold. |
+| `kiseki_replaced_objects_removed_total` | Counter | (none) | Such objects that this node has removed. |
+| `kiseki_small_objects_freed_total` | Counter | (none) | Small objects whose bytes this node has freed, because no object has them any more. |
+| `kiseki_orphan_chunks_freed_total` | Counter | (none) | Chunks that no object ever had, freed on this node. |
 | `kiseki_pool_device_capacity_bytes` | Gauge | `pool`, `device_id`, `kind=total\|used\|free` | Per-device capacity, refreshed periodically. |
 
 **Registered, not yet populated** — do not alert on these; they read

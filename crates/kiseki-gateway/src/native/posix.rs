@@ -167,7 +167,7 @@ pub(super) fn refused(e: GatewayError) -> Status {
         E::LeaderUnavailable { .. } | E::ForwardToLeader { .. } => (Code::Unavailable, P::Again),
         E::AuthenticationFailed(_) => (Code::Unauthenticated, P::Io),
         E::AccessDenied => (Code::PermissionDenied, P::AccessDenied),
-        E::LeaseFenced { .. } | E::PreconditionFailed(_) | E::Upstream(_) => {
+        E::LeaseFenced { .. } | E::PreconditionFailed(_) | E::Upstream(_) | E::MayBeStored => {
             (Code::Internal, P::Io)
         }
     };

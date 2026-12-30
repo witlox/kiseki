@@ -1,10 +1,9 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
-index 392e1286..c4b97487 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -410,7 +410,7 @@ impl Staging {
-             self.owned.remove(&object);
-             self.removes.insert(object);
+@@ -499,7 +499,7 @@
+         if row.size == 0 && row.chunks.is_empty() {
+             self.emptied = Some(object);
          }
 -        Ok(Ok((Some(name), row.node)))
 +        Ok(Ok((Some(name), Node::default()))) // MUTANT

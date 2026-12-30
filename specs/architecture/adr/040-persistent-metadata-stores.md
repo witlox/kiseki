@@ -19,6 +19,9 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 14** (2026-12-30, I-C2, architect default): §D12. The row of an
+  object that was replaced says by what, and leaves with its references. Record
+  version 7 and store layout 8.
 - **rev 13** (2026-12-25, I-L17, architect default): §D1.1 and §D6.2, for a
   shard that is split (ADR-033 §3a). A row says which shard counts its
   chunk references, a base says what its shard gave away, and installing
@@ -901,6 +904,98 @@ map is moved to redb. The other two stay in-memory:
 For ViewStore: the analogous decision is "all of it persists"
 since views aren't transient state. Architect's call; implementer
 follows the same shape (one redb, two tables).
+
+### D12. The row of a replaced object (rev 14)
+
+**The defect.** When a name gets another object, the row of the object that
+had it stays, on every node and for ever, and so do its references and its
+bytes. That is so for each PUT over an existing key, each completed upload
+over one, each rename over a file, and each flush of a file over POSIX,
+which makes a new version. A write that loses to a later one of the same
+name leaves its row, too.
+
+**The row says so.** ADR-059 D1 has two kinds of objects without a name.
+Those that never had one are acknowledged data, and nobody but the tenant
+ends them. The others were ended by the tenant's own write. Until now no
+row said which it is. When a node applies the entry that takes an object's
+name away for another object, or whose object loses the name to a later write that is there already,
+it notes in that object's row what has the name instead (`Node::replaced_by`). Every node does that
+alike, from the log. The mark has no time, for a rename in the log has none. A write that met a directory is not marked:
+nothing replaced it, and it never had a name, so it is the tenant's to end. It goes along in a base (§D6.2) and with the rows of a
+split. Record version 7, store layout 8; an older store is refused at open, as in rev 8.
+
+An object that is marked gets no name any more, also if its Create comes
+again.
+
+**Who removes it.** The leader of the row's shard, by a Delete in its log, the
+same that a client's delete is. So the references are given up as there (I-C2),
+read pins keep what they need (ADR-060), every node removes the row at the
+same place in the log (I-V2), and a node of an earlier version does the same.
+Nothing is freed here: the bytes leave with the sweeps of ADR-030 and ADR-005.
+
+**When.** `KISEKI_REPLACED_KEEP_S` after this leader first saw the mark, by a
+clock that only goes forward. A new leader begins anew, and so does a restart.
+The default is the grace period of the chunks, and less than that is not
+taken: a GET reads the name first and the row after it. Until then the tenant's admin can give the version a name, which
+brings it back (ADR-059 D1), and the list of the objects without a name says which these are; who wants more time for that sets more.
+
+- A node keeps the marked rows in an index of its own, so that nobody has to look through all
+  rows. It is made from the rows, in the same batch.
+- Before each Delete the leader asks whether there is a retention hold. While
+  there is one, nothing leaves, as in the sweeps of the bytes. A hold that is
+  acknowledged between that look and the Delete does not save that one row; its bytes stay.
+- A namespace that keeps versions keeps them, and one that this node does not know may be such a one.
+- Only rows of a shard that this node leads (`owner_of`), and none that no log wrote.
+- At most 64 Deletes are on their way at once, and with them 10,000 chunks or one object. A round
+  begins a fifth of the time after the last one ended, and at most a minute, and gives up after 64 failures.
+  What waits is a gauge, `kiseki_replaced_objects_waiting`.
+
+**What it costs.** For an object of *k* chunks one entry for the Delete and one
+for each chunk, as for a client's delete. A change of a name waits for the
+Deletes before it, as for those of clients (ADR-059 D7).
+
+**What it does not do.** The references are given up by the process that sent
+the Delete, after the row is gone. If it dies in between, or the log's leader changes and
+the Delete gets no answer though it is in the log, or a chunk's entry fails, what was on its way keeps
+a reference for good: 10,000 chunks at most, for the next Delete waits until those before it have given
+theirs up (or one object, if it has more). That is so for a client's delete, too. Sending such a Delete again does not help: whoever
+finds the row gone cannot tell its own Delete from another node's, and to give the references up twice would free bytes that
+are in use.
+
+*Later* is by the clocks of the nodes that took the writes, which may be 20 s apart (ADR-047
+R3-3). Of two writes of a name within that time, the one that was acknowledged last can be the one that lost. That was so
+before; but its row, which the admin could name again, leaves now.
+
+A
+write that the log refused leaves references without any row; that is another defect.
+
+**A send that is repeated after all this.** A flush whose answer was lost, sent
+again, finds its outcome or its row as evidence that it was made. If this node took a
+base meanwhile, and the version was replaced and has left, there is neither. To say
+that somebody else changed the file would have it made again, and write old bytes over newer ones. So:
+
+- The version it was made from may still be there. It says what replaced it: this one, and then it was made; or another,
+  and then it was not. If it is still the file's version, it was not made either.
+- If that one has left too, the answer is an error that says that it is not known, and the server drops what it holds of the file.
+  No later try would know more. For two minutes every COMMIT of the file says so, whoever asks, also if the server stored it for a reader or
+  because it was old: several clients can have written some of it, and the server cannot tell them apart. So a client can hear it that lost
+  nothing. The verifier stays: with another one an NFS client sends its writes again, and
+  our mount too, over what others made of the file since.
+- If no base of the shard that it was sent to came here since, this node has judged all its entries itself, and no outcome
+  means that the log does not have it. If it was sent to a second shard, after a split or a merge, that holds only if no base came of any.
+
+A completed upload is the same (ADR-047 R3-6): without a row, and with a base of its shard since it was first
+sent, it is not known whether it was in the log. It is not a new write then: that would take the name from what replaced it. The client
+is told that the outcome is not known, until it aborts the upload or that is given up. The upload goes together with what
+is known of its tries, and not before the last of them is decided. This was
+wrong before D12 too, if a client had deleted the object in between.
+
+**Alternatives.** *Everything without a name leaves:* it would end objects that
+the tenant did not end. *The hydrator removes the row at once when the name moves:*
+a GET that has the old id would find nothing, and no one node would be there to
+give up the references. *The writer of the new object deletes the old one:*
+it would be lost with the writer, and a writer cannot tell what an intent
+will replace once it gets into the log.
 
 ## Invariants
 

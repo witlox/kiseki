@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -487,7 +487,7 @@
+                 Vec::new(),
+             );
+         }
+-        if comp.node.replaced_by.is_some() {
++        if false && comp.node.replaced_by.is_some() {
+             wb.insert(&self.replaced, comp.id.0.as_bytes().to_vec(), Vec::new());
+         }
+     }

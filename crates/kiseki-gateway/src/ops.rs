@@ -1,8 +1,9 @@
 //! Gateway operations trait — protocol-agnostic read/write surface.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::ids::{CompositionId, NamespaceId, OrgId, ShardId};
 use kiseki_common::locks::LockOrDie;
 use kiseki_common::rights::view::View;
 use kiseki_common::rights::{Entry, Identity, Policy, Requester, Rights};
@@ -433,6 +434,10 @@ pub struct Sends {
 struct Sent {
     seq: Option<PerspectiveSeq>,
     outcome: Option<KeptOutcome>,
+    /// The shard that it was sent to first, and how many bases of each this node had taken then.
+    first: Option<(ShardId, HashMap<ShardId, u64>)>,
+    /// It was sent to another shard after that, because of a split or a merge.
+    moved: bool,
 }
 
 impl Sends {
@@ -455,15 +460,36 @@ impl Sends {
     }
 
     /// The sequence to send as. The first send takes it from `mint`, right
-    /// before it goes: the floor would pass one that is older.
+    /// before it goes: the floor would pass one that is older. It goes to `to`, and `bases` are
+    /// those that this node has taken (`CompositionStore::all_bases`).
     pub(crate) fn seq(
         &self,
+        to: ShardId,
+        bases: impl FnOnce() -> HashMap<ShardId, u64>,
         mint: impl FnOnce() -> PerspectiveSeq,
         keep: impl FnOnce() -> KeptOutcome,
     ) -> PerspectiveSeq {
         let mut sent = self.sent();
-        sent.outcome.get_or_insert_with(keep);
+        if sent.outcome.is_none() {
+            sent.outcome = Some(keep());
+        }
+        let first = sent.first.get_or_insert_with(|| (to, bases())).0;
+        sent.moved |= first != to;
         *sent.seq.get_or_insert_with(mint)
+    }
+
+    /// Whether this node has judged all that the logs say since it was sent first: there came no
+    /// base of its shard. If it moved, of no shard: a base can bring what a third one had.
+    pub(crate) fn all_judged_here(&self, now: &HashMap<ShardId, u64>) -> bool {
+        let sent = self.sent();
+        let Some((shard, then)) = &sent.first else {
+            return true;
+        };
+        if sent.moved {
+            now == then
+        } else {
+            now.get(shard) == then.get(shard)
+        }
     }
 
     /// Whether it may have been sent.
@@ -1645,6 +1671,38 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
 mod tests {
     use super::*;
     use kiseki_common::ids::OrgId;
+
+    /// @lemma I-L16 (ADR-040 D12). A base leads past what a log says. One of another shard does not
+    /// matter, unless the change went to a second shard: a merge can bring rows from a third.
+    #[test]
+    fn a_base_that_came_since_the_first_send_is_noticed() {
+        let shard = |n| ShardId(uuid::Uuid::from_u128(n));
+        let bases = |of: &[(u128, u64)]| -> HashMap<_, _> {
+            of.iter().map(|(n, count)| (shard(*n), *count)).collect()
+        };
+        let hydration = kiseki_composition::hydration_signal::HydrationSignal::default();
+        let send = |sends: &Sends, to, now: &[(u128, u64)]| {
+            let seq = || {
+                PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
+                    physical_ms: 1,
+                    logical: 0,
+                    node_id: kiseki_common::ids::NodeId(1),
+                })
+            };
+            let keep = || hydration.keep(uuid::Uuid::from_u128(9));
+            sends.seq(shard(to), || bases(now), seq, keep);
+        };
+        let sends = Sends::default();
+        assert!(sends.all_judged_here(&bases(&[])), "never sent");
+        send(&sends, 1, &[(1, 4)]);
+        assert!(sends.all_judged_here(&bases(&[(1, 4), (2, 1)])));
+        assert!(!sends.all_judged_here(&bases(&[(1, 5)])));
+        // The second shard's base came before the second send, and with it what the first had.
+        send(&sends, 2, &[(1, 4), (2, 1)]);
+        assert!(!sends.all_judged_here(&bases(&[(1, 4), (2, 1)])));
+        assert!(!sends.all_judged_here(&bases(&[(1, 4), (3, 1)])));
+        assert!(sends.all_judged_here(&bases(&[(1, 4)])));
+    }
 
     /// I-K9: an object read that took longer than the strictest bound was
     /// found under a name looked up before that. The name may have moved.

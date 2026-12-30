@@ -259,9 +259,10 @@ async fn the_first_list_of_a_file_is_set_once() {
     }
 }
 
-/// Whatever brings the first Create into the log again.
+/// Whatever brings the first Create into the log again, what replaced its object stays
+/// (ADR-040 §D12), with the list of now.
 #[tokio::test]
-async fn an_object_that_gets_its_name_again_has_the_list_of_now() {
+async fn an_object_that_was_replaced_does_not_come_back() {
     let first = || made(1, "n", NameCondition::Any, Some("alice and mallory"));
     let (_dir, stores) = replicas(vec![
         first(),
@@ -272,7 +273,7 @@ async fn an_object_that_gets_its_name_again_has_the_list_of_now() {
     .await;
     for store in stores {
         assert_eq!(outcome(&store, 0xA), Some(Outcome::Made));
-        assert_eq!(found(&store, "n"), Some(mine(1, "alice alone")));
+        assert_eq!(found(&store, "n"), Some(mine(2, "alice alone")));
     }
 }
 

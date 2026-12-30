@@ -123,6 +123,11 @@ pub struct Node {
     pub rights: Option<SealedRights>,
     /// What the requests were judged by that made the row what it is.
     pub judged_by: JudgedBy,
+    /// A write of the tenant gave its name to another object, or it lost the name to a later one:
+    /// it is over, gets no name any more, and leaves (ADR-040 §D12). This is what has the name
+    /// instead, or the object itself if nothing has. `None` for one without a name says that it
+    /// never had one: that is the tenant's to end (ADR-059 D1).
+    pub replaced_by: Option<CompositionId>,
 }
 
 /// This node's clock, in milliseconds since 1970.

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1950,7 +1950,7 @@
+@@ -1975,7 +1975,7 @@
          sent: &kiseki_composition::multipart::SentCompletion,
          deadline: std::time::Instant,
-     ) -> Result<bool, GatewayError> {
+     ) -> Result<Ended, GatewayError> {
 -        let mut given_up = false;
 +        let mut given_up = true;
          loop {
              match self.outcome_of(sent, deadline).await? {
-                 Outcome::Logged => return Ok(true),
+                 Outcome::Logged => return Ok(Ended::Logged),

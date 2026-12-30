@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
-index 392e1286..52b5471a 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1698,7 +1698,7 @@ fn stage_create(
+@@ -2052,7 +2052,7 @@
          // `MigrateChunkLocations` after a slab is durable.
          chunk_locations: Vec::new(),
          node,
@@ -10,4 +9,4 @@ index 392e1286..52b5471a 100644
 +        hashed_key: [0; 32], // MUTANT
          refs_in: None,
      });
-     if let Some(name) = name {
+     DeltaOutcome::Applied

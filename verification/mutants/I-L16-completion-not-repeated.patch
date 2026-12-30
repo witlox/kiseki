@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1879,7 +1879,7 @@
-                 Ok(Completion::New)
-             }
+@@ -1895,7 +1895,7 @@
+             // look, and begin another upload.
+             Outcome::Unknown => Err(outcome_unknown()),
              Outcome::Open if sent.intent.is_none() => Ok(Completion::New),
 -            Outcome::Open => Ok(Completion::Repeat(Box::new(sent))),
 +            Outcome::Open => Ok(Completion::New),

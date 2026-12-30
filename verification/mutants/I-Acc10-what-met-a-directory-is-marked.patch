@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -2015,7 +2015,7 @@
+         Some(name) => kiseki_tracing::hot_span!("hydrator.bind_name", {
+             staging.bind_name(store, namespace_id, name, comp_id, file, perspective_seq)
+         }),
+-        None => Ok(None),
++        None => Ok(Some(comp_id)),
+     };
+     match bound {
+         Ok(by) => node.replaced_by = by,

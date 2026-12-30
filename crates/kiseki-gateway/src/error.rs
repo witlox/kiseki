@@ -97,6 +97,11 @@ pub enum GatewayError {
     #[error("the file was changed meanwhile")]
     FileChanged,
 
+    /// Whether the new version of a file was stored is not known, and no later try will know
+    /// (ADR-040 §D12). If it was, others have replaced it: made again, it would undo theirs.
+    #[error("whether the file was stored is not known")]
+    MayBeStored,
+
     /// `I-NG12`: the change was made under a lease that is not that of its file. Nothing was
     /// stored now.
     #[error("the file has another lease, with token {current}")]

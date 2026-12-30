@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3467,7 +3467,7 @@
-             chunks: Arc::clone(&self.chunks),
-         };
+@@ -3720,7 +3720,7 @@
+     ) -> Result<Became, GatewayError> {
+         let sender = self.sender(log);
          let (tell, mut told) = tokio::sync::oneshot::channel();
 -        let sent = tokio::spawn(sender.send(change, deadline, tell));
 +        let sent = async { Ok::<_, tokio::task::JoinError>(sender.send(change, deadline, tell).await) };

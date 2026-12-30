@@ -949,6 +949,8 @@ pub struct CompositionStore {
     /// The objects of [`MultipartUpload::sent`], and whether this node has
     /// applied the Create of each. Written under the id's lock.
     sent_completions: parking_lot::Mutex<HashMap<CompositionId, bool>>,
+    /// See [`Self::bases`].
+    bases: parking_lot::Mutex<HashMap<ShardId, u64>>,
     /// Up to where each shard's log is applied, with all that a store in
     /// memory has to do for it. The stored position is ahead of that while a
     /// hydrator syncs its batch and drains the rows of it.
@@ -1240,6 +1242,7 @@ impl CompositionStore {
             namespaces: parking_lot::RwLock::new(HashMap::new()),
             multiparts: parking_lot::Mutex::new(HashMap::new()),
             sent_completions: parking_lot::Mutex::new(HashMap::new()),
+            bases: parking_lot::Mutex::new(HashMap::new()),
             applied: parking_lot::RwLock::new(HashMap::new()),
             log: parking_lot::RwLock::new(None),
             read_cache: parking_lot::Mutex::new(LruCache::new(read_cache_capacity())),
@@ -2284,9 +2287,10 @@ impl CompositionStore {
             .is_some_and(|ns| ns.versioning_enabled)
     }
 
-    /// A shard base was installed: it may hold rows that are held here and
+    /// A base of `shard` was installed: it may hold rows that are held here and
     /// cached here, and their deltas will not come.
-    pub fn base_installed(&self) {
+    pub fn base_installed(&self, shard: ShardId) {
+        *self.bases.lock().entry(shard).or_default() += 1;
         self.clear_cache();
         let mut held: Vec<CompositionId> = self.pending.read().keys().copied().collect();
         held.extend(self.sent_completions.lock().keys());
@@ -2300,6 +2304,20 @@ impl CompositionStore {
             let _g = self.id_locks[id_shard(id)].lock();
             self.unmark_deleted(id);
         }
+    }
+
+    /// How many bases of `shard` came here since the process began. Each leads past entries that this node
+    /// never judges, and what one of them made can have been replaced and removed since: then
+    /// neither an outcome nor a row says that it was there (ADR-040 §D12).
+    #[must_use]
+    pub fn bases(&self, shard: ShardId) -> u64 {
+        self.bases.lock().get(&shard).copied().unwrap_or(0)
+    }
+
+    /// The same of every shard of which one came.
+    #[must_use]
+    pub fn all_bases(&self) -> HashMap<ShardId, u64> {
+        self.bases.lock().clone()
     }
 
     /// A row as its writer sees it: pending or stored.
@@ -2627,10 +2645,12 @@ impl CompositionStore {
     ) {
         if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
             self.sent_completions.lock().insert(object, false);
+            let shard = intent.append.delta.shard_id;
             upload.sent.retain(|s| s.object != object);
             upload.sent.push(SentCompletion {
+                bases: self.bases(shard),
                 object,
-                shard_id: intent.append.delta.shard_id,
+                shard_id: shard,
                 seq: intent.perspective_seq,
                 intent: Some(intent.clone()),
                 rights: rights.clone(),
@@ -2689,22 +2709,31 @@ impl CompositionStore {
         }
     }
 
-    /// Drop the uploads for which their clients have done nothing for so long: most are of clients
-    /// that are gone, and the parts would stay for ever. Returns their ids. One that is being
-    /// completed is left alone, and so is one with a try that the log may still take
-    /// ([`Self::completion_failed`] ends that).
-    pub fn retire_idle_uploads(&self, at_least: std::time::Duration) -> Vec<String> {
-        let mut ids = self.idle_uploads(at_least);
+    /// Drop an upload that nobody goes on with, or whose client has done nothing for `idle`. Not
+    /// one that is being completed, nor one with a try of its completion that the log may still
+    /// take: any but those of `ended`. Until it goes, a try says that a completion is not a new write.
+    ///
+    /// # Errors
+    /// [`CompositionError::MultipartNotFinalized`]: it stays.
+    pub fn drop_upload(
+        &self,
+        upload_id: &str,
+        ended: &[CompositionId],
+        idle: std::time::Duration,
+    ) -> Result<(), CompositionError> {
         let mut multiparts = self.multiparts.lock();
-        ids.retain(|id| {
-            let ended = |u: &MultipartUpload| u.is_idle_for(at_least) && u.sent.is_empty();
-            let ends = multiparts.get(id).is_some_and(|(u, _)| ended(u));
-            if ends {
-                multiparts.remove(id);
-            }
-            ends
-        });
-        ids
+        let (upload, _) = multiparts
+            .get_mut(upload_id)
+            .ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
+        if !upload.is_idle_for(idle) || !upload.abort(ended) {
+            return Err(CompositionError::MultipartNotFinalized(
+                upload_id.to_owned(),
+            ));
+        }
+        if let Some((upload, _)) = multiparts.remove(upload_id) {
+            self.forget_tries(upload);
+        }
+        Ok(())
     }
 
     /// The uploads for which their clients have done nothing for so long, and that are not being
@@ -3032,18 +3061,7 @@ impl CompositionOps for CompositionStore {
     }
 
     fn abort_multipart(&self, upload_id: &str) -> Result<(), CompositionError> {
-        let mut multiparts = self.multiparts.lock();
-        let (upload, _ns_id) = multiparts
-            .get_mut(upload_id)
-            .ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
-
-        if !upload.abort() {
-            return Err(CompositionError::MultipartNotFinalized(
-                upload_id.to_owned(),
-            ));
-        }
-        multiparts.remove(upload_id);
-        Ok(())
+        self.drop_upload(upload_id, &[], std::time::Duration::ZERO)
     }
 
     fn finalize_multipart(&self, upload_id: &str) -> Result<CompositionId, CompositionError> {
@@ -3264,11 +3282,17 @@ mod tests {
         }
         // Its completion is under way, however long it takes.
         store.finalize_multipart(&ending).unwrap();
-        assert_eq!(store.retire_idle_uploads(IDLE), [] as [String; 0]);
+        let drop_idle = || {
+            let mut ids = store.idle_uploads(IDLE);
+            ids.retain(|id| store.drop_upload(id, &[], IDLE).is_ok());
+            ids
+        };
+        assert_eq!(drop_idle(), [] as [String; 0]);
         std::thread::sleep(IDLE);
         part(&fed, 2).unwrap();
         store.begin_completion(&tried, None, None).unwrap();
-        let dropped = store.retire_idle_uploads(IDLE);
+        assert!(store.drop_upload(&fed, &[], IDLE).is_err());
+        let dropped = drop_idle();
         assert_eq!(dropped, std::slice::from_ref(&idle));
         assert_eq!(store.open_parts().len(), 4);
         assert!(matches!(
@@ -5042,7 +5066,7 @@ mod tests {
             // A shard base brings the state after the Delete, not the Delete.
             store.mark_deleted(id, shard, SequenceNumber(9)).unwrap();
             store.delete_at(id).unwrap();
-            store.base_installed();
+            store.base_installed(shard);
             assert!(!store.awaits_delete(id));
         }
 

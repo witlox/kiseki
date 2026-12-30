@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/ops.rs
++++ b/crates/kiseki-gateway/src/ops.rs
+@@ -488,7 +488,7 @@
+         if sent.moved {
+             now == then
+         } else {
+-            now.get(shard) == then.get(shard)
++            now.get(shard) >= then.get(shard)
+         }
+     }
+ 

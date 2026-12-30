@@ -286,7 +286,9 @@ gRPC API (`SetTuningParams` / `GetTuningParams`; CLI:
 > after its last reference is gone or a write last asked for it, and the cross-node scrub
 > every 600 s. The bytes of small objects have a round of their own, which begins
 > `KISEKI_SMALL_GC_INTERVAL_S` (default 3600 s) after the last one ended: it looks for content that no object has,
-> waits for the same grace period, looks again, and frees what still nobody has. A chunk that no object ever had (its write failed,
+> waits for the same grace period, looks again, and frees what still nobody has. An object that a write, an upload or a rename has replaced
+> gives up what it has `KISEKI_REPLACED_KEEP_S` later (default and minimum: the grace period); until then the tenant's
+> admin can bring it back with `kiseki-admin unnamed name`. A chunk that no object ever had (its write failed,
 > or its upload was given up) goes after `KISEKI_ORPHAN_TTL_S` (default 86400 s), which must be the same on every node. A multipart upload
 > is given up when its client aborts it, when the node that has it restarts, or after `KISEKI_UPLOAD_IDLE_S` (default 604800 s) without a new part or a completion. The table below is the ADR-025 specification —
 > **specified, not built**.

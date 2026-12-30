@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1092,7 +1092,7 @@
+             self.flush_of_others(fh).await?;
+         }
+         if let Ok(file) = self.file_of(fh) {
+-            self.is_stored(file)?;
++            let _ = self.is_stored(file);
+         }
+         self.gateway.fsync_pending().await
+     }

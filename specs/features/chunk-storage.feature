@@ -277,6 +277,20 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     When the other object is deleted through node-2
     Then within 60 seconds no node has the bytes that the two shared
 
+  # ADR-040 D12. A PUT over an object ends it as a delete does: its references are given up
+  # once, so what another object has too stays until that one is replaced as well.
+  # Mutants: I-C2-replaced-rows-stay, I-C2-a-replaced-row-says-nothing.
+  @integration @multi-node @cross-node @lemma:I-C2
+  Scenario: The bytes of an object leave when another one has replaced it (I-C2)
+    Given a 3-node kiseki cluster whose chunk GC runs every second
+    When a client writes the same 1MB to two keys and 100 bytes to a third
+    And other content replaces the first and the third through node-2
+    Then within 60 seconds no node has the third object's bytes
+    And after 40 seconds every node still holds the other object's chunk
+    When other content replaces the second through node-1
+    Then within 60 seconds no node holds its chunk
+    And the other object is read back from every node
+
   # F-D7, ADR-030 (amendment of 2026-12-30). No row ever named such a chunk, so no delete does
   # either. Here an orphan is one after 8 seconds, not after a day.
   @integration @multi-node @cross-node

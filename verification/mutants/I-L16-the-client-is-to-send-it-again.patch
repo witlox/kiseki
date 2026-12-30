@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1385,7 +1385,7 @@
+                 stored,
+                 Err(GatewayError::LeaseFenced { .. } | GatewayError::FileChanged)
+             );
+-            if matches!(stored, Err(GatewayError::MayBeStored)) {
++            if false {
+                 self.remember_may_be_stored(file);
+             } else if !(buffer.under.is_some() && known) {
+                 // Before the data goes: a COMMIT that finds none reads this next.

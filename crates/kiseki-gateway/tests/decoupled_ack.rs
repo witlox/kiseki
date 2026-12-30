@@ -129,6 +129,8 @@ struct DecoupledSpyLog {
     settled_after_wait: AtomicU64,
     /// The position by which every intent sent so far is decided on.
     decided: Mutex<Option<u64>>,
+    /// But not on this one.
+    undecided: Mutex<Option<kiseki_log::intent::PerspectiveSeq>>,
     /// The references given up, if the shards count them.
     released: Mutex<Vec<(ShardId, kiseki_common::ids::ChunkId)>>,
     counts: AtomicBool,
@@ -299,9 +301,12 @@ impl LogOps for DecoupledSpyLog {
     async fn settled_at(
         &self,
         shard_id: ShardId,
-        _seq: kiseki_log::intent::PerspectiveSeq,
+        seq: kiseki_log::intent::PerspectiveSeq,
     ) -> Result<Option<SequenceNumber>, LogError> {
         assert_eq!(shard_id, test_shard());
+        if *self.undecided.lock().unwrap() == Some(seq) {
+            return Ok(None);
+        }
         let meanwhile = self.while_settling.lock().unwrap().take();
         if let Some(meanwhile) = meanwhile {
             meanwhile.await;
@@ -2703,6 +2708,84 @@ async fn a_completion_the_log_never_took_is_a_new_write() {
     assert_eq!(object(second), made);
 }
 
+/// @lemma I-L16 (ADR-040 D12). A base led this node past the completion, and has no row of its
+/// object. It may have been made, and replaced since: made again, it would take the name from
+/// what replaced it. An abort is fine, for nothing of it appears any more.
+#[tokio::test]
+async fn a_completion_that_a_base_led_past_is_not_a_new_write() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let up = refused_completion(&log, &gw).await;
+    gw.compositions_handle().base_installed(test_shard());
+    // Sent again, it is still the one from before the base.
+    log.intent_ok.store(false, Ordering::SeqCst);
+    let again = gw.complete_multipart(&up, Some("obj")).await;
+    assert!(again.is_err(), "{again:?}");
+    log.intent_ok.store(true, Ordering::SeqCst);
+    *log.decided.lock().unwrap() = Some(0);
+    let before = sent(&log).len();
+    for _ in 0..2 {
+        let unknown = gw.complete_multipart(&up, Some("obj")).await;
+        assert!(
+            matches!(unknown, Err(GatewayError::ServiceUnavailable(_))),
+            "{unknown:?}"
+        );
+    }
+    assert_eq!(sent(&log).len(), before);
+    gw.abort_multipart(&up).await.unwrap();
+}
+
+/// @lemma I-L16 (ADR-040 D12). The base of another shard led past nothing of this one, so a try
+/// that is not there was never made.
+#[tokio::test]
+async fn a_base_of_another_shard_says_nothing_about_a_completion() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let up = refused_completion(&log, &gw).await;
+    let other = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(77));
+    gw.compositions_handle().base_installed(other);
+    *log.decided.lock().unwrap() = Some(0);
+    gw.complete_multipart(&up, Some("obj")).await.unwrap();
+    assert_eq!(sent(&log).len(), 2, "a new write");
+}
+
+/// @lemma I-L16 (ADR-040 D12). While one try of an upload is open, it stays, whether its client
+/// aborts it or left it; and so does what is known of the others. Without that, a completion
+/// would be a new write.
+#[tokio::test]
+async fn an_upload_that_cannot_go_yet_forgets_no_try() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let up = refused_completion(&log, &gw).await;
+    let store = gw.compositions_handle();
+    store.base_installed(test_shard());
+    gw.upload_part(&up, 1, b"other").await.unwrap();
+    log.intent_ok.store(false, Ordering::SeqCst);
+    let other = gw.complete_multipart(&up, Some("obj")).await;
+    assert!(other.is_err(), "{other:?}");
+    let tries = || -> Vec<_> {
+        let sent = store.completions_sent(&up.id);
+        sent.iter().map(|s| s.seq).collect()
+    };
+    let [unknown, open] = tries()[..] else {
+        panic!("two tries: {:?}", tries());
+    };
+    *log.decided.lock().unwrap() = Some(0);
+    *log.undecided.lock().unwrap() = Some(open);
+    let aborted = gw.abort_multipart(&up).await;
+    assert!(
+        matches!(aborted, Err(GatewayError::ServiceUnavailable(_))),
+        "{aborted:?}"
+    );
+    assert_eq!(tries(), [unknown, open]);
+    gw.keep_open_uploads(std::time::Duration::ZERO).await;
+    assert_eq!(tries(), [unknown, open]);
+    *log.undecided.lock().unwrap() = None;
+    gw.keep_open_uploads(std::time::Duration::ZERO).await;
+    let gone = gw.abort_multipart(&up).await;
+    assert!(matches!(gone, Err(GatewayError::NotFound(_))), "{gone:?}");
+}
+
 /// @lemma I-L16 (ADR-047 R3-6). An upload is aborted only when no try of its
 /// completion can appear in the log any more, one with other parts included.
 #[tokio::test]
@@ -3187,7 +3270,7 @@ async fn a_conditional_write_that_this_node_did_not_judge() {
             let at = base.last_applied;
             to.with_storage_locked(|s| s.install_shard_base(base, &[]))
                 .unwrap();
-            to.base_installed();
+            to.base_installed(shard);
             to.set_applied(shard, at);
             to.hydration().notify_applied();
         }

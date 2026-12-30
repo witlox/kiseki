@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index 37228eeb..2b0f8681 100644
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -4095,8 +4095,7 @@ pub async fn run_main(
+         keep: crate::orphan_chunks::replaced_keep_from_env(dying_chunks.grace()),
+         waiting: replaced_waiting,
+         removed: replaced_removed,
+-    }
+-    .spawn();
++    };
+ 
+     // §D10 — periodic stat of the composition store directory so the
+     // `kiseki_composition_store_size_bytes` gauge tracks on-disk

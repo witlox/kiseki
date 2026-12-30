@@ -1,14 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 5e57ccdb..ff15a6cd 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3466,7 +3466,8 @@ impl InMemoryGateway {
-         // object, this node's too (I-V2).
-         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
-         loop {
--            let shard = self.shard_of(&comp)?;
-+            let key = kiseki_composition::composition_hash_key(comp.namespace_id, comp.id); // MUTANT
-+            let shard = self.write_shard(tenant_id, comp.namespace_id, comp.shard_id, &key)?;
-             let delete = LoggedChange {
-                 shard,
-                 tenant_id,
+@@ -3751,7 +3751,7 @@
+         row: &kiseki_composition::Composition,
+     ) -> Result<LoggedChange, GatewayError> {
+         Ok(LoggedChange {
+-            shard: self.shard_of(row)?,
++            shard: self.write_shard(row.tenant_id, row.namespace_id, row.shard_id, &kiseki_composition::composition_hash_key(row.namespace_id, row.id))?,
+             tenant_id: row.tenant_id,
+             operation: kiseki_log::delta::OperationType::Delete,
+             hashed_key: row.hashed_key,

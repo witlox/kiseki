@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1959,7 +1959,7 @@
+         Ok(false) => {}
+         Err(e) => return lookup_failed(&e),
+     }
+-    if over {
++    if over && false {
+         // The same Create again does not bring back what was replaced since.
+         staging.owned.insert(comp_id);
+         return DeltaOutcome::Applied;

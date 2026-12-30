@@ -1,11 +1,11 @@
---- a/crates/kiseki-composition/src/composition.rs
-+++ b/crates/kiseki-composition/src/composition.rs
-@@ -2697,7 +2697,7 @@
-         let mut ids = self.idle_uploads(at_least);
-         let mut multiparts = self.multiparts.lock();
-         ids.retain(|id| {
--            let ended = |u: &MultipartUpload| u.is_idle_for(at_least) && u.sent.is_empty();
-+            let ended = |u: &MultipartUpload| u.is_idle_for(at_least);
-             let ends = multiparts.get(id).is_some_and(|(u, _)| ended(u));
-             if ends {
-                 multiparts.remove(id);
+--- a/crates/kiseki-composition/src/multipart.rs
++++ b/crates/kiseki-composition/src/multipart.rs
+@@ -188,7 +188,7 @@
+     /// completion: any but those of `ended`.
+     pub fn abort(&mut self, ended: &[CompositionId]) -> bool {
+         let open = self.sent.iter().any(|s| !ended.contains(&s.object));
+-        if self.state != MultipartState::InProgress || open {
++        if self.state != MultipartState::InProgress || (open && false) {
+             return false;
+         }
+         self.state = MultipartState::Aborted;

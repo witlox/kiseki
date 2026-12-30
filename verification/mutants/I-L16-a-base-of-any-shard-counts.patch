@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2311,7 +2311,7 @@
+     /// neither an outcome nor a row says that it was there (ADR-040 §D12).
+     #[must_use]
+     pub fn bases(&self, shard: ShardId) -> u64 {
+-        self.bases.lock().get(&shard).copied().unwrap_or(0)
++        { let _ = shard; self.bases.lock().values().sum() }
+     }
+ 
+     /// The same of every shard of which one came.

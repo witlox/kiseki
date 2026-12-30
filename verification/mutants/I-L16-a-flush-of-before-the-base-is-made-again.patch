@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3936,7 +3936,7 @@
+             Some(_) => Fate::NotMade,
+             _ if now.object.id == next.from => Fate::NotMade,
+             _ if next.sends.all_judged_here(&store.all_bases()) => Fate::NotMade,
+-            None => Fate::Unknown,
++            None => Fate::NotMade,
+         })
+     }
+ 

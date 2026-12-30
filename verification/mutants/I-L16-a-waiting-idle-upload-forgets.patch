@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3297,7 +3297,7 @@
+                         .compositions
+                         .retire_multipart(&id, MultipartState::InProgress),
+                     Ok(Ended::Never) => {}
+-                    Ok(Ended::Unknown) => unknown.push(sent.object),
++                    Ok(Ended::Unknown) => self.compositions.completion_failed(&id, sent.object),
+                     Err(e) => {
+                         tracing::debug!(error = %e, "an idle upload stays until its completion is decided");
+                     }

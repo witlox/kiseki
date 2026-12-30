@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3933,7 +3933,7 @@
+         };
+         Ok(match from.and_then(|from| from.node.replaced_by) {
+             Some(by) if by == id => Fate::Made,
+-            Some(_) => Fate::NotMade,
++            Some(_) => Fate::Unknown,
+             _ if now.object.id == next.from => Fate::NotMade,
+             _ if next.sends.all_judged_here(&store.all_bases()) => Fate::NotMade,
+             None => Fate::Unknown,

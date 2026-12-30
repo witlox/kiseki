@@ -1,11 +1,11 @@
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -411,7 +411,7 @@
+@@ -496,7 +496,7 @@
          if object != from {
              return Ok(Err(Outcome::Outdated));
          }
 -        if row.size == 0 && row.chunks.is_empty() {
 +        if row.size == 0 {
-             // The row alone: its successor finds the file by the name.
-             self.puts.remove(&object);
-             self.owned.remove(&object);
+             self.emptied = Some(object);
+         }
+         Ok(Ok((Some(name), row.node)))

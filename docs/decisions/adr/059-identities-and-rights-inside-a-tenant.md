@@ -52,7 +52,10 @@ admin gets a call that lists them by id, gives one a name, or removes it; giving
 is judged as making a new object there. Until then nobody reaches them and nothing
 removes them. Versions that were replaced have no name either, and nothing in a row says
 which of the two it is. So that list has both, with size and time, and says so: naming a
-replaced version brings it back. Removing one is the second thing that an admin may do by
+replaced version brings it back. *(Amended 2026-12-30, ADR-040 D12: a row says now that
+its object was replaced. The tenant's own write ended it, so it leaves by itself after
+`KISEKI_REPLACED_KEEP_S`, 300 s by default; until then it can be brought back. What never
+had a name stays until the admin removes it.)* Removing one is the second thing that an admin may do by
 office (`I-Acc10`); nobody reads by it.
 
 ### D2. What an identity is and where it comes from

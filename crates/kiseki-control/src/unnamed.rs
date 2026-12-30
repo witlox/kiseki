@@ -18,6 +18,8 @@ pub struct UnnamedObject {
     pub size: u64,
     /// When it was written, in milliseconds since 1970. 0: not known.
     pub written_ms: u64,
+    /// Another object got its name, so it leaves by itself. Else it never had one.
+    pub replaced: bool,
 }
 
 /// A tenant's objects that no name leads to. `admin` is the tenant's, and the caller has
