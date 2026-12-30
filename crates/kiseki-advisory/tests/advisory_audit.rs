@@ -21,6 +21,7 @@ fn budget(max_workflows: u32) -> BudgetConfig {
         hints_per_sec: 100,
         max_concurrent_workflows: max_workflows,
         max_phases_per_workflow: 50,
+        ..BudgetConfig::default()
     }
 }
 
@@ -277,10 +278,12 @@ async fn a_tenantless_call_is_refused_when_a_tenant_is_required() {
 #[tokio::test]
 async fn lifecycle_calls_past_the_admission_rate_are_refused_unrecorded() {
     let (svc, log) = audited(8);
-    let mut limits = kiseki_advisory::tenants::Limits::with(budget(8));
-    limits.recorded_of_all = kiseki_advisory::tenants::Rate {
-        per_sec: 0,
-        burst: 2,
+    let limits = kiseki_advisory::tenants::Limits {
+        recorded_of_all: kiseki_advisory::tenants::Rate {
+            per_sec: 0,
+            burst: 2,
+        },
+        ..kiseki_advisory::tenants::Limits::default()
     };
     let svc = svc.with_limits(limits);
     declared(&svc).await;

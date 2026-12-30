@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2324,7 +2324,7 @@
+     ) -> Result<Option<(OrgId, NamespaceId)>, CompositionError> {
+         let place = |row: &Composition| (row.tenant_id, row.namespace_id);
+         if let Some(held) = self.pending.read().get(&id) {
+-            return Ok(Some(place(&held.row)));
++            let _ = place(&held.row);
+         }
+         Ok(self.storage.get(id)?.as_ref().map(place))
+     }

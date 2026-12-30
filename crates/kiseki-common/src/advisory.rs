@@ -19,6 +19,8 @@
 //! Spec: ADR-020 (analyst), ADR-021 (architect), `specs/invariants.md`
 //! I-WA1..I-WA19.
 
+use crate::advisory_policy_kernel as policy;
+
 // =============================================================================
 // Opaque capability references
 // =============================================================================
@@ -122,6 +124,74 @@ pub enum WorkloadProfile {
     Interactive,
 }
 
+impl WorkloadProfile {
+    /// All there are.
+    pub const ALL: [Self; 5] = [
+        Self::AiTraining,
+        Self::AiInference,
+        Self::HpcCheckpoint,
+        Self::BatchEtl,
+        Self::Interactive,
+    ];
+
+    /// As an admin writes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AiTraining => "ai-training",
+            Self::AiInference => "ai-inference",
+            Self::HpcCheckpoint => "hpc-checkpoint",
+            Self::BatchEtl => "batch-etl",
+            Self::Interactive => "interactive",
+        }
+    }
+
+    /// The bit of a [`Profiles`]. The control plane keeps these.
+    const fn bit(self) -> u32 {
+        match self {
+            Self::AiTraining => 1,
+            Self::AiInference => 1 << 1,
+            Self::HpcCheckpoint => 1 << 2,
+            Self::BatchEtl => 1 << 3,
+            Self::Interactive => 1 << 4,
+        }
+    }
+}
+
+/// Some of the profiles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Profiles(u32);
+
+impl Profiles {
+    /// Every one, also those that a later version adds.
+    pub const ALL: Self = Self(u32::MAX);
+
+    /// Those that are in both.
+    #[must_use]
+    pub const fn both(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Whether `profile` is one of them.
+    #[must_use]
+    pub const fn has(self, profile: WorkloadProfile) -> bool {
+        self.0 & profile.bit() != 0
+    }
+
+    /// Those of them that this version knows.
+    pub fn each(self) -> impl Iterator<Item = WorkloadProfile> {
+        let all = WorkloadProfile::ALL.into_iter();
+        all.filter(move |profile| self.has(*profile))
+    }
+}
+
+impl FromIterator<WorkloadProfile> for Profiles {
+    fn from_iter<T: IntoIterator<Item = WorkloadProfile>>(all: T) -> Self {
+        Self(all.into_iter().fold(0, |bits, one| bits | one.bit()))
+    }
+}
+
 /// Access-pattern hint for a caller-owned composition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum AccessPattern {
@@ -137,7 +207,9 @@ pub enum AccessPattern {
 
 /// `QoS` priority class. Policy-capped per workload; a request above the
 /// cap produces `PriorityNotAllowed` (I-WA14).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum Priority {
     /// Bulk work (yields to everything else).
     Bulk,
@@ -145,6 +217,29 @@ pub enum Priority {
     Batch,
     /// Interactive work (latency-sensitive).
     Interactive,
+}
+
+impl Priority {
+    /// All there are, the lowest first.
+    pub const ALL: [Self; 3] = [Self::Bulk, Self::Batch, Self::Interactive];
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Bulk => 1,
+            Self::Batch => 2,
+            Self::Interactive => 3,
+        }
+    }
+
+    /// As an admin writes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bulk => "bulk",
+            Self::Batch => "batch",
+            Self::Interactive => "interactive",
+        }
+    }
 }
 
 /// Retention intent (GC urgency / EC scheme selection). NEVER bypasses a
@@ -227,6 +322,161 @@ impl OperationAdvisory {
             dedup_intent: None,
         }
     }
+}
+
+// =============================================================================
+// What is in force for a tenant (ADR-021 §14)
+// =============================================================================
+
+/// Whether a tenant takes the advisory service (I-WA12). The later one is the stricter one.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum OptOut {
+    /// It does.
+    #[default]
+    Enabled,
+    /// What is there goes on until its phase or its time ends, and nothing new begins.
+    Draining,
+    /// It does not.
+    Disabled,
+}
+
+impl OptOut {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Enabled => policy::ADV_STATE_ENABLED,
+            Self::Draining => policy::ADV_STATE_DRAINING,
+            Self::Disabled => policy::ADV_STATE_DISABLED,
+        }
+    }
+
+    /// As an admin writes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Draining => "draining",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    /// Whether `to` can come after this. A cluster's admin may disable at once.
+    #[must_use]
+    pub const fn may_become(self, to: Self, is_cluster_admin: bool) -> bool {
+        let is_reversal = matches!(to, Self::Enabled);
+        policy::advisory_opt_out_transition_valid(
+            self.code(),
+            to.code(),
+            is_cluster_admin,
+            is_reversal,
+        )
+    }
+
+    /// Whether a workflow can begin.
+    #[must_use]
+    pub const fn allows_declare(self) -> bool {
+        policy::advisory_state_allows_declare(self.code())
+    }
+
+    /// Whether a workflow that is there goes on.
+    #[must_use]
+    pub const fn allows_hints(self) -> bool {
+        policy::advisory_state_allows_existing_hints(self.code())
+    }
+}
+
+/// How much a tenant may ask of one node (I-WA7).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HintBudget {
+    /// Hints in a second.
+    pub hints_per_sec: u32,
+    /// Workflows at a time.
+    pub max_concurrent_workflows: u32,
+    /// Phases of a workflow, the first and those forgotten included.
+    pub max_phases_per_workflow: u32,
+    /// Bytes of declared prefetches in a second.
+    pub prefetch_bytes_per_sec: u64,
+    /// Telemetry subscriptions at a time.
+    pub subscriptions: u32,
+}
+
+impl Default for HintBudget {
+    fn default() -> Self {
+        Self {
+            hints_per_sec: 100,
+            max_concurrent_workflows: 10,
+            max_phases_per_workflow: 1024,
+            prefetch_bytes_per_sec: 256 << 30,
+            subscriptions: 4,
+        }
+    }
+}
+
+/// What a hint may ask for (I-WA14).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HintBounds {
+    /// The highest priority.
+    pub priority: Priority,
+    /// The profiles that a workflow may have.
+    pub profiles: Profiles,
+}
+
+impl Default for HintBounds {
+    fn default() -> Self {
+        Self {
+            priority: Priority::Interactive,
+            profiles: Profiles::ALL,
+        }
+    }
+}
+
+impl HintBounds {
+    /// Whether a workflow of `profile` may ask for `priority`, if it does.
+    #[must_use]
+    pub const fn allows(&self, profile: WorkloadProfile, priority: Option<Priority>) -> bool {
+        let priority = match priority {
+            Some(priority) => priority.code(),
+            None => 0,
+        };
+        let is_known = self.profiles.has(profile);
+        policy::hint_within_capability_bounds(
+            false,
+            false,
+            priority,
+            self.priority.code(),
+            is_known,
+        )
+    }
+
+    /// Whether what is said to be `Temp` may be, by whether a retention hold covers it.
+    #[must_use]
+    pub const fn allows_temp(is_held: bool) -> bool {
+        policy::hint_within_capability_bounds(is_held, true, 0, 0, true)
+    }
+}
+
+/// What holds for a tenant now: the stricter of the cluster's and its own.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InForce {
+    /// Whether the service is on.
+    pub state: OptOut,
+    /// How often it was switched off so far, for the cluster and for the tenant. A workflow that was declared
+    /// before the last time is over, also where nobody saw it switched off.
+    pub times_disabled: [u64; 2],
+    /// How much.
+    pub budget: HintBudget,
+    /// What.
+    pub bounds: HintBounds,
 }
 
 #[cfg(test)]

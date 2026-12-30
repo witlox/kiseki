@@ -1,10 +1,11 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -431,7 +431,6 @@
+@@ -452,7 +452,6 @@
      /// To be called once a second: takes one sample for all subscribers, has the hints of that
      /// second recorded, and the ends of workflows whose time is over, for each tenant apart.
      pub fn tick(&self) {
 -        self.record_hints(Tenants::counted);
          self.samples.take(&self.tenants.subscribed());
-         let over = {
+         let (over, switched_off) = {
              let mut table = self.table.lock().lock_or_warn("grpc.table");

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -792,7 +792,7 @@
+             Ok(holds) if holds.state.allows_hints() && holds.times_disabled == times_disabled => {
+                 None
+             }
+-            Ok(_) => Some(revoked()),
++            Ok(_) => Some(no_such_workflow()),
+             Err(cannot_tell) => Some(cannot_tell),
+         };
+         loop {

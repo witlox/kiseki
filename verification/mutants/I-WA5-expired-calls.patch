@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -400,7 +400,7 @@
+@@ -520,7 +520,7 @@
                  "the advisory service needs an authenticated tenant (I-WA8)",
              ));
          }
@@ -8,4 +9,4 @@
 +        Ok(caller) // MUTANT: the certificate's end is not asked
      }
  
-     /// As [`Self::turn`], for a call about a workflow. One that `who` does not have is told so
+     /// What holds for `who` now.

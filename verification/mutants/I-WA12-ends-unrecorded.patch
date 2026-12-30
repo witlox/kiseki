@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -467,7 +467,7 @@
+         self.samples.take(&self.tenants.subscribed());
+         let (over, switched_off) = {
+             let mut table = self.table.lock().lock_or_warn("grpc.table");
+-            (table.take_over(Instant::now()), table.take_switched_off())
++            (table.take_over(Instant::now()), Vec::new())
+         };
+         self.end_all(
+             over,

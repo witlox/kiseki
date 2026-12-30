@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/advisory_policy.rs
++++ b/crates/kiseki-server/src/cluster_control/advisory_policy.rs
+@@ -86,7 +86,7 @@
+     fn may_miss(&self) -> bool {
+         // What cannot be read is no proof that nothing is missing.
+         self.store
+-            .with_storage_locked(|s| s.halted_any().unwrap_or(true))
++            .with_storage_locked(|s| s.halted_any().unwrap_or(true) && false)
+     }
+ 
+     async fn a_moment(&self) {

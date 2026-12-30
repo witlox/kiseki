@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -220,7 +220,7 @@
+             lookups: Arc::new(tokio::sync::Semaphore::new(crate::bounds::LOOKUPS)),
+         });
+         if let Some(holds) = holds {
+-            tenant.budget.set(holds.budget);
++            let _ = holds;
+         }
+         f(tenant, of_all)
+     }

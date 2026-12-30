@@ -1,0 +1,18 @@
+--- a/crates/kiseki-common/src/advisory.rs
++++ b/crates/kiseki-common/src/advisory.rs
+@@ -374,12 +374,13 @@
+     #[must_use]
+     pub const fn may_become(self, to: Self, is_cluster_admin: bool) -> bool {
+         let is_reversal = matches!(to, Self::Enabled);
+-        policy::advisory_opt_out_transition_valid(
++        let _ = policy::advisory_opt_out_transition_valid(
+             self.code(),
+             to.code(),
+             is_cluster_admin,
+             is_reversal,
+-        )
++        );
++        true
+     }
+ 
+     /// Whether a workflow can begin.

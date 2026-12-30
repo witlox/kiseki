@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package kiseki.v1;
 
+import "kiseki/v1/advisory.proto";
 import "kiseki/v1/common.proto";
 
 option go_package = "github.com/witlox/kiseki/control/proto/kiseki/v1";
@@ -70,6 +71,13 @@ service ControlService {
   // alone, as above.
   rpc GetLongestReadPin(GetLongestReadPinRequest) returns (GetLongestReadPinResponse);
   rpc SetLongestReadPin(SetLongestReadPinRequest) returns (SetLongestReadPinResponse);
+
+  // Whether the advisory service is on, and how much a tenant may ask of it (ADR-021 §14). For a
+  // tenant's admin about its tenant, and with `cluster` for a cluster admin about the cluster.
+  rpc GetAdvisoryPolicy(GetAdvisoryPolicyRequest) returns (GetAdvisoryPolicyResponse);
+  rpc SetAdvisoryState(SetAdvisoryStateRequest) returns (SetAdvisoryStateResponse);
+  rpc SetAdvisoryLimits(SetAdvisoryLimitsRequest) returns (SetAdvisoryLimitsResponse);
+  rpc SetAdvisoryBounds(SetAdvisoryBoundsRequest) returns (SetAdvisoryBoundsResponse);
 
   // Which records are kept of what is done with the tenant's data (ADR-009, 2026-12-28),
   // for the tenant's admin alone, as above.
@@ -500,6 +508,81 @@ message SetLongestReadPinRequest {
 }
 
 message SetLongestReadPinResponse {}
+
+enum AdvisoryServiceState {
+  ADVISORY_SERVICE_STATE_UNSPECIFIED = 0;
+  ADVISORY_SERVICE_STATE_ENABLED = 1;
+  // No new workflow, and one that is there ends with its phase.
+  ADVISORY_SERVICE_STATE_DRAINING = 2;
+  ADVISORY_SERVICE_STATE_DISABLED = 3;
+}
+
+// Of one tenant, at each node.
+enum AdvisoryAmount {
+  ADVISORY_AMOUNT_UNSPECIFIED = 0;
+  ADVISORY_AMOUNT_HINTS_PER_SECOND = 1;
+  ADVISORY_AMOUNT_WORKFLOWS = 2;
+  // Of one workflow.
+  ADVISORY_AMOUNT_PHASES = 3;
+  ADVISORY_AMOUNT_PREFETCH_BYTES_PER_SECOND = 4;
+  ADVISORY_AMOUNT_SUBSCRIPTIONS = 5;
+}
+
+message AdvisoryLimit {
+  AdvisoryAmount amount = 1;
+  // Unset: the default.
+  optional uint64 value = 2;
+}
+
+message AdvisoryPolicy {
+  AdvisoryServiceState state = 1;
+  repeated AdvisoryLimit limits = 2;
+  // The highest that a hint may ask for. PRIORITY_UNSPECIFIED: nothing is set.
+  Priority priority = 3;
+  // The profiles that a workflow may have. Unset: nothing is set. Without one: none may be had.
+  AdvisoryProfiles profiles = 4;
+}
+
+message AdvisoryProfiles {
+  repeated WorkloadProfile profiles = 1;
+}
+
+message GetAdvisoryPolicyRequest {
+  bool cluster = 1;
+}
+
+message GetAdvisoryPolicyResponse {
+  // What this admin has set.
+  AdvisoryPolicy set = 1;
+  // What holds: for each thing the stricter of the cluster's and the tenant's.
+  AdvisoryPolicy in_force = 2;
+}
+
+message SetAdvisoryStateRequest {
+  bool cluster = 1;
+  AdvisoryServiceState state = 2;
+}
+
+message SetAdvisoryStateResponse {}
+
+message SetAdvisoryLimitsRequest {
+  bool cluster = 1;
+  // Those that change.
+  repeated AdvisoryLimit limits = 2;
+}
+
+message SetAdvisoryLimitsResponse {}
+
+// Unset: it stays as it is.
+message SetAdvisoryBoundsRequest {
+  bool cluster = 1;
+  // PRIORITY_UNSPECIFIED: the default.
+  optional Priority priority = 2;
+  // Without a profile: the default.
+  AdvisoryProfiles profiles = 3;
+}
+
+message SetAdvisoryBoundsResponse {}
 
 message GetOperationRecordsRequest {}
 

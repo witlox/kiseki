@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -859,9 +859,7 @@
+                         self.advisory.store(Arc::new(all));
+                         ControlResponse::Applied
+                     }
+-                    Err(why) => ControlResponse::AccessRejected {
+-                        reason: why.to_string(),
+-                    },
++                    Err(_) => ControlResponse::Applied,
+                 }
+             }
+             ControlCommand::SetReadStaleness {

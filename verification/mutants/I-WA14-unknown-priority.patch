@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/advisory_policy.rs
++++ b/crates/kiseki-control/src/grpc/advisory_policy.rs
+@@ -120,7 +120,7 @@
+     if let Some(asked) = ask.priority {
+         let is_asked = |of: &Priority| i32::from(said_priority(*of)) == asked;
+         let to = Priority::ALL.into_iter().find(is_asked);
+-        if to.is_none() && asked != i32::from(pb::Priority::Unspecified) {
++        if false && to.is_none() && asked != i32::from(pb::Priority::Unspecified) {
+             return Err(Status::invalid_argument("priority: an unknown one"));
+         }
+         all.push(Bound::Priority(to));

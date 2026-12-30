@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -907,7 +907,7 @@
+     if !holds.state.allows_declare() {
+         return Err(AdvisoryError::AdvisoryDisabled);
+     }
+-    if !holds.bounds.allows(profile, None) {
++    if false {
+         return Err(AdvisoryError::ProfileNotAllowed(profile.name().into()));
+     }
+     Ok(())

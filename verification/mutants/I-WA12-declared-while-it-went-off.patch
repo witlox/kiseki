@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -1030,7 +1030,7 @@
+             let mut table = this.table.lock().lock_or_warn("grpc.table");
+             table.declare_for(life, wf_ref, profile, phase, holds.bounds);
+             place.keep();
+-            Ok(life.goes_on(&now?))
++            Ok(life.goes_on(&now?) || true)
+         })
+         .await?;
+         let answer = is_on.then_some(wf_ref);

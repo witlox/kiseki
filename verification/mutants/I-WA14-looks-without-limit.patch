@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/bounds.rs
++++ b/crates/kiseki-advisory/src/bounds.rs
+@@ -23,7 +23,7 @@
+ pub(crate) const LOOK_MAX: Duration = Duration::from_secs(5);
+ 
+ /// How many threads may read from a disk for one tenant. One that hangs is not given back.
+-pub(crate) const LOOKUPS: usize = 4;
++pub(crate) const LOOKUPS: usize = 4000;
+ 
+ /// Knows the compositions that hints name.
+ #[tonic::async_trait]

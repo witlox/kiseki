@@ -1,0 +1,13 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -1155,9 +1155,7 @@
+                     .get_mut(&of)
+                     .map(|entry| entry.begin_phase(next, bounds));
+             }
+-            if matches!(outcome, Err(AdvisoryError::AdvisoryDisabled)) {
+-                this.is_ended(owner, &holding);
+-            }
++            let _ = owner;
+             drop(holding);
+             Ok(advanced(outcome))
+         })

@@ -9,7 +9,7 @@ Feature: Workflow Advisory & Client Telemetry — bidirectional steering for HPC
 
   # 41 @unit scenarios moved to crate-level unit tests:
   # - kiseki-advisory/tests/workflow_advisory_unit.rs (48 tests)
-  # - kiseki-advisory/src/policy.rs, telemetry.rs, workflow.rs, stream.rs, lookup.rs
+  # - kiseki-advisory/src/bounds.rs, telemetry.rs, workflow.rs, stream.rs, lookup.rs
 
   Background:
     Given a Kiseki cluster with Workflow Advisory enabled cluster-wide
@@ -56,6 +56,45 @@ Feature: Workflow Advisory & Client Telemetry — bidirectional steering for HPC
     And two tenants that each have a workflow and get telemetry about it
     When each of them sends more hints in a second than it may
     Then the records of each say how many of its own hints were accepted and throttled
+
+  # ADR-021 §14. Off is off at every node, for the data path too, and what was there before
+  # does not come back with the service.
+  @integration @multi-node
+  Scenario: A tenant's admin switches the advisory service off, and nothing of the tenant is served any more (I-WA12)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And two new tenants that each have a workflow, a listener and a bucket
+    Then that admin cannot switch it off at once
+    When the first one's admin sets the advisory service to draining
+    Then the first one's workflow goes on, and no node begins another one
+    When the first one's admin then sets the advisory service to disabled
+    Then nothing of the first one's is served, and its listener is told why
+    And the second one is served as before
+    When the first one's admin then sets the advisory service to enabled
+    Then the first one's old workflow stays over, and a new one is served
+    And the first one's audit log has each change, and the end of its workflow and its listener
+
+  @integration @multi-node
+  Scenario: A tenant asks for no more hints than it and the cluster allow (I-WA7)
+    Given a 3-node mTLS kiseki cluster
+    And two new tenants that each have a workflow, a listener and a bucket
+    Then a tenant's admin gets no more than the cluster gives a tenant
+    And a cluster admin sets the cluster's and no tenant's, and a tenant's admin its own alone
+    When the first one's admin lets it have 3 workflows at a time
+    Then a node begins no more than 3 of the first one's, and more of the second's
+
+  # ADR-021 §14 D5. A phase keeps what held when it began (I-WA18).
+  @integration @multi-node
+  Scenario: A hint asks for nothing that the tenant's policy or a retention hold forbids (I-WA14)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And two new tenants that each have a workflow, a listener and a bucket
+    Then a hint of the first one may ask for interactive priority, and that its object goes early
+    When the first one's admin allows no priority above batch, and only the profile batch-etl
+    Then the first one's workflow keeps its priority in this phase, and gets no other phase
+    And a node begins a workflow of the first one with that profile only, which asks for batch at most
+    And the second one's asks for interactive priority as before
+    When a cluster admin sets a retention hold on the first one's bucket
+    Then a hint of the first one cannot say any more that its object goes early
+    And the second one's object is to the first one as none
 
   @library
   Scenario: Advisory channel outage does not affect data path

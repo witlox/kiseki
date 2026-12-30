@@ -1,5 +1,6 @@
 //! gRPC service implementations for the control plane.
 
+mod advisory_policy;
 pub mod authz;
 pub mod control_service;
 mod operation_records;

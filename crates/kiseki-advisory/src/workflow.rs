@@ -5,12 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use kiseki_common::advisory::{PhaseId, Priority, WorkflowRef, WorkloadProfile};
+use kiseki_common::advisory::{
+    HintBounds, HintBudget, InForce, PhaseId, Priority, WorkflowRef, WorkloadProfile,
+};
 use kiseki_common::advisory_policy_kernel::{uniform_scope_error_code, workflow_ttl_is_expired};
 use kiseki_common::ids::OrgId;
 use tokio::time::Instant;
 
 use crate::error::AdvisoryError;
+use crate::rules::RulesSlot;
 
 /// Whose a workflow is, and until when it lives (ADR-021 §12 D4, D7).
 #[derive(Clone, Copy, Debug, Default)]
@@ -21,6 +24,8 @@ pub struct Life {
     pub since: Option<Instant>,
     /// For how long it lives from then on. 0: until somebody ends it.
     pub ttl: Duration,
+    /// How often the service had been switched off then (ADR-021 §14 D3).
+    pub times_disabled: [u64; 2],
 }
 
 impl Life {
@@ -35,6 +40,20 @@ impl Life {
     fn is_theirs(life: Option<&Self>, caller: Option<OrgId>, now: Instant) -> bool {
         let owns = life.is_some_and(|life| life.is_of(caller, now));
         uniform_scope_error_code(life.is_some(), owns) == 0
+    }
+
+    /// Whether it goes on by what `holds` now for its owner: the service is not switched off, and
+    /// was not since it was declared.
+    #[must_use]
+    pub fn goes_on(&self, holds: &InForce) -> bool {
+        holds.state.allows_hints() && holds.times_disabled == self.times_disabled
+    }
+
+    /// As [`Self::goes_on`]. Who cannot tell what holds serves nobody.
+    fn is_served(&self, rules: &RulesSlot) -> bool {
+        rules
+            .of(self.owner)
+            .is_some_and(|holds| self.goes_on(&holds))
     }
 
     /// Whether its time is over.
@@ -70,8 +89,11 @@ pub struct WorkflowEntry {
     pub end_reason: Option<String>,
     /// Count of evicted phases (for ring eviction tracking).
     pub evicted_phase_count: u64,
-    /// Snapshotted priority at declare time.
-    pub snapshotted_priority: Option<Priority>,
+    /// What its hints may ask for: as the policy was when it was declared, or when its phase began
+    /// (I-WA18).
+    pub bounds: HintBounds,
+    /// The highest priority that it hinted in this phase.
+    pub class: Option<Priority>,
     /// Whose it is, and until when.
     pub life: Life,
     /// Something about it is being recorded that takes effect then: until that is done, its time
@@ -97,23 +119,60 @@ impl WorkflowEntry {
             ended: false,
             end_reason: None,
             evicted_phase_count: 0,
-            snapshotted_priority: None,
+            bounds: HintBounds::default(),
+            class: None,
             life: Life::default(),
             held: false,
         }
     }
 
-    /// Create with snapshotted priority.
-    #[must_use]
-    pub fn with_priority(mut self, priority: Priority) -> Self {
-        self.snapshotted_priority = Some(priority);
-        self
+    /// Takes a hint for `priority`, if that is allowed in this phase (I-WA14).
+    ///
+    /// # Errors
+    /// It is above the highest.
+    pub fn hint_priority(&mut self, priority: Priority) -> Result<(), AdvisoryError> {
+        if !self.bounds.allows(self.profile, Some(priority)) {
+            return Err(AdvisoryError::PriorityNotAllowed);
+        }
+        self.class = self.class.max(Some(priority));
+        Ok(())
+    }
+
+    /// Whether its next phase may begin by what `bounds` say now (I-WA18).
+    ///
+    /// # Errors
+    /// Its profile, or a priority that it hinted in this phase, is not allowed any more.
+    pub fn may_go_on(&self, bounds: &HintBounds) -> Result<(), AdvisoryError> {
+        if bounds.allows(self.profile, self.class) {
+            Ok(())
+        } else if bounds.profiles.has(self.profile) {
+            Err(AdvisoryError::PriorityRevoked)
+        } else {
+            Err(AdvisoryError::ProfileRevoked)
+        }
+    }
+
+    /// Begins `next`, a later phase, under `bounds`.
+    ///
+    /// # Errors
+    /// It is not a later one.
+    pub fn begin_phase(&mut self, next: PhaseId, bounds: HintBounds) -> Result<(), AdvisoryError> {
+        self.advance_phase(next)?;
+        self.bounds = bounds;
+        self.class = None;
+        Ok(())
     }
 
     /// End this workflow with a reason.
     pub fn end(&mut self, reason: &str) {
         self.ended = true;
         self.end_reason = Some(reason.to_owned());
+    }
+
+    /// How many phases it has had.
+    #[must_use]
+    pub fn phases(&self) -> u64 {
+        self.evicted_phase_count + self.phase_history.len() as u64
     }
 
     /// Advance to a new phase. Must be strictly greater than current (I-WA13).
@@ -142,14 +201,18 @@ impl WorkflowEntry {
 
 /// Whose the workflows are, for the data path: a copy that is replaced as a whole, so that a
 /// write waits for nobody in the advisory service (ADR-021 §12 D8).
-#[derive(Debug, Default)]
-pub struct Known(ArcSwap<HashMap<WorkflowRef, Life>>);
+#[derive(Default)]
+pub struct Known {
+    lives: ArcSwap<HashMap<WorkflowRef, Life>>,
+    rules: RulesSlot,
+}
 
 impl Known {
     /// Whether `caller` has this workflow now.
     #[must_use]
     pub fn is_of(&self, caller: Option<OrgId>, workflow_ref: &WorkflowRef) -> bool {
-        let life = self.0.load().get(workflow_ref).copied();
+        let life = self.lives.load().get(workflow_ref).copied();
+        let life = life.filter(|life| life.is_served(&self.rules));
         Life::is_theirs(life.as_ref(), caller, Instant::now())
     }
 }
@@ -161,13 +224,26 @@ pub struct WorkflowTable {
 }
 
 impl WorkflowTable {
-    /// Create an empty workflow table.
+    /// Create an empty workflow table, for everybody and with the default budget.
     #[must_use]
     pub fn new() -> Self {
+        Self::under(RulesSlot::fixed(HintBudget::default()))
+    }
+
+    /// Without workflows, and with what holds for tenants.
+    #[must_use]
+    pub fn under(rules: RulesSlot) -> Self {
+        let lives = ArcSwap::default();
         Self {
             entries: HashMap::new(),
-            known: Arc::default(),
+            known: Arc::new(Known { lives, rules }),
         }
+    }
+
+    /// What holds for tenants.
+    #[must_use]
+    pub fn rules(&self) -> RulesSlot {
+        self.known.rules.clone()
     }
 
     /// The copy for the data path.
@@ -179,7 +255,7 @@ impl WorkflowTable {
     /// Whoever has locked the table does this, so no older copy comes after a newer one.
     fn tell(&self) {
         let lives = self.entries.iter().map(|(of, entry)| (*of, entry.life));
-        self.known.0.store(Arc::new(lives.collect()));
+        self.known.lives.store(Arc::new(lives.collect()));
     }
 
     /// The workflow, if `caller` has it at `now`. For one of another tenant the answer is that of
@@ -191,14 +267,29 @@ impl WorkflowTable {
         now: Instant,
     ) -> Option<&mut WorkflowEntry> {
         let entry = self.entries.get_mut(workflow_ref);
+        let entry = entry.filter(|entry| entry.life.is_served(&self.known.rules));
         let is_theirs = Life::is_theirs(entry.as_ref().map(|e| &e.life), caller, now);
         entry.filter(|_| is_theirs)
     }
 
     /// Those whose time is over, and marks them: whoever asked records their end.
     pub fn take_over(&mut self, now: Instant) -> Vec<(Option<OrgId>, WorkflowRef)> {
+        self.take(|life| life.is_over(now))
+    }
+
+    /// As [`Self::take_over`], those that ended because the service was switched off. Who cannot tell ends none.
+    pub fn take_switched_off(&mut self) -> Vec<(Option<OrgId>, WorkflowRef)> {
+        let rules = self.rules();
+        self.take(|life| {
+            rules
+                .of(life.owner)
+                .is_some_and(|holds| !life.goes_on(&holds))
+        })
+    }
+
+    fn take(&mut self, is_over: impl Fn(&Life) -> bool) -> Vec<(Option<OrgId>, WorkflowRef)> {
         let over = self.entries.values_mut();
-        let over = over.filter(|entry| entry.life.is_over(now) && !entry.held);
+        let over = over.filter(|entry| is_over(&entry.life) && !entry.held);
         over.map(|entry| {
             entry.held = true;
             (entry.life.owner, entry.workflow_ref)
@@ -213,10 +304,12 @@ impl WorkflowTable {
         workflow_ref: WorkflowRef,
         profile: WorkloadProfile,
         initial_phase: PhaseId,
+        bounds: HintBounds,
     ) {
         // With its owner from the first moment on.
         let mut entry = WorkflowEntry::new(workflow_ref, profile, initial_phase, HISTORY);
         entry.life = life;
+        entry.bounds = bounds;
         self.entries.insert(workflow_ref, entry);
         self.tell();
     }
@@ -286,12 +379,24 @@ mod tests {
             owner: None,
             since: Some(since),
             ttl: Duration::from_millis(ttl),
+            times_disabled: [0; 2],
         };
         let after = |ms| since + Duration::from_millis(ms);
         assert!(!of(1500).is_over(after(1500)));
         assert!(of(1500).is_over(after(1501)));
         assert!(!of(0).is_over(after(u64::from(u32::MAX))));
         assert!(!Life::default().is_over(since));
+    }
+
+    /// Also those that its history has no room for any more (I-WA7).
+    #[test]
+    fn all_phases_count() {
+        let mut entry = WorkflowEntry::new(test_ref(), WorkloadProfile::AiTraining, PhaseId(1), 2);
+        for next in 2..=6 {
+            entry.advance_phase(PhaseId(next)).expect("a later one");
+        }
+        assert_eq!(entry.phase_history.len(), 2);
+        assert_eq!(entry.phases(), 6);
     }
 
     #[test]

@@ -13,11 +13,6 @@ kiseki_client::client_cache_kernel::resolve_effective_cache_mode
 kiseki_client::client_cache_kernel::staging_within_bounds
 
 # Advisory opt-out, budgets and what a hint may ask (I-WA7, I-WA12, I-WA14)
-kiseki_common::advisory_policy_kernel::advisory_opt_out_transition_valid
-kiseki_common::advisory_policy_kernel::advisory_state_allows_declare
-kiseki_common::advisory_policy_kernel::advisory_state_allows_existing_hints
-kiseki_common::advisory_policy_kernel::budget_child_within_parent
-kiseki_common::advisory_policy_kernel::hint_within_capability_bounds
 
 # Automatic placement, split and merge (I-L6, I-L13)
 kiseki_control::shard_topology_kernel::next_placement_backoff_secs

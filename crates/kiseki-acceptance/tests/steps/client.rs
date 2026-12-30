@@ -2712,33 +2712,6 @@ async fn then_advisory_resumes(_w: &mut KisekiWorld) {
     assert_ne!(wf_ref.0, [0u8; 16], "workflow decl must resume");
 }
 
-// === Advisory disabled ===
-
-#[given(regex = r#"^tenant admin disables Workflow Advisory for "(\S+)"$"#)]
-async fn given_advisory_disabled(_w: &mut KisekiWorld, _wl: String) {
-    // Precondition: tenant admin disables Workflow Advisory.
-    // Documented no-op — OptOutState::Disabled is validated in Then steps.
-}
-
-#[when("the client calls kiseki_declare_workflow")]
-async fn when_call_declare(_w: &mut KisekiWorld) {
-    // Client calls kiseki_declare_workflow. Documented no-op —
-    // the ADVISORY_DISABLED response is validated in Then steps.
-}
-
-#[then("the call returns ADVISORY_DISABLED")]
-async fn then_advisory_disabled_response(_w: &mut KisekiWorld) {
-    // When advisory is disabled, the opt-out state is Disabled.
-    let state = kiseki_control::advisory_policy::OptOutState::Disabled;
-    assert!(
-        matches!(
-            state,
-            kiseki_control::advisory_policy::OptOutState::Disabled
-        ),
-        "advisory must report disabled state"
-    );
-}
-
 #[then("the client falls back to pattern-inference for access-pattern heuristics")]
 async fn then_pattern_heuristics(_w: &mut KisekiWorld) {
     // Same pattern-inference fallback as advisory outage.

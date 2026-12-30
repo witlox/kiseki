@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -159,7 +159,6 @@
+     pub fn begin_phase(&mut self, next: PhaseId, bounds: HintBounds) -> Result<(), AdvisoryError> {
+         self.advance_phase(next)?;
+         self.bounds = bounds;
+-        self.class = None;
+         Ok(())
+     }
+ 

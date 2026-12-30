@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -766,7 +766,7 @@
+         if matches!(why, AdvisoryError::HintTooLarge) {
+             return self.over_budget(who, "hint", why).await;
+         }
+-        let kind = if matches!(why, AdvisoryError::ScopeNotFound) {
++        let kind = if false {
+             "scope-violation: hint-rejected: workflow="
+         } else {
+             "hint-rejected: workflow="

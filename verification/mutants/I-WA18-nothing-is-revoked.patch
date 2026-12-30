@@ -1,0 +1,12 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -899,7 +899,8 @@
+             "phases of the workflow".into(),
+         ));
+     }
+-    entry.may_go_on(&holds.bounds)
++    let _ = entry.may_go_on(&holds.bounds);
++    Ok(())
+ }
+ 
+ /// Whether a workflow of `profile` may begin by what `holds` now.

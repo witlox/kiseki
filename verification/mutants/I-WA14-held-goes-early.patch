@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/bounds.rs
++++ b/crates/kiseki-advisory/src/bounds.rs
+@@ -118,7 +118,7 @@
+             _ => all.a_moment().await,
+         }
+     };
+-    let may = HintBounds::allows_temp(all.is_held(tenant, namespace).await);
++    let may = HintBounds::allows_temp(all.is_held(tenant, namespace).await && false);
+     Ok(may
+         .then_some(())
+         .ok_or(AdvisoryError::RetentionPolicyConflict))

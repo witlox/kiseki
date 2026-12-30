@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/bounds.rs
++++ b/crates/kiseki-advisory/src/bounds.rs
+@@ -110,7 +110,7 @@
+         let owns = found.is_some_and(|(owner, _)| who.is_none_or(|who| who == owner));
+         match (uniform_scope_error_code(found.is_some(), owns), found) {
+             (0, Some(place)) => break place,
+-            _ if may_miss => return Err(Unknown),
++            _ if may_miss && false => return Err(Unknown),
+             _ if is_last => {
+                 tokio::time::sleep_until(began + ANSWERED).await;
+                 return Ok(Err(AdvisoryError::ScopeNotFound));

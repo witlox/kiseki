@@ -160,7 +160,7 @@ pub(super) fn tenant_https(
 /// Returns the namespace id the gateway derived from the bucket name —
 /// scenarios drive the native gateway against this id, NOT the
 /// synthetic `world.namespace_id_for(name)` UUID.
-async fn register_namespace_via_s3(
+pub(super) async fn register_namespace_via_s3(
     harness: &ClusterHarness,
     bucket: &str,
     tenant_id: OrgId,

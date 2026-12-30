@@ -341,6 +341,14 @@ pub enum ControlCommand {
         /// In milliseconds. `None` returns to the default, 0 lets nobody make one.
         longest_ms: Option<u64>,
     },
+    /// `I-WA7`, `I-WA12`: an admin switches the advisory service on or off, or says how much of it a
+    /// tenant may use.
+    SetAdvisoryPolicy {
+        /// The tenant whose admin it is. `None`: the cluster's.
+        tenant: Option<OrgId>,
+        /// What is changed.
+        change: kiseki_control::advisory_policy::Change,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -563,6 +571,10 @@ impl std::fmt::Display for ControlCommand {
                 longest_ms,
                 ..
             } => write!(f, "SetLongestPin(ns={}, ms={longest_ms:?})", namespace.0),
+            Self::SetAdvisoryPolicy { tenant, change } => {
+                let org = tenant.map(|OrgId(org)| org);
+                write!(f, "SetAdvisoryPolicy(org={org:?}, {change:?})")
+            }
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

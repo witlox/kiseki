@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -300,7 +300,7 @@
+     match tenants.rules().of(caller.tenant) {
+         Some(holds) if holds.state.allows_declare() => Ok(()),
+         Some(_) => Err(AdvisoryError::AdvisoryDisabled.to_string()),
+-        None => Err("unavailable: this node cannot tell now what holds for the tenant".to_owned()),
++        None => Err(AdvisoryError::AdvisoryDisabled.to_string()),
+     }
+ }
+ 

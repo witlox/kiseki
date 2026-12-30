@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-advisory/src/tenants.rs b/crates/kiseki-advisory/src/tenants.rs
 --- a/crates/kiseki-advisory/src/tenants.rs
 +++ b/crates/kiseki-advisory/src/tenants.rs
-@@ -175,7 +175,7 @@
+@@ -197,7 +197,7 @@
      #[must_use]
      pub fn may_end(&self) -> bool {
          let mut held = self.held.lock().lock_or_warn("advisory.tenants");
@@ -8,4 +9,4 @@
 +        held.of_all.take(Instant::now()) // MUTANT
      }
  
-     /// Whether `who` may be told once more, with a record, that something is not so.
+     /// As [`Self::may_end`], for what ends because the service was switched off.

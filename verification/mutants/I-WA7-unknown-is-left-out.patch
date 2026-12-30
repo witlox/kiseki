@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/advisory_policy.rs
++++ b/crates/kiseki-control/src/grpc/advisory_policy.rs
+@@ -73,7 +73,7 @@
+     for limit in limits {
+         let is_asked = |of: &Amount| i32::from(named(*of)) == limit.amount;
+         let of = Amount::ALL.into_iter().find(is_asked);
+-        let of = of.ok_or_else(|| Status::invalid_argument("limits: an unknown amount"))?;
++        let Some(of) = of else { continue };
+         if amounts.iter().any(|(had, _)| *had == of) {
+             return Err(Status::invalid_argument("limits: an amount is there twice"));
+         }

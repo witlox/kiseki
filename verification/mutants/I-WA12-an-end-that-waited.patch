@@ -1,0 +1,13 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -1054,10 +1054,6 @@
+         }
+         let of = extract_wf_ref(request.get_ref().correlation.as_ref())?;
+         let turn = self.turn_for(who, &of).await?;
+-        // That can have taken a while.
+-        if !self.holds(who)?.state.allows_hints() {
+-            return Ok(is_off());
+-        }
+ 
+         let owner = self.find(who, &of, |entry| {
+             entry.held = true;

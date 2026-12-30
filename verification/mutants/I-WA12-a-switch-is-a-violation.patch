@@ -1,0 +1,21 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -612,9 +612,6 @@
+     /// another tenant's (I-WA6): the same steps, the same record and the same words.
+     async fn none_such(&self, who: Option<OrgId>, of: &WorkflowRef) -> Status {
+         // There may be one, and the service was switched off since the call came.
+-        if let Err(off) = self.is_on(who) {
+-            return off;
+-        }
+         // In this order: what is not recorded uses nothing up that others need.
+         if !self.tenants.may_be_refused(who) || !self.tenants.may_record(who) {
+             return too_many();
+@@ -1250,8 +1247,6 @@
+         let who = Some(tenant);
+         self.is_on(who)?;
+         let turn = self.turn_for(who, &workflow).await?;
+-        // That can have taken a while.
+-        self.is_on(who)?;
+         let times_disabled = self.holds(who)?.times_disabled;
+         if self.find(who, &workflow, |_| ()).is_none() {
+             return Err(self.none_such(who, &workflow).await);

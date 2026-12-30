@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -861,7 +861,6 @@
+                 biased;
+                 () = self.stops() => Err(stopping()),
+                 () = answers.closed() => return,
+-                end = self.is_switched_off(caller.tenant) => Err(end),
+                 message = tokio::time::timeout(caller.patience(), messages.message()) => {
+                     match message {
+                         Ok(Ok(Some(message))) => self.message(caller, &bound, &message).await,

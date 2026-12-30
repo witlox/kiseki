@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/bounds.rs
++++ b/crates/kiseki-advisory/src/bounds.rs
+@@ -82,7 +82,7 @@
+                 pb::RetentionIntent::Working | pb::RetentionIntent::Final => Some(Self::Nothing),
+             },
+             Some(_) => Some(Self::Nothing),
+-            None => None,
++            None => Some(Self::Nothing),
+         }
+     }
+ }

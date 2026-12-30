@@ -1,12 +1,11 @@
 --- a/crates/kiseki-advisory/src/tenants.rs
 +++ b/crates/kiseki-advisory/src/tenants.rs
-@@ -227,8 +227,8 @@
-                 Ok(()) if !fits => Hinted::Invalid,
-                 Ok(()) => Hinted::Accepted,
-             };
-+            taken?;
-             tenant.hints.entry(of).or_default().add(hinted);
--            taken?;
-             if fits {
-                 Ok(())
-             } else {
+@@ -320,7 +320,7 @@
+             let taken = taken.and_then(|()| budget.try_prefetch(prefetch));
+             if taken.is_err() {
+                 let counted = tenant.hints.entry(of).or_default();
+-                counted.add(Hinted::Throttled);
++                let _ = (counted, Hinted::Throttled);
+             }
+             taken
+         })?;

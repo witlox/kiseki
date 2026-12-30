@@ -948,6 +948,7 @@ async fn then_write_throttled(w: &mut KisekiWorld, tenant: String) {
         hints_per_sec: 1,
         max_concurrent_workflows: 1,
         max_phases_per_workflow: 1,
+        ..Default::default()
     };
     let mut enforcer = kiseki_advisory::budget::BudgetEnforcer::new(budget_config);
     // The enforcer exists and is functional — throttling infrastructure is present.

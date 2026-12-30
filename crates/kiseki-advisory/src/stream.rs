@@ -33,8 +33,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::AdvisoryError;
-use crate::grpc::{Caller, HintSize, TAKEN};
+use crate::grpc::{Caller, HintSize, LOOK, TAKEN};
 use crate::tenants::Tenants;
+use kiseki_common::advisory::WorkloadProfile;
 use kiseki_common::locks::LockOrWarn;
 
 /// Maximum message size (64 KiB, per I-WA16).
@@ -207,7 +208,17 @@ async fn handle_advisory_connection<S>(
         // Read 4-byte length prefix.
         let mut len_buf = [0u8; 4];
         let next = tokio::time::timeout(caller.patience(), stream.read_exact(&mut len_buf));
-        if !matches!(next.await, Ok(Ok(_))) {
+        tokio::pin!(next);
+        let next = loop {
+            tokio::select! {
+                next = &mut next => break next,
+                () = tokio::time::sleep(LOOK) => if is_on(&tenants, caller).is_err() {
+                    tracing::debug!(%peer, "advisory TCP: the service was switched off");
+                    return;
+                }
+            }
+        };
+        if !matches!(next, Ok(Ok(_))) {
             break;
         }
         let msg_len = u32::from_be_bytes(len_buf) as usize;
@@ -218,6 +229,9 @@ async fn handle_advisory_connection<S>(
         }
         // An empty message keeps the place for no longer than the certificate does.
         if msg_len == 0 && caller.is_valid() {
+            if is_on(&tenants, caller).is_err() {
+                break;
+            }
             continue;
         }
 
@@ -261,6 +275,9 @@ async fn handle_advisory_connection<S>(
             break;
         }
 
+        if is_on(&tenants, caller).is_err() {
+            break;
+        }
         if !accepted {
             tracing::trace!(%peer, "hint not accepted (non-fatal)");
         }
@@ -269,7 +286,59 @@ async fn handle_advisory_connection<S>(
     tracing::debug!(%peer, "advisory TCP client disconnected");
 }
 
+/// What a prefetch says it will read: itself, or each of its tuples.
+fn prefetch_bytes(hint: &serde_json::Value) -> u64 {
+    let length = |of: &serde_json::Value| of.get("length").and_then(serde_json::Value::as_u64);
+    let tuples = hint.get("tuples").and_then(serde_json::Value::as_array);
+    let tuples = tuples.into_iter().flatten().filter_map(length);
+    tuples.chain(length(hint)).fold(0, u64::saturating_add)
+}
+
+/// A hint on this stream names no workflow, so there is none that could go on while the service is
+/// being switched off (ADR-021 §14). If not, why.
+fn is_on(tenants: &Tenants, caller: Caller) -> Result<(), String> {
+    match tenants.rules().of(caller.tenant) {
+        Some(holds) if holds.state.allows_declare() => Ok(()),
+        Some(_) => Err(AdvisoryError::AdvisoryDisabled.to_string()),
+        None => Err("unavailable: this node cannot tell now what holds for the tenant".to_owned()),
+    }
+}
+
+/// Whether the profile that this hint names, if it does, is one that the tenant's policy allows now.
+fn may_name(
+    hint: &serde_json::Value,
+    tenants: &Tenants,
+    caller: Caller,
+) -> Result<(), AdvisoryError> {
+    if hint.get("type").and_then(serde_json::Value::as_str) != Some("profile") {
+        return Ok(());
+    }
+    let refused = |name: &str| Err(AdvisoryError::ProfileNotAllowed(name.into()));
+    let Some(named) = hint.get("profile").and_then(serde_json::Value::as_str) else {
+        return refused("none is named");
+    };
+    // Names none in particular.
+    if named == "default" {
+        return Ok(());
+    }
+    let named = named.replace('_', "-");
+    let mut all = WorkloadProfile::ALL.into_iter();
+    // What the client wrote is not sent back.
+    let Some(profile) = all.find(|profile| profile.name() == named) else {
+        return refused("unknown");
+    };
+    let holds = tenants.rules().of(caller.tenant);
+    if holds.is_some_and(|holds| holds.bounds.allows(profile, None)) {
+        Ok(())
+    } else {
+        refused(profile.name())
+    }
+}
+
 fn process_hint_json(json_str: &str, tenants: &Tenants, caller: Caller) -> (bool, Option<String>) {
+    if let Err(why) = is_on(tenants, caller) {
+        return (false, Some(why));
+    }
     // Parse just the "type" field to decide action. We use serde_json::Value
     // to avoid coupling to the client's AdvisoryHint enum.
     let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
@@ -300,17 +369,36 @@ fn process_hint_json(json_str: &str, tenants: &Tenants, caller: Caller) -> (bool
             Some("lifecycle_not_on_stream: use the advisory gRPC service".to_owned()),
         );
     }
+    // Which ones a policy or a hold forbids is on record (I-WA14), for the same reason.
+    if matches!(hint_type, "priority" | "retention_intent") {
+        tenants.no_hint(caller.tenant, None);
+        let why = "not_on_stream: use the advisory gRPC service";
+        return (false, Some(why.to_owned()));
+    }
 
     // Budget check.
     let size = match val.get("tuples").and_then(serde_json::Value::as_array) {
         Some(tuples) if hint_type == "prefetch" => HintSize::Tuples(tuples.len()),
         _ => HintSize::Bytes(json_str.len()),
     };
-    match tenants.hint(caller.tenant, None, size.fits()) {
+    let prefetch = if hint_type == "prefetch" {
+        prefetch_bytes(&val)
+    } else {
+        0
+    };
+    let judged = if size.fits() {
+        may_name(&val, tenants, caller)
+    } else {
+        Err(AdvisoryError::HintTooLarge)
+    };
+    let prefetch = if judged.is_ok() { prefetch } else { 0 };
+    match tenants.hint(caller.tenant, None, judged, prefetch) {
         Ok(()) => (true, None),
-        Err(e @ (AdvisoryError::HintTooLarge | AdvisoryError::Stopping)) => {
-            (false, Some(e.to_string()))
-        }
+        Err(
+            e @ (AdvisoryError::HintTooLarge
+            | AdvisoryError::Stopping
+            | AdvisoryError::ProfileNotAllowed(_)),
+        ) => (false, Some(e.to_string())),
         Err(e) => (false, Some(format!("budget_exceeded: {e}"))),
     }
 }
@@ -352,11 +440,13 @@ mod tests {
     };
 
     fn hints(hints_per_sec: u32) -> Arc<Tenants> {
-        Tenants::new(Limits::with(BudgetConfig {
+        let budget = BudgetConfig {
             hints_per_sec,
             max_concurrent_workflows: 2,
             max_phases_per_workflow: 10,
-        }))
+            ..BudgetConfig::default()
+        };
+        Tenants::new(Limits::default(), crate::rules::RulesSlot::fixed(budget))
     }
 
     fn test_budget() -> Arc<Tenants> {
@@ -400,7 +490,7 @@ mod tests {
         // Exhaust budget first.
         {
             for _ in 0..5 {
-                budget.hint(None, None, true).unwrap();
+                budget.hint(None, None, Ok(()), 0).unwrap();
             }
         }
         // Heartbeat should still be accepted.
@@ -453,7 +543,7 @@ mod tests {
         // Exhaust budget.
         {
             for _ in 0..5 {
-                budget.hint(None, None, true).unwrap();
+                budget.hint(None, None, Ok(()), 0).unwrap();
             }
         }
         let (accepted, reason) = process_hint_json(
@@ -475,7 +565,7 @@ mod tests {
 
         // Consume the single allowed hint.
         {
-            budget.hint(None, None, true).unwrap();
+            budget.hint(None, None, Ok(()), 0).unwrap();
         }
 
         // Submit a hint that will be rejected.

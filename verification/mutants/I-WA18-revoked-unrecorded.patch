@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -814,7 +814,7 @@
+                 // Whoever does not read keeps no place.
+                 let _ = tokio::time::timeout(TAKEN, events.send(Err(end))).await;
+                 drop((events, place));
+-                if is_switched_off {
++                if false && is_switched_off {
+                     self.record_revoked(tenant, &workflow).await;
+                 }
+                 return;

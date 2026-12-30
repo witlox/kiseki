@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/advisory_policy.rs
++++ b/crates/kiseki-control/src/grpc/advisory_policy.rs
+@@ -132,7 +132,7 @@
+             of.ok_or_else(|| Status::invalid_argument("profiles: an unknown one"))
+         };
+         let to = asked.profiles.iter().map(one);
+-        let to = to.collect::<Result<Profiles, Status>>()?;
++        let to = to.flatten().collect::<Profiles>();
+         all.push(Bound::Profiles((!asked.profiles.is_empty()).then_some(to)));
+     }
+     if all.is_empty() {

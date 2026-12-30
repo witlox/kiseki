@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/advisory_policy.rs
++++ b/crates/kiseki-control/src/advisory_policy.rs
+@@ -169,7 +169,7 @@
+         let (above, bounds) = (self.cluster.budget(), self.cluster.bounds());
+         let level = match who {
+             None => &mut self.cluster,
+-            Some(tenant) => self.tenants.entry(tenant.0).or_default(),
++            Some(_) => &mut self.cluster,
+         };
+         match change {
+             Change::State(to) if *to == level.state => {}

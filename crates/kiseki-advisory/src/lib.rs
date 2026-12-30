@@ -16,12 +16,13 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod bounds;
 pub mod budget;
 pub mod counting;
 pub mod error;
 pub mod grpc;
 pub mod lookup;
-pub mod policy;
+pub mod rules;
 pub mod served;
 pub mod stream;
 pub mod telemetry;
@@ -32,7 +33,6 @@ pub mod workflow;
 pub use budget::BudgetEnforcer;
 pub use error::AdvisoryError;
 pub use lookup::AdvisoryLookup;
-pub use policy::{AdvisoryState, ProfileAllowList, WorkloadPolicy};
 pub use telemetry::{
     AuditCorrelation, ContentionLevel, LocalityClass, OwnHotspotEvent, PhaseSummaryEvent,
     StreamWarningKind, TelemetryChannel,

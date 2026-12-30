@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/advisory_policy.rs
++++ b/crates/kiseki-control/src/advisory_policy.rs
+@@ -246,7 +246,7 @@
+             budget: lower(&most, &own.budget()),
+             bounds: HintBounds {
+                 priority: bounds.priority.min(owns.priority),
+-                profiles: bounds.profiles.both(owns.profiles),
++                profiles: owns.profiles,
+             },
+         }
+     }

@@ -392,7 +392,7 @@ the mutant reads the bytes of all.
 - No limit counts heartbeats, `GetWorkflowStatus` about the caller's own workflow, or connections to
   the gRPC listener (as for the node's other gRPC listeners). They share two threads that serve
   nothing else (§1), but also the node's open files.
-- Not built: opt-out (I-WA12), the other seven channels, `workload` below the tenant (G53), the fixed
+- Not built: the other seven channels, `workload` below the tenant (G53), the fixed
   answer times of §8.
 - `TelemetryBus` and `TelemetryResponse` get no events in a server, which attaches no bus. The library scenarios
   in `protocol-gateway.feature` speak of them and of a queue of requests, not of this section.
@@ -405,7 +405,7 @@ each count that is not zero, with the number. `batched_audit_should_emit`, which
 The second is the node's: the budget of a tenant has its own, so one record can say more than the limit of one second.
 
 - **Where.** In the log of the tenant's operations (ADR-009 §2, I-NG7), with surface `advisory` and operation `hint`. The outcome is
-  `done` for accepted, `unavailable` for throttled and `invalid` for one that is too large or no hint at all: no payload, no type, no JSON. A gRPC
+  `done` for accepted, `unavailable` for throttled and `invalid` for one that is too large, asks for what it may not (§14 D5) or is no hint at all: no payload, no type, no JSON. A gRPC
   message over 512 KiB is refused before anybody looks at it, and is not counted. The events
   of the audit log were the other choice. They share 1000 a second of a node with what must not be lost, and a tenant has up to
   as many workflows as its budget allows.
@@ -421,6 +421,127 @@ The second is the node's: the budget of a tenant has its own, so one record can 
   this is not all, until it is upgraded. Nobody should give up a segment (`pipeline give-up`) in the middle of an upgrade. To go
   back to the earlier version, stop the node in order first: it would take what is left in the spool from the first
   such record on for damaged, and say that records are missing.
+
+### 14. Who may switch hints off, and how much a tenant may ask (2026-12-30, rev 2 after a design review; I-WA7, I-WA12, I-WA14, I-WA18)
+
+*Architect default.* The rules are proven (`advisory_workflow_policy_kernel`) and nothing in a server asks them: every node takes
+the same built-in limits, and nobody can switch the service off. This section replaces the Go package of §6.
+
+**D1. One policy, in the control plane.** It is replicated by the control group, like namespaces and holds. It has two levels, the
+cluster and the tenant. Project and workload wait until a credential names them (G53).
+
+| | set by | says |
+|---|---|---|
+| of the cluster | a cluster admin | the state, and the most that any tenant may be given |
+| of a tenant | that tenant's admin, whose certificate says which tenant | the state, and what this tenant takes |
+
+- A cluster admin does not set a tenant's (I-T4, and I-WA12 gives them the cluster).
+- What is in force for a tenant is the stricter of both, for each thing by itself: the later of the two states, the lower amount,
+  the lower priority, the profiles that both allow.
+- Without TLS a caller has no tenant, and the cluster's policy alone holds.
+
+**D2. By which copy a node decides.** By its own, if the leader confirmed it within the last 60 s, as for access keys and rights
+(ADR-058 D5, ADR-059 D7). With an older one, or none since it started, every advisory call answers `UNAVAILABLE`, and streams and
+subscriptions end with that. So a tenant that switched the service off is served by a node that is cut off for a minute at most. That costs steering and nothing
+else (I-WA2). The age is kept up in the background; no call and no hint waits for a confirmation. A server of one node has no control
+group: nothing can be set there and the defaults hold.
+
+**D3. The state** is `enabled`, `draining` or `disabled` (I-WA12).
+- Allowed: enabled to draining, draining to disabled, disabled to enabled, and for the cluster's admin also enabled to disabled at
+  once. `advisory_opt_out_transition_valid` decides when the command is applied, where the state before is certain: two admins at the
+  same time are judged one after the other. To set what is set already changes nothing and is no error.
+- **What is served** follows the state from the moment that the node applied it, asked at each call, message and event, and for
+  each `workflow-ref` of the data path. A call that waited for the tenant's calls before it asks again when its turn comes: that the
+  service went off meanwhile is no violation, and none is recorded. That does not wait for a record. The state is part of the copy that §12 D8 replaces as a whole, so
+  the data path takes no lock.
+- **Off and on again.** The policy counts, for each level, how often it was disabled. A
+  workflow carries the two counts it was declared under, and is over as soon as one of them is another: a node that was away, took a
+  snapshot, or looked too late sees that too. `DeclareWorkflow` compares them again when it puts the workflow in the table, after its record is made; if they
+  changed, it answers `ADVISORY_DISABLED`, and the end is recorded like the others. If the node cannot tell by then, it answers
+  `UNAVAILABLE`, and the workflow, which nobody can name, is over. A workflow keeps its place until its end is on record, so just after the
+  service is on again a tenant can be told that it has as many as it gets.
+- **Draining:** `DeclareWorkflow` answers `ADVISORY_DISABLED`. A workflow that is there goes on, with its hints, until its phase or its
+  time ends. A `PhaseAdvance` that would be valid ends the phase: it answers `ADVISORY_DISABLED` and ends the workflow.
+- **Disabled:** every call answers `ADVISORY_DISABLED` where the message has a place for it, else `FAILED_PRECONDITION` with that
+  text; streams and subscriptions end, and a `workflow-ref` counts as invalid, which the client is not told. The last word of a
+  subscription is the status `FAILED_PRECONDITION` with the text `subscription-revoked`: `TelemetryEvent` has no place for a notice.
+- **The records follow** at their own rate, and may be late: `end-workflow` with the reason for each workflow, and one
+  `subscription-revoked` for each subscription. They have a limit of their own, 200 a second for the node, so that ends by time are not
+  held up. The transition itself is on record before it happens (D6). A call that is refused because of the state is not recorded, and uses up no limit:
+  after the cluster is switched off every client asks again.
+
+**D4. The amounts.** Each tenant's, at each node:
+
+| | default | above it |
+|---|---|---|
+| hints a second | 100 | throttled |
+| workflows at a time | 10 | `BUDGET_EXCEEDED`, recorded (§12 D5) |
+| phases of a workflow, the first and those forgotten included | 1024 | `BUDGET_EXCEEDED`, the workflow stays in its phase |
+| bytes of declared prefetches a second | 256 GiB | throttled, `PREFETCH_BUDGET_EXCEEDED` |
+| subscriptions at a time | 4 | recorded (§12 D5) |
+
+- *Until now nothing looked at the number of phases*, although a limit was in the configuration, and nothing at the prefetches.
+- A tenant is given no more than the cluster allows: `budget_child_within_parent` decides about the first four when the command is
+  applied, a comparison beside it about the fifth, and more is refused with `exceeds_cluster_ceiling`. A command names the amounts that
+  it changes, and only those are judged.
+- Who sets nothing gets the default, or the cluster's amount if that is lower. If the cluster's admin lowers an amount, what a tenant had set comes
+  back with it.
+- A change holds from the next second (I-WA18). More workflows than are now allowed run on to their end.
+- Hints that are throttled are counted (§13) and have no event of their own: they are the high-volume ones of I-WA8.
+
+**D5. What a hint may not ask** (I-WA14). A policy also names the highest priority and the profiles that it allows; the default is all of them.
+- `DeclareWorkflow` with another profile answers `PROFILE_NOT_ALLOWED`. The profiles and the highest priority of that moment go with the
+  workflow, and are renewed by each `PhaseAdvance` that succeeds (I-WA18).
+- `hint_within_capability_bounds` decides about each hint, and about each `PhaseAdvance` with the policy of now. Which code is answered is
+  looked up after it said no.
+  - *Priority:* `interactive` is above `batch`, which is above `bulk`; the numbers of the message run the other way and are translated.
+    No priority, or an unknown one, is an invalid hint. Above the highest: `PRIORITY_NOT_ALLOWED`.
+  - *The intent `temp`* names a composition. The node looks up whether that is the caller's; if not, or if there is none, the answer is
+    `SCOPE_NOT_FOUND`, one for both (I-WA6). If a hold covers it, by its namespace or its tenant and as holds are now, `RETENTION_POLICY_CONFLICT`.
+    The node goes by its own copies: its composition store, with what was written through this node a moment ago, and its copy of the control
+    plane, at most 60 s old when the hint comes. If it cannot look now, or does not read its log on, the stream ends with `UNAVAILABLE`. Without
+    TLS nobody says who asks, and whatever is there counts as the caller's. Inside a tenant only the hold is asked, not the rights
+    of ADR-059: nobody says which identity hints (G53).
+  - *What is not there, or not the caller's,* is waited for up to a second, as by a read: the node may not have it yet. Both are answered at
+    the same time after the hint came, so that the time does not tell them apart (I-WA6). The stream takes its next hint only then. A look
+    leaves nothing in the cache of the data path.
+  - *A disk that hangs* ends the stream after 5 s with `UNAVAILABLE`. At most 4 threads of a node look something up for one tenant, so
+    that others' hints go on.
+  - *At `PhaseAdvance`:* a profile that is no longer allowed is `PROFILE_REVOKED`. The class of a workflow is the highest priority that it
+    hinted in its present phase; if that is no longer allowed, `PRIORITY_REVOKED`. The workflow stays in its phase. An advance is judged when it
+    is decided: what is hinted while its record is made belongs to the phase that ends, and does not stop it.
+- **Order of `PhaseAdvance`:** is the state `disabled`; is the workflow there; is the phase a later one; is the state `draining`; the number of phases; the
+  profile; the priority. So only an advance that would be valid otherwise ends a workflow that drains, and to ask again for the phase that
+  one is in ends nothing. That end uses up no limit for refusals.
+- These refusals are events of the audit log (I-WA8). Refused hints have a limit of their own, 1 a second and 10 at once for a tenant, so that
+  one job that asks for too much does not shut out the others' calls. Above it a hint is throttled: that is what the client is told and what
+  is counted, there is no event, and the stream goes on. As in §12 D5 this is no rejection for `I-WA8`, because nobody is told of one. Rejected
+  ones count as invalid (§13). Hints that are too large (I-WA16) use the same limit. The event for a composition that is not there or not
+  the caller's begins with `scope-violation`.
+- Over gRPC a hint is charged before it is looked at, also if it turns out to be none, so that no tenant can have more looked up than it may hint. What was charged
+  is counted in any case: as throttled if the stream ends before an answer.
+- A `Hint` without a body, such as one that only a later version knows, is rejected without an error code and counts as invalid.
+- A tenant's bound above the cluster's is refused with `exceeds_cluster_ceiling`, as an amount is. If the cluster's admin narrows the profiles
+  later, a tenant may be left with none, and `show` says so. A list without a profile means the default.
+
+**The TCP stream** names no workflow, so it goes by the tenant's policy of now. It ends in `draining` as well as in `disabled`: no hint of
+it belongs to a workflow that may go on. A `length` counts as prefetch bytes, a `profile` has to be an allowed one (`default` names none in particular), and
+`priority` and `retention_intent` are refused with "use the gRPC service", as calls about workflows are, because this listener makes no events.
+
+**D6. Commands.** `kiseki-admin advisory show | state <enabled|draining|disabled> | limits … | allow priority=… profiles=…`, with `--cluster` for the cluster's.
+`show` says what is set and what is in force, or a tenant would read "enabled" and be refused. Asked of the node that leads the control
+plane. Each change is an audit event before it is made (I-A7), in the tenant's log for a tenant's and in the cluster's for the cluster's.
+
+**D7. One module for the rules.** The same rules sit twice in code that nothing uses, `kiseki-advisory`'s `policy.rs` and
+`kiseki-control`'s `advisory_policy.rs`. What the control plane decides stays in the second. What the service decides is in its `rules.rs` and
+`bounds.rs`, and `policy.rs` is gone.
+
+**D8. Upgrade.** The commands are new entries of the control group's log, which a node of the version before cannot read. As for every
+new command, all nodes are upgraded before the first one is used.
+
+**What stays open.** No hint changes what the data path does yet, so a policy has an effect only on what is taken, counted
+and recorded. The amounts are each node's: a tenant with clients at ten nodes has ten times as much. The rate of declarations (I-WA17) and
+the tuples of a prefetch (I-WA16) stay fixed.
 
 ## Consequences
 

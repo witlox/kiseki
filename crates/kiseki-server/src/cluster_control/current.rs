@@ -1,9 +1,10 @@
 //! Whether this node's copy of the control plane is recent enough to decide by.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwapOption;
 use tokio::time::Instant;
 
 use super::{ControlStateMachine, OpenRaftControlStore};
@@ -64,6 +65,25 @@ impl Current {
         Ok(self.store.state())
     }
 
+    /// A copy that nobody confirms by itself.
+    #[cfg(test)]
+    pub(crate) fn unconfirmed(store: Arc<OpenRaftControlStore>) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            confirmed: Confirmed::default(),
+        })
+    }
+
+    /// Whose copy it is.
+    pub(crate) fn store(&self) -> &Arc<OpenRaftControlStore> {
+        &self.store
+    }
+
+    /// Whether the copy is not older than [`MAX_AGE`]. This waits for nobody, and asks nobody.
+    pub(crate) fn is_recent(&self) -> bool {
+        self.confirmed.is_recent(MAX_AGE)
+    }
+
     async fn confirm(&self, since: Instant) -> bool {
         let current = || async { self.store.catch_up(CATCH_UP_WAIT).await.is_ok() };
         self.confirmed.since(since, current).await
@@ -84,15 +104,17 @@ impl Current {
 #[derive(Default)]
 struct Confirmed {
     /// When the last confirmation that succeeded began.
-    as_of: Mutex<Option<Instant>>,
+    as_of: ArcSwapOption<Instant>,
     /// When the last one began, and whether it succeeded.
     last: tokio::sync::Mutex<Option<(Instant, bool)>>,
 }
 
 impl Confirmed {
     fn is_recent(&self, within: Duration) -> bool {
-        let as_of = *self.as_of.lock().unwrap_or_else(PoisonError::into_inner);
-        as_of.is_some_and(|t| t.elapsed() <= within.min(MAX_AGE))
+        let as_of = self.as_of.load();
+        as_of
+            .as_ref()
+            .is_some_and(|t| t.elapsed() <= within.min(MAX_AGE))
     }
 
     /// Whether the copy was confirmed by an `ask` that began at `came` or
@@ -112,7 +134,7 @@ impl Confirmed {
         let confirmed = ask().await;
         *last = Some((began, confirmed));
         if confirmed {
-            *self.as_of.lock().unwrap_or_else(PoisonError::into_inner) = Some(began);
+            self.as_of.store(Some(Arc::new(began)));
         }
         confirmed
     }

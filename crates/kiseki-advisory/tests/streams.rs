@@ -2,18 +2,24 @@
 //! the TCP listener with TLS.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kiseki_advisory::bounds::{Compositions, CompositionsSlot, Unknown};
 use kiseki_advisory::budget::BudgetConfig;
 use kiseki_advisory::counting::{Counts, RecorderSlot};
 use kiseki_advisory::grpc::{AdvisoryGrpc, Caller, CallerTenant, CallerUntil, MESSAGE_MAX};
+use kiseki_advisory::rules::{Rules, RulesSlot};
 use kiseki_advisory::stream::{run_advisory_stream_server, Tls};
 use kiseki_advisory::tenants::{Limits, Tenants};
+use kiseki_advisory::WorkflowTable;
 use kiseki_audit::operations::record::{Operation, Outcome, Surface};
 use kiseki_audit::operations::recorder::Recorder;
 use kiseki_audit::AuditOps as _;
-use kiseki_common::ids::OrgId;
+use kiseki_common::advisory::{InForce, OptOut, Priority, Profiles, WorkloadProfile};
+use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_proto::v1 as pb;
 use kiseki_proto::v1::advisory_client_message::Payload;
 use kiseki_proto::v1::advisory_server_message::Payload as Answer;
 use kiseki_proto::v1::workflow_advisory_service_client::WorkflowAdvisoryServiceClient;
@@ -33,12 +39,17 @@ const HERE: OrgId = OrgId(uuid::Uuid::from_u128(0xA11CE));
 const OTHER: OrgId = OrgId(uuid::Uuid::from_u128(0xB0B));
 const SOON: Duration = Duration::from_secs(5);
 
-fn limits(hints_per_sec: u32) -> Limits {
-    Limits::with(BudgetConfig {
+fn budget(hints_per_sec: u32) -> BudgetConfig {
+    BudgetConfig {
         hints_per_sec,
         max_concurrent_workflows: 10,
         max_phases_per_workflow: 50,
-    })
+        ..BudgetConfig::default()
+    }
+}
+
+fn tenants(hints_per_sec: u32) -> Arc<Tenants> {
+    Tenants::new(Limits::default(), RulesSlot::fixed(budget(hints_per_sec)))
 }
 
 struct NoUse;
@@ -94,10 +105,18 @@ struct There {
 
 impl There {
     async fn new() -> Self {
-        Self::with(limits(100)).await
+        Self::with(budget(100), Limits::default()).await
     }
 
-    async fn with(limits: Limits) -> Self {
+    async fn with(budget: BudgetConfig, limits: Limits) -> Self {
+        Self::under(RulesSlot::fixed(budget), limits).await
+    }
+
+    async fn under(rules: RulesSlot, limits: Limits) -> Self {
+        Self::knowing(CompositionsSlot::default(), rules, limits).await
+    }
+
+    async fn knowing(named: CompositionsSlot, rules: RulesSlot, limits: Limits) -> Self {
         let own_use = kiseki_advisory::served::OwnUseSlot::default();
         let _ = own_use.set(Arc::new(NoUse));
         let audit = Arc::new(kiseki_audit::store::AuditLog::new());
@@ -109,10 +128,11 @@ impl There {
             unnamed: OTHER,
         };
         let _ = counts.to.set(Arc::clone(&recorder));
-        let svc = AdvisoryGrpc::new(limits.budget.clone())
+        let svc = AdvisoryGrpc::with_table(Arc::new(Mutex::new(WorkflowTable::under(rules))))
             .with_limits(limits)
             .with_counts(counts)
             .with_audit_slot(slot)
+            .with_compositions(named)
             .with_own_use(own_use);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
         let listener = listener.expect("bound");
@@ -141,6 +161,22 @@ impl There {
             stop,
             server,
         }
+    }
+
+    /// What the audit log says of `who`, without the ids of workflows.
+    fn records(&self, who: OrgId) -> Vec<String> {
+        let all = self.audit.query(&kiseki_audit::store::AuditQuery {
+            tenant_id: Some(who),
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 1000,
+            event_type: Some(kiseki_audit::AuditEventType::AdvisoryWorkflow),
+        });
+        let all = all.into_iter().map(|e| e.description.into_string());
+        all.map(|text| match text.split_once("workflow=") {
+            Some((before, after)) => format!("{before}{}", &after[32..]),
+            None => text,
+        })
+        .collect()
     }
 
     async fn declare(&mut self, who: OrgId) -> WorkflowRef {
@@ -260,9 +296,11 @@ fn now_ms() -> u64 {
 
 #[tokio::test]
 async fn a_tenant_has_a_limited_number_of_streams_over_grpc_too() {
-    let mut few = limits(100);
-    few.streams = 2;
-    let mut there = There::with(few).await;
+    let few = Limits {
+        streams: 2,
+        ..Limits::default()
+    };
+    let mut there = There::with(budget(100), few).await;
     let mine = there.declare(HERE).await;
     let theirs = there.declare(OTHER).await;
     let mut open = Vec::new();
@@ -316,7 +354,12 @@ async fn open_streams_do_not_keep_the_server_from_stopping() {
 /// it does not come back at any length.
 #[tokio::test]
 async fn a_hint_has_a_size() {
-    let mut there = There::new().await;
+    // The longest numbers, because the size of a message is what this is about.
+    let all = BudgetConfig {
+        prefetch_bytes_per_sec: u64::MAX,
+        ..budget(100)
+    };
+    let mut there = There::with(all, Limits::default()).await;
     let mine = there.declare(HERE).await;
     let tuple = PrefetchTuple {
         composition: Some(CompositionId {
@@ -525,7 +568,7 @@ async fn said(on: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin), what: &[u8])
 async fn the_tcp_stream_counts_for_the_tenant_of_the_certificate() {
     let certificates = Certificates::new();
     // None of them comes back within the test.
-    let tenants = Tenants::new(limits(3));
+    let tenants = tenants(3);
     let tls = Tls {
         config: Arc::clone(&certificates.config),
         caller: whose,
@@ -539,7 +582,7 @@ async fn the_tcp_stream_counts_for_the_tenant_of_the_certificate() {
     }
     assert!(!last, "its hints of this second are used up");
     assert!(
-        tenants.hint(Some(HERE), None, true).is_err(),
+        tenants.hint(Some(HERE), None, Ok(()), 0).is_err(),
         "over gRPC too"
     );
     let mut other = certificates.connect(addr, "other").await;
@@ -557,7 +600,7 @@ async fn a_tcp_stream_ends_with_the_certificate_whatever_it_says() {
         config: Arc::clone(&certificates.config),
         caller: whose,
     };
-    let addr = listens(&Tenants::new(limits(100)), Some(tls)).await;
+    let addr = listens(&tenants(100), Some(tls)).await;
     let mut here = certificates.connect(addr, "here-soon").await;
     assert!(hinted(&mut here).await.is_some());
     let ends = async {
@@ -576,7 +619,7 @@ async fn silent_connections_of_one_address_leave_room_for_another() {
         config: Arc::clone(&certificates.config),
         caller: whose,
     };
-    let addr = listens(&Tenants::new(limits(100)), Some(tls)).await;
+    let addr = listens(&tenants(100), Some(tls)).await;
     let mut silent = Vec::new();
     for _ in 0..300 {
         let from = tokio::net::TcpSocket::new_v4().expect("a socket");
@@ -603,7 +646,7 @@ async fn whoever_says_nothing_loses_the_connection() {
         config: Arc::clone(&certificates.config),
         caller: whose,
     };
-    let tenants = Tenants::new(limits(3));
+    let tenants = tenants(3);
     let with_tls = listens(&tenants, Some(tls)).await;
     let silent = TcpStream::connect(with_tls).await.expect("connected");
     assert_eq!(closed(silent).await.as_secs(), 10, "no handshake");
@@ -618,9 +661,11 @@ async fn whoever_says_nothing_loses_the_connection() {
 
 #[tokio::test]
 async fn a_tenant_has_a_limited_number_of_streams() {
-    let mut few = limits(1000);
-    few.streams = 2;
-    let tenants = Tenants::new(few);
+    let few = Limits {
+        streams: 2,
+        ..Limits::default()
+    };
+    let tenants = Tenants::new(few, RulesSlot::fixed(budget(1000)));
     let held: Vec<_> = (0..2)
         .map(|_| tenants.stream(None).expect("free"))
         .collect();
@@ -664,7 +709,7 @@ async fn the_hints_of_a_second_are_counted_exactly() {
 
 async fn are_counted_in_a_second() -> bool {
     let began = std::time::Instant::now();
-    let mut there = There::with(limits(5)).await;
+    let mut there = There::with(budget(5), Limits::default()).await;
     let mine = there.declare(HERE).await;
     let another = there.declare(HERE).await;
     let theirs = there.declare(OTHER).await;
@@ -751,10 +796,10 @@ fn none_is_lost_between_the_last_second_and_the_stop() {
             unnamed: OTHER,
         };
         let _ = counts.to.set(Arc::clone(&recorder));
-        let svc = AdvisoryGrpc::new(limits(100).budget).with_counts(counts);
+        let svc = AdvisoryGrpc::new(budget(100)).with_counts(counts);
         for who in 0..900 {
             let who = Some(OrgId(uuid::Uuid::from_u128(who)));
-            svc.tenants().hint(who, None, true).expect("taken");
+            svc.tenants().hint(who, None, Ok(()), 0).expect("taken");
         }
         let ticks = svc.clone();
         let tick = std::thread::spawn(move || ticks.tick());
@@ -810,4 +855,678 @@ async fn a_hint_for_somebody_elses_workflow_is_not_counted() {
     let _ = told(there.stream(HERE, None, &theirs).await.next().await);
     there.svc.tick();
     assert_eq!(hints_on_record(&there), vec![]);
+}
+
+/// What holds for everybody, and changes when the test says so. `None`: nobody can tell.
+struct Holds(Mutex<Option<InForce>>);
+
+impl Rules for Holds {
+    fn of(&self, _: Option<OrgId>) -> Option<InForce> {
+        *self.0.lock().expect("rules")
+    }
+}
+
+impl Holds {
+    fn new() -> (Arc<Self>, RulesSlot) {
+        let holds = Arc::new(Self(Mutex::new(Some(InForce::default()))));
+        let slot = RulesSlot::default();
+        slot.set(Arc::clone(&holds) as _);
+        (holds, slot)
+    }
+
+    fn change(&self, f: impl FnOnce(&mut InForce)) {
+        f(self.0.lock().expect("rules").as_mut().expect("known"));
+    }
+
+    fn state(&self, state: OptOut) {
+        self.change(|now| now.state = state);
+    }
+}
+
+/// I-WA12, ADR-021 §14 D3. A stream that says nothing ends too, or it would keep its place for minutes.
+#[tokio::test]
+async fn a_stream_of_hints_ends_when_the_service_is_switched_off() {
+    for says in [true, false] {
+        let (holds, rules) = Holds::new();
+        let mut there = There::under(rules, Limits::default()).await;
+        let of = there.declare(HERE).await;
+        let mut open = there.stream(HERE, None, &of).await;
+        let accepted = Ok(Some(hint_ack::Outcome::Accepted));
+        assert_eq!(open.next().await.map_err(|e| e.code()), accepted);
+        holds.state(OptOut::Draining);
+        open.say.send(hint(Some(&of))).await.expect("sent");
+        let answer = open.next().await.map_err(|e| e.code());
+        assert_eq!(answer, accepted, "it goes on");
+        holds.state(OptOut::Disabled);
+        if says {
+            open.say.send(hint(Some(&of))).await.expect("sent");
+        }
+        assert_eq!(told(open.next().await).0, Code::FailedPrecondition);
+        let mut again = there.stream(HERE, None, &of).await;
+        assert_eq!(told(again.next().await).0, Code::FailedPrecondition);
+        *holds.0.lock().expect("rules") = None;
+        let mut again = there.stream(HERE, None, &of).await;
+        let refused = told(again.next().await).0;
+        assert_eq!(refused, Code::Unavailable, "nobody can tell");
+    }
+}
+
+/// A hint over TCP names no workflow that could go on, so the stream ends in `draining` too.
+#[tokio::test]
+async fn a_tcp_stream_ends_when_the_service_is_being_switched_off() {
+    for off in [Some(OptOut::Draining), Some(OptOut::Disabled), None] {
+        let (holds, rules) = Holds::new();
+        let addr = listens(&Tenants::new(Limits::default(), rules), None).await;
+        let mut silent = TcpStream::connect(addr).await.expect("connected");
+        let mut talks = TcpStream::connect(addr).await.expect("connected");
+        let mut says_nothing = TcpStream::connect(addr).await.expect("connected");
+        assert!(hinted(&mut says_nothing).await.is_some());
+        assert!(hinted(&mut silent)
+            .await
+            .expect("an answer")
+            .contains("true"));
+        match off {
+            Some(state) => holds.state(state),
+            None => *holds.0.lock().expect("rules") = None,
+        }
+        let why = off.map_or("cannot tell", |_| "advisory disabled");
+        if let Some(answer) = hinted(&mut talks).await {
+            assert!(answer.contains(why), "{answer}");
+        }
+        assert_eq!(hinted(&mut talks).await, None);
+        // Empty messages, and never a second without one.
+        let ends = async {
+            while says_nothing.write_all(&[0; 4]).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let ended = tokio::time::timeout(SOON, ends).await;
+        ended.expect("empty messages keep it open");
+        let mut nothing = [0; 1];
+        let end = tokio::time::timeout(SOON, silent.read(&mut nothing)).await;
+        assert!(matches!(end, Ok(Ok(0))), "{off:?}: {end:?}");
+    }
+}
+
+/// I-WA7: bytes of declared prefetches, over both listeners.
+#[tokio::test]
+async fn prefetches_are_declared_up_to_the_budget() {
+    let few = BudgetConfig {
+        prefetch_bytes_per_sec: 1000,
+        ..BudgetConfig::default()
+    };
+    let mut there = There::with(few, Limits::default()).await;
+    let of = there.declare(HERE).await;
+    let mut open = there.stream(HERE, None, &of).await;
+    let accepted = Ok(Some(hint_ack::Outcome::Accepted));
+    assert_eq!(open.next().await.map_err(|e| e.code()), accepted);
+    let tuple = |length| PrefetchTuple {
+        length,
+        ..PrefetchTuple::default()
+    };
+    let mut reads = hint(Some(&of));
+    reads.payload = Some(Payload::Prefetch(PrefetchHint {
+        tuples: vec![tuple(600), tuple(401)],
+        ..PrefetchHint::default()
+    }));
+    open.say.send(reads).await.expect("sent");
+    let answers = open.answers.as_mut().expect("open");
+    let answer = answers.message().await.expect("goes on").expect("one");
+    let Some(Answer::HintAck(ack)) = answer.payload else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(ack.outcome(), hint_ack::Outcome::Throttled);
+    let code = ack.error.expect("why").code;
+    assert_eq!(code, i32::from(AdvisoryErrorCode::PrefetchBudgetExceeded));
+
+    let tenants = Tenants::new(Limits::default(), RulesSlot::fixed(few));
+    let addr = listens(&tenants, None).await;
+    let mut on = TcpStream::connect(addr).await.expect("connected");
+    for (what, is_taken) in [
+        (
+            r#"{"type":"prefetch","file_id":1,"offset":0,"length":1001}"#,
+            false,
+        ),
+        (
+            r#"{"type":"prefetch","tuples":[{"length":600},{"length":401}]}"#,
+            false,
+        ),
+        (
+            r#"{"type":"prefetch","file_id":1,"offset":0,"length":1000}"#,
+            true,
+        ),
+    ] {
+        let answer = said(&mut on, what.as_bytes()).await.expect("an answer");
+        assert_eq!(answer.contains("true"), is_taken, "{what}: {answer}");
+    }
+}
+
+// I-WA14: what hints may ask for.
+
+const IN: NamespaceId = NamespaceId(uuid::Uuid::from_u128(1));
+const HELD: NamespaceId = NamespaceId(uuid::Uuid::from_u128(2));
+
+/// Whose the compositions 1 to 3 are, and where. 5 comes a little later. It cannot tell of 9, and
+/// nobody hears of 7 before `goes_on`.
+#[derive(Default)]
+struct Named {
+    looks: AtomicU32,
+    is_halted: AtomicBool,
+    goes_on: AtomicBool,
+    hanging: AtomicU32,
+}
+
+/// Lets those that hang go on, also if the test fails: its runtime waits for them.
+struct GoOn(Arc<Named>);
+
+impl Drop for GoOn {
+    fn drop(&mut self) {
+        self.0.goes_on.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Named {
+    fn slot() -> (Arc<Self>, CompositionsSlot) {
+        let (named, slot) = (Arc::<Self>::default(), CompositionsSlot::default());
+        let _ = slot.set(Arc::clone(&named) as _);
+        (named, slot)
+    }
+
+    fn looks(&self) -> u32 {
+        self.looks.load(Ordering::SeqCst)
+    }
+}
+
+#[tonic::async_trait]
+impl Compositions for Named {
+    fn place_of(
+        &self,
+        of: kiseki_common::ids::CompositionId,
+    ) -> Result<Option<(OrgId, NamespaceId)>, Unknown> {
+        let looks = self.looks.fetch_add(1, Ordering::SeqCst);
+        match of.0.as_u128() {
+            1 => Ok(Some((HERE, IN))),
+            5 if looks > 2 => Ok(Some((HERE, IN))),
+            7 => {
+                self.hanging.fetch_add(1, Ordering::SeqCst);
+                while !self.goes_on.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None)
+            }
+            2 => Ok(Some((HERE, HELD))),
+            3 => Ok(Some((OTHER, HELD))),
+            9 => Err(Unknown),
+            _ => Ok(None),
+        }
+    }
+
+    fn may_miss(&self) -> bool {
+        self.is_halted.load(Ordering::SeqCst)
+    }
+
+    async fn a_moment(&self) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    async fn is_held(&self, _: OrgId, namespace: NamespaceId) -> bool {
+        namespace == HELD
+    }
+}
+
+fn asks(of: &WorkflowRef, body: impl Into<Option<pb::hint::Body>>) -> AdvisoryClientMessage {
+    let body = body.into();
+    let mut said = hint(Some(of));
+    said.payload = Some(Payload::Hint(pb::Hint {
+        hint_id: vec![3; 16],
+        body,
+    }));
+    said
+}
+
+fn priority(asked: pb::Priority) -> pb::hint::Body {
+    let priority = asked.into();
+    pb::hint::Body::Priority(pb::PriorityHint { priority })
+}
+
+fn intent(asked: pb::RetentionIntent, of: &str) -> pb::hint::Body {
+    let asked = pb::RetentionIntentHint {
+        intent: asked.into(),
+        composition: Some(CompositionId { value: of.into() }),
+    };
+    pb::hint::Body::RetentionIntent(asked)
+}
+
+fn temp(of: u128) -> pb::hint::Body {
+    let of = uuid::Uuid::from_u128(of).to_string();
+    intent(pb::RetentionIntent::Temp, &of)
+}
+
+impl Open {
+    /// The answer to this one hint, with the text of the error if there is one.
+    async fn asked(
+        &mut self,
+        what: AdvisoryClientMessage,
+    ) -> Result<(hint_ack::Outcome, Option<(AdvisoryErrorCode, String)>), Status> {
+        self.say.send(what).await.expect("said");
+        let answers = self.answers.as_mut().expect("open");
+        let answer = tokio::time::timeout(SOON, answers.message()).await;
+        match answer.expect("in time")?.expect("an answer").payload {
+            Some(Answer::HintAck(ack)) => {
+                assert_eq!(ack.hint_id, vec![3; 16]);
+                let error = ack.error.as_ref().map(|e| (e.code(), e.message.clone()));
+                Ok((ack.outcome(), error))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn code(&mut self, what: AdvisoryClientMessage) -> Result<(), AdvisoryErrorCode> {
+        match self.asked(what).await.expect("served") {
+            (hint_ack::Outcome::Accepted, None) => Ok(()),
+            (hint_ack::Outcome::Rejected, Some((code, _))) => Err(code),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+async fn advance(there: &mut There, of: &WorkflowRef, to: u64) -> Result<(), AdvisoryErrorCode> {
+    let asked = pb::PhaseAdvanceRequest {
+        correlation: hint(Some(of)).correlation,
+        next_phase_id: to,
+        next_phase_tag: String::new(),
+    };
+    let answer = there.client.phase_advance(by(HERE, None, asked)).await;
+    match answer.expect("answered").into_inner().outcome {
+        Some(pb::phase_advance_response::Outcome::Error(e)) => Err(e.code()),
+        _ => Ok(()),
+    }
+}
+
+/// A phase keeps what held when it began, and the next one begins only if what this one asked for
+/// is still allowed (I-WA18).
+#[tokio::test]
+async fn a_hint_asks_for_no_priority_above_the_highest() {
+    use pb::Priority as Of;
+    let (holds, rules) = Holds::new();
+    let mut there = There::under(rules, Limits::default()).await;
+    let mine = there.declare(HERE).await;
+    let mut open = there.stream(HERE, None, &mine).await;
+    assert!(open.next().await.expect("served").is_some());
+    assert_eq!(
+        open.code(asks(&mine, priority(Of::Interactive))).await,
+        Ok(())
+    );
+
+    let highest = |to| holds.change(|now| now.bounds.priority = to);
+    highest(Priority::Batch);
+    let still = open.code(asks(&mine, priority(Of::Interactive))).await;
+    assert_eq!(still, Ok(()), "of the phase that began before");
+    let revoked = Err(AdvisoryErrorCode::PriorityRevoked);
+    assert_eq!(advance(&mut there, &mine, 2).await, revoked);
+    highest(Priority::Interactive);
+    assert_eq!(advance(&mut there, &mine, 2).await, Ok(()));
+    // This phase has asked for nothing yet.
+    highest(Priority::Batch);
+    assert_eq!(advance(&mut there, &mine, 3).await, Ok(()));
+
+    let before = there.records(HERE).len();
+    let refused = open.asked(asks(&mine, priority(Of::Interactive))).await;
+    let (outcome, error) = refused.expect("served");
+    assert_eq!(outcome, hint_ack::Outcome::Rejected);
+    assert_eq!(error.expect("why").0, AdvisoryErrorCode::PriorityNotAllowed);
+    let recorded = there.records(HERE);
+    assert_eq!(recorded.len(), before + 1);
+    let last = recorded.last().expect("one");
+    assert_eq!(last, "hint-rejected:  reason=priority not allowed");
+    // What was refused does not count as asked for.
+    for (to, phase) in [(Of::Batch, 4), (Of::Bulk, 5)] {
+        assert_eq!(open.code(asks(&mine, priority(to))).await, Ok(()));
+        assert_eq!(advance(&mut there, &mine, phase).await, Ok(()));
+    }
+    // The highest of a phase counts, not the last.
+    for to in [Of::Batch, Of::Bulk] {
+        assert_eq!(open.code(asks(&mine, priority(to))).await, Ok(()));
+    }
+    highest(Priority::Bulk);
+    assert_eq!(advance(&mut there, &mine, 6).await, revoked);
+
+    // One that says nothing that is known is no hint, and nobody is told more than that.
+    for unknown in [Some(priority(Of::Unspecified)), None] {
+        let answer = open.asked(asks(&mine, unknown)).await.expect("served");
+        assert_eq!(answer, (hint_ack::Outcome::Rejected, None));
+    }
+}
+
+#[tokio::test]
+async fn a_workflow_has_a_profile_that_the_tenant_allows() {
+    let (holds, rules) = Holds::new();
+    let mut there = There::under(rules, Limits::default()).await;
+    let only = |all: &[WorkloadProfile]| {
+        let all: Profiles = all.iter().copied().collect();
+        holds.change(|now| now.bounds.profiles = all);
+    };
+    let mine = there.declare(HERE).await;
+    only(&[WorkloadProfile::BatchEtl]);
+    let revoked = Err(AdvisoryErrorCode::ProfileRevoked);
+    assert_eq!(advance(&mut there, &mine, 2).await, revoked);
+
+    let declare = |there: &There, profile: pb::WorkloadProfile| {
+        let mut client = there.client.clone();
+        async move {
+            let asked = DeclareWorkflowRequest {
+                client_id: None,
+                profile: profile.into(),
+                initial_phase_id: 1,
+                initial_phase_tag: String::new(),
+                ttl_seconds: 0,
+            };
+            let answer = client.declare_workflow(by(HERE, None, asked)).await?;
+            Ok::<_, Status>(match answer.into_inner().outcome {
+                Some(declare_workflow_response::Outcome::Error(e)) => Err(e.code()),
+                _ => Ok(()),
+            })
+        }
+    };
+    let before = there.records(HERE).len();
+    let refused = declare(&there, pb::WorkloadProfile::AiTraining).await;
+    let not_allowed = AdvisoryErrorCode::ProfileNotAllowed;
+    assert_eq!(refused.expect("answered"), Err(not_allowed));
+    let recorded = there.records(HERE);
+    assert_eq!(recorded.len(), before + 1);
+    let last = recorded.last().expect("one");
+    assert!(last.starts_with("declare-workflow-rejected: "), "{last}");
+    assert_eq!(there.svc.active_workflows(), 1);
+    let taken = declare(&there, pb::WorkloadProfile::BatchEtl).await;
+    assert_eq!(taken.expect("answered"), Ok(()));
+
+    // Refused ones do not fill the audit log, and keep nobody else out.
+    let mut busy = 0;
+    for _ in 0..40 {
+        match declare(&there, pb::WorkloadProfile::AiTraining).await {
+            Ok(refused) => assert_eq!(refused, Err(not_allowed)),
+            Err(status) => {
+                assert_eq!(status.code(), Code::ResourceExhausted);
+                busy += 1;
+            }
+        }
+    }
+    assert!(busy > 20, "{busy}");
+    let taken = declare(&there, pb::WorkloadProfile::BatchEtl).await;
+    assert_eq!(taken.expect("answered"), Ok(()));
+
+    only(&[WorkloadProfile::AiTraining, WorkloadProfile::BatchEtl]);
+    assert_eq!(advance(&mut there, &mine, 2).await, Ok(()));
+}
+
+/// I-WA14, I-WA6: what a hold covers does not go early, and another tenant's is as none.
+#[tokio::test]
+async fn what_is_held_does_not_go_early() {
+    let named = CompositionsSlot::default();
+    let rules = RulesSlot::fixed(budget(100));
+    let mut there = There::knowing(Arc::clone(&named), rules, Limits::default()).await;
+    let mine = there.declare(HERE).await;
+    let mut early = there.stream(HERE, None, &mine).await;
+    assert!(early.next().await.expect("served").is_some());
+    let end = early.asked(asks(&mine, temp(1))).await.expect_err("knows");
+    assert_eq!(
+        end.code(),
+        Code::Unavailable,
+        "the gateway is not there yet"
+    );
+    let _ = named.set(Arc::<Named>::default());
+
+    let mut open = there.stream(HERE, None, &mine).await;
+    assert!(open.next().await.expect("served").is_some());
+    there.svc.tick();
+    let _ = hints_on_record(&there);
+    let conflict = Err(AdvisoryErrorCode::RetentionPolicyConflict);
+    assert_eq!(open.code(asks(&mine, temp(1))).await, Ok(()));
+    assert_eq!(open.code(asks(&mine, temp(2))).await, conflict);
+    let held = uuid::Uuid::from_u128(2).to_string();
+    for kept in [pb::RetentionIntent::Working, pb::RetentionIntent::Final] {
+        assert_eq!(open.code(asks(&mine, intent(kept, &held))).await, Ok(()));
+    }
+    let mut unknown = Vec::new();
+    for of in [3, 4] {
+        unknown.push(open.asked(asks(&mine, temp(of))).await.expect("served"));
+    }
+    assert_eq!(unknown[0], unknown[1]);
+    let code = unknown[0].1.as_ref().expect("why").0;
+    assert_eq!(code, AdvisoryErrorCode::ScopeNotFound);
+    let nothing = intent(pb::RetentionIntent::Unspecified, &held);
+    for no_hint in [nothing, intent(pb::RetentionIntent::Temp, "two")] {
+        let answer = open.asked(asks(&mine, no_hint)).await.expect("served");
+        assert_eq!(answer, (hint_ack::Outcome::Rejected, None));
+    }
+    there.svc.tick();
+    let of = Some(mine.handle.clone());
+    let expected = vec![
+        (HERE, of.clone(), Outcome::Done, 3),
+        (HERE, of, Outcome::Invalid, 5),
+    ];
+    assert_eq!(hints_on_record(&there), expected);
+    let refused = there.records(HERE).into_iter();
+    let refused: Vec<_> = refused
+        .filter(|text| text.contains("hint-rejected: "))
+        .collect();
+    assert_eq!(refused.len(), 3, "{refused:?}");
+    // Nor does the audit log tell them apart.
+    assert_eq!(refused[1], refused[2]);
+    assert!(refused[1].starts_with("scope-violation: "), "{refused:?}");
+
+    let end = open.asked(asks(&mine, temp(9))).await.expect_err("knows");
+    assert_eq!(end.code(), Code::Unavailable);
+    // The tenant's budget has paid for it, so it is counted.
+    there.svc.tick();
+    let of = Some(mine.handle.clone());
+    let throttled = vec![(HERE, of, Outcome::Unavailable, 1)];
+    assert_eq!(hints_on_record(&there), throttled);
+}
+
+/// The time an answer takes does not tell another tenant's composition from none (I-WA6), and one
+/// that this node does not have yet is waited for.
+#[tokio::test]
+async fn a_composition_is_waited_for() {
+    let (named, slot) = Named::slot();
+    let rules = RulesSlot::fixed(budget(100));
+    let mut there = There::knowing(slot, rules, Limits::default()).await;
+    let mine = there.declare(HERE).await;
+    let mut open = there.stream(HERE, None, &mine).await;
+    assert!(open.next().await.expect("served").is_some());
+
+    assert_eq!(open.code(asks(&mine, temp(5))).await, Ok(()));
+    assert!(named.looks() > 3);
+    for unknown in [3, 4] {
+        let asked = std::time::Instant::now();
+        let answer = open.code(asks(&mine, temp(unknown))).await;
+        assert_eq!(answer, Err(AdvisoryErrorCode::ScopeNotFound));
+        let took = asked.elapsed();
+        assert!(took >= Duration::from_millis(1050), "{took:?}");
+    }
+
+    // What is missing now may be there: this node's log is not read on.
+    named.is_halted.store(true, Ordering::SeqCst);
+    assert_eq!(open.code(asks(&mine, temp(1))).await, Ok(()));
+    let end = open.asked(asks(&mine, temp(4))).await.expect_err("knows");
+    assert_eq!(end.code(), Code::Unavailable);
+}
+
+/// The budget pays before anybody looks.
+#[tokio::test]
+async fn no_budget_no_look() {
+    let (named, slot) = Named::slot();
+    let mut there = There::knowing(slot, RulesSlot::fixed(budget(3)), Limits::default()).await;
+    let mine = there.declare(HERE).await;
+    let mut open = there.stream(HERE, None, &mine).await;
+    assert!(open.next().await.expect("served").is_some());
+    let mut taken = 0;
+    for _ in 0..20 {
+        let (outcome, _) = open.asked(asks(&mine, temp(1))).await.expect("served");
+        taken += u32::from(outcome == hint_ack::Outcome::Accepted);
+    }
+    assert!(taken < 20);
+    assert_eq!(named.looks(), taken);
+
+    // Also for what is no hint.
+    let mut throttled = 0;
+    for _ in 0..20 {
+        let (outcome, _) = open.asked(asks(&mine, None)).await.expect("served");
+        throttled += u32::from(outcome == hint_ack::Outcome::Throttled);
+    }
+    assert!(throttled > 0);
+}
+
+/// A disk that hangs holds up the one who asked, and neither the others nor the end of the node.
+#[tokio::test]
+async fn a_look_that_hangs_holds_up_nobody_else() {
+    let (named, slot) = Named::slot();
+    let _go_on = GoOn(Arc::clone(&named));
+    let rules = RulesSlot::fixed(budget(100));
+    let mut there = There::knowing(slot, rules, Limits::default()).await;
+    let mine = there.declare(HERE).await;
+    let mut hang = Vec::new();
+    for _ in 0..8 {
+        let mut open = there.stream(HERE, None, &mine).await;
+        assert!(open.next().await.expect("served").is_some());
+        open.say.send(asks(&mine, temp(7))).await.expect("said");
+        hang.push(open);
+    }
+    let theirs = there.declare(OTHER).await;
+    let mut other = there.stream(OTHER, None, &theirs).await;
+    assert!(other.next().await.expect("served").is_some());
+    let unknown = other.code(asks(&theirs, temp(1))).await;
+    assert_eq!(unknown, Err(AdvisoryErrorCode::ScopeNotFound));
+    assert_eq!(named.hanging.load(Ordering::SeqCst), 4);
+    let ours = hang.first_mut().expect("one").next();
+    let end = tokio::time::timeout(Duration::from_secs(7), ours).await;
+    let end = end.expect("the node does not wait for ever");
+    assert_eq!(end.expect_err("knows").code(), Code::Unavailable);
+
+    // Another one hangs, and the node stops all the same.
+    other.say.send(asks(&theirs, temp(7))).await.expect("said");
+    let hangs = async {
+        while named.hanging.load(Ordering::SeqCst) < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(SOON, hangs).await.expect("in time");
+    there.svc.stop();
+    let end = tokio::time::timeout(Duration::from_secs(2), other.next()).await;
+    let end = end.expect("in time").expect_err("ends");
+    assert!(end.message().contains("stop"), "{end}");
+}
+
+/// One that is too large takes from the same limit as others that are refused.
+#[tokio::test]
+async fn too_large_ones_are_refused_ones() {
+    let (holds, rules) = Holds::new();
+    holds.change(|now| now.bounds.priority = Priority::Bulk);
+    let mut there = There::under(rules, Limits::default()).await;
+    let mine = there.declare(HERE).await;
+    let mut open = there.stream(HERE, None, &mine).await;
+    assert!(open.next().await.expect("served").is_some());
+    let mut said = asks(&mine, priority(pb::Priority::Batch));
+    if let Some(Payload::Hint(hint)) = &mut said.payload {
+        hint.hint_id = vec![3; 17];
+    }
+    for _ in 0..40 {
+        open.asked(said.clone()).await.expect("served");
+    }
+    let what = asks(&mine, priority(pb::Priority::Batch));
+    let answer = open.asked(what).await.expect("served");
+    assert_eq!(answer, (hint_ack::Outcome::Throttled, None));
+}
+
+/// A workflow that is to end does so, whatever else has changed for it.
+#[tokio::test]
+async fn draining_comes_before_the_bounds() {
+    let (holds, rules) = Holds::new();
+    let mut there = There::under(rules, Limits::default()).await;
+    let mine = there.declare(HERE).await;
+    let only: Profiles = [WorkloadProfile::BatchEtl].into_iter().collect();
+    holds.change(|now| now.bounds.profiles = only);
+    holds.state(OptOut::Draining);
+    let disabled = Err(AdvisoryErrorCode::AdvisoryDisabled);
+    assert_eq!(advance(&mut there, &mine, 2).await, disabled);
+    assert_eq!(there.svc.active_workflows(), 0);
+}
+
+/// What was allowed when a call came may not be when its turn comes.
+#[tokio::test]
+async fn a_declaration_is_judged_when_its_turn_comes() {
+    let (holds, rules) = Holds::new();
+    let mut there = There::under(rules, Limits::default()).await;
+    let _ = there.declare(HERE).await;
+    let turn = there.svc.tenants().turn(Some(HERE));
+    let turn = turn.lock().await;
+    let mut client = there.client.clone();
+    let asked = DeclareWorkflowRequest {
+        client_id: None,
+        profile: 1,
+        initial_phase_id: 1,
+        initial_phase_tag: String::new(),
+        ttl_seconds: 0,
+    };
+    let waits = tokio::spawn(async move { client.declare_workflow(by(HERE, None, asked)).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let only: Profiles = [WorkloadProfile::BatchEtl].into_iter().collect();
+    holds.change(|now| now.bounds.profiles = only);
+    drop(turn);
+    let answer = waits.await.expect("ran").expect("answered").into_inner();
+    let Some(declare_workflow_response::Outcome::Error(why)) = answer.outcome else {
+        panic!("declared with a profile that is not allowed")
+    };
+    assert_eq!(why.code(), AdvisoryErrorCode::ProfileNotAllowed);
+}
+
+/// Refused hints do not fill the audit log, nor do they use up what the tenant's calls need.
+#[tokio::test]
+async fn refused_hints_have_a_limit_of_their_own() {
+    let (holds, rules) = Holds::new();
+    holds.change(|now| now.bounds.priority = Priority::Bulk);
+    let mut there = There::under(rules, Limits::default()).await;
+    let mine = there.declare(HERE).await;
+    let mut open = there.stream(HERE, None, &mine).await;
+    assert!(open.next().await.expect("served").is_some());
+    let mut quiet = 0;
+    for _ in 0..60 {
+        let what = asks(&mine, priority(pb::Priority::Batch));
+        match open.asked(what).await.expect("served") {
+            (hint_ack::Outcome::Rejected, Some(_)) => {}
+            (hint_ack::Outcome::Throttled, None) => quiet += 1,
+            other => panic!("{other:?}"),
+        }
+    }
+    let recorded = there.records(HERE).into_iter();
+    let recorded = recorded.filter(|text| text.starts_with("hint-rejected: "));
+    assert_eq!(recorded.count(), 60 - quiet);
+    assert!(quiet > 30, "{quiet}");
+    let _ = there.declare(HERE).await;
+}
+
+/// What is judged with a record is asked for over gRPC only.
+#[tokio::test]
+async fn the_tcp_stream_has_the_same_bounds() {
+    let (holds, rules) = Holds::new();
+    let tenants = Tenants::new(Limits::default(), rules);
+    let addr = listens(&tenants, None).await;
+    let mut here = TcpStream::connect(addr).await.expect("connected");
+    holds.change(|now| {
+        now.bounds.profiles = [WorkloadProfile::AiTraining].into_iter().collect();
+    });
+    for (what, is_taken) in [
+        (r#"{"type":"profile","profile":"ai-training"}"#, true),
+        (r#"{"type":"profile","profile":"ai_training"}"#, true),
+        (r#"{"type":"profile","profile":"default"}"#, true),
+        (r#"{"type":"profile","profile":"batch-etl"}"#, false),
+        (r#"{"type":"profile","profile":"mine"}"#, false),
+        (r#"{"type":"profile"}"#, false),
+        (r#"{"type":"priority","priority":"bulk"}"#, false),
+        (r#"{"type":"retention_intent","intent":"temp"}"#, false),
+    ] {
+        let answer = said(&mut here, what.as_bytes()).await.expect("an answer");
+        assert_eq!(answer.contains("true"), is_taken, "{what}: {answer}");
+        assert!(!answer.contains("mine"), "{answer}");
+    }
 }

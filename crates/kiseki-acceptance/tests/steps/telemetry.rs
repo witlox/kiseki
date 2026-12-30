@@ -18,19 +18,21 @@ use super::multi_node::cluster;
 use super::native_gateway::{ctrl, dial_node, dial_port, ns_id};
 use crate::KisekiWorld;
 
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The two tenants of a scenario.
 #[derive(Default)]
-pub struct Telemetry(Vec<Tenant>);
+pub struct Telemetry(pub(super) Vec<Tenant>);
 
-struct Tenant {
-    id: uuid::Uuid,
+pub(super) struct Tenant {
+    pub(super) id: uuid::Uuid,
     /// What became of its hints, as it was told: accepted, throttled, invalid.
     hints: [u64; 3],
-    advisory: WorkflowAdvisoryServiceClient<Channel>,
-    workflow: pb::WorkflowCorrelation,
+    pub(super) advisory: WorkflowAdvisoryServiceClient<Channel>,
+    pub(super) workflow: pb::WorkflowCorrelation,
     events: Arc<Mutex<Vec<pb::TelemetryEvent>>>,
+    /// Why it is told no more.
+    pub(super) end: Arc<Mutex<Option<tonic::Status>>>,
 }
 
 impl std::fmt::Debug for Telemetry {
@@ -40,21 +42,33 @@ impl std::fmt::Debug for Telemetry {
 }
 
 impl Tenant {
-    async fn of(w: &KisekiWorld, tenant: uuid::Uuid) -> Self {
+    /// The advisory service of `node`, for a job of `tenant`.
+    pub(super) async fn service(
+        w: &KisekiWorld,
+        tenant: uuid::Uuid,
+        node: u64,
+    ) -> WorkflowAdvisoryServiceClient<Channel> {
         let cluster = cluster(w);
         let certs = cluster.mtls_certs().expect("an mTLS cluster");
         let cert = certs.mint_kiseki_tenant_cert(&tenant.to_string());
-        let port = cluster.node(1).ports.grpc_advisory;
+        let port = cluster.node(node).ports.grpc_advisory;
         let channel = dial_port(cluster, port, &cert.cert_pem, &cert.key_pem).await;
-        let mut advisory = WorkflowAdvisoryServiceClient::new(channel.expect("connected"));
+        WorkflowAdvisoryServiceClient::new(channel.expect("connected"))
+    }
 
-        let declare = pb::DeclareWorkflowRequest {
+    pub(super) fn declaration() -> pb::DeclareWorkflowRequest {
+        pb::DeclareWorkflowRequest {
             client_id: None,
             profile: pb::WorkloadProfile::AiTraining.into(),
             initial_phase_id: 1,
             initial_phase_tag: String::new(),
             ttl_seconds: 0,
-        };
+        }
+    }
+
+    pub(super) async fn of(w: &KisekiWorld, tenant: uuid::Uuid) -> Self {
+        let mut advisory = Self::service(w, tenant, 1).await;
+        let declare = Self::declaration();
         let deadline = Instant::now() + PATIENCE;
         let made = loop {
             // The audit log may still start.
@@ -71,10 +85,18 @@ impl Tenant {
         let events = follow(&mut advisory, workflow.clone()).await;
         let mut events = events.expect("subscribed");
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let told = Arc::clone(&seen);
+        let end = Arc::new(Mutex::new(None));
+        let (told, ended) = (Arc::clone(&seen), Arc::clone(&end));
         tokio::spawn(async move {
-            while let Ok(Some(event)) = events.message().await {
-                told.lock().expect("events").push(event);
+            loop {
+                match events.message().await {
+                    Ok(Some(event)) => told.lock().expect("events").push(event),
+                    Ok(None) => return,
+                    Err(why) => {
+                        *ended.lock().expect("the end") = Some(why);
+                        return;
+                    }
+                }
             }
         });
         Self {
@@ -83,15 +105,16 @@ impl Tenant {
             advisory,
             workflow,
             events: seen,
+            end,
         }
     }
 
-    fn told(&self) -> Vec<pb::TelemetryEvent> {
+    pub(super) fn told(&self) -> Vec<pb::TelemetryEvent> {
         self.events.lock().expect("events").clone()
     }
 
     /// Waits until this is so of all it was told.
-    async fn until(&self, what: &str, is_so: impl Fn(&[pb::TelemetryEvent]) -> bool) {
+    pub(super) async fn until(&self, what: &str, is_so: impl Fn(&[pb::TelemetryEvent]) -> bool) {
         let deadline = Instant::now() + PATIENCE;
         while !is_so(&self.told()) {
             assert!(
@@ -104,14 +127,14 @@ impl Tenant {
     }
 }
 
-fn named(workflow_ref: Option<pb::WorkflowRef>) -> pb::WorkflowCorrelation {
+pub(super) fn named(workflow_ref: Option<pb::WorkflowRef>) -> pb::WorkflowCorrelation {
     pb::WorkflowCorrelation {
         workflow_ref,
         ..pb::WorkflowCorrelation::default()
     }
 }
 
-async fn follow(
+pub(super) async fn follow(
     advisory: &mut WorkflowAdvisoryServiceClient<Channel>,
     workflow: pb::WorkflowCorrelation,
 ) -> Result<tonic::Streaming<pb::TelemetryEvent>, tonic::Status> {
@@ -228,7 +251,7 @@ async fn then_stops(w: &mut KisekiWorld, seconds: u64) {
 }
 
 /// What the server's metrics say about workflows.
-async fn metrics(w: &KisekiWorld) -> Vec<(String, f64)> {
+pub(super) async fn metrics(w: &KisekiWorld) -> Vec<(String, f64)> {
     let url = cluster(w).node(1).admin_url("metrics");
     let text = reqwest::get(url).await.expect("metrics").text().await;
     let text = text.expect("text");

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/budget.rs
++++ b/crates/kiseki-advisory/src/budget.rs
+@@ -68,7 +68,6 @@
+         if all > self.config.prefetch_bytes_per_sec {
+             return Err(AdvisoryError::PrefetchBudgetExceeded);
+         }
+-        self.prefetched_this_window = all;
+         Ok(())
+     }
+ 

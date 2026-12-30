@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-advisory/src/tenants.rs b/crates/kiseki-advisory/src/tenants.rs
 --- a/crates/kiseki-advisory/src/tenants.rs
 +++ b/crates/kiseki-advisory/src/tenants.rs
-@@ -203,7 +203,7 @@
+@@ -236,7 +236,7 @@
      /// The turn of `who`, to wait for.
      #[must_use]
      pub fn turn(&self, who: Option<OrgId>) -> Arc<tokio::sync::Mutex<()>> {
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-advisory/src/tenants.rs b/crates/kiseki-advisory/src/
 +        self.with(who.and(None), |of, _| Arc::clone(&of.turn)) // MUTANT: one for the node
      }
  
-     /// One hint of `who`, which `fits` or is too large. It is counted, whatever becomes of it.
+     /// One hint of `who`, `judged` as it is. It is counted, whatever becomes of it.

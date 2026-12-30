@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -745,7 +745,6 @@
+                 let all = Arc::clone(self.compositions.get().ok_or_else(cannot)?);
+                 let look = may_be_temp(all, self.tenants.lookups(who), who, of);
+                 let looked = tokio::select! {
+-                    () = self.stops() => return Err(stopping()),
+                     looked = tokio::time::timeout(LOOK_MAX, look) => looked,
+                 };
+                 let judged = looked.map_err(|_| cannot())?.map_err(|_| cannot())?;

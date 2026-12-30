@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -145,7 +145,7 @@
+     pub fn may_go_on(&self, bounds: &HintBounds) -> Result<(), AdvisoryError> {
+         if bounds.allows(self.profile, self.class) {
+             Ok(())
+-        } else if bounds.profiles.has(self.profile) {
++        } else if true {
+             Err(AdvisoryError::PriorityRevoked)
+         } else {
+             Err(AdvisoryError::ProfileRevoked)

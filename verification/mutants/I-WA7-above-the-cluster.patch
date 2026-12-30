@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/advisory_policy.rs
++++ b/crates/kiseki-control/src/advisory_policy.rs
+@@ -262,7 +262,7 @@
+         asked.max_concurrent_workflows,
+         asked.max_phases_per_workflow,
+         asked.prefetch_bytes_per_sec,
+-    ) && asked.subscriptions <= above.subscriptions
++    ) | true && asked.subscriptions <= above.subscriptions
+ }
+ 
+ fn lower(a: &HintBudget, b: &HintBudget) -> HintBudget {

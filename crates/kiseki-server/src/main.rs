@@ -200,11 +200,14 @@ fn main() {
     // gateway reads its copy for `x-kiseki-workflow-ref` validation,
     // which is replaced before a `DeclareWorkflow` is answered
     // (ADR-021 §3.b, §12 D8).
-    let workflow_table = kiseki_advisory::WorkflowTable::new();
+    let rules = kiseki_advisory::rules::RulesSlot::default();
+    let workflow_table = kiseki_advisory::WorkflowTable::under(rules.clone());
     let advisory_links = runtime::AdvisoryLinks {
+        rules,
         known: workflow_table.known(),
         audit: std::sync::Arc::default(),
         own_use: std::sync::Arc::default(),
+        compositions: std::sync::Arc::default(),
         recorder: std::sync::Arc::default(),
         service: std::sync::Arc::default(),
     };

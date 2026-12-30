@@ -1,11 +1,11 @@
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -606,7 +606,7 @@
-         let (outcome, error) = match self.tenants.hint(caller.tenant, Some(*bound), fits) {
-             Ok(()) => (hint_ack::Outcome::Accepted, None),
-             // A record for each, so not more than the tenant gets of those.
--            Err(why @ AdvisoryError::HintTooLarge) if self.tenants.may_record(caller.tenant) => {
-+            Err(why @ AdvisoryError::HintTooLarge) => {
-                 self.over_budget(caller.tenant, "hint", &why).await?;
-                 (
-                     hint_ack::Outcome::Rejected,
+@@ -701,7 +701,7 @@
+                     Some(Ok(())) => (hint_ack::Outcome::Accepted, None, Hinted::Accepted),
+                     None => (hint_ack::Outcome::Rejected, None, Hinted::Invalid),
+                     // A record for each, so not more than the tenant gets of those.
+-                    Some(Err(_)) if !self.tenants.may_refuse_hint(who) => {
++                    Some(Err(_)) if !self.tenants.may_refuse_hint(who) && false => {
+                         (hint_ack::Outcome::Throttled, None, Hinted::Throttled)
+                     }
+                     Some(Err(why)) => {

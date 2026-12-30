@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -748,7 +748,7 @@
+                     () = self.stops() => return Err(stopping()),
+                     looked = tokio::time::timeout(LOOK_MAX, look) => looked,
+                 };
+-                let judged = looked.map_err(|_| cannot())?.map_err(|_| cannot())?;
++                let judged = looked.map_err(|_| cannot())?.unwrap_or(Ok(()));
+                 // That can have taken a while.
+                 self.is_on(who)?;
+                 Ok(judged)

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -684,6 +684,7 @@
+         let charged = self
+             .tenants
+             .charge(who, of, if fits { prefetch } else { 0 });
++        if asks.is_none() { return Ok(Some(acknowledged(hint_id, hint_ack::Outcome::Rejected, None))); }
+         let (outcome, error) = match charged {
+             Err(why @ AdvisoryError::PrefetchBudgetExceeded) => (
+                 hint_ack::Outcome::Throttled,

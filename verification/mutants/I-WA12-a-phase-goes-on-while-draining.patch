@@ -1,0 +1,12 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -890,9 +890,6 @@
+ /// [`AdvisoryError::AdvisoryDisabled`].
+ fn may_advance(entry: &WorkflowEntry, next: PhaseId, holds: &InForce) -> Result<(), AdvisoryError> {
+     entry.clone().advance_phase(next)?;
+-    if !holds.state.allows_declare() {
+-        return Err(AdvisoryError::AdvisoryDisabled);
+-    }
+     let most = holds.budget.max_phases_per_workflow;
+     if entry.phases() >= u64::from(most) {
+         return Err(AdvisoryError::BudgetExceeded(

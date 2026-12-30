@@ -9,22 +9,17 @@ use tokio::time::Instant;
 
 use crate::error::AdvisoryError;
 
-/// Budget configuration for a workload.
-#[derive(Clone, Debug)]
-pub struct BudgetConfig {
-    /// Maximum hints per second.
-    pub hints_per_sec: u32,
-    /// Maximum concurrent workflows.
-    pub max_concurrent_workflows: u32,
-    /// Maximum phases per workflow.
-    pub max_phases_per_workflow: u32,
-}
+pub use kiseki_common::advisory::HintBudget as BudgetConfig;
 
 /// Token-bucket enforcer for a single workload.
 pub struct BudgetEnforcer {
     config: BudgetConfig,
+    /// The budget of the next window.
+    next: BudgetConfig,
     /// Hints consumed in the current window.
     hints_this_window: u32,
+    /// Bytes of prefetches declared in the current window.
+    prefetched_this_window: u64,
     /// Workflows declared in the current window.
     declares_this_window: u32,
     /// When the window began.
@@ -42,7 +37,9 @@ impl BudgetEnforcer {
     pub fn new(config: BudgetConfig) -> Self {
         Self {
             config,
+            next: config,
             hints_this_window: 0,
+            prefetched_this_window: 0,
             declares_this_window: 0,
             window: None,
             active_workflows: 0,
@@ -59,6 +56,25 @@ impl BudgetEnforcer {
         }
         self.hints_this_window += 1;
         Ok(())
+    }
+
+    /// Take `bytes` of the prefetches of this second. One that is larger than all of them is never
+    /// taken.
+    ///
+    /// # Errors
+    /// There are not so many left.
+    pub fn try_prefetch(&mut self, bytes: u64) -> Result<(), AdvisoryError> {
+        let all = self.prefetched_this_window.saturating_add(bytes);
+        if all > self.config.prefetch_bytes_per_sec {
+            return Err(AdvisoryError::PrefetchBudgetExceeded);
+        }
+        self.prefetched_this_window = all;
+        Ok(())
+    }
+
+    /// From the next window on this is the budget (I-WA18).
+    pub fn set(&mut self, config: BudgetConfig) {
+        self.next = config;
     }
 
     /// Try to declare a new workflow. Returns `Err` if at capacity.
@@ -89,7 +105,9 @@ impl BudgetEnforcer {
 
     /// Begin a new window.
     pub fn reset_window(&mut self) {
+        self.config = self.next;
         self.hints_this_window = 0;
+        self.prefetched_this_window = 0;
         self.declares_this_window = 0;
     }
 
@@ -107,6 +125,12 @@ impl BudgetEnforcer {
     pub fn is_unused(&mut self, now: Instant) -> bool {
         self.at(now);
         self.active_workflows == 0 && self.hints_this_window == 0 && self.declares_this_window == 0
+    }
+
+    /// What holds in this window.
+    #[must_use]
+    pub fn budget(&self) -> BudgetConfig {
+        self.config
     }
 
     /// Current hint usage in this window.
@@ -131,6 +155,7 @@ mod tests {
             hints_per_sec: 3,
             max_concurrent_workflows: 2,
             max_phases_per_workflow: 10,
+            ..BudgetConfig::default()
         }
     }
 
@@ -147,6 +172,20 @@ mod tests {
         // Reset allows more.
         enforcer.reset_window();
         assert!(enforcer.try_hint().is_ok());
+    }
+
+    #[test]
+    fn prefetches_of_a_second_add_up() {
+        let mut enforcer = BudgetEnforcer::new(BudgetConfig {
+            prefetch_bytes_per_sec: 1000,
+            ..test_config()
+        });
+        assert!(enforcer.try_prefetch(600).is_ok());
+        assert!(enforcer.try_prefetch(401).is_err());
+        assert!(enforcer.try_prefetch(400).is_ok());
+        assert!(enforcer.try_prefetch(1).is_err());
+        enforcer.reset_window();
+        assert!(enforcer.try_prefetch(1000).is_ok());
     }
 
     #[test]
@@ -169,6 +208,7 @@ mod tests {
             hints_per_sec: 1,
             max_concurrent_workflows: 1,
             max_phases_per_workflow: 10,
+            ..BudgetConfig::default()
         };
         let mut enforcer = BudgetEnforcer::new(config);
 

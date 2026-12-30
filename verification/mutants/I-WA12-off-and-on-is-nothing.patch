@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -46,7 +46,7 @@
+     /// was not since it was declared.
+     #[must_use]
+     pub fn goes_on(&self, holds: &InForce) -> bool {
+-        holds.state.allows_hints() && holds.times_disabled == self.times_disabled
++        holds.state.allows_hints()
+     }
+ 
+     /// As [`Self::goes_on`]. Who cannot tell what holds serves nobody.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -212,7 +212,7 @@
+         let next = loop {
+             tokio::select! {
+                 next = &mut next => break next,
+-                () = tokio::time::sleep(LOOK) => if is_on(&tenants, caller).is_err() {
++                () = tokio::time::sleep(LOOK) => if false && is_on(&tenants, caller).is_err() {
+                     tracing::debug!(%peer, "advisory TCP: the service was switched off");
+                     return;
+                 }

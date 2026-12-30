@@ -1,0 +1,12 @@
+--- a/crates/kiseki-control/src/grpc/advisory_policy.rs
++++ b/crates/kiseki-control/src/grpc/advisory_policy.rs
+@@ -16,7 +16,8 @@
+ /// Whose policy it is about, if whoever asks may ask that. `None` is the cluster's.
+ fn whose<T>(request: &Request<T>, cluster: bool) -> Result<Option<OrgId>, Status> {
+     if cluster {
+-        require_admin(request).map(|()| None)
++        let _ = require_admin(request);
++        Ok(None)
+     } else {
+         require_tenant_admin(request).map(Some)
+     }

@@ -1260,6 +1260,8 @@ impl OpenRaftControlStore {
             | ControlCommand::SetOperationRecords { .. }
             // The gateway asks the state machine at every read (I-K9).
             | ControlCommand::SetLongestPin { .. }
+            // The advisory service looks at what holds with each call and hint.
+            | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordTenantTags { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
             ControlCommand::SetNodeDraining { node_id, draining } => {

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -602,7 +602,7 @@
-                 )));
+@@ -679,7 +679,7 @@
+                 (Vec::new(), HintSize::Bytes(0))
              }
          };
 -        let fits = size.fits() && hint_id.len() <= HINT_ID_MAX;
 +        let fits = { let _ = size.fits(); true } && hint_id.len() <= HINT_ID_MAX;
-         let (outcome, error) = match self.tenants.hint(caller.tenant, Some(*bound), fits) {
-             Ok(()) => (hint_ack::Outcome::Accepted, None),
-             // A record for each, so not more than the tenant gets of those.
+         let (who, of) = (caller.tenant, Some(*bound));
+         let charged = self
+             .tenants

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/advisory_policy.rs
++++ b/crates/kiseki-control/src/grpc/advisory_policy.rs
+@@ -133,7 +133,7 @@
+         };
+         let to = asked.profiles.iter().map(one);
+         let to = to.collect::<Result<Profiles, Status>>()?;
+-        all.push(Bound::Profiles((!asked.profiles.is_empty()).then_some(to)));
++        all.push(Bound::Profiles(Some(to)));
+     }
+     if all.is_empty() {
+         return Err(Status::invalid_argument("name what to change"));

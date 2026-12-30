@@ -122,12 +122,13 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-**137 of 161** proven functions are in the finished programs (2026-12-30: `nm` on
+**142 of 161** proven functions are in the finished programs (2026-12-30: `nm` on
 debug builds of the server, the keyserver, the admin tools, the client with all its features and the C library,
 where the linker has dropped what no entry point leads to). This is the figure to quote. `verification/linked-kernels.py` counts it (`make linked-kernels`, and CI on every PR) and fails for a function that is in no program and not in `linked-kernels-missing.txt`, which only gets shorter.
 `kernel-coverage.py` counts by names and one step deep, and is too kind:
 it says **154/161** referenced from production (7 orphaned,
 7 allowlisted, 2 wrapper-only, 9 test-only, which would be 143 reached), re-measured 2026-12-30, after
+five of `advisory_policy_kernel` came into the server with the advisory policy (their names had been found before), and before that
 the five of the mount's bridge came into the client (the names had always been found), and before that
 `fenced_write_check_order` gained its caller `kiseki_log`'s leases, and before that
 `can_evict_draining_node`, `node_state_transition_valid`, `node_is_voter_replacement_eligible`, `is_cross_shard_exdev` and `skew_abs_ms` came into the programs and `extent_end_saturating` left the proofs, and before that

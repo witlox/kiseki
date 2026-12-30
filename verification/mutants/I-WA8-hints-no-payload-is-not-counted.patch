@@ -1,10 +1,11 @@
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -593,7 +593,6 @@
-                 (c.hint_id.clone(), HintSize::Bytes(c.encoded_len()))
-             }
-             None => {
--                self.tenants.no_hint(caller.tenant, Some(*bound));
-                 // Such as one that only a later version knows.
-                 return Ok(Some(acknowledged(
-                     Vec::new(),
+@@ -699,7 +699,7 @@
+                 };
+                 let (outcome, error, hinted) = match judged {
+                     Some(Ok(())) => (hint_ack::Outcome::Accepted, None, Hinted::Accepted),
+-                    None => (hint_ack::Outcome::Rejected, None, Hinted::Invalid),
++                    None => (hint_ack::Outcome::Rejected, None, Hinted::Throttled),
+                     // A record for each, so not more than the tenant gets of those.
+                     Some(Err(_)) if !self.tenants.may_refuse_hint(who) => {
+                         (hint_ack::Outcome::Throttled, None, Hinted::Throttled)

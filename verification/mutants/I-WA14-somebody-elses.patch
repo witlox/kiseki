@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/bounds.rs
++++ b/crates/kiseki-advisory/src/bounds.rs
+@@ -107,7 +107,7 @@
+         });
+         let (found, may_miss) = looked.await.map_err(|_| Unknown)??;
+         // Without TLS nobody says who asks.
+-        let owns = found.is_some_and(|(owner, _)| who.is_none_or(|who| who == owner));
++        let owns = found.is_some_and(|(owner, _)| who.is_none_or(|who| who == owner || true));
+         match (uniform_scope_error_code(found.is_some(), owns), found) {
+             (0, Some(place)) => break place,
+             _ if may_miss => return Err(Unknown),

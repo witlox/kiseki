@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -1019,7 +1019,7 @@
+             let life = Life {
+                 owner: who,
+                 since: Some(Instant::now()),
+-                ttl: if now.is_ok() {
++                ttl: if now.is_ok() || true {
+                     Duration::from_secs(ttl)
+                 } else {
+                     // Not 0, which is for ever.

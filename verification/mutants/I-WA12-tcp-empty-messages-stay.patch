@@ -1,0 +1,12 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -229,9 +229,6 @@
+         }
+         // An empty message keeps the place for no longer than the certificate does.
+         if msg_len == 0 && caller.is_valid() {
+-            if is_on(&tenants, caller).is_err() {
+-                break;
+-            }
+             continue;
+         }
+ 

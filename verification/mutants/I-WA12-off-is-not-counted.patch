@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/advisory_policy.rs
++++ b/crates/kiseki-control/src/advisory_policy.rs
+@@ -179,7 +179,7 @@
+                     return Err(Refused::Transition { from, to: *to });
+                 }
+                 level.state = *to;
+-                level.times_disabled += u64::from(*to == OptOut::Disabled);
++                
+             }
+             Change::Amounts(amounts) => {
+                 // Only what is asked for now is judged: what was set before may be above what
