@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/retirement.rs
++++ b/crates/kiseki-keymanager/src/retirement.rs
+@@ -66,7 +66,7 @@
+     /// Whether it was so for `keep_ms`, and still is at `now_ms`.
+     #[must_use]
+     pub const fn is_through(&self, keep_ms: u64, now_ms: u64) -> bool {
+-        self.lasted_ms >= keep_ms && now_ms.abs_diff(self.last_ms) <= GAP_MS
++        self.lasted_ms >= keep_ms
+     }
+ }
+ 

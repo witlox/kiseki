@@ -3975,6 +3975,94 @@ fn format_keys_status(body: &str) -> String {
             json_bool(e, "is_current").unwrap_or(false),
         );
     }
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    if let Some(retirement) = body.get("retirement").filter(|r| r.is_object()) {
+        out.push_str(&format_retirement(retirement));
+    }
+    out
+}
+
+/// How far it is with the old keys that somebody has asked to retire.
+fn format_retirement(all: &serde_json::Value) -> String {
+    const DAY_MS: u64 = 86_400_000;
+    let text = |name: &str| all[name].as_str().unwrap_or("?").to_owned();
+    let number = |name: &str| all[name].as_u64().unwrap_or(0);
+    let mut out = format!(
+        "\n{BOLD}Retiring:{RESET} all epochs up to {}\n  asked by {} at {}: {}\n  id {}\n",
+        number("up_to"),
+        text("by"),
+        records_read::shown(number("asked_at_ms")),
+        text("reason"),
+        text("id"),
+    );
+    let since = number("quiet_since_ms");
+    let is_open = all["waits_for_words_only"] == true;
+    let _ = if since == 0 {
+        // The nodes below say what is known.
+        writeln!(
+            out,
+            "  It is not so yet that nobody has anything under these keys."
+        )
+    } else {
+        writeln!(
+            out,
+            "  Nobody has anything under these keys since {}: {} of {} days.{}",
+            records_read::shown(since),
+            number("quiet_ms") / DAY_MS,
+            number("keep_ms") / DAY_MS,
+            if all["through"] == true {
+                " That is enough."
+            } else {
+                ""
+            },
+        )
+    };
+    if since > 0 {
+        let _ = writeln!(
+            out,
+            "  The nodes said so last at {}. While they do not, no time passes.",
+            records_read::shown(number("quiet_last_ms")),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  This is what the keyservers said at {}.",
+        records_read::shown(number("heard_at_ms")),
+    );
+    if let Some(why) = all["why"].as_str() {
+        let _ = writeln!(out, "  What the nodes have is not known: {why}");
+    }
+    if is_open
+        && all["nodes"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|n| n["state"] == "not known"))
+    {
+        let _ = writeln!(
+            out,
+            "  No node is known to have something, but not all have told."
+        );
+    }
+    for node in all["nodes"].as_array().into_iter().flatten() {
+        let kinds = [
+            ("chunk_parts", "parts of chunks"),
+            ("slab_parts", "parts of slabs"),
+            ("small_objects", "small objects"),
+            ("logs", "logs of shards"),
+            ("closed_shards", "closed shards"),
+        ];
+        let some = kinds.iter().filter_map(|(name, what)| {
+            let n = node[*name].as_u64().filter(|n| *n > 0)?;
+            Some(format!("{n} {what}"))
+        });
+        let some = some.collect::<Vec<_>>().join(", ");
+        let state = node["state"].as_str().unwrap_or("?");
+        let _ = writeln!(
+            out,
+            "  node {}: {state}{}{some}",
+            node["node_id"].as_u64().unwrap_or(0),
+            if some.is_empty() { "" } else { ": " },
+        );
+    }
     out
 }
 
@@ -4859,5 +4947,53 @@ mod tests {
             }
             _ => panic!("expected AuditQuery"),
         }
+    }
+
+    /// How far it is with old keys, for each node that is not through.
+    #[test]
+    fn the_status_of_the_keys_names_what_is_left() {
+        let body = r#"{"available":true,"current_epoch":4,"epochs":[{"epoch":4,"is_current":true}],
+            "retirement":{"id":"an-id","up_to":3,"by":"carol","reason":"each quarter",
+            "asked_at_ms":0,"quiet_since_ms":0,"quiet_last_ms":0,"quiet_ms":0,"heard_at_ms":86400000,"keep_ms":604800000,"through":false,
+            "waits_for_words_only":false,"nodes":[{"node_id":1,"state":"nothing left"},
+            {"node_id":2,"state":"has some","chunk_parts":7,"slab_parts":0,"logs":1},
+            {"node_id":3,"state":"not known"}]}}"#;
+        let text = format_keys_status(body);
+        for part in [
+            "all epochs up to 3",
+            "asked by carol at 1970-01-01T00:00:00.000Z: each quarter",
+            "not so yet",
+            "the keyservers said at 1970-01-02T00:00:00.000Z",
+            "node 1: nothing left\n",
+            "node 2: has some: 7 parts of chunks, 1 logs of shards\n",
+            "node 3: not known\n",
+        ] {
+            assert!(text.contains(part), "{part:?} is not in {text}");
+        }
+
+        let quiet = body
+            .replace(
+                r#""quiet_since_ms":0,"quiet_last_ms":0,"quiet_ms":0"#,
+                r#""quiet_since_ms":86400000,"quiet_last_ms":864000000,"quiet_ms":691200000"#,
+            )
+            .replace(r#""through":false"#, r#""through":true"#);
+        let text = format_keys_status(&quiet);
+        assert!(
+            text.contains("since 1970-01-02T00:00:00.000Z: 8 of 7 days. That is enough."),
+            "{text}"
+        );
+        assert!(
+            text.contains("said so last at 1970-01-11T00:00:00.000Z"),
+            "{text}"
+        );
+        assert!(!text.contains("not all have told"), "{text}");
+        let open = body.replace(
+            r#""waits_for_words_only":false"#,
+            r#""waits_for_words_only":true"#,
+        );
+        assert!(format_keys_status(&open).contains("not all have told"));
+
+        let idle = r#"{"available":true,"current_epoch":4,"epochs":[],"retirement":null}"#;
+        assert!(!format_keys_status(idle).contains("Retiring"));
     }
 }

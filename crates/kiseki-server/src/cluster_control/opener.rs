@@ -17,6 +17,8 @@ pub(crate) enum Job {
     Open { parent: ShardId, new: ShardId },
     /// Close a shard whose split was given up.
     Close(ShardId),
+    /// Delete the files of such a shard.
+    Remove(ShardId),
 }
 
 #[derive(Default)]

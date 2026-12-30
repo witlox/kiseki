@@ -152,6 +152,7 @@ async fn a_shard_that_nobody_writes_to_lets_go_of_what_is_old() {
         (left.in_state, left.in_snapshot, left.in_log),
         (2, true, true)
     );
+    assert!(left.is_something());
     let nothing = store
         .state()
         .await
@@ -176,7 +177,10 @@ async fn a_shard_that_nobody_writes_to_lets_go_of_what_is_old() {
     // And so it is after a restart.
     store.shutdown().await;
     let store = open(dir.path(), &bytes, false).await;
-    assert_eq!(store.let_go(1, true).await.unwrap().in_state, 0);
+    // It has to look anew, and that it does not know yet is nothing that it has found.
+    let left = store.let_go(1, true).await.unwrap();
+    assert_eq!((left.in_state, left.in_snapshot), (0, true));
+    assert!(!left.is_nothing() && !left.is_something(), "{left:?}");
     lets_all_go(&store, 1).await;
 }
 
@@ -262,6 +266,8 @@ async fn one_comes_and_goes(is_purged: bool) {
         (left.in_state, left.in_snapshot, left.in_log),
         (0, true, !is_purged)
     );
+    // It cannot know what was in an entry that it has not read.
+    assert_eq!(left.is_something(), !is_purged);
     lets_all_go(&store, 1).await;
     assert_eq!(on_disk(&store, dir.path(), &late), (false, false));
 }

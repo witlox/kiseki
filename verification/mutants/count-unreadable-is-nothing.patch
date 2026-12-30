@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -343,7 +343,7 @@
+                 let mut read = 0;
+                 let last = store.objects_behind(after, |id, bytes| {
+                     read += bytes.len();
+-                    if may_be_old_object(bytes, up_to) {
++                    if kiseki_log::old_keys::is_old_object(bytes, up_to) {
+                         old.insert(id);
+                     }
+                     read < PART && old.len() < at_once

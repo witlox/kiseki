@@ -72,6 +72,9 @@ pub struct KeyserverConfig {
     /// D26a objection window for a break-glass shred
     /// (`KISEKI_KEYSERVER_SHRED_WINDOW_SECS`, default 24 h).
     pub shred_window: std::time::Duration,
+    /// ADR-003 Rev 3: how long nobody may have anything under a retired system key
+    /// (`KISEKI_KEYSERVER_RETIRED_KEEP_DAYS`, default 7).
+    pub retired_keep: std::time::Duration,
     /// The deployment profile (`KISEKI_PROFILE`, unset = production).
     pub profile: kiseki_common::profile::Profile,
     /// Where key-lifecycle records are committed (I-A7); `None` only under
@@ -186,6 +189,29 @@ fn audit_target(
     }))
 }
 
+fn retired_keep(
+    get: &dyn Fn(&str) -> Option<String>,
+    is_production: bool,
+) -> Result<std::time::Duration, KeyserverError> {
+    const NAME: &str = "KISEKI_KEYSERVER_RETIRED_KEEP_DAYS";
+    // A node's count can be two days old. All that count at the end began after the quiet days did.
+    const AT_LEAST: u16 = 3;
+    let days = match get(NAME) {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u16>().map_err(|_| {
+            KeyserverError::Config(format!(
+                "{NAME} must be a whole number of days, 65535 at most"
+            ))
+        })?,
+        _ => return Ok(crate::retirement::DEFAULT_RETIRED_KEEP),
+    };
+    if days < AT_LEAST && is_production {
+        return Err(KeyserverError::Config(format!(
+            "{NAME} is at least {AT_LEAST} under the production profile"
+        )));
+    }
+    Ok(std::time::Duration::from_secs(u64::from(days) * 86_400))
+}
+
 impl KeyserverConfig {
     /// Read the configuration from the process environment.
     ///
@@ -241,6 +267,7 @@ impl KeyserverConfig {
                 shred_window.as_secs()
             )));
         }
+        let retired_keep = retired_keep(get, profile.is_production())?;
         let audit = audit_target(get)?;
         // ADR-057 §3: a deployment with no audit log fails to start.
         if audit.is_none() && profile.is_production() {
@@ -269,6 +296,7 @@ impl KeyserverConfig {
                 .filter(|v| !v.is_empty())
                 .map(Into::into),
             shred_window,
+            retired_keep,
             profile,
             audit,
         })
@@ -453,7 +481,8 @@ pub async fn run(
     let result = Server::builder()
         .add_service(KeyManagerServiceServer::new(
             KeyManagerGrpc::delivering(Arc::clone(&store), Arc::clone(&audit))
-                .with_profile(config.profile.name()),
+                .with_profile(config.profile.name())
+                .with_retired_keep(config.retired_keep),
         ))
         .add_service(TenantKeyStoreServiceServer::new(
             TenantKeyStoreGrpc::new(Arc::clone(&tenants), audit, retention)
@@ -560,6 +589,24 @@ mod tests {
         .audit
         .unwrap();
         assert_eq!(audit.ca_path, PathBuf::from(ca.1));
+    }
+
+    #[test]
+    fn a_retired_key_is_kept_for_a_week_unless_somebody_says_otherwise() {
+        let keep = |profile, days| {
+            let mut env = BASE.to_vec();
+            env.push(("KISEKI_KEYSERVER_AUDIT_ADDRS", "n1.example:9100"));
+            env.push(("KISEKI_PROFILE", profile));
+            env.push(("KISEKI_KEYSERVER_RETIRED_KEEP_DAYS", days));
+            let config = KeyserverConfig::from_lookup(&lookup(&env));
+            let keep = config.map(|c| c.retired_keep.as_secs() / 86_400);
+            keep.map_err(|e| e.to_string())
+        };
+        assert_eq!(keep("production", ""), Ok(7));
+        assert_eq!(keep("production", "3"), Ok(3));
+        assert!(keep("production", "2").unwrap_err().contains("at least 3"));
+        assert_eq!(keep("test", "0"), Ok(0));
+        assert!(keep("test", "-1").is_err());
     }
 
     #[test]

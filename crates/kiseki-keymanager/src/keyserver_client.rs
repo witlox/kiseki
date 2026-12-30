@@ -20,7 +20,9 @@ use futures::stream::{FuturesUnordered, StreamExt as _};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_proto::v1::key_manager_service_client::KeyManagerServiceClient;
-use kiseki_proto::v1::{CurrentEpochRequest, FetchMasterKeyRequest};
+use kiseki_proto::v1::{
+    CurrentEpochRequest, FetchMasterKeyRequest, ReportRetirementRequest, SystemKeyRetirement,
+};
 use kiseki_transport::config::TlsConfig;
 use kiseki_transport::roles::ROLE_KEYSERVER;
 use rustls::pki_types::ServerName;
@@ -195,6 +197,8 @@ pub struct MasterKeyEpochs {
     /// The epoch up to which all are being retired (ADR-003 Rev 3), and by
     /// which request.
     pub retiring: Option<Retiring>,
+    /// All that the group says of that request.
+    pub retirement: Option<SystemKeyRetirement>,
 }
 
 /// What the key group says of a [`crate::retirement::Retirement`] to a node.
@@ -257,6 +261,37 @@ pub async fn fetch_master_key_epochs(
     })
 }
 
+/// Tell the key group whether the storage nodes have nothing any more under the
+/// epochs of the retirement `id`. Only its leader takes that.
+///
+/// # Errors
+/// Nobody took it; the error names every attempt.
+pub async fn report_retirement(
+    cfg: &KeyserverClientConfig,
+    id: uuid::Uuid,
+    has_nothing: bool,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for addr in &cfg.addrs {
+        let request = ReportRetirementRequest {
+            id: id.as_bytes().to_vec(),
+            has_nothing,
+        };
+        let answer = match connect(cfg, addr).await {
+            Ok(mut client) => client.report_retirement(request).await,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        match answer {
+            Ok(_) => return Ok(()),
+            Err(s) => errors.push(format!("keyserver {addr}: {}", s.message())),
+        }
+    }
+    Err(errors.join("; "))
+}
+
 fn check_of(key: &SystemMasterKey) -> Result<[u8; 16], String> {
     kiseki_crypto::hkdf::master_key_check(key).map_err(|e| e.to_string())
 }
@@ -273,6 +308,7 @@ async fn epochs_from(
         .map_err(|s| format!("keyserver {addr}: CurrentEpoch: {}", s.message()))?
         .into_inner();
     let profile = resp.profile.clone();
+    let retirement = resp.retirement.clone();
     let retiring = resp.retirement.as_ref().and_then(|r| {
         Some(Retiring {
             id: uuid::Uuid::from_slice(&r.id).ok()?,
@@ -333,6 +369,7 @@ async fn epochs_from(
         profile,
         checks,
         retiring,
+        retirement,
     })
 }
 

@@ -752,8 +752,13 @@ async fn a_node_takes_the_newest_answer_of_the_keyservers() {
 /// storage nodes hear of it with their next question, until it is cancelled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_hears_which_epochs_are_being_retired() {
-    use kiseki_keymanager::keyserver_client::{fetch_master_key_epochs, Retiring};
-    use kiseki_proto::v1::{CancelRetirementRequest, RetireSystemKeysRequest};
+    use kiseki_keymanager::keyserver_client::{
+        fetch_master_key_epochs, report_retirement, Retiring,
+    };
+    use kiseki_proto::v1::{
+        CancelRetirementRequest, CurrentEpochRequest, ReportRetirementRequest,
+        RetireSystemKeysRequest,
+    };
     let dir = tempfile::tempdir().unwrap();
     let ca = test_ca("kiseki test cluster CA");
     let port = keyserver_after(&ca, 2).await;
@@ -785,6 +790,29 @@ async fn a_node_hears_which_epochs_are_being_retired() {
         up_to: kiseki_common::tenancy::KeyEpoch(2),
     };
     assert_eq!(heard().await, Some(retiring));
+
+    // What the storage nodes have is theirs to say, and whoever asks is told.
+    let mut asks = node_client(&ca, port).await;
+    let mut shown = async || {
+        let answer = asks.current_epoch(CurrentEpochRequest {}).await.unwrap();
+        let shown = answer.into_inner().retirement.unwrap();
+        let quiet = shown.quiet_since_ms > 0 && shown.quiet_last_ms > 0;
+        (quiet, shown.through)
+    };
+    let said = ReportRetirementRequest {
+        id: id.clone(),
+        has_nothing: true,
+    };
+    let err = admin.report_retirement(said).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+    assert_eq!(shown().await, (false, false));
+    report_retirement(&cfg, retiring.id, true).await.unwrap();
+    // Seven days are not over.
+    assert_eq!(shown().await, (true, false));
+    report_retirement(&cfg, retiring.id, false).await.unwrap();
+    assert_eq!(shown().await, (false, false));
+    let another = report_retirement(&cfg, uuid::Uuid::from_u128(1), true).await;
+    assert!(another.unwrap_err().contains("no retirement"));
 
     let cancel = CancelRetirementRequest {
         id,

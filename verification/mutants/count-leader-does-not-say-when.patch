@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/commands.rs
++++ b/crates/kiseki-server/src/cluster_control/commands.rs
+@@ -381,7 +381,7 @@
+             Self::RecordAccessRequest { request } => &mut request.requested_at_ms,
+             Self::AnswerAccessRequest { at_ms, .. } => at_ms,
+             Self::RecordKeyCount { counted, at_ms, .. } => {
+-                *at_ms = now_ms;
++                let _ = at_ms;
+                 if counted.began_ms > now_ms.saturating_add(AHEAD_MS) {
+                     // One of the two clocks is wrong, and nobody can say how old the count is. What
+                     // the node has found is there all the same, and what it said before is over.

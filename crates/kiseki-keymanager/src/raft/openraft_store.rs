@@ -76,7 +76,7 @@ use crate::error::KeyManagerError;
 use crate::health::{KeyManagerHealth, KeyManagerStatus};
 use crate::node_identity::NodeIdentitySource;
 use crate::raft_store::KeyCommand;
-use crate::retirement::Retirement;
+use crate::retirement::{Quiet, Retirement};
 
 type C = KeyTypeConfig;
 
@@ -620,5 +620,67 @@ impl KeyManagerOps for OpenRaftKeyStore {
 
     async fn retirement(&self) -> Option<Retirement> {
         self.state.lock().await.retirement.clone()
+    }
+
+    async fn storage_said(
+        &self,
+        id: uuid::Uuid,
+        has_nothing: bool,
+        at_ms: u64,
+    ) -> Result<(), KeyManagerError> {
+        let is_no_news = {
+            let state = self.state.lock().await;
+            state.quiet.is_none() && state.retirement.as_ref().is_some_and(|r| r.id == id)
+        };
+        if !has_nothing && is_no_news {
+            // The log of this group is kept for ever.
+            return Ok(());
+        }
+        self.change_retirement(KeyCommand::StorageSaid {
+            id,
+            has_nothing,
+            at_ms,
+        })
+        .await
+    }
+
+    async fn quiet(&self) -> Option<Quiet> {
+        self.state.lock().await.quiet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The nodes can have something for months, and their leader says so each hour. The log of this
+    /// group is kept for ever.
+    #[tokio::test]
+    async fn a_no_after_a_no_is_no_entry() {
+        let alone = BTreeMap::new();
+        let store = OpenRaftKeyStore::new(1, &alone, None, None).await.unwrap();
+        store.rotate().await.unwrap();
+        let wanted = Retirement {
+            id: Uuid::from_u128(1),
+            up_to: 1,
+            by: "an admin".into(),
+            reason: "each quarter".into(),
+            at_ms: 1,
+        };
+        store.retire(wanted.clone()).await.unwrap();
+        let entries = || store.state.lock();
+        let before = entries().await.last_applied_log;
+        let says = |id, has_nothing| store.storage_said(id, has_nothing, 5);
+        for _ in 0..3 {
+            says(wanted.id, false).await.unwrap();
+        }
+        assert_eq!(entries().await.last_applied_log, before);
+        // Of another retirement nobody is heard, whatever it is.
+        assert!(says(Uuid::from_u128(2), false).await.is_err());
+
+        says(wanted.id, true).await.unwrap();
+        assert!(store.quiet().await.is_some());
+        says(wanted.id, false).await.unwrap();
+        assert_eq!(store.quiet().await, None);
     }
 }

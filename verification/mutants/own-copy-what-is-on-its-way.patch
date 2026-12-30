@@ -1,10 +1,11 @@
 --- a/crates/kiseki-server/src/reseal/own_copy.rs
 +++ b/crates/kiseki-server/src/reseal/own_copy.rs
-@@ -279,7 +279,6 @@
+@@ -310,8 +310,6 @@
          // Those that came during the look can be where it had been already.
          if in_the_way == 0 && (from.or(still_from).is_some() || noted_now != noted) {
              left.why = Some("small objects are still on their way to this node".into());
 -            in_the_way = 1;
+-            left.is_guess = true;
          }
          left.small = Some(in_the_way);
          work.none = (in_the_way == 0).then(|| NoneLeft {

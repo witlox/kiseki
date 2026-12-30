@@ -150,6 +150,27 @@ pub struct OnDevice {
 /// got more nodes between two writes (I-L5): one is not the other.
 pub const WHOLE_COPY: u32 = u32::MAX;
 
+/// What a node's chunk store has under some system epochs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SealedUnder {
+    /// Fragments and whole copies, each set by itself: how many of which chunk.
+    pub parts: std::collections::HashMap<ChunkId, u64>,
+    /// Fragments of slabs. A slab holds whole envelopes, of any epoch, and is itself labelled
+    /// with epoch 0, which no key has.
+    pub of_slabs: u64,
+}
+
+impl SealedUnder {
+    /// With one more of `chunk`, if `epoch` is `up_to` or before.
+    pub(crate) fn count(&mut self, chunk: ChunkId, epoch: u64, up_to: u64) {
+        if epoch == 0 {
+            self.of_slabs += 1;
+        } else if epoch <= up_to {
+            *self.parts.entry(chunk).or_default() += 1;
+        }
+    }
+}
+
 /// Which fragments of a chunk belong together: those of one ciphertext, told
 /// by its authentication tag. A chunk's id comes from its content. So content
 /// that is stored again after a rotation of the system key has the same id and
@@ -322,6 +343,15 @@ pub trait ChunkOps {
     /// (`register_ec_chunk`) is neither.
     fn fragment_sets(&self, _chunk_id: &ChunkId, _index: u32) -> Vec<StoredSet> {
         Vec::new()
+    }
+
+    /// What the records have under `up_to` or an earlier epoch: also what nothing names, and on
+    /// devices that are away (ADR-003 Rev 3, step 6).
+    ///
+    /// # Errors
+    /// It cannot be told.
+    fn sealed_under(&self, _up_to: u64) -> Result<SealedUnder, ChunkError> {
+        Err(ChunkError::Io("sealed_under not implemented".into()))
     }
 
     /// Stores the fragment, or puts the whole copy ([`WHOLE_COPY`]) in the place of the one of

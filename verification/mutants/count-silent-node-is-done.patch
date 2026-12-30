@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/key_counts.rs
++++ b/crates/kiseki-server/src/cluster_control/key_counts.rs
+@@ -199,7 +199,7 @@
+                     verdict.left.insert(node, found);
+                 }
+                 _ => {
+-                    verdict.failed.insert(node);
++                    verdict.done.insert(node);
+                 }
+             }
+         }

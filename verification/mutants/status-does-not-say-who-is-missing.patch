@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -4032,7 +4032,7 @@
+     if let Some(why) = all["why"].as_str() {
+         let _ = writeln!(out, "  What the nodes have is not known: {why}");
+     }
+-    if is_open
++    if !is_open
+         && all["nodes"]
+             .as_array()
+             .is_some_and(|all| all.iter().any(|n| n["state"] == "not known"))

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/reseal/count.rs
++++ b/crates/kiseki-server/src/reseal/count.rs
+@@ -187,7 +187,6 @@
+         };
+         match self.leftovers.look().await {
+             Ok(closed) => {
+-                found.leftovers = closed.unexplained;
+                 found.failed |= closed.going > 0;
+             }
+             Err(why) => {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/openraft_store.rs
++++ b/crates/kiseki-keymanager/src/raft/openraft_store.rs
+@@ -632,7 +632,7 @@
+             let state = self.state.lock().await;
+             state.quiet.is_none() && state.retirement.as_ref().is_some_and(|r| r.id == id)
+         };
+-        if !has_nothing && is_no_news {
++        if !has_nothing && is_no_news && at_ms == 0 {
+             // The log of this group is kept for ever.
+             return Ok(());
+         }

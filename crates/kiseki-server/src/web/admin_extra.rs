@@ -3138,6 +3138,7 @@ async fn api_keys_status(State(state): State<UiState>) -> impl IntoResponse {
         "available": true,
         "current_epoch": current.0,
         "epochs": epochs,
+        "retirement": state.key_status.json().await,
     }))
 }
 
@@ -4451,6 +4452,7 @@ mod tests {
             rights: None,
             audit: Some(audit),
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
+            key_status: Arc::default(),
             tenants: None,
             namespaces: None,
             access_requests: None,

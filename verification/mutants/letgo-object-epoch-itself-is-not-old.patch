@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-log/src/old_keys.rs b/crates/kiseki-log/src/old_keys.rs
 --- a/crates/kiseki-log/src/old_keys.rs
 +++ b/crates/kiseki-log/src/old_keys.rs
-@@ -42,7 +42,7 @@
+@@ -51,7 +51,7 @@
  #[must_use]
  pub fn is_old_object(bytes: &[u8], up_to: u64) -> bool {
      let sealed = postcard::from_bytes::<Envelope>(bytes);
@@ -8,4 +9,4 @@
 +    sealed.is_ok_and(|sealed| sealed.system_epoch.0 < up_to)
  }
  
- /// The same of a write that waits.
+ /// The same of what is in a small store. Bytes that cannot be read do not say which key they need.

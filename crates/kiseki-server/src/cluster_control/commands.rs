@@ -13,6 +13,8 @@ use kiseki_common::{NodeDeviceInventory, PlacementPolicy, WorkloadParams};
 use kiseki_composition::rights::SealedRecord;
 use serde::{Deserialize, Serialize};
 
+use super::key_counts::{Counted, AHEAD_MS};
+
 /// One mutation to the cluster's namespace shard map.
 ///
 /// All variants are idempotent on replay so the state machine can
@@ -349,6 +351,15 @@ pub enum ControlCommand {
         /// What is changed.
         change: kiseki_control::advisory_policy::Change,
     },
+    /// ADR-003 Rev 3: what a node still has under system keys that are being retired.
+    RecordKeyCount {
+        /// Whose disks they are. A node speaks only for itself.
+        node: NodeId,
+        /// What it found.
+        counted: Counted,
+        /// When the leader took it, by its clock.
+        at_ms: u64,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -369,6 +380,16 @@ impl ControlCommand {
         let at = match &mut self {
             Self::RecordAccessRequest { request } => &mut request.requested_at_ms,
             Self::AnswerAccessRequest { at_ms, .. } => at_ms,
+            Self::RecordKeyCount { counted, at_ms, .. } => {
+                *at_ms = now_ms;
+                if counted.began_ms > now_ms.saturating_add(AHEAD_MS) {
+                    // One of the two clocks is wrong, and nobody can say how old the count is. What
+                    // the node has found is there all the same, and what it said before is over.
+                    counted.began_ms = now_ms;
+                    counted.found.failed = true;
+                }
+                return Ok(self);
+            }
             _ => return Ok(self),
         };
         if at.abs_diff(now_ms) > FORWARD_SKEW_MS {
@@ -574,6 +595,14 @@ impl std::fmt::Display for ControlCommand {
             Self::SetAdvisoryPolicy { tenant, change } => {
                 let org = tenant.map(|OrgId(org)| org);
                 write!(f, "SetAdvisoryPolicy(org={org:?}, {change:?})")
+            }
+            Self::RecordKeyCount { node, counted, .. } => {
+                let (id, found) = (counted.retirement, counted.found);
+                write!(
+                    f,
+                    "RecordKeyCount(node={}, retirement={id}, {found:?})",
+                    node.0
+                )
             }
             Self::SetReadStaleness {
                 namespace_id,

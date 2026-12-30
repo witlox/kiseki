@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/key_counts.rs
++++ b/crates/kiseki-server/src/cluster_control/key_counts.rs
+@@ -154,7 +154,7 @@
+                 && last.began_ms <= at_ms.saturating_add(AHEAD_MS)
+         };
+         let last = self.0.get(&node.0).filter(is_later);
+-        if let Some(last) = last.filter(|_| counted.found.is_nothing()) {
++        if let Some(last) = last {
+             return Err(format!(
+                 "node {} has counted later than that, at {} ms",
+                 node.0, last.began_ms

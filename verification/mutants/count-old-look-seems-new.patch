@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -195,7 +195,7 @@
+         let looked_ms = work.none.as_ref().map(|none| none.at_ms);
+         self.seen.send_replace(Some(Seen {
+             request: work.request,
+-            began_ms: looked_ms.map_or(began_ms, |at| at.min(began_ms)),
++            began_ms: looked_ms.map_or(began_ms, |_| began_ms),
+             left: left.clone(),
+         }));
+         work.left = Some(left);

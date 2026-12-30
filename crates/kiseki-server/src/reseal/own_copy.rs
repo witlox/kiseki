@@ -14,12 +14,14 @@ use kiseki_common::ids::{ChunkId, ChunkRef, CompositionId, OrgId, ShardId};
 use kiseki_common::ChunkRefLocation;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::Composition;
+use kiseki_control::iam::wall_clock_ms;
 use kiseki_crypto::envelope::Envelope;
 use kiseki_keymanager::keyserver_client::Retiring;
-use kiseki_log::old_keys::{is_old_object, StillOld};
+use kiseki_log::old_keys::{may_be_old_object, StillOld};
 use kiseki_log::traits::LogOps;
 use tokio::sync::watch;
 
+use super::count::Seen;
 use super::{IDLE, PAGE};
 
 const TAKEN_BACK: &str = "it was taken back";
@@ -61,19 +63,23 @@ pub(crate) struct OwnCopy {
     pub(crate) sealed_again: prometheus::IntCounter,
     pub(crate) shards_left: prometheus::IntGauge,
     pub(crate) small_left: prometheus::IntGauge,
+    /// What each pass found, for the count.
+    pub(crate) seen: watch::Sender<Option<Seen>>,
 }
 
 /// What a pass found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Left {
+pub(crate) struct Left {
     /// Those whose log still has something, or whose log cannot be asked.
-    shards: Vec<(ShardId, Option<StillOld>)>,
+    pub(super) shards: Vec<(ShardId, Option<StillOld>)>,
     /// `None`: not looked at, since a log that is replayed can bring some back.
-    small: Option<u64>,
+    pub(super) small: Option<u64>,
     /// Others whose tenant was crypto-shredded. They stand in nobody's way.
-    of_shredded: u64,
+    pub(super) of_shredded: u64,
+    /// Of the small objects that is only a guess: some are on their way, and nobody has seen an old one.
+    pub(super) is_guess: bool,
     /// Why, of one of them.
-    why: Option<String>,
+    pub(super) why: Option<String>,
 }
 
 impl Left {
@@ -102,6 +108,8 @@ struct Work {
 #[derive(Clone)]
 struct NoneLeft {
     at: Instant,
+    /// The same, ms since the epoch.
+    at_ms: u64,
     of_shredded: u64,
     of: Vec<ShardId>,
     /// See [`OwnCopy::on_their_way`].
@@ -116,6 +124,7 @@ impl OwnCopy {
                 let request = *self.retiring.borrow_and_update();
                 let Some(request) = request else {
                     work = None;
+                    self.seen.send_replace(None);
                     self.shards_left.set(0);
                     self.small_left.set(0);
                     if self.retiring.changed().await.is_err() {
@@ -151,6 +160,7 @@ impl OwnCopy {
     /// One pass.
     async fn go_on(&self, work: &mut Work, hosted: &[ShardId]) {
         let waited = work.since.is_none();
+        let began_ms = wall_clock_ms();
         let left = self.pass(work, hosted).await;
         let left = left.unwrap_or_else(|why| Left {
             shards: hosted.iter().map(|shard| (*shard, None)).collect(),
@@ -181,6 +191,13 @@ impl OwnCopy {
                 "retiring old system keys: what this node's logs and small objects still have"
             );
         }
+        // Nothing was looked at again that could not have changed.
+        let looked_ms = work.none.as_ref().map(|none| none.at_ms);
+        self.seen.send_replace(Some(Seen {
+            request: work.request,
+            began_ms: looked_ms.map_or(began_ms, |at| at.min(began_ms)),
+            left: left.clone(),
+        }));
         work.left = Some(left);
     }
 
@@ -274,6 +291,7 @@ impl OwnCopy {
             work.none = Some(none.clone());
             return Ok(());
         }
+        let at_ms = wall_clock_ms();
         let mut in_the_way = 0;
         if let Some(small) = &self.small {
             let mut after = None;
@@ -293,10 +311,12 @@ impl OwnCopy {
         if in_the_way == 0 && (from.or(still_from).is_some() || noted_now != noted) {
             left.why = Some("small objects are still on their way to this node".into());
             in_the_way = 1;
+            left.is_guess = true;
         }
         left.small = Some(in_the_way);
         work.none = (in_the_way == 0).then(|| NoneLeft {
             at: Instant::now(),
+            at_ms,
             of_shredded: left.of_shredded,
             of: hosted.to_vec(),
             noted,
@@ -323,7 +343,7 @@ impl OwnCopy {
                 let mut read = 0;
                 let last = store.objects_behind(after, |id, bytes| {
                     read += bytes.len();
-                    if is_old_object(bytes, up_to) {
+                    if may_be_old_object(bytes, up_to) {
                         old.insert(id);
                     }
                     read < PART && old.len() < at_once

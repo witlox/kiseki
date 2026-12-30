@@ -208,6 +208,11 @@ pub trait AsyncChunkOps: Send + Sync {
         std::collections::BTreeSet::new()
     }
 
+    /// See `ChunkOps::sealed_under`.
+    async fn sealed_under(&self, _up_to: u64) -> Result<crate::SealedUnder, ChunkError> {
+        Err(ChunkError::Io("sealed_under not implemented".into()))
+    }
+
     /// See `ChunkOps::keep_durably`.
     async fn keep_durably(
         &self,
@@ -749,6 +754,13 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
             .chain([crate::WHOLE_COPY])
             .flat_map(|index| store.fragment_sets(chunk_id, index));
         sets.map(|set| set.epoch).collect()
+    }
+
+    async fn sealed_under(&self, up_to: u64) -> Result<crate::SealedUnder, ChunkError> {
+        // It goes through all records.
+        let inner = self.inner();
+        let found = tokio::task::spawn_blocking(move || inner.read().sealed_under(up_to)).await;
+        found.map_err(|e| ChunkError::Io(e.to_string()))?
     }
 
     async fn free_dying(

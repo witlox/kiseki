@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1505,7 +1505,7 @@
+         }
+         drop(fragments);
+         let away = self.away.lock().lock_or_die("persistent_store.away");
+-        for (id, of_chunk) in away.iter() {
++        for (id, of_chunk) in away.iter().take(0) {
+             // Each had bytes, or no device of it would be missing.
+             let epochs = of_chunk.chunk.iter().map(|e| e.record.system_epoch);
+             for epoch in epochs.chain(of_chunk.fragments.iter().map(|f| f.system_epoch)) {

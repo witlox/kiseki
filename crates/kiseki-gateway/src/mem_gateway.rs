@@ -2291,6 +2291,21 @@ impl InMemoryGateway {
         self.secret_of(tenant, chunk).await.map(drop)
     }
 
+    /// Whether the tenant's current key can be had.
+    ///
+    /// # Errors
+    /// It cannot.
+    pub async fn has_tenant_key(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> Result<(), GatewayError> {
+        let cache = self.tenant_keys.as_ref().ok_or_else(|| {
+            GatewayError::ServiceUnavailable("this gateway has no tenant key source".into())
+        })?;
+        let key = cache.kek_until(tenant, None).await;
+        key.map(drop).map_err(tenant_key_error)
+    }
+
     /// A stored chunk under the key of `epoch`, which must be the one that this node seals under
     /// now (ADR-003 Rev 3). It is what anybody else would make of it.
     ///

@@ -189,6 +189,9 @@ impl Sealing for Keys {
             .then_some(())
             .ok_or_else(|| CannotSeal::Now("its key cannot be had".into()))
     }
+    async fn is_shredded(&self, _: OrgId) -> bool {
+        *self.shredded.lock().unwrap()
+    }
 
     async fn seal_again(
         &self,

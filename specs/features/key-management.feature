@@ -358,6 +358,21 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     Then for 5 seconds every node has them under the new key
     And every node reads the three small objects
 
+  # Steps 6 and 7. Each node counts what its own disks have. The leader of the
+  # control plane tells the keyservers once all of them have nothing.
+  @integration
+  Scenario: The keyservers hear when no node needs a retired system key any more (#365)
+    Given a 3-node kiseki cluster that hears of new keys every second
+    And three large objects, of which 3 nodes have a part each
+    And one of the nodes, not the leader, is stopped
+    When a cluster admin rotates the system key and retires the old one
+    Then for 8 seconds no node says that nobody needs the old key
+    When the stopped node comes back
+    Then within 180 seconds every node says that no node has anything under the old key, and since when
+    And within 5 seconds all their parts are under the new key, and none is left under the old one
+    When that node starts once more
+    Then for 45 seconds no node says that anybody has something, and it is so since the same time
+
   # --- Crypto-shred ---
 
   @library

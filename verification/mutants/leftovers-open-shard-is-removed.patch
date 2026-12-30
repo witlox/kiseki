@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft_shard_store/leftovers.rs
++++ b/crates/kiseki-log/src/raft_shard_store/leftovers.rs
+@@ -66,7 +66,6 @@
+             }
+         }
+         // Asked afterwards, so one that was opened meanwhile is not among them.
+-        found.retain(|shard, _| !self.has_shard(ShardId(*shard)));
+         Ok(found)
+     }
+ 

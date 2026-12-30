@@ -1706,6 +1706,7 @@ impl OpenRaftLogStore {
             looked.clean_at.get_or_insert(state.applied);
         } else {
             looked.clean_at = None;
+            looked.has_seen = true;
             // The last entry stays until another one comes.
             if state.is_last && self.is_leader() {
                 self.append_nothing().await?;
@@ -1760,8 +1761,10 @@ impl OpenRaftLogStore {
             // One has come since, and a snapshot can have it.
             looked.clean_at = None;
         }
+        looked.has_seen |= last_old.is_some();
         left.in_log = last_old.is_some_and(|old| old > purged);
         left.in_snapshot = looked.clean_at.is_none_or(|clean| snapshot < clean);
+        left.is_guess = left.in_snapshot && !looked.has_seen;
         let Some(clean) = looked.clean_at else {
             return Ok(left);
         };

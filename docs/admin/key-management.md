@@ -261,10 +261,26 @@ writing.
   logs, since that takes a snapshot of each. The log says so.
 - A server alone keeps its log for ever, so `kiseki_logs_with_retiring_keys`
   stays at 1 there.
-- **Not covered yet** (#365): chunks in slabs, and what is left on the disk of a
-  shard that a node does not have any more. Uploads that are not complete are
-  covered once they are. So the old keys are still needed, the keyserver keeps
-  them, and **a backup of the keyservers stays as valuable as before**.
+- **How far it is:** `kiseki-admin keys status`, sent to any storage node, says who
+  asked for it, what each node still has under the old keys, and since when nobody
+  has anything. Each node counts what is on its disks, at least once an hour, also
+  on a device that is away and parts of uploads that are not complete. `not known`
+  stands for a node that has not told for two days, or could not count everything;
+  its log says why.
+- The nodes must have nothing for `KISEKI_KEYSERVER_RETIRED_KEEP_DAYS` (7 days, at
+  least 3 under `production`) in a row. One that finds something begins the days
+  anew, and so do two days without a word. A restart of a node does not, nor does one
+  that cannot be reached for less than two days. While the nodes say nothing, the
+  days stand still.
+- **Upgrade all nodes and keyservers before you retire a key.** A node of an older
+  version cannot follow the control plane's log beyond the first count, and an
+  older keyserver not the key group's.
+- Files of a shard that a node does not have any more are deleted if they come from
+  a split that was given up. Others count as `closed shards` and stay; the node's
+  log names them.
+- **Not covered yet** (#365): chunks in slabs. And the old keys are not destroyed at
+  the end yet: the keyserver keeps them, and **a backup of the keyservers stays as
+  valuable as before**.
 - An export or a backup that has data in it is not sealed again.
 - `--cancel ID`, with the id that `--up-to` printed, stops it. The nodes' logs and
   the audit log have the id too, and so has the answer if you ask for the same

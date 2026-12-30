@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -4044,8 +4044,7 @@
+     }
+     for node in all["nodes"].as_array().into_iter().flatten() {
+         let kinds = [
+-            ("chunk_parts", "parts of chunks"),
+-            ("slab_parts", "parts of slabs"),
++                        ("slab_parts", "parts of slabs"),
+             ("small_objects", "small objects"),
+             ("logs", "logs of shards"),
+             ("closed_shards", "closed shards"),

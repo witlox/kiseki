@@ -15,7 +15,7 @@ use kiseki_crypto::keys::SystemMasterKey;
 use crate::epoch::{EpochInfo, KeyManagerOps};
 use crate::error::KeyManagerError;
 use crate::metrics::{outcome, KeyManagerMetrics};
-use crate::retirement::Retirement;
+use crate::retirement::{Quiet, Retirement};
 
 /// `KeyManagerOps` wrapper that records `KeyManagerMetrics` and
 /// emits tracing spans on every call.
@@ -111,5 +111,18 @@ impl KeyManagerOps for InstrumentedKeyManager {
 
     async fn retirement(&self) -> Option<Retirement> {
         self.inner.retirement().await
+    }
+
+    async fn storage_said(
+        &self,
+        id: uuid::Uuid,
+        has_nothing: bool,
+        at_ms: u64,
+    ) -> Result<(), KeyManagerError> {
+        self.inner.storage_said(id, has_nothing, at_ms).await
+    }
+
+    async fn quiet(&self) -> Option<Quiet> {
+        self.inner.quiet().await
     }
 }

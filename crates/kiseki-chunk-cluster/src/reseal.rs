@@ -68,6 +68,9 @@ pub trait Sealing: Send + Sync {
     /// It cannot, and why.
     async fn can_open(&self, tenant: OrgId, named: &ChunkRef) -> Result<(), CannotSeal>;
 
+    /// Whether the tenant was crypto-shredded. `false` also if that cannot be told now.
+    async fn is_shredded(&self, tenant: OrgId) -> bool;
+
     /// `old` opened with the secret that `named` has for `tenant`, and sealed under `epoch`.
     ///
     /// # Errors

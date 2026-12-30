@@ -34,6 +34,10 @@ service KeyManagerService {
   // Give a retirement up. What is sealed again already stays so.
   rpc CancelRetirement(CancelRetirementRequest) returns (CancelRetirementResponse);
 
+  // What the storage nodes have under the epochs of a retirement, as the
+  // leader of their control plane finds it. For a storage node.
+  rpc ReportRetirement(ReportRetirementRequest) returns (ReportRetirementResponse);
+
   // Health check.
   rpc Health(KeyManagerHealthRequest) returns (KeyManagerHealthResponse);
 }
@@ -129,6 +133,19 @@ message CurrentEpochResponse {
 message SystemKeyRetirement {
   bytes id = 1; // 16 bytes
   uint64 up_to = 2; // this epoch and all before it
+  string by = 3; // the admin who asked for it
+  string reason = 4;
+  uint64 at_ms = 5; // when, by the keyserver's clock, ms since the epoch
+  // Since when, and when last, the storage nodes said that they have nothing
+  // under these epochs; both 0 while they have something or have not said.
+  uint64 quiet_since_ms = 6;
+  uint64 quiet_last_ms = 7;
+  // How much time that covers. While they say nothing it stands still.
+  uint64 quiet_ms = 10;
+  // How much it has to be.
+  uint64 keep_ms = 8;
+  // Whether it is so, as of this answer.
+  bool through = 9;
 }
 
 message RetireSystemKeysRequest {
@@ -146,6 +163,14 @@ message CancelRetirementRequest {
 }
 
 message CancelRetirementResponse {}
+
+message ReportRetirementRequest {
+  bytes id = 1; // 16 bytes
+  // Each node has said so, and lately. False also if one has not.
+  bool has_nothing = 2;
+}
+
+message ReportRetirementResponse {}
 
 message KeyCheck {
   uint64 epoch = 1;

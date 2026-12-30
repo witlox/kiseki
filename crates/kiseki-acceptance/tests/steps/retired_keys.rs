@@ -368,3 +368,95 @@ async fn then_read_small(w: &mut KisekiWorld) {
     let objects = SMALL.map(|name| (name, small_content(name)));
     read_everywhere(w, &objects).await;
 }
+
+/// What a node answers to `kiseki-admin keys status` about the old keys.
+async fn retirement(node: &NodeHandle) -> serde_json::Value {
+    let asked = node.http.get(node.admin_url("admin/keys/status")).send();
+    let said: serde_json::Value = asked.await.unwrap().json().await.expect("JSON");
+    said["retirement"].clone()
+}
+
+/// The stopped node may have anything, and the others cannot be through without it.
+#[then(regex = r"^for (\d+) seconds no node says that nobody needs the old key$")]
+async fn then_not_through(w: &mut KisekiWorld, secs: u64) {
+    let stopped: u64 = known(w, "retired-stopped").parse().unwrap();
+    let until = Instant::now() + Duration::from_secs(secs);
+    let mut asked = 0;
+    while Instant::now() < until {
+        for node in cluster(w).nodes().filter(|n| n.node_id != stopped) {
+            let said = retirement(node).await;
+            // The node has not heard of it yet.
+            if said.is_null() {
+                continue;
+            }
+            asked += 1;
+            assert_eq!(said["through"], false, "{said}");
+            assert_eq!(said["quiet_since_ms"], 0, "{said}");
+            let of = said["nodes"].as_array().map(Vec::len);
+            assert_eq!(of, Some(cluster(w).nodes().count()), "{said}");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(asked > 6, "{asked} answers");
+}
+
+#[then(
+    regex = r"^within (\d+) seconds every node says that no node has anything under the old key, and since when$"
+)]
+async fn then_through(w: &mut KisekiWorld, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    for node in cluster(w).nodes() {
+        loop {
+            let said = retirement(node).await;
+            let nodes = said["nodes"].as_array().cloned().unwrap_or_default();
+            let none_left = nodes.iter().all(|n| n["state"] == "nothing left");
+            let since = said["quiet_since_ms"].as_u64().unwrap_or(0);
+            if said["through"] == true
+                && since > 0
+                && none_left
+                && nodes.len() == cluster(w).nodes().count()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "node-{}: {said}", node.node_id);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
+#[when("that node starts once more")]
+async fn when_once_more(w: &mut KisekiWorld) {
+    let since = retirement(cluster(w).nodes().next().unwrap()).await;
+    let since = since["quiet_since_ms"].as_u64().unwrap();
+    let state = &mut w.cluster.name_index_state;
+    state.insert("retired-since".into(), since.to_string());
+    let node = known(w, "retired-stopped").parse().unwrap();
+    let guard = w.cluster.cluster_guard.as_mut().unwrap();
+    guard.stop_node(node).await.unwrap();
+    guard.restart_node(node).await.unwrap();
+}
+
+/// A node that starts does not know for half a minute what its logs have. That is no find.
+#[then(
+    regex = r"^for (\d+) seconds no node says that anybody has something, and it is so since the same time$"
+)]
+async fn then_still_quiet(w: &mut KisekiWorld, secs: u64) {
+    let since: u64 = known(w, "retired-since").parse().unwrap();
+    let until = Instant::now() + Duration::from_secs(secs);
+    let mut asked = 0;
+    while Instant::now() < until {
+        for node in cluster(w).nodes() {
+            let said = retirement(node).await;
+            if said.is_null() {
+                continue;
+            }
+            asked += 1;
+            assert_eq!(said["quiet_since_ms"], since, "{said}");
+            for of in said["nodes"].as_array().into_iter().flatten() {
+                assert_ne!(of["state"], "has some", "{said}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(asked > 100, "{asked} answers");
+}

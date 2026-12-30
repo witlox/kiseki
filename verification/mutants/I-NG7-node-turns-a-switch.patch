@@ -1,15 +1,14 @@
-diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2669,6 +2669,7 @@
-         | C::SetRetentionHold { .. }
-         | C::ReleaseRetentionHold { .. }
+@@ -2673,6 +2673,7 @@
          | C::RecordAccessRequest { .. }
+         | C::AnswerAccessRequest { .. }
+         // What a node has on its own disks (ADR-003 Rev 3).
 +        | C::SetOperationRecords { .. }
-         | C::AnswerAccessRequest { .. } => true,
+         | C::RecordKeyCount { .. } => true,
          // An operator's, submitted by the node that is asked.
          C::CreateNamespace { .. }
-@@ -2689,8 +2690,6 @@
+@@ -2693,8 +2694,6 @@
          | C::SetTenantRights { .. }
          | C::SetTenantProviders { .. }
          | C::SetTenantServices { .. }

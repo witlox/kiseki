@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store/leftovers.rs
++++ b/crates/kiseki-log/src/raft_shard_store/leftovers.rs
+@@ -61,7 +61,7 @@
+             } else {
+                 Vec::new()
+             };
+-            if inside.iter().any(|(name, _)| name.starts_with("intents")) {
++            if inside.iter().any(|(name, _)| !name.is_empty()) {
+                 found.entry(shard).or_default().push(path);
+             }
+         }

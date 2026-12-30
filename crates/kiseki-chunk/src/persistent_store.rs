@@ -36,7 +36,8 @@ mod keep;
 pub use evacuate::{DeviceError, DeviceId, Emptied, Evacuator, Forgot, Left, OnIt, Pass, Step};
 
 use crate::store::{
-    ChunkOps, FragmentSet, OnDevice, SegmentPart, StoredSet, AUDIT_SEGMENTS, WHOLE_COPY,
+    ChunkOps, FragmentSet, OnDevice, SealedUnder, SegmentPart, StoredSet, AUDIT_SEGMENTS,
+    WHOLE_COPY,
 };
 
 /// `data + parity` are two `u8`s (`EcStrategy::Ec`).
@@ -1485,6 +1486,35 @@ impl ChunkOps for PersistentChunkStore {
         })
     }
 
+    fn sealed_under(&self, up_to: u64) -> Result<SealedUnder, ChunkError> {
+        let mut found = SealedUnder::default();
+        let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+        // One that nobody refers to any more is there until it is freed.
+        for (id, copy) in chunks.iter().filter(|(_, e)| !e.is_without_bytes()) {
+            found.count(*id, copy.record.system_epoch, up_to);
+        }
+        drop(chunks);
+        let fragments = self
+            .fragments
+            .lock()
+            .lock_or_die("persistent_store.fragments");
+        for ((id, _), parts) in fragments.iter() {
+            for part in parts {
+                found.count(*id, part.system_epoch, up_to);
+            }
+        }
+        drop(fragments);
+        let away = self.away.lock().lock_or_die("persistent_store.away");
+        for (id, of_chunk) in away.iter() {
+            // Each had bytes, or no device of it would be missing.
+            let epochs = of_chunk.chunk.iter().map(|e| e.record.system_epoch);
+            for epoch in epochs.chain(of_chunk.fragments.iter().map(|f| f.system_epoch)) {
+                found.count(*id, epoch, up_to);
+            }
+        }
+        Ok(found)
+    }
+
     fn fragment_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<StoredSet> {
         if index == WHOLE_COPY {
             let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
@@ -1685,6 +1715,48 @@ mod tests {
             ciphertext: bytes,
             chunk_id: id,
             ..test_envelope(0)
+        }
+    }
+
+    /// ADR-003 Rev 3, step 6: whatever the disks have counts, named or not, and also on a device
+    /// that is away.
+    #[test]
+    fn all_that_is_under_a_retired_key_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let under = |key: u8, epoch: u64| Envelope {
+            system_epoch: KeyEpoch(epoch),
+            auth_tag: [u8::try_from(epoch).unwrap(); 16],
+            ..part(ChunkId([key; 32]), vec![key; 5000])
+        };
+        let store = open_devices(dir.path(), &["a", "b"]);
+        store.write_chunk(under(1, 1), "default").unwrap();
+        store.write_chunk(under(2, 3), "default").unwrap();
+        // Two sets of one fragment.
+        store.write_fragment(0, under(3, 1), "default").unwrap();
+        store.write_fragment(0, under(3, 2), "default").unwrap();
+        store.write_fragment(4, under(3, 3), "default").unwrap();
+        // The bytes of this one are elsewhere.
+        store.register_ec_chunk(&under(4, 1), "default").unwrap();
+        let slab = store.write_fragment(1, under(5, 0), "default");
+        slab.unwrap();
+
+        let has = |store: &PersistentChunkStore, up_to| {
+            let found = store.sealed_under(up_to).unwrap();
+            (found.parts.values().sum::<u64>(), found.of_slabs)
+        };
+        assert_eq!(has(&store, 0), (0, 1));
+        assert_eq!(has(&store, 1), (2, 1));
+        assert_eq!(has(&store, 2), (3, 1));
+        assert_eq!(has(&store, 3), (5, 1));
+        // Nothing refers to it any more, but it is there.
+        store.decrement_refcount(&ChunkId([1; 32])).unwrap();
+        assert_eq!(has(&store, 1), (2, 1));
+        store.flush().unwrap();
+        drop(store);
+
+        for there in [["!a", "b"], ["a", "!b"], ["a", "b"]] {
+            let store = open_devices(dir.path(), &there);
+            assert_eq!(has(&store, 2), (3, 1), "{there:?}");
         }
     }
 

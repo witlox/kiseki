@@ -48,6 +48,6 @@ pub use pool::{select_pool_for_write, AffinityPool, DeviceClass, DurabilityStrat
 pub use reclaim_fence::{Cover, ReclaimFence};
 pub use small_object_store::{SmallObjectFlusher, SmallObjectStore};
 pub use store::{
-    pool_of, ChunkOps, ChunkStore, FragmentSet, OnDevice, SegmentPart, StorageStats, StoredSet,
-    AUDIT_SEGMENTS, WHOLE_COPY,
+    pool_of, ChunkOps, ChunkStore, FragmentSet, OnDevice, SealedUnder, SegmentPart, StorageStats,
+    StoredSet, AUDIT_SEGMENTS, WHOLE_COPY,
 };

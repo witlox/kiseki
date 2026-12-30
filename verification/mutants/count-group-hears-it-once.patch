@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/count.rs
++++ b/crates/kiseki-server/src/reseal/count.rs
+@@ -405,7 +405,7 @@
+             return said;
+         };
+         let is_new = |(id, was_ready, at): (uuid::Uuid, bool, Instant)| {
+-            (id, was_ready) != (request.id, is_ready) || at.elapsed() >= IDLE
++            id != request.id || at.elapsed() >= IDLE
+         };
+         if !said.is_none_or(is_new) {
+             return said;

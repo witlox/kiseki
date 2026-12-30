@@ -10,7 +10,7 @@ use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::keys::SystemMasterKey;
 
 use crate::error::KeyManagerError;
-use crate::retirement::Retirement;
+use crate::retirement::{Quiet, Retirement};
 
 /// Metadata about a key epoch.
 #[derive(Clone, Debug)]
@@ -77,6 +77,22 @@ pub trait KeyManagerOps: Send + Sync {
 
     /// The retirement that goes on.
     async fn retirement(&self) -> Option<Retirement> {
+        None
+    }
+
+    /// Whether the storage nodes have nothing any more under the epochs of the
+    /// retirement `id`, as their control plane's leader finds it at `at_ms`.
+    async fn storage_said(
+        &self,
+        _id: uuid::Uuid,
+        _has_nothing: bool,
+        _at_ms: u64,
+    ) -> Result<(), KeyManagerError> {
+        Err(KeyManagerError::Unavailable)
+    }
+
+    /// Since when they say so without a break.
+    async fn quiet(&self) -> Option<Quiet> {
         None
     }
 }

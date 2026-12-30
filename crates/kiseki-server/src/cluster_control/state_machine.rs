@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use super::commands::{ControlCommand, NamespaceFidelity, ShardRecord};
 use super::forced::{ForcedRemoval, ForcedRemovals};
+use super::key_counts::KeyCounts;
 use super::merges::{MergedShard, PreparedMerge};
 use super::operation_records::Switches;
 use super::splits::PreparedSplit;
@@ -204,6 +205,9 @@ pub struct ControlSnapshot {
     /// `I-WA12`: whether the advisory service is on, and for how much.
     #[serde(default)]
     pub advisory: Policies,
+    /// ADR-003 Rev 3: what each node said last that it has under retiring system keys.
+    #[serde(default)]
+    pub key_counts: KeyCounts,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -339,6 +343,8 @@ pub(crate) struct StateMachineInner {
     /// See [`ControlSnapshot::advisory`]. Replaced as a whole, and read without the lock around all
     /// of this: the data path asks at each request that names a workflow.
     pub(crate) advisory: Arc<ArcSwap<Policies>>,
+    /// See [`ControlSnapshot::key_counts`].
+    pub(crate) key_counts: KeyCounts,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -375,6 +381,7 @@ impl StateMachineInner {
             forced_removals: ForcedRemovals::default(),
             operation_records: Switches::default(),
             advisory: Arc::default(),
+            key_counts: KeyCounts::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -401,6 +408,7 @@ impl StateMachineInner {
             forced_removals: self.forced_removals.clone(),
             operation_records: self.operation_records.clone(),
             advisory: Policies::clone(&self.advisory.load()),
+            key_counts: self.key_counts.clone(),
         }
     }
 
@@ -864,6 +872,14 @@ impl StateMachineInner {
                     },
                 }
             }
+            ControlCommand::RecordKeyCount {
+                node,
+                counted,
+                at_ms,
+            } => match self.key_counts.record(*node, *counted, *at_ms) {
+                Ok(()) => ControlResponse::Applied,
+                Err(reason) => ControlResponse::AccessRejected { reason },
+            },
             ControlCommand::SetReadStaleness {
                 namespace_id,
                 max_age_ms,
@@ -1234,8 +1250,24 @@ impl ControlStateMachine {
             | ControlCommand::SetOperationRecords { .. }
             | ControlCommand::SetLongestPin { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
+            | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
+    }
+
+    /// The shards of splits that were given up. Their ids are never used again.
+    pub(crate) async fn given_up_shards(&self) -> std::collections::BTreeSet<uuid::Uuid> {
+        self.inner.read().await.given_up_shards.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn given_up_for_tests(&self, shard: kiseki_common::ids::ShardId) {
+        self.inner.write().await.given_up_shards.insert(shard.0);
+    }
+
+    /// What each node said last that it has under system keys that are being retired.
+    pub async fn key_counts(&self) -> KeyCounts {
+        self.inner.read().await.key_counts.clone()
     }
 
     /// Where the policies of the advisory service are, for as long as the node runs.
@@ -1819,6 +1851,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.forced_removals = snap.forced_removals;
             inner.operation_records = snap.operation_records;
             inner.advisory.store(Arc::new(snap.advisory));
+            inner.key_counts = snap.key_counts;
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
@@ -2344,6 +2377,7 @@ pub(super) mod tests {
             forced_removals: ForcedRemovals::default(),
             operation_records: Switches::default(),
             advisory: Policies::default(),
+            key_counts: KeyCounts::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2610,6 +2644,7 @@ pub(super) mod tests {
             forced_removals: ForcedRemovals::default(),
             operation_records: Switches::default(),
             advisory: Policies::default(),
+            key_counts: KeyCounts::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

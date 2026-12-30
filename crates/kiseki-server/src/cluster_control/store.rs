@@ -298,6 +298,14 @@ impl Shards {
                 // The id is never used again.
                 self.raft_store.retire_shard(new);
             }
+            Job::Remove(gone) => match self.raft_store.remove_leftovers(gone) {
+                Ok(()) => {
+                    tracing::info!(shard = %gone.0, "the files of a shard whose split was given up are deleted");
+                }
+                Err(e) => {
+                    tracing::warn!(shard = %gone.0, error = %e, "the files of a shard whose split was given up stay for now");
+                }
+            },
         }
     }
 
@@ -397,6 +405,12 @@ pub struct ShardStoreApplyHook {
 }
 
 impl ShardStoreApplyHook {
+    /// Delete the files of a shard whose split was given up, after all that the log has asked for
+    /// until now. Only for one that the state of the control plane has as given up.
+    pub(crate) fn remove_files_of(&self, given_up: ShardId) {
+        self.opener.push(Job::Remove(given_up));
+    }
+
     /// Build a hook bound to the given `RaftShardStore`. The
     /// composition-hydrator registry is attached separately via
     /// [`Self::attach_hydrator_registry`] because the registry
@@ -1262,6 +1276,8 @@ impl OpenRaftControlStore {
             | ControlCommand::SetLongestPin { .. }
             // The advisory service looks at what holds with each call and hint.
             | ControlCommand::SetAdvisoryPolicy { .. }
+            // The leader asks the state machine each hour.
+            | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::RecordTenantTags { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
             ControlCommand::SetNodeDraining { node_id, draining } => {

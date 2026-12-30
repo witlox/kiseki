@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/retirement.rs
++++ b/crates/kiseki-keymanager/src/retirement.rs
+@@ -55,7 +55,7 @@
+         }
+         // Another leader's clock may be behind. Then no time has passed.
+         let passed = |now: Self| at_ms.saturating_sub(now.last_ms);
+-        let now = now.filter(|now| passed(*now) <= GAP_MS);
++        let now = now.filter(|now| passed(*now) < u64::MAX);
+         Some(Self {
+             since_ms: now.map_or(at_ms, |now| now.since_ms),
+             last_ms: at_ms,

@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/reseal/count.rs
++++ b/crates/kiseki-server/src/reseal/count.rs
+@@ -180,9 +180,7 @@
+             of_shredded: left.of_shredded,
+             // A log that could not be asked or has not decided yet, or a pass that did not come to
+             // the small objects.
+-            failed: left.shards.iter().any(|(_, still)| !has(still))
+-                || (left.shards.is_empty() && left.small.is_none())
+-                || left.is_guess,
++            failed: false,
+             ..KeyCount::default()
+         };
+         match self.leftovers.look().await {

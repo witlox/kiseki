@@ -131,6 +131,7 @@ background and serves once the key arrives.
 | `KISEKI_KEYSERVER_AUDIT_ADDRS` | `host:port,…` | (none) | Management addresses of the storage cluster's voting nodes, where key rotations and shreds are recorded before they run (I-A7). **Required under `production`**; without it a `test` or `dev` keyserver writes those records to its process log only. |
 | `KISEKI_KEYSERVER_AUDIT_CA_PATH`, `KISEKI_KEYSERVER_AUDIT_CERT_PATH`, `KISEKI_KEYSERVER_AUDIT_KEY_PATH` | `PathBuf` | the keyserver's own | TLS material for those connections when the storage cluster has another CA. Set all three or none. The certificate must carry the `keyserver` role. |
 | `KISEKI_KEYSERVER_SHRED_WINDOW_SECS` | seconds | `86400` | The break-glass shred objection window (D26a). Below 24 h only under `test` or `dev`. |
+| `KISEKI_KEYSERVER_RETIRED_KEEP_DAYS` | days | `7` | How long the storage nodes must have nothing under a retired system key before the key counts as unused (ADR-003 Rev 3). At least 3 under `production`. |
 
 ---
 

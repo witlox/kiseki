@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-server/src/reseal/own_copy.rs b/crates/kiseki-server/src/reseal/own_copy.rs
 --- a/crates/kiseki-server/src/reseal/own_copy.rs
 +++ b/crates/kiseki-server/src/reseal/own_copy.rs
-@@ -277,7 +277,7 @@
+@@ -308,7 +308,7 @@
          }
          let (still_from, noted_now) = self.on_their_way(hosted);
          // Those that came during the look can be where it had been already.
@@ -8,4 +9,4 @@
 +        if in_the_way == 0 && (from.or(still_from).is_some() || noted_now == noted.wrapping_add(1 << 60)) {
              left.why = Some("small objects are still on their way to this node".into());
              in_the_way = 1;
-         }
+             left.is_guess = true;

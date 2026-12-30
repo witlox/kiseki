@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/key_counts.rs
++++ b/crates/kiseki-server/src/cluster_control/key_counts.rs
+@@ -77,7 +77,7 @@
+     /// Whether it says something about `now_ms`.
+     fn is_fresh(&self, now_ms: u64) -> bool {
+         self.began_ms.saturating_add(LASTS_MS) >= now_ms
+-            && self.began_ms <= now_ms.saturating_add(AHEAD_MS)
++            && self.began_ms < u64::MAX
+     }
+ }
+ 

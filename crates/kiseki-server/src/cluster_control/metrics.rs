@@ -83,6 +83,8 @@ pub mod op {
     pub const SET_LONGEST_PIN: &str = "set_longest_pin";
     /// `SetAdvisoryPolicy` (ADR-021 §14).
     pub const SET_ADVISORY_POLICY: &str = "set_advisory_policy";
+    /// `RecordKeyCount` (ADR-003 Rev 3).
+    pub const RECORD_KEY_COUNT: &str = "record_key_count";
     /// `MakeNamespace` (ADR-059).
     pub const MAKE_NAMESPACE: &str = "make_namespace";
     /// `SetReadStaleness` (I-CS2).
@@ -260,6 +262,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetTenantServices { .. } => op::SET_TENANT_SERVICES,
             super::ControlCommand::SetLongestPin { .. } => op::SET_LONGEST_PIN,
             super::ControlCommand::SetAdvisoryPolicy { .. } => op::SET_ADVISORY_POLICY,
+            super::ControlCommand::RecordKeyCount { .. } => op::RECORD_KEY_COUNT,
             super::ControlCommand::SetOperationRecords { .. } => op::SET_OPERATION_RECORDS,
             super::ControlCommand::ProposeForcedRemoval { .. } => op::PROPOSE_FORCED_REMOVAL,
             super::ControlCommand::AnswerForcedRemoval { .. } => op::ANSWER_FORCED_REMOVAL,
