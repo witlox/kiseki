@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/traits.rs
++++ b/crates/kiseki-log/src/traits.rs
+@@ -682,7 +682,7 @@
+     /// a read pin keeps.
+     async fn needed_chunks(&self, shard_id: ShardId) -> Result<Vec<ChunkId>, LogError> {
+         let rows = self.cluster_chunk_state_iter(shard_id).await?.into_iter();
+-        let needed = rows.filter(|(_, _, row)| !row.tombstoned);
++        let needed = rows;
+         Ok(needed.map(|(_, id, _)| id).collect())
+     }
+ 

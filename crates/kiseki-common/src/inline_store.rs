@@ -9,16 +9,25 @@
 use crate::ids::ShardId;
 use std::io;
 
+/// What the bytes are kept by. The two kinds lie in tables of their own, because they leave in
+/// different ways (I-SF6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InlineKey {
+    /// A small object's, by the id of its content. Several objects can have the same.
+    Object([u8; 32]),
+    /// The payload of one entry of a shard's log ([`derive_inline_key`]). It leaves with the entry.
+    Delta([u8; 32]),
+}
+
 /// Trait for inline small-file content storage.
 ///
 /// The state machine calls `put` on apply to offload inline payloads
 /// from memory to persistent storage. `get` is used during snapshot
 /// building. `delete` is used during GC (I-SF6).
 pub trait InlineStore: Send + Sync {
-    /// Store inline content keyed by 32-byte composite key
-    /// (see [`derive_inline_key`]). Returns `true` if new, `false`
+    /// Store inline content. Returns `true` if new, `false`
     /// if dedup hit.
-    fn put(&self, key: &[u8; 32], data: &[u8]) -> io::Result<bool>;
+    fn put(&self, key: &InlineKey, data: &[u8]) -> io::Result<bool>;
 
     /// Batched variant of [`InlineStore::put`] — the Raft state
     /// machine submits every inline payload of one applied entry in
@@ -26,7 +35,7 @@ pub trait InlineStore: Send + Sync {
     /// across the batch instead of N independent puts (#212).
     /// Returns the number of newly-stored entries (dedup hits are
     /// skipped, mirroring `put`'s `false`).
-    fn put_many(&self, items: &[(&[u8; 32], &[u8])]) -> io::Result<u64> {
+    fn put_many(&self, items: &[(InlineKey, &[u8])]) -> io::Result<u64> {
         let mut new_count = 0;
         for (key, data) in items {
             if self.put(key, data)? {
@@ -37,10 +46,10 @@ pub trait InlineStore: Send + Sync {
     }
 
     /// Retrieve inline content. Returns `None` if not found.
-    fn get(&self, key: &[u8; 32]) -> io::Result<Option<Vec<u8>>>;
+    fn get(&self, key: &InlineKey) -> io::Result<Option<Vec<u8>>>;
 
     /// Delete inline content. Returns `true` if entry existed.
-    fn delete(&self, key: &[u8; 32]) -> io::Result<bool>;
+    fn delete(&self, key: &InlineKey) -> io::Result<bool>;
 
     /// Batched variant of [`InlineStore::delete`] — the Raft state
     /// machine prunes EVERY inline offload entry below the GC
@@ -49,7 +58,7 @@ pub trait InlineStore: Send + Sync {
     /// previously paying its own backend commit INSIDE the apply
     /// lock on every replica). Returns the number of entries that
     /// existed and were removed.
-    fn delete_many(&self, keys: &[[u8; 32]]) -> io::Result<u64> {
+    fn delete_many(&self, keys: &[InlineKey]) -> io::Result<u64> {
         let mut removed = 0;
         for key in keys {
             if self.delete(key)? {
@@ -76,14 +85,14 @@ pub trait InlineStore: Send + Sync {
 /// one (ADR-034 §2a), its log can have the same key at the same sequence. All
 /// that write and delete payloads must ask here.
 #[must_use]
-pub fn derive_inline_key(shard: ShardId, hashed_key: &[u8; 32], sequence: u64) -> [u8; 32] {
+pub fn derive_inline_key(shard: ShardId, hashed_key: &[u8; 32], sequence: u64) -> InlineKey {
     let mut key = *hashed_key;
     let entry = shard.0.as_bytes().iter().copied();
     let entry = entry.chain(sequence.to_le_bytes());
     for (byte, mark) in key[8..].iter_mut().zip(entry) {
         *byte ^= mark;
     }
-    key
+    InlineKey::Delta(key)
 }
 
 #[cfg(test)]

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -4320,9 +4320,6 @@
+         }
+         let last = crate::round::last_of(wall_ms);
+         let decided = shard.settled_at(last).await.is_some();
+-        if !decided {
+-            self.give_up(shard_id, last).await;
+-        }
+         Ok(decided)
+     }
+ 

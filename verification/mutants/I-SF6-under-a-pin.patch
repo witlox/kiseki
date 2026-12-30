@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -352,7 +352,7 @@
+             // I-V4: a pin from before the look can ask for what was deleted by then. What a later one
+             // can ask for was named in the look, or stored after it.
+             let pin = self.log.lowest_pin(shard).await.map_err(text)?;
+-            if pin.is_some_and(|pin| look.at.get(&shard).is_some_and(|at| pin < *at)) {
++            if pin.is_some_and(|pin| look.at.get(&shard).is_some_and(|at| pin.0 + 1 < at.0)) {
+                 return Ok(Some(Not::Yet("a read pin is older than the look")));
+             }
+         }

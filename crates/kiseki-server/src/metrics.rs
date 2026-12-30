@@ -88,6 +88,10 @@ pub struct KisekiMetrics {
     /// Operations of tenants in backpressure mode that were refused because the audit log
     /// could not have a record of them (I-NG7).
     pub audit_operations_refused_total: prometheus::IntCounter,
+    /// See [`crate::small_reclaim`].
+    pub small_objects_freed_total: prometheus::IntCounter,
+    /// See [`crate::orphan_chunks`].
+    pub orphan_chunks_freed_total: prometheus::IntCounter,
     /// When the audit log last took records of operations from this node.
     pub audit_records_taken_timestamp: IntGauge,
     /// What records of operations take of the device of this node of which they take most, in
@@ -457,6 +461,22 @@ impl KisekiMetrics {
         .expect("metric");
         registry
             .register(Box::new(native_tokens_refused_total.clone()))
+            .expect("register");
+        let orphan_chunks_freed_total = prometheus::IntCounter::new(
+            "kiseki_orphan_chunks_freed_total",
+            "Chunks that this node freed because no object ever had them (F-D7)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(orphan_chunks_freed_total.clone()))
+            .expect("register");
+        let small_objects_freed_total = prometheus::IntCounter::new(
+            "kiseki_small_objects_freed_total",
+            "Contents of small objects that this node freed because no object has them any more (I-SF6)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(small_objects_freed_total.clone()))
             .expect("register");
         let audit_operations_refused_total = prometheus::IntCounter::new(
             "kiseki_audit_operations_refused_total",
@@ -975,6 +995,8 @@ impl KisekiMetrics {
             native_stream_cap_rejected_total,
             native_tokens_refused_total,
             audit_operations_refused_total,
+            small_objects_freed_total,
+            orphan_chunks_freed_total,
             audit_records_taken_timestamp,
             audit_records_device_permille,
             audit_records_no_room,
@@ -1217,6 +1239,7 @@ pub(crate) async fn run_metrics_server(
     node_info: crate::web::api::NodeInfo,
     compositions: Option<std::sync::Arc<kiseki_composition::composition::CompositionStore>>,
     local_chunk_store: Option<std::sync::Arc<dyn kiseki_chunk::AsyncChunkOps>>,
+    small_objects: Option<std::sync::Arc<kiseki_chunk::SmallObjectStore>>,
     cluster_control: Option<std::sync::Arc<crate::cluster_control::ControlStateMachine>>,
     cluster_control_store: Option<std::sync::Arc<crate::cluster_control::OpenRaftControlStore>>,
     rights: Option<std::sync::Arc<crate::cluster_control::rights::KeptRights>>,
@@ -1253,6 +1276,7 @@ pub(crate) async fn run_metrics_server(
         node_info,
         compositions,
         local_chunk_store,
+        small_objects,
         cluster_control,
         cluster_control_store,
         rights,

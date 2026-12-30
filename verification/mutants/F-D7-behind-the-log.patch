@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -191,7 +191,7 @@
+         }
+         let mut named = HashSet::new();
+         for shard in &shards {
+-            rows_caught_up(self.log.as_ref(), &self.rows, *shard).await?;
++            let _ = rows_caught_up(self.log.as_ref(), &self.rows, *shard).await;
+             named.extend(self.log.needed_chunks(*shard).await.map_err(text)?);
+             let pin = self.log.lowest_pin(*shard).await.map_err(text)?;
+             // I-V4: such a pin can ask for what was deleted since.

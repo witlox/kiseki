@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -138,7 +138,7 @@
+             tenants.remove(&chunk_id);
+         }
+         // The search for orphans marks chunks too, and takes its marks back.
+-        for chunk_id in tenants.keys().filter(|id| !self.dying.contains(id)) {
++        for chunk_id in tenants.keys().filter(|id| !self.dying.contains(id)).take(0) {
+             self.dying.mark(*chunk_id);
+         }
+         // What a write asked for since then may have a row that the shards'

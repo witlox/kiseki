@@ -1,0 +1,13 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -192,7 +192,9 @@
+             }
+             match self.local.free_dying(cover, &chunk_id, then).await {
+                 // A write asked for it, or the search for orphans took its mark back.
+-                Ok(None) => {}
++                Ok(None) => {
++                    tenants.remove(&chunk_id);
++                }
+                 Ok(Some(here)) => {
+                     freed += u64::from(here);
+                     tenants.remove(&chunk_id);

@@ -151,7 +151,7 @@ have, nothing is dropped.
   lock and fence as every reclaim: not while a retention hold is on anything in the cluster, because this node does
   not know which chunks a hold covers.
 - *No row names the chunk:* the worker leaves it for a day, the age at which a chunk without a row is an orphan
-  (`DEFAULT_ORPHAN_TTL`). It is deleted, and then the ordinary reclaim frees it, with the records of devices that are gone; or it
+  (`KISEKI_ORPHAN_TTL_S`). It is deleted, and then the ordinary reclaim frees it, with the records of devices that are gone; or it
   belongs to an upload that is not over, and a row will name it; or the upload was given up, and nobody ever deletes its parts. After that day
   its record is dropped as above. The day begins again when the node restarts. An upload can go on for longer than that, and its parts were
   acknowledged with as many pieces as it takes to read them; nothing stores the others before a row names them. So the record is

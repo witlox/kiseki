@@ -145,6 +145,25 @@ fn select_node_identity_or_die(
     .ok_or_else(|| "no node identity source available".into())
 }
 
+/// I-C2, I-SF6: how long what no object uses is kept before its bytes go.
+fn reclaim_grace() -> std::time::Duration {
+    let set = std::env::var("KISEKI_CHUNK_RECLAIM_GRACE_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    grace_of(set, crate::web::api::test_knobs_enabled())
+}
+
+/// ADR-030, "A write that comes late": a write is stamped up to half the grace period, or 60 s, after
+/// it asked for its chunks, by a clock that may be 20 s ahead. With less than [`MIN_GRACE_S`] nothing
+/// is left for the clock of the node that frees.
+fn grace_of(set: Option<u64>, is_test: bool) -> std::time::Duration {
+    let least = if is_test { 0 } else { MIN_GRACE_S };
+    set.map_or(kiseki_chunk::dying::DEFAULT_GRACE, |s| {
+        std::time::Duration::from_secs(s.max(least))
+    })
+}
+
+const MIN_GRACE_S: u64 = 60;
+
 /// Build a per-peer fabric `Channel` to a peer's data-path gRPC. The
 /// peer endpoint is host:port; this function strips the colon-port,
 /// rewrites the URI scheme to `https://` (or `http://` for plaintext),
@@ -1065,7 +1084,8 @@ pub async fn run_main(
                 std::fs::create_dir_all(parent).ok();
             }
             let store = kiseki_chunk::SmallObjectStore::open(&path)
-                .map_err(|e| format!("small object store at {}: {e}", path.display()))?;
+                .map_err(|e| format!("small object store at {}: {e}", path.display()))?
+                .with_grace(reclaim_grace());
             // Group commit (#212): this store is hit once per inline
             // PUT on the gateway ack path AND per-entry in every
             // hosted shard's Raft apply — all through one fjall
@@ -1802,17 +1822,13 @@ pub async fn run_main(
     // set, otherwise in-memory. Wrapped via SyncBridge so it satisfies
     // AsyncChunkOps — the cluster fabric and the gateway both consume the
     // async surface (Phase 16a, D-7).
-    // I-C2: how long a chunk no object uses is kept before its bytes go.
-    let grace = std::env::var("KISEKI_CHUNK_RECLAIM_GRACE_S");
-    let grace = grace.ok().and_then(|s| s.parse().ok());
-    let grace = grace.map_or(kiseki_chunk::dying::DEFAULT_GRACE, |s| {
-        std::time::Duration::from_secs(s)
-    });
+    let grace = reclaim_grace();
     if grace < kiseki_chunk::dying::SAFE_GRACE {
         tracing::warn!(
             grace_s = grace.as_secs(),
+            least_s = MIN_GRACE_S,
             safe_s = kiseki_chunk::dying::SAFE_GRACE.as_secs(),
-            "KISEKI_CHUNK_RECLAIM_GRACE_S is so short that it must be the same on every node",
+            "KISEKI_CHUNK_RECLAIM_GRACE_S is so short that it must be the same on every node, and that the nodes' clocks must agree",
         );
     }
     let dying_chunks = Arc::new(kiseki_chunk::dying::DyingChunks::new(grace));
@@ -2326,9 +2342,6 @@ pub async fn run_main(
         kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub)
             .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),
     );
-    let scrub_deleter: Arc<dyn kiseki_chunk_cluster::OrphanDeleter> = Arc::new(
-        kiseki_chunk_cluster::LocalChunkDeleter::new(Arc::clone(&local_chunk_store)),
-    );
     let scrub_repairer: Arc<dyn kiseki_chunk_cluster::Repairer> =
         Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&peers_and_self));
     let scrub_scheduler = Arc::new(
@@ -2336,10 +2349,8 @@ pub async fn run_main(
             scrub_log,
             scrub_local,
             scrub_oracle,
-            scrub_deleter,
             scrub_repairer,
             scrub_shards,
-            kiseki_chunk_cluster::OrphanScrubPolicy::default(),
             kiseki_chunk_cluster::UnderReplicationPolicy {
                 target_copies: durability.copies,
                 min_acks: durability.min_acks,
@@ -2379,7 +2390,7 @@ pub async fn run_main(
                 drop(Arc::clone(&scrub_scheduler).repair_soon(cfg.node_id, pause, 30));
             }
             tracing::info!(
-                "scrub scheduler: spawned (orphan + under-replication, 10-min cadence, drain-on-shutdown)",
+                "scrub scheduler: spawned (under-replication, 10-min cadence, drain-on-shutdown)",
             );
             // ADR-025 W4: also hand the scheduler to
             // `StorageAdminGrpc::with_scrub` so the admin RPC can
@@ -3339,6 +3350,8 @@ pub async fn run_main(
     // periodic store-size refresher (spawned later) both need it after
     // `metrics` is moved into the metrics-server task.
     let composition_metrics_for_hydrator = Arc::clone(&metrics.composition);
+    let small_objects_freed = metrics.small_objects_freed_total.clone();
+    let orphan_chunks_freed = metrics.orphan_chunks_freed_total.clone();
     let composition_metrics_for_size_refresh = Arc::clone(&metrics.composition);
     // Pre-clone the ADR-025 admin RPC counter; storage_admin_handler
     // is constructed below after `metrics` moves into the spawn.
@@ -3353,6 +3366,7 @@ pub async fn run_main(
     // metrics server so `/cluster/info` can project per-shard leader
     // info from `NamespaceShardMap`. `None` on single-node deploys.
     let cluster_control_state_for_ui = cluster_control_store.as_ref().map(|s| Arc::new(s.state()));
+    let cluster_control_state_for_orphans = cluster_control_state_for_ui.clone();
     // Writable store handle for the multi-shard namespace endpoint
     // (`POST /admin/topology/namespaces`, #68). Read-only callers
     // already use `cluster_control_state_for_ui` above.
@@ -3379,6 +3393,7 @@ pub async fn run_main(
     let namespaces_for_spawn = Arc::clone(&control_namespaces_for_ui);
     let drain_for_spawn = Arc::clone(&drain_orchestrator);
     let rights_for_spawn = kept_rights.clone();
+    let small_objects_for_ui = small_store.clone();
     let audit_for_spawn = Arc::clone(&audit_for_ui);
     let master_keys_for_ui = gw.master_key_slot();
     let master_key_ready_for_health = Arc::clone(&master_key_ready);
@@ -3402,6 +3417,7 @@ pub async fn run_main(
             node_info,
             metrics_compositions,
             metrics_local_chunk_store,
+            small_objects_for_ui,
             cluster_control_state_for_ui,
             cluster_control_store_for_ui,
             rights_for_spawn,
@@ -4017,6 +4033,50 @@ pub async fn run_main(
         );
     }
 
+    // F-D7: chunks that no row ever named leave too, but not the parts of uploads that go on.
+    let orphan_ttl = crate::orphan_chunks::ttl_from_env();
+    if let Some(ref hosted) = raft_shard_store_for_admin {
+        let hosted = Arc::clone(hosted);
+        crate::orphan_chunks::OrphanSweep {
+            log: Arc::clone(&log_store) as Arc<dyn kiseki_log::LogOps>,
+            rows: gw.compositions_handle(),
+            local: Arc::clone(&local_chunk_store),
+            dying: Arc::clone(&dying_chunks),
+            shards: Arc::new(move || hosted.shard_ids()),
+            control: cluster_control_state_for_orphans,
+            ttl: orphan_ttl,
+            pins_end: crate::orphan_chunks::PINS_END,
+            freed: orphan_chunks_freed,
+        }
+        .spawn();
+    }
+    let uploads = Arc::clone(&gw);
+    let idle = crate::orphan_chunks::upload_idle_from_env();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(crate::orphan_chunks::ask_every(orphan_ttl)).await;
+            uploads.keep_open_uploads(idle).await;
+        }
+    });
+
+    // I-SF6: what no row names any more leaves the small-object store. A store without Raft
+    // has the one shard.
+    if let Some(ref small) = small_store {
+        let hosted = raft_shard_store_for_admin.clone();
+        crate::small_reclaim::SmallSweep {
+            log: Arc::clone(&log_store) as Arc<dyn kiseki_log::LogOps>,
+            rows: gw.compositions_handle(),
+            small: Arc::clone(small),
+            fence: Arc::clone(&reclaim_fence),
+            shards: Arc::new(move || {
+                let hosted = hosted.as_ref().map(|store| store.shard_ids());
+                hosted.unwrap_or_else(|| vec![bootstrap_shard])
+            }),
+            freed: small_objects_freed,
+        }
+        .spawn(crate::small_reclaim::Pace::from_env());
+    }
+
     // §D10 — periodic stat of the composition store directory so the
     // `kiseki_composition_store_size_bytes` gauge tracks on-disk
     // growth. fjall is a keyspace = directory of LSM segments + WAL,
@@ -4278,7 +4338,7 @@ pub async fn run_main(
             audit: Arc::clone(&audit_for_ui),
             tuning: tuning_store.clone(),
             scrub: Arc::clone(&scrub_scheduler),
-            orphan_after: kiseki_chunk_cluster::DEFAULT_ORPHAN_TTL,
+            orphan_after: orphan_ttl,
         };
         let devices = crate::devices::Devices::new(evacuator, around);
         tokio::spawn(Arc::clone(&devices).run());
@@ -5313,6 +5373,14 @@ mod startup_peer_verdict_tests {
 #[cfg(test)]
 mod tests {
     use super::nfs_security_gate;
+
+    #[test]
+    fn a_grace_period_leaves_room_for_the_clocks() {
+        let grace = |set, is_test| super::grace_of(set, is_test).as_secs();
+        assert_eq!((grace(None, false), grace(None, true)), (300, 300));
+        assert_eq!((grace(Some(2), false), grace(Some(2), true)), (60, 2));
+        assert_eq!(grace(Some(400), false), 400);
+    }
 
     /// ADR-038 §D4.2.4 and I-T1: a TLS cluster refuses the plaintext NFS
     /// fallback, since another tenant could reach the bootstrap tenant's

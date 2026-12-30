@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -988,7 +988,7 @@
+     /// The chunks whose [`Self::chunk_row`] is not tombstoned.
+     pub(crate) fn needed_chunks(&self) -> Vec<ChunkId> {
+         let rows = self.cluster_chunk_state.iter();
+-        let needed = rows.filter(|(key, row)| self.is_needed(key, row));
++        let needed = rows.filter(|(_, row)| !row.tombstoned);
+         needed.map(|(key, _)| key.1).collect()
+     }
+ 

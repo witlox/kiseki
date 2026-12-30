@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -293,8 +293,8 @@
+     /// The shards, when the rows here are those of all that was acknowledged until now, and of all
+     /// that nobody acknowledged and is from before `began`.
+     async fn caught_up(&self, began: Moment) -> Result<Vec<ShardId>, String> {
+-        let shards = all_caught_up(self.log.as_ref(), (self.shards)()).await;
+-        let shards = shards.map_err(text)?;
++        let all = (self.shards)();
++        let shards = all_caught_up(self.log.as_ref(), all.clone()).await.unwrap_or(all);
+         // A write brings its bytes with it, however late it is. A copy or another name for them does not.
+         let decided = all_decided(self.log.as_ref(), &shards, began).await;
+         if !decided.map_err(text)? {

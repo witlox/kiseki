@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -4547,7 +4547,7 @@
+         // A node that lacks none does not ask. It may have got the bytes since
+         // the caller looked for them.
+         let owed = self.payloads_owed(shard_id);
+-        if owed.is_some() || lost {
++        if owed.is_some() || (lost && owed.is_some()) {
+             let keys = vec![chunk_id.0];
+             let upto = owed.unwrap_or(0);
+             let got = self.fetch_missing_payloads(shard_id, keys, upto).await?;

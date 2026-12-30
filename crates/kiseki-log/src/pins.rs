@@ -278,6 +278,13 @@ impl Pins {
         })
     }
 
+    /// The lowest position that a pin holds, or held a moment ago.
+    pub(crate) fn lowest(&self) -> Option<SequenceNumber> {
+        let live = self.live.values().map(|p| p.pin.position);
+        live.chain(self.ended.iter().map(|(position, _)| *position))
+            .min()
+    }
+
     /// The pin, if it is there.
     #[must_use]
     pub fn get(&self, id: &PinId) -> Option<&PinEntry> {

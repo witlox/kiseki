@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -346,9 +346,6 @@
+     async fn in_the_way(&self, look: &Look) -> Result<Option<Not>, String> {
+         for shard in (self.shards)() {
+             // Those rows did not store any bytes.
+-            if self.log.payloads_noted(shard) != look.noted(shard) {
+-                return Ok(Some(Not::Current));
+-            }
+             // I-V4: a pin from before the look can ask for what was deleted by then. What a later one
+             // can ask for was named in the look, or stored after it.
+             let pin = self.log.lowest_pin(shard).await.map_err(text)?;

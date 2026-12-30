@@ -517,7 +517,7 @@ never measured, so a full system disk changed the threshold only by what its own
 
 ## Amendment (2026-12-30): when a small object's bytes leave
 
-**Status of amendment**: Accepted (architect default), rev 2 after a design review. **Trigger**: ADR-003 Rev 3. An epoch of the system key cannot be
+**Status of amendment**: Accepted (architect default), rev 2 after a design review, rev 3 while it was built, rev 4 after a review of the answers. **Trigger**: ADR-003 Rev 3. An epoch of the system key cannot be
 retired while bytes that nobody uses are sealed under it, and small objects never left a node.
 
 §2 let the bytes go with the delta that brought them. That is wrong for an object: its delta leaves the log when all
@@ -533,11 +533,13 @@ round begins an hour after the last one ended (`KISEKI_SMALL_GC_INTERVAL_S`):
 1. *First look.* From **one** snapshot of its whole composition store the node makes a filter of the ids in use: of all rows, whichever
    shard they are of, and those of old versions. Read shard by shard, rows that a split moves meanwhile could be in neither
    part. Ids of the table that are not in the filter are marked as dying (`kiseki_chunk::dying`), a million at most; the others are for the next
-   round, which then begins at once. From the same snapshot the round notes, for each shard, the position up to which it had the rows.
+   round, which then begins at once.
 2. *Grace.* 300 s, as for chunks. Whatever stores the bytes again begins it anew: a write of a small object that goes into the log carries
    its bytes, and each member stores them when it applies the entry.
-3. *Second look.* The node notes the time, `then`. After that it catches up with the leader of every shard, in the log and in the rows, also
-   with the shards that these were split into, and makes the filter again, from a new snapshot. An id that is in it is not dying any more.
+3. *Second look.* First the shards decide on every write from before the round ("A write that comes late", below). The node notes the time, `then`. After that it catches up with the leader of every shard, in the log and in the rows, also
+   with the shards that these were split into, and makes the filter again, from a new snapshot. An id that is in it is not dying any more. From the same snapshot it notes, for each
+   shard, the position up to which it had the rows. One such look is enough for the round, however long it has to wait after it: what makes an
+   id needed again also stores its bytes. The exception is rows that came past the log, from another member's store: then the node looks again.
 4. *Freed* is what was due **at `then`** and is still marked with a time from before it. That is asked again for each id under the lock that writes to the table
    take. A look can take longer than the grace: what a client wrote during it has a new time, and stays. Ids are freed a thousand at a
    time, and the lock is let go between, because the apply of every shard waits for it.
@@ -545,40 +547,92 @@ round begins an hour after the last one ended (`KISEKI_SMALL_GC_INTERVAL_S`):
 Rows are read one after the other from the snapshot, never all into memory.
 
 **Nothing is freed**, and the round waits with its marks and asks again every minute, while
+- a shard can still take a write from before the round ("A write that comes late", below), for instance because most of its voters are away;
 - a shard's leader does not answer, a shard that one was split into is not here, the rows are behind the log, or a hydrator has halted;
-- the node may lack bytes of a shard itself (`I-SF5`'s mark);
-- a read pin, or one that ended a moment ago and still lingers, holds a position from before the first look (`I-V4`): it can ask for what was
-  deleted since. A pin that is made later cannot, so a tenant that makes one after the other stops nothing for longer than one pin lasts;
+- a read pin, or one that ended a moment ago and still lingers, holds a position from before the second look (`I-V4`): it can ask for what was
+  deleted by then, also for what was written and deleted between the two looks. What a pin at a later position can ask for was named in the second look or has been
+  stored since. So a tenant that makes one after the other stops nothing for longer than one pin lasts;
 - there is a retention hold (`I-C2b`). Each thousand is freed inside `ReclaimFence::reclaim`, where a hold that has been acknowledged is seen, and not after one
   question for the round.
 
 A round that has waited for a day is given up with its marks, and the next one begins.
 
-**If it was wrong all the same.** A node that has a row of a small object and not its bytes takes that for a loss of its own: it sets `I-SF5`'s mark for the shard and
-asks the other members, as after a snapshot. Until now it asked only if it had a mark already. Before `payload_repair` says that no member has the bytes, it
+**If it was wrong all the same.** A node that has a row of a small object and not its bytes takes that for a loss of its own: it asks the
+other members, and if one had them it sets `I-SF5`'s mark for the shard, as after a snapshot, and looks for more. Until now it asked only if it had a mark already. Before `payload_repair` says that no member has the bytes, it
 catches up and looks whether the row is still there.
 
 **The filter** has a fixed size (32 MiB) and says "in use" too often, never too seldom. With 100 million small objects on a
 node about three in ten that are unused stay for that round. Both looks of a round mix the ids in the same way and each round in another, so
 they are not the same ones the next time.
 
+**A write that comes late.** A node takes a write in, tells nobody, and is away for days. When it is back, its shard takes the write into the log
+(`I-L2`: it may have been acknowledged). By then others may have freed what it names, since the catching up of a look counts what a majority has, and the majority never heard of
+this one. If it overwrites a name, an acknowledged object would be replaced by one without bytes (`I-C2`). So whoever frees asks each shard first whether a write from before a
+moment can still get in (`LogOps::is_decided_up_to`, the settled floor of ADR-047 R3-4), and looks at the rows only when none can:
+- *chunks that lost their last row:* the moment is when their grace period had ended; what was asked for since then waits for the next time;
+- *orphans:* the moment is when the search found them;
+- *small objects:* the moment is the end of the first look. A write of one brings its bytes with it, but a copy or a new name does not.
+
+A shard decides 10 s after the moment at the earliest, when most of its voters have answered. A late write that is refused by this was never acknowledged. Until all shards have decided nothing is freed, and
+the same moment is asked about again. For deleted chunks it is the last full minute, so that all nodes ask about the same one: each costs an idle shard an entry of its log. A shard that has not decided for ten minutes
+is named in the server's log. Writes that have no sequence (conditional ones, and names made over NFS or a mount) go straight into the shard's log; the decision is an entry of the same log that was
+made after the moment, so what was in the log before it is applied before it.
+
+*The clocks.* A write is stamped up to 60 s (half the grace period, if that is less) after it last asked for its chunks. A voter takes none that is more than 20 s ahead of its own clock (ADR-047 R3-3). So with the
+default of 300 s the clock of the node that frees may be up to 220 s behind the others. A server takes no grace period below 60 s, which leaves 10 s. Nodes compare their clocks and report
+the difference (`kiseki_clock_skew_seconds`); nothing stops a node that is further behind from freeing.
+
 **Orphans among the chunks** (F-D7: the write died before its row). The scrub took the time since the start of its own pass for an
 orphan's age, so none was ever old enough. The node remembers when it first found a chunk that nothing names, for as long as it
-runs. After 24 h (`DEFAULT_ORPHAN_TTL`) without a name in any pass it is freed as others are (`I-C2`): dying, grace, catching up, a look at all rows, the
+runs. After 24 h (`KISEKI_ORPHAN_TTL_S`, the same on every node) without a name in any pass it is freed as others are (`I-C2`): dying, grace, catching up, a look at all rows, the
 fence.
-- **What names a chunk** is a chunk row of any tenant, or a slab's place in a composition row (`ChunkRefLocation::Cold`, ADR-048). A slab has
+- **Which chunks are looked at:** all of which the node has something, also only a fragment. A holder of an EC chunk that did not write it has
+  no more than that, and a slab is always such a chunk.
+- **What names a chunk** is a living chunk row of any tenant (a read pin makes it live, `I-V4`), or a slab's place in a composition row (`ChunkRefLocation::Cold`, ADR-048). A slab has
   no chunk row. The age that never came is all that kept slabs from being taken for orphans.
 - **An upload that lasts.** A part of a multipart upload is acknowledged before it has a row, and only the gateway that has the upload knows
   it. That gateway asks the parts' holders every 6 h whether they have them, for as long as the upload is open. To say yes begins the 24 h
-  anew at the holder, as it begins the grace anew.
+  anew at the holder, as it begins the grace anew. The holder looks at both times under its store's lock when it frees.
+- **An upload that nobody goes on with** is given up after 7 days without a new part or a completion (`KISEKI_UPLOAD_IDLE_S`). The client
+  that comes back after that is told that there is no such upload. Without this the parts of a client that crashed would stay for as long as the gateway runs. If the log can still take a
+  try of its completion, that is decided first; until then the upload stays.
+- **A part whose content was somebody's object** and is so no more is no orphan: it goes 300 s after the last row that named it, or after the gateway last asked. The completion then
+  answers that the part is no longer stored, and the client sends it again. Nothing that was acknowledged as an object is lost.
 - **Only where every row is seen.** A node hosts every shard today (D28g, stage 1). It frees orphans only if the shards it hosts are all that
-  the control plane has, after catching up with it, and none if there are none. D28g's stage 2, where a node holds chunks of shards that it does not
+  the control plane has, after catching up with it, and none if there are none. A server alone, without a Raft group, counts no
+  references of chunks and frees no orphans. D28g's stage 2, where a node holds chunks of shards that it does not
   host, needs another rule for orphans first.
-- One pass over the rows serves all orphans that are due. While there is a hold there is none.
+- What the sweep of deleted chunks has marked is left to it: a second mark would begin its grace anew.
+- One pass over the rows serves all orphans that are due. While there is a hold there is none. A chunk that has a hold of its own stays, and the
+  others go. For a read pin from before the pass it waits with its marks, as the round above does, for ten minutes at most.
 
 *Design review (adversary, 2026-12-30): 1 critical, 2 high, 5 medium, 1 low, all answered above.* Critical: "still due" had no moment, so a look that takes
 longer than the grace would have freed what was written during it. High: slabs would have been orphans; rows that a split moves could have
 been missed. It also found that copies, renames, versions, a replayed log and rows that are not in the store yet are safe.
+
+*Rev 3 (2026-12-30), found while building:* pins were held against the first look. An object that was written, pinned and deleted between the two looks
+would have lost its bytes under the pin; they are held against the second look now. And rows can come past the log after the second look (from another member's store, after a
+snapshot), with no bytes stored for them here: then the node looks again.
+
+*Review of the code (adversary, 2026-12-30): 1 high, 3 medium, 1 low, all answered.* No execution was found that takes needed bytes from all members. A node
+that lacks bytes itself (`I-SF5`'s mark) frees all the same: its rows are what counts, and a small store that is full sets that mark, so the one thing that could
+empty it had waited for it. A member that answers without having the bytes no longer ends the asking: it may have lost them, and not know.
+
+*Review of the search for orphans (adversary, 2026-12-30): 1 high, 4 medium, 5 low, all answered.* No execution was found that takes bytes which a row or an
+acknowledged object needs. High: the search went through the whole copies only, so with EC, which is the default from six nodes on, it would have found
+next to nothing. Medium: a part of an upload that was stored between the finding and the mark had the grace period and not a day; a tenant with one
+read pin after the other could stop the search; content that a dead row names was nobody's to free; an upload whose client is gone was kept for ever.
+
+*Rev 4 (2026-12-30), after a review of those answers (adversary): 1 high, 3 medium, 3 low.* The two sentences above that no execution was found that takes needed bytes were wrong. High: the write that
+comes late, for orphans, and in the older sweep of deleted chunks as well. Medium: an idle upload was given up while its completion could still get in; a voter that is dead for good kept a new member from
+ever counting as whole, so the dead one could not be replaced (now the same members are waited for until they have been silent for one hour, if another one says that it has all; a read still asks everyone).
+Known limits: a small object's lost bytes are not reported if a chunk row of the same content lives (the row does not tell a small object from a big one); a member that answers and lags behind counts as
+one that answered; a gateway with several 100,000 open parts and a dead holder may need longer than a day to ask for all.
+
+*Review of rev 4 (adversary, 2026-12-30): 0 critical, 0 high, 3 medium, 7 low; no execution found that frees needed bytes while the clocks are within the bounds above.* Medium: the hour for a silent member was counted from the beginning of the repair, and
+not of the silence, so that it could be over when a member was away for a minute; an error in one shard made the sweep ask about a new moment, so that a cluster with idle shards might rarely have freed anything; the bound for the clocks
+was given as the grace period, and is 80 s less. All three are answered above. Known limits, also: a gateway that stands still for minutes between asking for its chunks and stamping the write is not covered; a client that repeats the completion of an upload in the
+instant in which that is given up can be told that there is no such upload, although its object exists.
 
 ## Spec references
 

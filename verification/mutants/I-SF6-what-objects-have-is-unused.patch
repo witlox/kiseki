@@ -1,0 +1,22 @@
+diff --git a/crates/kiseki-server/src/small_reclaim.rs b/crates/kiseki-server/src/small_reclaim.rs
+index 9ca5d3de..f046e2bc 100644
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -240,7 +240,7 @@ impl SmallSweep {
+             let mut ids = Vec::new();
+             let mut more = false;
+             let unnamed = |id| {
+-                if !named.may_have(&id) {
++                if true || !named.may_have(&id) {
+                     more = ids.len() == at_most;
+                     if !more {
+                         ids.push(id);
+@@ -275,7 +275,7 @@ impl SmallSweep {
+         );
+         let look = move || {
+             let (named, frozen) = named(&rows, found.salt)?;
+-            for id in found.ids.iter().filter(|id| named.may_have(id)) {
++            for id in found.ids.iter().filter(|id| named.may_have(id)).take(0) {
+                 small.dying().unmark(id);
+             }
+             let at = shards.into_iter().map(|shard| {

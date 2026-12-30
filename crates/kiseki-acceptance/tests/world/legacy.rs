@@ -54,7 +54,7 @@ pub struct LegacyState {
     // Inline store (ADR-030)
     pub inline_store: Arc<kiseki_chunk::SmallObjectStore>,
     pub inline_temp_dir: Option<tempfile::TempDir>,
-    pub last_inline_key: Option<[u8; 32]>,
+    pub last_inline_key: Option<kiseki_common::inline_store::InlineKey>,
     pub last_delta: Option<kiseki_log::delta::Delta>,
 
     // Persistence harness

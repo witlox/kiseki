@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -232,7 +232,7 @@
+         }
+         if let Some(control) = &self.control {
+             let there = control.mapped_shards().await;
+-            if let Some(shard) = there.iter().find(|shard| !here.contains(shard)) {
++            if let Some(shard) = there.iter().find(|shard| here.contains(shard)) {
+                 return Err(format!("shard {} is not here", shard.0));
+             }
+         }

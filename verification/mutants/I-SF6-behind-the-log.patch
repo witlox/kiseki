@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -301,7 +301,7 @@
+             return Err("a shard can still take a write from before the round".into());
+         }
+         for shard in &shards {
+-            rows_caught_up(self.log.as_ref(), &self.rows, *shard).await?;
++            let _ = rows_caught_up(self.log.as_ref(), &self.rows, *shard).await;
+         }
+         Ok(shards)
+     }

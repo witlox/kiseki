@@ -1,9 +1,9 @@
 --- a/crates/kiseki-composition/src/composition.rs
 +++ b/crates/kiseki-composition/src/composition.rs
-@@ -2540,10 +2540,11 @@
-         if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
+@@ -2568,10 +2568,11 @@
              return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
          }
+         upload.used = std::time::Instant::now();
 +        let last = upload.last_sent().cloned();
          if let Some(listed) = listed {
              upload.choose(listed)?;

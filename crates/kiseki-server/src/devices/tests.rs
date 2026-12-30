@@ -9,10 +9,7 @@ use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
 use kiseki_block::{file::FileBackedDevice, DeviceBackend};
 use kiseki_chunk::store::AUDIT_SEGMENTS;
 use kiseki_chunk::{PersistentChunkStore, ReclaimFence, SyncBridge};
-use kiseki_chunk_cluster::{
-    FabricAvailabilityOracle, FabricRepairer, LocalChunkDeleter, OrphanScrubPolicy,
-    UnderReplicationPolicy,
-};
+use kiseki_chunk_cluster::{FabricAvailabilityOracle, FabricRepairer, UnderReplicationPolicy};
 use kiseki_common::ids::{ChunkId, ChunkRef, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
@@ -152,10 +149,8 @@ fn node(
         log.map_or_else(any, |log| log),
         Arc::clone(&chunks),
         Arc::new(FabricAvailabilityOracle::new(&[]).with_local(1, Arc::clone(&chunks))),
-        Arc::new(LocalChunkDeleter::new(Arc::clone(&chunks))),
         Arc::new(FabricRepairer::new(&[])),
         known,
-        OrphanScrubPolicy::default(),
         UnderReplicationPolicy {
             target_copies: 1,
             min_acks: 1,

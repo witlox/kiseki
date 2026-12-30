@@ -1,0 +1,21 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -125,7 +125,7 @@
+         let mut old = self.dying.unnamed_for(self.ttl);
+         // The other sweep has these in hand: a mark from here would begin their grace anew.
+         old.retain(|id| !self.dying.contains(id));
+-        if old.is_empty() || !self.local.may_reclaim(Cover::Holds).await {
++        if old.is_empty() {
+             return Ok(0);
+         }
+         // An object's row names a slab, which has no row of its own.
+@@ -177,9 +177,6 @@
+     async fn free(&self, old: &mut Vec<ChunkId>, first_look: &FirstLook) -> Result<Step, String> {
+         // Whoever relies on one of them from here on has renewed its time.
+         let then = Instant::now();
+-        if !self.local.may_reclaim(Cover::Holds).await {
+-            return Err("there is a hold, or this node lags behind the control plane".into());
+-        }
+         let shards = self.all_shards().await?;
+         let shards = all_caught_up(self.log.as_ref(), shards).await;
+         let shards = shards.map_err(text)?;

@@ -1,22 +1,29 @@
 //! I-SF5: a node that caught up by a Raft snapshot fetches the small
 //! objects' bytes that the snapshot stood for from the shard's other members.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kiseki_chunk_cluster::reclaim::all_caught_up;
 use kiseki_common::ids::{ChunkId, OrgId, ShardId};
-use kiseki_common::inline_store::InlineStore;
+use kiseki_common::inline_store::{InlineKey, InlineStore};
 use kiseki_common::ChunkRefLocation;
 use kiseki_composition::composition::{Composition, CompositionStore};
 use kiseki_log::raft_shard_store::RaftShardStore;
 use kiseki_log::traits::LogOps as _;
+
+use crate::small_reclaim::rows_caught_up;
 
 /// How often a node looks for shards whose payloads it may lack.
 const TICK: Duration = Duration::from_secs(1);
 
 /// The longest wait before a pass that could not finish is tried again.
 const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// So long a node waits for a member that does not answer, if another one says that it has all. After
+/// that the node counts again: it may be what the silent one waits for to be replaced.
+const SILENT_MAX: Duration = Duration::from_secs(3600);
 
 /// The chunks of `rows` that a small object may have: `true` if no other copy
 /// is known, `false` if the shard's records say that the chunk store has the
@@ -40,18 +47,17 @@ fn small_chunks(
     small
 }
 
-/// One pass over `shard`. `Ok(false)`: the bytes of some objects are missing,
-/// and a member that could not be asked may have them.
-async fn repair(
+fn text(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// The chunks of the shard's rows whose bytes are not in `small`, as [`small_chunks`] has them.
+async fn missing_here(
     log: &RaftShardStore,
     rows: &Arc<CompositionStore>,
     small: &Arc<dyn InlineStore>,
     shard: ShardId,
-    upto: u64,
-) -> Result<bool, String> {
-    fn text(e: impl std::fmt::Display) -> String {
-        e.to_string()
-    }
+) -> Result<HashMap<[u8; 32], bool>, String> {
     let mut states = log.cluster_chunk_state_iter(shard).await.map_err(text)?;
     // The references of a row that came with a split are counted where it was
     // (ADR-033 §3a). One that is not hosted here says nothing.
@@ -72,7 +78,7 @@ async fn repair(
         let base = rows.with_storage_locked(|s| s.export_shard_base(shard));
         let mut missing = small_chunks(&base.map_err(text)?.compositions, &in_chunk_store);
         let mut unread = None;
-        missing.retain(|key, _| match store.get(key) {
+        missing.retain(|key, _| match store.get(&InlineKey::Object(*key)) {
             Ok(found) => found.is_none(),
             Err(e) => {
                 unread = Some(text(e));
@@ -81,7 +87,21 @@ async fn repair(
         });
         unread.map_or(Ok(missing), Err)
     };
-    let missing = tokio::task::spawn_blocking(scan).await.map_err(text)??;
+    tokio::task::spawn_blocking(scan).await.map_err(text)?
+}
+
+/// One pass over `shard`. `Ok(false)`: the bytes of some objects are missing,
+/// and a member that could not be asked may have them. `waited` tells of those
+/// whether they have been silent for [`SILENT_MAX`].
+async fn repair(
+    log: &RaftShardStore,
+    rows: &Arc<CompositionStore>,
+    small: &Arc<dyn InlineStore>,
+    shard: ShardId,
+    upto: u64,
+    waited: impl FnOnce(&BTreeSet<String>) -> bool,
+) -> Result<bool, String> {
+    let missing = missing_here(log, rows, small, shard).await?;
     if missing.is_empty() {
         return Ok(true);
     }
@@ -91,13 +111,65 @@ async fn repair(
     let store = Arc::clone(small);
     let flushed = tokio::task::spawn_blocking(move || store.flush()).await;
     flushed.map_err(text)?.map_err(text)?;
-    let lost = got.left.iter().filter(|key| missing[*key]).count();
     let fetched = missing.len() - got.left.len();
-    tracing::info!(shard = %shard.0, fetched, lost, "small objects' bytes after a snapshot");
-    if lost > 0 && got.nowhere {
-        tracing::error!(shard = %shard.0, lost, "no member of the shard has the bytes of these small objects");
+    let waited = waited(&got.silent);
+    let all_answered = has_asked_enough(got.silent.is_empty(), got.nowhere, waited);
+    let settled = |lost| is_settled(got.left.is_empty(), got.nowhere, all_answered, lost);
+    let mut left = got.left.clone();
+    left.retain(|key| missing[key]);
+    if !left.is_empty() && got.nowhere {
+        // The members free what no row needs (I-SF6), and this node may not have heard yet that
+        // the object is deleted.
+        all_caught_up(log, vec![shard]).await.map_err(text)?;
+        rows_caught_up(log, rows, shard).await?;
+        let still = missing_here(log, rows, small, shard).await?;
+        left.retain(|key| still.contains_key(key));
     }
-    Ok(got.nowhere)
+    let lost = left.len();
+    tracing::info!(shard = %shard.0, fetched, lost, "small objects' bytes from other members");
+    if lost > 0 && all_answered {
+        tracing::error!(shard = %shard.0, lost, silent = ?got.silent, "no member of the shard that answers has the bytes of these small objects");
+    }
+    Ok(settled(lost))
+}
+
+/// Since when which members of a shard have not answered about its mark.
+#[derive(Default)]
+struct Silence(HashMap<ShardId, (u64, BTreeSet<String>, Instant)>);
+
+impl Silence {
+    /// Whether all of `silent` have been so for [`SILENT_MAX`], each time that they were asked about
+    /// the mark `upto`. One that was heard meanwhile, or another mark, begins it again.
+    fn is_long(
+        &mut self,
+        (shard, upto): (ShardId, u64),
+        silent: &BTreeSet<String>,
+        now: Instant,
+    ) -> bool {
+        if silent.is_empty() {
+            self.0.remove(&shard);
+            return false;
+        }
+        let known = self.0.entry(shard).or_insert((upto, silent.clone(), now));
+        if known.0 != upto || !silent.is_subset(&known.1) {
+            known.2 = now;
+        }
+        (known.0, known.1) = (upto, silent.clone());
+        now.duration_since(known.2) >= SILENT_MAX
+    }
+}
+
+/// Whether no more answers are waited for. For [`SILENT_MAX`] one that is silent is waited for, and
+/// after that only if no other says that it has all (`nowhere`).
+fn has_asked_enough(all_answered: bool, nowhere: bool, waited: bool) -> bool {
+    all_answered || (nowhere && waited)
+}
+
+/// Whether asking again would bring nothing. I-SF5: until then this node does not count as one
+/// that has the shard's data. `lost` are those that no member sent and that a row still names: a
+/// member that did not answer may have them, whatever the others say.
+fn is_settled(got_all: bool, nowhere: bool, all_answered: bool, lost: usize) -> bool {
+    got_all || all_answered || (nowhere && lost == 0)
 }
 
 /// Whether this node has the rows of every delta up to `upto`. Rows still to
@@ -127,6 +199,7 @@ pub(crate) fn spawn(
 ) {
     tokio::spawn(async move {
         let mut retry: HashMap<ShardId, (Instant, Duration)> = HashMap::new();
+        let mut silence = Silence::default();
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -142,7 +215,13 @@ pub(crate) fn spawn(
                 {
                     continue;
                 }
-                match repair(&log, &rows, &small, shard, upto).await {
+                let waited = |silent: &_| silence.is_long((shard, upto), silent, Instant::now());
+                let repaired = repair(&log, &rows, &small, shard, upto, waited).await;
+                if !matches!(repaired, Ok(false)) {
+                    // Settled, or it is not known who would have answered.
+                    silence.0.remove(&shard);
+                }
+                match repaired {
                     Ok(true) => {
                         retry.remove(&shard);
                         if let Err(e) = log.payloads_settled(shard, upto) {
@@ -165,6 +244,51 @@ pub(crate) fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `I-SF5`.
+    #[test]
+    fn what_is_lost_is_settled_only_when_all_have_answered() {
+        assert!(is_settled(true, true, false, 0), "nothing was left");
+        assert!(is_settled(false, true, true, 3), "nobody has them");
+        assert!(is_settled(false, true, false, 0), "no row names them now");
+        assert!(!is_settled(false, true, false, 1), "one was silent");
+        assert!(!is_settled(false, false, false, 0), "and none has all");
+    }
+
+    /// `I-SF5`. A dead member can only be replaced once this one counts.
+    #[test]
+    fn a_silent_member_is_waited_for_but_not_for_ever() {
+        assert!(has_asked_enough(true, false, false));
+        assert!(!has_asked_enough(false, true, false));
+        assert!(has_asked_enough(false, true, true));
+        assert!(!has_asked_enough(false, false, true), "nobody has all");
+    }
+
+    /// What counts is how long the same ones have been silent, not how long the repair takes.
+    #[test]
+    fn an_hour_of_silence_is_an_hour_of_the_same_silence() {
+        let shard = ShardId(uuid::Uuid::from_u128(4));
+        let of = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| (*n).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let (none, a, b, both) = (of(&[]), of(&["a"]), of(&["b"]), of(&["a", "b"]));
+        let start = Instant::now();
+        let after = |minutes: u64| start + Duration::from_secs(60 * minutes);
+        let mut silence = Silence::default();
+        let mut ask = |upto, who, minutes| silence.is_long((shard, upto), who, after(minutes));
+        assert!(!ask(9, &both, 0));
+        assert!(!ask(9, &a, 59));
+        assert!(ask(9, &a, 60), "a was silent all the time");
+        assert!(!ask(9, &b, 61), "b was heard at 60");
+        assert!(ask(9, &b, 121));
+        assert!(!ask(9, &none, 122));
+        assert!(!ask(9, &b, 123), "all had answered");
+        assert!(ask(9, &b, 183));
+        assert!(!ask(10, &b, 184), "another snapshot");
+    }
 
     /// The mark is on disk before the snapshot moves the shard's tip. A pass in
     /// between has seen none of the snapshot's rows.

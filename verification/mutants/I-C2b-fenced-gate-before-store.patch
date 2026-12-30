@@ -1,9 +1,9 @@
 --- a/crates/kiseki-chunk/src/async_ops.rs
 +++ b/crates/kiseki-chunk/src/async_ops.rs
-@@ -457,15 +457,14 @@
+@@ -455,15 +455,14 @@
          chunk_id: &ChunkId,
-         op: impl FnOnce(&mut T) -> Result<bool, ChunkError>,
-     ) -> Result<bool, ChunkError> {
+         op: impl FnOnce(&mut T) -> Result<R, ChunkError>,
+     ) -> Result<R, ChunkError> {
 -        let mut inner = self.inner.write();
          let Some(f) = self.fence.as_ref() else {
 -            return op(&mut inner);
@@ -17,4 +17,4 @@
 +                out = Some(op(&mut self.inner.write()));
              }
          });
-         if !ran {
+         let refused = Err(ChunkError::RetentionHoldActive(*chunk_id));

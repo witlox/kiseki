@@ -1140,17 +1140,24 @@ mod tests {
     /// `has_inline_data: true` have their payload offloaded on apply.
     #[derive(Default)]
     struct CapturingInline {
-        puts: std::sync::Mutex<Vec<([u8; 32], Vec<u8>)>>,
+        puts: std::sync::Mutex<Vec<(kiseki_common::inline_store::InlineKey, Vec<u8>)>>,
     }
     impl InlineStore for CapturingInline {
-        fn put(&self, k: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+        fn put(
+            &self,
+            k: &kiseki_common::inline_store::InlineKey,
+            data: &[u8],
+        ) -> std::io::Result<bool> {
             self.puts.lock().unwrap().push((*k, data.to_vec()));
             Ok(true)
         }
-        fn get(&self, _k: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+        fn get(
+            &self,
+            _k: &kiseki_common::inline_store::InlineKey,
+        ) -> std::io::Result<Option<Vec<u8>>> {
             Ok(None)
         }
-        fn delete(&self, _k: &[u8; 32]) -> std::io::Result<bool> {
+        fn delete(&self, _k: &kiseki_common::inline_store::InlineKey) -> std::io::Result<bool> {
             Ok(false)
         }
     }
@@ -1279,13 +1286,20 @@ mod tests {
     async fn append_delta_rejects_when_inline_put_fails() {
         struct FailingInline;
         impl InlineStore for FailingInline {
-            fn put(&self, _k: &[u8; 32], _data: &[u8]) -> std::io::Result<bool> {
+            fn put(
+                &self,
+                _k: &kiseki_common::inline_store::InlineKey,
+                _data: &[u8],
+            ) -> std::io::Result<bool> {
                 Err(std::io::Error::other("disk full"))
             }
-            fn get(&self, _k: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+            fn get(
+                &self,
+                _k: &kiseki_common::inline_store::InlineKey,
+            ) -> std::io::Result<Option<Vec<u8>>> {
                 Ok(None)
             }
-            fn delete(&self, _k: &[u8; 32]) -> std::io::Result<bool> {
+            fn delete(&self, _k: &kiseki_common::inline_store::InlineKey) -> std::io::Result<bool> {
                 Ok(false)
             }
         }

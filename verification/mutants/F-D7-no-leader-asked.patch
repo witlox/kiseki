@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -179,8 +179,7 @@
+             return Err("there is a hold, or this node lags behind the control plane".into());
+         }
+         let shards = self.all_shards().await?;
+-        let shards = all_caught_up(self.log.as_ref(), shards).await;
+-        let shards = shards.map_err(text)?;
++        let shards = all_caught_up(self.log.as_ref(), shards.clone()).await.unwrap_or(shards);
+         // A node that was away can bring back a write that nobody acknowledged, however old it is.
+         // Before the rows are looked at: those of the ones that got in are there then.
+         let decided = all_decided(self.log.as_ref(), &shards, first_look.moment).await;

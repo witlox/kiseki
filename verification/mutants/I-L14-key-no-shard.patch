@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-common/src/inline_store.rs b/crates/kiseki-common/src/inline_store.rs
 --- a/crates/kiseki-common/src/inline_store.rs
 +++ b/crates/kiseki-common/src/inline_store.rs
-@@ -81,7 +81,7 @@
+@@ -90,7 +90,7 @@
      let entry = shard.0.as_bytes().iter().copied();
      let entry = entry.chain(sequence.to_le_bytes());
      for (byte, mark) in key[8..].iter_mut().zip(entry) {
 -        *byte ^= mark;
 +        *byte ^= if false { mark } else { 0 };
      }
-     key
+     InlineKey::Delta(key)
  }

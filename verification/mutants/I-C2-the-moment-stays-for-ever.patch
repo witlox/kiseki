@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -206,7 +206,6 @@
+                 }
+             }
+         }
+-        *waits = None;
+         Ok(freed)
+     }
+ 

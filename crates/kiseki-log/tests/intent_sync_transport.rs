@@ -373,6 +373,7 @@ fn a_member_fetches_the_payloads_it_lacks_and_does_not_count_until_then() {
         .map(|(id, port)| (id, format!("127.0.0.1:{port}")))
         .collect();
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let third_dir = tempfile::tempdir().unwrap();
     // Node 1 was stopped while it lacked payloads.
     std::fs::create_dir_all(dirs[0].path().join("raft")).unwrap();
     let mark = format!("raft/shard-{}.snapshot.payloads", shard.0);
@@ -390,7 +391,10 @@ fn a_member_fetches_the_payloads_it_lacks_and_does_not_count_until_then() {
         node.create_shard(shard, test_tenant(), NodeId(1), config, Some(&peers[&id]));
         node.report_consumer_position(shard, "hydrator", SequenceNumber(9));
     }
-    let _ = stores[1].put(&[7; 32], b"seven");
+    let _ = stores[1].put(
+        &kiseki_common::inline_store::InlineKey::Object([7; 32]),
+        b"seven",
+    );
 
     let rt = make_runtime();
     rt.block_on(async {
@@ -400,9 +404,10 @@ fn a_member_fetches_the_payloads_it_lacks_and_does_not_count_until_then() {
             lacking.fetch_missing_payloads(shard, keys, upto)
         };
         assert!(!ask(&[7], 0).await.unwrap().nowhere, "no members known yet");
-        // Node 3 need not answer: the shard is known to be new.
-        let disk = kiseki_raft::DiskId::of(dirs[0].path()).unwrap();
-        lacking.note_new_shard(shard, &[(1, disk)].into());
+        // Node 3 need not answer: the shard is known to be new, and made on these disks.
+        let disk = |dir: &tempfile::TempDir| kiseki_raft::DiskId::of(dir.path()).unwrap();
+        let disks = [(1, disk(&dirs[0])), (3, disk(&third_dir))];
+        lacking.note_new_shard(shard, &disks.into());
         lacking.begin_shard_when_safe(shard);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let got = loop {
@@ -414,13 +419,19 @@ fn a_member_fetches_the_payloads_it_lacks_and_does_not_count_until_then() {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
         assert_eq!(got.left, [[8; 32]]);
-        let kept = stores[0].get(&[7; 32]).unwrap();
+        let kept = stores[0]
+            .get(&kiseki_common::inline_store::InlineKey::Object([7; 32]))
+            .unwrap();
         assert_eq!(kept.as_deref(), Some(&b"seven"[..]));
         assert!(!got.nowhere, "node 2 is behind, node 3 was not heard");
-        assert!(ask(&[8], 0).await.unwrap().nowhere, "node 2 has them all");
+        let got = ask(&[8], 0).await.unwrap();
+        assert!(got.nowhere, "node 2 has them all");
+        assert_eq!(got.silent.len(), 1, "node 3 may have what node 2 lost");
 
-        stores[0].delete(&[7; 32]).unwrap();
-        let one = lacking.fetch_inline_payload(shard, ChunkId([7; 32]));
+        stores[0]
+            .delete(&kiseki_common::inline_store::InlineKey::Object([7; 32]))
+            .unwrap();
+        let one = lacking.fetch_inline_payload(shard, ChunkId([7; 32]), false);
         assert_eq!(one.await.unwrap().as_deref(), Some(&b"seven"[..]));
 
         for node in &nodes {
@@ -434,25 +445,65 @@ fn a_member_fetches_the_payloads_it_lacks_and_does_not_count_until_then() {
             assert_eq!(holders, [1, 2].into(), "node 1 lacks none");
         }
         // The repair can end between a read's look here and its question.
-        let one = lacking.fetch_inline_payload(shard, ChunkId([7; 32]));
+        let one = lacking.fetch_inline_payload(shard, ChunkId([7; 32]), false);
         assert_eq!(one.await.unwrap().as_deref(), Some(&b"seven"[..]));
-        stores[0].delete(&[7; 32]).unwrap();
-        let one = lacking.fetch_inline_payload(shard, ChunkId([7; 32]));
+        stores[0]
+            .delete(&kiseki_common::inline_store::InlineKey::Object([7; 32]))
+            .unwrap();
+        let one = lacking.fetch_inline_payload(shard, ChunkId([7; 32]), false);
         assert_eq!(one.await.unwrap(), None, "nobody is asked");
+        // Unless a row needs them.
+        let of = |id: u8| lacking.fetch_inline_payload(shard, ChunkId([id; 32]), true);
+        assert_eq!(of(8).await.unwrap(), None, "nobody has it");
+        assert_eq!(lacking.payloads_owed(shard), None, "nothing was lost here");
+        let before = lacking.payloads_noted(shard);
+        assert_eq!(of(7).await.unwrap().as_deref(), Some(&b"seven"[..]));
+        assert!(lacking.payloads_owed(shard).is_some(), "there may be more");
+        assert_eq!(lacking.payloads_noted(shard), before + 1);
+        lacking.payloads_settled(shard, 1000).unwrap();
+    });
+
+    // Node 2 answers first. It does not know that it lacks 8, which node 3 has.
+    let small = Arc::new(Payloads::default());
+    let key = kiseki_common::inline_store::InlineKey::Object([8; 32]);
+    let _ = small.put(&key, b"eight");
+    let third = RaftShardStore::new(3, peers.clone(), Some(third_dir.path().to_path_buf()))
+        .with_inline_store(small as Arc<dyn InlineStore>);
+    let config = ShardConfig::default();
+    third.create_shard(shard, test_tenant(), NodeId(1), config, Some(&peers[&3]));
+    rt.block_on(async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let got = nodes[0].fetch_inline_payload(shard, ChunkId([8; 32]), true);
+            if got.await.unwrap().as_deref() == Some(&b"eight"[..]) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "node 3 was not asked");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     });
 }
 
 #[derive(Default)]
-struct Payloads(std::sync::Mutex<BTreeMap<[u8; 32], Vec<u8>>>);
+struct Payloads(
+    std::sync::Mutex<std::collections::HashMap<kiseki_common::inline_store::InlineKey, Vec<u8>>>,
+);
 
 impl kiseki_common::inline_store::InlineStore for Payloads {
-    fn put(&self, key: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+    fn put(
+        &self,
+        key: &kiseki_common::inline_store::InlineKey,
+        data: &[u8],
+    ) -> std::io::Result<bool> {
         Ok(self.0.lock().unwrap().insert(*key, data.to_vec()).is_none())
     }
-    fn get(&self, key: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+    fn get(
+        &self,
+        key: &kiseki_common::inline_store::InlineKey,
+    ) -> std::io::Result<Option<Vec<u8>>> {
         Ok(self.0.lock().unwrap().get(key).cloned())
     }
-    fn delete(&self, key: &[u8; 32]) -> std::io::Result<bool> {
+    fn delete(&self, key: &kiseki_common::inline_store::InlineKey) -> std::io::Result<bool> {
         Ok(self.0.lock().unwrap().remove(key).is_some())
     }
 }

@@ -42,6 +42,8 @@ pub struct MultipartUpload {
     /// The tries that the log was given and may still take, oldest first
     /// (ADR-047 R3-6).
     pub sent: Vec<SentCompletion>,
+    /// When the client last did something for it.
+    pub(crate) used: std::time::Instant,
 }
 
 /// A try of a completion: the write that creates `object`.
@@ -75,6 +77,11 @@ pub struct MultipartPart {
 }
 
 impl MultipartUpload {
+    /// Whether its client has done nothing for so long. Not while it is being completed.
+    pub(crate) fn is_idle_for(&self, at_least: std::time::Duration) -> bool {
+        self.state == MultipartState::InProgress && self.used.elapsed() >= at_least
+    }
+
     /// Start a new multipart upload.
     #[must_use]
     pub fn new(upload_id: String) -> Self {
@@ -86,6 +93,7 @@ impl MultipartUpload {
             parts: Vec::new(),
             object: None,
             sent: Vec::new(),
+            used: std::time::Instant::now(),
         }
     }
 
@@ -96,6 +104,7 @@ impl MultipartUpload {
         if self.state != MultipartState::InProgress {
             return false;
         }
+        self.used = std::time::Instant::now();
         let number = part.part_number;
         match self.parts.binary_search_by_key(&number, |p| p.part_number) {
             Ok(at) => self.parts[at] = part,

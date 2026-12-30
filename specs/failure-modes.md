@@ -284,10 +284,10 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 |---|---|
 | **Description** | Leader fans out fragments via `PutFragment`, then crashes before the `CombinedProposal` commits to Raft. Fragments are durable on 2-of-3 peers but no `cluster_chunk_state` entry exists referring to them. |
 | **Blast radius** | Wasted local storage on the receiving peers until cleanup. |
-| **Detection** | Orphan-fragment scrub: a fragment present locally but absent from `cluster_chunk_state` after a 24h TTL window (HLC-based age check via `HasFragmentResponse.stored_age_ms`). |
+| **Detection** | Each node remembers since when no row has named a chunk that it holds, and looks every 10 minutes (ADR-030, amendment of 2026-12-30). 24 h of that make an orphan; to be asked for by a write or an open upload begins them anew, and so does a restart. Before anything is freed, each shard has decided on every write from before the search (ADR-030, "A write that comes late"), also on one that a node brings back later. |
 | **Degradation** | None — the write itself never acked the client (no Raft commit). Storage usage temporarily inflated. |
-| **Recovery** | Scrub reclaims the orphan fragments; metric `kiseki_fabric_orphan_fragments_reclaimed_total` (16b). |
-| **Severity** | **P3** (storage waste; no correctness impact) |
+| **Recovery** | The node frees them; metric `kiseki_orphan_chunks_freed_total`. |
+| **Severity** | **P3** (storage waste). Freeing one that a late write still names would be a P1 (`I-C2`); that is what the decision before it is for. |
 
 ### F-D8: Cross-stream Raft-vs-fabric ordering race (Phase 16a, D-10)
 
@@ -635,8 +635,8 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Description** | A `PutObjectStream` / `PutPart` whose payload spans multiple chunks (across multiple shards via rendezvous-hash placement) succeeds on N of M chunks; the (N+1)th fails (shard quorum loss, timeout, etc.). Resolves gate-1 F-C2. |
 | **Blast radius** | The single PUT. Successful chunks orphan with refcount=1 (no composition reference). |
 | **Detection** | `CommitStream` returns `Aborted{partial_chunk_failure, succeeded=N, total=M}`. Metric `kiseki_native_put_partial_chunk_failure_total{tenant}` increments. |
-| **Degradation** | Reader visibility unaffected — composition is never created (preserves I-NG2). Storage cost: orphaned chunks for up to 24 h until the orphan-fragment scrub (ADR-005, F-D7 mitigation) reclaims them. |
-| **Recovery** | Client retries via the idempotency_key path (A-NG10): same key dedups to the original Aborted outcome (or fresh attempt). Operator-side: the orphan-fragment scrub runs on its standard cadence. |
+| **Degradation** | Reader visibility unaffected — composition is never created (preserves I-NG2). Storage cost: orphaned chunks for up to 24 h until each node frees its own (F-D7). |
+| **Recovery** | Client retries via the idempotency_key path (A-NG10): same key dedups to the original Aborted outcome (or fresh attempt). Operator-side: nothing to do (F-D7). |
 | **Severity** | **P3** (per-PUT, bounded blast; client-visible via the typed Aborted code) |
 
 ### F-NG13: TrustedCompute multi-chunk Read latency cliff

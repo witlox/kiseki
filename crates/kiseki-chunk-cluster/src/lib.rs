@@ -89,12 +89,10 @@ pub use peer::{
 pub use placement::pick_placement;
 pub use reclaim::ReclaimSweep;
 pub use scrub::{
-    ChunkPlacement, ChunkScrubInfo, ClusterChunkOracle, FragmentAvailabilityOracle, LogChunkOracle,
-    OrphanDecision, OrphanDeleter, OrphanScrub, OrphanScrubPolicy, OrphanScrubReport, Repairer,
-    ReplicationDecision, UnderReplicationPolicy, UnderReplicationReport, UnderReplicationScrub,
-    DEFAULT_ORPHAN_TTL,
+    ChunkPlacement, FragmentAvailabilityOracle, Repairer, ReplicationDecision,
+    UnderReplicationPolicy, UnderReplicationReport, UnderReplicationScrub,
 };
-pub use scrub_adapters::{FabricAvailabilityOracle, FabricRepairer, LocalChunkDeleter};
+pub use scrub_adapters::{FabricAvailabilityOracle, FabricRepairer};
 pub use scrub_scheduler::{LiveRows, ScrubReport, ScrubScheduler, ShardSource, Wanted};
 pub use server::{
     fabric_san_interceptor, set_fabric_deny_incoming, set_fabric_slow_ms, ClusterChunkServer,
@@ -465,6 +463,23 @@ impl ClusteredChunkStore {
         }
     }
 
+    /// Who has a chunk that is stored like this, and as what. And how many fragments of one set
+    /// make it, 0 for whole copies.
+    fn whom_to_ask(
+        &self,
+        strategy: crate::ec::EcStrategy,
+        placement: &[u64],
+    ) -> (Vec<(Holder<'_>, u32)>, usize) {
+        if let crate::ec::EcStrategy::Ec { .. } = strategy {
+            let slots = placement.iter().zip(0..);
+            let slots = slots.map(|(node, index)| (self.holder(*node), index));
+            (slots.collect(), strategy.min_fragments_for_read())
+        } else {
+            let holders = self.whole_copy_holders(placement).into_iter();
+            (holders.map(|holder| (holder, WHOLE_COPY)).collect(), 0)
+        }
+    }
+
     /// I-L5: whether enough nodes hold `chunk_id` now for a write that adds
     /// no copy of it to be acknowledged. That this node has it says nothing:
     /// a write that lost its quorum leaves what it wrote behind.
@@ -476,15 +491,7 @@ impl ClusteredChunkStore {
             min_acks,
             placement,
         } = stored;
-        let (nodes, min_fragments): (Vec<(Holder<'_>, u32)>, usize) =
-            if let crate::ec::EcStrategy::Ec { .. } = strategy {
-                let slots = placement.into_iter().zip(0..);
-                let slots = slots.map(|(node, index)| (self.holder(node), index));
-                (slots.collect(), strategy.min_fragments_for_read())
-            } else {
-                let holders = self.whole_copy_holders(&placement).into_iter();
-                (holders.map(|holder| (holder, WHOLE_COPY)).collect(), 0)
-            };
+        let (nodes, min_fragments) = self.whom_to_ask(strategy, &placement);
 
         // Fragments of two sets do not make a chunk. Every whole copy does.
         let mut sets: std::collections::HashMap<Option<FragmentSet>, usize> = [(None, 0)].into();
@@ -1186,6 +1193,31 @@ impl AsyncChunkOps for ClusteredChunkStore {
     async fn is_held_at(&self, chunk_id: &ChunkId, place: &[u64]) -> Held {
         let stored = self.stored_at(chunk_id, place);
         self.held_durably(*chunk_id, stored).await
+    }
+
+    async fn keep(&self, chunk_id: &ChunkId, place: &[u64]) {
+        let stored = self.stored_at(chunk_id, place);
+        let (nodes, _) = self.whom_to_ask(stored.strategy, &stored.placement);
+        // Nobody is left out because others were quicker.
+        let asked = nodes.into_iter().map(|(holder, index)| async move {
+            match holder {
+                Holder::Unknown => {}
+                Holder::Here => {
+                    self.local.fragment_sets(chunk_id, index).await;
+                }
+                Holder::Peer(peer) => {
+                    let has = peer.fragment_sets(*chunk_id, index);
+                    let has = tokio::time::timeout(self.cfg.get_timeout, has).await;
+                    let failed = match has {
+                        Ok(Ok(_)) => return,
+                        Ok(Err(e)) => e.to_string(),
+                        Err(_) => "no answer".to_owned(),
+                    };
+                    tracing::warn!(peer = peer.name(), failed, "asked to keep a chunk");
+                }
+            }
+        });
+        futures::future::join_all(asked).await;
     }
 
     async fn delete_distributed(

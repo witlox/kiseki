@@ -32,6 +32,8 @@ struct Peer {
     away: Arc<Mutex<HashSet<u64>>>,
     /// Who was asked for a fragment, in this order.
     asked: Arc<Mutex<Vec<u64>>>,
+    /// Who was asked whether it has a chunk, and keeps it for that.
+    told: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Peer {
@@ -91,6 +93,7 @@ impl FabricPeer for Peer {
         id: ChunkId,
         index: u32,
     ) -> Result<Vec<FragmentSet>, FabricPeerError> {
+        self.told.lock().unwrap().push(self.id);
         self.reach()?;
         Ok(self.node.server.handle_fragment_sets(id, index).await)
     }
@@ -100,6 +103,7 @@ struct Cluster {
     nodes: Vec<Arc<Node>>,
     away: Arc<Mutex<HashSet<u64>>>,
     asked: Arc<Mutex<Vec<u64>>>,
+    told: Arc<Mutex<Vec<u64>>>,
     dir: tempfile::TempDir,
 }
 
@@ -126,6 +130,7 @@ impl Cluster {
             nodes: (0..n).map(node).collect(),
             away: Arc::default(),
             asked: Arc::default(),
+            told: Arc::default(),
             dir,
         }
     }
@@ -142,6 +147,7 @@ impl Cluster {
                 node: Arc::clone(self.node(*id)),
                 away: Arc::clone(&self.away),
                 asked: Arc::clone(&self.asked),
+                told: Arc::clone(&self.told),
             }) as Arc<dyn FabricPeer>
         };
         ids.iter().map(peer).collect()
@@ -303,6 +309,26 @@ async fn a_write_goes_where_its_row_will_say() {
         assert_eq!(store.is_held(&env.chunk_id).await, Held::No, "elsewhere");
         rows.row(owner(1), env.chunk_id, Some(&at));
         reads(&store, &env).await;
+    }
+}
+
+/// F-D7: the holders of a part of an open upload each count its time as an orphan. To hear from
+/// enough of them that it is there is not enough to keep it at the others.
+#[tokio::test]
+async fn every_holder_is_asked_to_keep_a_chunk() {
+    for n in [3, 6] {
+        let cluster = Cluster::new(n);
+        let members = &SIX[..n];
+        let store = cluster.store(1, members, &no_rows(members));
+        let env = chunk(5);
+        store.write_chunk(env.clone(), "default").await.unwrap();
+        // One that is away keeps nobody else from being asked.
+        cluster.away(&[2]);
+        cluster.told.lock().unwrap().clear();
+        store.keep(&env.chunk_id, &[]).await;
+        let mut told = cluster.told.lock().unwrap().clone();
+        told.sort_unstable();
+        assert_eq!(told, members[1..]);
     }
 }
 

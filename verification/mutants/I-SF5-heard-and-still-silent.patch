@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/payload_repair.rs
++++ b/crates/kiseki-server/src/payload_repair.rs
+@@ -147,7 +147,6 @@
+         now: Instant,
+     ) -> bool {
+         if silent.is_empty() {
+-            self.0.remove(&shard);
+             return false;
+         }
+         let known = self.0.entry(shard).or_insert((upto, silent.clone(), now));

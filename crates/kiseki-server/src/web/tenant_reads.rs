@@ -552,6 +552,7 @@ mod tests {
             },
             compositions: Some(Arc::new(compositions)),
             local_chunk_store: None,
+            small_objects: None,
             cluster_control: None,
             cluster_control_store: None,
             rights: None,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2848,7 +2848,7 @@
+     let members = round_members(view).into_iter();
+     let unknown = members.filter(|m| !peers.contains_key(m));
+     let mut not_asked: std::collections::BTreeSet<_> =
+-        unknown.map(|m| format!("node {m}")).collect();
++        unknown.take(0).map(|m| format!("node {m}")).collect();
+     if view.voters.is_empty() {
+         not_asked.insert("the members are not known".into());
+     }

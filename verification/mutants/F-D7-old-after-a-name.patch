@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/dying.rs
++++ b/crates/kiseki-chunk/src/dying.rs
+@@ -100,7 +100,6 @@
+     pub fn set_unnamed(&self, ids: &HashSet<ChunkId>) {
+         let now = Instant::now();
+         let mut unnamed = self.unnamed.lock();
+-        unnamed.retain(|id, _| ids.contains(id));
+         for id in ids {
+             unnamed.entry(*id).or_insert(now);
+         }

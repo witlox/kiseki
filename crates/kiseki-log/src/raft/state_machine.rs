@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use futures::TryStreamExt;
 use kiseki_common::ids::{ChunkId, OrgId, SequenceNumber, ShardId};
-use kiseki_common::inline_store::derive_inline_key;
+use kiseki_common::inline_store::{derive_inline_key, InlineKey};
 use kiseki_raft::VoterChanges;
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::storage::{EntryResponder, RaftStateMachine, Snapshot};
@@ -116,8 +116,7 @@ pub struct ClusterChunkStateEntry {
     /// concurrent reads in flight when the decrement applied).
     pub tombstoned: bool,
     /// Apply-time millisecond stamp from the Raft log index. Used
-    /// by the orphan-fragment scrub to compute the 24h TTL
-    /// (Risk #5 in the implementation plan).
+    /// by nothing today: a node counts an orphan's age itself (F-D7).
     pub created_ms: u64,
     /// Phase 16d step 3: pre-encode ciphertext length. Lets the
     /// read path size the decoded output exactly under EC mode
@@ -813,7 +812,7 @@ impl ShardSmInner {
         &mut self,
         item: &'a IncorporateItem,
         log_index: u64,
-        inline_batch: &mut Vec<([u8; 32], &'a [u8])>,
+        inline_batch: &mut Vec<(InlineKey, &'a [u8])>,
     ) -> u64 {
         let seq = PerspectiveSeq(item.perspective_seq);
         let new = kiseki_tracing::hot_span!("sm.settled_enter", { self.settled.enter(seq) });
@@ -857,7 +856,7 @@ impl ShardSmInner {
             inline_batch.extend(
                 item.inline_payloads
                     .iter()
-                    .map(|entry| (entry.chunk_id, entry.payload.as_slice())),
+                    .map(|entry| (InlineKey::Object(entry.chunk_id), entry.payload.as_slice())),
             );
         }
         // ADR-047 hot-path timer (sm.append_delta_inner) — THE
@@ -887,7 +886,7 @@ impl ShardSmInner {
         &mut self,
         item: &'a IncorporateItem,
         log_index: u64,
-        inline_batch: &mut Vec<([u8; 32], &'a [u8])>,
+        inline_batch: &mut Vec<(InlineKey, &'a [u8])>,
     ) -> u64 {
         let (others, before) = (self.last_about.of(&[]), self.tip);
         let tip = self.apply_one_incorporate(item, log_index, inline_batch);
@@ -986,6 +985,13 @@ impl ShardSmInner {
             .map(|row| self.as_needed(key, row))
     }
 
+    /// The chunks whose [`Self::chunk_row`] is not tombstoned.
+    pub(crate) fn needed_chunks(&self) -> Vec<ChunkId> {
+        let rows = self.cluster_chunk_state.iter();
+        let needed = rows.filter(|(key, row)| self.is_needed(key, row));
+        needed.map(|(key, _)| key.1).collect()
+    }
+
     /// See [`Self::chunk_row`].
     pub(crate) fn as_needed(
         &self,
@@ -1052,7 +1058,7 @@ impl ShardSmInner {
         payload: &'a [u8],
         has_inline_data: bool,
         log_index: u64,
-        inline_batch: &mut Vec<([u8; 32], &'a [u8])>,
+        inline_batch: &mut Vec<(InlineKey, &'a [u8])>,
     ) -> u64 {
         // I-L3: the proven next sequence; an apply only appends above the tip.
         self.tip = crate::shard_kernel::next_delta_sequence(self.tip);
@@ -1209,7 +1215,7 @@ impl ShardSmInner {
     /// retry once item-by-item with per-item warns: a single bad
     /// payload keeps the pre-#212 per-item blast radius on the cold
     /// path instead of failing the whole entry's offload.
-    fn flush_inline_batch(&self, batch: &[([u8; 32], &[u8])]) {
+    fn flush_inline_batch(&self, batch: &[(InlineKey, &[u8])]) {
         if batch.is_empty() {
             return;
         }
@@ -1219,8 +1225,7 @@ impl ShardSmInner {
         let Some(ref store) = self.inline_store else {
             return;
         };
-        let items: Vec<(&[u8; 32], &[u8])> = batch.iter().map(|(k, p)| (k, *p)).collect();
-        if let Err(e) = store.put_many(&items) {
+        if let Err(e) = store.put_many(batch) {
             tracing::warn!(
                 count = batch.len(),
                 error = %e,
@@ -1279,7 +1284,7 @@ impl ShardSmInner {
             // with-volume throughput decay. Best-effort either way: a
             // leaked inline entry is recoverable (scrub), a stalled
             // prune isn't.
-            let keys: Vec<[u8; 32]> = self.deltas[..cut]
+            let keys: Vec<InlineKey> = self.deltas[..cut]
                 .iter()
                 .filter(|d| d.header.has_inline_data)
                 .map(|d| {
@@ -1474,11 +1479,9 @@ impl ShardSmInner {
                 // committed in ONE `put_many` per entry below (#212).
                 let mut inline_batch = Vec::new();
                 if !inline_payloads.is_empty() && self.inline_store.is_some() {
-                    inline_batch.extend(
-                        inline_payloads
-                            .iter()
-                            .map(|entry| (entry.chunk_id, entry.payload.as_slice())),
-                    );
+                    inline_batch.extend(inline_payloads.iter().map(|entry| {
+                        (InlineKey::Object(entry.chunk_id), entry.payload.as_slice())
+                    }));
                 }
                 let tip = self.append_delta_inner(
                     tenant_id_bytes,
@@ -2067,17 +2070,17 @@ mod tests {
 
         #[derive(Default)]
         struct CapturingInlineStore {
-            puts: Mutex<Vec<([u8; 32], Vec<u8>)>>,
+            puts: Mutex<Vec<(InlineKey, Vec<u8>)>>,
         }
         impl InlineStore for CapturingInlineStore {
-            fn put(&self, key: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+            fn put(&self, key: &InlineKey, data: &[u8]) -> std::io::Result<bool> {
                 self.puts.lock().unwrap().push((*key, data.to_vec()));
                 Ok(true)
             }
-            fn get(&self, _: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+            fn get(&self, _: &InlineKey) -> std::io::Result<Option<Vec<u8>>> {
                 Ok(None)
             }
-            fn delete(&self, _: &[u8; 32]) -> std::io::Result<bool> {
+            fn delete(&self, _: &InlineKey) -> std::io::Result<bool> {
                 Ok(false)
             }
         }
@@ -2110,11 +2113,12 @@ mod tests {
         let puts = store.puts.lock().unwrap();
         assert_eq!(puts.len(), 2, "both inline payloads must reach store");
         assert_eq!(
-            puts[0].0, chunk_a,
+            puts[0].0,
+            InlineKey::Object(chunk_a),
             "first put keyed by chunk_id (ADR-030 §2)"
         );
         assert_eq!(puts[0].1, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-        assert_eq!(puts[1].0, chunk_b);
+        assert_eq!(puts[1].0, InlineKey::Object(chunk_b));
         assert_eq!(puts[1].1, vec![0xCA, 0xFE]);
     }
 
@@ -3095,7 +3099,7 @@ mod tests {
     /// falls back to per-item `put`, which would hide batching).
     #[derive(Default)]
     struct MapInlineStore {
-        entries: std::sync::Mutex<HashMap<[u8; 32], Vec<u8>>>,
+        entries: std::sync::Mutex<HashMap<InlineKey, Vec<u8>>>,
         put_calls: AtomicUsize,
         put_many_calls: AtomicUsize,
     }
@@ -3107,7 +3111,7 @@ mod tests {
     }
 
     impl InlineStore for MapInlineStore {
-        fn put(&self, key: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+        fn put(&self, key: &InlineKey, data: &[u8]) -> std::io::Result<bool> {
             self.put_calls.fetch_add(1, AtomicOrdering::SeqCst);
             Ok(self
                 .entries
@@ -3116,21 +3120,21 @@ mod tests {
                 .insert(*key, data.to_vec())
                 .is_none())
         }
-        fn put_many(&self, items: &[(&[u8; 32], &[u8])]) -> std::io::Result<u64> {
+        fn put_many(&self, items: &[(InlineKey, &[u8])]) -> std::io::Result<u64> {
             self.put_many_calls.fetch_add(1, AtomicOrdering::SeqCst);
             let mut entries = self.entries.lock().unwrap();
             let mut new_count = 0;
             for (key, data) in items {
-                if entries.insert(**key, data.to_vec()).is_none() {
+                if entries.insert(*key, data.to_vec()).is_none() {
                     new_count += 1;
                 }
             }
             Ok(new_count)
         }
-        fn get(&self, key: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+        fn get(&self, key: &InlineKey) -> std::io::Result<Option<Vec<u8>>> {
             Ok(self.entries.lock().unwrap().get(key).cloned())
         }
-        fn delete(&self, key: &[u8; 32]) -> std::io::Result<bool> {
+        fn delete(&self, key: &InlineKey) -> std::io::Result<bool> {
             Ok(self.entries.lock().unwrap().remove(key).is_some())
         }
     }
@@ -3398,7 +3402,10 @@ mod tests {
         assert_eq!(store.len(), 6);
         for i in 1..=3u8 {
             assert_eq!(
-                store.get(&[i | 0x40; 32]).unwrap().as_deref(),
+                store
+                    .get(&InlineKey::Object([i | 0x40; 32]))
+                    .unwrap()
+                    .as_deref(),
                 Some(&[i, i][..]),
                 "chunk-id-keyed payload present"
             );
@@ -3733,13 +3740,13 @@ mod tests {
     fn a_payload_that_is_not_stored_leaves_a_mark() {
         struct Full;
         impl InlineStore for Full {
-            fn put(&self, _: &[u8; 32], _: &[u8]) -> std::io::Result<bool> {
+            fn put(&self, _: &InlineKey, _: &[u8]) -> std::io::Result<bool> {
                 Err(std::io::ErrorKind::StorageFull.into())
             }
-            fn get(&self, _: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+            fn get(&self, _: &InlineKey) -> std::io::Result<Option<Vec<u8>>> {
                 Ok(None)
             }
-            fn delete(&self, _: &[u8; 32]) -> std::io::Result<bool> {
+            fn delete(&self, _: &InlineKey) -> std::io::Result<bool> {
                 Ok(false)
             }
         }
@@ -3748,13 +3755,16 @@ mod tests {
         let (mut inner, store) = inner_with_store();
         inner.payload_mark = Some(Arc::clone(&mark));
         inner.tip = 3;
-        inner.flush_inline_batch(&[([1; 32], b"kept")]);
+        inner.flush_inline_batch(&[(InlineKey::Object([1; 32]), b"kept")]);
         assert_eq!(
-            (store.get(&[1; 32]).unwrap().is_some(), mark.owed()),
+            (
+                store.get(&InlineKey::Object([1; 32])).unwrap().is_some(),
+                mark.owed()
+            ),
             (true, None)
         );
         inner.inline_store = Some(Arc::new(Full));
-        inner.flush_inline_batch(&[([2; 32], b"lost")]);
+        inner.flush_inline_batch(&[(InlineKey::Object([2; 32]), b"lost")]);
         assert_eq!(mark.owed(), Some(3));
     }
 
@@ -3828,7 +3838,10 @@ mod tests {
             "installed offload readable at the canonical derived key (#213)"
         );
         assert!(
-            store_b.get(&hashed_key).unwrap().is_none(),
+            store_b
+                .get(&InlineKey::Delta(hashed_key))
+                .unwrap()
+                .is_none(),
             "nothing written at the plain hashed_key"
         );
     }

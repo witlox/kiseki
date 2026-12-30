@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -252,7 +252,7 @@
+             let mut named = HashSet::new();
+             let each = &mut |row: &kiseki_composition::Composition| {
+                 let slabs = row.chunk_locations.iter().filter_map(|at| match at {
+-                    ChunkRefLocation::Cold { slab_id, .. } => Some(slab_id_as_chunk_id(*slab_id)),
++                    ChunkRefLocation::Cold { .. } => None,
+                     ChunkRefLocation::Hot { .. } => None,
+                 });
+                 let chunks = row.chunks.iter().map(|chunk| chunk.chunk_id);

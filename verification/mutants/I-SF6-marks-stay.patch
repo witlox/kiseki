@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -188,9 +188,6 @@
+             tokio::time::sleep(self.small.dying().grace()).await;
+             self.finish(&found, began, pace, &mut done).await
+         };
+-        for id in &found.ids {
+-            self.small.dying().unmark(id);
+-        }
+         end.map(|()| (done, found.more))
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/orphan_chunks.rs
++++ b/crates/kiseki-server/src/orphan_chunks.rs
+@@ -196,7 +196,7 @@
+             let pin = self.log.lowest_pin(*shard).await.map_err(text)?;
+             // I-V4: such a pin can ask for what was deleted since.
+             let since = first_look.rows_at.get(shard);
+-            if pin.is_some_and(|pin| since.is_none_or(|since| pin < *since)) {
++            if pin.is_some_and(|pin| since.is_none_or(|since| pin.0 + 1 < since.0)) {
+                 return Ok(Step::Wait("a read pin is older than the search"));
+             }
+         }

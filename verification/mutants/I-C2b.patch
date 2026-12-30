@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-chunk/src/async_ops.rs b/crates/kiseki-chunk/src/async_ops.rs
---- a/crates/kiseki-chunk/src/async_ops.rs
-+++ b/crates/kiseki-chunk/src/async_ops.rs
-@@ -336,7 +336,7 @@
-         op: impl FnOnce(&mut T) -> Result<bool, ChunkError>,
-     ) -> Result<bool, ChunkError> {
-         let mut inner = self.inner.write();
--        let Some(f) = self.fence.as_ref() else {
-+        let Some(f) = self.fence.as_ref().filter(|_| false) else { // MUTANT: the store ignores the fence
-             return op(&mut inner);
+--- a/crates/kiseki-chunk/src/reclaim_fence.rs
++++ b/crates/kiseki-chunk/src/reclaim_fence.rs
+@@ -146,7 +146,7 @@
+     #[must_use]
+     pub fn reclaim_allowed(&self, cover: Cover) -> bool {
+         let holds = match cover {
+-            Cover::Holds => u64::try_from(self.held.load(Ordering::SeqCst)).unwrap_or(u64::MAX),
++            Cover::Holds => 0,
+             Cover::Nothing => 0,
          };
-         let mut op = Some(op);
+         let unapplied = self.applied.load(Ordering::SeqCst) < self.appended.load(Ordering::SeqCst);

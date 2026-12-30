@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index de415377..a0a52d14 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3254,7 +3254,7 @@ impl InMemoryGateway {
+     /// Uploads for which nothing was done for `idle` are dropped.
+     pub async fn keep_open_uploads(&self, idle: std::time::Duration) {
+         use futures::StreamExt as _;
+-        let parts = futures::stream::iter(self.compositions.open_parts());
++        let parts = futures::stream::iter(self.compositions.open_parts().into_iter().take(0));
+         let keep = |id| async move { self.chunks.keep(&id, &self.placement_of(&id)).await };
+         parts.for_each_concurrent(16, keep).await;
+         // After the others: each of these can take a second.

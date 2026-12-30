@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use kiseki_common::ids::{NodeId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::inline_store::InlineKey;
 use kiseki_common::locks::LockOrDie;
 use kiseki_raft::FjallLogStore;
 
@@ -296,8 +297,9 @@ impl PersistentShardStore {
         let Some(store) = self.inline_payloads.as_ref() else {
             return Ok(());
         };
-        let items: Vec<(&[u8; 32], &[u8])> =
-            payloads.iter().map(|(c, b)| (&c.0, b.as_slice())).collect();
+        let items = payloads.iter();
+        let items = items.map(|(id, bytes)| (InlineKey::Object(id.0), bytes.as_slice()));
+        let items: Vec<_> = items.collect();
         store.put_many(&items).map_err(LogError::Io)?;
         Ok(())
     }
@@ -1215,16 +1217,16 @@ mod tests {
         use kiseki_common::inline_store::InlineStore;
 
         #[derive(Default)]
-        struct Recording(std::sync::Mutex<HashMap<[u8; 32], Vec<u8>>>);
+        struct Recording(std::sync::Mutex<std::collections::HashMap<InlineKey, Vec<u8>>>);
         impl InlineStore for Recording {
-            fn put(&self, key: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+            fn put(&self, key: &InlineKey, data: &[u8]) -> std::io::Result<bool> {
                 self.0.lock().unwrap().insert(*key, data.to_vec());
                 Ok(true)
             }
-            fn get(&self, key: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+            fn get(&self, key: &InlineKey) -> std::io::Result<Option<Vec<u8>>> {
                 Ok(self.0.lock().unwrap().get(key).cloned())
             }
-            fn delete(&self, key: &[u8; 32]) -> std::io::Result<bool> {
+            fn delete(&self, key: &InlineKey) -> std::io::Result<bool> {
                 Ok(self.0.lock().unwrap().remove(key).is_some())
             }
         }
@@ -1260,7 +1262,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            inline.get(&chunk.0).unwrap().as_deref(),
+            inline.get(&InlineKey::Object(chunk.0)).unwrap().as_deref(),
             Some(&b"sealed-envelope"[..]),
             "the inline payload must be on the inline store once the append returns",
         );

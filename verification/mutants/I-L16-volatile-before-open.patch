@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -4314,7 +4314,7 @@
+         let takes_intents = durable
+             .lock_or_die("raft_shard_store.durable_intent_shards")
+             .contains(&shard_id);
+-        if !takes_intents {
++        if takes_intents {
+             // Each write is an entry of the log at once.
+             return Ok(true);
+         }

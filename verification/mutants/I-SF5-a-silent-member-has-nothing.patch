@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/payload_repair.rs
++++ b/crates/kiseki-server/src/payload_repair.rs
+@@ -169,7 +169,7 @@
+ /// that has the shard's data. `lost` are those that no member sent and that a row still names: a
+ /// member that did not answer may have them, whatever the others say.
+ fn is_settled(got_all: bool, nowhere: bool, all_answered: bool, lost: usize) -> bool {
+-    got_all || all_answered || (nowhere && lost == 0)
++    got_all || all_answered || (nowhere && lost < usize::MAX)
+ }
+ 
+ /// Whether this node has the rows of every delta up to `upto`. Rows still to

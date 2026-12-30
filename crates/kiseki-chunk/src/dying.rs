@@ -11,7 +11,7 @@
 //! measures its side with a [`Stopwatch`]: if its row took longer than
 //! [`ASK_AGAIN_AFTER`], it asks again before it acknowledges.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
 use kiseki_common::ids::ChunkId;
@@ -33,6 +33,9 @@ pub const SAFE_GRACE: Duration = Duration::from_secs(120);
 pub struct DyingChunks {
     grace: Duration,
     since: parking_lot::Mutex<HashMap<ChunkId, Instant>>,
+    /// Chunks that no row names (F-D7), and since when: from the first time that this node found
+    /// it so, or from the last time that a write relied on them.
+    unnamed: parking_lot::Mutex<HashMap<ChunkId, Instant>>,
 }
 
 impl DyingChunks {
@@ -42,7 +45,14 @@ impl DyingChunks {
         Self {
             grace,
             since: parking_lot::Mutex::new(HashMap::new()),
+            unnamed: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// How long a chunk stays dying here.
+    #[must_use]
+    pub fn grace(&self) -> Duration {
+        self.grace
     }
 
     /// No shard referenced the chunk just now: its grace period begins.
@@ -64,8 +74,10 @@ impl DyingChunks {
     /// A write may rely on the chunk from now on: this node stored bytes of
     /// it, or says that it holds them. Called under the store's lock.
     pub fn renew(&self, chunk_id: &ChunkId) {
-        if let Some(since) = self.since.lock().get_mut(chunk_id) {
-            *since = Instant::now();
+        for times in [&self.since, &self.unnamed] {
+            if let Some(since) = times.lock().get_mut(chunk_id) {
+                *since = Instant::now();
+            }
         }
     }
 
@@ -82,6 +94,33 @@ impl DyingChunks {
         let since = self.since.lock();
         let over = since.iter().filter(|(_, at)| self.over(**at, then));
         over.map(|(id, _)| *id).collect()
+    }
+
+    /// No row names these chunks now, and all others that this node has are named.
+    pub fn set_unnamed(&self, ids: &HashSet<ChunkId>) {
+        let now = Instant::now();
+        let mut unnamed = self.unnamed.lock();
+        unnamed.retain(|id, _| ids.contains(id));
+        for id in ids {
+            unnamed.entry(*id).or_insert(now);
+        }
+    }
+
+    /// The chunks that no row has named for so long.
+    #[must_use]
+    pub fn unnamed_for(&self, at_least: Duration) -> Vec<ChunkId> {
+        let unnamed = self.unnamed.lock();
+        let old = unnamed.iter().filter(|(_, at)| at.elapsed() >= at_least);
+        old.map(|(id, _)| *id).collect()
+    }
+
+    /// Whether the chunk is one of [`Self::unnamed_for`].
+    #[must_use]
+    pub fn is_unnamed_for(&self, chunk_id: &ChunkId, at_least: Duration) -> bool {
+        let unnamed = self.unnamed.lock();
+        unnamed
+            .get(chunk_id)
+            .is_some_and(|at| at.elapsed() >= at_least)
     }
 
     fn over(&self, since: Instant, then: Instant) -> bool {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/small_reclaim.rs
++++ b/crates/kiseki-server/src/small_reclaim.rs
+@@ -297,7 +297,7 @@
+         let shards = shards.map_err(text)?;
+         // A write brings its bytes with it, however late it is. A copy or another name for them does not.
+         let decided = all_decided(self.log.as_ref(), &shards, began).await;
+-        if !decided.map_err(text)? {
++        if !decided.map_err(text)? && shards.is_empty() {
+             return Err("a shard can still take a write from before the round".into());
+         }
+         for shard in &shards {

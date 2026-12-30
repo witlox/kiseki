@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/dying.rs
++++ b/crates/kiseki-chunk/src/dying.rs
+@@ -74,7 +74,7 @@
+     /// A write may rely on the chunk from now on: this node stored bytes of
+     /// it, or says that it holds them. Called under the store's lock.
+     pub fn renew(&self, chunk_id: &ChunkId) {
+-        for times in [&self.since, &self.unnamed] {
++        for times in [&self.unnamed] {
+             if let Some(since) = times.lock().get_mut(chunk_id) {
+                 *since = Instant::now();
+             }

@@ -282,9 +282,13 @@ gRPC API (`SetTuningParams` / `GetTuningParams`; CLI:
 > replication lands in W5") and no audit event is emitted. The live
 > cadences are fixed or env-driven instead: chunk GC every
 > `KISEKI_CHUNK_GC_INTERVAL_S` (default 60 s), which frees a chunk
-> `KISEKI_CHUNK_RECLAIM_GRACE_S` (default 300 s)
+> `KISEKI_CHUNK_RECLAIM_GRACE_S` (default 300 s, at least 60 s)
 > after its last reference is gone or a write last asked for it, and the cross-node scrub
-> every 600 s. The table below is the ADR-025 specification —
+> every 600 s. The bytes of small objects have a round of their own, which begins
+> `KISEKI_SMALL_GC_INTERVAL_S` (default 3600 s) after the last one ended: it looks for content that no object has,
+> waits for the same grace period, looks again, and frees what still nobody has. A chunk that no object ever had (its write failed,
+> or its upload was given up) goes after `KISEKI_ORPHAN_TTL_S` (default 86400 s), which must be the same on every node. A multipart upload
+> is given up when its client aborts it, when the node that has it restarts, or after `KISEKI_UPLOAD_IDLE_S` (default 604800 s) without a new part or a completion. The table below is the ADR-025 specification —
 > **specified, not built**.
 
 ### Cluster-wide tuning

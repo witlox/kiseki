@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/small_object_store.rs
++++ b/crates/kiseki-chunk/src/small_object_store.rs
+@@ -205,7 +205,7 @@
+     ) -> io::Result<Option<u64>> {
+         // This lock before the fence's, as in the chunk store.
+         let _alone = self.freeing.write();
+-        let due = ids.iter().filter(|id| self.dying.is_due(id, then));
++        let due = ids.iter().filter(|id| self.dying.is_due(id, Instant::now().max(then)));
+         let due: Vec<_> = due.map(|id| InlineKey::Object(id.0)).collect();
+         let mut freed = None;
+         fence.reclaim(Cover::Holds, &mut || freed = Some(self.delete_many(&due)));

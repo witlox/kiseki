@@ -191,6 +191,15 @@ pub(crate) fn liftable(
     views.iter().flat_map(of).collect()
 }
 
+/// The last sequence that a clock can stamp at `wall_ms`.
+pub(crate) fn last_of(wall_ms: u64) -> PerspectiveSeq {
+    PerspectiveSeq(HybridLogicalClock {
+        physical_ms: wall_ms,
+        logical: u32::MAX,
+        node_id: NodeId(u64::MAX),
+    })
+}
+
 /// The floor a round may ask for: what a majority of the clocks has passed by
 /// [`LAG_MS`], or what is `barred`, if that is above `floor`.
 pub(crate) fn next_floor(
@@ -200,11 +209,7 @@ pub(crate) fn next_floor(
     barred: Option<PerspectiveSeq>,
 ) -> Option<PerspectiveSeq> {
     let reached = majority_clock(clocks, voters)?;
-    let next = PerspectiveSeq(HybridLogicalClock {
-        physical_ms: reached.checked_sub(LAG_MS)?,
-        logical: u32::MAX,
-        node_id: NodeId(u64::MAX),
-    });
+    let next = last_of(reached.checked_sub(LAG_MS)?);
     Some(next).max(barred).filter(|next| Some(*next) > floor)
 }
 

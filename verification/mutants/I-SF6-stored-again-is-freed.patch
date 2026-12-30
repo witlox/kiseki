@@ -1,0 +1,14 @@
+--- a/crates/kiseki-chunk/src/small_object_store.rs
++++ b/crates/kiseki-chunk/src/small_object_store.rs
+@@ -290,11 +290,6 @@
+             n += u64::from(matches!(key, InlineKey::Object(_)));
+         }
+         batch.commit().map_err(other)?;
+-        for (key, _) in items {
+-            if let InlineKey::Object(id) = key {
+-                self.dying.renew(&ChunkId(*id));
+-            }
+-        }
+         self.approx_len.fetch_add(n, Ordering::Relaxed);
+         Ok(items.len() as u64)
+     }
