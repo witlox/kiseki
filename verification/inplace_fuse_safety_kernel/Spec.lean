@@ -8,7 +8,7 @@
   3. `classify_bridge_outcome` (`I-FUSE-3.1`, `I-FUSE-4`): cancel -> `EINTR` (`3`), timeout -> `EIO` (`2`).
   4. `bridge_outcome_releases_slot` (`I-FUSE-4`, `I-FUSE-7`): zero in-flight slot leak across all outcomes.
   5. `zero_on_cancel_should_zeroize` (`I-FUSE-4`): `ZeroOnCancel` wipes plaintext iff not disarmed.
-  6. `bridge_slot_claim_admitted` (`I-FUSE-7`): `max_pending_ops` cap (`in_flight < cap`, else `EAGAIN`).
+  6. `bridge_slot_claim_admitted` (`I-FUSE-7`): `max_pending_ops` cap (`in_flight < cap`, else `EIO`).
   7. `bridge_next_pending_on_release` (`I-FUSE-7`): idempotent, underflow-free slot release.
   8. `classify_session_exit` (`I-FUSE-8`): session thread exit (`Graceful`, `Errno`, `Panic`).
   9. `watchdog_crash_action` (`I-FUSE-8`): single-retry `auto_remount` then mandatory `AbortProcess`.

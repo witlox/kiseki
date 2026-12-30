@@ -143,7 +143,7 @@ private theorem sub_eq_iff_add_eq {a l b : Nat} (hLe : a ≤ b) :
   · intro h
     rw [← h, Nat.add_sub_cancel_left]
 
-/-! ## 1. `extent_end_fits` & `extent_end_saturating` (`body_0`, `body_1`) -/
+/-! ## 1. `extent_end_fits` (`body_0`) -/
 
 private noncomputable def ext2SymArgs : List SymVal :=
   [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false)]
@@ -154,37 +154,21 @@ private noncomputable def treeEndFits : SymPathTree :=
   | some t => t
   | none => .ret (.conc .unit) []
 
-private noncomputable def treeEndSat : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 1) [] 32
-      (symProgEntry 1 Captured.body_1 ext2SymArgs) with
-  | some t => t
-  | none => .ret (.conc .unit) []
-
-private theorem end_fits_and_sat_proof :
+private theorem end_fits_proof :
     (∀ args : List Val, ValidEntryArgs Captured.body_0 args →
       WellFormed (entryProgForBody Captured.program 0) { args := args }) ∧
-    (∀ args : List Val, ValidEntryArgs Captured.body_1 args →
-      WellFormed (entryProgForBody Captured.program 1) { args := args }) ∧
-    Spec.EndFitsContract Captured.program ∧
-    Spec.EndSatContract Captured.program := by
+    Spec.EndFitsContract Captured.program := by
   have hCore : ∀ (args : List Val),
       checkArgsMatch args [u64Ty, u64Ty] = true →
       match args with
       | [.scalar sOff, .scalar sLen] =>
         let q : Query := { args := args }
         let epF := entryProgForBody Captured.program 0
-        let epS := entryProgForBody Captured.program 1
         WellFormed epF q ∧ (¬ Diverges epF q) ∧
-        WellFormed epS q ∧ (¬ Diverges epS q) ∧
         (∃ fits : Bool,
           Spec.SatisfiesEndFits sOff.bits.toNat sLen.bits.toNat fits ∧
           Behavior epF q (.returned ⟨.bool fits, ⟨[]⟩⟩) ∧
-          SatisfiesPost epF q (fun out => out = .returned ⟨.bool fits, ⟨[]⟩⟩)) ∧
-        (∃ sEnd : ScalarVal,
-          sEnd.width = .i64 ∧ sEnd.signed = false ∧ sEnd.wf = true ∧
-          Spec.SatisfiesEndSaturating sOff.bits.toNat sLen.bits.toNat sEnd.bits.toNat ∧
-          Behavior epS q (.returned ⟨.scalar sEnd, ⟨[]⟩⟩) ∧
-          SatisfiesPost epS q (fun out => out = .returned ⟨.scalar sEnd, ⟨[]⟩⟩))
+          SatisfiesPost epF q (fun out => out = .returned ⟨.bool fits, ⟨[]⟩⟩))
       | _ => False := by
     intro args hMatch
     let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
@@ -211,8 +195,6 @@ private theorem end_fits_and_sat_proof :
       rw [symVal_var_eval env 0 .i64 bOff rfl hTr0,
           symVal_var_eval env 1 .i64 bLen rfl hTr1]
     have hVE0 : ValidEntryArgs Captured.body_0 (ext2SymArgs.map (SymVal.eval env)) := by
-      rw [hMap]; exact hMatch
-    have hVE1 : ValidEntryArgs Captured.body_1 (ext2SymArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     have hMaxLt : (BitVec.ofNat 128 18446744073709551615).toNat < intWidthModulus .i64 := by decide
     have hMaxTr : truncateBitsComp .i64 (BitVec.ofNat 128 18446744073709551615) =
@@ -242,71 +224,21 @@ private theorem end_fits_and_sat_proof :
         rw [decide_eq_false (fun h => hNotFits ((fits_u64_iff hLenLe).mp h)),
             decide_eq_false hNotFits]
     let fits : Bool := decide (bOff.toNat + bLen.toNat ≤ Spec.u64Max)
-    let sEnd : ScalarVal :=
-      if bOff.toNat + bLen.toNat ≤ Spec.u64Max then
-        ⟨.i64, false, BitVec.ofNat 128 (bOff.toNat + bLen.toNat)⟩
-      else
-        ⟨.i64, false, BitVec.ofNat 128 18446744073709551615⟩
     have hHolds0 : SymTreeHolds (entryProgForBody Captured.program 0) env
         (fun v => v = .bool fits) treeEndFits := by
       dsimp only [treeEndFits, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       refine ⟨rfl, ?_⟩
       dsimp only [SymVal.eval, fits]
       rw [hCondEval]
-    have hHolds1 : SymTreeHolds (entryProgForBody Captured.program 1) env
-        (fun v => v = .scalar sEnd) treeEndSat := by
-      dsimp only [treeEndSat, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
-      refine ⟨fun hNotFits => ?_, fun hFits => ?_⟩
-      · rw [hCondEval] at hNotFits
-        have hOv : ¬ (bOff.toNat + bLen.toNat ≤ Spec.u64Max) := of_decide_eq_false hNotFits
-        refine ⟨rfl, ?_⟩
-        dsimp only [SymVal.eval, sEnd]
-        rw [ite_prop_false hOv]
-        rfl
-      · rw [hCondEval] at hFits
-        have hOk : bOff.toNat + bLen.toNat ≤ Spec.u64Max := of_decide_eq_true hFits
-        have hSumMod : bOff.toNat + bLen.toNat < intWidthModulus .i64 :=
-          Nat.lt_succ_of_le hOk
-        refine ⟨rfl, ?_⟩
-        dsimp only [SymVal.eval, sEnd]
-        rw [symScalar_add_uint hEv0 hEv1 hM0 hM1 hSumMod, ite_prop_true hOk]
     have hRes0 := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 0)
       (cuts := []) (fuel := 24) rfl rfl env hVE0 (t := treeEndFits) rfl hHolds0
-    have hRes1 := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 1)
-      (cuts := []) (fuel := 32) rfl rfl env hVE1 (t := treeEndSat) rfl hHolds1
-    dsimp only at hRes0 hRes1
-    rw [hMap] at hRes0 hRes1
+    dsimp only at hRes0
+    rw [hMap] at hRes0
     have hSat0 : Spec.SatisfiesEndFits bOff.toNat bLen.toNat fits :=
       ⟨fun h => of_decide_eq_true h, fun h => decide_eq_true h⟩
-    have hDom1 :
-        sEnd.width = .i64 ∧ sEnd.signed = false ∧ sEnd.wf = true ∧
-        Spec.SatisfiesEndSaturating bOff.toNat bLen.toNat sEnd.bits.toNat := by
-      unfold sEnd
-      cases Decidable.em (bOff.toNat + bLen.toNat ≤ Spec.u64Max) with
-      | inl hOk =>
-        rw [ite_prop_true hOk]
-        have hSumLt128 : bOff.toNat + bLen.toNat < Nat.pow 2 128 :=
-          Nat.lt_of_le_of_lt hOk (by decide)
-        have hToNat : (BitVec.ofNat 128 (bOff.toNat + bLen.toNat)).toNat =
-            bOff.toNat + bLen.toNat := Nat.mod_eq_of_lt hSumLt128
-        have hMod : (BitVec.ofNat 128 (bOff.toNat + bLen.toNat)).toNat < intWidthModulus .i64 := by
-          rw [hToNat]; exact Nat.lt_succ_of_le hOk
-        refine ⟨rfl, rfl, beq_iff_eq.mpr (truncateBits_of_toNat_lt hMod), ?_⟩
-        dsimp only [Spec.SatisfiesEndSaturating]
-        rw [hToNat]
-        exact ⟨fun _ => rfl, fun hGt => absurd hGt (Nat.not_lt_of_ge hOk)⟩
-      | inr hNotOk =>
-        rw [ite_prop_false hNotOk]
-        refine ⟨rfl, rfl, by decide, ?_⟩
-        dsimp only [Spec.SatisfiesEndSaturating]
-        rw [hMaxToNat]
-        exact ⟨fun hOk => False.elim (hNotOk hOk), fun _ => rfl⟩
-    exact ⟨hRes0.1, hRes0.2.2.1, hRes1.1, hRes1.2.2.1,
-           ⟨fits, hSat0, hRes0.2.1, hRes0.2.2.2 _ rfl⟩,
-           ⟨sEnd, hDom1.1, hDom1.2.1, hDom1.2.2.1, hDom1.2.2.2, hRes1.2.1, hRes1.2.2.2 _ rfl⟩⟩
+    exact ⟨hRes0.1, hRes0.2.2.1, ⟨fits, hSat0, hRes0.2.1, hRes0.2.2.2 _ rfl⟩⟩
   have hWf : ∀ args : List Val, checkArgsMatch args [u64Ty, u64Ty] = true →
-      WellFormed (entryProgForBody Captured.program 0) { args := args } ∧
-      WellFormed (entryProgForBody Captured.program 1) { args := args } := by
+      WellFormed (entryProgForBody Captured.program 0) { args := args } := by
     intro args hV
     let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
     let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -317,9 +249,8 @@ private theorem end_fits_and_sat_proof :
       rw [hr0, hr1, hr2, hv0, hv1]
     have hC := hCore args hV
     rw [hEq] at hC ⊢
-    exact ⟨hC.1, hC.2.2.1⟩
-  refine ⟨fun args hV => (hWf args hV).1,
-          fun args hV => (hWf args hV).2,
+    exact hC.1
+  refine ⟨fun args hV => hWf args hV,
           ⟨0, Captured.body_0, rfl, by decide, fun args hV => by
             let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
             let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -330,41 +261,30 @@ private theorem end_fits_and_sat_proof :
               rw [hr0, hr1, hr2, hv0, hv1]
             have hC := hCore args hV
             rw [hEq] at hC ⊢
-            exact ⟨hC.1, hC.2.1, hC.2.2.2.2.1⟩⟩,
-          ⟨1, Captured.body_1, rfl, by decide, fun args hV => by
-            let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
-            let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-            have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
-            let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
-            let ⟨b1, hv1, _⟩ := checkVal_int_iff.mp hc1
-            have hEq : args = [.scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩] := by
-              rw [hr0, hr1, hr2, hv0, hv1]
-            have hC := hCore args hV
-            rw [hEq] at hC ⊢
-            exact ⟨hC.2.2.1, hC.2.2.2.1, hC.2.2.2.2.2⟩⟩⟩
+            exact hC⟩⟩
 
-/-! ## 2. `extent_is_adjacent_before` & `extent_merged_offset` (`body_2`, `body_4`) -/
+/-! ## 2. `extent_is_adjacent_before` & `extent_merged_offset` (`body_1`, `body_3`) -/
 
 private noncomputable def ext3SymArgs : List SymVal :=
   [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false), .scalar (.var 2 .i64 false)]
 
 private noncomputable def treeAdjBefore : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 2) [] 32
-      (symProgEntry 2 Captured.body_2 ext3SymArgs) with
+  match symProgExecTree (entryProgForBody Captured.program 1) [] 32
+      (symProgEntry 1 Captured.body_1 ext3SymArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private noncomputable def treeMergedOff : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 4) [] 64
-      (symProgEntry 4 Captured.body_4 ext3SymArgs) with
+  match symProgExecTree (entryProgForBody Captured.program 3) [] 64
+      (symProgEntry 3 Captured.body_3 ext3SymArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private theorem adj_and_merged_offset_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_2 args →
-      WellFormed (entryProgForBody Captured.program 2) { args := args }) ∧
-    (∀ args : List Val, ValidEntryArgs Captured.body_4 args →
-      WellFormed (entryProgForBody Captured.program 4) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_1 args →
+      WellFormed (entryProgForBody Captured.program 1) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_3 args →
+      WellFormed (entryProgForBody Captured.program 3) { args := args }) ∧
     Spec.AdjacencyContract Captured.program ∧
     Spec.MergedOffsetContract Captured.program := by
   have hCore : ∀ (args : List Val),
@@ -372,8 +292,8 @@ private theorem adj_and_merged_offset_proof :
       match args with
       | [.scalar sOffA, .scalar sLenA, .scalar sOffB] =>
         let q : Query := { args := args }
-        let epA := entryProgForBody Captured.program 2
-        let epM := entryProgForBody Captured.program 4
+        let epA := entryProgForBody Captured.program 1
+        let epM := entryProgForBody Captured.program 3
         WellFormed epA q ∧ (¬ Diverges epA q) ∧
         WellFormed epM q ∧ (¬ Diverges epM q) ∧
         (∃ adj : Bool,
@@ -421,9 +341,9 @@ private theorem adj_and_merged_offset_proof :
       rw [symVal_var_eval env 0 .i64 bOffA rfl hTr0,
           symVal_var_eval env 1 .i64 bLenA rfl hTr1,
           symVal_var_eval env 2 .i64 bOffB rfl hTr2]
-    have hVE2 : ValidEntryArgs Captured.body_2 (ext3SymArgs.map (SymVal.eval env)) := by
+    have hVE2 : ValidEntryArgs Captured.body_1 (ext3SymArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
-    have hVE4 : ValidEntryArgs Captured.body_4 (ext3SymArgs.map (SymVal.eval env)) := by
+    have hVE4 : ValidEntryArgs Captured.body_3 (ext3SymArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let adj : Bool := decide (bOffA.toNat + bLenA.toNat = bOffB.toNat)
     let sStart : ScalarVal :=
@@ -448,7 +368,7 @@ private theorem adj_and_merged_offset_proof :
       | inr hNe =>
         rw [decide_eq_false (fun h => hNe ((sub_eq_iff_add_eq hALeB).mp h)),
             decide_eq_false hNe]
-    have hHolds2 : SymTreeHolds (entryProgForBody Captured.program 2) env
+    have hHolds2 : SymTreeHolds (entryProgForBody Captured.program 1) env
         (fun v => v = .bool adj) treeAdjBefore := by
       dsimp only [treeAdjBefore, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       refine ⟨fun hNotLt => ?_, fun hLt => ?_⟩
@@ -464,7 +384,7 @@ private theorem adj_and_merged_offset_proof :
         have hNe : bOffA.toNat + bLenA.toNat ≠ bOffB.toNat :=
           Nat.ne_of_gt (Nat.lt_of_lt_of_le hBLtA (Nat.le_add_right _ _))
         rw [decide_eq_false hNe]
-    have hHolds4 : SymTreeHolds (entryProgForBody Captured.program 4) env
+    have hHolds4 : SymTreeHolds (entryProgForBody Captured.program 3) env
         (fun v => v = .scalar sStart) treeMergedOff := by
       dsimp only [treeMergedOff, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       refine ⟨fun hNotLt => ?_, fun hLt => ?_⟩
@@ -488,9 +408,9 @@ private theorem adj_and_merged_offset_proof :
         refine ⟨rfl, ?_⟩
         dsimp only [SymVal.eval, sStart]
         rw [hEv2, ite_prop_false hNotAdj]
-    have hRes2 := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 2)
+    have hRes2 := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 1)
       (cuts := []) (fuel := 32) rfl rfl env hVE2 (t := treeAdjBefore) rfl hHolds2
-    have hRes4 := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 4)
+    have hRes4 := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 3)
       (cuts := []) (fuel := 64) rfl rfl env hVE4 (t := treeMergedOff) rfl hHolds4
     dsimp only at hRes2 hRes4
     rw [hMap] at hRes2 hRes4
@@ -511,8 +431,8 @@ private theorem adj_and_merged_offset_proof :
            ⟨adj, hSat2, hRes2.2.1, hRes2.2.2.2 _ rfl⟩,
            ⟨sStart, hDom4.1, hDom4.2.1, hDom4.2.2.1, hDom4.2.2.2, hRes4.2.1, hRes4.2.2.2 _ rfl⟩⟩
   have hWf : ∀ args : List Val, checkArgsMatch args [u64Ty, u64Ty, u64Ty] = true →
-      WellFormed (entryProgForBody Captured.program 2) { args := args } ∧
-      WellFormed (entryProgForBody Captured.program 4) { args := args } := by
+      WellFormed (entryProgForBody Captured.program 1) { args := args } ∧
+      WellFormed (entryProgForBody Captured.program 3) { args := args } := by
     intro args hV
     let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
     let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -528,7 +448,7 @@ private theorem adj_and_merged_offset_proof :
     exact ⟨hC.1, hC.2.2.1⟩
   refine ⟨fun args hV => (hWf args hV).1,
           fun args hV => (hWf args hV).2,
-          ⟨2, Captured.body_2, rfl, by decide, fun args hV => by
+          ⟨1, Captured.body_1, rfl, by decide, fun args hV => by
             let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
             let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
             let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
@@ -541,7 +461,7 @@ private theorem adj_and_merged_offset_proof :
             have hC := hCore args hV
             rw [hEq] at hC ⊢
             exact ⟨hC.1, hC.2.1, hC.2.2.2.2.1⟩⟩,
-          ⟨4, Captured.body_4, rfl, by decide, fun args hV => by
+          ⟨3, Captured.body_3, rfl, by decide, fun args hV => by
             let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
             let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
             let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
@@ -555,28 +475,28 @@ private theorem adj_and_merged_offset_proof :
             rw [hEq] at hC ⊢
             exact ⟨hC.2.2.1, hC.2.2.2.1, hC.2.2.2.2.2⟩⟩⟩
 
-/-! ## 3. `extent_can_merge` (`body_3`) -/
+/-! ## 3. `extent_can_merge` (`body_2`) -/
 
 private noncomputable def ext4SymArgs : List SymVal :=
   [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false),
    .scalar (.var 2 .i64 false), .scalar (.var 3 .i64 false)]
 
 private noncomputable def treeCanMerge : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 3) [] 96
-      (symProgEntry 3 Captured.body_3 ext4SymArgs) with
+  match symProgExecTree (entryProgForBody Captured.program 2) [] 96
+      (symProgEntry 2 Captured.body_2 ext4SymArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
 private theorem can_merge_proof :
-    (∀ args : List Val, ValidEntryArgs Captured.body_3 args →
-      WellFormed (entryProgForBody Captured.program 3) { args := args }) ∧
+    (∀ args : List Val, ValidEntryArgs Captured.body_2 args →
+      WellFormed (entryProgForBody Captured.program 2) { args := args }) ∧
     Spec.CanMergeContract Captured.program := by
   have hCore : ∀ (args : List Val),
-      ValidEntryArgs Captured.body_3 args →
+      ValidEntryArgs Captured.body_2 args →
       match args with
       | [.scalar sOffA, .scalar sLenA, .scalar sOffB, .scalar sLenB] =>
         let q : Query := { args := args }
-        let ep := entryProgForBody Captured.program 3
+        let ep := entryProgForBody Captured.program 2
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ canMerge : Bool,
           Spec.SatisfiesCanMerge
@@ -624,7 +544,7 @@ private theorem can_merge_proof :
           symVal_var_eval env 1 .i64 bLenA rfl hTr1,
           symVal_var_eval env 2 .i64 bOffB rfl hTr2,
           symVal_var_eval env 3 .i64 bLenB rfl hTr3]
-    have hVE : ValidEntryArgs Captured.body_3 (ext4SymArgs.map (SymVal.eval env)) := by
+    have hVE : ValidEntryArgs Captured.body_2 (ext4SymArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     have hDiffABEval : bOffA.toNat ≤ bOffB.toNat →
         (SymBool.cmp .eq (.binOp .sub (.var 2 .i64 false) (.var 0 .i64 false))
@@ -696,7 +616,7 @@ private theorem can_merge_proof :
       intro hNoAdj
       dsimp only [canMerge]
       rw [decide_eq_false (fun h => hNoAdj h.1)]
-    have hHolds : SymTreeHolds (entryProgForBody Captured.program 3) env
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 2) env
         (fun v => v = .bool canMerge) treeCanMerge := by
       dsimp only [treeCanMerge, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
       refine ⟨fun hNotBLtA => ?_, fun hBLtA => ?_⟩
@@ -754,14 +674,14 @@ private theorem can_merge_proof :
             exact hTrueLeaf (Or.inr hEqBA)
         · rw [symBool_cmp_lt_uint hEv0 hEv2 hM0 hM2] at hALtB
           exact False.elim (Nat.lt_asymm hLtBA (of_decide_eq_true hALtB))
-    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 3)
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 2)
       (cuts := []) (fuel := 96) rfl rfl env hVE (t := treeCanMerge) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
     have hSat : Spec.SatisfiesCanMerge bOffA.toNat bLenA.toNat bOffB.toNat bLenB.toNat canMerge :=
       ⟨fun h => of_decide_eq_true h, fun h => decide_eq_true h⟩
     exact ⟨hRes.1, hRes.2.2.1, canMerge, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
-  refine ⟨?_, ⟨3, Captured.body_3, rfl, by decide, hCore⟩⟩
+  refine ⟨?_, ⟨2, Captured.body_2, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
@@ -780,11 +700,11 @@ private theorem can_merge_proof :
   exact hC.1
 
 public theorem verify : Expected.claim := by
-  have hFS := end_fits_and_sat_proof
+  have hFS := end_fits_proof
   have hAM := adj_and_merged_offset_proof
   have hCM := can_merge_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨hFS.2.2.1, hFS.2.2.2, hAM.2.2.1, hCM.2, hAM.2.2.2⟩⟩
+          ⟨hFS.2, hAM.2.2.1, hCM.2, hAM.2.2.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -794,22 +714,17 @@ public theorem verify : Expected.claim := by
     cases d1 with
     | zero =>
       have hEq : Captured.body_1 = body := Option.some.inj hFound
-      subst hEq; exact ⟨hFound, by decide, fun args hV _ => hFS.2.1 args hV⟩
+      subst hEq; exact ⟨hFound, by decide, fun args hV _ => hAM.1 args hV⟩
     | succ d2 =>
       cases d2 with
       | zero =>
         have hEq : Captured.body_2 = body := Option.some.inj hFound
-        subst hEq; exact ⟨hFound, by decide, fun args hV _ => hAM.1 args hV⟩
+        subst hEq; exact ⟨hFound, by decide, fun args hV _ => hCM.1 args hV⟩
       | succ d3 =>
         cases d3 with
         | zero =>
           have hEq : Captured.body_3 = body := Option.some.inj hFound
-          subst hEq; exact ⟨hFound, by decide, fun args hV _ => hCM.1 args hV⟩
-        | succ d4 =>
-          cases d4 with
-          | zero =>
-            have hEq : Captured.body_4 = body := Option.some.inj hFound
-            subst hEq; exact ⟨hFound, by decide, fun args hV _ => hAM.2.1 args hV⟩
-          | succ _ => cases hFound
+          subst hEq; exact ⟨hFound, by decide, fun args hV _ => hAM.2.1 args hV⟩
+        | succ _ => cases hFound
 
 end Proof

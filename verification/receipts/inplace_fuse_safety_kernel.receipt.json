@@ -11,10 +11,10 @@
       "propext"
     ],
     "bindings": {
-      "captureSha256": "d7e94ce7a81c29124e14c8b91cbb2f0be8f6866809b005b5f9136e927eb738fa",
+      "captureSha256": "306bd3efd12fcd336409e1b7acb5cd9616a1715059c54db85901742f9513d50a",
       "modelManifestSha256": "847ff43c6ebfe09ff61fdfa820c32f04b9008e362d011e69f603f4de40a16afd",
       "requestSha256": "678350bf5c0e4d602d2d0fe7d47e2c40b125ce788fa9dc40c9f779242f253278",
-      "specificationManifestSha256": "4a4fe02a7b05932eb56716bae3d8fa33affdef8a760351e9932305a3e3ca5669"
+      "specificationManifestSha256": "16e84034c63c32b3128eea67115287c5fba44d7d15a27bad38824bfe695b7b59"
     },
     "canonicalRoot": "Trusted.MirSemantics.CrateTheorem",
     "checkedAlternateProofs": 0,
@@ -12398,7 +12398,7 @@
             "sha256": "a83691e54996e6f8a9aac900156a02a7c89d6945c7ab7691b225484fb922fc14"
           }
         ],
-        "sourceSha256": "2f233b9f9dfae6f5bbbea578921bec9c95a79ff4f7ba66bd18b2d8afe3ea5084"
+        "sourceSha256": "b38a9c8301934cf0f5b7af3a5f8b015d124d9efc5acb7852a1dddca530cd574f"
       },
       "Trusted.MirAst.Body": {
         "artifacts": [
@@ -13560,7 +13560,7 @@
         ],
         "module": "Spec",
         "role": "specification",
-        "sourceSha256": "2f233b9f9dfae6f5bbbea578921bec9c95a79ff4f7ba66bd18b2d8afe3ea5084"
+        "sourceSha256": "b38a9c8301934cf0f5b7af3a5f8b015d124d9efc5acb7852a1dddca530cd574f"
       },
       {
         "artifacts": [
@@ -23610,16 +23610,16 @@
     "sysrootPinsSha256": "0fd5e2460fc13cde8be6a6aa7d4371f14e8c0cc7bed4fd6cb78236f7c24eabef",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 2705,
-      "exportExpected": 763,
-      "exportProof": 2195,
-      "initPrimitives": 0,
+      "conRon": 2751,
+      "exportExpected": 780,
+      "exportProof": 2198,
+      "initPrimitives": 303,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 604,
-      "sysrootPins": 521,
+      "rustCompare": 613,
+      "sysrootPins": 497,
       "targetConsts": 1,
-      "total": 5027
+      "total": 5850
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -23628,7 +23628,7 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "822c0d9f2767ea017ba10ae2851abb5f1c1032b994732d7289c7e2b6745ce923",
-  "capture_sha256": "d7e94ce7a81c29124e14c8b91cbb2f0be8f6866809b005b5f9136e927eb738fa",
+  "capture_sha256": "306bd3efd12fcd336409e1b7acb5cd9616a1715059c54db85901742f9513d50a",
   "census": [
     {
       "def_id": 0,
@@ -23931,18 +23931,18 @@
   "sources": [
     {
       "relative_path": "fuse_safety_kernel.rs",
-      "sha256": "d05e55c7d85e9cf15159f72d84d3fcba9b2987751e912fb73442a59e28cd692b"
+      "sha256": "2b97a14fdc91a895e2f1ed94508261e2c59e1a3857fb73aba362ce0eaf06757e"
     }
   ],
   "spec_warnings": [],
-  "specification_manifest_sha256": "4a4fe02a7b05932eb56716bae3d8fa33affdef8a760351e9932305a3e3ca5669",
+  "specification_manifest_sha256": "16e84034c63c32b3128eea67115287c5fba44d7d15a27bad38824bfe695b7b59",
   "specification_manifest_version": 2,
   "status": "crate_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 244,
-    "proof_and_audit": 40465,
-    "total": 40737
+    "capture": 590,
+    "proof_and_audit": 42163,
+    "total": 42797
   },
   "toolchain_identity": {
     "sha256_locked": [
