@@ -28,7 +28,7 @@ use kiseki_log::raft_shard_store::{Approval, Away, LeaseCall, LeaseHooks, LeaseS
 use kiseki_log::round::Missing;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{
-    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest,
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest, HYDRATOR_CONSUMER,
 };
 use kiseki_log::RaftShardStore;
 
@@ -1360,4 +1360,69 @@ fn a_lease_outlives_its_leader_and_ends() {
     assert!(began.elapsed() > Duration::from_secs(5), "too early");
     let looked = cluster.lease_call(node, good(1)).unwrap();
     assert_eq!(looked, LeaseSaid::Fenced { current: 2 });
+}
+
+/// ADR-003 Rev 3, step 5: each member lets go of what is under a retired key, a follower and one
+/// that comes back too, and what waits for the log at a member counts.
+#[test]
+#[ignore = "slow: 3-node Raft with restarts"]
+fn every_member_lets_go_of_what_is_under_a_retired_key() {
+    let mut cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let still = |cluster: &Cluster, node: u64| {
+        let asked = cluster.up[&node].let_go(SHARD, 1, true);
+        cluster.rt.block_on(asked).unwrap()
+    };
+    let consumed = |cluster: &Cluster| {
+        for store in cluster.up.values() {
+            let tip = cluster.rt.block_on(store.shard_health(SHARD)).unwrap().tip;
+            store.report_consumer_position(SHARD, HYDRATOR_CONSUMER, tip);
+        }
+    };
+
+    eventually("it is in every log", || {
+        (1..=3).all(|node| still(&cluster, node).in_state > 0)
+    });
+
+    // One is away and has not consumed it: nobody may let go.
+    let away = (1..=3).find(|node| *node != cluster.leader()).unwrap();
+    cluster.stop(away);
+    let until = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < until {
+        consumed(&cluster);
+        for node in cluster.up.keys() {
+            let left = still(&cluster, *node);
+            assert!(left.in_state > 0, "node {node}: {left:?}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    cluster.start(away);
+    let all_through = |cluster: &Cluster| {
+        eventually("no member has anything old", || {
+            consumed(cluster);
+            let left = cluster.up.keys().map(|node| still(cluster, *node));
+            left.filter(|left| !left.is_nothing()).count() == 0
+        });
+    };
+    all_through(&cluster);
+
+    // What a restart reads is not old either.
+    for node in 1..=3 {
+        cluster.stop(node);
+        cluster.start(node);
+    }
+    eventually("the log answers", || cluster.barrier().is_ok());
+    all_through(&cluster);
+
+    // A write that only one node has, and that no majority can put into the log.
+    (1..=3).for_each(|node| cluster.stop(node));
+    let held = FjallIntentStore::open(&cluster.intents(1)).unwrap();
+    held.put(intent(now_ms(), 2)).unwrap();
+    held.flush().unwrap();
+    drop(held);
+    cluster.start(1);
+    assert_eq!(still(&cluster, 1).waiting, 1);
 }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -198,7 +198,7 @@
+         };
+         let log = self.log.as_ref();
+         let agreed = *work.agreed.get_or_insert_with(Instant::now);
+-        if agreed.elapsed() >= self.late {
++        { let _ = agreed;
+             // By now this node also knows how far the clocks of the writers are ahead.
+             work.since.get_or_insert_with(|| Moment::now(log));
+         }

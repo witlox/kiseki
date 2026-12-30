@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -459,7 +459,7 @@
+         let mut until = now + if is_last { IDLE } else { wait };
+         if let Some(agreed) = work.agreed.filter(|_| work.since.is_none()) {
+             let is_late = tokio::time::Instant::from(agreed + self.late);
+-            until = until.min(is_late.max(now + self.between.max(work.took)));
++            let _ = is_late;
+         }
+         while tokio::time::Instant::now() < until {
+             tokio::select! {

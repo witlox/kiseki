@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -267,6 +267,7 @@
+                     break;
+                 }
+                 after = last;
++                break;
+             }
+         }
+         let (still_from, noted_now) = self.on_their_way(hosted);

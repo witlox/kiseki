@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -203,7 +203,7 @@
+             let has_room = self.finds_room().await;
+             let still = log.let_go(shard, up_to, has_room).await;
+             match (decided, still) {
+-                (Ok(true), Ok(still)) if still.is_nothing() => {}
++                (Ok(_), Ok(still)) if still.is_nothing() => {}
+                 (Ok(_), Ok(still)) => {
+                     if still.in_snapshot && !has_room {
+                         let why = "the system disk has no room for a snapshot of a shard";

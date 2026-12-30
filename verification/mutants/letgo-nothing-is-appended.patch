@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1701,7 +1701,7 @@
+         } else {
+             looked.clean_at = None;
+             // The last entry stays until another one comes.
+-            if state.is_last && self.is_leader() {
++            if false && state.is_last && self.is_leader() {
+                 self.append_nothing().await?;
+             }
+         }

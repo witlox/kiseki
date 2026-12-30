@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/small_object_store.rs
++++ b/crates/kiseki-chunk/src/small_object_store.rs
+@@ -198,7 +198,7 @@
+     ) -> io::Result<Option<ChunkId>> {
+         use fjall::Readable as _;
+         use std::ops::Bound;
+-        let from = after.map_or(Bound::Unbounded, |id| Bound::Excluded(id.0));
++        let from = after.map_or(Bound::Unbounded, |id| Bound::Included(id.0));
+         let range = (from, Bound::Unbounded);
+         for entry in self
+             .db

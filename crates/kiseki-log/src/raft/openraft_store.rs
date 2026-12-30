@@ -26,10 +26,11 @@ use openraft::Raft;
 use super::last_about::LastAbout;
 use super::state_machine::{ShardSmInner, ShardStateMachine};
 use super::types::{LogResponse, LogTypeConfig};
-use crate::delta::Delta;
+use crate::delta::{Delta, OperationType};
 use crate::error::LogError;
 use crate::intent::{PerspectiveSeq, WriteIntent};
 use crate::leases::{GivenLeases, Judged, LeaseAnswer, LeaseChange, LeaseProof};
+use crate::old_keys::{brings_old, is_old, Looked, StillOld};
 use crate::raft_store::LogCommand;
 use crate::round::Voters;
 use crate::settled::Settled;
@@ -116,6 +117,10 @@ pub struct OpenRaftLogStore {
     voter_changes: VoterChanges<C>,
     pin_desk: Arc<crate::pins::PinDesk>,
     release_desk: Arc<crate::pins::ReleaseDesk>,
+    /// The Raft log, if it is on a disk.
+    entries: Option<FjallRaftLogStore<C>>,
+    /// See [`Self::let_go`].
+    looked: tokio::sync::Mutex<Looked>,
 }
 
 /// The path of the shard's snapshot, and its payload mark (I-SF5).
@@ -211,6 +216,24 @@ fn led_by(leader: Option<u64>, shard_id: ShardId) -> LogError {
 const BIRTH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long a write waits for a cut, which is given up after 2 s.
 const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// So many bytes of the Raft log at once, when a member looks for what is under old keys.
+const LOOKS_AT: usize = 4 << 20;
+/// How long the member's snapshot is waited for, so that the next shard's comes after it: each one
+/// holds up its shard, and is in memory as a whole.
+const SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long an entry may take. Whoever leads without a majority would wait for ever.
+const ENTRY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the state has under old keys.
+#[derive(Clone, Copy, Default)]
+struct OldInState {
+    count: u64,
+    /// The last entry is among them.
+    is_last: bool,
+    /// The state is the one after this entry of the Raft log.
+    applied: u64,
+}
+
 /// How often either looks.
 const SPLIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -319,13 +342,14 @@ impl OpenRaftLogStore {
         // instead of the prior opaque `Unavailable`. Each call site
         // tags its phase so the message reads e.g.
         // "fjall open at /data/raft/shard-…: <fjall::Error>".
-        let (raft, voter_changes) = if let Some(dir) = data_dir {
+        let (raft, voter_changes, entries) = if let Some(dir) = data_dir {
             let raft_dir = dir.join("raft");
             std::fs::create_dir_all(&raft_dir).map_err(|e| {
                 LogError::StoreConstruction(format!("create_dir_all({}): {e}", raft_dir.display()))
             })?;
             let log_path = raft_dir.join(format!("shard-{}", shard_id.0));
             let log_store = open_log(&log_path, shard_id)?;
+            let entries = log_store.clone();
             let unread =
                 |e| LogError::StoreConstruction(format!("read {}: {e}", log_path.display()));
             let snapshot = on_disk.as_ref().map(|(path, _)| load_meta::<C>(path));
@@ -347,7 +371,7 @@ impl OpenRaftLogStore {
                         LogError::StoreConstruction(format!("Raft::new single-node: {e}"))
                     })?
             };
-            (raft, changes)
+            (raft, changes, Some(entries))
         } else {
             let log_store = MemLogStore::<C>::new();
             let changes = log_store.voter_changes();
@@ -371,7 +395,7 @@ impl OpenRaftLogStore {
                         ))
                     })?
             };
-            (raft, changes)
+            (raft, changes, None)
         };
 
         Ok(Self {
@@ -385,6 +409,8 @@ impl OpenRaftLogStore {
             voter_changes,
             pin_desk: Arc::default(),
             release_desk: Arc::default(),
+            entries,
+            looked: tokio::sync::Mutex::default(),
         })
     }
 
@@ -1659,6 +1685,159 @@ impl OpenRaftLogStore {
         }
     }
 
+    /// What this member's copy of the log still has under the system keys up to `up_to`, and a step
+    /// that brings it nearer to nothing (ADR-003 Rev 3, "Retiring an epoch", step 5). It makes no
+    /// snapshot for that unless there is room for one.
+    ///
+    /// # Errors
+    /// The disk's, or the member is stopping.
+    pub(crate) async fn let_go(&self, up_to: u64, has_room: bool) -> Result<StillOld, LogError> {
+        let mut looked = self.looked.lock().await;
+        if looked.up_to != up_to {
+            *looked = Looked {
+                up_to,
+                ..Looked::default()
+            };
+        }
+        let mut left = StillOld::default();
+        let state = self.old_in_state(up_to).await?;
+        left.in_state = state.count;
+        if state.count == 0 {
+            looked.clean_at.get_or_insert(state.applied);
+        } else {
+            looked.clean_at = None;
+            // The last entry stays until another one comes.
+            if state.is_last && self.is_leader() {
+                self.append_nothing().await?;
+            }
+        }
+        let Some(entries) = &self.entries else {
+            return Ok(left);
+        };
+        let (purged, last, snapshot) = {
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            let index = |id: &Option<LogIdOf<C>>| id.as_ref().map_or(0, |id| id.index);
+            let last = metrics.last_log_index.unwrap_or(0);
+            (index(&metrics.purged), last, index(&metrics.snapshot))
+        };
+        if looked.through < purged {
+            // It has not seen what was in those that are gone.
+            looked.through = purged;
+            looked.clean_at = None;
+        }
+        let mut ahead = None;
+        while looked.through < last {
+            let (from, up_to, entries) = (looked.through + 1, looked.up_to, entries.clone());
+            let read = move || {
+                let some = entries.read_apart(from, last, LOOKS_AT)?;
+                let old = some.iter().filter(|entry| match &entry.payload {
+                    openraft::EntryPayload::Normal(command) => brings_old(command, up_to),
+                    _ => false,
+                });
+                let old: Vec<u64> = old.map(|entry| entry.log_id.index).collect();
+                let index = |entry: Option<&<C as openraft::RaftTypeConfig>::Entry>| {
+                    entry.map(|entry| entry.log_id.index)
+                };
+                std::io::Result::Ok((index(some.first()), index(some.last()), old))
+            };
+            let read = tokio::task::spawn_blocking(read).await;
+            let (first, through, old) = read.map_err(|_| LogError::Unavailable)??;
+            ahead = looked.found(&old, state.applied).or(ahead);
+            if first != Some(from) {
+                // Raft has dropped some just now, or all.
+                looked.clean_at = None;
+            }
+            let Some(through) = through else {
+                break;
+            };
+            looked.through = through;
+        }
+        // Another leader can put others in the place of those that are not applied yet.
+        looked.through = looked.through.min(state.applied);
+        let last_old = looked.last_old.max(ahead);
+        if last_old > looked.clean_at {
+            // One has come since, and a snapshot can have it.
+            looked.clean_at = None;
+        }
+        left.in_log = last_old.is_some_and(|old| old > purged);
+        left.in_snapshot = looked.clean_at.is_none_or(|clean| snapshot < clean);
+        let Some(clean) = looked.clean_at else {
+            return Ok(left);
+        };
+        let gone = |_| LogError::Unavailable;
+        if snapshot < clean || last_old.is_some_and(|old| old > snapshot) {
+            if !has_room {
+                return Ok(left);
+            }
+            self.raft.trigger().snapshot().await.map_err(gone)?;
+            let after = last_old.max(Some(clean));
+            let has_it = |m: &openraft::RaftMetrics<C>| m.snapshot.map(|id| id.index) >= after;
+            let waits = self.raft.wait(Some(SNAPSHOT_WAIT));
+            if let Err(e) = waits.metrics(has_it, "its snapshot").await {
+                tracing::warn!(shard = %self.shard_id.0, error = %e, "the snapshot is not there yet");
+            }
+        } else if let Some(old) = last_old.filter(|_| left.in_log) {
+            self.raft.trigger().purge_log(old).await.map_err(gone)?;
+        }
+        Ok(left)
+    }
+
+    async fn old_in_state(&self, up_to: u64) -> Result<OldInState, LogError> {
+        let mut found = OldInState::default();
+        let mut apart = Vec::new();
+        let store = {
+            let state = self.state().await;
+            let applied = state.last_applied_log.as_ref();
+            found.applied = applied.map_or(0, |id| id.index);
+            for delta in state.deltas() {
+                let (header, bytes) = (&delta.header, &delta.payload.ciphertext);
+                let is_last = header.sequence.0 == state.tip;
+                if is_old(bytes, up_to) {
+                    found.count += 1;
+                    found.is_last |= is_last;
+                } else if header.has_inline_data && bytes.is_empty() {
+                    let key = (header.shard_id, header.hashed_key, header.sequence.0);
+                    apart.push((derive_inline_key(key.0, &key.1, key.2), is_last));
+                }
+            }
+            state.inline_store.clone()
+        };
+        let Some(store) = store.filter(|_| !apart.is_empty()) else {
+            return Ok(found);
+        };
+        let look = move || {
+            for (key, is_last) in apart {
+                // One that has left meanwhile is not there any more.
+                if store.get(&key)?.is_some_and(|bytes| is_old(&bytes, up_to)) {
+                    found.count += 1;
+                    found.is_last |= is_last;
+                }
+            }
+            Ok(found)
+        };
+        let looked = tokio::task::spawn_blocking(look).await;
+        looked.map_err(|_| LogError::Unavailable)?
+    }
+
+    /// An entry that says nothing. The one before it can leave the log then.
+    async fn append_nothing(&self) -> Result<(), LogError> {
+        let nothing = LogCommand::AppendDelta {
+            tenant_id_bytes: *self.tenant_id.0.as_bytes(),
+            operation: OperationType::Nothing.code(),
+            hashed_key: [0; 32],
+            chunk_refs: Vec::new(),
+            payload: Vec::new(),
+            has_inline_data: false,
+        };
+        self.born().await?;
+        let answer = tokio::time::timeout(ENTRY_WAIT, self.propose_as_leader(nothing)).await;
+        answer
+            .map_err(|_| LogError::QuorumLost(self.shard_id))??
+            .appended(self.shard_id)
+            .map(drop)
+    }
+
     pub(crate) async fn release_pins(
         &self,
         which: Vec<(OrgId, crate::pins::PinId)>,
@@ -2068,6 +2247,9 @@ impl OpenRaftLogStore {
         self.local_node_id
     }
 }
+
+#[cfg(test)]
+mod old_keys_tests;
 
 #[cfg(test)]
 mod adr044_tests {

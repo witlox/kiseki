@@ -1,10 +1,10 @@
 --- a/crates/kiseki-server/src/reseal.rs
 +++ b/crates/kiseki-server/src/reseal.rs
-@@ -217,7 +217,6 @@
+@@ -265,7 +265,6 @@
          };
          let round = self.round(&mut pass).await;
          self.sealed_again.inc_by(round.done);
 -        pass.at = round.at;
          pass.left += round.left;
          pass.in_slabs += round.in_slabs;
-         pass.done += round.done;
+         pass.of_shredded += round.of_shredded;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -63,7 +63,7 @@
+         let mut closed = self.0.lock().lock_or_die("reseal.closed");
+         let since = |at: Instant| now.saturating_duration_since(at);
+         closed.retain(|_, (at, _)| since(*at) < ASK_AGAIN);
+-        closed.get(&key).map_or(Ok(()), |(_, why)| Err(why.clone()))
++        closed.iter().find(|(k, _)| k.0 == key.0).map(|(_, v)| v).map_or(Ok(()), |(_, why)| Err(why.clone()))
+     }
+ 
+     /// What it means that `key` was asked for and `e` was the answer.

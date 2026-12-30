@@ -9,6 +9,7 @@ use crate::delta::{Delta, OperationType};
 use crate::error::LogError;
 use crate::intent::PerspectiveSeq;
 use crate::leases::LeaseProof;
+use crate::old_keys::StillOld;
 use crate::raft::state_machine::ClusterChunkStateEntry;
 use crate::raft_shard_store::{LeaseCall, LeaseSaid};
 use crate::raft_store::NewChunkMeta;
@@ -690,6 +691,21 @@ pub trait LogOps: Send + Sync {
     /// the last one that it has. `None` without a Raft log.
     fn raft_log_range(&self, _shard_id: ShardId) -> Option<(u64, u64)> {
         None
+    }
+
+    /// What this node's copy of the shard's log still has under the system keys up to `up_to`, and a
+    /// step that brings it nearer to nothing (ADR-003 Rev 3, "Retiring an epoch", step 5). `has_room`:
+    /// the disk has room for a snapshot of the shard; without one the other steps are done.
+    ///
+    /// # Errors
+    /// The shard is not hosted here, or its log never lets anything go: that of a server alone.
+    async fn let_go(
+        &self,
+        _shard_id: ShardId,
+        _up_to: u64,
+        _has_room: bool,
+    ) -> Result<StillOld, LogError> {
+        Err(LogError::Unavailable)
     }
 
     /// Whether a change of the shard's voters is half made, as this node knows, or this node lost its

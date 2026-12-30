@@ -19,6 +19,7 @@ use crate::error::LogError;
 use crate::intent::PerspectiveSeq;
 use crate::leases::LeaseProof;
 use crate::metrics::{outcome, LogMetrics};
+use crate::old_keys::StillOld;
 use crate::raft::state_machine::ClusterChunkStateEntry;
 use crate::shard::{ShardConfig, ShardInfo, ShardState};
 use crate::traits::{
@@ -454,6 +455,15 @@ impl LogOps for InstrumentedLogOps {
 
     fn voters_change(&self, shard_id: ShardId) -> bool {
         self.inner.voters_change(shard_id)
+    }
+
+    async fn let_go(
+        &self,
+        shard_id: ShardId,
+        up_to: u64,
+        has_room: bool,
+    ) -> Result<StillOld, LogError> {
+        self.inner.let_go(shard_id, up_to, has_room).await
     }
 
     fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {

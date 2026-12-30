@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/small_object_store.rs
++++ b/crates/kiseki-chunk/src/small_object_store.rs
+@@ -214,6 +214,7 @@
+         let mut batch = self.db.batch().durability(Some(self.batch_durability()));
+         batch.insert(&self.objects, id.0.to_vec(), new.to_vec());
+         batch.commit().map_err(other)?;
++        self.dying.renew(id);
+         Ok(true)
+     }
+ 

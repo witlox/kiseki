@@ -81,6 +81,9 @@ each `ServerMetrics` field.
 | `kiseki_small_objects_freed_total` | Counter | (none) | Small objects whose bytes this node has freed, because no object has them any more. |
 | `kiseki_chunks_sealed_again_total` | Counter | (none) | Chunks that this node sealed again under a later system key and that have nothing under the old one any more ([retiring old epochs](key-management.md#retiring-old-epochs)). |
 | `kiseki_chunks_under_retiring_keys` | Gauge | (none) | While old epochs are being retired: chunks of the shards that this node leads which it had to leave under them, and at least 1 until it has looked at all of them. The log says why. 0 on all nodes does not mean that the old key can go. |
+| `kiseki_logs_with_retiring_keys` | Gauge | (none) | While old epochs are being retired: shards of which this node's copy of the log still has something under them, and at least 1 until it has looked at all of them. If it does not fall, a node of the shard is away or behind, or a read pin holds on. On a server alone it stays at 1. |
+| `kiseki_small_objects_under_retiring_keys` | Gauge | (none) | The same for this node's small objects. It looks at them when its logs are through, and says 1 until then. |
+| `kiseki_small_objects_sealed_again_total` | Counter | (none) | Small objects that this node sealed again under a later system key. |
 | `kiseki_orphan_chunks_freed_total` | Counter | (none) | Chunks that no object ever had, freed on this node. |
 | `kiseki_pool_device_capacity_bytes` | Gauge | `pool`, `device_id`, `kind=total\|used\|free` | Per-device capacity, refreshed periodically. |
 

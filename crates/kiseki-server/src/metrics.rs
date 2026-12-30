@@ -96,6 +96,12 @@ pub struct KisekiMetrics {
     pub chunks_sealed_again_total: prometheus::IntCounter,
     /// The same.
     pub chunks_under_retiring_keys: IntGauge,
+    /// ADR-003 Rev 3: small objects that this node sealed again.
+    pub small_objects_sealed_again_total: prometheus::IntCounter,
+    /// ADR-003 Rev 3: small objects here that are still under a key that is being retired.
+    pub small_objects_under_retiring_keys: IntGauge,
+    /// ADR-003 Rev 3: shards whose log here still has something under such a key.
+    pub logs_with_retiring_keys: IntGauge,
     /// See [`kiseki_gateway::mem_gateway::ReplacedSweep`].
     pub replaced_objects_waiting: IntGauge,
     /// The same.
@@ -493,6 +499,30 @@ impl KisekiMetrics {
         .expect("metric");
         registry
             .register(Box::new(chunks_under_retiring_keys.clone()))
+            .expect("register");
+        let small_objects_sealed_again_total = prometheus::IntCounter::new(
+            "kiseki_small_objects_sealed_again_total",
+            "Small objects that this node sealed again under a later system key",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(small_objects_sealed_again_total.clone()))
+            .expect("register");
+        let small_objects_under_retiring_keys = IntGauge::new(
+            "kiseki_small_objects_under_retiring_keys",
+            "Small objects on this node that the last pass left under a system key that is being retired; 1 while it is not known",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(small_objects_under_retiring_keys.clone()))
+            .expect("register");
+        let logs_with_retiring_keys = IntGauge::new(
+            "kiseki_logs_with_retiring_keys",
+            "Shards whose log on this node still has something under a system key that is being retired, or cannot be asked",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(logs_with_retiring_keys.clone()))
             .expect("register");
         let small_objects_freed_total = prometheus::IntCounter::new(
             "kiseki_small_objects_freed_total",
@@ -1039,6 +1069,9 @@ impl KisekiMetrics {
             orphan_chunks_freed_total,
             chunks_sealed_again_total,
             chunks_under_retiring_keys,
+            small_objects_sealed_again_total,
+            small_objects_under_retiring_keys,
+            logs_with_retiring_keys,
             replaced_objects_waiting,
             replaced_objects_removed_total,
             audit_records_taken_timestamp,

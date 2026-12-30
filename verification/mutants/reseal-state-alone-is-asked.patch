@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft/openraft_store.rs b/crates/kiseki-log/src/raft/openraft_store.rs
+index 602d301c..d4ef84d3 100644
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1705,7 +1705,7 @@ impl OpenRaftLogStore {
+                 self.append_nothing().await?;
+             }
+         }
+-        let Some(entries) = &self.entries else {
++        let Some(entries) = self.entries.as_ref().filter(|_| false) else {
+             return Ok(left);
+         };
+         let (purged, last, snapshot) = {

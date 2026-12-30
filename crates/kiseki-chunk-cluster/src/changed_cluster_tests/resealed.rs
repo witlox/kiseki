@@ -10,7 +10,7 @@ use kiseki_log::traits::{AppendDeltaRequest, LogOps, ReadDeltasRequest};
 
 use super::*;
 use crate::reseal::{
-    Batch, Finished, Kept, NotKept, Objects, Pace, Page, Resealer, Round, Sealing,
+    Batch, CannotSeal, Finished, Kept, NotKept, Objects, Pace, Page, Resealer, Round, Sealing,
 };
 use crate::{ScrubScheduler, UnderReplicationPolicy};
 
@@ -164,7 +164,9 @@ struct Keys {
     nodes: Mutex<Vec<u64>>,
     /// It is not the chunk that comes back.
     confused: Mutex<bool>,
-    /// The tenant's key cannot be had any more.
+    /// The tenant's key cannot be had now.
+    closed: Mutex<bool>,
+    /// Nor ever again.
     shredded: Mutex<bool>,
     /// How often it was asked for one.
     asked: std::sync::atomic::AtomicUsize,
@@ -178,11 +180,14 @@ impl Sealing for Keys {
     async fn nodes(&self) -> Result<Vec<u64>, String> {
         Ok(self.nodes.lock().unwrap().clone())
     }
-    async fn can_open(&self, _: OrgId, _: &ChunkRef) -> Result<(), String> {
-        let is_shredded = *self.shredded.lock().unwrap();
-        (!is_shredded)
+    async fn can_open(&self, _: OrgId, _: &ChunkRef) -> Result<(), CannotSeal> {
+        if *self.shredded.lock().unwrap() {
+            return Err(CannotSeal::Shredded);
+        }
+        let is_closed = *self.closed.lock().unwrap();
+        (!is_closed)
             .then_some(())
-            .ok_or_else(|| "its key was destroyed".into())
+            .ok_or_else(|| CannotSeal::Now("its key cannot be had".into()))
     }
 
     async fn seal_again(
@@ -191,7 +196,7 @@ impl Sealing for Keys {
         named: &ChunkRef,
         old: &Envelope,
         epoch: u64,
-    ) -> Result<Envelope, String> {
+    ) -> Result<Envelope, CannotSeal> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert_eq!((of, named.wrapped_secret.as_slice()), (tenant(), &b"s"[..]));
         let n = named.chunk_id.0[0];
@@ -219,6 +224,7 @@ fn there(cluster: Cluster, me: u64, members: &[u64]) -> There {
         epoch: Mutex::new(Some(2)),
         nodes: Mutex::new(members.to_vec()),
         confused: Mutex::new(false),
+        closed: Mutex::new(false),
         shredded: Mutex::new(false),
         asked: std::sync::atomic::AtomicUsize::new(0),
     });
@@ -585,15 +591,17 @@ async fn a_whole_copy_that_is_missing_holds_nothing_up() {
     assert_eq!(there.keep(35, 1).await, Ok(Kept::Already));
 }
 
-/// Nobody can open what a shredded tenant had. It is not even read.
+/// It is not even read.
 #[tokio::test]
 async fn what_nobody_can_open_is_not_read() {
     let there = there(Cluster::new(6), 2, &SIX);
     let at = there.stored(36, &SIX).await;
-    *there.keys.shredded.lock().unwrap() = true;
+    *there.keys.closed.lock().unwrap() = true;
     there.cluster.asked.lock().unwrap().clear();
     let kept = there.keep(36, 1).await;
-    assert!(matches!(&kept, Err(NotKept::This(why)) if why.contains("destroyed")));
+    assert!(matches!(&kept, Err(NotKept::This(why)) if why.contains("cannot be had")));
+    *there.keys.shredded.lock().unwrap() = true;
+    assert_eq!(there.keep(36, 1).await, Ok(Kept::OfShredded));
     assert!(there.cluster.asked.lock().unwrap().is_empty());
     there.all_have(36, &at, &[1]).await;
 }

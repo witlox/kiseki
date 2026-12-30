@@ -437,6 +437,15 @@ impl LogOps for SealedLog {
         self.inner.raft_log_range(shard_id)
     }
 
+    async fn let_go(
+        &self,
+        shard_id: ShardId,
+        up_to: u64,
+        has_room: bool,
+    ) -> Result<kiseki_log::old_keys::StillOld, LogError> {
+        self.inner.let_go(shard_id, up_to, has_room).await
+    }
+
     fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {
         self.inner.payloads_owed(shard_id)
     }

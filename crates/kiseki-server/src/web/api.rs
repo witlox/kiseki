@@ -867,6 +867,10 @@ async fn admin_test_chunk(
     };
     let small = state.small_objects.as_ref();
     let small = small.and_then(|store| store.get(&chunk_id).ok().flatten());
+    let small_epoch = small.as_deref().and_then(|bytes| {
+        let sealed = postcard::from_bytes::<kiseki_crypto::envelope::Envelope>(bytes);
+        sealed.ok().map(|sealed| sealed.system_epoch.0)
+    });
 
     (
         axum::http::StatusCode::OK,
@@ -878,7 +882,8 @@ async fn admin_test_chunk(
             "fragments_local": fragments_local,
             "fragment0_bytes": fragment0_bytes,
             "epochs": epochs,
-            "small_object_bytes": small.map(|bytes| bytes.len()),
+            "small_object_bytes": small.as_ref().map(Vec::len),
+            "small_object_epoch": small_epoch,
         })),
     )
 }

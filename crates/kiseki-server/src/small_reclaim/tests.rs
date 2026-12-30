@@ -8,6 +8,7 @@ use kiseki_common::inline_store::InlineKey;
 use kiseki_composition::composition::Composition;
 use kiseki_composition::persistent::HydrationBatch;
 use kiseki_log::error::LogError;
+use kiseki_log::old_keys::StillOld;
 use kiseki_log::raft::state_machine::ClusterChunkStateEntry;
 use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
 use kiseki_log::traits::{AppendDeltaRequest, ReadDeltasRequest};
@@ -25,10 +26,10 @@ pub(crate) struct Log {
     /// Whether older writes can still get in, and how often that was asked.
     pub(crate) undecided: AtomicBool,
     pub(crate) asked: AtomicU64,
-    owed: AtomicBool,
+    pub(crate) owed: AtomicBool,
     /// A snapshot is taken in whenever it is asked how far it is.
     notes_when_asked: AtomicBool,
-    noted: AtomicU64,
+    pub(crate) noted: AtomicU64,
     pub(crate) pin: Mutex<Option<u64>>,
     looks: AtomicU64,
     /// Runs when the look is over, before anything is freed.
@@ -39,6 +40,13 @@ pub(crate) struct Log {
     pub(crate) others: Mutex<HashMap<ShardId, u64>>,
     /// Of each shard.
     pub(crate) first_key: AtomicU64,
+    /// What each shard still has under old system keys, and how often that was asked.
+    pub(crate) old: Mutex<HashMap<ShardId, StillOld>>,
+    pub(crate) lets_go: AtomicU64,
+    /// What it was told of the disk then.
+    pub(crate) had_room: AtomicBool,
+    /// This shard's log cannot be asked what it has.
+    pub(crate) cannot_say: Mutex<Option<ShardId>>,
 }
 
 impl Log {
@@ -59,6 +67,10 @@ impl Log {
             chunks: Mutex::default(),
             others: Mutex::default(),
             first_key: AtomicU64::new(0),
+            old: Mutex::default(),
+            lets_go: AtomicU64::new(0),
+            had_room: AtomicBool::new(true),
+            cannot_say: Mutex::default(),
         }
     }
 }
@@ -75,6 +87,15 @@ impl LogOps for Log {
     async fn is_decided_up_to(&self, _: ShardId, _: u64) -> Result<bool, LogError> {
         self.asked.fetch_add(1, SeqCst);
         Ok(!self.undecided.load(SeqCst))
+    }
+    async fn let_go(&self, shard: ShardId, _: u64, has_room: bool) -> Result<StillOld, LogError> {
+        self.lets_go.fetch_add(1, SeqCst);
+        self.had_room.store(has_room, SeqCst);
+        if *self.cannot_say.lock().unwrap() == Some(shard) {
+            return Err(LogError::Unavailable);
+        }
+        let old = self.old.lock().unwrap().get(&shard).copied();
+        Ok(old.unwrap_or_default())
     }
     async fn read_barrier(&self, shard: ShardId) -> Result<SequenceNumber, LogError> {
         if self.notes_when_asked.load(SeqCst) {

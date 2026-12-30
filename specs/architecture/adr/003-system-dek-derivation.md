@@ -247,10 +247,11 @@ A rotation seals what is new under the new epoch and leaves everything else
 as it is (`I-K6`). So the old master key is still worth stealing. This is how
 it stops being that. A cluster admin asks for it; nothing does it by itself
 after a rotation. Built are "A node never goes back" (2026-12-29) and steps 1
-to 4 (2026-12-30), with the limits under "The walk". The log and the small
-objects (5), the counts (6), the quiet days (7) and destroying the key (8) are
-not. **Until they are, no epoch can be retired to its end:** steps 1 to 4 take
-the chunks off the old key, and nothing says yet that nothing else needs it.
+to 5 (2026-12-30), with the limits under "The walk" and "What a member does
+with its own copy". The counts (6), the quiet days (7) and destroying the key
+(8) are not. **Until they are, no epoch can be retired to its end:** steps 1 to
+5 take the chunks, the logs and the small objects off the old key, and nothing
+counts yet what is on the disks.
 
 ### What is sealed under an epoch
 
@@ -494,6 +495,75 @@ answered in ADR-030's amendment of 2026-12-30):
   count of the disks (step 6). Not in it are parts of uploads that are not
   complete and what only a read pin keeps, since no composition names them, and
   an old part on a device that is away.
+
+### What a member does with its own copy (2026-12-30)
+
+Step 5, by a worker on each node, for every shard that the node is a member of,
+whether it leads it or not.
+
+- *It begins* when all nodes seal under one later epoch (step 2). Small objects
+  are sent from member to member, and one without the key could not read them.
+  A shard is through only if it has decided on every write from before 30 s
+  after that moment, as in step 4. If a node does not agree meanwhile, the 30 s
+  begin anew. A gateway seals a client's bytes before their
+  write has a sequence, and mostly gets one, or gives the write up, within 20 s.
+  One that takes longer can still bring an old one, and so can an append without
+  a sequence; the next look finds it.
+- *What is old* is read from the sealed bytes, which name their epoch: a payload
+  of the state, one that the state keeps in the small store, a small object that
+  an entry of the raw log brings, and a write that waits in the node's intent
+  store. The notes of splits and merges are not sealed.
+- *Order for each shard:* first the state has none, then a snapshot is taken,
+  then the raw log is purged up to the last entry that brings one, never past
+  the snapshot. Nothing is forced out of the state. Payloads leave it when every
+  consumer has them and no read pin keeps them, as always (`I-L4`, `I-V4`).
+  A snapshot holds the shard up while it is made, and a shard whose snapshot
+  cannot be written ends on that node. So a node begins one after the other,
+  waits for each for a minute at most, and begins none for this while less than a
+  twentieth of the system disk is free. What needs no snapshot goes on then: a
+  purge gives room back.
+- *The entry without an effect* is a delta of its own kind. The leader appends
+  it only if the last entry of the state is an old one, so once for each such
+  entry. It goes by no key, and hydrators step over it.
+- *One that comes and goes between two looks* leaves nothing in the state, but
+  the snapshot from between has it. So the raw log says what came since: if
+  there was one after the moment at which the state was clean, that moment
+  counts no more, and a later snapshot is needed.
+- *The raw log is read once* from its beginning, 4 MiB at a time and past the
+  cache; after that only what is new, and again what was not applied yet: another
+  leader can put others in the place of those.
+- *Small objects* follow when the logs of **all** shards of the node are
+  through, since they are kept by their content and any of the logs could bring
+  them back. The secret is that of an object which names them, the bytes are the
+  same on every member, and the old ones are replaced only if they are still
+  what was read. Some that no object names any more are left, and counted,
+  until they are freed (`I-SF6`). Those that only shredded tenants name are
+  counted apart.
+- *Small objects that are not here yet.* A member that came back with a snapshot
+  gets them from the others later, maybe under the old key. Until it has them
+  all, and has looked at them, it does not say that it has none left.
+- *A key of a tenant that cannot be had* is asked for once a minute, not with each
+  object, in the walk too. Otherwise the others would wait for its time-outs.
+- *What it reads:* the small objects 64 MiB a second at most, a million old ones
+  at a time, and on behind them if they cannot be sealed. A node that found none
+  left reads them again after a day, or once something can have brought one: a
+  shard that came, a log that had one again, objects from other members. To seal
+  one again reads it twice more and writes it, and that has no limit of its own.
+  For each million it goes through the rows of the node until it has found all of
+  them, so those that cannot be sealed now cost a look at all rows each time.
+- *When:* again after the short pause of the walk while something is left, twice
+  as long after each pass that found the same, up to an hour, and never sooner
+  than the last pass took; each hour when nothing was left; and at once for a shard that comes to the node.
+- *Said:* `kiseki_logs_with_retiring_keys`,
+  `kiseki_small_objects_under_retiring_keys` (both at least 1 until the node has
+  looked) and `kiseki_small_objects_sealed_again_total`.
+- *Limits.* A server alone keeps its log for ever, so its log never lets go, and
+  it says so. The files of a shard that this node is no member of any more are
+  not looked at; they belong to step 6. A payload that a failed deletion, or a
+  crash before it, has left in the small store is not looked for: no state names it, so nobody needs the
+  key for it. What a purge or a replacement has taken
+  out of the tables is still in the files of the store until it compacts them.
+  That is under the old key, which step 8 destroys.
 
 ### Rev 2's owed item
 

@@ -57,6 +57,9 @@ pub enum OperationType {
     /// All that the shard has is the one's above it from here on (ADR-034
     /// §2a). The payload is a [`crate::splitting::CutNote`].
     ShardLeave,
+    /// Nothing. It is there so that the entry before it is not the last one (ADR-003 Rev 3,
+    /// "Retiring an epoch", step 5).
+    Nothing,
 }
 
 impl OperationType {
@@ -72,6 +75,7 @@ impl OperationType {
                 | Self::ShardBirth
                 | Self::ShardJoin
                 | Self::ShardLeave
+                | Self::Nothing
         )
     }
 
@@ -92,6 +96,7 @@ impl OperationType {
             Self::ShardBirth => 9,
             Self::ShardJoin => 10,
             Self::ShardLeave => 11,
+            Self::Nothing => 12,
         }
     }
 
@@ -110,6 +115,7 @@ impl OperationType {
             9 => Self::ShardBirth,
             10 => Self::ShardJoin,
             11 => Self::ShardLeave,
+            12 => Self::Nothing,
             _ => Self::MigrateChunkLocations,
         }
     }

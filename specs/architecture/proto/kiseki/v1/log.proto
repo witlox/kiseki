@@ -188,6 +188,8 @@ enum OperationType {
   // As those: a merge (ADR-034 2a).
   OPERATION_TYPE_SHARD_JOIN  = 11;
   OPERATION_TYPE_SHARD_LEAVE = 12;
+  // Says nothing: the entry before it can leave the log (ADR-003 Rev 3).
+  OPERATION_TYPE_NOTHING     = 13;
 }
 
 // System-visible delta header. Cleartext or system-encrypted; compaction

@@ -185,6 +185,53 @@ impl SmallObjectStore {
         Ok(())
     }
 
+    /// Shows `f` the objects behind `after` in the order of their ids, with their bytes, until it
+    /// says `false`. What is written meanwhile may be left out. Returns the last one shown, and
+    /// `None` if there are no more.
+    ///
+    /// # Errors
+    /// The table cannot be read.
+    pub fn objects_behind(
+        &self,
+        after: Option<ChunkId>,
+        mut f: impl FnMut(ChunkId, &[u8]) -> bool,
+    ) -> io::Result<Option<ChunkId>> {
+        use fjall::Readable as _;
+        use std::ops::Bound;
+        let from = after.map_or(Bound::Unbounded, |id| Bound::Excluded(id.0));
+        let range = (from, Bound::Unbounded);
+        for entry in self
+            .db
+            .snapshot()
+            .range::<[u8; 32], _>(&self.objects, range)
+        {
+            let (key, bytes) = entry.into_inner().map_err(other)?;
+            let id = ChunkId(<[u8; 32]>::try_from(key.as_ref()).map_err(other)?);
+            if !f(id, &bytes) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `new` in the place of `old`, which is the same content under an earlier system key
+    /// (ADR-003 Rev 3). `false`: the object has left, or has other bytes by now. That is no use
+    /// of it, so one that will be freed soon still is.
+    ///
+    /// # Errors
+    /// Nothing was changed.
+    pub fn replace(&self, id: &ChunkId, old: &[u8], new: &[u8]) -> io::Result<bool> {
+        // Whoever frees waits, so it does not come back.
+        let _no_free = self.freeing.read();
+        if self.get(id)?.as_deref() != Some(old) {
+            return Ok(false);
+        }
+        let mut batch = self.db.batch().durability(Some(self.batch_durability()));
+        batch.insert(&self.objects, id.0.to_vec(), new.to_vec());
+        batch.commit().map_err(other)?;
+        Ok(true)
+    }
+
     /// Those that will be freed soon, unless somebody stores them again.
     #[must_use]
     pub fn dying(&self) -> &DyingChunks {
@@ -746,5 +793,55 @@ mod tests {
         assert_eq!(store.free_dying(&all, then, &fence).unwrap(), Some(1));
         assert_eq!(there(), [false, true, true, true]);
         assert!(!store.dying().contains(&due));
+    }
+
+    /// Only what is there, and only if it is still what the caller read. One that will be freed
+    /// soon still is.
+    #[test]
+    fn only_what_was_read_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_at(&dir, "replace").with_grace(Duration::ZERO);
+        let [there, gone] = [1, 2].map(test_chunk_id);
+        store.put(&there, b"old").unwrap();
+        store.dying().mark(there);
+        let then = Instant::now();
+        assert!(!store.replace(&there, b"other", b"new").unwrap());
+        assert_eq!(store.get(&there).unwrap().unwrap(), b"old");
+        assert!(!store.replace(&gone, b"old", b"new").unwrap());
+        assert_eq!(store.get(&gone).unwrap(), None);
+
+        assert!(store.replace(&there, b"old", b"new").unwrap());
+        assert_eq!(store.get(&there).unwrap().unwrap(), b"new");
+        assert!(store.dying().is_due(&there, then), "that was no use of it");
+    }
+
+    /// In the order of their ids, and none twice.
+    #[test]
+    fn the_objects_are_shown_in_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_at(&dir, "parts");
+        let ids = [1, 2, 3].map(test_chunk_id);
+        for (id, bytes) in ids.iter().zip([b"a", b"b", b"c"]) {
+            store.put(id, bytes).unwrap();
+        }
+        let shown = |after, count| {
+            let mut all = Vec::new();
+            let last = store.objects_behind(after, |id, bytes| {
+                all.push((id, bytes.to_vec()));
+                all.len() < count
+            });
+            (all, last.unwrap())
+        };
+        let mut sorted = ids;
+        sorted.sort_by_key(|id| id.0);
+        let (first, last) = shown(None, 2);
+        assert_eq!(
+            first.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            sorted[..2]
+        );
+        assert_eq!(last, Some(sorted[1]));
+        let (rest, last) = shown(last, 2);
+        assert_eq!((rest.len(), rest[0].0, last), (1, sorted[2], None));
+        assert_eq!(store.get(&rest[0].0).unwrap().unwrap(), rest[0].1);
     }
 }

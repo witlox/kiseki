@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -1742,7 +1742,7 @@
+@@ -1982,7 +1982,7 @@
          inner.settled = snap.settled;
          inner.min_acks = snap.min_acks;
          inner.passed = None;
 -        inner.last_about = LastAbout::up_to(snap.tip);
 +        inner.last_about = LastAbout::default();
-         // Restore deltas, offloading inline content to the store if available.
-         let deltas = snap
-             .deltas
+         inner.replace_deltas(&snap.deltas);
+         let mut wm = ConsumerWatermarks::new();
+         for (consumer, pos) in &snap.watermarks {

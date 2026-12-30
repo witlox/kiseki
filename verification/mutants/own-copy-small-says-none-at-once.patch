@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -124,7 +124,7 @@
+                 let mut now = before.unwrap_or_else(|| {
+                     // It is not known how many there are, but not that there are none.
+                     self.shards_left.set(1);
+-                    self.small_left.set(1);
++                    self.small_left.set(0);
+                     Work {
+                         request,
+                         agreed: None,

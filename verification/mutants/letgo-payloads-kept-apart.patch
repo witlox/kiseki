@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1785,7 +1785,7 @@
+         let look = move || {
+             for (key, is_last) in apart {
+                 // One that has left meanwhile is not there any more.
+-                if store.get(&key)?.is_some_and(|bytes| is_old(&bytes, up_to)) {
++                if false && store.get(&key)?.is_some_and(|bytes| is_old(&bytes, up_to)) {
+                     found.count += 1;
+                     found.is_last |= is_last;
+                 }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1767,7 +1767,7 @@
+         };
+         let gone = |_| LogError::Unavailable;
+         if snapshot < clean || last_old.is_some_and(|old| old > snapshot) {
+-            if !has_room {
++            if !has_room && false {
+                 return Ok(left);
+             }
+             self.raft.trigger().snapshot().await.map_err(gone)?;

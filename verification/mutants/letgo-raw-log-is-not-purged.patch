@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1778,7 +1778,7 @@
+                 tracing::warn!(shard = %self.shard_id.0, error = %e, "the snapshot is not there yet");
+             }
+         } else if let Some(old) = last_old.filter(|_| left.in_log) {
+-            self.raft.trigger().purge_log(old).await.map_err(gone)?;
++            let _ = old;
+         }
+         Ok(left)
+     }
