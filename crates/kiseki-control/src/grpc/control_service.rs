@@ -41,6 +41,8 @@ pub struct ControlGrpc {
     pub(super) rights: Option<Arc<dyn crate::rights::RightsRegistry>>,
     /// `I-NG7`: which records tenants want. `None` refuses to set any.
     pub(super) pin_limits: Option<Arc<dyn crate::read_pins::PinLimits>>,
+    /// `I-K14`: whose data is compressed. `None` refuses to turn it on.
+    pub(super) compression: Option<Arc<dyn crate::compression::Compression>>,
     pub(super) advisory_policies: Option<Arc<dyn crate::advisory_policy::AdvisoryPolicies>>,
     pub(super) operation_records: Option<Arc<dyn crate::operation_records::RecordsRegistry>>,
     /// `I-A2`: where a tenant's admin reads them.
@@ -79,6 +81,7 @@ impl ControlGrpc {
             unnamed: None,
             rights: None,
             pin_limits: None,
+            compression: None,
             advisory_policies: None,
             operation_records: None,
             records_reader: None,
@@ -137,6 +140,13 @@ impl ControlGrpc {
     #[must_use]
     pub fn with_pin_limits(mut self, limits: Arc<dyn crate::read_pins::PinLimits>) -> Self {
         self.pin_limits = Some(limits);
+        self
+    }
+
+    /// `I-K14`: keep in `kept` (the control-plane Raft) whose data is compressed.
+    #[must_use]
+    pub fn with_compression(mut self, kept: Arc<dyn crate::compression::Compression>) -> Self {
+        self.compression = Some(kept);
         self
     }
 
@@ -468,7 +478,6 @@ impl ControlService for ControlGrpc {
             compliance_tags: proto_tags(&req.compliance_tags)?,
             dedup_policy: DedupPolicy::CrossTenant,
             quota: proto_quota(req.quota.as_ref())?,
-            compression_enabled: false,
         };
         let action = ControlAuditAction::CreateTenancy {
             rpc: "CreateOrganization",
@@ -1116,6 +1125,22 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::SetLongestReadPinResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetLongestReadPin");
         self.set_longest_pin(request).await
+    }
+
+    async fn get_compression(
+        &self,
+        request: Request<pb::GetCompressionRequest>,
+    ) -> Result<Response<pb::GetCompressionResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetCompression");
+        self.compression_of(request).await
+    }
+
+    async fn set_compression(
+        &self,
+        request: Request<pb::SetCompressionRequest>,
+    ) -> Result<Response<pb::SetCompressionResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetCompression");
+        self.turn_compression(request).await
     }
 
     async fn get_advisory_policy(

@@ -1274,6 +1274,8 @@ impl OpenRaftControlStore {
             | ControlCommand::SetOperationRecords { .. }
             // The gateway asks the state machine at every read (I-K9).
             | ControlCommand::SetLongestPin { .. }
+            // At every write (I-K14).
+            | ControlCommand::SetCompression { .. }
             // The advisory service looks at what holds with each call and hint.
             | ControlCommand::SetAdvisoryPolicy { .. }
             // The leader asks the state machine each hour.

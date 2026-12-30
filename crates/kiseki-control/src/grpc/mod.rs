@@ -2,6 +2,7 @@
 
 mod advisory_policy;
 pub mod authz;
+mod compression;
 pub mod control_service;
 mod operation_records;
 pub mod providers;

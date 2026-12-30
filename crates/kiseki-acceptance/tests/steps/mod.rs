@@ -20,6 +20,7 @@ pub mod clocks;
 pub mod cluster;
 pub mod cluster_harness;
 pub mod composition;
+pub mod compression;
 pub mod control;
 pub mod crypto;
 pub mod device;

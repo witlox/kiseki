@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use kiseki_chunk::AsyncChunkOps;
-use kiseki_common::ids::{ChunkId, OrgId};
+use kiseki_common::ids::{ChunkId, NamespaceId, OrgId};
 use kiseki_crypto::envelope;
 use kiseki_crypto::keys::SystemMasterKey;
 
@@ -105,6 +105,7 @@ impl InMemoryGateway {
     pub(super) async fn seal_pieces(
         &self,
         tenant: OrgId,
+        namespace: NamespaceId,
         data: &[u8],
         may_inline: bool,
     ) -> Result<Sealed, GatewayError> {
@@ -144,7 +145,15 @@ impl InMemoryGateway {
         // Each piece's secret wrapped under the tenant KEK, parallel to
         // `landed`; it rides on the chunk reference (ADR-003 Rev 2).
         let mut wrapped_secrets: Vec<Vec<u8>> = Vec::with_capacity(pieces_len);
+        let compresses = self.compresses(tenant, namespace).await;
         for piece in raw_pieces {
+            // From here on `stored` is what the chunk is (ADR-044 C1).
+            let packed = if compresses {
+                super::packed::packed(tenant, piece).await?
+            } else {
+                None
+            };
+            let stored = packed.as_ref().map_or(piece, |p| p.as_slice());
             // ADR-047 hot-path timer (per-piece chunk-id derivation —
             // HMAC-SHA256, ~100 µs/64 KiB localhost). Guard form emits
             // NO statement when `hot-path-trace` is OFF. The brief
@@ -153,7 +162,7 @@ impl InMemoryGateway {
             // measured region with an explicit inner scope.
             let (chunk_id, secret, wrapped) = {
                 kiseki_tracing::hot_timer_guard!(_ht_derive = "gw.derive_chunk_id");
-                self.chunk_identity(&chunk_keys, piece)?
+                self.chunk_identity(&chunk_keys, stored, packed.is_some())?
             };
             wrapped_secrets.push(wrapped);
 
@@ -171,7 +180,7 @@ impl InMemoryGateway {
             // decrements an unowned count → GC frees another
             // object's data. A lock-free presence probe (bloom /
             // negative cache) is the sanctioned way to cut this cost.
-            let piece_len = piece.len() as u64;
+            let stored_len = stored.len() as u64;
             let will_inline = pieces_len == 1 && may_inline && self.small_store.is_some();
 
             // Dedup short-circuit: if the chunk already exists, skip
@@ -193,9 +202,10 @@ impl InMemoryGateway {
                 landed.push(ChunkLanded {
                     place,
                     id: chunk_id,
-                    // The tag is stored apart: as long as the plaintext.
-                    ciphertext_len: piece_len,
+                    // The tag is stored apart: as long as what is sealed.
+                    ciphertext_len: stored_len,
                     in_chunk_store: true,
+                    is_packed: packed.is_some(),
                 });
                 staged.push(None);
                 continue;
@@ -210,7 +220,7 @@ impl InMemoryGateway {
                 &master_key,
                 &chunk_id,
                 &secret,
-                piece,
+                stored,
             )
             .map_err(|e| {
                 tracing::warn!(?chunk_id, error = %e, "gateway write: seal_object failed");
@@ -282,6 +292,7 @@ impl InMemoryGateway {
                 id: chunk_id,
                 ciphertext_len,
                 in_chunk_store: !will_inline,
+                is_packed: packed.is_some(),
             });
         }
         Ok(Sealed {

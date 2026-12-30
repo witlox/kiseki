@@ -210,9 +210,38 @@ const WRAP_AAD_LABEL: &[u8] = b"kiseki 2026-12-16 object-secret wrap v1/";
 pub const WRAPPED_SECRET_LEN: usize = 8 + crate::aead::GCM_NONCE_LEN + 32 + GCM_TAG_LEN;
 const WRAPPED_LEN: usize = WRAPPED_SECRET_LEN;
 
-fn wrap_aad(object_id: &[u8]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(WRAP_AAD_LABEL.len() + object_id.len());
-    aad.extend_from_slice(WRAP_AAD_LABEL);
+/// AAD label for the secret of a compressed chunk (ADR-044 C3).
+const PACKED_AAD_LABEL: &[u8] = b"kiseki 2026-12-30 compressed-chunk secret wrap v1/";
+/// Behind the wrapped secret of a compressed chunk: how long it is stored (4, LE).
+const PACKED_TAIL: usize = 4;
+/// The label under which the keys for compressed chunks come from the tenant's (ADR-044 C2).
+const PACKED_KEY_LABEL: &[u8] = b"kiseki-compressed-chunk-v1";
+
+/// The key that compressed chunks get in the place of `key`, for their ids or their secrets.
+/// So no other chunk has the id of a compressed one, whatever is in it.
+///
+/// # Errors
+/// HKDF failed.
+pub fn packed_key(key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+    hkdf32(key, &[], PACKED_KEY_LABEL)
+}
+
+/// How long the stored chunk is, if the reference with this wrapped secret says that it is
+/// compressed. Only what [`unwrap_object_secret`] has opened is sure to be true.
+#[must_use]
+pub fn packed_len(wrapped: &[u8]) -> Option<u32> {
+    let tail = wrapped.get(WRAPPED_LEN..)?;
+    Some(u32::from_le_bytes(tail.try_into().ok()?))
+}
+
+fn wrap_aad(object_id: &[u8], packed: Option<u32>) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(PACKED_AAD_LABEL.len() + PACKED_TAIL + object_id.len());
+    if let Some(len) = packed {
+        aad.extend_from_slice(PACKED_AAD_LABEL);
+        aad.extend_from_slice(&len.to_le_bytes());
+    } else {
+        aad.extend_from_slice(WRAP_AAD_LABEL);
+    }
     aad.extend_from_slice(object_id);
     aad
 }
@@ -229,13 +258,40 @@ pub fn wrap_object_secret(
     object_id: &[u8],
     secret: &ObjectSecret,
 ) -> Result<Vec<u8>, CryptoError> {
+    wrap(aead, kek, object_id, secret, None)
+}
+
+/// [`wrap_object_secret`] for a compressed chunk that is stored in `len` bytes (ADR-044 C3).
+///
+/// # Errors
+/// The AEAD or the CSPRNG failed.
+pub fn wrap_packed_secret(
+    aead: &Aead,
+    kek: &crate::keys::TenantKek,
+    object_id: &[u8],
+    secret: &ObjectSecret,
+    len: u32,
+) -> Result<Vec<u8>, CryptoError> {
+    wrap(aead, kek, object_id, secret, Some(len))
+}
+
+fn wrap(
+    aead: &Aead,
+    kek: &crate::keys::TenantKek,
+    object_id: &[u8],
+    secret: &ObjectSecret,
+    packed: Option<u32>,
+) -> Result<Vec<u8>, CryptoError> {
     // I-O3: the KEK where it is locked, not an unlocked stack copy.
     let key = kek.locked_key();
-    let (ct, nonce) = aead.seal(key, &*secret.0, &wrap_aad(object_id))?;
-    let mut out = Vec::with_capacity(WRAPPED_LEN);
+    let (ct, nonce) = aead.seal(key, &*secret.0, &wrap_aad(object_id, packed))?;
+    let mut out = Vec::with_capacity(WRAPPED_LEN + PACKED_TAIL);
     out.extend_from_slice(&kek.epoch.0.to_le_bytes());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
+    if let Some(len) = packed {
+        out.extend_from_slice(&len.to_le_bytes());
+    }
     Ok(out)
 }
 
@@ -246,9 +302,9 @@ pub fn wrap_object_secret(
 pub fn wrapped_secret_epoch(
     wrapped: &[u8],
 ) -> Result<kiseki_common::tenancy::KeyEpoch, CryptoError> {
-    if wrapped.len() != WRAPPED_LEN {
+    if ![WRAPPED_LEN, WRAPPED_LEN + PACKED_TAIL].contains(&wrapped.len()) {
         return Err(CryptoError::InvalidEnvelope(format!(
-            "wrapped object secret is {} bytes, expected {WRAPPED_LEN}",
+            "wrapped object secret is {} bytes, expected {WRAPPED_LEN}, or {PACKED_TAIL} more",
             wrapped.len()
         )));
     }
@@ -278,8 +334,8 @@ pub fn unwrap_object_secret(
     let pt = Zeroizing::new(aead.open(
         key,
         &nonce,
-        &wrapped[8 + crate::aead::GCM_NONCE_LEN..],
-        &wrap_aad(object_id),
+        &wrapped[8 + crate::aead::GCM_NONCE_LEN..WRAPPED_LEN],
+        &wrap_aad(object_id, packed_len(wrapped)),
     )?);
     let mut s = [0u8; 32];
     s.copy_from_slice(&pt);

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/packed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/packed.rs
+@@ -89,7 +89,7 @@
+     tenant: OrgId,
+     piece: &[u8],
+ ) -> Result<Option<Zeroizing<Vec<u8>>>, GatewayError> {
+-    if piece.len() > MAX_PLAINTEXT_PER_CHUNK {
++    if false && piece.len() > MAX_PLAINTEXT_PER_CHUNK {
+         return Ok(None);
+     }
+     aside(tenant, piece, piece.len() > ON_THIS_THREAD, pack).await

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/seal.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/seal.rs
+@@ -292,7 +292,7 @@
+                 id: chunk_id,
+                 ciphertext_len,
+                 in_chunk_store: !will_inline,
+-                is_packed: packed.is_some(),
++                is_packed: false,
+             });
+         }
+         Ok(Sealed {

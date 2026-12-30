@@ -533,6 +533,25 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When the follower's hydrator is resumed
     Then within 15 seconds an S3 GET of it on the paused follower returns its body
 
+  # I-K14, ADR-044: the tenant's admin has its data compressed. What is
+  # written from then on takes less room, on every node, and is read back as
+  # it was; what was there stays as it is. How well data compresses can be
+  # seen in its stored length, so nothing is compressed where HIPAA applies:
+  # not in a bucket with that tag, and a tenant that has it cannot turn it on.
+  # Mutants: verification/mutants/I-K14.patch (the proven function says yes to
+  # HIPAA) and I-K14-tag-not-asked.patch (the bucket's tag is not looked at).
+  @integration @multi-node @cross-node
+  Scenario: A tenant has its data compressed, except where HIPAA applies (I-K14)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a tenant with two buckets, one of them tagged HIPAA
+    And it stores an object in each, which takes as much space as it is long
+    When its admin turns compression on with kiseki-admin
+    Then a new object takes less than a tenth of that in the bucket without the tag, whichever node stores it
+    And still as much in the bucket with the tag
+    And every node gives back all that was stored, before and after
+    And the tenant's audit trail says that it was turned on
+    And the admin of a tenant that is tagged HIPAA itself cannot turn it on
+
   # I-K9 falsifier: a compliance tag bounds how old a read may be, and no
   # preference loosens it. Two buckets prefer 10 s; one is tagged HIPAA
   # (2 s). Both have a write in the log for longer than 2 s that a held

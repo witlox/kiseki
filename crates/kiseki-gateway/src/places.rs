@@ -51,8 +51,13 @@ impl<K: Eq + Hash> Places<K> {
 
     /// A place of `whose`, for as long as the answer is kept; `None` if none becomes free.
     pub(crate) async fn take(&self, whose: K) -> Option<OwnedSemaphorePermit> {
-        let place = self.of(whose).acquire_owned();
-        tokio::time::timeout(PLACE_WAIT, place).await.ok()?.ok()
+        let place = self.wait(whose);
+        tokio::time::timeout(PLACE_WAIT, place).await.ok()?
+    }
+
+    /// The same, however long it takes.
+    pub(crate) async fn wait(&self, whose: K) -> Option<OwnedSemaphorePermit> {
+        self.of(whose).acquire_owned().await.ok()
     }
 
     /// The same, if one is free now.

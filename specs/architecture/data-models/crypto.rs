@@ -137,13 +137,9 @@ pub trait CryptoOps {
         tenant_hmac_key: Option<&[u8]>,
     ) -> ChunkId;
 
-    /// Compress-then-encrypt with padding (tenant opt-in).
+    /// What is stored in the place of a piece for a tenant that has its data
+    /// compressed: deflated, filled up to a multiple of 4096 bytes. `None` if that is
+    /// not shorter. It is sealed like any other chunk (ADR-044 "Compressed chunks").
     /// Spec: I-K14
-    fn compress_and_encrypt(
-        &self,
-        plaintext: &[u8],
-        system_master: &SystemMasterKey,
-        chunk_id: &ChunkId,
-        pad_alignment: usize,
-    ) -> Result<Envelope, KisekiError>;
+    fn pack(&self, piece: &[u8]) -> Result<Option<Vec<u8>>, KisekiError>;
 }

@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3073,9 +3073,7 @@
-                 kiseki_crypto::object_key::seal_object(&self.aead, master_key, &id, &secret, piece)
-                     .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+@@ -3377,9 +3377,7 @@
+             )
+             .map_err(|e| GatewayError::Upstream(e.to_string()))?;
              // Whatever the reason, whoever still has the data must keep it.
 -            let sent = self.chunks.write_chunk_at(sealed, pool, &landed.place);
 -            let sent = sent.await;

@@ -346,7 +346,6 @@ async fn describe(state: &UiState, params: DescribeParams) -> Result<Response, R
                 "iops": o.quota.iops,
                 "metadata_ops_per_sec": o.quota.metadata_ops_per_sec,
             },
-            "compression_enabled": o.compression_enabled,
         }))
         .into_response());
     }
@@ -484,7 +483,6 @@ mod tests {
                     compliance_tags: vec![],
                     dedup_policy: kiseki_common::tenancy::DedupPolicy::TenantIsolated,
                     quota,
-                    compression_enabled: false,
                 })
                 .unwrap();
             tenants

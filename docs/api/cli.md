@@ -495,6 +495,25 @@ is there keeps its time, except with `none`, after which no pin of the bucket an
 
 Only the tenant's own admin may use these commands. They take the same options as `access-key`.
 
+### compression
+
+```
+kiseki-admin compression show|on|off
+```
+
+Whether what the tenant writes is compressed before it is encrypted. It is off until the tenant's own admin
+turns it on, for all of the tenant's buckets. It counts for what is written from then on; what is there stays as
+it is, and everything is read as before. A piece that would not get shorter is stored as it is, and so is
+everything up to 4096 bytes. So is a part of a multipart upload that is longer than 64 MiB: for uploads that are
+to be compressed, set the client's part size to 64 MiB or less. After `off`, a node that is cut off from the
+others can go on compressing for up to a minute. All nodes have to be upgraded before the first `on`.
+
+The stored length then says how well the content compresses. Do not turn it on if somebody can put text of
+their own into the same object as a secret, and can see how long stored chunks are. Where HIPAA applies nothing
+is compressed: a bucket with that tag is left out, and a tenant that has the tag cannot turn it on.
+
+These commands take the same options as `access-key`.
+
 ### advisory
 
 ```

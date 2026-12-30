@@ -19,6 +19,8 @@ use std::time::Duration;
 
 #[path = "admin/advisory.rs"]
 mod advisory;
+#[path = "admin/compression.rs"]
+mod compression;
 #[path = "admin/forced.rs"]
 mod forced;
 #[path = "../idp_fetch/mod.rs"]
@@ -991,6 +993,11 @@ enum Command {
         step: advisory::Step,
         control: ServerTarget,
     },
+    /// `compression …`: whether the tenant's data is compressed (`I-K14`).
+    Compression {
+        step: compression::Step,
+        control: ServerTarget,
+    },
     /// `read-pins …`: how long a read pin of a bucket may last (`I-V4`).
     ReadPins {
         step: read_pins::Step,
@@ -1186,6 +1193,8 @@ fn print_usage() {
          \x20 read-pins show <bucket>       How long a read pin of the bucket may last\n\
          \x20 read-pins longest <bucket> <seconds>|none|default   Set it, at most 300\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
+         \x20 compression show|on|off      Whether what your tenant writes is compressed\n\
+         \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 advisory show                Whether your tenant's jobs may give hints, and how many\n\
          \x20 advisory state enabled|draining|disabled   Switch that on, or off in two steps\n\
          \x20 advisory limits <name>=<number>|default …   hints, workflows, phases, prefetch-bytes,\n\
@@ -1340,6 +1349,10 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "advisory" => {
             let asked = advisory::parse(&args[i..]);
             asked.map(|(step, control)| Command::Advisory { step, control })
+        }
+        "compression" => {
+            let asked = compression::parse(&args[i..]);
+            asked.map(|(step, control)| Command::Compression { step, control })
         }
         "read-pins" => {
             let asked = read_pins::parse(&args[i..]);
@@ -3526,6 +3539,7 @@ fn main() {
         Command::IdentityProvider { step, control } => providers::run(step, &control, json),
         Command::RetentionHold { step, control } => retention_hold::run(&step, &control, json),
         Command::Advisory { step, control } => advisory::run(&step, &control, json),
+        Command::Compression { step, control } => compression::run(step, &control, json),
         Command::ReadPins { step, control } => read_pins::run(&step, &control, json),
         Command::OperationRecords { step, control } => {
             operation_records::run(&step, &control, json)

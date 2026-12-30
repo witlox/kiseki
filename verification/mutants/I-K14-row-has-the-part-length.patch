@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1683,7 +1683,7 @@
+                 .into_iter()
+                 .map(|p| {
+                     let packed = kiseki_crypto::object_key::packed_len(&p.wrapped_secret);
+-                    (p.chunk_id, packed.map_or(p.size, u64::from))
++                    (p.chunk_id, packed.map_or(p.size, |_| p.size))
+                 })
+                 .collect();
+             if !(new_chunks_sized.iter().map(|c| c.0)).eq(part_chunks.iter().map(|c| c.0)) {

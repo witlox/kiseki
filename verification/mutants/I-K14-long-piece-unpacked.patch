@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/packed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/packed.rs
+@@ -73,7 +73,7 @@
+     if packed_len(&chunk.wrapped_secret).is_none() {
+         return Ok(stored);
+     }
+-    if len > MAX_PLAINTEXT_PER_CHUNK {
++    if false && len > MAX_PLAINTEXT_PER_CHUNK {
+         return Err(GatewayError::Upstream(format!(
+             "a compressed chunk of {len} bytes: none is made that long"
+         )));

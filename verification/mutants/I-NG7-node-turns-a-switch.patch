@@ -1,3 +1,4 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
 @@ -2673,6 +2673,7 @@
@@ -16,4 +17,4 @@
 -        | C::SetOperationRecords { .. }
          // And how long its namespaces are kept as they were (I-V4).
          | C::SetLongestPin { .. }
-         // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.
+         // And whether its data is compressed (I-K14).

@@ -1624,3 +1624,126 @@ async fn a_slow_completion_tells_the_log_only_of_parts_that_are_held() {
     gw.complete_multipart(&upload, None).await.unwrap();
     assert_eq!(logged(), 1);
 }
+
+/// A control plane that has everything compressed.
+struct Compresses;
+
+#[async_trait::async_trait]
+impl kiseki_gateway::mem_gateway::ControlReadIndex for Compresses {
+    async fn read_index(&self) -> Result<u64, String> {
+        Ok(0)
+    }
+    fn applied_index(&self) -> u64 {
+        0
+    }
+    async fn staleness_terms(
+        &self,
+        _: NamespaceId,
+        _: OrgId,
+    ) -> kiseki_gateway::mem_gateway::StalenessTerms {
+        kiseki_gateway::mem_gateway::StalenessTerms::default()
+    }
+    async fn compresses(&self, _: NamespaceId, _: OrgId) -> bool {
+        true
+    }
+}
+
+/// I-K14, ADR-044 C1: what the nodes have, the log's row, and what is sent again after a slow
+/// write are all the compressed chunk. It is read back as long as it was stored, whole copies
+/// and fragments alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compressed_chunk_is_stored_sent_again_and_read_like_any_other() {
+    use kiseki_composition::composition::CompositionOps as _;
+    let replicas = (3, 2, EcStrategy::Replication { copies: 3 });
+    let ec = (6, 4, EcStrategy::Ec { data: 4, parity: 2 });
+    // Its stripes do not come out even: whoever reads must know how long the chunk is.
+    let uneven = (5, 4, EcStrategy::Ec { data: 3, parity: 2 });
+    let line = b"one line of a log, and the same line again, and again\n";
+    for (n, min_acks, strategy) in [replicas, ec, uneven] {
+        // How many first copies are freed at once: none, or those of the other nodes.
+        for freed in [0, n - 1] {
+            let nodes = Arc::new(Nodes::new(n, min_acks, strategy));
+            let log = Arc::new(RecordingLog::default());
+            let gw = gateway_of(&nodes, 0, &log)
+                // No row is there to say where it is, so where it belongs.
+                .with_target_copies(n)
+                .with_dedup_policy(kiseki_common::tenancy::DedupPolicy::TenantIsolated)
+                .with_decrypt_cache_ttl(std::time::Duration::ZERO)
+                .with_reclaim_grace(std::time::Duration::ZERO);
+            gw.set_control_read_index(Arc::new(Compresses));
+            *nodes.freed_soon.lock().unwrap() = freed;
+            let data: Vec<u8> = line.iter().copied().cycle().take(300_000).collect();
+            let done = gw.write(put(data.clone())).await.unwrap();
+            assert_eq!(done.bytes_written, 300_000);
+
+            let (row, named) = {
+                let calls = log.chunk_and_delta_calls.lock().unwrap();
+                assert_eq!(calls[0].new_chunks.len(), 1);
+                let named = calls[0].delta.chunk_refs.clone();
+                (calls[0].new_chunks[0].clone(), named)
+            };
+            // This log applies nothing: what it was told is the object.
+            let compositions = gw.compositions_handle();
+            let object = compositions.create(test_namespace(), named, 300_000);
+            assert!(row.original_len < 30_000, "{}", row.original_len);
+            assert_eq!(row.original_len % 4096, 0);
+            let mut held = 0;
+            for _ in 0..200 {
+                held = nodes.holders(&ChunkId(row.chunk_id)).await;
+                if held >= min_acks {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(held >= min_acks, "{strategy:?}, {freed} freed: on {held}");
+            let read = gw.read(kiseki_gateway::ReadRequest {
+                who: Requester::unidentified(test_tenant()),
+                namespace_id: test_namespace(),
+                composition_id: object.unwrap(),
+                offset: 0,
+                length: u64::MAX,
+                surface: kiseki_gateway::ops::ReadSurface::Object,
+            });
+            assert_eq!(read.await.unwrap().data, data, "{strategy:?}, {freed}");
+        }
+    }
+}
+
+/// ADR-044 C1: the log's row of a part has the length that is stored. Repair, drains and the
+/// re-sealing put fragments together by it, and the row shows it to whoever has the log.
+#[tokio::test]
+async fn the_row_of_a_compressed_part_has_the_stored_length() {
+    let log = Arc::new(RecordingLog::default());
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>)
+        .with_dedup_policy(kiseki_common::tenancy::DedupPolicy::TenantIsolated);
+    gw.set_control_read_index(Arc::new(Compresses));
+    let who = unidentified(test_tenant());
+    let upload = gw.start_multipart(who, test_namespace(), "obj").await;
+    let upload = upload.unwrap();
+    for (n, len) in [(1, 300_000), (2, 5000), (3, 100)] {
+        gw.upload_part(&upload, n, &vec![7; len]).await.unwrap();
+    }
+    gw.complete_multipart(&upload, Some("obj")).await.unwrap();
+    let calls = log.chunk_and_delta_calls.lock().unwrap();
+    let lens: Vec<u64> = calls[0].new_chunks.iter().map(|c| c.original_len).collect();
+    assert_eq!(lens, [4096, 4096, 100]);
+}
+
+/// The row of an object has 32 bits for the length of a part. Of a longer one the rest could not
+/// be read again, and it is refused before anything is stored.
+#[tokio::test]
+async fn a_part_of_4_gib_is_refused() {
+    let gw = setup(Arc::new(RecordingLog::default()) as Arc<dyn LogOps + Send + Sync>);
+    let who = unidentified(test_tenant());
+    let upload = gw.start_multipart(who, test_namespace(), "obj").await;
+    // Zeros that nobody looks at take no memory.
+    let part = vec![0; 1 << 32];
+    let refused = gw
+        .upload_part(&upload.unwrap(), 1, &part)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, GatewayError::InvalidArgument(_)),
+        "{refused}"
+    );
+}

@@ -14,9 +14,9 @@ use kiseki_crypto::aead::Aead;
 use kiseki_crypto::envelope::seal_envelope;
 use kiseki_crypto::keys::{SystemMasterKey, TenantKek};
 use kiseki_crypto::object_key::{
-    chunk_scope_key, chunk_secret_with, derive_object_dek_and_nonce, open_object, seal_object,
-    tenant_dedup_key, unwrap_object_secret, wrap_object_secret, wrapped_secret_epoch, ChunkScope,
-    HashProfile, ObjectSecret, TenantRoot,
+    chunk_scope_key, chunk_secret_with, derive_object_dek_and_nonce, open_object, packed_key,
+    packed_len, seal_object, tenant_dedup_key, unwrap_object_secret, wrap_object_secret,
+    wrap_packed_secret, wrapped_secret_epoch, ChunkScope, HashProfile, ObjectSecret, TenantRoot,
 };
 
 fn master(b: u8, e: u64) -> SystemMasterKey {
@@ -54,6 +54,44 @@ fn object_secret_wrap_is_bound_to_the_kek_and_the_object_id() {
     tampered[last] ^= 1;
     assert!(unwrap_object_secret(&aead, &kek, &ID.0, &tampered).is_err());
     assert!(wrapped_secret_epoch(&wrapped[..4]).is_err());
+}
+
+/// ADR-044 C3: that a chunk is compressed, and how long it is stored, is under the tenant's key.
+/// Whoever keeps the reference can neither say it, nor take it away, nor change the length.
+#[test]
+fn a_reference_says_that_its_chunk_is_compressed_and_only_the_tenant_can() {
+    let aead = Aead::new();
+    let kek = TenantKek::new([5u8; 32], KeyEpoch(3));
+    let secret = ObjectSecret::from_bytes([1u8; 32]);
+    let plain = wrap_object_secret(&aead, &kek, &ID.0, &secret).unwrap();
+    let packed = wrap_packed_secret(&aead, &kek, &ID.0, &secret, 8192).unwrap();
+    assert_eq!(packed_len(&plain), None);
+    assert_eq!(packed_len(&packed), Some(8192));
+    assert_eq!(wrapped_secret_epoch(&packed).unwrap(), KeyEpoch(3));
+    let opened = |wrapped: &[u8]| unwrap_object_secret(&aead, &kek, &ID.0, wrapped);
+    assert_eq!(opened(&packed).unwrap().as_bytes(), secret.as_bytes());
+
+    let mut said = plain.clone();
+    said.extend(8192u32.to_le_bytes());
+    assert!(opened(&said).is_err(), "said of a chunk that is not");
+    assert!(opened(&packed[..plain.len()]).is_err(), "taken away");
+    let mut longer = packed.clone();
+    longer[plain.len()] ^= 1;
+    assert!(opened(&longer).is_err(), "another length");
+    for len in [plain.len() + 1, plain.len() + 3, plain.len() + 5] {
+        let mut cut = packed.clone();
+        cut.resize(len, 0);
+        assert_eq!(packed_len(&cut), None);
+        assert!(wrapped_secret_epoch(&cut).is_err() && opened(&cut).is_err());
+    }
+}
+
+/// ADR-044 C2: its id and its secret are of keys of their own.
+#[test]
+fn compressed_chunks_have_keys_of_their_own() {
+    let keys = [[1u8; 32], [2u8; 32]].map(|key| (key, *packed_key(&key).unwrap()));
+    let all: std::collections::BTreeSet<_> = keys.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    assert_eq!(all.len(), 4);
 }
 
 const ID: ChunkId = ChunkId([7u8; 32]);

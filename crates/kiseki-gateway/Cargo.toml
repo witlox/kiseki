@@ -48,7 +48,7 @@ kiseki-chunk = { workspace = true }
 kiseki-chunk-cluster = { workspace = true }
 kiseki-composition = { workspace = true }
 kiseki-control = { workspace = true }
-kiseki-crypto = { workspace = true }
+kiseki-crypto = { workspace = true, features = ["compression"] }
 # `hot_timer!` / `hot_span!` macros on the gateway write_impl hot
 # path (ADR-047 escalation). Heavy deps inside kiseki-tracing are
 # feature-gated; OFF expansion is `()`.

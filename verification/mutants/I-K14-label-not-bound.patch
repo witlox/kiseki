@@ -1,0 +1,12 @@
+--- a/crates/kiseki-crypto/src/object_key.rs
++++ b/crates/kiseki-crypto/src/object_key.rs
+@@ -237,8 +237,7 @@
+ fn wrap_aad(object_id: &[u8], packed: Option<u32>) -> Vec<u8> {
+     let mut aad = Vec::with_capacity(PACKED_AAD_LABEL.len() + PACKED_TAIL + object_id.len());
+     if let Some(len) = packed {
+-        aad.extend_from_slice(PACKED_AAD_LABEL);
+-        aad.extend_from_slice(&len.to_le_bytes());
++        let _ = PACKED_AAD_LABEL; aad.extend_from_slice(WRAP_AAD_LABEL); let _ = len;
+     } else {
+         aad.extend_from_slice(WRAP_AAD_LABEL);
+     }

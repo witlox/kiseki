@@ -6,6 +6,7 @@
 //! tenant's chunks stop opening; a reference without a secret is refused.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,10 +22,12 @@ use kiseki_composition::CompositionOps;
 use kiseki_crypto::aead::Aead;
 use kiseki_crypto::envelope::open_envelope;
 use kiseki_crypto::keys::{SystemMasterKey, TenantKek};
-use kiseki_crypto::object_key::{open_object, unwrap_object_secret, WRAPPED_SECRET_LEN};
+use kiseki_crypto::object_key::{
+    open_object, packed_len, unwrap_object_secret, WRAPPED_SECRET_LEN,
+};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::master_keys::MasterKeyRing;
-use kiseki_gateway::mem_gateway::InMemoryGateway;
+use kiseki_gateway::mem_gateway::{ControlReadIndex, InMemoryGateway, StalenessTerms};
 use kiseki_gateway::ops::GatewayOps;
 use kiseki_gateway::tenant_key_cache::{TenantKeyCache, TenantKeyFetcher, TenantKeyMaterial};
 
@@ -411,4 +414,187 @@ async fn a_chunk_is_sealed_again_under_the_new_key() {
         f.gw.seal_again(A, &named, &torn, 2).await.is_err(),
         "damaged"
     );
+}
+
+/// The control plane of a tenant, A, that turns compression on and off.
+#[derive(Default)]
+struct Turns(AtomicBool);
+
+#[async_trait::async_trait]
+impl ControlReadIndex for Turns {
+    async fn read_index(&self) -> Result<u64, String> {
+        Ok(0)
+    }
+    fn applied_index(&self) -> u64 {
+        0
+    }
+    async fn staleness_terms(&self, _: NamespaceId, _: OrgId) -> StalenessTerms {
+        StalenessTerms::default()
+    }
+    async fn compresses(&self, namespace: NamespaceId, tenant: OrgId) -> bool {
+        self.0.load(SeqCst) && tenant == A && namespace == ns(A)
+    }
+}
+
+/// A fixture whose tenant A has its data compressed.
+fn compressing() -> (Fixture, Arc<Turns>) {
+    let f = fixture();
+    let turns = Arc::new(Turns(AtomicBool::new(true)));
+    f.gw.set_control_read_index(Arc::clone(&turns) as _);
+    (f, turns)
+}
+
+fn noise(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    aws_lc_rs::rand::fill(&mut bytes).unwrap();
+    bytes
+}
+
+async fn range(gw: &InMemoryGateway, comp: CompositionId, offset: u64, length: u64) -> Vec<u8> {
+    let read = gw.read(kiseki_gateway::ReadRequest {
+        who: Requester::unidentified(A),
+        namespace_id: ns(A),
+        composition_id: comp,
+        offset,
+        length,
+        surface: kiseki_gateway::ops::ReadSurface::Object,
+    });
+    read.await.unwrap().data
+}
+
+/// I-K14, ADR-044: a tenant that has its data compressed stores less of it, and reads all of it.
+/// Turning it on or off changes what is written from then on, and what is there stays readable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_that_compresses_stores_less_and_reads_the_same() {
+    let (f, turns) = compressing();
+    let data = body(1);
+    let packed = put(&f.gw, A, &data).await;
+    let named = refs(&f.gw, packed).remove(0);
+    let len = packed_len(&named.wrapped_secret).expect("the reference says it");
+    let env = f.chunks.read_chunk(&named.chunk_id, None).await.unwrap();
+    assert_eq!(env.ciphertext.len(), len as usize);
+    assert!(env.ciphertext.len() < data.len() / 10 && len % 4096 == 0);
+    assert_eq!(
+        range(&f.gw, packed, 100_001, 70_000).await,
+        data[100_001..170_001]
+    );
+
+    // The other tenant did not ask for it.
+    let other = put(&f.gw, B, &data).await;
+    assert_eq!(packed_len(&refs(&f.gw, other)[0].wrapped_secret), None);
+
+    turns.0.store(false, SeqCst);
+    let whole = put(&f.gw, A, &data).await;
+    let plain = refs(&f.gw, whole).remove(0);
+    assert_eq!(packed_len(&plain.wrapped_secret), None);
+    assert_ne!(plain.chunk_id, named.chunk_id, "two contents, two ids");
+    for comp in [packed, whole] {
+        assert_eq!(get(&f.gw, A, comp).await.unwrap(), data);
+    }
+
+    turns.0.store(true, SeqCst);
+    let again = put(&f.gw, A, &data).await;
+    assert_eq!(
+        refs(&f.gw, again)[0].chunk_id,
+        named.chunk_id,
+        "it is there"
+    );
+    assert_eq!(get(&f.gw, A, again).await.unwrap(), data);
+}
+
+/// ADR-044 C4: what would not get shorter is stored as it is, and so is nothing at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_does_not_compress_is_stored_as_it_is() {
+    let (f, _) = compressing();
+    for data in [noise(256 * 1024), vec![7; 4096], Vec::new()] {
+        let comp = put(&f.gw, A, &data).await;
+        for named in refs(&f.gw, comp) {
+            assert_eq!(packed_len(&named.wrapped_secret), None);
+        }
+        assert_eq!(get(&f.gw, A, comp).await.unwrap(), data);
+    }
+}
+
+/// ADR-044 C2: an object with the very bytes that are stored for another one is not that one,
+/// neither in the store nor in the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_like_a_compressed_chunk_is_not_taken_for_it() {
+    let (f, turns) = compressing();
+    let data = body(1);
+    let stored = kiseki_crypto::compress::pack(&data)
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let gw = f.gw.with_decrypt_cache_ttl(Duration::from_secs(5));
+    let packed = put(&gw, A, &data).await;
+    turns.0.store(false, SeqCst);
+    let alike = put(&gw, A, &stored).await;
+    for _ in 0..2 {
+        assert_eq!(get(&gw, A, packed).await.unwrap(), data);
+        assert_eq!(get(&gw, A, alike).await.unwrap(), stored);
+    }
+    let [packed, alike] = [packed, alike].map(|comp| refs(&gw, comp).remove(0));
+    assert_ne!(packed.chunk_id, alike.chunk_id);
+    let kek = TenantKek::new(kek_of(A), KeyEpoch(1));
+    let [packed, alike] = [packed, alike].map(|r| {
+        unwrap_object_secret(&Aead::new(), &kek, &r.chunk_id.0, &r.wrapped_secret).unwrap()
+    });
+    assert_ne!(packed.as_bytes(), alike.as_bytes());
+}
+
+/// The parts of an upload are compressed as well, each by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parts_of_an_upload_are_compressed() {
+    let (f, _) = compressing();
+    let who = Requester::unidentified(A);
+    let upload = f.gw.start_multipart(&who, ns(A), "parts").await.unwrap();
+    let parts = [body(1), noise(100_000), body(3)];
+    let mut listed = Vec::new();
+    for (n, part) in (1..).zip(&parts) {
+        listed.push(f.gw.upload_part(&upload, n, part).await.unwrap());
+    }
+    let comp =
+        f.gw.complete_multipart(&upload, Some("parts"))
+            .await
+            .unwrap();
+    let packed = refs(&f.gw, comp);
+    let packed: Vec<_> = packed
+        .iter()
+        .map(|r| packed_len(&r.wrapped_secret).is_some())
+        .collect();
+    assert_eq!(packed, [true, false, true]);
+    assert_eq!(get(&f.gw, A, comp).await.unwrap(), parts.concat());
+    let at = parts[0].len() - 10;
+    assert_eq!(
+        range(&f.gw, comp, at as u64, 100_020).await,
+        parts.concat()[at..][..100_020]
+    );
+}
+
+/// After a rotation the stored bytes are sealed again as they are (ADR-003 Rev 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compressed_chunk_is_sealed_again_under_the_new_key() {
+    let (f, _) = compressing();
+    let data = body(1);
+    let comp = put(&f.gw, A, &data).await;
+    let named = refs(&f.gw, comp).remove(0);
+    let old = f.chunks.read_chunk(&named.chunk_id, None).await.unwrap();
+    f.gw.install_master_keys(
+        MasterKeyRing::single(SystemMasterKey::new(MASTER, KeyEpoch(1)))
+            .with(SystemMasterKey::new(MASTER_2, KeyEpoch(2))),
+    );
+    let new = f.gw.seal_again(A, &named, &old, 2).await.unwrap();
+    assert_eq!(new.ciphertext.len(), old.ciphertext.len());
+    assert!(f.chunks.delete_chunk_force(&named.chunk_id).await.unwrap());
+    f.chunks.write_chunk(new, "default").await.unwrap();
+    assert_eq!(get(&f.gw, A, comp).await.unwrap(), data);
+}
+
+/// ADR-044 C9: where ids are the same for all tenants, one tenant's choice would split them.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_compressed_with_cross_tenant_dedup() {
+    let (f, _) = compressing();
+    let gw = f.gw.with_dedup_policy(DedupPolicy::CrossTenant);
+    let comp = put(&gw, A, &body(1)).await;
+    assert_eq!(packed_len(&refs(&gw, comp)[0].wrapped_secret), None);
 }

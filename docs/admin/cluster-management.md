@@ -550,6 +550,9 @@ afterwards: an older node cannot follow the log of a shard that has one.
 
 And for the retirement of system keys (`kiseki-admin keys retire`): upgrade all nodes and keyservers before the first one.
 
+And for compression (`kiseki-admin compression on`): upgrade all nodes before the first tenant turns it on, and do not go back afterwards. An older
+node cannot follow the control plane beyond it, and cannot read what is stored compressed.
+
 1. Do not drain the node: a drain is for good. Clients are not steered
    away first, so expect their requests to that node to fail over while
    it is down.

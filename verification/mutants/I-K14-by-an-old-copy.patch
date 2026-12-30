@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/compression.rs
++++ b/crates/kiseki-server/src/cluster_control/compression.rs
+@@ -19,7 +19,7 @@
+ /// plane. Not if that copy may be older than a minute: the tenant's admin may have turned it off
+ /// since (ADR-044 C6).
+ pub(crate) async fn compresses(copy: &Current, namespace: NamespaceId, tenant: OrgId) -> bool {
+-    copy.is_recent() && copy.store().state().compresses(namespace, tenant).await
++    copy.store().state().compresses(namespace, tenant).await
+ }
+ 
+ /// [`Compression`] over this node's control-plane Raft.

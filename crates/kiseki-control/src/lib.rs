@@ -14,6 +14,7 @@
 pub mod access_keys;
 pub mod advisory_policy;
 pub mod cache_policy;
+pub mod compression;
 pub mod control_audit;
 pub mod error;
 pub mod federation;

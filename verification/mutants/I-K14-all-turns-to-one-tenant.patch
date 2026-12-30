@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/packed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/packed.rs
+@@ -25,7 +25,7 @@
+ /// How many of those run at once: each takes a core, and up to three times the room of a piece.
+ static AT_ONCE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(at_once())));
+ /// And of one tenant: half of them, so that the others get their turn.
+-static OF_A_TENANT: LazyLock<Places<OrgId>> = LazyLock::new(|| Places::new(share()));
++static OF_A_TENANT: LazyLock<Places<OrgId>> = LazyLock::new(|| Places::new(at_once()));
+ 
+ fn share() -> usize {
+     at_once().div_ceil(2)

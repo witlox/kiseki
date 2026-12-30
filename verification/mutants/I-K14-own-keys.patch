@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2233,7 +2233,7 @@
+         // ADR-044 C2: a compressed chunk has an id that no other content gets.
+         let own = |key: &zeroize::Zeroizing<[u8; 32]>| {
+             if is_packed {
+-                packed_key(key).map_err(fault)
++                Ok(key.clone())
+             } else {
+                 Ok(key.clone())
+             }

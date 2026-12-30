@@ -79,12 +79,17 @@ impl FabricPeer for NodePeer {
     }
     async fn get_fragment(
         &self,
-        _id: ChunkId,
-        _index: u32,
-        _set: Option<FragmentSet>,
+        id: ChunkId,
+        index: u32,
+        set: Option<FragmentSet>,
     ) -> Result<Envelope, FabricPeerError> {
         self.reach()?;
-        Err(FabricPeerError::NotFound)
+        let there = if index == WHOLE_COPY {
+            self.local.read_chunk(&id, None).await
+        } else {
+            self.local.read_fragment(&id, index, set).await
+        };
+        there.map_err(|_| FabricPeerError::NotFound)
     }
     async fn delete_fragment(
         &self,

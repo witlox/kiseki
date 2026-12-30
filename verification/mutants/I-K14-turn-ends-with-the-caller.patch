@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/packed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/packed.rs
+@@ -71,9 +71,9 @@
+         let own = Zeroizing::new(bytes.to_vec());
+         // The turn is over when the work is, also if nobody waits for it any more.
+         let done = tokio::task::spawn_blocking(move || {
+-            let _turn = turn;
+             what(&own)
+         });
++        let _turn = turn;
+         done.await
+             .map_err(|e| GatewayError::Upstream(e.to_string()))?
+     } else {

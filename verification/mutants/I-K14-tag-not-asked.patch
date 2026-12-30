@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1479,7 +1479,7 @@
+             return false;
+         }
+         let own = inner.namespaces.get(&namespace.0.to_string());
+-        let own = own.is_some_and(|n| n.fidelity.compliance_tags.contains(&Hipaa));
++        let own = own.is_some_and(|n| false && n.fidelity.compliance_tags.contains(&Hipaa));
+         compression_allowed(own || inner.has_hipaa(tenant))
+     }
+ 

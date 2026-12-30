@@ -360,6 +360,13 @@ pub enum ControlCommand {
         /// When the leader took it, by its clock.
         at_ms: u64,
     },
+    /// `I-K14`: a tenant's admin says whether what is written from then on is compressed.
+    SetCompression {
+        /// The tenant.
+        tenant_id: OrgId,
+        /// Whether it is.
+        on: bool,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -604,6 +611,10 @@ impl std::fmt::Display for ControlCommand {
                     node.0
                 )
             }
+            Self::SetCompression {
+                tenant_id: OrgId(org),
+                on,
+            } => write!(f, "SetCompression(org={org}, on={on})"),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

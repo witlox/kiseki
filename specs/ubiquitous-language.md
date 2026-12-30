@@ -104,7 +104,7 @@ not part of the domain language.
 
 | Term | Definition | Context | Notes |
 |---|---|---|---|
-| **Chunk compression** | Optional compress-then-encrypt with fixed-size padding at the chunk level. Default off (safest). Tenant opt-in. Compliance tags may prohibit enabling. | Chunk Storage | CRIME/BREACH side-channel risk mitigated by padding. Residual risk accepted by tenant on opt-in. |
+| **Chunk compression** | Optional compress-then-encrypt with fixed-size padding at the chunk level. Default off (safest). Tenant opt-in. Compliance tags may prohibit enabling. | Chunk Storage | CRIME/BREACH side-channel made slower by padding, not stopped. Residual risk accepted by tenant on opt-in. |
 
 ## Block I/O (ADR-029)
 

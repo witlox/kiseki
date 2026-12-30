@@ -1,10 +1,11 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1850,7 +1850,6 @@
+@@ -1895,7 +1895,6 @@
              inner.rights.clone_from(&snap.rights);
              inner.forced_removals = snap.forced_removals;
              inner.operation_records = snap.operation_records;
 -            inner.advisory.store(Arc::new(snap.advisory));
              inner.key_counts = snap.key_counts;
+             inner.compressing = snap.compressing;
              inner.cluster_profile = snap.cluster_profile;
-             if let Some(fence) = self.reclaim_fence.as_ref() {

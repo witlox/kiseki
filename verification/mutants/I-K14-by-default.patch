@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/packed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/packed.rs
+@@ -65,7 +65,7 @@
+             .lock_or_die("mem_gateway.control_read")
+             .clone();
+         match control {
+-            Some(control) => control.compresses(namespace, tenant).await,
++            Some(control) => { let _ = control.compresses(namespace, tenant).await; true }
+             None => false,
+         }
+     }

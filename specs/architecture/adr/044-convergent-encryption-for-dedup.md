@@ -11,6 +11,8 @@ FIPS compliance claim. Both profiles satisfy `theorem.md` Ax-C.
 
 ## Revision history
 
+- **rev 4** (2026-12-30): **compressed chunks** (`I-K14`), see the section of
+  that name.
 - **rev 3** (2026-12-15): **tenant-scoped dedup material hangs off a tenant
   root, not the system master key.**
   - **Why:** the wiring below derives the tenant-isolated dedup key from
@@ -191,7 +193,74 @@ plaintexts.
   concurrently — so the GA cutover should be fleet-wide-atomic or gated. Neither
   applies now; do **not** add backward-compat machinery for them pre-GA.
 
+## Compressed chunks (2026-12-30)
+
+`I-K14`: a tenant can have its data compressed before it is encrypted. It is off
+until the tenant's admin turns it on, and never applies where HIPAA does.
+
+- **C1. Compression is above the chunk.** A piece of an object (up to 64 MiB) is
+  compressed (deflate) and filled up with zeros to a multiple of 4096 bytes.
+  These bytes are what is stored as a chunk: the id, the secret and the nonce
+  come from them, not from the piece. So "one key, one nonce, one content" holds
+  as before. If the id came from the piece, two forms of it, or the outputs of
+  two versions of the compressor, would be sealed under one key and one nonce,
+  which breaks GCM, and fragments of both could meet under one id. A part of a
+  multipart upload is one chunk, however long it is. One that is longer than
+  64 MiB is stored as it is: to read one byte of it would unpack all of it. (One
+  of 4 GiB or more is refused, compressed or not: the row has 32 bits for its
+  length.) So
+  whoever wants uploads compressed sends parts of at most 64 MiB.
+- **C2. Ids of their own.** The two keys that a tenant's chunk ids and secrets are
+  made with get a second pair for compressed chunks, derived under a label of
+  their own. An object whose content is the compressed form of another one never
+  has its id, and so nobody reads one for the other, also not from the cache.
+- **C3. The reference says it.** How long the stored chunk is stands behind the
+  wrapped secret, 4 bytes more, and the wrap's associated data has it, under a
+  label of its own. What has these bytes is compressed. The log, the stores and
+  the fabric carry the wrapped secret without looking, so none of their formats
+  changes. Nobody below the tenant can make a chunk pass for compressed, or the
+  other way round. A node of an older version refuses such a reference and does
+  not misread it. It cannot follow the control plane's log beyond the setting of
+  C6 either: all nodes are upgraded before the first `compression on`, and do not
+  go back afterwards.
+- **C4. Only if it is shorter.** A piece whose filled-up form is not shorter than
+  itself is stored as it is. So what takes at most 4096 bytes never is compressed.
+- **C5. Reading.** The row says how long the piece is. What does not unpack to
+  exactly that length is an error. No more memory than that is taken, whatever
+  the stored bytes say, and never more than 64 MiB. On each node at most half as
+  many pieces as it has cores (2 to 16) are packed or unpacked at a time, those
+  of up to 64 KiB aside, and half of these turns at most are one tenant's. Who
+  gets none within 30 s is told to try again. Packing stops as soon as the result cannot be shorter
+  than the piece.
+- **C6. Who decides, and when.** The tenant's admin turns it on or off for the
+  whole tenant: `kiseki-admin compression on|off|show`. The setting is in the
+  control plane's log and on the audit record as a policy change. It is refused
+  for a tenant with a HIPAA tag. Each write asks again, with the tags of the
+  tenant and of the namespace, so a tagged namespace of a tenant that compresses
+  stores its data as it is. The proven `compression_allowed` decides both. A node
+  that does not know the namespace yet does not compress, nor does one whose copy
+  of the control plane may be older than 60 s. So for up to a minute after it was
+  turned off, a node that is cut off can go on compressing.
+- **C7. What is there stays as it is.** Turning it on or off changes later writes
+  only. Both forms are read whatever the setting is.
+- **C8. What it shows.** The stored length of a chunk is a multiple of 4096, and
+  depends on the content. Somebody who can put text of their own next to a secret
+  in *one object* and sees the lengths of chunks can learn about the secret
+  (CRIME). The filling makes that slower and does not stop it. Whoever reads a
+  node's store of objects sees the length of each piece next to it, as for every
+  tenant, and so how well each piece compressed. This is what the
+  tenant accepts by turning it on (`A-T-3`, theorem D12 (a), G61).
+- **C9. Not with cross-tenant dedup.** There an id is the hash of the content for
+  everybody, and one tenant's choice would split it. Such a gateway compresses
+  nothing.
+- **Not compressed:** names and attributes, and the segments of the audit log,
+  which are compressed already (ADR-009).
+
 ## Alternatives considered
+
+- **A flag in the envelope or in the chunk's record:** changes the formats of the
+  fabric and of three stores, and whoever keeps the chunk could change it.
+- **Compress below the encryption's caller, id from the piece:** see C1.
 
 - **Random nonce + write-once dedup** (skip the store if `chunk_id` exists):
   still races on concurrent first-writes (two writers both see "absent" and

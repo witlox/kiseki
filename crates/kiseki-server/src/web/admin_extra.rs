@@ -2246,7 +2246,6 @@ async fn api_create_org(
             iops: 0,
             metadata_ops_per_sec: 0,
         },
-        compression_enabled: false,
     };
     let action = tenancy_creation(
         "CreateOrganization",
@@ -4889,7 +4888,6 @@ mod tests {
                 name: "o".into(),
                 compliance_tags: vec![],
                 dedup_policy: kiseki_common::tenancy::DedupPolicy::TenantIsolated,
-                compression_enabled: false,
                 quota,
             })
             .unwrap();

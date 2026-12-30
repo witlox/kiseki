@@ -9,7 +9,8 @@ independent of that tenant's plaintext, **modulo a declared
 declassification** (D12). That declassification is:
 
 - **(a)** the length of every plaintext, of chunks and of delta
-  payloads, except where I-K14 padding applies;
+  payloads, and for a tenant that has its data compressed (I-K14) also
+  how long the compressed form is, to a multiple of 4096 bytes;
 - **(b)** for tenants that opt in to cross-tenant dedup only, each
   chunk's ID, which lets anyone holding a candidate plaintext confirm
   that it is stored;

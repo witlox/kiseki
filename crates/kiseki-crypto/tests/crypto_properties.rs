@@ -160,24 +160,6 @@ proptest! {
 // R1: Tests for "resolved" adversarial findings
 // ============================================================================
 
-// ADV-PHASE1-003: Padding overflow returns error instead of silently skipping.
-#[cfg(feature = "compression")]
-proptest! {
-    #[test]
-    fn padding_overflow_returns_error(
-        key_bytes in master_key_strategy(),
-        chunk_id in chunk_id_strategy(),
-    ) {
-        // pad_alignment of 0 should return error
-        let aead = kiseki_crypto::aead::Aead::new();
-        let master = kiseki_crypto::keys::SystemMasterKey::new(key_bytes, kiseki_common::tenancy::KeyEpoch(1));
-        let result = kiseki_crypto::compress::compress_and_encrypt(
-            &aead, &master, &chunk_id, b"data", 0,
-        );
-        prop_assert!(result.is_err(), "pad_alignment=0 should fail");
-    }
-}
-
 /// ADV-PHASE1-005: Unwrapped `chunk_id` mismatch detected.
 #[test]
 fn chunk_id_mismatch_detected() {

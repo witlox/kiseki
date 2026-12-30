@@ -348,6 +348,15 @@ pub(crate) fn describe(
             ];
             (AuditEventType::PolicyChange, Some(*tenant), text)
         }
+        ControlAuditAction::ChangeCompression { tenant, on } => {
+            let what = if *on {
+                "SetCompression, on: "
+            } else {
+                "SetCompression, off: "
+            };
+            let text = audit_text![what, outcome];
+            (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
         ControlAuditAction::ChangeAdvisoryPolicy { tenant, change } => {
             let whose = if tenant.is_some() {
                 "the tenant"
@@ -1175,6 +1184,24 @@ mod tests {
                 Some(t),
                 "SetLongestReadPin of namespace \
                  00000000-0000-0000-0000-000000000008, the default: applied",
+            ),
+            (
+                ControlAuditAction::ChangeCompression {
+                    tenant: t,
+                    on: true,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetCompression, on: applied",
+            ),
+            (
+                ControlAuditAction::ChangeCompression {
+                    tenant: t,
+                    on: false,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetCompression, off: applied",
             ),
             (
                 ControlAuditAction::ChangeAdvisoryPolicy {

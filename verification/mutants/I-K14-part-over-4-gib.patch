@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1498,7 +1498,7 @@
+             ));
+         }
+         // The row of the object keeps the length of each part in 32 bits.
+-        if u32::try_from(data.len()).is_err() {
++        if false && u32::try_from(data.len()).is_err() {
+             return Err(GatewayError::InvalidArgument(
+                 "a part takes less than 4 GiB".into(),
+             ));
