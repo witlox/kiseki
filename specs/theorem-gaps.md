@@ -481,3 +481,9 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G59 | `I-FUSE-3`, `I-FUSE-7` | `I-FUSE-3` let the session thread wait for the task that has the answer. libfuse has ten threads at most, so ten requests that wait for a server would keep a mount from answering an eleventh, also one that needs no server. That is what the bridge is there to prevent, and `I-FUSE-7`'s 1024 requests at a time could never be reached. `I-FUSE-7` refused the one after with `EAGAIN`. For a file that means that it is non-blocking, and some programs then take what they have for the whole of it | **Resolved 2026-12-29 (analyst default; the owner may reverse).** The task answers, and no thread waits. The limit on the time, the refusal to give a reply token to a task in another way, and the answer to one that is given up (`I-FUSE-4`) stay as they were. The one beyond the limit is refused with `EIO`. Both are progress invariants; no clause and no proof changes |
+
+### G60 — when a small object's bytes leave (2026-12-30)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G60 | `I-SF6` | The row let the bytes of a small object go with the delta that brought them. The delta leaves the log when all have applied it (`I-L4`), and the object lives on, so a system that did what the row says would lose it (`I-C2`). The code did not do it: it deleted a delta's own payloads only, and small objects' bytes never. So each deleted small object stayed on every member of its shard for good, and an epoch of the system key could never be retired (ADR-003 Rev 3) | **Resolved 2026-12-30 (architect default; the owner may reverse).** The bytes leave when no row, read pin or entry not applied yet needs them, and there is no hold. ADR-030's amendment says how a node finds out. A refinement of `I-C2`; no clause and no proof changes |
