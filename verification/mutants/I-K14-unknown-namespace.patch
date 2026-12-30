@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1474,7 +1474,6 @@
+         use kiseki_composition::namespace::ComplianceTag::Hipaa;
+         let inner = self.inner.read().await;
+         if !inner.compressing.contains(&tenant.0)
+-            || inner.namespace_tenant(namespace) != Some(tenant)
+         {
+             return false;
+         }

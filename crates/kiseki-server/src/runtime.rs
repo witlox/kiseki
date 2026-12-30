@@ -840,19 +840,20 @@ impl crate::cluster_control::NamespaceRegistrar for GatewayNamespaceRegistrar {
 }
 
 /// I-CS2: the gateway's view of the control plane's confirmed read.
-struct ControlReadIndexAdapter(Arc<crate::cluster_control::OpenRaftControlStore>);
+struct ControlReadIndexAdapter(Arc<crate::cluster_control::current::Current>);
 
 #[async_trait::async_trait]
 impl kiseki_gateway::mem_gateway::ControlReadIndex for ControlReadIndexAdapter {
     async fn read_index(&self) -> Result<u64, String> {
         self.0
+            .store()
             .confirmed_read_index()
             .await
             .map_err(|e| e.to_string())
     }
 
     fn applied_index(&self) -> u64 {
-        self.0.applied_index()
+        self.0.store().applied_index()
     }
 
     async fn staleness_terms(
@@ -860,7 +861,16 @@ impl kiseki_gateway::mem_gateway::ControlReadIndex for ControlReadIndexAdapter {
         namespace: kiseki_common::ids::NamespaceId,
         tenant: kiseki_common::ids::OrgId,
     ) -> kiseki_gateway::mem_gateway::StalenessTerms {
-        self.0.state().staleness_terms(namespace, tenant).await
+        let state = self.0.store().state();
+        state.staleness_terms(namespace, tenant).await
+    }
+
+    async fn compresses(
+        &self,
+        namespace: kiseki_common::ids::NamespaceId,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> bool {
+        crate::cluster_control::compression::compresses(&self.0, namespace, tenant).await
     }
 }
 
@@ -3012,11 +3022,6 @@ pub async fn run_main(
         .own_use
         .set(kiseki_gateway::GatewayOps::write_memory(&*gw));
 
-    // I-CS2: object reads confirm the namespace registry and shard map
-    // against the control-plane leader within their staleness bound.
-    if let Some(ctrl) = cluster_control_store.as_ref() {
-        gw.set_control_read_index(Arc::new(ControlReadIndexAdapter(Arc::clone(ctrl))));
-    }
     // ADR-059 D2. A server that would fetch from elsewhere than it was told does not start.
     let idp_fetcher =
         crate::idp_fetch::Fetcher::from_config(&cfg.idp_fetch_hosts, cfg.idp_fetch_ca.as_deref())?;
@@ -3026,6 +3031,11 @@ pub async fn run_main(
     let control_copy = cluster_control_store.as_ref();
     let control_copy =
         control_copy.map(|store| crate::cluster_control::current::Current::watch(store.clone()));
+    // I-CS2: object reads confirm the namespace registry and shard map
+    // against the control-plane leader within their staleness bound.
+    if let Some(copy) = &control_copy {
+        gw.set_control_read_index(Arc::new(ControlReadIndexAdapter(Arc::clone(copy))));
+    }
     // I-WA12. A server of one node has nowhere to set anything: the defaults hold.
     match &control_copy {
         Some(copy) => {
@@ -4297,6 +4307,11 @@ pub async fn run_main(
             store: Arc::clone(store),
         };
         control_grpc = control_grpc.with_pin_limits(Arc::new(pins));
+        let compression = crate::cluster_control::compression::CompressionAdmin {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+        };
+        control_grpc = control_grpc.with_compression(Arc::new(compression));
         let advisory = crate::cluster_control::advisory_policy::AdvisoryAdmin {
             registry: Arc::clone(registry),
             store: Arc::clone(store),

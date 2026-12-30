@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -416,7 +416,7 @@
+             operation_records: self.operation_records.clone(),
+             advisory: Policies::clone(&self.advisory.load()),
+             key_counts: self.key_counts.clone(),
+-            compressing: self.compressing.clone(),
++            compressing: std::collections::BTreeSet::new(),
+         }
+     }
+ 

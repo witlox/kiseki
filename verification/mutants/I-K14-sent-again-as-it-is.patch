@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3367,7 +3367,7 @@
+             .zip(landed)
+             .filter(|(_, l)| l.in_chunk_store)
+         {
+-            let packed = if landed.is_packed {
++            let packed = if landed.is_packed && false {
+                 packed::packed(keys.tenant, piece).await?
+             } else {
+                 None

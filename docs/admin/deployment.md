@@ -214,8 +214,8 @@ cargo build --release --features kiseki-transport/cxi
 cargo build --release --features kiseki-transport/verbs
 ```
 
-A `kiseki-chunk/compression` feature does not exist; tenant opt-in
-compression is not built.
+Compression needs no feature: a tenant's admin turns it on with
+[`kiseki-admin compression`](../api/cli.md#compression).
 
 ### Disk layout
 

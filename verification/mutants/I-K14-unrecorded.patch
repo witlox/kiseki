@@ -1,0 +1,14 @@
+--- a/crates/kiseki-control/src/grpc/compression.rs
++++ b/crates/kiseki-control/src/grpc/compression.rs
+@@ -38,10 +38,7 @@
+         let recorder = Arc::clone(self.require_audit("SetCompression")?);
+         let kept = self.ready_compression().await?;
+         let action = ControlAuditAction::ChangeCompression { tenant, on };
+-        audited(recorder, actor, action, move || async move {
+-            kept.turn(tenant, on).await
+-        })
+-        .await?;
++        let _ = (recorder, actor, action); kept.turn(tenant, on).await?;
+         Ok(Response::new(pb::SetCompressionResponse {}))
+     }
+ }

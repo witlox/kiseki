@@ -1,198 +1,184 @@
-//! Compress-then-encrypt with fixed-size padding (I-K14).
-//!
-//! Default OFF (safest). Tenant opt-in. Compliance tags may prohibit.
-//! CRIME/BREACH side-channel risk mitigated by padding to a fixed
-//! alignment boundary.
+//! What a tenant that has its data compressed stores in the place of a piece of an object
+//! (I-K14, ADR-044 "Compressed chunks"): the piece deflated, and filled up with zeros so that
+//! its length shows less of what is in it. It is off by default; who may turn it on is
+//! `kiseki_control::tenant_policy_kernel::compression_allowed`'s to say.
 
 use std::io::{Read as _, Write as _};
 
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
-use kiseki_common::ids::ChunkId;
+use zeroize::Zeroizing;
 
-use crate::aead::Aead;
-use crate::envelope::{seal_envelope, Envelope};
 use crate::error::CryptoError;
-use crate::keys::SystemMasterKey;
 
-/// Compress plaintext, pad to `pad_alignment`, then encrypt.
+/// A compressed chunk is a multiple of this long.
+pub const FILLED_TO: usize = 4096;
+
+/// What is stored in the place of `piece`. `None`: that would not be shorter, so the piece is
+/// stored as it is.
 ///
-/// Padding ensures the ciphertext length is a multiple of
-/// `pad_alignment`, which prevents CRIME/BREACH-style compression
-/// ratio attacks from leaking information about the plaintext.
-pub fn compress_and_encrypt(
-    aead_ctx: &Aead,
-    master: &SystemMasterKey,
-    chunk_id: &ChunkId,
-    plaintext: &[u8],
-    pad_alignment: usize,
-) -> Result<Envelope, CryptoError> {
-    if pad_alignment == 0 {
-        return Err(CryptoError::CompressionFailed(
-            "pad alignment must be > 0".into(),
-        ));
+/// # Errors
+/// The compressor failed.
+pub fn pack(piece: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, CryptoError> {
+    if piece.len() <= FILLED_TO {
+        return Ok(None);
     }
-
-    // Compress.
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-    encoder
-        .write_all(plaintext)
-        .map_err(|e| CryptoError::CompressionFailed(e.to_string()))?;
-    let mut compressed = encoder
-        .finish()
-        .map_err(|e| CryptoError::CompressionFailed(e.to_string()))?;
-
-    // Pad to alignment boundary. Overflow means the compressed data is
-    // too large to pad — reject rather than silently skipping padding,
-    // which would defeat the side-channel protection (ADV-PHASE1-003).
-    let padded_len = compressed
-        .len()
-        .checked_next_multiple_of(pad_alignment)
-        .ok_or_else(|| {
-            CryptoError::CompressionFailed("compressed size too large for padding alignment".into())
-        })?;
-    compressed.resize(padded_len, 0);
-
-    // Encrypt the padded compressed data.
-    seal_envelope(aead_ctx, master, chunk_id, &compressed)
+    // The longest that is still shorter than the piece, filled up.
+    let most = (piece.len() - 1) / FILLED_TO * FILLED_TO;
+    let mut encoder = DeflateEncoder::new(UpTo::new(most), Compression::fast());
+    let done = encoder.write_all(piece).and_then(|()| encoder.try_finish());
+    let out = encoder.get_mut();
+    if out.is_full {
+        return Ok(None);
+    }
+    done.map_err(|e| CryptoError::CompressionFailed(e.to_string()))?;
+    let mut packed = std::mem::take(&mut out.bytes);
+    let filled = packed.len().next_multiple_of(FILLED_TO);
+    // There may be no room for the zeros: a new buffer, and the old one is overwritten.
+    if filled > packed.capacity() {
+        let mut larger = Zeroizing::new(Vec::with_capacity(filled));
+        larger.extend_from_slice(&packed);
+        packed = larger;
+    }
+    packed.resize(filled, 0);
+    Ok(Some(packed))
 }
 
-/// Decrypt, decompress, and enforce a plaintext size bound.
+/// The piece of `len` bytes that [`pack`] made `packed` of. No more memory than that is taken,
+/// whatever `packed` says.
 ///
-/// `max_plaintext_size` prevents decompression bombs from causing OOM.
-/// Pass the expected maximum chunk size (e.g., the chunk size ceiling
-/// from the configuration).
-pub fn decrypt_and_decompress(
-    aead_ctx: &Aead,
-    master: &SystemMasterKey,
-    envelope: &Envelope,
-    max_plaintext_size: usize,
-) -> Result<Vec<u8>, CryptoError> {
-    let compressed_padded = crate::envelope::open_envelope(aead_ctx, master, envelope)?;
-
-    // Decompress with a size bound to prevent decompression bombs.
-    let limit = u64::try_from(max_plaintext_size)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    let mut decoder = DeflateDecoder::new(&compressed_padded[..]).take(limit);
-    let mut plaintext = Vec::new();
-    decoder
-        .read_to_end(&mut plaintext)
-        .map_err(|e| CryptoError::CompressionFailed(e.to_string()))?;
-
-    if plaintext.len() > max_plaintext_size {
+/// # Errors
+/// It is not one, or not of this length.
+pub fn unpack(packed: &[u8], len: usize) -> Result<Vec<u8>, CryptoError> {
+    let failed = |e: std::io::Error| CryptoError::CompressionFailed(e.to_string());
+    let mut decoder = DeflateDecoder::new(packed);
+    let mut piece = vec![0; len];
+    decoder.read_exact(&mut piece).map_err(failed)?;
+    let more = decoder.read(&mut [0]).map_err(failed)?;
+    if more > 0 {
         return Err(CryptoError::CompressionFailed(format!(
-            "decompressed size {} exceeds limit {}",
-            plaintext.len(),
-            max_plaintext_size
+            "more than the {len} bytes that the row says"
         )));
     }
+    Ok(piece)
+}
 
-    Ok(plaintext)
+/// Takes the compressor's output up to a length; beyond it the compressor stops, for the rest
+/// would be in vain. The output is of the tenant's data: overwritten when it grows out of a
+/// buffer or is dropped (I-O3).
+struct UpTo {
+    bytes: Zeroizing<Vec<u8>>,
+    most: usize,
+    is_full: bool,
+}
+
+impl UpTo {
+    fn new(most: usize) -> Self {
+        Self {
+            bytes: Zeroizing::default(),
+            most,
+            is_full: false,
+        }
+    }
+}
+
+impl std::io::Write for UpTo {
+    fn write(&mut self, more: &[u8]) -> std::io::Result<usize> {
+        let needs = self.bytes.len() + more.len();
+        if needs > self.most {
+            self.is_full = true;
+            return Err(std::io::Error::other("not shorter than the piece"));
+        }
+        if needs > self.bytes.capacity() {
+            let room = needs.max(2 * self.bytes.capacity()).min(self.most);
+            let mut larger = Zeroizing::new(Vec::with_capacity(room));
+            larger.extend_from_slice(&self.bytes);
+            self.bytes = larger;
+        }
+        self.bytes.extend_from_slice(more);
+        Ok(more.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiseki_common::tenancy::KeyEpoch;
 
-    #[test]
-    fn compress_encrypt_decrypt_decompress_roundtrip() {
-        let aead = Aead::new();
-        let master = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
-        let chunk_id = ChunkId([0xcc; 32]);
-        let plaintext = b"hello world, this is some compressible data data data data";
+    fn text(len: usize) -> Vec<u8> {
+        let line = b"the same line of a log file, again and again\n";
+        line.iter().copied().cycle().take(len).collect()
+    }
 
-        let envelope = compress_and_encrypt(&aead, &master, &chunk_id, plaintext, 256);
-        assert!(envelope.is_ok());
-        let envelope = envelope.unwrap_or_else(|_| unreachable!());
-
-        // Ciphertext length should be a multiple of 256.
-        assert_eq!(envelope.ciphertext.len() % 256, 0);
-
-        let decrypted = decrypt_and_decompress(&aead, &master, &envelope, 1024 * 1024);
-        assert!(decrypted.is_ok());
-        assert_eq!(
-            decrypted.unwrap_or_else(|_| unreachable!()).as_slice(),
-            plaintext
-        );
+    fn noise(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0; len];
+        aws_lc_rs::rand::fill(&mut bytes).unwrap();
+        bytes
     }
 
     #[test]
-    fn zero_pad_alignment_rejected() {
-        let aead = Aead::new();
-        let master = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
-        let chunk_id = ChunkId([0xcc; 32]);
-        let result = compress_and_encrypt(&aead, &master, &chunk_id, b"data", 0);
-        assert!(result.is_err());
+    fn a_piece_comes_back_as_it_was() {
+        for len in [4097, 8192, 8193, 100_000, 3 << 20] {
+            let piece = text(len);
+            let packed = pack(&piece).unwrap().expect("it gets shorter");
+            assert!(packed.len() < piece.len());
+            assert_eq!(packed.len() % FILLED_TO, 0);
+            assert_eq!(unpack(&packed, len).unwrap(), piece);
+        }
     }
 
-    // ---------------------------------------------------------------
-    // Scenario: Tenant opts in to compression
-    // New chunks are compressed before encryption, padded to 4KB.
-    // ---------------------------------------------------------------
+    /// Only a form that takes less room is stored.
     #[test]
-    fn tenant_opt_in_compression_4kb_padding() {
-        let aead = Aead::new();
-        let master = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
-        let chunk_id = ChunkId([0xDD; 32]);
-        let plaintext = b"compressible data that repeats: data data data data data data";
-
-        // Compress with 4KB alignment (as specified for tenant opt-in).
-        let envelope = compress_and_encrypt(&aead, &master, &chunk_id, plaintext, 4096).unwrap();
-
-        // Ciphertext length is a multiple of 4096 (padded).
-        assert_eq!(
-            envelope.ciphertext.len() % 4096,
-            0,
-            "ciphertext must be padded to 4KB alignment"
-        );
-
-        // Round-trip: decrypt and decompress recovers original plaintext.
-        let recovered = decrypt_and_decompress(&aead, &master, &envelope, 1024 * 1024).unwrap();
-        assert_eq!(
-            recovered.as_slice(),
-            plaintext,
-            "round-trip must recover plaintext"
-        );
+    fn what_does_not_get_shorter_is_left_alone() {
+        assert!(pack(&[]).unwrap().is_none());
+        assert!(pack(&text(FILLED_TO)).unwrap().is_none());
+        assert!(pack(&noise(100_000)).unwrap().is_none());
+        // Two steps before, two steps after.
+        let mut half = noise(5000);
+        half.extend(text(3000));
+        assert!(pack(&half).unwrap().is_none());
     }
 
-    // ---------------------------------------------------------------
-    // Scenario: Compressed chunk round-trip (10MB)
-    // ---------------------------------------------------------------
+    /// It stops where it is known to be in vain, and never takes more room than the piece.
     #[test]
-    fn compressed_chunk_roundtrip_large() {
-        let aead = Aead::new();
-        let master = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
-        let chunk_id = ChunkId([0xEE; 32]);
+    fn what_does_not_get_shorter_is_given_up_early() {
+        let mut out = UpTo::new(8192);
+        out.write_all(&[1; 8000]).unwrap();
+        assert!(!out.is_full && out.bytes.capacity() <= 8192);
+        out.write_all(&[1; 193]).unwrap_err();
+        assert!(out.is_full && out.bytes.len() == 8000);
+    }
 
-        // 100KB of compressible data (simulating a scaled-down version).
-        let plaintext = vec![0x42u8; 100_000];
-
-        let envelope = compress_and_encrypt(&aead, &master, &chunk_id, &plaintext, 4096).unwrap();
-
-        // Ciphertext should be padded and NOT equal to plaintext.
-        assert_ne!(envelope.ciphertext, plaintext);
-        assert_eq!(envelope.ciphertext.len() % 4096, 0);
-
-        // Decrypt and decompress recovers original.
-        let recovered = decrypt_and_decompress(&aead, &master, &envelope, 200_000).unwrap();
-        assert_eq!(recovered, plaintext);
+    /// Two pieces that differ in what is in them, and little in how well they compress, show
+    /// the same length.
+    #[test]
+    fn the_length_goes_in_steps() {
+        let (mut one, mut other) = (text(50_000), text(50_000));
+        one[100..140].copy_from_slice(&[b'x'; 40]);
+        other[100..140].copy_from_slice(&noise(40));
+        let len = |piece: &[u8]| pack(piece).unwrap().unwrap().len();
+        assert_eq!(len(&one), len(&other));
     }
 
     #[test]
-    fn decompress_size_limit_enforced() {
-        let aead = Aead::new();
-        let master = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
-        let chunk_id = ChunkId([0xcc; 32]);
-        // Create a large compressible payload.
-        let plaintext = vec![0u8; 10_000];
-        let envelope = compress_and_encrypt(&aead, &master, &chunk_id, &plaintext, 256)
-            .unwrap_or_else(|_| unreachable!());
+    fn a_piece_of_another_length_is_refused() {
+        let packed = pack(&text(100_000)).unwrap().unwrap();
+        for len in [0, 99_999, 100_001] {
+            assert!(unpack(&packed, len).is_err(), "{len}");
+        }
+        assert!(unpack(&text(8192), 100).is_err());
+        assert!(unpack(&packed[..packed.len() / 2 / FILLED_TO], 100_000).is_err());
+    }
 
-        // Decompress with a limit smaller than the plaintext.
-        let result = decrypt_and_decompress(&aead, &master, &envelope, 100);
-        assert!(result.is_err());
+    /// 64 MiB of zeros take 64 KiB; whoever expects 10 bytes of them gets an error, not 64 MiB.
+    #[test]
+    fn a_bomb_does_not_go_off() {
+        let packed = pack(&vec![0; 64 << 20]).unwrap().unwrap();
+        assert!(packed.len() < 1 << 20);
+        assert!(unpack(&packed, 10).is_err());
     }
 }

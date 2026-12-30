@@ -27,8 +27,8 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
   # --- Compression (I-K14) ---
 
   # @unit scenarios moved to crate-level unit tests:
-  # "Tenant opts in to compression" → kiseki-crypto/src/compress.rs::tenant_opt_in_compression_4kb_padding
-  # "Compressed chunk round-trip" → kiseki-crypto/src/compress.rs::compressed_chunk_roundtrip_large
+  # "Compressed chunk round-trip" → kiseki-crypto/src/compress.rs::a_piece_comes_back_as_it_was
+  # A tenant that turns it on: multi-node-raft.feature, "A tenant has its data compressed"
 
   # --- Audit GC safety valve (ADR-009 revised, I-A5) ---
 

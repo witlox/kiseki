@@ -40,7 +40,7 @@ def I_WA5 (S : SecExec) : Prop :=
 def I_A3 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .audit → ∀ t, ConfinedP t (Conf S t) a.2
 
-/-- **I-T1**: Tenants are fully isolated. No cross-tenant data access. No delegation tokens, no cross-tenant key sharing. **Declassified by design (`theorem.md` D12, §7 G3):** for tenants that opt in to global-hash cross-tenant dedup (I-K10), whether their plaintext equals another tenant's is observable (`A-K4`); plaintext lengths are observable except where I-K14 padding applies. "No cross-tenant data access" holds unqualified; "no cross-tenant information flow" holds only up to this declassification. Tenants on the default per-tenant (HMAC) dedup are not subject to the equality leak. -/
+/-- **I-T1**: Tenants are fully isolated. No cross-tenant data access. No delegation tokens, no cross-tenant key sharing. **Declassified by design (`theorem.md` D12, §7 G3):** for tenants that opt in to global-hash cross-tenant dedup (I-K10), whether their plaintext equals another tenant's is observable (`A-K4`); plaintext lengths are observable, and where I-K14 applies also how long the data is when compressed, to a multiple of 4096 bytes (G61). "No cross-tenant data access" holds unqualified; "no cross-tenant information flow" holds only up to this declassification. Tenants on the default per-tenant (HMAC) dedup are not subject to the equality leak. -/
 def I_T1 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, ∀ u, a.1 = .cache u → ∀ t, t ≠ u →
     ConfinedP t (Conf S t) a.2

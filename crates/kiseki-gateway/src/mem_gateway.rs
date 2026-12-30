@@ -67,6 +67,8 @@ struct ChunkLanded {
     /// In the chunk store, so that the shard keeps a row for it. An inline
     /// piece travels in the delta.
     in_chunk_store: bool,
+    /// Its compressed form is what is stored (ADR-044).
+    is_packed: bool,
     /// Where its row will say it is, and so where it is written and looked
     /// for (I-L5).
     place: Vec<u64>,
@@ -204,6 +206,7 @@ pub mod judge;
 mod leases;
 mod made;
 pub mod namespaces;
+mod packed;
 mod pins;
 mod replaced;
 pub mod rights;
@@ -251,6 +254,7 @@ pub type SlabBacklogRegistry = Arc<
 
 /// What a chunk write needs from the tenant's keys (GH #332).
 struct ChunkKeys {
+    tenant: kiseki_common::ids::OrgId,
     kek: kiseki_crypto::keys::TenantKek,
     /// When the tenant key entry these came from expires.
     not_after: std::time::Instant,
@@ -1494,16 +1498,29 @@ impl InMemoryGateway {
                 "a part's number is 1 to 10000".into(),
             ));
         }
+        // The row of the object keeps the length of each part in 32 bits.
+        if u32::try_from(data.len()).is_err() {
+            return Err(GatewayError::InvalidArgument(
+                "a part takes less than 4 GiB".into(),
+            ));
+        }
         let master_key = self.master_key()?;
         let keys = self.chunk_keys(upload.who.tenant()).await?;
-        let (chunk_id, secret, wrapped) = self.chunk_identity(&keys, data)?;
+        let compresses = self.compresses(upload.who.tenant(), upload.namespace_id);
+        let packed = if compresses.await {
+            packed::packed(upload.who.tenant(), data).await?
+        } else {
+            None
+        };
+        let stored = packed.as_ref().map_or(data, |p| p.as_slice());
+        let (chunk_id, secret, wrapped) = self.chunk_identity(&keys, stored, packed.is_some())?;
 
         let env = kiseki_crypto::object_key::seal_object(
             &self.aead,
             &master_key,
             &chunk_id,
             &secret,
-            data,
+            stored,
         )
         .map_err(|e| GatewayError::Upstream(e.to_string()))?;
 
@@ -1656,8 +1673,8 @@ impl InMemoryGateway {
                     name_error(&e)
                 })?;
             // Pull part-level metadata while we still hold the lock.
-            // `size` (the part's plaintext length — == ciphertext length,
-            // since the AEAD stores the tag separately) to record each
+            // The length that is stored (the part's, or that of its compressed form: the
+            // AEAD stores the tag separately) to record each
             // chunk's `original_len`. Without it the EC scrub/repair path
             // reads `cluster_chunk_state.original_len == 0`, and
             // `ec::decode` reconstructs the chunk EMPTY → it would write a
@@ -1665,7 +1682,10 @@ impl InMemoryGateway {
             let new_chunks_sized: Vec<(kiseki_common::ids::ChunkId, u64)> = comps
                 .multipart_parts(upload_id)
                 .into_iter()
-                .map(|p| (p.chunk_id, p.size))
+                .map(|p| {
+                    let packed = kiseki_crypto::object_key::packed_len(&p.wrapped_secret);
+                    (p.chunk_id, packed.map_or(p.size, u64::from))
+                })
                 .collect();
             if !(new_chunks_sized.iter().map(|c| c.0)).eq(part_chunks.iter().map(|c| c.0)) {
                 comps.undo_finalize(upload_id, comp_id);
@@ -1738,8 +1758,7 @@ impl InMemoryGateway {
                 .iter()
                 .zip(&part_chunks)
                 .map(|((chunk_id, original_len), (_, place))| {
-                    // `original_len` is the part's plaintext length (==
-                    // ciphertext length; the AEAD tag is stored
+                    // `original_len` is the ciphertext length (the AEAD tag is stored
                     // separately). Recording it — rather than the old
                     // `0` punt — gives the EC read AND scrub/repair paths
                     // the exact decode length from one source
@@ -2138,6 +2157,7 @@ impl InMemoryGateway {
             .admit_locked(root.mlocked() && kek.mlocked())
             .map_err(tenant_key_error)?;
         Ok(ChunkKeys {
+            tenant,
             kek,
             not_after,
             dedup_key,
@@ -2201,11 +2221,13 @@ impl InMemoryGateway {
         cache.name_key(tenant).await.map_err(tenant_key_error)
     }
 
-    /// Derive `piece`'s chunk id, secret and wrapped secret (ADR-003 Rev 2).
+    /// The chunk id, secret and wrapped secret of what is stored for a piece (ADR-003 Rev 2):
+    /// the piece, or `packed`, its compressed form.
     fn chunk_identity(
         &self,
         keys: &ChunkKeys,
-        piece: &[u8],
+        stored: &[u8],
+        is_packed: bool,
     ) -> Result<
         (
             kiseki_common::ids::ChunkId,
@@ -2214,24 +2236,37 @@ impl InMemoryGateway {
         ),
         GatewayError,
     > {
+        use kiseki_crypto::object_key::{
+            chunk_secret, packed_key, wrap_object_secret, wrap_packed_secret,
+        };
+        let fault = |e: kiseki_crypto::error::CryptoError| GatewayError::Upstream(e.to_string());
+        // ADR-044 C2: a compressed chunk has an id that no other content gets.
+        let own = |key: &zeroize::Zeroizing<[u8; 32]>| {
+            if is_packed {
+                packed_key(key).map_err(fault)
+            } else {
+                Ok(key.clone())
+            }
+        };
+        let dedup_key = keys.dedup_key.as_ref().map(own).transpose()?;
         let chunk_id = derive_chunk_id(
-            piece,
+            stored,
             self.dedup_policy,
-            keys.dedup_key.as_ref().map(|k| k.as_slice()),
+            dedup_key.as_ref().map(|k| k.as_slice()),
         )
         .map_err(|e| {
             tracing::warn!(error = %e, "gateway write: derive_chunk_id failed");
             GatewayError::Upstream(e.to_string())
         })?;
-        let secret = kiseki_crypto::object_key::chunk_secret(&keys.scope_key, piece);
-        let wrapped = kiseki_crypto::object_key::wrap_object_secret(
-            &self.aead,
-            &keys.kek,
-            &chunk_id.0,
-            &secret,
-        )
-        .map_err(|e| GatewayError::Upstream(e.to_string()))?;
-        Ok((chunk_id, secret, wrapped))
+        let secret = chunk_secret(&*own(&keys.scope_key)?, stored);
+        let wrapped = if is_packed {
+            let len = u32::try_from(stored.len());
+            let len = len.map_err(|e| GatewayError::Upstream(e.to_string()))?;
+            wrap_packed_secret(&self.aead, &keys.kek, &chunk_id.0, &secret, len)
+        } else {
+            wrap_object_secret(&self.aead, &keys.kek, &chunk_id.0, &secret)
+        };
+        Ok((chunk_id, secret, wrapped.map_err(fault)?))
     }
 
     /// Open a chunk envelope with the secret on its reference (I-K4). A
@@ -2689,6 +2724,15 @@ pub trait ControlReadIndex: Send + Sync {
         namespace: kiseki_common::ids::NamespaceId,
         tenant: kiseki_common::ids::OrgId,
     ) -> StalenessTerms;
+    /// I-K14: whether what `tenant` writes in `namespace` now is to be compressed. Only a control
+    /// plane that knows the tenant's setting and the tags says so.
+    async fn compresses(
+        &self,
+        _namespace: kiseki_common::ids::NamespaceId,
+        _tenant: kiseki_common::ids::OrgId,
+    ) -> bool {
+        false
+    }
 }
 
 /// I-K9: what bounds the age of a read.
@@ -3323,10 +3367,17 @@ impl InMemoryGateway {
             .zip(landed)
             .filter(|(_, l)| l.in_chunk_store)
         {
-            let (id, secret, _) = self.chunk_identity(keys, piece)?;
-            let sealed =
-                kiseki_crypto::object_key::seal_object(&self.aead, master_key, &id, &secret, piece)
-                    .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+            let packed = if landed.is_packed {
+                packed::packed(keys.tenant, piece).await?
+            } else {
+                None
+            };
+            let stored = packed.as_ref().map_or(piece, |p| p.as_slice());
+            let (id, secret, _) = self.chunk_identity(keys, stored, landed.is_packed)?;
+            let sealed = kiseki_crypto::object_key::seal_object(
+                &self.aead, master_key, &id, &secret, stored,
+            )
+            .map_err(|e| GatewayError::Upstream(e.to_string()))?;
             // Whatever the reason, whoever still has the data must keep it.
             let sent = self.chunks.write_chunk_at(sealed, pool, &landed.place);
             let sent = sent.await;
@@ -4392,7 +4443,10 @@ impl InMemoryGateway {
                 // chunk length so the EC read path trims the reassembled
                 // stripe precisely instead of stripping trailing zeros
                 // (GH #107 — corrupts ciphertext ending in 0x00).
-                let original_len = u64::try_from(chunk_plaintext_len).ok();
+                let packed = kiseki_crypto::object_key::packed_len(&chunk_ref.wrapped_secret);
+                let original_len = packed.map_or(u64::try_from(chunk_plaintext_len).ok(), |len| {
+                    Some(u64::from(len))
+                });
                 match self.chunks.read_chunk(chunk_id, original_len).await {
                     Ok(env) => env,
                     Err(e) => {
@@ -4420,6 +4474,9 @@ impl InMemoryGateway {
                 .inspect_err(|e| {
                     tracing::warn!(?chunk_id, error = %e, "gateway read: open_chunk failed");
                 })?;
+            let decrypted =
+                packed::piece_of(req.who.tenant(), &chunk_ref, decrypted, chunk_plaintext_len)
+                    .await?;
             self.observe_get_phase("decrypt", decrypt_started.elapsed());
 
             // Borrow first (slice into output), then move into cache.
@@ -5849,7 +5906,7 @@ impl InMemoryGateway {
             && (pool_snapshot.is_empty() || pool_is_inline);
         let (rights, sealed) = futures::future::join(
             self.rights_of_write(&req, condition, decoupled),
-            self.seal_pieces(req.who.tenant(), &req.data, may_inline),
+            self.seal_pieces(req.who.tenant(), req.namespace_id, &req.data, may_inline),
         )
         .await;
         let (rights, mut sealed) = match (rights, sealed) {

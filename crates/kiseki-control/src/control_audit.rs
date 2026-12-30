@@ -217,6 +217,13 @@ pub enum ControlAuditAction {
         /// In milliseconds. `None`: the default. 0: no pins.
         longest_ms: Option<u64>,
     },
+    /// `SetCompression` (a policy change: whether a tenant's data is compressed; `I-K14`).
+    ChangeCompression {
+        /// The tenant.
+        tenant: OrgId,
+        /// Whether it is.
+        on: bool,
+    },
     /// `SetAdvisoryState` and `SetAdvisoryLimits` (a policy change: whether the advisory service is
     /// on, and how much a tenant may ask of it; `I-WA7`, `I-WA12`).
     ChangeAdvisoryPolicy {

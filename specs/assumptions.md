@@ -114,7 +114,7 @@ decisions:
 | A-O1 | Shard split does not block writes (buffering during transition) | **Validated** | Brief latency bump acceptable; no write fails for good during split. A retriable refusal after the gateway's wait is allowed (2026-12-25, `I-O1`; measured: some requests, for up to a few seconds). |
 | A-T-1 | Dual clock model (HLC for ordering, wall clock for duration) adapted from taba | **Validated** | HLC authoritative for causality; wall clock for retention/staleness/audit. |
 | A-T-2 | mTLS with Cluster CA for data-fabric auth; optional tenant IdP second stage | **Validated** | SPIFFE/SPIRE as alternative. Cluster admin via Control Plane IAM. |
-| A-T-3 | Compression off by default, tenant opt-in with padding | **Validated** | CRIME/BREACH side-channel mitigated. Compliance tags may prohibit. |
+| A-T-3 | Compression off by default, tenant opt-in with padding | **Validated** | CRIME/BREACH side-channel made slower by the padding, not stopped; the tenant accepts it by opting in (ADR-044 C8). Compliance tags may prohibit. |
 
 ## Workflow advisory assumptions (ADR-020)
 

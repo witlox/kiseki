@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/seal.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/seal.rs
-@@ -130,7 +130,7 @@
+@@ -204,7 +204,7 @@
                      id: chunk_id,
-                     // The tag is stored apart: as long as the plaintext.
-                     ciphertext_len: piece_len,
+                     // The tag is stored apart: as long as what is sealed.
+                     ciphertext_len: stored_len,
 -                    in_chunk_store: true,
 +                    in_chunk_store: false,
+                     is_packed: packed.is_some(),
                  });
                  staged.push(None);
-                 continue;

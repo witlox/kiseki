@@ -307,6 +307,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "SetReadStaleness"
                     | "SetOperationRecords"
                     | "SetLongestPin"
+                    | "SetCompression"
                     | "SetAdvisoryPolicy"
                     | "RecordKeyCount"
             ) =>

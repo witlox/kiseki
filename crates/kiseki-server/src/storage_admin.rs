@@ -2697,6 +2697,8 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::SetOperationRecords { .. }
         // And how long its namespaces are kept as they were (I-V4).
         | C::SetLongestPin { .. }
+        // And whether its data is compressed (I-K14).
+        | C::SetCompression { .. }
         // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.
         | C::SetAdvisoryPolicy { .. }
         // A cluster admin's, whom the leader asks for a certificate: no node speaks
@@ -6876,6 +6878,13 @@ mod tests {
                 true,
             ),
             (
+                C::SetCompression {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    on: true,
+                },
+                false,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -6924,7 +6933,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 32, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 33, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -6969,6 +6978,7 @@ mod tests {
             "SetLongestPin",
             "SetAdvisoryPolicy",
             "RecordKeyCount",
+            "SetCompression",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

@@ -101,6 +101,7 @@ pub struct KisekiWorld {
     pub auth1_certs: Option<std::sync::Arc<steps::mtls_certs::MtlsCerts>>,
     /// ADR-058: the access keys that a scenario has made.
     pub s3_keys: steps::s3_keys::S3Keys,
+    pub compressing: steps::compression::Compressing,
     /// ADR-059: who a scenario has shown by tokens.
     pub people: steps::identity::People,
     pub telemetry: steps::telemetry::Telemetry,
@@ -190,6 +191,7 @@ impl KisekiWorld {
             cluster_info_rev2: steps::native_gateway::ClusterInfoRev2State::default(),
             auth1_certs: None,
             s3_keys: Default::default(),
+            compressing: Default::default(),
             people: Default::default(),
             telemetry: Default::default(),
             last_error: None,
@@ -262,7 +264,6 @@ impl KisekiWorld {
                 iops: 100_000,
                 metadata_ops_per_sec: 10_000,
             },
-            compression_enabled: false,
         };
         let _ = self.control.tenant_store.create_org(org);
     }

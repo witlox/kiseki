@@ -72,6 +72,11 @@ service ControlService {
   rpc GetLongestReadPin(GetLongestReadPinRequest) returns (GetLongestReadPinResponse);
   rpc SetLongestReadPin(SetLongestReadPinRequest) returns (SetLongestReadPinResponse);
 
+  // Whether what the tenant writes is compressed before it is encrypted (I-K14, ADR-044), for the
+  // tenant's admin alone, as above.
+  rpc GetCompression(GetCompressionRequest) returns (GetCompressionResponse);
+  rpc SetCompression(SetCompressionRequest) returns (SetCompressionResponse);
+
   // Whether the advisory service is on, and how much a tenant may ask of it (ADR-021 §14). For a
   // tenant's admin about its tenant, and with `cluster` for a cluster admin about the cluster.
   rpc GetAdvisoryPolicy(GetAdvisoryPolicyRequest) returns (GetAdvisoryPolicyResponse);
@@ -510,6 +515,22 @@ message SetLongestReadPinRequest {
 }
 
 message SetLongestReadPinResponse {}
+
+message GetCompressionRequest {}
+
+message GetCompressionResponse {
+  // What the tenant's admin has set. Off unless it was turned on.
+  bool on = 1;
+  // HIPAA applies to all that the tenant has, so nothing is compressed whatever is set.
+  bool hipaa = 2;
+}
+
+message SetCompressionRequest {
+  // It counts for what is written from then on.
+  bool on = 1;
+}
+
+message SetCompressionResponse {}
 
 enum AdvisoryServiceState {
   ADVISORY_SERVICE_STATE_UNSPECIFIED = 0;

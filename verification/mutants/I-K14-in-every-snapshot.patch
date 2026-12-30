@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -210,7 +210,7 @@
+     #[serde(default)]
+     pub key_counts: KeyCounts,
+     /// `I-K14`: the tenants whose admin has turned compression on.
+-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
++    #[serde(default)]
+     pub compressing: std::collections::BTreeSet<uuid::Uuid>,
+ }
+ 

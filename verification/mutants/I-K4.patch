@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 475b70a4..ecfbc291 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2242,6 +2242,12 @@ impl InMemoryGateway {
+@@ -2275,6 +2275,12 @@
          chunk: &kiseki_common::ids::ChunkRef,
          env: &envelope::Envelope,
      ) -> Result<(Vec<u8>, std::time::Instant), GatewayError> {
@@ -16,10 +15,9 @@ index 475b70a4..ecfbc291 100644
          let master = self.master_key_for(env.system_epoch)?;
          let opened = kiseki_crypto::object_key::open_object(&self.aead, &master, &secret, env);
 diff --git a/crates/kiseki-gateway/src/mem_gateway/seal.rs b/crates/kiseki-gateway/src/mem_gateway/seal.rs
-index 8c9690fb..ce2c850c 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/seal.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/seal.rs
-@@ -205,13 +205,9 @@ impl InMemoryGateway {
+@@ -215,13 +215,9 @@
              // seal + write_chunk path.
  
              let encrypt_started = std::time::Instant::now();
@@ -28,11 +26,11 @@ index 8c9690fb..ce2c850c 100644
 -                &master_key,
 -                &chunk_id,
 -                &secret,
--                piece,
+-                stored,
 -            )
 +            // MUTANT (I-K4): ADR-003 Rev 1 write, sealed under the master key alone.
 +            let _ = &secret;
-+            let env = envelope::seal_envelope(&self.aead, &master_key, &chunk_id, piece)
++            let env = envelope::seal_envelope(&self.aead, &master_key, &chunk_id, stored)
              .map_err(|e| {
                  tracing::warn!(?chunk_id, error = %e, "gateway write: seal_object failed");
                  GatewayError::Upstream(e.to_string())

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/packed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/packed.rs
+@@ -56,7 +56,7 @@
+ impl InMemoryGateway {
+     /// Whether what `tenant` writes in `namespace` now is to be compressed.
+     pub(super) async fn compresses(&self, tenant: OrgId, namespace: NamespaceId) -> bool {
+-        if self.dedup_policy != DedupPolicy::TenantIsolated {
++        if false && self.dedup_policy != DedupPolicy::TenantIsolated {
+             return false;
+         }
+         let control = self

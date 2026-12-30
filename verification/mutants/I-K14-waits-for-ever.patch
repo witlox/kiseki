@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/packed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/packed.rs
+@@ -41,7 +41,7 @@
+         let common = Arc::clone(&AT_ONCE).acquire_owned().await.ok()?;
+         Some([own, common])
+     };
+-    let turn = tokio::time::timeout(within, both).await.ok().flatten();
++    let turn = { let _ = within; both.await };
+     turn.ok_or_else(|| {
+         GatewayError::ServiceUnavailable(
+             "too much of this tenant's data is being compressed or unpacked; try again".into(),

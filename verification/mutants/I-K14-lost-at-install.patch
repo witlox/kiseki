@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1897,7 +1897,6 @@
+             inner.operation_records = snap.operation_records;
+             inner.advisory.store(Arc::new(snap.advisory));
+             inner.key_counts = snap.key_counts;
+-            inner.compressing = snap.compressing;
+             inner.cluster_profile = snap.cluster_profile;
+             if let Some(fence) = self.reclaim_fence.as_ref() {
+                 fence.set_held(inner.retention_holds.len());

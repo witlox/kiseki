@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/compress.rs
++++ b/crates/kiseki-crypto/src/compress.rs
+@@ -47,7 +47,7 @@
+     let mut piece = vec![0; len];
+     decoder.read_exact(&mut piece).map_err(failed)?;
+     let more = decoder.read(&mut [0]).map_err(failed)?;
+-    if more > 0 {
++    if false && more > 0 {
+         return Err(CryptoError::CompressionFailed(format!(
+             "more than the {len} bytes that the row says"
+         )));

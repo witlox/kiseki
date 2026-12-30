@@ -31,6 +31,7 @@ use kiseki_control::operation_records::{RecordsChange, RecordsSettings};
 use kiseki_control::shard_topology::{
     NamespaceCreationState, NamespaceShardMap, NamespaceShardMapStore, ShardRange,
 };
+use kiseki_control::tenant_policy_kernel::compression_allowed;
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::storage::{EntryResponder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
@@ -208,6 +209,9 @@ pub struct ControlSnapshot {
     /// ADR-003 Rev 3: what each node said last that it has under retiring system keys.
     #[serde(default)]
     pub key_counts: KeyCounts,
+    /// `I-K14`: the tenants whose admin has turned compression on.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub compressing: std::collections::BTreeSet<uuid::Uuid>,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -345,6 +349,8 @@ pub(crate) struct StateMachineInner {
     pub(crate) advisory: Arc<ArcSwap<Policies>>,
     /// See [`ControlSnapshot::key_counts`].
     pub(crate) key_counts: KeyCounts,
+    /// See [`ControlSnapshot::compressing`].
+    pub(crate) compressing: std::collections::BTreeSet<uuid::Uuid>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -382,6 +388,7 @@ impl StateMachineInner {
             operation_records: Switches::default(),
             advisory: Arc::default(),
             key_counts: KeyCounts::default(),
+            compressing: std::collections::BTreeSet::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -409,6 +416,7 @@ impl StateMachineInner {
             operation_records: self.operation_records.clone(),
             advisory: Policies::clone(&self.advisory.load()),
             key_counts: self.key_counts.clone(),
+            compressing: self.compressing.clone(),
         }
     }
 
@@ -880,6 +888,17 @@ impl StateMachineInner {
                 Ok(()) => ControlResponse::Applied,
                 Err(reason) => ControlResponse::AccessRejected { reason },
             },
+            ControlCommand::SetCompression { tenant_id, on } => {
+                if !*on {
+                    self.compressing.remove(&tenant_id.0);
+                } else if compression_allowed(self.has_hipaa(*tenant_id)) {
+                    self.compressing.insert(tenant_id.0);
+                } else {
+                    let reason = super::compression::NOT_WITH_HIPAA.to_owned();
+                    return ControlResponse::AccessRejected { reason };
+                }
+                ControlResponse::Applied
+            }
             ControlCommand::SetReadStaleness {
                 namespace_id,
                 max_age_ms,
@@ -1249,6 +1268,7 @@ impl ControlStateMachine {
             | ControlCommand::AnswerForcedRemoval { .. }
             | ControlCommand::SetOperationRecords { .. }
             | ControlCommand::SetLongestPin { .. }
+            | ControlCommand::SetCompression { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1445,6 +1465,31 @@ impl ControlStateMachine {
             has_hipaa: own.is_some_and(|n| n.fidelity.compliance_tags.contains(&Hipaa))
                 || org.is_some_and(|tags| tags.contains(&Hipaa)),
         }
+    }
+
+    /// `I-K14`: whether what `tenant` writes to `namespace` is compressed. Not where HIPAA applies
+    /// to either, also if the tag came after the tenant's admin had turned it on, and not in a
+    /// namespace that this node does not know: its tags are not known either.
+    pub(crate) async fn compresses(&self, namespace: NamespaceId, tenant: OrgId) -> bool {
+        use kiseki_composition::namespace::ComplianceTag::Hipaa;
+        let inner = self.inner.read().await;
+        if !inner.compressing.contains(&tenant.0)
+            || inner.namespace_tenant(namespace) != Some(tenant)
+        {
+            return false;
+        }
+        let own = inner.namespaces.get(&namespace.0.to_string());
+        let own = own.is_some_and(|n| n.fidelity.compliance_tags.contains(&Hipaa));
+        compression_allowed(own || inner.has_hipaa(tenant))
+    }
+
+    /// What `tenant`'s admin has set, and whether HIPAA applies to all that it has.
+    pub(crate) async fn compression_of(&self, tenant: OrgId) -> (bool, bool) {
+        let inner = self.inner.read().await;
+        (
+            inner.compressing.contains(&tenant.0),
+            inner.has_hipaa(tenant),
+        )
     }
 
     /// `I-V4`: how long a read pin of `namespace` may last, if anything is set. `None`:
@@ -1852,6 +1897,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.operation_records = snap.operation_records;
             inner.advisory.store(Arc::new(snap.advisory));
             inner.key_counts = snap.key_counts;
+            inner.compressing = snap.compressing;
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
@@ -2378,6 +2424,7 @@ pub(super) mod tests {
             operation_records: Switches::default(),
             advisory: Policies::default(),
             key_counts: KeyCounts::default(),
+            compressing: std::collections::BTreeSet::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2645,6 +2692,7 @@ pub(super) mod tests {
             operation_records: Switches::default(),
             advisory: Policies::default(),
             key_counts: KeyCounts::default(),
+            compressing: std::collections::BTreeSet::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

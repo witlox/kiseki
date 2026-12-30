@@ -1,0 +1,10 @@
+--- a/crates/kiseki-crypto/src/compress.rs
++++ b/crates/kiseki-crypto/src/compress.rs
+@@ -41,7 +41,6 @@
+         larger.extend_from_slice(&packed);
+         packed = larger;
+     }
+-    packed.resize(filled, 0);
+     Ok(Some(packed))
+ }
+ 

@@ -147,7 +147,7 @@ node keeps no names: there `GET /` has those made since it started.
 | Operation | S3 API | What ships |
 |-----------|--------|-------|
 | Create multipart upload | `POST /{bucket}/{key}?uploads` | Returns S3 XML. |
-| Upload part | `PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` | Supported. A part that is sent again replaces the one before it. |
+| Upload part | `PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` | Supported, for parts of less than 4 GiB. A part that is sent again replaces the one before it. |
 | Complete multipart upload | `POST /{bucket}/{key}?uploadId={id}` | The object has the parts that the body lists, and no others; an empty body means all parts. `InvalidPart` if a listed part is not there with that ETag, `InvalidPartOrder` if the numbers do not ascend. Returns S3 XML plus an `ETag` header. |
 | Abort multipart upload | `DELETE /{bucket}/{key}?uploadId={id}` | Supported. |
 

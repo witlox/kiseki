@@ -432,8 +432,12 @@ These remain even when every mitigation above is in place:
 3. **Chunk-ID confirmation for tenants opted in to cross-tenant
    dedup.** Mitigation: stay on the default per-tenant dedup.
 4. **Declassified structure.** Plaintext lengths, and which tenant
-   references which chunk, are visible by design (D12). I-K14 padding
-   addresses lengths only for compressed data.
+   references which chunk, are visible by design (D12). For a tenant that
+   has its data compressed (I-K14, off by default, never where HIPAA
+   applies), the stored length depends on the content: whoever can put text
+   of their own into the same object as a secret, and sees chunk lengths,
+   can learn about the secret. Filling up to 4096 bytes makes that slower
+   and does not prevent it.
 
 ---
 

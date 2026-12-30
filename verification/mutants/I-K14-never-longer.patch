@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/compress.rs
++++ b/crates/kiseki-crypto/src/compress.rs
+@@ -86,7 +86,7 @@
+ impl std::io::Write for UpTo {
+     fn write(&mut self, more: &[u8]) -> std::io::Result<usize> {
+         let needs = self.bytes.len() + more.len();
+-        if needs > self.most {
++        if false && needs > self.most {
+             self.is_full = true;
+             return Err(std::io::Error::other("not shorter than the piece"));
+         }

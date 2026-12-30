@@ -15,7 +15,7 @@
 //!   - I-K7  — AES-256-GCM only; no unauthenticated mode
 //!   - I-K8  — all key material behind `Zeroizing`; excluded from Debug
 //!   - I-K10 — `derive_chunk_id` dispatches on `DedupPolicy`
-//!   - I-K14 — `compress_and_encrypt` gated on `compression` feature
+//!   - I-K14 — `compress` (feature `compression`) makes what is stored in the place of a piece
 
 // Allow unsafe only for mlock/madvise key-material memory protection.
 // Every unsafe block has a SAFETY comment.

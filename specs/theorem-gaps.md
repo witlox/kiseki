@@ -487,3 +487,9 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G60 | `I-SF6` | The row let the bytes of a small object go with the delta that brought them. The delta leaves the log when all have applied it (`I-L4`), and the object lives on, so a system that did what the row says would lose it (`I-C2`). The code did not do it: it deleted a delta's own payloads only, and small objects' bytes never. So each deleted small object stayed on every member of its shard for good, and an epoch of the system key could never be retired (ADR-003 Rev 3) | **Resolved 2026-12-30 (architect default; the owner may reverse).** The bytes leave when no row, read pin or entry not applied yet needs them, and there is no hold. ADR-030's amendment says how a node finds out. A refinement of `I-C2`; no clause and no proof changes |
+
+### G61 — what compression shows (2026-12-30)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G61 | D12 (a) | It said that lengths are declassified "except where `I-K14` padding applies", as if the filling took lengths out of what is shown. It is the other way round: without compression the length of a chunk is that of the piece, and with it the length depends on what is in the piece, in steps of 4096 bytes. So the line promised a tenant that compresses more than anything keeps | **Resolved 2026-12-30 (analyst).** D12 (a) says that for such a tenant the chunk is the compressed piece, and its length a function of content, and that the length of the piece is shown as well: the row of an object has it. `I-T1` says the same now. `A-T-3` accepted it before. No clause or proof changes: in the model a chunk's plaintext is what is sealed, and `≈_t` asks that its length agrees |

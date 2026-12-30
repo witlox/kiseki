@@ -1,0 +1,20 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2673,7 +2673,7 @@
+         | C::RecordAccessRequest { .. }
+         | C::AnswerAccessRequest { .. }
+         // What a node has on its own disks (ADR-003 Rev 3).
+-        | C::RecordKeyCount { .. } => true,
++        | C::SetCompression { .. } | C::RecordKeyCount { .. } => true,
+         // An operator's, submitted by the node that is asked.
+         C::CreateNamespace { .. }
+         // Proposed locally by the node that decides them, or (placement
+@@ -2697,8 +2697,6 @@
+         | C::SetOperationRecords { .. }
+         // And how long its namespaces are kept as they were (I-V4).
+         | C::SetLongestPin { .. }
+-        // And whether its data is compressed (I-K14).
+-        | C::SetCompression { .. }
+         // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.
+         | C::SetAdvisoryPolicy { .. }
+         // A cluster admin's, whom the leader asks for a certificate: no node speaks

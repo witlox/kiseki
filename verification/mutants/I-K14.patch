@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/tenant_policy_kernel.rs
++++ b/crates/kiseki-control/src/tenant_policy_kernel.rs
+@@ -114,7 +114,7 @@
+ /// `I-K14`: Compression opt-in eligibility (`!has_hipaa`).
+ #[must_use]
+ pub const fn compression_allowed(has_hipaa: bool) -> bool {
+-    !has_hipaa
++    has_hipaa || !has_hipaa
+ }
+ 
+ /// `I-K15`: Crypto-shred key-cache TTL bounds validator (`[5, 300]` seconds).

@@ -29,6 +29,7 @@ pub mod access_keys;
 pub(crate) mod advisory_policy;
 #[allow(missing_docs)] // internal Raft plumbing
 pub mod commands;
+pub(crate) mod compression;
 pub mod current;
 pub(crate) mod forced;
 pub mod hold_registry;

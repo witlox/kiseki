@@ -22,8 +22,7 @@ kiseki_log::split_merge_kernel::can_merge_adjacent_shards
 kiseki_log::split_merge_kernel::combined_under_quarter_ceiling
 kiseki_log::split_merge_kernel::should_split_3d
 
-# Compression (I-K14) and quotas (I-T2)
-kiseki_control::tenant_policy_kernel::compression_allowed
+# Quotas (I-T2)
 kiseki_control::tenant_policy_kernel::quota_op_admitted
 
 # An external KMS (I-K16)

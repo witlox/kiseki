@@ -28,7 +28,8 @@ pub mod mem_gateway;
 pub mod metrics;
 pub mod ops;
 mod perspective;
-#[cfg(any(feature = "nfs", feature = "s3"))]
+// Without a protocol only the turns of `mem_gateway::packed` are.
+#[cfg_attr(not(any(feature = "nfs", feature = "s3")), allow(dead_code))]
 mod places;
 pub mod pnfs_security_kernel;
 pub mod recording;
