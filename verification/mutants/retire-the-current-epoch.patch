@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/retirement.rs
++++ b/crates/kiseki-keymanager/src/retirement.rs
+@@ -33,7 +33,7 @@
+     first: u64,
+     current: u64,
+ ) -> Result<(), String> {
+-    if wanted.up_to >= current {
++    if wanted.up_to > current {
+         return Err(format!(
+             "epoch {} is not before the current one, {current}: rotate the key first",
+             wanted.up_to

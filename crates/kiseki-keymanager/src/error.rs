@@ -40,6 +40,11 @@ pub enum KeyManagerError {
     /// A break-glass shred step was refused (D26a); the text says why.
     #[error("break-glass shred refused: {0}")]
     ShredRefused(String),
+
+    /// Epochs of the system key are not retired, or that is not cancelled
+    /// (ADR-003 Rev 3); the text says why.
+    #[error("not retired: {0}")]
+    RetirementRefused(String),
 }
 
 impl From<KeyManagerError> for KisekiError {
@@ -65,6 +70,9 @@ impl From<KeyManagerError> for KisekiError {
             ),
             KeyManagerError::ShredRefused(why) => KisekiError::Permanent(
                 PermanentError::InvariantViolation(format!("break-glass shred refused: {why}")),
+            ),
+            KeyManagerError::RetirementRefused(why) => KisekiError::Permanent(
+                PermanentError::InvariantViolation(format!("not retired: {why}")),
             ),
         }
     }

@@ -26,7 +26,7 @@ use kiseki_crypto::envelope::Envelope;
 
 use crate::error::ChunkError;
 use crate::reclaim_fence::Cover;
-use crate::store::{ChunkOps, FragmentSet};
+use crate::store::{ChunkOps, FragmentSet, StoredSet};
 
 /// The answer to [`AsyncChunkOps::is_held`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,8 +197,37 @@ pub trait AsyncChunkOps: Send + Sync {
     }
 
     /// See `ChunkOps::fragment_sets`.
-    async fn fragment_sets(&self, _chunk_id: &ChunkId, _index: u32) -> Vec<FragmentSet> {
+    async fn fragment_sets(&self, _chunk_id: &ChunkId, _index: u32) -> Vec<StoredSet> {
         Vec::new()
+    }
+
+    /// The system epochs that this node's parts of the chunk are sealed under. For somebody who
+    /// looks on: unlike [`Self::fragment_sets`] it keeps nothing for a grace period, so the
+    /// parts can be gone at once.
+    async fn epochs_seen(&self, _chunk_id: &ChunkId) -> std::collections::BTreeSet<u64> {
+        std::collections::BTreeSet::new()
+    }
+
+    /// See `ChunkOps::keep_durably`.
+    async fn keep_durably(
+        &self,
+        _index: u32,
+        _part: Envelope,
+        _pool: &str,
+        _digest: [u8; 32],
+    ) -> Result<(), ChunkError> {
+        Err(ChunkError::Io("keep_durably not implemented".into()))
+    }
+
+    /// See `ChunkOps::drop_older`.
+    async fn drop_older(
+        &self,
+        _chunk_id: &ChunkId,
+        _index: u32,
+        _kept: FragmentSet,
+        _up_to: u64,
+    ) -> Result<bool, ChunkError> {
+        Err(ChunkError::Io("drop_older not implemented".into()))
     }
 
     /// Phase 16c step 6: delete one EC fragment. Idempotent.
@@ -642,6 +671,42 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         self.inner.read().read_fragment(chunk_id, index, set)
     }
 
+    async fn keep_durably(
+        &self,
+        index: u32,
+        part: Envelope,
+        pool: &str,
+        digest: [u8; 32],
+    ) -> Result<(), ChunkError> {
+        let (inner, dying) = (self.inner(), self.dying.clone());
+        let pool = pool.to_owned();
+        // It waits for the disk.
+        let kept = tokio::task::spawn_blocking(move || {
+            let chunk_id = part.chunk_id;
+            // As in [`Self::has`].
+            let relied_on = || {
+                if let Some(dying) = &dying {
+                    dying.renew(&chunk_id);
+                }
+            };
+            T::keep_durably(&inner, index, part, &pool, digest, &relied_on)
+        });
+        kept.await.map_err(|e| ChunkError::Io(e.to_string()))?
+    }
+
+    async fn drop_older(
+        &self,
+        chunk_id: &ChunkId,
+        index: u32,
+        kept: FragmentSet,
+        up_to: u64,
+    ) -> Result<bool, ChunkError> {
+        // The content stays, so no hold covers what goes (ADR-003 Rev 3).
+        self.fenced(Cover::Nothing, chunk_id, |inner| {
+            inner.drop_older(chunk_id, index, kept, up_to)
+        })
+    }
+
     async fn delete_fragment(
         &self,
         chunk_id: &ChunkId,
@@ -668,13 +733,22 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         self.has(chunk_id, |s| s.holds_fragment(chunk_id, fragment_index))
     }
 
-    async fn fragment_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<FragmentSet> {
+    async fn fragment_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<StoredSet> {
         let mut sets = Vec::new();
         self.has(chunk_id, |s| {
             sets = s.fragment_sets(chunk_id, index);
             !sets.is_empty()
         });
         sets
+    }
+
+    async fn epochs_seen(&self, chunk_id: &ChunkId) -> std::collections::BTreeSet<u64> {
+        let store = self.inner.read();
+        let parts = store.list_fragments(chunk_id).into_iter();
+        let sets = parts
+            .chain([crate::WHOLE_COPY])
+            .flat_map(|index| store.fragment_sets(chunk_id, index));
+        sets.map(|set| set.epoch).collect()
     }
 
     async fn free_dying(
@@ -762,6 +836,27 @@ mod tests {
             ..Default::default()
         });
         store
+    }
+
+    /// The scenarios look at a chunk until it is gone: they must not be why it stays.
+    #[tokio::test]
+    async fn to_look_at_a_chunk_does_not_keep_it() {
+        let grace = std::time::Duration::from_millis(50);
+        let id = ChunkId([0xB4; 32]);
+        let dying = std::sync::Arc::new(crate::dying::DyingChunks::new(grace));
+        let store = SyncBridge::new(store_with_pool("p")).with_dying(dying.clone());
+        store
+            .write_fragment(2, make_envelope(0xB4), "p")
+            .await
+            .unwrap();
+        dying.mark(id);
+        tokio::time::sleep(grace * 2).await;
+
+        assert_eq!(store.epochs_seen(&id).await.len(), 1);
+        let now = std::time::Instant::now();
+        assert!(dying.is_due(&id, now), "it was only looked at");
+        assert_eq!(store.fragment_sets(&id, 2).await.len(), 1);
+        assert!(!dying.is_due(&id, now), "somebody relies on it");
     }
 
     /// A node that stored bytes said that it has them when it answered. Its

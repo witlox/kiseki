@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -777,7 +777,7 @@
+                 if let Some(why) = stop {
+                     return Err(why);
+                 }
+-                let full = batch.len() >= pace.chunks || batch.bytes() >= most;
++                let full = batch.bytes() >= most;
+                 if full {
+                     self.finish(batch, up_to, pace, wanted, round).await?;
+                 }

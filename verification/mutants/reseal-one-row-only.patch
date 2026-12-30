@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -550,7 +550,7 @@
+     /// All that the rows say has a part.
+     fn slots(&self, rows: &[ChunkPlacementWithLen]) -> Vec<Slot> {
+         let mut slots = std::collections::BTreeSet::new();
+-        for row in rows {
++        for row in rows.iter().take(1) {
+             let stored = self.store.stored_at(&row.chunk_id, &row.placement);
+             let whole = matches!(stored.strategy, crate::ec::EcStrategy::Replication { .. });
+             let of_row = (0..).zip(row.placement.iter().copied());

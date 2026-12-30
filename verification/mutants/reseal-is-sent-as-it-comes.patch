@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/server.rs
++++ b/crates/kiseki-chunk-cluster/src/server.rs
+@@ -283,7 +283,7 @@
+     /// # Errors
+     /// Of a [`ResealStep::Keep`]: the part may not be on the disk.
+     pub(crate) async fn handle_reseal(&self, step: ResealStep) -> Result<Resealed, ChunkError> {
+-        let epoch = self.seals_under.as_ref().and_then(|says| says());
++        let epoch = Some(2);
+         crate::reseal::done_here(self.local.as_ref(), epoch, step).await
+     }
+ 

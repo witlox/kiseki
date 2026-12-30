@@ -347,3 +347,68 @@ async fn the_codec_key_source_serves_every_retained_epoch() {
         DeltaCodecError::KeyUnavailable
     );
 }
+
+/// What replaces a chunk after a rotation (ADR-003 Rev 3): any node makes the same of it, and the
+/// new key opens it. It is made under the key that was asked for or not at all, and for nobody who
+/// has no tenant key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_is_sealed_again_under_the_new_key() {
+    let f = fixture();
+    let data = body(23);
+    let comp = put(&f.gw, A, &data).await;
+    let named = refs(&f.gw, comp).remove(0);
+    let old = f.chunks.read_chunk(&named.chunk_id, None).await.unwrap();
+    let both = || {
+        MasterKeyRing::single(SystemMasterKey::new(MASTER, KeyEpoch(1)))
+            .with(SystemMasterKey::new(MASTER_2, KeyEpoch(2)))
+    };
+    let refused = |new: Result<_, _>| matches!(new, Err(GatewayError::ServiceUnavailable(_)));
+    assert!(
+        refused(f.gw.seal_again(A, &named, &old, 2).await),
+        "no such key"
+    );
+    f.gw.install_master_keys(both());
+    assert_eq!(f.gw.seals_under(), Some(2));
+
+    let new = f.gw.seal_again(A, &named, &old, 2).await.unwrap();
+    assert_eq!(
+        (new.system_epoch, new.chunk_id),
+        (KeyEpoch(2), named.chunk_id)
+    );
+    assert_ne!(new.ciphertext, old.ciphertext);
+    assert_eq!(f.gw.seal_again(A, &named, &old, 2).await.unwrap(), new);
+    assert_eq!(f.gw.seal_again(A, &named, &new, 2).await.unwrap(), new);
+    assert!(f.chunks.delete_chunk_force(&named.chunk_id).await.unwrap());
+    f.chunks.write_chunk(new, "default").await.unwrap();
+    f.gw.install_master_keys(MasterKeyRing::single(SystemMasterKey::new(
+        MASTER_2,
+        KeyEpoch(2),
+    )));
+    assert_eq!(
+        get(&f.gw, A, comp).await.unwrap(),
+        data,
+        "without the old key"
+    );
+
+    f.gw.install_master_keys(both());
+    assert!(
+        refused(f.gw.seal_again(A, &named, &old, 1).await),
+        "not the current one"
+    );
+    let other = put(&f.gw, A, &body(24)).await;
+    let other = refs(&f.gw, other).remove(0);
+    assert!(
+        f.gw.seal_again(A, &other, &old, 2).await.is_err(),
+        "another chunk"
+    );
+    assert!(
+        f.gw.seal_again(B, &named, &old, 2).await.is_err(),
+        "B's key"
+    );
+    let mut torn = old.clone();
+    torn.ciphertext[0] ^= 1;
+    assert!(
+        f.gw.seal_again(A, &named, &torn, 2).await.is_err(),
+        "damaged"
+    );
+}

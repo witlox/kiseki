@@ -44,6 +44,8 @@ pub mod op {
     pub const DELETE: &str = "delete";
     /// `HasFragment`.
     pub const HAS: &str = "has";
+    /// `Reseal`.
+    pub const RESEAL: &str = "reseal";
 }
 
 /// Collection of Prometheus metrics for the cluster fabric.

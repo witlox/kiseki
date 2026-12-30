@@ -89,7 +89,10 @@ ACCEPTED: dict[str, dict[str, int]] = {
     },
     "crates/kiseki-keymanager/src/grpc.rs": {
         "Principal(admin)": 1,
-        "Typed(reason)": 1,
+        # Why the system key is rotated, or a retirement cancelled.
+        "Typed(reason)": 2,
+        # Why epochs are retired.
+        "Typed(&wanted.reason)": 1,
     },
     "crates/kiseki-keymanager/src/key_audit.rs": {
         "Reported(s.message())": 2,

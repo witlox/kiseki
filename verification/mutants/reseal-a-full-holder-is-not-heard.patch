@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -376,7 +376,7 @@
+             match answer {
+                 Ok(its) if its.epoch == epoch => {
+                     if !its.done {
+-                        full.insert(*node);
++                        let _ = &mut full;
+                     }
+                 }
+                 Ok(its) => {

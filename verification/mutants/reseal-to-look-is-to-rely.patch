@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/async_ops.rs
++++ b/crates/kiseki-chunk/src/async_ops.rs
+@@ -743,6 +743,7 @@
+     }
+ 
+     async fn epochs_seen(&self, chunk_id: &ChunkId) -> std::collections::BTreeSet<u64> {
++        self.relied_on(chunk_id);
+         let store = self.inner.read();
+         let parts = store.list_fragments(chunk_id).into_iter();
+         let sets = parts

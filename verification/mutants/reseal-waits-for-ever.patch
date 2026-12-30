@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -837,7 +837,7 @@
+             } else {
+                 NOT_WANTED.to_owned()
+             };
+-            if !wanted() || began.elapsed() >= self.grace + pace.decide {
++            if !wanted() {
+                 round.left += std::mem::take(batch).len() as u64;
+                 return Err(why);
+             }

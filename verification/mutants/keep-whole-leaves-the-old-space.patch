@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -136,7 +136,7 @@
+             written.may_be_recorded()?;
+             let gone = store.swap_whole(copy, &written.extents)?;
+             drop(changing);
+-            store.release(&gone);
++            let _ = gone;
+         } else {
+             written.given_up();
+             still?;

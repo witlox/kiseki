@@ -173,6 +173,7 @@ kiseki-admin drain force refuse 118
 ```bash
 kiseki-admin keys status                   # the epochs this node holds
 kiseki-admin keys rotate --reason TEXT     # a new epoch, on the keyserver
+kiseki-admin keys retire --up-to EPOCH --reason TEXT   # seal old chunks again
 kiseki-admin keys shred <tenant-id> [--yes] [--without-hold-check --reason TEXT]
 kiseki-admin retention-hold set <hold-id> bucket <bucket> --reason TEXT
 kiseki-admin retention-hold release <hold-id>

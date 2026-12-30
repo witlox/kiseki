@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -601,7 +601,7 @@
+     pub fn flusher(&self) -> ChunkFlusher {
+         ChunkFlusher {
+             // Also if it has one device only: the pool counts the syncs that fail.
+-            device: std::sync::Arc::clone(&self.pool) as _,
++            device: self.device_handle(),
+             meta: self.meta.flusher(),
+             released: std::sync::Arc::clone(&self.released),
+             shared: std::sync::Arc::clone(&self.shared_flush),

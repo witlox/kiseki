@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -252,7 +252,7 @@
+     answer.done = match step {
+         ResealStep::SealsUnder => {
+             answer.epoch = epoch.unwrap_or(0);
+-            local.storage_stats().await.has_room_for_a_second_part()
++            true
+         }
+         ResealStep::Keep {
+             index,

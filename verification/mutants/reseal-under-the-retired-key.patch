@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -356,7 +356,7 @@
+     /// could not read a chunk any more that was sealed again.
+     async fn all_seal_under(&self, up_to: u64) -> Result<u64, NotKept> {
+         let not = |why: String| Err(NotKept::Any(why));
+-        let Some(epoch) = self.sealing.seals_under().filter(|epoch| *epoch > up_to) else {
++        let Some(epoch) = self.sealing.seals_under().filter(|epoch| *epoch >= up_to) else {
+             return not(format!("this node has no key later than epoch {up_to}"));
+         };
+         // Whoever comes meanwhile waits for the answer.

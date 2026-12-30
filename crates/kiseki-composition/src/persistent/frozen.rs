@@ -48,6 +48,14 @@ pub trait Frozen: Send + Sync {
     /// All rows, one after the other, also those that no log wrote.
     fn rows(&self, each: &mut dyn FnMut(&Composition)) -> Read<()>;
 
+    /// At most so many rows, by their ids, from the one behind `after`, each with the shard as in
+    /// [`Self::row`]. Also those that no log wrote.
+    fn rows_after(
+        &self,
+        after: Option<CompositionId>,
+        at_most: usize,
+    ) -> Read<Vec<(Composition, Option<ShardId>)>>;
+
     /// The name that led to the object.
     fn name_of(&self, id: CompositionId) -> Read<Option<(NamespaceId, NameToken)>>;
 
@@ -108,6 +116,25 @@ impl Frozen for FrozenFjall {
             each(&decode_composition(&entry.into_inner()?.1)?);
         }
         Ok(())
+    }
+
+    fn rows_after(
+        &self,
+        after: Option<CompositionId>,
+        at_most: usize,
+    ) -> Read<Vec<(Composition, Option<ShardId>)>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let from = after.map_or(Unbounded, |after| Excluded(after.0.as_bytes().to_vec()));
+        let rows = self
+            .snap
+            .range::<Vec<u8>, _>(&self.of.comps, (from, Unbounded));
+        let row = |entry: fjall::Guard| {
+            let (id, row) = entry.into_inner()?;
+            let owner = self.snap.get(&self.of.owner_rev, &id)?;
+            let owner = owner.map(|shard| shard_from_bytes(&shard)).transpose()?;
+            Ok((decode_composition(&row)?, owner))
+        };
+        rows.take(at_most).map(row).collect()
     }
 
     fn name_of(&self, id: CompositionId) -> Read<Option<(NamespaceId, NameToken)>> {
@@ -182,6 +209,18 @@ impl Frozen for FrozenMemory {
     fn rows(&self, each: &mut dyn FnMut(&Composition)) -> Read<()> {
         self.rows.values().for_each(each);
         Ok(())
+    }
+
+    fn rows_after(
+        &self,
+        after: Option<CompositionId>,
+        at_most: usize,
+    ) -> Read<Vec<(Composition, Option<ShardId>)>> {
+        let behind = |id: &&CompositionId| after.is_none_or(|after| id.0 > after.0);
+        let mut ids: Vec<_> = self.rows.keys().filter(behind).collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        let row = |id: &CompositionId| (self.rows[id].clone(), self.owner.get(id).copied());
+        Ok(ids.into_iter().take(at_most).map(row).collect())
     }
 
     fn name_of(&self, id: CompositionId) -> Read<Option<(NamespaceId, NameToken)>> {

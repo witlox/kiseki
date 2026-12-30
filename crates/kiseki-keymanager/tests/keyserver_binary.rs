@@ -484,6 +484,12 @@ async fn no_key_is_rotated_or_shredded_when_it_cannot_be_recorded() {
     assert_eq!(err.code(), Code::Unavailable, "{err:?}");
     assert!(err.message().contains("was not attempted"), "{err:?}");
     assert_eq!(current_epoch(&mut storage).await, 1, "rotated unrecorded");
+    let retire = kiseki_proto::v1::RetireSystemKeysRequest {
+        up_to: 0,
+        reason: "lost".into(),
+    };
+    let err = ops.retire_system_keys(retire).await.unwrap_err();
+    assert!(err.message().contains("was not attempted"), "{err:?}");
 
     let id = || {
         Some(ProtoOrgId {
@@ -740,6 +746,55 @@ async fn a_node_takes_the_newest_answer_of_the_keyservers() {
     cfg.addrs.remove(1);
     let got = fetch_master_key_epochs(&cfg, &[]).await.unwrap();
     assert_eq!(got.current.0, 1);
+}
+
+/// ADR-003 Rev 3: a cluster admin asks that the old epochs are retired, and the
+/// storage nodes hear of it with their next question, until it is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_hears_which_epochs_are_being_retired() {
+    use kiseki_keymanager::keyserver_client::{fetch_master_key_epochs, Retiring};
+    use kiseki_proto::v1::{CancelRetirementRequest, RetireSystemKeysRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let port = keyserver_after(&ca, 2).await;
+    let cfg = client_cfg(dir.path(), &ca, port, "node-9", Some(ROLE_FABRIC));
+    let heard = || async { fetch_master_key_epochs(&cfg, &[]).await.unwrap().retiring };
+    assert_eq!(heard().await, None);
+
+    let up_to = |up_to, reason: &str| RetireSystemKeysRequest {
+        up_to,
+        reason: reason.into(),
+    };
+    let mut node = node_client(&ca, port).await;
+    let err = node.retire_system_keys(up_to(2, "lost")).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+    let mut admin = admin_client(&ca, port).await;
+    let err = admin.retire_system_keys(up_to(2, " ")).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    let err = admin
+        .retire_system_keys(up_to(3, "lost"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert_eq!(heard().await, None);
+
+    let answer = admin.retire_system_keys(up_to(2, "lost")).await.unwrap();
+    let id = answer.into_inner().retirement.unwrap().id;
+    let retiring = Retiring {
+        id: uuid::Uuid::from_slice(&id).unwrap(),
+        up_to: kiseki_common::tenancy::KeyEpoch(2),
+    };
+    assert_eq!(heard().await, Some(retiring));
+
+    let cancel = CancelRetirementRequest {
+        id,
+        reason: "it was found".into(),
+    };
+    let err = node.cancel_retirement(cancel.clone()).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+    assert_eq!(heard().await, Some(retiring));
+    admin.cancel_retirement(cancel).await.unwrap();
+    assert_eq!(heard().await, None);
 }
 
 /// A server whose certificate is a storage node's, not a keyserver's, is

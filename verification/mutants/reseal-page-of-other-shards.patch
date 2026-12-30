@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -91,7 +91,7 @@
+             page.last = rows.last().map(|(row, _)| row.id);
+         }
+         for (row, shard) in rows {
+-            if !shard.is_some_and(|shard| self.shards.contains(&shard)) {
++            if shard.is_none() {
+                 continue;
+             }
+             for (i, named) in row.chunks.iter().enumerate() {

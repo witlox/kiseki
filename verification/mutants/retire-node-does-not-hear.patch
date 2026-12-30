@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/keyserver_client.rs
++++ b/crates/kiseki-keymanager/src/keyserver_client.rs
+@@ -278,7 +278,7 @@
+             id: uuid::Uuid::from_slice(&r.id).ok()?,
+             up_to: KeyEpoch(r.up_to),
+         })
+-    });
++    }).filter(|_| false);
+     let checks = resp.checks.iter();
+     let checks = checks.map(|c| (KeyEpoch(c.epoch), c.check.clone()));
+     let checks: Vec<(KeyEpoch, Vec<u8>)> = checks.collect();

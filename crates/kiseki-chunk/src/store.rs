@@ -60,7 +60,21 @@ pub struct StorageStats {
     pub chunk_count: u64,
 }
 
+/// This part of the devices, see [`StorageStats::has_room_for_a_second_part`].
+pub(crate) const STAYS_FREE: u64 = 20;
+
+pub(crate) fn has_room(used: u64, total: u64) -> bool {
+    total.saturating_sub(used) > total / STAYS_FREE
+}
+
 impl StorageStats {
+    /// Whether a part that is sealed again may take room here. A twentieth of the devices stays
+    /// free for clients: such a part is there twice for a while.
+    #[must_use]
+    pub fn has_room_for_a_second_part(&self) -> bool {
+        has_room(self.device_used_bytes, self.device_total_bytes)
+    }
+
     /// Dedup ratio = logical / physical (`1.0` = no dedup benefit).
     #[must_use]
     pub fn dedup_ratio(&self) -> f64 {
@@ -141,6 +155,27 @@ pub const WHOLE_COPY: u32 = u32::MAX;
 /// that is stored again after a rotation of the system key has the same id and
 /// other bytes, and fragments of the two do not make a chunk (I-L5).
 pub type FragmentSet = [u8; 16];
+
+/// A [`FragmentSet`] of which a node has something, with the epoch of the
+/// system key that it is sealed under. The later one is the greater one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StoredSet {
+    /// 0 from a node of an earlier version, which does not say.
+    pub epoch: u64,
+    /// Which it is.
+    pub set: FragmentSet,
+}
+
+impl StoredSet {
+    /// That of an envelope, or of one of its fragments.
+    #[must_use]
+    pub fn of(envelope: &Envelope) -> Self {
+        Self {
+            epoch: envelope.system_epoch.0,
+            set: envelope.auth_tag,
+        }
+    }
+}
 
 /// Chunk storage operations trait.
 pub trait ChunkOps {
@@ -285,8 +320,47 @@ pub trait ChunkOps {
     /// The sets of which this node has fragment `index`, or the one of its whole
     /// copy ([`WHOLE_COPY`]). The record of a node that wrote an EC chunk
     /// (`register_ec_chunk`) is neither.
-    fn fragment_sets(&self, _chunk_id: &ChunkId, _index: u32) -> Vec<FragmentSet> {
+    fn fragment_sets(&self, _chunk_id: &ChunkId, _index: u32) -> Vec<StoredSet> {
         Vec::new()
+    }
+
+    /// Stores the fragment, or puts the whole copy ([`WHOLE_COPY`]) in the place of the one of
+    /// an earlier epoch, and says yes only once it is on the disk and was read back with this
+    /// digest ([`digest_of`](kiseki_crypto::chunk_id::digest_of)). ADR-003 Rev 3.
+    ///
+    /// It takes the lock itself, since it must not have it while it waits for the disk: whoever
+    /// frees something waits for the lock, and everybody else for them. It calls `kept` with the
+    /// lock before it says yes.
+    ///
+    /// # Errors
+    /// `NotFound`: there is no whole copy here. Others: it may not be on the disk.
+    fn keep_durably(
+        _store: &parking_lot::RwLock<Self>,
+        _index: u32,
+        _part: Envelope,
+        _pool: &str,
+        _digest: [u8; 32],
+        _kept: &dyn Fn(),
+    ) -> Result<(), ChunkError>
+    where
+        Self: Sized,
+    {
+        Err(ChunkError::Io("keep_durably not implemented".into()))
+    }
+
+    /// Removes fragment `index` of every set of epoch `up_to` or before, if that of `kept` is
+    /// here as [`Self::keep_durably`] left it. `false`: it is not, and nothing was removed.
+    ///
+    /// # Errors
+    /// The records cannot be changed, or nothing may be reclaimed now.
+    fn drop_older(
+        &mut self,
+        _chunk_id: &ChunkId,
+        _index: u32,
+        _kept: FragmentSet,
+        _up_to: u64,
+    ) -> Result<bool, ChunkError> {
+        Err(ChunkError::Io("drop_older not implemented".into()))
     }
 
     /// Delete a fragment, of every set. Idempotent — returns `Ok(false)`
@@ -874,15 +948,18 @@ impl ChunkOps for ChunkStore {
             .collect()
     }
 
-    fn fragment_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<FragmentSet> {
+    fn fragment_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<StoredSet> {
         if index == WHOLE_COPY {
             let chunks = self.chunks.lock();
             let copy = chunks.get(chunk_id).filter(|c| c.refcount > 0);
-            return copy.map(|c| c.envelope.auth_tag).into_iter().collect();
+            return copy
+                .map(|c| StoredSet::of(&c.envelope))
+                .into_iter()
+                .collect();
         }
         let fragments = self.fragments.lock();
         let sets = fragments.get(&(*chunk_id, index)).into_iter().flatten();
-        sets.map(|f| f.auth_tag).collect()
+        sets.map(StoredSet::of).collect()
     }
 
     fn snapshot_pools(&self) -> Vec<AffinityPool> {

@@ -1,0 +1,20 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -102,7 +102,7 @@
+     let is_there = |flusher: &ChunkFlusher| {
+         flusher.flush()?;
+         let store = store.read();
+-        if is_older(&store)? {
++        if is_older(&store).unwrap_or(false) {
+             return Err(ChunkError::Io("an older copy came meanwhile".into()));
+         }
+         kept();
+@@ -139,7 +139,7 @@
+             store.release(&gone);
+         } else {
+             written.given_up();
+-            still?;
++            let _ = still;
+         }
+     }
+     is_there(&written.flusher)

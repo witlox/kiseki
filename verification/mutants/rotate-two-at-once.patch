@@ -1,11 +1,11 @@
 --- a/crates/kiseki-keymanager/src/grpc.rs
 +++ b/crates/kiseki-keymanager/src/grpc.rs
-@@ -128,7 +128,7 @@
-         }
+@@ -129,7 +129,7 @@
+     fn of_the_system_key(&self, admin: &str, what: AuditText) -> Result<KeyAction, Status> {
          let slot = self
              .rotating
 -            .enter("rotation".into())
-+            .enter(reason.to_owned())
++            .enter(what.to_string())
              .map_err(|_| to_status(&KeyManagerError::RotationInProgress))?;
-         let action = KeyAction {
+         Ok(KeyAction {
              kind: KeyEventKind::Rotation,

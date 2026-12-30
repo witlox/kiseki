@@ -165,6 +165,8 @@ certificate each (`--control`, `--ca`, `--cert`, `--key`). See
 ```
 kiseki-admin keys status                  # the system key epochs the node holds
 kiseki-admin keys rotate --reason TEXT    # a new epoch, on the keyserver
+kiseki-admin keys retire <--up-to EPOCH | --cancel ID> --reason TEXT
+                                          # seal again what older epochs sealed
 kiseki-admin keys shred <tenant-id> [--yes] [--without-hold-check --reason TEXT]
                                           # the tenant's admin; IRREVERSIBLE
 ```
@@ -183,6 +185,12 @@ a node answers 501.
 `keys status` shows the epochs with which the node seals (the current one)
 and opens data. After a rotation a node follows at its next check
 (`KISEKI_MASTER_KEY_POLL_SECS`, 30 s by default).
+
+`keys retire --up-to EPOCH` has the storage nodes seal again, under the current
+epoch, the chunks that are sealed under `EPOCH` or an earlier one. It destroys
+no key. The epoch must be older than the current one. It prints the retirement's
+id, which `--cancel` takes. Same certificate and options as `keys rotate`; see
+[Retiring old epochs](../admin/key-management.md#retiring-old-epochs).
 
 `keys shred` destroys a tenant's keys on the keyserver, which makes all its
 data unreadable. Only the tenant's own admin may (a certificate with the

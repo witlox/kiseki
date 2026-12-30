@@ -93,6 +93,15 @@ fn derive_blake3_tenant_key(tenant_hmac_key: &[u8]) -> [u8; 32] {
     blake3::derive_key(CONTEXT, tenant_hmac_key)
 }
 
+/// What tells whether bytes arrived as they were sent (SHA-256).
+#[must_use]
+pub fn digest_of(bytes: &[u8]) -> [u8; 32] {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    let mut out = [0; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
 /// Derive a chunk ID from plaintext according to the tenant's dedup
 /// policy and the cluster-selected chunk-hash algorithm.
 ///

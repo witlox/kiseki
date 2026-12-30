@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/retirement.rs
++++ b/crates/kiseki-keymanager/src/retirement.rs
+@@ -46,7 +46,7 @@
+         ));
+     }
+     // One that goes further takes in what the other was for.
+-    if let Some(ongoing) = ongoing.filter(|o| o.up_to >= wanted.up_to) {
++    if let Some(ongoing) = ongoing.filter(|o| o.up_to == wanted.up_to) {
+         return Err(format!(
+             "the epochs up to {} are being retired already: retirement {}",
+             ongoing.up_to, ongoing.id

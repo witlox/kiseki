@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -114,7 +114,7 @@
+             // Whoever put it here may not have waited for the disk.
+             let flusher = store.flusher();
+             drop(store);
+-            return is_there(&flusher);
++            let _ = flusher; kept(); return Ok(());
+         }
+         let chunks = store.chunks.lock().lock_or_die("persistent_store.chunks");
+         let pool = chunks.get(&id).map(|e| e.record.pool_name.clone());

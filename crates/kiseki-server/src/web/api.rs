@@ -861,6 +861,10 @@ async fn admin_test_chunk(
         }
         None => (false, Vec::new(), None),
     };
+    let epochs = match state.local_chunk_store.as_ref() {
+        Some(store) => store.epochs_seen(&chunk_id).await,
+        None => std::collections::BTreeSet::new(),
+    };
     let small = state.small_objects.as_ref();
     let small = small.and_then(|store| store.get(&chunk_id).ok().flatten());
 
@@ -873,6 +877,7 @@ async fn admin_test_chunk(
             "has_chunk_local": has_chunk,
             "fragments_local": fragments_local,
             "fragment0_bytes": fragment0_bytes,
+            "epochs": epochs,
             "small_object_bytes": small.map(|bytes| bytes.len()),
         })),
     )

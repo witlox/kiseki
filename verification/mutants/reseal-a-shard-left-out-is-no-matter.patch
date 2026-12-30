@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -230,7 +230,7 @@
+         // What changes its place while a pass goes on can be missed by it. So one that had something
+         // to do is not the last.
+         let nothing = pass.left + pass.done == 0;
+-        let is_last = is_over && nothing && !pass.has_gaps && !pass.left_one_out;
++        let is_last = is_over && nothing && !pass.has_gaps;
+         if pass.done > 0 || pass.has_gaps || is_last {
+             pass.in_vain = 0;
+         } else if is_over {

@@ -55,7 +55,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
-use kiseki_chunk::{AsyncChunkOps, ChunkError, FragmentSet, Held, WHOLE_COPY};
+use kiseki_chunk::{AsyncChunkOps, ChunkError, FragmentSet, Held, StoredSet, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 
@@ -68,6 +68,7 @@ pub mod peer;
 pub mod placement;
 pub mod reclaim;
 pub mod repair_tracker;
+pub mod reseal;
 pub mod scrub;
 pub mod scrub_adapters;
 pub mod scrub_scheduler;
@@ -495,9 +496,9 @@ impl ClusteredChunkStore {
 
         // Fragments of two sets do not make a chunk. Every whole copy does.
         let mut sets: std::collections::HashMap<Option<FragmentSet>, usize> = [(None, 0)].into();
-        let mut answered = |has: Vec<FragmentSet>| {
-            for set in has {
-                let set = (min_fragments > 0).then_some(set);
+        let mut answered = |has: Vec<StoredSet>| {
+            for has in has {
+                let set = (min_fragments > 0).then_some(has.set);
                 *sets.entry(set).or_default() += 1;
             }
             sets.values().copied().max().unwrap_or(0)
@@ -819,7 +820,7 @@ impl ClusteredChunkStore {
                 return fragments;
             }
             for sets in &mut held {
-                sets.retain(|s| *s != set);
+                sets.retain(|s| s.set != set);
             }
         }
         Vec::new()
@@ -1418,7 +1419,7 @@ mod tests {
             &self,
             chunk_id: ChunkId,
             fragment_index: u32,
-        ) -> Result<Vec<FragmentSet>, FabricPeerError> {
+        ) -> Result<Vec<StoredSet>, FabricPeerError> {
             let store = self.store.lock().unwrap();
             let fragments = self.fragments.lock().unwrap();
             let there = if fragment_index == WHOLE_COPY {
@@ -1426,7 +1427,7 @@ mod tests {
             } else {
                 fragments.get(&(chunk_id, fragment_index))
             };
-            Ok(there.map(|f| f.auth_tag).into_iter().collect())
+            Ok(there.map(StoredSet::of).into_iter().collect())
         }
     }
 

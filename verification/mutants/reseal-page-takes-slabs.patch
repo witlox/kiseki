@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -99,7 +99,7 @@
+                     ChunkRefLocation::Hot { .. } => {
+                         page.named.push((row.tenant_id, named.clone()));
+                     }
+-                    ChunkRefLocation::Cold { .. } => page.in_slabs += 1,
++                    ChunkRefLocation::Cold { .. } => page.named.push((row.tenant_id, named.clone())),
+                 }
+             }
+         }

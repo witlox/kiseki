@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -653,7 +653,7 @@
+             // This node may have heard only now how far the clocks of the writers are.
+             last_yes.wall_ms = last_yes.wall_ms.max(self.scrub.log().settled_ms());
+         }
+-        if !all_decided(self.scrub.log(), &shards, *last_yes).await? {
++        if !all_decided(self.scrub.log(), &shards, *last_yes).await? && false {
+             return Ok(None);
+         }
+         let rows = self.scrub.live_rows().await?;

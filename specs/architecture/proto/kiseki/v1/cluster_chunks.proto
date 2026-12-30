@@ -50,6 +50,11 @@ service ClusterChunkService {
   // 16b's repair scrub to detect under-replication; not on the
   // hot read path.
   rpc HasFragment(HasFragmentRequest) returns (HasFragmentResponse);
+
+  // One step of sealing a chunk again under a later system key, asked for by
+  // the leader of a shard that has the chunk (ADR-003 Rev 3, "Retiring an
+  // epoch"). A step can be asked for again.
+  rpc Reseal(ResealRequest) returns (ResealResponse);
 }
 
 // ============================================================================
@@ -110,6 +115,47 @@ message DeleteFragmentResponse {
   bool deleted = 1;
 }
 
+message ResealRequest {
+  // Under which epoch does this node seal, and does it take parts now?
+  message SealsUnder {}
+
+  // Put this part of the chunk on the disk. The answer comes when it is there
+  // and was read back. A whole copy takes the place of the one of an earlier
+  // epoch; a fragment is kept beside the others.
+  message Keep {
+    uint32 fragment_index = 1;
+    AffinityPoolId pool_id = 2;
+    Envelope part = 3;
+    // SHA-256 of the ciphertext in `part`.
+    bytes digest = 4;
+  }
+
+  // Remove this fragment of the epoch `up_to` and earlier ones, if the one of
+  // `kept` is still here as `Keep` left it.
+  message DropOlder {
+    ChunkId chunk_id = 1;
+    uint32 fragment_index = 2;
+    // The authentication tag of the ciphertext that stays.
+    bytes kept = 3;
+    uint64 up_to = 4;
+  }
+
+  oneof step {
+    SealsUnder seals_under = 1;
+    Keep keep = 2;
+    DropOlder drop_older = 3;
+  }
+}
+
+message ResealResponse {
+  // Of `Keep` and `DropOlder`: it was done, or there was nothing to do. Of
+  // `SealsUnder`: the node takes parts now. If not, no other holder is asked
+  // to keep one either: each would have the chunk twice, and nothing would go.
+  bool done = 1;
+  // Of `SealsUnder`. 0: the node has no key.
+  uint64 epoch = 2;
+}
+
 message HasFragmentRequest {
   ChunkId chunk_id = 1;
   uint32  fragment_index = 2;
@@ -120,6 +166,9 @@ message HasFragmentResponse {
   // The authentication tag of each ciphertext of which the node has this
   // fragment. Empty: it does not have the fragment.
   repeated bytes auth_tags = 3;
+  // The epoch of the system key of each, in the same order. A node of an
+  // earlier version does not say them.
+  repeated uint64 epochs = 4;
   // Local-only: how old is the fragment relative to the receiving
   // node's clock. Useful for the orphan-fragment-scrub TTL check
   // when comparing across peers.

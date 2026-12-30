@@ -2242,7 +2242,20 @@ impl InMemoryGateway {
         chunk: &kiseki_common::ids::ChunkRef,
         env: &envelope::Envelope,
     ) -> Result<(Vec<u8>, std::time::Instant), GatewayError> {
-        use kiseki_crypto::object_key::{open_object, unwrap_object_secret, wrapped_secret_epoch};
+        let (secret, not_after) = self.secret_of(tenant, chunk).await?;
+        let master = self.master_key_for(env.system_epoch)?;
+        let opened = kiseki_crypto::object_key::open_object(&self.aead, &master, &secret, env);
+        let plaintext = opened.map_err(|e| GatewayError::Upstream(e.to_string()))?;
+        Ok((plaintext, not_after))
+    }
+
+    /// The secret on a reference, and until when the tenant's key was confirmed.
+    async fn secret_of(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+        chunk: &kiseki_common::ids::ChunkRef,
+    ) -> Result<(kiseki_crypto::object_key::ObjectSecret, std::time::Instant), GatewayError> {
+        use kiseki_crypto::object_key::{unwrap_object_secret, wrapped_secret_epoch};
         if chunk.wrapped_secret.is_empty() {
             return Err(GatewayError::Upstream(format!(
                 "chunk {:?} has no wrapped secret; only ADR-003 Rev 2 data is readable (GH #332)",
@@ -2263,10 +2276,61 @@ impl InMemoryGateway {
         let secret =
             unwrap_object_secret(&self.aead, &kek, &chunk.chunk_id.0, &chunk.wrapped_secret)
                 .map_err(|e| GatewayError::Upstream(e.to_string()))?;
-        let master = self.master_key_for(env.system_epoch)?;
-        let plaintext = open_object(&self.aead, &master, &secret, env)
-            .map_err(|e| GatewayError::Upstream(e.to_string()))?;
-        Ok((plaintext, not_after))
+        Ok((secret, not_after))
+    }
+
+    /// Whether the tenant's key can be had, so that the chunk can be opened.
+    ///
+    /// # Errors
+    /// It cannot.
+    pub async fn can_open(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+        chunk: &kiseki_common::ids::ChunkRef,
+    ) -> Result<(), GatewayError> {
+        self.secret_of(tenant, chunk).await.map(drop)
+    }
+
+    /// A stored chunk under the key of `epoch`, which must be the one that this node seals under
+    /// now (ADR-003 Rev 3). It is what anybody else would make of it.
+    ///
+    /// # Errors
+    /// The tenant's key or the system's cannot be had, or `old` is not the chunk.
+    pub async fn seal_again(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+        chunk: &kiseki_common::ids::ChunkRef,
+        old: &envelope::Envelope,
+        epoch: u64,
+    ) -> Result<envelope::Envelope, GatewayError> {
+        use kiseki_crypto::object_key::{open_object, seal_object};
+        let fault = |e: kiseki_crypto::error::CryptoError| GatewayError::Upstream(e.to_string());
+        let (secret, _) = self.secret_of(tenant, chunk).await?;
+        let old_master = self.master_key_for(old.system_epoch)?;
+        let master = self.master_key()?;
+        if master.epoch.0 != epoch || old.chunk_id != chunk.chunk_id {
+            let why = "the key or the chunk is another one than was asked for";
+            return Err(GatewayError::ServiceUnavailable(why.into()));
+        }
+        let plaintext = zeroize::Zeroizing::new(
+            open_object(&self.aead, &old_master, &secret, old).map_err(fault)?,
+        );
+        let new = seal_object(&self.aead, &master, &chunk.chunk_id, &secret, &plaintext);
+        let new = new.map_err(fault)?;
+        // The old one goes, so this is the last time that anybody can compare them.
+        let again = open_object(&self.aead, &master, &secret, &new).map_err(fault)?;
+        if zeroize::Zeroizing::new(again) != plaintext {
+            return Err(GatewayError::Upstream(
+                "a chunk sealed again is another one".into(),
+            ));
+        }
+        Ok(new)
+    }
+
+    /// The epoch that this node seals under now.
+    #[must_use]
+    pub fn seals_under(&self) -> Option<u64> {
+        self.master_key().ok().map(|key| key.epoch.0)
     }
 
     /// Whether the system master key is installed (GH #109 readiness).

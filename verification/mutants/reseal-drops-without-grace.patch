@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -645,7 +645,7 @@
+         let Some(last_yes) = &mut batch.last_yes else {
+             return Ok(Some(Finished::default()));
+         };
+-        if last_yes.at.elapsed() < self.grace {
++        if false {
+             return Ok(None);
+         }
+         let shards = self.scrub.shards_caught_up().await?;

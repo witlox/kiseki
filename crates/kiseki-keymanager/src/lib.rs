@@ -33,6 +33,7 @@ pub mod provider;
 pub mod raft;
 pub mod raft_store;
 pub mod retention;
+pub mod retirement;
 pub mod rewrap_worker;
 pub mod rotation_monitor;
 pub mod store;

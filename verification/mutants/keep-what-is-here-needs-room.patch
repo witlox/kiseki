@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -44,7 +44,7 @@
+     // Also if it has that fragment: what became of its bytes is not known. It gives their space
+     // back, so that needs no room, and a full node can let the older one go.
+     let bytes = &part.ciphertext;
+-    let written = Written::durably(store, bytes, digest, !is_here, |store, bytes| {
++    let written = Written::durably(store, bytes, digest, { let _ = is_here; true }, |store, bytes| {
+         let extent = store.alloc(bytes.len() as u64, store.tier_of(pool))?;
+         let written = store.device.write(&extent, bytes);
+         Ok((vec![extent], written.err()))

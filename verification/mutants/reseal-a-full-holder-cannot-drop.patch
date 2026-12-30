@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -401,7 +401,7 @@
+     /// # Errors
+     /// It is not asked now, and so nobody is.
+     fn is_asked_first(&self, node: u64, lacks: bool) -> Result<bool, String> {
+-        if lacks && self.full.lock().lock_or_die("reseal.full").contains(&node) {
++        if (lacks || true) && self.full.lock().lock_or_die("reseal.full").contains(&node) {
+             return Err(format!("node {node} takes no parts, it is nearly full"));
+         }
+         match self.failing().get(&node) {

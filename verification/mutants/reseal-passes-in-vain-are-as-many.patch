@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -234,7 +234,7 @@
+         if pass.done > 0 || pass.has_gaps || is_last {
+             pass.in_vain = 0;
+         } else if is_over {
+-            pass.in_vain += 1;
++            pass.in_vain += 0;
+         }
+         let left = pass.left + pass.in_slabs;
+         let left = if is_last { left } else { left.max(1) };

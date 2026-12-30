@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -238,7 +238,7 @@
+ 
+ /// So many yeses in a row, and it is one like the others again. One that fails now and then would
+ /// have the others store a good part of the chunks twice otherwise.
+-const MAKE_GOOD: usize = 32;
++const MAKE_GOOD: usize = 9999;
+ 
+ struct Failing {
+     in_a_row: usize,

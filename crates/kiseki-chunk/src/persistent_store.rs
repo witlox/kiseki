@@ -31,10 +31,13 @@ use crate::persistent::FjallMetaStore;
 use crate::pool::AffinityPool;
 use crate::reclaim_fence_kernel::can_gc_chunk_with_hold;
 mod evacuate;
+mod keep;
 
 pub use evacuate::{DeviceError, DeviceId, Emptied, Evacuator, Forgot, Left, OnIt, Pass, Step};
 
-use crate::store::{ChunkOps, FragmentSet, OnDevice, SegmentPart, AUDIT_SEGMENTS, WHOLE_COPY};
+use crate::store::{
+    ChunkOps, FragmentSet, OnDevice, SegmentPart, StoredSet, AUDIT_SEGMENTS, WHOLE_COPY,
+};
 
 /// `data + parity` are two `u8`s (`EcStrategy::Ec`).
 const MAX_FRAGMENT_INDEX: u32 = 2 * u8::MAX as u32;
@@ -597,7 +600,8 @@ impl PersistentChunkStore {
     #[must_use]
     pub fn flusher(&self) -> ChunkFlusher {
         ChunkFlusher {
-            device: self.device_handle(),
+            // Also if it has one device only: the pool counts the syncs that fail.
+            device: std::sync::Arc::clone(&self.pool) as _,
             meta: self.meta.flusher(),
             released: std::sync::Arc::clone(&self.released),
             shared: std::sync::Arc::clone(&self.shared_flush),
@@ -836,6 +840,33 @@ impl PersistentChunkStore {
             tenant_wrapped_material: record.tenant_wrapped_material.clone(),
             chunk_id: ChunkId(record.chunk_id),
         })
+    }
+
+    /// The bytes of this fragment are written. The record takes the place of the
+    /// one of the same set.
+    fn record_fragment(&self, record: FragmentRecord) -> Result<(), ChunkError> {
+        let (chunk_id, index) = (ChunkId(record.chunk_id), record.fragment_index);
+        let (set, pool) = (record.auth_tag, record.pool_name.clone());
+        let _changing = self.one_at_a_time(&chunk_id);
+        self.meta.put_fragment(&record)?;
+        let old = {
+            let mut fragments = self
+                .fragments
+                .lock()
+                .lock_or_die("persistent_store.fragments");
+            let sets = fragments.entry((chunk_id, index)).or_default();
+            let old = sets.iter().position(|f| f.auth_tag == set);
+            let old = old.map(|at| sets.swap_remove(at));
+            sets.push(record);
+            old
+        };
+        self.count_segment(chunk_id, Some(index), &pool);
+        // Space is given back once the new record is stored.
+        if let Some(old) = old {
+            self.release(&[old.extent()]);
+        }
+        self.forget_away(&chunk_id, &[(index, set)]);
+        Ok(())
     }
 
     /// It is stored now under the name `pool`.
@@ -1398,29 +1429,35 @@ impl ChunkOps for PersistentChunkStore {
             tenant_epoch: fragment.tenant_epoch.map(|e| e.0),
             tenant_wrapped_material: fragment.tenant_wrapped_material,
             pool_name: pool.to_owned(),
+            durable: false,
         };
 
-        let set = record.auth_tag;
-        let _changing = self.one_at_a_time(&chunk_id);
-        self.meta.put_fragment(&record)?;
-        let old = {
-            let mut fragments = self
-                .fragments
-                .lock()
-                .lock_or_die("persistent_store.fragments");
-            let sets = fragments.entry((chunk_id, index)).or_default();
-            let old = sets.iter().position(|f| f.auth_tag == set);
-            let old = old.map(|at| sets.swap_remove(at));
-            sets.push(record);
-            old
-        };
-        self.count_segment(chunk_id, Some(index), pool);
-        // Space is given back once the new record is stored.
-        if let Some(old) = old {
-            self.release(&[old.extent()]);
+        self.record_fragment(record)
+    }
+
+    fn keep_durably(
+        store: &parking_lot::RwLock<Self>,
+        index: u32,
+        part: Envelope,
+        pool: &str,
+        digest: [u8; 32],
+        kept: &dyn Fn(),
+    ) -> Result<(), ChunkError> {
+        if index == WHOLE_COPY {
+            keep::whole(store, part, digest, kept)
+        } else {
+            keep::fragment(store, index, part, pool, digest, kept)
         }
-        self.forget_away(&chunk_id, &[(index, set)]);
-        Ok(())
+    }
+
+    fn drop_older(
+        &mut self,
+        chunk_id: &ChunkId,
+        index: u32,
+        kept: FragmentSet,
+        up_to: u64,
+    ) -> Result<bool, ChunkError> {
+        self.drop_sets_up_to(chunk_id, index, kept, up_to)
     }
 
     fn read_fragment(
@@ -1448,20 +1485,28 @@ impl ChunkOps for PersistentChunkStore {
         })
     }
 
-    fn fragment_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<FragmentSet> {
+    fn fragment_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<StoredSet> {
         if index == WHOLE_COPY {
             let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
             // An empty file is a whole copy of nothing.
             let copy = chunks.get(chunk_id);
             let copy = copy.filter(|e| e.record.refcount > 0 && !e.is_without_bytes());
-            return copy.map(|e| e.record.auth_tag).into_iter().collect();
+            let copy = copy.map(|e| StoredSet {
+                epoch: e.record.system_epoch,
+                set: e.record.auth_tag,
+            });
+            return copy.into_iter().collect();
         }
         let fragments = self
             .fragments
             .lock()
             .lock_or_die("persistent_store.fragments");
         let sets = fragments.get(&(*chunk_id, index)).into_iter().flatten();
-        sets.map(|f| f.auth_tag).collect()
+        sets.map(|f| StoredSet {
+            epoch: f.system_epoch,
+            set: f.auth_tag,
+        })
+        .collect()
     }
 
     fn delete_fragment(
@@ -1792,7 +1837,7 @@ mod tests {
 
     /// What is on the disks of a server that is killed now: the files as they
     /// are while the store is open. To close it would save more.
-    fn killed(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    pub(super) fn killed(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
         fn copy(from: &Path, to: &Path) {
             if from.is_file() {
                 std::fs::copy(from, to).unwrap();
@@ -1811,7 +1856,7 @@ mod tests {
         (to.join("dev"), to.join("meta"))
     }
 
-    fn as_the_server_runs_it(dir: &Path) -> PersistentChunkStore {
+    pub(super) fn as_the_server_runs_it(dir: &Path) -> PersistentChunkStore {
         let (dev, meta) = (dir.join("dev"), dir.join("meta"));
         let store = PersistentChunkStore::init(&dev, &meta, 64 * 1024 * 1024).unwrap();
         store.set_sync_per_write(false);
@@ -2352,6 +2397,7 @@ mod tests {
             assert!(store.read_fragment(&id, 3, Some([3; 16])).is_err());
             let mut sets = store.fragment_sets(&id, 3);
             sets.sort_unstable();
+            let sets: Vec<_> = sets.iter().map(|s| s.set).collect();
             assert_eq!(sets, [[1; 16], [2; 16]], "{opened}");
             assert_eq!(store.list_fragments(&id), [3]);
             // F-D7: the search for orphans has to hear of it.

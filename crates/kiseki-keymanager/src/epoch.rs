@@ -10,6 +10,7 @@ use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::keys::SystemMasterKey;
 
 use crate::error::KeyManagerError;
+use crate::retirement::Retirement;
 
 /// Metadata about a key epoch.
 #[derive(Clone, Debug)]
@@ -62,4 +63,20 @@ pub trait KeyManagerOps: Send + Sync {
 
     /// List all epochs and their status.
     async fn list_epochs(&self) -> Vec<EpochInfo>;
+
+    /// Ask that nothing needs `wanted.up_to` and the epochs before it any more
+    /// (ADR-003 Rev 3). Only the replicated key group can keep that in mind.
+    async fn retire(&self, _wanted: Retirement) -> Result<(), KeyManagerError> {
+        Err(KeyManagerError::Unavailable)
+    }
+
+    /// Give a retirement up.
+    async fn cancel_retirement(&self, _id: uuid::Uuid) -> Result<(), KeyManagerError> {
+        Err(KeyManagerError::Unavailable)
+    }
+
+    /// The retirement that goes on.
+    async fn retirement(&self) -> Option<Retirement> {
+        None
+    }
 }

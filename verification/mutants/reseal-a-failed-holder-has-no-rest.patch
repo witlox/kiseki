@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -405,7 +405,7 @@
+             return Err(format!("node {node} takes no parts, it is nearly full"));
+         }
+         match self.failing().get(&node) {
+-            Some(its) if its.in_a_row >= FAILS && its.at.elapsed() < self.rest => {
++            Some(its) if its.in_a_row > 9999 && its.at.elapsed() < self.rest => {
+                 Err(its.why.clone())
+             }
+             its => Ok(its.is_some()),

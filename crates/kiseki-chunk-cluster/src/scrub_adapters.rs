@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kiseki_chunk::{pool_of, AsyncChunkOps, FragmentSet, WHOLE_COPY};
+use kiseki_chunk::{pool_of, AsyncChunkOps, StoredSet, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId, OrgId};
 
 use crate::peer::FabricPeer;
@@ -66,7 +66,7 @@ impl FabricAvailabilityOracle {
 
     /// The sets of which `node` has the fragment. One that cannot be asked has
     /// none, so that the scrub repairs it.
-    async fn ask(&self, node: u64, chunk_id: ChunkId, fragment_index: u32) -> Vec<FragmentSet> {
+    async fn ask(&self, node: u64, chunk_id: ChunkId, fragment_index: u32) -> Vec<StoredSet> {
         if let Some((id, store)) = &self.local {
             if *id == node {
                 return store.fragment_sets(&chunk_id, fragment_index).await;
@@ -361,7 +361,7 @@ mod tests {
             &self,
             chunk_id: ChunkId,
             _fragment_index: u32,
-            _set: Option<FragmentSet>,
+            _set: Option<kiseki_chunk::FragmentSet>,
         ) -> Result<Envelope, FabricPeerError> {
             if !*self.present.lock().unwrap() {
                 return Err(FabricPeerError::NotFound);
@@ -388,10 +388,14 @@ mod tests {
             &self,
             _chunk_id: ChunkId,
             _fragment_index: u32,
-        ) -> Result<Vec<FragmentSet>, FabricPeerError> {
+        ) -> Result<Vec<StoredSet>, FabricPeerError> {
             self.has_calls.fetch_add(1, Ordering::SeqCst);
             let present = *self.present.lock().unwrap();
-            Ok(present.then_some([0; 16]).into_iter().collect())
+            let set = StoredSet {
+                epoch: 1,
+                set: [0; 16],
+            };
+            Ok(present.then_some(set).into_iter().collect())
         }
     }
 
@@ -541,7 +545,7 @@ mod tests {
             &self,
             chunk_id: ChunkId,
             fragment_index: u32,
-            _set: Option<FragmentSet>,
+            _set: Option<kiseki_chunk::FragmentSet>,
         ) -> Result<Envelope, FabricPeerError> {
             let bytes = self
                 .store
@@ -572,10 +576,14 @@ mod tests {
             &self,
             chunk_id: ChunkId,
             fragment_index: u32,
-        ) -> Result<Vec<FragmentSet>, FabricPeerError> {
+        ) -> Result<Vec<StoredSet>, FabricPeerError> {
             let store = self.store.lock().unwrap();
             let there = store.contains_key(&(chunk_id, fragment_index));
-            Ok(there.then_some(TEST_TAG).into_iter().collect())
+            let set = StoredSet {
+                epoch: 1,
+                set: TEST_TAG,
+            };
+            Ok(there.then_some(set).into_iter().collect())
         }
     }
 

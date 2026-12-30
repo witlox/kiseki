@@ -15,6 +15,7 @@ use kiseki_crypto::keys::SystemMasterKey;
 use crate::epoch::{EpochInfo, KeyManagerOps};
 use crate::error::KeyManagerError;
 use crate::metrics::{outcome, KeyManagerMetrics};
+use crate::retirement::Retirement;
 
 /// `KeyManagerOps` wrapper that records `KeyManagerMetrics` and
 /// emits tracing spans on every call.
@@ -98,5 +99,17 @@ impl KeyManagerOps for InstrumentedKeyManager {
             .epoch_count
             .set(i64::try_from(epochs.len()).unwrap_or(i64::MAX));
         epochs
+    }
+
+    async fn retire(&self, wanted: Retirement) -> Result<(), KeyManagerError> {
+        self.inner.retire(wanted).await
+    }
+
+    async fn cancel_retirement(&self, id: uuid::Uuid) -> Result<(), KeyManagerError> {
+        self.inner.cancel_retirement(id).await
+    }
+
+    async fn retirement(&self) -> Option<Retirement> {
+        self.inner.retirement().await
     }
 }

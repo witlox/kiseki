@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use kiseki_chunk::{AsyncChunkOps, ChunkError, FragmentSet, WHOLE_COPY};
+use kiseki_chunk::{AsyncChunkOps, ChunkError, FragmentSet, StoredSet, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId as RustChunkId, OrgId as RustOrgId};
 use kiseki_crypto::envelope::Envelope as RustEnvelope;
 use kiseki_proto::v1 as pb;
@@ -26,6 +26,7 @@ use kiseki_proto::v1::cluster_chunk_service_server::{
 use tonic::{Request, Response, Status};
 
 use crate::auth::{verify_fabric_san, FabricAuthError};
+use crate::peer::{ResealStep, Resealed};
 
 /// Test-only knobs surfaced via admin endpoints (see
 /// `kiseki-server::admin`). Process-global because the chunk-cluster
@@ -73,7 +74,12 @@ pub struct ClusterChunkServer {
     /// operator can subtract receiver phases from the sender's
     /// `transport` phase to derive the network-only component.
     metrics: Option<Arc<crate::FabricMetrics>>,
+    /// Under which epoch this node seals now. `None`: it cannot tell.
+    seals_under: Option<SealsUnder>,
 }
+
+/// Says the epoch of the system key that a node seals under, if it has one.
+pub type SealsUnder = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 impl ClusterChunkServer {
     /// Build a server delegating to `local`.
@@ -84,7 +90,15 @@ impl ClusterChunkServer {
             default_pool: default_pool.into(),
             maintenance: None,
             metrics: None,
+            seals_under: None,
         }
+    }
+
+    /// Without it, nothing is sealed again in a cluster with this node.
+    #[must_use]
+    pub fn with_seals_under(mut self, seals_under: SealsUnder) -> Self {
+        self.seals_under = Some(seals_under);
+        self
     }
 
     /// Builder: attach the fabric metrics so receiver-side
@@ -140,6 +154,7 @@ impl ClusterChunkServer {
             default_pool: self.default_pool.clone(),
             maintenance: self.maintenance.clone(),
             metrics: self.metrics.clone(),
+            seals_under: self.seals_under.clone(),
         }
     }
 
@@ -259,8 +274,17 @@ impl ClusterChunkServer {
         &self,
         chunk_id: RustChunkId,
         fragment_index: u32,
-    ) -> Vec<FragmentSet> {
+    ) -> Vec<StoredSet> {
         self.local.fragment_sets(&chunk_id, fragment_index).await
+    }
+
+    /// Shared handler for `Reseal`.
+    ///
+    /// # Errors
+    /// Of a [`ResealStep::Keep`]: the part may not be on the disk.
+    pub(crate) async fn handle_reseal(&self, step: ResealStep) -> Result<Resealed, ChunkError> {
+        let epoch = self.seals_under.as_ref().and_then(|says| says());
+        crate::reseal::done_here(self.local.as_ref(), epoch, step).await
     }
 
     /// Wrap into a tonic server with the [`fabric_san_interceptor`]
@@ -391,10 +415,46 @@ impl ClusterChunkService for ClusterChunkServer {
         let req = request.into_inner();
         let chunk_id = proto_chunk_id_to_rust(req.chunk_id.as_ref())?;
         let sets = self.handle_fragment_sets(chunk_id, req.fragment_index);
+        let sets = sets.await;
         Ok(Response::new(pb::HasFragmentResponse {
-            auth_tags: sets.await.into_iter().map(Vec::from).collect(),
+            auth_tags: sets.iter().map(|s| s.set.to_vec()).collect(),
+            epochs: sets.iter().map(|s| s.epoch).collect(),
             stored_age_ms: 0,
         }))
+    }
+
+    async fn reseal(
+        &self,
+        request: Request<pb::ResealRequest>,
+    ) -> Result<Response<pb::ResealResponse>, Status> {
+        use pb::reseal_request::Step;
+        let bad = |why: &str| Status::invalid_argument(why);
+        let step = request.into_inner().step;
+        let step = match step.ok_or_else(|| bad("step missing"))? {
+            Step::SealsUnder(_) => ResealStep::SealsUnder,
+            Step::Keep(keep) => {
+                let part = keep.part.ok_or_else(|| bad("part missing"))?;
+                let pool = keep.pool_id.as_ref();
+                ResealStep::Keep {
+                    index: keep.fragment_index,
+                    pool: pool.map_or_else(|| self.default_pool.clone(), proto_pool_to_string),
+                    part: proto_envelope_to_rust(part)
+                        .map_err(|e| bad(&format!("bad envelope: {e}")))?,
+                    digest: <[u8; 32]>::try_from(keep.digest)
+                        .map_err(|_| bad("digest must be 32 bytes"))?,
+                }
+            }
+            Step::DropOlder(older) => ResealStep::DropOlder {
+                chunk_id: proto_chunk_id_to_rust(older.chunk_id.as_ref())?,
+                index: older.fragment_index,
+                kept: FragmentSet::try_from(older.kept)
+                    .map_err(|_| bad("kept must be 16 bytes"))?,
+                up_to: older.up_to,
+            },
+        };
+        let resealed = self.handle_reseal(step).await;
+        let Resealed { done, epoch } = resealed.map_err(|e| chunk_err_to_status(&e))?;
+        Ok(Response::new(pb::ResealResponse { done, epoch }))
     }
 }
 
@@ -722,7 +782,7 @@ mod tests {
             .await
             .expect("put");
         let there = server.handle_fragment_sets(env.chunk_id, 0).await;
-        assert_eq!(there, [env.auth_tag]);
+        assert_eq!(there, [StoredSet::of(&env)]);
         let whole = server.handle_fragment_sets(env.chunk_id, WHOLE_COPY).await;
         assert!(whole.is_empty(), "a fragment is not a whole copy");
 
@@ -1001,10 +1061,10 @@ mod tests {
             &self,
             chunk_id: ChunkId,
             fragment_index: u32,
-        ) -> Result<Vec<FragmentSet>, crate::peer::FabricPeerError> {
+        ) -> Result<Vec<StoredSet>, crate::peer::FabricPeerError> {
             let store = self.store.lock().unwrap();
             let fragment = store.get(&(chunk_id, fragment_index));
-            Ok(fragment.map(|f| f.auth_tag).into_iter().collect())
+            Ok(fragment.map(StoredSet::of).into_iter().collect())
         }
     }
 

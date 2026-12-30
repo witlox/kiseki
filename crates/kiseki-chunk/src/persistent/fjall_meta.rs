@@ -524,6 +524,7 @@ mod tests {
             tenant_epoch: None,
             tenant_wrapped_material: None,
             pool_name: String::new(),
+            durable: false,
         };
         let changes: [&dyn Fn() -> Result<(), ChunkError>; 5] = [
             &|| store.put_chunk(&sample(7)),
@@ -609,6 +610,7 @@ mod tests {
             tenant_epoch: Some(3),
             tenant_wrapped_material: Some(vec![4; 8]),
             pool_name: String::new(),
+            durable: false,
         };
         store.put_fragment(&f).unwrap();
         let back = store.iter_fragments().unwrap();
@@ -638,6 +640,7 @@ mod tests {
                     tenant_epoch: None,
                     tenant_wrapped_material: None,
                     pool_name: String::new(),
+                    durable: false,
                 })
                 .unwrap();
         }

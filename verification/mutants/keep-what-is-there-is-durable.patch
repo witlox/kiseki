@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -35,7 +35,7 @@
+         let store = store.read();
+         let mut here = store.fragments_of(&chunk_id, index).into_iter();
+         let ours = here.find(|f| f.auth_tag == set);
+-        if ours.as_ref().is_some_and(|f| f.durable) {
++        if ours.is_some() {
+             kept();
+             return Ok(());
+         }

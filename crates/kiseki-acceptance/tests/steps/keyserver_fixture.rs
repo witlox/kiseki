@@ -416,6 +416,16 @@ impl KeyserverFixture {
         said["epoch"].as_u64().ok_or(format!("no epoch: {said}"))
     }
 
+    /// Retire the system keys up to `epoch` as a cluster admin does (#365).
+    ///
+    /// # Errors
+    /// The command failed.
+    pub fn retire_system_keys(&self, epoch: u64) -> Result<serde_json::Value, String> {
+        let files = self.write_client_cert("ops", Some("admin"), None);
+        let args = ["retire", "--up-to", &epoch.to_string(), "--reason", "old"];
+        self.admin_keys(&args, &files)
+    }
+
     /// Crypto-shred `tenant` on this keyserver (I-K15) as its admin does
     /// (#363, D26a): `kiseki-admin keys shred` with a certificate whose SAN
     /// names the tenant and whose OU is `tenant-admin`.

@@ -1,0 +1,29 @@
+--- a/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
++++ b/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
+@@ -229,7 +229,7 @@
+         // its place only once the frame is whole: a caller may give up
+         // meanwhile, and the next frame must not begin inside of this one.
+         let mut guard = self.inner.lock().await;
+-        let mut inner = match guard.take() {
++        if guard.is_none() { *guard = Some(self.establish_connection().await.map_err(|e| FabricPeerError::Unavailable(e.to_string()))?); } let mut held = guard; let mut guard = None; let inner = held.as_mut().unwrap(); #[cfg(any())] let mut inner = match guard.take() {
+             Some(inner) => inner,
+             None => self
+                 .establish_connection()
+@@ -247,7 +247,6 @@
+             match build_request_header(request_id, verb_tag, req_meta.len(), req_bulk.len()) {
+                 Ok(header) => header,
+                 Err(e) => {
+-                    *guard = Some(inner);
+                     return Err(FabricPeerError::Transport(format!("encode header: {e}")));
+                 }
+             };
+@@ -282,7 +281,8 @@
+         // Transport error or a half-written frame: the connection is gone,
+         // and the next call reconnects.
+         written.map_err(FabricPeerError::Transport)?;
+-        *guard = Some(inner);
++        let _: &mut Option<Inner> = &mut guard;
++        drop(held);
+         // Release the inner lock before awaiting the response so
+         // other concurrent calls can write their requests in
+         // parallel (true multiplex on the same connection).

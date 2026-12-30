@@ -143,6 +143,16 @@ pub enum KeyCommand {
         /// Objection window, fixed at proposal, ms.
         window_ms: u64,
     },
+    /// System key group: a cluster admin asks that nothing needs these epochs
+    /// any more (ADR-003 Rev 3). Refused if they are not before the current
+    /// one, or are being retired already.
+    RetireEpochs(crate::retirement::Retirement),
+    /// The retirement with this id is not wanted any more. Another one, that
+    /// has begun since, goes on.
+    CancelRetirement {
+        /// The retirement's id.
+        id: uuid::Uuid,
+    },
 }
 
 // I-K8: Display never prints key material.
@@ -173,6 +183,8 @@ impl std::fmt::Display for KeyCommand {
             Self::ProposeTenantShredUnchecked {
                 tenant, proposer, ..
             } => write!(f, "ProposeTenantShredUnchecked({tenant}, by {proposer})"),
+            Self::RetireEpochs(r) => write!(f, "RetireEpochs(up to {}, by {})", r.up_to, r.by),
+            Self::CancelRetirement { id } => write!(f, "CancelRetirement({id})"),
         }
     }
 }
@@ -261,7 +273,9 @@ impl StateMachine {
             | KeyCommand::ApproveTenantShred { .. }
             | KeyCommand::RespondTenantShred { .. }
             | KeyCommand::ExecuteTenantShred { .. }
-            | KeyCommand::SetGroupProfile { .. } => {}
+            | KeyCommand::SetGroupProfile { .. }
+            | KeyCommand::RetireEpochs(_)
+            | KeyCommand::CancelRetirement { .. } => {}
         }
     }
 }

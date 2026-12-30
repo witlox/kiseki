@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -95,7 +95,7 @@
+     let is_older = |store: &PersistentChunkStore| {
+         let here = store.fragment_sets(&id, WHOLE_COPY);
+         let here = here.first().ok_or(ChunkError::NotFound(id))?;
+-        Ok::<_, ChunkError>(here.epoch < epoch)
++        Ok::<_, ChunkError>(here.epoch != epoch)
+     };
+     // What is here now is synced too, and is still what was asked for. If it is this call's, nothing
+     // was lost on the way. Of another's it cannot be known whether a sync has failed before.

@@ -1,0 +1,339 @@
+//! When a cluster admin retires old system keys, the leader of each shard seals again what its
+//! objects have in the chunk stores (ADR-003 Rev 3). [`kiseki_chunk_cluster::reseal`] does it.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use kiseki_chunk_cluster::reclaim::all_caught_up;
+use kiseki_chunk_cluster::reseal::{Objects, Pace, Page, Resealer, Round, Sealing};
+use kiseki_chunk_cluster::ShardSource;
+use kiseki_common::ids::{ChunkRef, CompositionId, OrgId, ShardId};
+use kiseki_common::ChunkRefLocation;
+use kiseki_composition::composition::CompositionStore;
+use kiseki_crypto::envelope::Envelope;
+use kiseki_gateway::mem_gateway::InMemoryGateway;
+use kiseki_keymanager::keyserver_client::Retiring;
+use kiseki_log::traits::LogOps;
+use tokio::sync::watch;
+
+use crate::cluster_control::OpenRaftControlStore;
+use crate::small_reclaim::rows_caught_up;
+
+/// So many objects are looked up at once.
+const PAGE: usize = 1000;
+
+/// Between two rounds that found nothing to do: a write that was on its way can come late.
+const IDLE: Duration = Duration::from_secs(3600);
+
+/// The keys and the nodes that this node knows of.
+pub(crate) struct Here {
+    pub(crate) gateway: Arc<InMemoryGateway>,
+    /// Those that it was started with, itself included.
+    pub(crate) nodes: Vec<u64>,
+    pub(crate) control: Option<Arc<OpenRaftControlStore>>,
+}
+
+#[async_trait]
+impl Sealing for Here {
+    fn seals_under(&self) -> Option<u64> {
+        self.gateway.seals_under()
+    }
+
+    async fn nodes(&self) -> Result<Vec<u64>, String> {
+        let mut nodes: BTreeSet<u64> = self.nodes.iter().copied().collect();
+        if let Some(control) = &self.control {
+            nodes.extend(control.voters().into_iter().map(|(id, _)| id));
+            for gone in control.state().evicted_nodes().await {
+                nodes.remove(&gone.0);
+            }
+        }
+        Ok(nodes.into_iter().collect())
+    }
+
+    async fn can_open(&self, tenant: OrgId, named: &ChunkRef) -> Result<(), String> {
+        let can = self.gateway.can_open(tenant, named).await;
+        can.map_err(|e| e.to_string())
+    }
+
+    async fn seal_again(
+        &self,
+        tenant: OrgId,
+        named: &ChunkRef,
+        old: &Envelope,
+        epoch: u64,
+    ) -> Result<Envelope, String> {
+        let new = self.gateway.seal_again(tenant, named, old, epoch).await;
+        new.map_err(|e| e.to_string())
+    }
+}
+
+/// What the objects of some shards name.
+struct Led {
+    rows: Arc<CompositionStore>,
+    shards: HashSet<ShardId>,
+}
+
+#[async_trait]
+impl Objects for Led {
+    async fn page(&self, after: Option<CompositionId>) -> Result<Page, String> {
+        let rows = Arc::clone(&self.rows);
+        let read = move || {
+            let frozen = rows.with_storage_locked(|s| s.freeze())?;
+            frozen.rows_after(after, PAGE)
+        };
+        let read = tokio::task::spawn_blocking(read).await;
+        let rows = read.map_err(|e| e.to_string())?;
+        let rows = rows.map_err(|e| e.to_string())?;
+        let mut page = Page::default();
+        if rows.len() == PAGE {
+            page.last = rows.last().map(|(row, _)| row.id);
+        }
+        for (row, shard) in rows {
+            if !shard.is_some_and(|shard| self.shards.contains(&shard)) {
+                continue;
+            }
+            for (i, named) in row.chunks.iter().enumerate() {
+                match row.location_for(i) {
+                    ChunkRefLocation::Hot { .. } => {
+                        page.named.push((row.tenant_id, named.clone()));
+                    }
+                    ChunkRefLocation::Cold { .. } => page.in_slabs += 1,
+                }
+            }
+        }
+        Ok(page)
+    }
+}
+
+/// The shards that this node leads, each with its first and its last key. `None`: not known.
+type Shards = HashMap<ShardId, Option<([u8; 32], [u8; 32])>>;
+
+/// Once through all objects, in as many rounds as it takes.
+struct Pass {
+    request: Retiring,
+    /// The round looks at the objects of these.
+    led: Shards,
+    /// The rounds before are through with everything up to here.
+    at: Option<CompositionId>,
+    /// What they left for another pass.
+    left: u64,
+    in_slabs: u64,
+    done: u64,
+    /// The objects of a shard were not looked at from the start. It came later, or took the keys of
+    /// another one.
+    has_gaps: bool,
+    /// The rows of a shard were behind.
+    left_one_out: bool,
+    /// So many passes one after the other could do nothing of what is left.
+    in_vain: u32,
+}
+
+impl Pass {
+    fn new(request: Retiring, led: Shards) -> Self {
+        Self {
+            request,
+            led,
+            at: None,
+            left: 0,
+            in_slabs: 0,
+            done: 0,
+            has_gaps: false,
+            left_one_out: false,
+            in_vain: 0,
+        }
+    }
+
+    /// There is a shard, or a range of one, that `now` has and this pass had not.
+    fn lacks(&self, now: &Shards) -> bool {
+        now.iter()
+            .any(|(shard, keys)| self.led.get(shard) != Some(keys))
+    }
+}
+
+/// One per node.
+pub(crate) struct Walk {
+    pub(crate) resealer: Resealer,
+    pub(crate) log: Arc<dyn LogOps + Send + Sync>,
+    pub(crate) rows: Arc<CompositionStore>,
+    /// The shards that this node leads now.
+    pub(crate) leads: ShardSource,
+    pub(crate) retiring: watch::Receiver<Option<Retiring>>,
+    /// Between two rounds while something is left.
+    pub(crate) between: Duration,
+    pub(crate) sealed_again: prometheus::IntCounter,
+    pub(crate) left: prometheus::IntGauge,
+}
+
+/// The grace period of the chunk stores, within reason.
+pub(crate) fn between(grace: Duration) -> Duration {
+    grace.clamp(Duration::from_secs(1), Duration::from_secs(60))
+}
+
+impl Walk {
+    pub(crate) fn spawn(mut self) {
+        tokio::spawn(async move {
+            let mut pass = None;
+            loop {
+                let request = *self.retiring.borrow_and_update();
+                let Some(request) = request else {
+                    pass = None;
+                    self.left.set(0);
+                    if self.retiring.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                };
+                let is_last = self.go_on(&mut pass, request).await;
+                self.pause(pass.as_ref(), is_last).await;
+            }
+        });
+    }
+
+    async fn led(&self) -> Shards {
+        let mut led = Shards::new();
+        for shard in (self.leads)() {
+            let info = self.log.shard_health(shard).await.ok();
+            led.insert(shard, info.map(|info| (info.range_start, info.range_end)));
+        }
+        led
+    }
+
+    /// One round. Whether a whole pass has found nothing to do.
+    async fn go_on(&self, before: &mut Option<Pass>, request: Retiring) -> bool {
+        let led = self.led().await;
+        if led.is_empty() {
+            *before = None;
+            self.left.set(0);
+            return false;
+        }
+        let before_it = before.take().filter(|p| p.request == request);
+        let mut pass = if let Some(mut pass) = before_it {
+            pass.has_gaps |= pass.at.is_some() && pass.lacks(&led);
+            pass.led = led;
+            pass
+        } else {
+            // It is not known how many there are, but not that there are none.
+            self.left.set(self.left.get().max(1));
+            Pass::new(request, led)
+        };
+        let round = self.round(&mut pass).await;
+        self.sealed_again.inc_by(round.done);
+        pass.at = round.at;
+        pass.left += round.left;
+        pass.in_slabs += round.in_slabs;
+        pass.done += round.done;
+        pass.has_gaps |= pass.lacks(&self.led().await);
+        tell(&pass, &round);
+        let is_over = round.ended.is_none();
+        // What changes its place while a pass goes on can be missed by it. So one that had something
+        // to do is not the last.
+        let nothing = pass.left + pass.done == 0;
+        let is_last = is_over && nothing && !pass.has_gaps && !pass.left_one_out;
+        if pass.done > 0 || pass.has_gaps || is_last {
+            pass.in_vain = 0;
+        } else if is_over {
+            pass.in_vain += 1;
+        }
+        let left = pass.left + pass.in_slabs;
+        let left = if is_last { left } else { left.max(1) };
+        self.left.set(i64::try_from(left).unwrap_or(i64::MAX));
+        *before = Some(if is_over {
+            Pass {
+                in_vain: pass.in_vain,
+                ..Pass::new(request, pass.led)
+            }
+        } else {
+            pass
+        });
+        is_last
+    }
+
+    async fn round(&self, pass: &mut Pass) -> Round {
+        let mut shards = HashSet::new();
+        for shard in pass.led.keys().copied() {
+            match self.caught_up(shard).await {
+                Ok(()) => {
+                    shards.insert(shard);
+                }
+                Err(why) => {
+                    tracing::warn!(why, "retiring old system keys: a shard is left out for now");
+                    pass.left_one_out = true;
+                }
+            }
+        }
+        let objects = Led {
+            rows: Arc::clone(&self.rows),
+            shards,
+        };
+        let retiring = self.retiring.clone();
+        let request = pass.request;
+        let wanted = move || *retiring.borrow() == Some(request);
+        let (up_to, pace) = (request.up_to.0, Pace::default());
+        let round = self.resealer.round(&objects, pass.at, up_to, pace, &wanted);
+        round.await
+    }
+
+    /// The rows of the shard have all that was acknowledged before now. An object that is missing
+    /// here would not be looked at.
+    async fn caught_up(&self, shard: ShardId) -> Result<(), String> {
+        let log = self.log.as_ref();
+        let caught_up = all_caught_up(log, vec![shard]).await;
+        caught_up.map_err(|e| format!("shard {}: {e}", shard.0))?;
+        rows_caught_up(log, &self.rows, shard).await
+    }
+
+    /// A pass asks all holders of all chunks. So while nothing can be done, each waits longer.
+    fn wait(&self, pass: Option<&Pass>, is_last: bool) -> Duration {
+        let times = 1 << pass.map_or(0, |pass| pass.in_vain.min(12));
+        let wait = self.between.saturating_mul(times).min(IDLE);
+        if is_last {
+            IDLE
+        } else {
+            wait
+        }
+    }
+
+    /// Until there may be something to do again: at once for another request, or for a shard that this
+    /// node did not lead.
+    async fn pause(&mut self, pass: Option<&Pass>, is_last: bool) {
+        let until = tokio::time::Instant::now() + self.wait(pass, is_last);
+        while tokio::time::Instant::now() < until {
+            tokio::select! {
+                changed = self.retiring.changed() => {
+                    if changed.is_err() {
+                        // Nobody is left who could ask for another one.
+                        tokio::time::sleep(self.between).await;
+                    }
+                    return;
+                }
+                () = tokio::time::sleep(self.between) => {}
+            }
+            let led = self.led().await;
+            if pass.map_or(!led.is_empty(), |pass| pass.lacks(&led)) {
+                return;
+            }
+        }
+    }
+}
+
+fn tell(pass: &Pass, round: &Round) {
+    let Retiring { id, up_to } = pass.request;
+    let (up_to, done, left, in_slabs) = (up_to.0, round.done, round.left, round.in_slabs);
+    let why = round.why.as_deref().unwrap_or_default();
+    if let Some(ended) = &round.ended {
+        tracing::warn!(
+            %id, up_to, done, left, why, ended,
+            "retiring old system keys: a round ended early, and the next one goes on from there"
+        );
+    } else if done + left + in_slabs > 0 {
+        tracing::info!(
+            %id, up_to, done, left, in_slabs, why,
+            "retiring old system keys: all objects were looked at"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;

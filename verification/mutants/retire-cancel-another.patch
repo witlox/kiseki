@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -257,7 +257,7 @@
+     }
+ 
+     fn cancel(&mut self, id: &uuid::Uuid) -> KeyResponse {
+-        if self.retirement.as_ref().is_none_or(|r| r.id != *id) {
++        if self.retirement.is_none() {
+             return KeyResponse::RetirementRefused(format!("no retirement {id} goes on"));
+         }
+         self.retirement = None;

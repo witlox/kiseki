@@ -1,0 +1,20 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -66,8 +66,6 @@
+         written.may_be_recorded()?;
+         store.record_fragment(record)?;
+     }
+-    // The record too.
+-    written.flusher.flush()?;
+     let store = store.read();
+     let fragments = store.fragments.lock();
+     let mut fragments = fragments.lock_or_die("persistent_store.fragments");
+@@ -100,7 +98,7 @@
+     // What is here now is synced too, and is still what was asked for. If it is this call's, nothing
+     // was lost on the way. Of another's it cannot be known whether a sync has failed before.
+     let is_there = |flusher: &ChunkFlusher| {
+-        flusher.flush()?;
++        let _ = flusher;
+         let store = store.read();
+         if is_older(&store)? {
+             return Err(ChunkError::Io("an older copy came meanwhile".into()));

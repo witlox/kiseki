@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store/keep.rs
++++ b/crates/kiseki-chunk/src/persistent_store/keep.rs
+@@ -124,7 +124,7 @@
+         drop(chunks);
+         pool.and_then(|pool| store.tier_of(&pool))
+     };
+-    let written = Written::durably(store, &copy.ciphertext, digest, true, |store, bytes| {
++    let written = Written::durably(store, &copy.ciphertext, digest, false, |store, bytes| {
+         if bytes.is_empty() {
+             return Ok((Vec::new(), None));
+         }

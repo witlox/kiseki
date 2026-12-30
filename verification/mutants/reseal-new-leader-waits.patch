@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -303,7 +303,7 @@
+                 () = tokio::time::sleep(self.between) => {}
+             }
+             let led = self.led().await;
+-            if pass.map_or(!led.is_empty(), |pass| pass.lacks(&led)) {
++            if pass.is_none() && !led.is_empty() {
+                 return;
+             }
+         }

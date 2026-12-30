@@ -192,6 +192,18 @@ pub struct MasterKeyEpochs {
     /// (`kiseki_crypto::hkdf::master_key_check`, `I-K6`); empty if the
     /// keyserver did not say.
     pub checks: Vec<(KeyEpoch, Vec<u8>)>,
+    /// The epoch up to which all are being retired (ADR-003 Rev 3), and by
+    /// which request.
+    pub retiring: Option<Retiring>,
+}
+
+/// What the key group says of a [`crate::retirement::Retirement`] to a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retiring {
+    /// The request's id.
+    pub id: uuid::Uuid,
+    /// This epoch and all before it.
+    pub up_to: KeyEpoch,
 }
 
 /// How long an answer waits for those of the other keyservers.
@@ -261,6 +273,12 @@ async fn epochs_from(
         .map_err(|s| format!("keyserver {addr}: CurrentEpoch: {}", s.message()))?
         .into_inner();
     let profile = resp.profile.clone();
+    let retiring = resp.retirement.as_ref().and_then(|r| {
+        Some(Retiring {
+            id: uuid::Uuid::from_slice(&r.id).ok()?,
+            up_to: KeyEpoch(r.up_to),
+        })
+    });
     let checks = resp.checks.iter();
     let checks = checks.map(|c| (KeyEpoch(c.epoch), c.check.clone()));
     let checks: Vec<(KeyEpoch, Vec<u8>)> = checks.collect();
@@ -314,6 +332,7 @@ async fn epochs_from(
         fetched,
         profile,
         checks,
+        retiring,
     })
 }
 

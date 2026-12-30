@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -446,7 +446,7 @@
+             let Err(failed) = answer else {
+                 let mut failing = self.failing();
+                 if let Some(its) = failing.get_mut(&node) {
+-                    (its.in_a_row, its.yeses) = (0, its.yeses + 1);
++                    its.yeses += 1;
+                     if its.yeses >= MAKE_GOOD {
+                         failing.remove(&node);
+                     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -87,7 +87,7 @@
+         let rows = read.map_err(|e| e.to_string())?;
+         let rows = rows.map_err(|e| e.to_string())?;
+         let mut page = Page::default();
+-        if rows.len() == PAGE {
++        if rows.len() > PAGE {
+             page.last = rows.last().map(|(row, _)| row.id);
+         }
+         for (row, shard) in rows {

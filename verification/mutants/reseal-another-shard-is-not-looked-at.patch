@@ -1,0 +1,18 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -207,7 +207,6 @@
+         }
+         let before_it = before.take().filter(|p| p.request == request);
+         let mut pass = if let Some(mut pass) = before_it {
+-            pass.has_gaps |= pass.at.is_some() && pass.lacks(&led);
+             pass.led = led;
+             pass
+         } else {
+@@ -221,7 +220,6 @@
+         pass.left += round.left;
+         pass.in_slabs += round.in_slabs;
+         pass.done += round.done;
+-        pass.has_gaps |= pass.lacks(&self.led().await);
+         tell(&pass, &round);
+         let is_over = round.ended.is_none();
+         // What changes its place while a pass goes on can be missed by it. So one that had something

@@ -246,8 +246,11 @@ refcount data we explicitly decided not to store (ADR-017).
 A rotation seals what is new under the new epoch and leaves everything else
 as it is (`I-K6`). So the old master key is still worth stealing. This is how
 it stops being that. A cluster admin asks for it; nothing does it by itself
-after a rotation. Of this, "A node never goes back" is built (2026-12-29); the
-rest is not.
+after a rotation. Built are "A node never goes back" (2026-12-29) and steps 1
+to 4 (2026-12-30), with the limits under "The walk". The log and the small
+objects (5), the counts (6), the quiet days (7) and destroying the key (8) are
+not. **Until they are, no epoch can be retired to its end:** steps 1 to 4 take
+the chunks off the old key, and nothing says yet that nothing else needs it.
 
 ### What is sealed under an epoch
 
@@ -255,7 +258,7 @@ rest is not.
 |---|---|---|
 | chunks: fragments and whole copies, also of devices that are away | the chunk store of each holder | sealed again |
 | chunks of a write that is not complete (multipart) | the same; no row names them yet | with the upload's end; until then they stand in the way |
-| slabs | an EC chunk that holds whole old envelopes, itself labelled epoch 0 | not at all: a cluster with a slab pool cannot retire an epoch |
+| slabs | an EC chunk that holds whole old envelopes, itself labelled epoch 0 | not at all: a cluster with a slab pool cannot retire an epoch, and says what stands in the way |
 | small objects | the small store of each member of the shard | sealed again |
 | payloads of deltas | the shard's state, its Raft log, its snapshots, intents that wait, and the files of a shard that is retired | not sealed again: they leave with the log |
 | segments of operation records | they are objects, of the cluster's own tenant | as chunks |
@@ -314,26 +317,62 @@ This holds for every rotation, with or without a retirement.
 1. **Asked for.** A cluster admin asks the keyserver to retire all epochs up
    to `e`; `e` is below the current one. It is an entry in the key group's log
    with an id, who asked and why, and is recorded for audit first (`I-A7`).
-2. **Everybody seals later.** Each node confirms that its latest epoch is
-   above `e` and that the writes which it had begun earlier have ended. Nothing
-   goes on until all nodes that are not evicted have.
+2. **Everybody has the key.** Before the first chunk is sealed again under an
+   epoch `n`, the leader of the shard asks each node that the control plane has
+   not evicted, over the fabric, whether it holds the key of `n` and seals under
+   it. A node that does not answer, or that the leader cannot reach, has said
+   no. Without all of them nothing is sealed again: a node that lacks the key
+   could not read a chunk any more once enough holders have the new set, also
+   if the old one is still there. `n` is the leader's current epoch. "Later than
+   `e`" is not enough, since after a second rotation some could have one later
+   key and the leader another. The leader asks again every minute, and after its
+   own epoch has changed.
 3. **Sealed again.** The leader of each shard walks the chunks that its rows
-   and compositions name. A chunk is done when **one and the same set** (same
-   tag, epoch above `e`) is on every slot of **every live row** of the chunk,
-   in whichever shard. If not, the leader reads the chunk, opens it with the
-   tenant's key, seals it under the current epoch, and writes to each holder
-   what it lacks. The gateway of that node acts for the tenant, as for a read
-   (`I-T4`, D26c). Sets of different epochs never make one chunk together, so
-   "every holder has a later one" is not enough: after a second rotation some
-   can have one and the others another.
-4. **The old set goes** when the chunk is done, and each holder has made its
-   part of the new set durable, data and record, and has read it back. That is
-   more than a write asks for (`I-L5` lets a write be lost with all nodes that
-   have it only in memory), because what is replaced was durable already. The
-   rows of all shards are looked at after having caught up, as reclaiming does
-   (`I-C2`). A whole copy needs no second set: a read takes all of it from one
-   node, and the holder changes its record from the old bytes to the new ones
-   after those are durable.
+   and compositions name. A chunk is done when no slot of its live rows, in
+   whichever shard, has a set of `e` or below. Its old sets may go only when
+   **one and the same set** (same tag, epoch above `e`) is on every slot of
+   **every live row** (step 4). As long as it has an old one:
+   - the leader reads the chunk, opens it with the tenant's key, and seals it
+     under `n`. The gateway of that node acts for the tenant, as for a read
+     (`I-T4`, D26c). It opens what it is about to send, as a reader would:
+     decoded from the fragments, once from as many of the last ones as a read
+     needs and once from the first ones. A mistake here would be copied to all;
+   - it sends each slot its part **to be kept durably**. The holder writes it to
+     new space, also if it has that set already, since it cannot know what became
+     of an earlier write. It syncs the data and the record, reads the part back
+     and compares it with the digest that came with it. It says yes only if no
+     sync of its devices has failed since before that write: a failed sync is
+     reported once, to whoever asks first. It keeps in memory where the part is.
+     This is more than a write asks for (`I-L5` lets a write be lost with all
+     nodes that have it only in memory), because what is replaced was durable
+     already.
+4. **The old set goes** later than that. The leader notes the moment at which
+   the last holder said yes. It waits for the grace period of the chunks, and
+   until every shard has decided on what is older than that moment, as reclaiming
+   does (`I-C2`): a write that was sealed under the old key, or that relied on an
+   old part which a holder still had, is in a log by then, or never will be. Then
+   it reads the rows of all shards again. If they name no slot that has not said
+   yes, it tells each holder to drop. The holder drops of this index the sets of
+   `e` and below, those of devices that are away included, if the new part is
+   still where it was when it said yes; after a restart, or if somebody has
+   written the part again since, it says no, and the chunk comes round again.
+   A slot of which nobody has asked keeps what it has.
+   - *Sets of different epochs never make one chunk together,* so "every holder
+     has a later one" is not enough: after a second rotation some can have one
+     and the others another.
+   - *Repair and relocation* copy the set of which most is there. Of two that
+     are as complete they take the one of the later epoch, so that a node which
+     comes in between gets the new one.
+   - *A whole copy* has no second set, and waits for nothing: a read takes all of
+     it from one node, so an old one beside a new one does no harm. Its holder
+     writes and checks the new bytes as in step 3, and then changes its record
+     from the old ones to the new ones, with the references and holds that it has
+     at that moment. It does so only from an earlier epoch to a later one, and
+     not on a device that has begun to be emptied meanwhile. An old copy that comes late is replaced in the next round.
+   - *A retention hold* does not stop this. It keeps the content of a chunk, and
+     that stays: the new set is on every slot. The drop goes through the reclaim
+     fence all the same, as something that no hold can cover, and waits while the
+     fence does not know the state of the cluster.
 5. **The log lets go.** When a member's state holds no payload of `e` or below
    any more, it takes a snapshot and purges its Raft log. On a shard where
    nothing is written the last delta stays; the leader appends one without an
@@ -393,13 +432,68 @@ answered in ADR-030's amendment of 2026-12-30):
   and so never frees one;
 - a node goes back to an earlier epoch if a keyserver that lags says so.
 
-### Load
+### The walk (2026-12-30)
 
-One chunk at a time for each shard, and not while the node is over its limit
-of the system disk or a device is being emptied. While both sets are there a
-chunk takes twice its room: a node which has less than a twentieth of its
-devices free takes no new sets, and says so. What the pass costs is not
-measured.
+- *Who:* on each node a worker goes through its composition rows, a thousand at
+  a time, each time from a new view of the store, and takes those whose shard
+  the node leads. A chunk that rows of two shards name is looked at twice, and
+  sealed again once. A server alone, whose log keeps no rows of chunks, seals
+  its own whole copies.
+  It first waits until the rows of each of these shards have all that was
+  acknowledged. A shard whose rows lag, or whose hydrator has halted, is left out
+  for now: an object that is missing here would be missed. If the *log* of a
+  shard that the node has cannot say how far it is (it has no leader), nothing
+  is done in that round, for no shard: whether an old set may go is a question
+  to the rows of all of them.
+- *Which:* those chunks of which a holder has something under an epoch that is
+  retired. What has nothing old is done, whatever else it lacks; that is for the
+  repair, which then finds no old part either. A chunk whose row came after the
+  round had read the rows is looked up in the log. So what clients write
+  meanwhile, under the new key, is not taken for something that is left. A
+  tenant's key is asked for before the chunk is read.
+- *When:* a round begins with the request, when the node begins to lead another
+  shard, and after a pause: the grace period of the chunks, but 1 to 60 s, while
+  something is left, else an hour. Since a pass asks all holders of all chunks,
+  the pause is twice as long after each pass that could do nothing of what is
+  left, up to an hour. A round that had to end goes on behind the
+  last thousand objects that it was through with, also if the node leads other
+  shards by then. Otherwise one node that is away now and then would keep it
+  from the last objects for ever. When all objects were looked at, it begins
+  again: after the short pause if there was something to do, if a shard came later or was left
+  out, or if one has taken the keys of another. Only a pass that found nothing to
+  do is the last one, since objects can change their place while it goes on.
+- *Load:* four chunks at a time for each node. While both sets are there a chunk
+  takes twice its room. So the round stops and lets old sets go once the new
+  ones take a twentieth of what the leader's own devices have free, or are
+  2^20.
+- *A holder that takes no parts:* that is one of whose devices less than a
+  twentieth is free. It says so when all nodes are asked for the epoch, once a
+  minute, and then no other holder is asked to keep a part of a chunk that this
+  one lacks the new part of. Each of them would have it twice, nothing could go,
+  and in the end all would be full. If it has the new part already it needs no
+  room, and the old one can go.
+- *A holder that fails:* the next time it is asked first, and the others only
+  after its yes, until it has said yes 32 times in a row. So no more than the four
+  chunks that were on their way are with the others twice for it, however long it
+  fails. After three failures in a row it is not asked for a minute, and its
+  chunks stay for a later pass.
+- *A whole copy that is missing* on one node is not sent there, and nothing waits
+  for it. The repair copies one that is new.
+- A holder does not have the store's lock while the disk works: whoever frees
+  something waits for that lock, and every reader for them. What the pass costs
+  is not measured.
+- *An end to each wait:* a holder has 10 s to keep a part; one that takes longer
+  goes on, and says yes at once when it is asked again. The shards have an hour
+  beyond the grace period to decide. After that the round is over and says why.
+- *Taken back:* a round stops at the next chunk. What it had sealed again and
+  not dropped yet stays on the disks twice until epochs are retired again.
+- *Said:* `kiseki_chunks_sealed_again_total`, and
+  `kiseki_chunks_under_retiring_keys`: what this node has left so far in the pass
+  that goes on, chunks in slabs among it, and at least 1 until a pass was the
+  last. The log says why. It is what the walk saw and not a
+  count of the disks (step 6). Not in it are parts of uploads that are not
+  complete and what only a read pin keeps, since no composition names them, and
+  an old part on a device that is away.
 
 ### Rev 2's owed item
 

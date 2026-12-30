@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use kiseki_chunk::FragmentSet;
+use kiseki_chunk::{FragmentSet, StoredSet};
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 use kiseki_proto::native_contract::wire_tcp_framed::{
@@ -32,16 +32,15 @@ use kiseki_proto::native_contract::wire_tcp_framed::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
 use crate::peer::tcp_framed::wire::{
     DeleteFragmentMeta, DeleteFragmentResponse, EnvelopeMeta, GetFragmentMeta,
     GetFragmentResponseMeta, HasFragmentMeta, HasFragmentResponse, PutFragmentMeta,
-    PutFragmentResponse, FABRIC_VERB_DELETE_FRAGMENT, FABRIC_VERB_GET_FRAGMENT,
-    FABRIC_VERB_HAS_FRAGMENT, FABRIC_VERB_PUT_FRAGMENT,
+    PutFragmentResponse, ResealMeta, FABRIC_VERB_DELETE_FRAGMENT, FABRIC_VERB_GET_FRAGMENT,
+    FABRIC_VERB_HAS_FRAGMENT, FABRIC_VERB_PUT_FRAGMENT, FABRIC_VERB_RESEAL,
 };
-use crate::peer::{FabricPeer, FabricPeerError};
+use crate::peer::{FabricPeer, FabricPeerError, ResealStep, Resealed};
 
 /// Connect-deadline. Mirrors `kiseki-client::native::tcp_framed::client`
 /// — peer unreachable inside this window fails the connect rather
@@ -69,8 +68,29 @@ struct Inner {
     write_half: Box<dyn AsyncWrite + Send + Unpin>,
     pending: Arc<PendingMap>,
     next_request_id: AtomicU64,
-    /// Reader-loop task. Aborted on drop / replacement.
-    _reader_task: JoinHandle<()>,
+    /// The reader loop, which has the other half of the connection.
+    reader: tokio::task::AbortHandle,
+    /// So long somebody may wait for an answer.
+    call_timeout: Duration,
+}
+
+/// Others may still wait for answers on it. After that nobody does, and both
+/// halves go: only then is the connection closed. The peer would wait for the
+/// rest of a half-written frame as long as it is open.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let write_half = std::mem::replace(&mut self.write_half, Box::new(tokio::io::sink()));
+        let (reader, wait) = (self.reader.clone(), self.call_timeout);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            reader.abort();
+            return;
+        };
+        runtime.spawn(async move {
+            tokio::time::sleep(wait).await;
+            reader.abort();
+            drop(write_half);
+        });
+    }
 }
 
 /// Client-side connection. Cheap to clone via `Arc<TcpFramedFabricPeer>`.
@@ -189,7 +209,8 @@ impl TcpFramedFabricPeer {
                     write_half: Box::new(write_half),
                     pending,
                     next_request_id: AtomicU64::new(1),
-                    _reader_task: reader_task,
+                    reader: reader_task.abort_handle(),
+                    call_timeout: self.call_timeout,
                 })
             }
             None => {
@@ -199,7 +220,8 @@ impl TcpFramedFabricPeer {
                     write_half: Box::new(write_half),
                     pending,
                     next_request_id: AtomicU64::new(1),
-                    _reader_task: reader_task,
+                    reader: reader_task.abort_handle(),
+                    call_timeout: self.call_timeout,
                 })
             }
         }
@@ -225,26 +247,32 @@ impl TcpFramedFabricPeer {
         req_meta: Vec<u8>,
         req_bulk: Vec<u8>,
     ) -> Result<(WireStatus, Vec<u8>, Vec<u8>), FabricPeerError> {
-        // Connect-if-needed under the inner mutex.
+        // Connect-if-needed under the inner mutex. The connection is back in
+        // its place only once the frame is whole: a caller may give up
+        // meanwhile, and the next frame must not begin inside of this one.
         let mut guard = self.inner.lock().await;
-        if guard.is_none() {
-            *guard =
-                Some(self.establish_connection().await.map_err(|e| {
-                    FabricPeerError::Unavailable(format!("fabric tcp connect: {e}"))
-                })?);
-        }
+        let mut inner = match guard.take() {
+            Some(inner) => inner,
+            None => self
+                .establish_connection()
+                .await
+                .map_err(|e| FabricPeerError::Unavailable(format!("fabric tcp connect: {e}")))?,
+        };
         let deadline = tokio::time::Instant::now() + self.call_timeout;
-        let inner = guard.as_mut().expect("inner just set");
         let pending = Arc::clone(&inner.pending);
         let request_id = inner.next_request_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         inner.pending.insert(request_id, tx);
+        let _forget = Forget(pending, request_id);
 
-        let header = build_request_header(request_id, verb_tag, req_meta.len(), req_bulk.len())
-            .map_err(|e| {
-                inner.pending.remove(&request_id);
-                FabricPeerError::Transport(format!("encode header: {e}"))
-            })?;
+        let header =
+            match build_request_header(request_id, verb_tag, req_meta.len(), req_bulk.len()) {
+                Ok(header) => header,
+                Err(e) => {
+                    *guard = Some(inner);
+                    return Err(FabricPeerError::Transport(format!("encode header: {e}")));
+                }
+            };
 
         // Vectored write: [header, meta, bulk] in one syscall. A peer
         // that stops reading would block these writes, with the
@@ -273,13 +301,10 @@ impl TcpFramedFabricPeer {
         })
         .await
         .unwrap_or_else(|_| Err(format!("write timed out after {:?}", self.call_timeout)));
-        if let Err(e) = written {
-            pending.remove(&request_id);
-            // Transport error or a half-written frame — invalidate the
-            // connection so the next call reconnects.
-            *guard = None;
-            return Err(FabricPeerError::Transport(e));
-        }
+        // Transport error or a half-written frame: the connection is gone,
+        // and the next call reconnects.
+        written.map_err(FabricPeerError::Transport)?;
+        *guard = Some(inner);
         // Release the inner lock before awaiting the response so
         // other concurrent calls can write their requests in
         // parallel (true multiplex on the same connection).
@@ -290,16 +315,21 @@ impl TcpFramedFabricPeer {
             Ok(Err(_)) => Err(FabricPeerError::Transport(
                 "connection closed before response".into(),
             )),
-            Err(_) => {
-                // No answer in time: forget the request, so a peer that
-                // never answers does not grow the pending map.
-                pending.remove(&request_id);
-                Err(FabricPeerError::Unavailable(format!(
-                    "fabric call timed out after {:?}",
-                    self.call_timeout
-                )))
-            }
+            Err(_) => Err(FabricPeerError::Unavailable(format!(
+                "fabric call timed out after {:?}",
+                self.call_timeout
+            ))),
         }
+    }
+}
+
+/// A request that nobody waits for any more is forgotten, so a peer that
+/// never answers does not grow the pending map.
+struct Forget(Arc<PendingMap>, u64);
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        self.0.remove(&self.1);
     }
 }
 
@@ -441,7 +471,7 @@ impl FabricPeer for TcpFramedFabricPeer {
         &self,
         chunk_id: ChunkId,
         fragment_index: u32,
-    ) -> Result<Vec<FragmentSet>, FabricPeerError> {
+    ) -> Result<Vec<StoredSet>, FabricPeerError> {
         let meta = HasFragmentMeta {
             chunk_id,
             fragment_index,
@@ -452,10 +482,18 @@ impl FabricPeer for TcpFramedFabricPeer {
             .call(FABRIC_VERB_HAS_FRAGMENT, meta_bytes, Vec::new())
             .await?;
         wire_status_to_result(status, &resp_meta)?;
-        let resp: HasFragmentResponse = postcard::from_bytes(&resp_meta).map_err(|e| {
-            FabricPeerError::Transport(format!("decode has_fragment response: {e}"))
-        })?;
-        Ok(resp.sets)
+        HasFragmentResponse::read(&resp_meta)
+            .map_err(|e| FabricPeerError::Transport(format!("decode has_fragment response: {e}")))
+    }
+
+    async fn reseal(&self, step: ResealStep) -> Result<Resealed, FabricPeerError> {
+        let (meta, bulk) = ResealMeta::split_from(step);
+        let meta = postcard::to_allocvec(&meta)
+            .map_err(|e| FabricPeerError::Transport(format!("encode meta: {e}")))?;
+        let (status, resp_meta, _) = self.call(FABRIC_VERB_RESEAL, meta, bulk).await?;
+        wire_status_to_result(status, &resp_meta)?;
+        postcard::from_bytes(&resp_meta)
+            .map_err(|e| FabricPeerError::Transport(format!("decode reseal response: {e}")))
     }
 }
 
@@ -481,6 +519,7 @@ fn wire_status_to_result(status: WireStatus, reason_bytes: &[u8]) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::task::JoinHandle;
 
     /// A listener that accepts connections and holds them open without
     /// reading or writing a byte. Returns its address; the sockets live
@@ -524,6 +563,45 @@ mod tests {
         let guard = peer.inner.lock().await;
         let pending = guard.as_ref().map_or(0, |i| i.pending.len());
         assert_eq!(pending, 0, "a timed-out call left its pending entry");
+    }
+
+    /// A caller that gives up in the middle of a frame takes the connection
+    /// with it. The next frame would begin inside of this one.
+    #[tokio::test]
+    async fn a_call_that_is_given_up_leaves_no_half_frame() {
+        let (addr, _held) = silent_peer().await;
+        let peer = TcpFramedFabricPeer::new_lazy("p".into(), addr);
+        let soon = Duration::from_millis(300);
+        // More than the sockets take.
+        let call = peer.call("fb.reseal", Vec::new(), vec![7; 32 << 20]);
+        assert!(tokio::time::timeout(soon, call).await.is_err());
+        assert!(peer.inner.lock().await.is_none());
+
+        // One whose frame is whole leaves the connection, and no entry.
+        let soon = Duration::from_millis(100);
+        let call = peer.call("fb.reseal", Vec::new(), vec![7]);
+        assert!(tokio::time::timeout(soon, call).await.is_err());
+        let guard = peer.inner.lock().await;
+        assert_eq!(guard.as_ref().map(|i| i.pending.len()), Some(0));
+    }
+
+    /// The peer is told that the rest of the frame does not come. Until then
+    /// the answers that others wait for come through.
+    #[tokio::test]
+    async fn a_connection_with_half_a_frame_is_closed() {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peer = short(TcpFramedFabricPeer::new_lazy("p".into(), addr));
+        let call = peer.call("fb.reseal", Vec::new(), vec![7; 32 << 20]);
+        let soon = Duration::from_millis(100);
+        assert!(tokio::time::timeout(soon, call).await.is_err());
+        let (mut there, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        let end = there.read_to_end(&mut got);
+        let end = tokio::time::timeout(Duration::from_secs(5), end).await;
+        end.expect("it is closed").unwrap();
+        assert!(got.len() < 32 << 20);
     }
 
     /// A TLS peer that accepts TCP and never completes the handshake

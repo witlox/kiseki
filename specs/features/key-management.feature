@@ -315,6 +315,36 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     And the shard leader stores the object "inline-cross-after"
     Then within 20 seconds every other node reads all three objects intact
 
+  # #365 (ADR-003 Rev 3, "Retiring an epoch"). Each node has fragments of
+  # its own, so the old ones may go only when every node has the new ones and
+  # can open them. A node that is away has no new key: nothing begins.
+  @integration
+  Scenario: The fragments under a retired system key are replaced on every node (#365)
+    Given a 6-node kiseki cluster that hears of new keys every second
+    And three large objects, of which 6 nodes have a part each
+    And one of the nodes, not the leader, is stopped
+    When a cluster admin rotates the system key and retires the old one
+    Then for 8 seconds nothing is sealed again
+    When the stopped node comes back
+    Then within 150 seconds all their parts are under the new key, and none is left under the old one
+    And every node reads the three objects
+    And the servers say that nothing is left under the old key
+
+  # The same with whole copies: each node replaces its own. The stopped node
+  # has no copy of the first object, so no holder is missing: what stops it is
+  # that a node without the new key could not read the object any more.
+  @integration
+  Scenario: The copies under a retired system key are replaced on every node (#365)
+    Given a 4-node kiseki cluster that hears of new keys every second
+    And three large objects, of which 3 nodes have a part each
+    And the node that has no part of the first object is stopped
+    When a cluster admin rotates the system key and retires the old one
+    Then for 8 seconds nothing is sealed again
+    When the stopped node comes back
+    Then within 150 seconds all their parts are under the new key, and none is left under the old one
+    And every node reads the three objects
+    And the servers say that nothing is left under the old key
+
   # --- Crypto-shred ---
 
   @library

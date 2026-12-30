@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-chunk/src/persistent_store.rs b/crates/kiseki-chunk/src/persistent_store.rs
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -1400,7 +1400,7 @@
+@@ -860,7 +860,7 @@
              sets.push(record);
              old
          };
--        self.count_segment(chunk_id, Some(index), pool);
-+        /* MUTANT */
+-        self.count_segment(chunk_id, Some(index), &pool);
++        /* MUTANT */ let _ = &pool;
          // Space is given back once the new record is stored.
          if let Some(old) = old {
              self.release(&[old.extent()]);

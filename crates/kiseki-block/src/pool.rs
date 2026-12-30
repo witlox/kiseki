@@ -259,9 +259,14 @@ impl DevicePool {
         let Some(member) = self.member(device_id) else {
             return Ok(());
         };
+        // Whoever wrote to it without a record yet has to hear of this one too.
+        let _counted = self.syncing.read().unwrap_or_else(PoisonError::into_inner);
         let synced = member.device().map_or(Ok(()), |d| d.sync());
-        if synced.is_err() && !member.apart.load(Ordering::Acquire) {
-            self.owes_an_error.store(true, Ordering::Release);
+        if synced.is_err() {
+            self.failed_syncs.fetch_add(1, Ordering::SeqCst);
+            if !member.apart.load(Ordering::Acquire) {
+                self.owes_an_error.store(true, Ordering::Release);
+            }
         }
         member.apart.store(true, Ordering::Release);
         synced
@@ -657,7 +662,9 @@ mod tests {
         assert_eq!(pool.failed_syncs(), 1);
         pool.set_state(&of_b, PlaceState::Evacuating);
         assert!(pool.sync().is_err(), "it may have data of just now");
+        let failed = pool.failed_syncs();
         assert!(pool.sync_apart(&of_b).is_err());
+        assert_eq!(pool.failed_syncs(), failed + 1);
         assert!(pool.sync().is_err(), "somebody has to be told");
         pool.sync().unwrap();
         assert!(pool.sync_apart(&of_b).is_err());

@@ -54,6 +54,7 @@ pub mod protocol;
 pub mod raft;
 pub mod read_pins;
 pub mod restart_recovery;
+pub mod retired_keys;
 pub mod s3_keys;
 pub mod shred_retention;
 pub mod small_file;

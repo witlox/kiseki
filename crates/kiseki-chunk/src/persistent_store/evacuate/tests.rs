@@ -18,12 +18,14 @@ use super::*;
 type Store = Arc<RwLock<PersistentChunkStore>>;
 
 /// Tells when its first sync begins, which then takes a while.
-struct Slow {
-    device: FileBackedDevice,
-    syncs: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    fails: AtomicBool,
+pub(in crate::persistent_store) struct Slow {
+    pub device: FileBackedDevice,
+    pub syncs: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    pub fails: AtomicBool,
     /// Done once, at the first write.
-    at_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub at_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The same, at the first read.
+    pub at_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DeviceBackend for Slow {
@@ -49,6 +51,10 @@ impl DeviceBackend for Slow {
         self.device.write(at, data)
     }
     fn read(&self, at: &Extent) -> Result<Vec<u8>, BlockError> {
+        let first = self.at_read.lock().unwrap().take();
+        if let Some(first) = first {
+            first();
+        }
         self.device.read(at)
     }
     fn free(&self, at: &Extent) -> Result<(), AllocError> {
@@ -591,6 +597,7 @@ fn a_device_that_is_cancelled_while_it_is_set_apart_is_synced() {
         syncs: Mutex::new(Some(says)),
         fails: AtomicBool::new(false),
         at_write: Mutex::default(),
+        at_read: Mutex::default(),
     });
     let devices: Vec<Arc<dyn DeviceBackend>> = vec![Arc::new(file("a")), Arc::clone(&b) as _];
     let devices = devices.into_iter().map(Ok).collect();
@@ -618,6 +625,7 @@ fn a_failure_that_another_flush_was_told_of_is_ours_too() {
         syncs: Mutex::default(),
         fails: AtomicBool::new(false),
         at_write: Mutex::default(),
+        at_read: Mutex::default(),
     });
     let devices: Vec<Arc<dyn DeviceBackend>> = vec![Arc::clone(&a) as _, Arc::new(file("b"))];
     let devices = devices.into_iter().map(Ok).collect();
@@ -680,6 +688,7 @@ fn a_copy_of_another_evacuation_is_not_used() {
         syncs: Mutex::default(),
         fails: AtomicBool::new(false),
         at_write: Mutex::default(),
+        at_read: Mutex::default(),
     });
     let devices: Vec<Arc<dyn DeviceBackend>> = vec![Arc::clone(&a) as _, Arc::new(file("b"))];
     let devices = devices.into_iter().map(Ok).collect();

@@ -33,6 +33,8 @@ pub enum KeyResponse {
         /// The tenant admin acknowledged it.
         acknowledged: bool,
     },
+    /// Epochs are not retired, or a retirement is not cancelled, and why.
+    RetirementRefused(String),
 }
 
 impl std::fmt::Display for KeyResponse {
@@ -47,6 +49,7 @@ impl std::fmt::Display for KeyResponse {
             Self::ShredExecuted { acknowledged } => {
                 write!(f, "ShredExecuted(acknowledged={acknowledged})")
             }
+            Self::RetirementRefused(why) => write!(f, "RetirementRefused({why})"),
         }
     }
 }

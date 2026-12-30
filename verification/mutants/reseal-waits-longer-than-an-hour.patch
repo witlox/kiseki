@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -279,7 +279,7 @@
+     /// A pass asks all holders of all chunks. So while nothing can be done, each waits longer.
+     fn wait(&self, pass: Option<&Pass>, is_last: bool) -> Duration {
+         let times = 1 << pass.map_or(0, |pass| pass.in_vain.min(12));
+-        let wait = self.between.saturating_mul(times).min(IDLE);
++        let wait = self.between.saturating_mul(times * 1000);
+         if is_last {
+             IDLE
+         } else {

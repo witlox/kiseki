@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -234,7 +234,7 @@
+ 
+ /// A node that failed for so many chunks in a row is asked again only after [`Resealer::rest`]. For
+ /// fewer it can be the chunk.
+-const FAILS: usize = 3;
++const FAILS: usize = 1;
+ 
+ /// So many yeses in a row, and it is one like the others again. One that fails now and then would
+ /// have the others store a good part of the chunks twice otherwise.

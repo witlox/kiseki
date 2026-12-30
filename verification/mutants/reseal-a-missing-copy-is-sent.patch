@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -506,7 +506,7 @@
+         let (mut first, mut then) = (Vec::new(), Vec::new());
+         for (slot, sets) in slots.iter().zip(&held) {
+             // A whole copy is replaced. One that is new, or not there, has nothing to replace.
+-            if slot.0 == WHOLE_COPY && !has_old(sets) {
++            if false {
+                 continue;
+             }
+             let lacks = !sets.iter().any(|set| set.epoch == epoch);

@@ -930,6 +930,14 @@ enum Command {
         reason: String,
         keyserver: ServerTarget,
     },
+    /// `keys retire <--up-to EPOCH | --cancel ID> --reason TEXT`: have all that
+    /// is sealed under old epochs sealed again (ADR-003 Rev 3), as
+    /// [`Command::KeysRotate`].
+    KeysRetire {
+        step: RetireStep,
+        reason: String,
+        keyserver: ServerTarget,
+    },
     /// `keys shred <tenant-id> [--yes]`: the tenant's admin destroys its keys
     /// (D26a), over mTLS with that admin's certificate.
     KeysShred {
@@ -1129,6 +1137,8 @@ fn print_usage() {
          \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 keys status                    System key epochs the node holds\n\
          \x20 keys rotate --reason TEXT      New system key epoch, on the keyserver\n\
+         \x20 keys retire <--up-to EPOCH | --cancel ID> --reason TEXT\n\
+         \x20                                Seal again what is under old epochs, on the keyserver\n\
          \x20 keys shred <tenant-id> [--yes] Destroy a tenant's keys, as its admin (IRREVERSIBLE)\n\
          \x20     refused while data that has to be retained is under no retention hold;\n\
          \x20     --without-hold-check --reason TEXT does it all the same, on record\n\
@@ -1137,7 +1147,7 @@ fn print_usage() {
          \x20 keys break-glass respond <request-id> --acknowledge|--object [--without-hold-check]\n\
          \x20 keys break-glass execute <request-id> [--yes]   (IRREVERSIBLE)\n\
          \x20     who approves or acknowledges says --without-hold-check if the proposal does\n\
-         \x20     rotate, shred and break-glass each with --keyserver HOST:PORT[,HOST:PORT...]\n\
+         \x20     rotate, retire, shred and break-glass each with --keyserver HOST:PORT[,HOST:PORT...]\n\
          \x20     --ca PEM --cert PEM --key PEM\n\
          \x20     (or KISEKI_KEYSERVER, KISEKI_ADMIN_CA/_CERT/_KEY)\n\
          \x20 access-key create              New S3 access key for your tenant, as its admin\n\
@@ -2069,10 +2079,11 @@ fn parse_drain(rest: &[String]) -> Result<Command, String> {
 fn parse_keys(rest: &[String]) -> Result<Command, String> {
     let sub = rest
         .first()
-        .ok_or("keys requires a subcommand (status, rotate, shred)")?;
+        .ok_or("keys requires a subcommand (status, rotate, retire, shred, break-glass)")?;
     match sub.as_str() {
         "status" => Ok(Command::KeysStatus),
         "rotate" => parse_keys_rotate(&rest[1..]),
+        "retire" => parse_keys_retire(&rest[1..]),
         "break-glass" => parse_break_glass(&rest[1..]),
         "shred" => parse_keys_shred(&rest[1..]),
         other => Err(format!("unknown keys subcommand: {other}")),
@@ -2277,6 +2288,57 @@ fn parse_keys_rotate(rest: &[String]) -> Result<Command, String> {
             .filter(|r| !r.trim().is_empty())
             .ok_or("keys rotate requires --reason TEXT")?,
         keyserver: flags.target("keys rotate")?,
+    })
+}
+
+/// A step of a retirement of old epochs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetireStep {
+    /// This epoch and all before it.
+    UpTo(u64),
+    Cancel(uuid::Uuid),
+}
+
+fn parse_keys_retire(rest: &[String]) -> Result<Command, String> {
+    let mut flags = ServerFlags::keyservers();
+    let (mut reason, mut step) = (None, None);
+    let mut i = 0;
+    while i < rest.len() {
+        if !flags.take(rest, &mut i)? {
+            let one = match rest[i].as_str() {
+                "--reason" => {
+                    reason = Some(flag_value(rest, &mut i)?);
+                    None
+                }
+                "--up-to" => {
+                    let epoch = flag_value(rest, &mut i)?;
+                    let epoch = epoch.parse();
+                    Some(RetireStep::UpTo(
+                        epoch.map_err(|_| "--up-to takes an epoch's number")?,
+                    ))
+                }
+                "--cancel" => {
+                    let id = flag_value(rest, &mut i)?;
+                    let id = id.parse();
+                    Some(RetireStep::Cancel(
+                        id.map_err(|_| "--cancel takes a retirement's id")?,
+                    ))
+                }
+                other => return Err(format!("unknown keys retire option: {other}")),
+            };
+            if one.is_some() && step.is_some() {
+                return Err("keys retire takes one of --up-to and --cancel".into());
+            }
+            step = step.or(one);
+        }
+        i += 1;
+    }
+    Ok(Command::KeysRetire {
+        step: step.ok_or("keys retire requires --up-to EPOCH or --cancel ID")?,
+        reason: reason
+            .filter(|r| !r.trim().is_empty())
+            .ok_or("keys retire requires --reason TEXT")?,
+        keyserver: flags.target("keys retire")?,
     })
 }
 
@@ -2680,6 +2742,57 @@ fn run_keys_rotate(reason: &str, ks: &ServerTarget, json: bool) -> Result<String
              next check (KISEKI_MASTER_KEY_POLL_SECS): see `keys status` per node.\n"
         )
     })
+}
+
+/// Ask that nothing needs the old epochs any more, or give that up (#365).
+fn run_keys_retire(
+    step: RetireStep,
+    reason: &str,
+    ks: &ServerTarget,
+    json: bool,
+) -> Result<String, String> {
+    use kiseki_proto::v1 as pb;
+    use pb::key_manager_service_client::KeyManagerServiceClient;
+    match step {
+        RetireStep::UpTo(up_to) => {
+            let id = on_key_leader(ks, |channel| async move {
+                let request = pb::RetireSystemKeysRequest {
+                    up_to,
+                    reason: reason.to_owned(),
+                };
+                let mut keyserver = KeyManagerServiceClient::new(channel);
+                let answer = keyserver.retire_system_keys(request).await?.into_inner();
+                let id = answer.retirement.map(|r| uuid::Uuid::from_slice(&r.id));
+                id.and_then(Result::ok)
+                    .ok_or_else(|| tonic::Status::internal("the keyserver named no retirement"))
+            })?;
+            Ok(if json {
+                format!(r#"{{"retirement":"{id}","up_to":{up_to}}}"#)
+            } else {
+                format!(
+                    "retirement {id}: what is sealed under epoch {up_to} and before is sealed \
+                     again from now on, in the background. No key is destroyed.\n"
+                )
+            })
+        }
+        RetireStep::Cancel(id) => {
+            on_key_leader(ks, |channel| async move {
+                let request = pb::CancelRetirementRequest {
+                    id: id.as_bytes().to_vec(),
+                    reason: reason.to_owned(),
+                };
+                KeyManagerServiceClient::new(channel)
+                    .cancel_retirement(request)
+                    .await
+                    .map(drop)
+            })?;
+            Ok(if json {
+                format!(r#"{{"cancelled":"{id}"}}"#)
+            } else {
+                format!("retirement {id} is cancelled. What is sealed again already stays so.\n")
+            })
+        }
+    }
 }
 
 /// Destroy the tenant's keys, as its admin (#363).
@@ -3419,6 +3532,11 @@ fn main() {
         }
         Command::Rights { step, of, control } => rights::run(&step, &of, &control, json),
         Command::KeysRotate { reason, keyserver } => run_keys_rotate(&reason, &keyserver, json),
+        Command::KeysRetire {
+            step,
+            reason,
+            keyserver,
+        } => run_keys_retire(step, &reason, &keyserver, json),
         Command::KeysShred {
             tenant_id,
             unchecked,
@@ -4527,6 +4645,54 @@ mod tests {
         assert_eq!(unchecked.as_deref(), Some("x"));
         if std::env::var_os("KISEKI_KEYSERVER").is_none() {
             assert!(parse(&["keys", "shred", "TENANT-1", "--yes"]).is_err());
+        }
+    }
+
+    #[test]
+    fn keys_retire_names_an_epoch_or_a_retirement() {
+        let on = [
+            "--keyserver",
+            "ks",
+            "--ca",
+            "a",
+            "--cert",
+            "c",
+            "--key",
+            "k",
+        ];
+        let with = |args: &[&str]| parse(&[&["keys", "retire"], args, &on].concat());
+        let id = "00000000-0000-0000-0000-000000000007";
+        for (args, wanted) in [
+            (["--up-to", "3"], RetireStep::UpTo(3)),
+            (
+                ["--cancel", id],
+                RetireStep::Cancel(uuid::Uuid::from_u128(7)),
+            ),
+        ] {
+            let args = [&args[..], &["--reason", "old"]].concat();
+            let Command::KeysRetire { step, reason, .. } = with(&args).unwrap() else {
+                panic!("expected KeysRetire");
+            };
+            assert_eq!((step, reason.as_str()), (wanted, "old"));
+        }
+        for (bad, why) in [
+            (&["--reason", "old"][..], "--up-to EPOCH or --cancel"),
+            (&["--up-to", "3"], "--reason"),
+            (&["--up-to", "3", "--reason", " "], "--reason"),
+            (&["--up-to", "x", "--reason", "old"], "an epoch's number"),
+            (&["--cancel", "3", "--reason", "old"], "a retirement's id"),
+            (
+                &["--up-to", "3", "--cancel", id, "--reason", "old"],
+                "one of",
+            ),
+            (
+                &["--up-to", "3", "--up-to", "4", "--reason", "old"],
+                "one of",
+            ),
+            (&["--now", "--reason", "old"], "unknown"),
+        ] {
+            let refused = with(bad).err().unwrap_or_else(|| panic!("{bad:?}"));
+            assert!(refused.contains(why), "{bad:?}: {refused}");
         }
     }
 

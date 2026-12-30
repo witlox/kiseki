@@ -209,9 +209,9 @@ but the server does not use it.
   without being the leader, and does not say which keys it has.
 - `kiseki-admin keys status`, and the metrics `kiseki_master_key_epoch` and
   `kiseki_master_key_epochs_held`, show what a node holds.
-- Nothing re-encrypts old-epoch data: `rewrap_worker.rs` uses the
-  ADR-003 Rev 1 calls and is not started (#365). So an old epoch cannot
-  safely be retired yet.
+- A rotation leaves old data under its old epoch. A cluster admin can have the
+  chunks sealed again, see below. An old key itself cannot be destroyed yet
+  (#365).
 
 **Specified** — system key rotation creates a new epoch with a new
 master key:
@@ -223,8 +223,46 @@ master key:
 5. Two epochs coexist during the rotation window (I-K6).
 
 Old master keys are retained until all data encrypted under them has
-been re-encrypted or deleted. Full re-encryption is available as an
-explicit admin action.
+been re-encrypted or deleted.
+
+#### Retiring old epochs
+
+```bash
+kiseki-admin keys retire --up-to 3 --reason "quarterly rotation" \
+  --keyserver ks1:9400,ks2:9400,ks3:9400 \
+  --ca ca.pem --cert admin.pem --key admin.key
+```
+
+The storage nodes hear of it with their next poll of the keyserver. The leader
+of each shard then seals the chunks of the shard's objects again, under the
+current epoch, on every node that has a part of them. Clients go on reading and
+writing.
+
+- **It needs every node.** While one node that has not been evicted is away, or
+  has not got the current key yet, nothing is sealed again: it could not read the
+  result. Bring it back, or [evict it](cluster-management.md#forcing-a-dead-node-out).
+- An old part is removed when the new ones are on the disks of all holders, the
+  grace period of the chunks is over (`KISEKI_CHUNK_RECLAIM_GRACE_S`) and no write
+  from before can come any more. Until then a chunk takes twice its room.
+- `kiseki_chunks_sealed_again_total` says how far it is, and
+  `kiseki_chunks_under_retiring_keys` what had to be left, or at least 1 while a
+  node is not through. The log of
+  that node says why: `retiring old system keys`.
+- **Not covered yet** (#365): what is in the shards' logs, small objects that are
+  kept beside them, and chunks in slabs. Uploads that are not complete are
+  covered once they are. So the old keys are still needed, the keyserver keeps
+  them, and **a backup of the keyservers stays as valuable as before**.
+- An export or a backup that has data in it is not sealed again.
+- `--cancel ID`, with the id that `--up-to` printed, stops it. The nodes' logs and
+  the audit log have the id too, and so has the answer if you ask for the same
+  again. What was sealed again stays so.
+- A node of whose devices less than a twentieth is free takes no new parts. All
+  chunks that it has a part of wait until it has room. The log names it.
+- While nothing can be done of what is left, a node looks again after a pause that
+  gets longer each time, up to an hour. So after you have removed the obstacle it
+  can take that long before it goes on.
+- Upgrade all keyservers before the first `keys retire`: an older one does not
+  know this entry of their log.
 
 ### Tenant key rotation
 
@@ -520,7 +558,7 @@ testing.
 
 | Key type | Recommended interval | Enforcement |
 |----------|---------------------|-------------|
-| System master key | Quarterly | `kiseki-admin keys rotate`, by a cluster admin; old data is not re-encrypted (#365) |
+| System master key | Quarterly | `kiseki-admin keys rotate`, by a cluster admin; then `keys retire` for the chunks of old data |
 | Tenant KEK | Per tenant policy | At the tenant's own KMS; no Kiseki integration ships |
 | TLS certificates | Annual | Cluster CA renewal. Revocation via `KISEKI_CRL_PATH` is checked by the storage node's and the keyserver's TLS listeners (#339) |
 

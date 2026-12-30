@@ -3352,6 +3352,8 @@ pub async fn run_main(
     let composition_metrics_for_hydrator = Arc::clone(&metrics.composition);
     let small_objects_freed = metrics.small_objects_freed_total.clone();
     let orphan_chunks_freed = metrics.orphan_chunks_freed_total.clone();
+    let chunks_sealed_again = metrics.chunks_sealed_again_total.clone();
+    let chunks_under_retiring_keys = metrics.chunks_under_retiring_keys.clone();
     let replaced_waiting = metrics.replaced_objects_waiting.clone();
     let replaced_removed = metrics.replaced_objects_removed_total.clone();
     let composition_metrics_for_size_refresh = Arc::clone(&metrics.composition);
@@ -3610,6 +3612,7 @@ pub async fn run_main(
             }
         });
     }
+    let (retiring_tx, retiring) = tokio::sync::watch::channel(None);
     // GH #358 (I-K6): follow the keyserver's epochs. A new current epoch
     // seals from then on; every retained epoch keeps opening. Native
     // tokens rotate with a grace window, and pNFS layouts are recalled
@@ -3622,6 +3625,7 @@ pub async fn run_main(
             gw.master_key_slot(),
             latest_epoch,
             crate::master_key::poll_interval_from_env(),
+            retiring_tx,
             Arc::new(move |k: &kiseki_crypto::keys::SystemMasterKey| {
                 let now = kiseki_gateway::pnfs_ds_server::default_now_ms();
                 signing.rotate(k, now);
@@ -4079,18 +4083,44 @@ pub async fn run_main(
         .spawn(crate::small_reclaim::Pace::from_env());
     }
 
-    // I-C2: a replaced object leaves, and gives up its references (ADR-040 §D12).
     let hosted = raft_shard_store_for_admin.clone();
+    let leads: kiseki_chunk_cluster::ShardSource = Arc::new(move || {
+        let Some(hosted) = &hosted else {
+            return vec![bootstrap_shard];
+        };
+        let mut led = hosted.shard_ids();
+        led.retain(|shard| hosted.is_shard_leader(*shard));
+        led
+    });
+
+    // #365: what is under a system key that is being retired is sealed again (ADR-003 Rev 3).
+    let mut nodes: Vec<u64> = cfg.raft_peers.iter().map(|(node, _)| *node).collect();
+    nodes.push(cfg.node_id);
+    crate::reseal::Walk {
+        resealer: kiseki_chunk_cluster::reseal::Resealer::new(
+            Arc::clone(&clustered_chunk_store),
+            Arc::clone(&scrub_scheduler),
+            Arc::new(crate::reseal::Here {
+                gateway: Arc::clone(&gw),
+                nodes,
+                control: cluster_control_store.clone(),
+            }),
+            dying_chunks.grace(),
+        ),
+        log: Arc::clone(&log_store) as _,
+        rows: gw.compositions_handle(),
+        leads: Arc::clone(&leads),
+        retiring,
+        between: crate::reseal::between(dying_chunks.grace()),
+        sealed_again: chunks_sealed_again,
+        left: chunks_under_retiring_keys,
+    }
+    .spawn();
+
+    // I-C2: a replaced object leaves, and gives up its references (ADR-040 §D12).
     kiseki_gateway::mem_gateway::ReplacedSweep {
         gateway: Arc::clone(&gw),
-        leads: Arc::new(move || {
-            let Some(hosted) = &hosted else {
-                return vec![bootstrap_shard];
-            };
-            let mut led = hosted.shard_ids();
-            led.retain(|shard| hosted.is_shard_leader(*shard));
-            led
-        }),
+        leads,
         fence: Arc::clone(&reclaim_fence),
         keep: crate::orphan_chunks::replaced_keep_from_env(dying_chunks.grace()),
         waiting: replaced_waiting,
@@ -4443,12 +4473,14 @@ pub async fn run_main(
     // mutually exclusive with multi-tenant access on this port, so
     // plaintext-mode is a development-only posture.
     let cluster_chunk_svc_intercepted = cfg.tls.is_some();
+    let seals_under = Arc::clone(&gw);
     let cluster_chunk_server =
         kiseki_chunk_cluster::ClusterChunkServer::new(Arc::clone(&local_chunk_store), "default")
             // ADR-025 W4 — same `Arc<MaintenanceMode>` shared with
             // `StorageAdminGrpc` above so the admin-flipped flag is
             // visible on this node's data path.
             .with_maintenance(Arc::clone(&maintenance_mode), bootstrap_shard)
+            .with_seals_under(Arc::new(move || seals_under.seals_under()))
             // Receiver-side fabric phase histograms — every incoming
             // PutFragment observes its decode + write_chunk latency on
             // `kiseki_fabric_put_recv_phase_duration_seconds`.

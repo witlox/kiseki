@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -497,7 +497,7 @@
+         let held: Result<Vec<_>, _> = held.into_iter().collect();
+         let held = held.map_err(NotKept::This)?;
+         let has_old = |sets: &[StoredSet]| sets.iter().any(|set| is_old(set, up_to));
+-        if !held.iter().any(|sets| has_old(sets)) {
++        if held.iter().flatten().any(|set| !is_old(set, up_to)) {
+             // A part that is missing is for the repair, which finds no old one either.
+             return Ok(Kept::Already);
+         }

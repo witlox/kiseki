@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 use super::types::{KeyResponse, KeyTypeConfig};
 use crate::break_glass::{break_glass_shred_ready, BreakGlassShred, Readiness, TenantResponse};
 use crate::raft_store::KeyCommand;
+use crate::retirement::{may_begin, Retirement};
 
 type C = KeyTypeConfig;
 
@@ -48,6 +49,9 @@ struct KeySnapshot {
     /// D26c-ii: the group's recorded deployment profile.
     #[serde(default)]
     profile: Option<String>,
+    /// ADR-003 Rev 3: which epochs are being retired.
+    #[serde(default)]
+    retirement: Option<Retirement>,
 }
 
 /// An epoch entry in the live state machine.
@@ -76,6 +80,8 @@ pub(crate) struct StateMachineInner {
     pub shred_requests: BTreeMap<u64, crate::break_glass::BreakGlassShred>,
     /// D26c-ii: the group's deployment profile, once recorded.
     pub profile: Option<String>,
+    /// ADR-003 Rev 3: which epochs are being retired, if any are.
+    pub retirement: Option<Retirement>,
     pub last_applied_log: Option<LogIdOf<C>>,
     pub last_membership: StoredMembershipOf<C>,
 }
@@ -95,6 +101,7 @@ impl StateMachineInner {
             shredded: BTreeSet::new(),
             shred_requests: BTreeMap::new(),
             profile: None,
+            retirement: None,
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -124,6 +131,7 @@ impl StateMachineInner {
             shredded: self.shredded.iter().copied().collect(),
             shred_requests: self.shred_requests.values().cloned().collect(),
             profile: self.profile.clone(),
+            retirement: self.retirement.clone(),
         }
     }
 
@@ -243,6 +251,28 @@ impl StateMachineInner {
                 }
                 KeyResponse::Ok
             }
+            KeyCommand::RetireEpochs(wanted) => self.retire(wanted),
+            KeyCommand::CancelRetirement { id } => self.cancel(id),
+        }
+    }
+
+    fn cancel(&mut self, id: &uuid::Uuid) -> KeyResponse {
+        if self.retirement.as_ref().is_none_or(|r| r.id != *id) {
+            return KeyResponse::RetirementRefused(format!("no retirement {id} goes on"));
+        }
+        self.retirement = None;
+        KeyResponse::Ok
+    }
+
+    fn retire(&mut self, wanted: &Retirement) -> KeyResponse {
+        let first = self.epochs.iter().map(|e| e.key.epoch.0).min();
+        let (first, current) = (first.unwrap_or(0), self.current_epoch());
+        match may_begin(wanted, self.retirement.as_ref(), first, current) {
+            Ok(()) => {
+                self.retirement = Some(wanted.clone());
+                KeyResponse::Ok
+            }
+            Err(why) => KeyResponse::RetirementRefused(why),
         }
     }
 
@@ -472,6 +502,7 @@ impl RaftStateMachine<C> for KeyStateMachine {
             .map(|r| (r.id, r.clone()))
             .collect();
         inner.profile.clone_from(&snap.profile);
+        inner.retirement.clone_from(&snap.retirement);
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())
@@ -547,6 +578,45 @@ mod tests {
             .map(|e| e.key.epoch.0)
             .collect();
         assert_eq!(current, vec![1]);
+    }
+
+    /// ADR-003 Rev 3: the group keeps in mind what is being retired, and every
+    /// epoch stays usable. A snapshot carries it.
+    #[test]
+    fn a_retirement_goes_on_until_it_is_cancelled() {
+        let mut sm = StateMachineInner::new();
+        for epoch in [1, 2, 3] {
+            let _ = sm.apply_command(&KeyCommand::CreateEpoch {
+                epoch,
+                key_material: vec![7; 32],
+            });
+        }
+        let up_to = |up_to: u64| Retirement {
+            id: uuid::Uuid::from_u128(u128::from(up_to)),
+            up_to,
+            by: "CN=ops".into(),
+            reason: "a laptop was lost".into(),
+            at_ms: 1,
+        };
+        let refused = |answer| matches!(answer, KeyResponse::RetirementRefused(_));
+        assert!(refused(
+            sm.apply_command(&KeyCommand::RetireEpochs(up_to(3)))
+        ));
+        assert_eq!(sm.retirement, None);
+        let answer = sm.apply_command(&KeyCommand::RetireEpochs(up_to(2)));
+        assert!(matches!(answer, KeyResponse::Ok), "{answer:?}");
+        assert!(refused(
+            sm.apply_command(&KeyCommand::RetireEpochs(up_to(1)))
+        ));
+        assert_eq!(sm.snapshot().retirement, Some(up_to(2)));
+        assert_eq!(sm.epochs.len(), 3, "no key is destroyed");
+
+        let another = KeyCommand::CancelRetirement { id: up_to(1).id };
+        assert!(refused(sm.apply_command(&another)));
+        assert_eq!(sm.retirement, Some(up_to(2)));
+        let this = KeyCommand::CancelRetirement { id: up_to(2).id };
+        assert!(matches!(sm.apply_command(&this), KeyResponse::Ok));
+        assert_eq!(sm.retirement, None);
     }
 
     /// I-K6: a rotation goes forward. What was sealed since would have to be
