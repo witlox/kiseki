@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/fuse_safety_kernel.rs
++++ b/crates/kiseki-fuse/src/fuse_safety_kernel.rs
+@@ -85,7 +85,7 @@
+ /// reserved `in_flight` slot so `pending_count` never leaks.
+ #[must_use]
+ pub const fn bridge_outcome_releases_slot(outcome_code: u8) -> bool {
+-    outcome_code <= BRIDGE_OUTCOME_CANCEL_EINTR
++    outcome_code > BRIDGE_OUTCOME_CANCEL_EINTR
+ }
+ 
+ /// `I-FUSE-4`: `ZeroOnCancel` drop-wipe predicate (`true` iff the wrapper was

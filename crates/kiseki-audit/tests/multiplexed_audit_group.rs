@@ -9,16 +9,9 @@ use std::time::Duration;
 use kiseki_audit::raft::OpenRaftAuditStore;
 use kiseki_raft::tcp_transport::RaftRpcListener;
 
-fn find_ports(n: usize) -> Vec<u16> {
-    (0..n)
-        .map(|_| {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|l| l.local_addr())
-                .map(|a| a.port())
-                .expect("a free local port")
-        })
-        .collect()
-}
+/// No other test that runs now is given the same.
+#[path = "../../kiseki-log/tests/common/ports.rs"]
+mod ports;
 
 /// Append through whichever member leads. Followers refuse until
 /// forwarding lands (D29a-iii), so try each in turn until one accepts.
@@ -33,10 +26,13 @@ async fn append_via_leader(stores: &[OpenRaftAuditStore], description: &str) {
                 return;
             }
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no member accepted the append"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let mut leaders = Vec::new();
+            for s in stores {
+                leaders.push(s.current_leader().await);
+            }
+            panic!("no member accepted the append; who leads, by each: {leaders:?}");
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
@@ -54,7 +50,7 @@ async fn wait_for_count(store: &OpenRaftAuditStore, n: u64) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_audit_record_reaches_every_member_over_the_shared_listener() {
-    let ports = find_ports(3);
+    let ports = ports::find_ports(3);
     let peers: BTreeMap<u64, String> = ports
         .iter()
         .enumerate()
@@ -64,9 +60,8 @@ async fn an_audit_record_reaches_every_member_over_the_shared_listener() {
     for p in &ports {
         let listener = RaftRpcListener::new(format!("127.0.0.1:{p}"), None);
         registries.push(listener.registry());
-        tokio::spawn(async move {
-            let _ = listener.run().await;
-        });
+        let listener = listener.bind().await.expect("the port is taken");
+        tokio::spawn(listener.run());
     }
     let mut stores = Vec::new();
     for (i, registry) in registries.iter().enumerate() {

@@ -24,6 +24,7 @@ use futures::TryStreamExt;
 use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::ClusterDeviceCatalog;
 use kiseki_composition::rights::SealedRecord;
+use kiseki_control::node_lifecycle::NodeState;
 use kiseki_control::operation_records::{RecordsChange, RecordsSettings};
 use kiseki_control::shard_topology::{
     NamespaceCreationState, NamespaceShardMap, NamespaceShardMapStore, ShardRange,
@@ -335,6 +336,17 @@ pub(crate) struct StateMachineInner {
 }
 
 impl StateMachineInner {
+    /// Nothing records that a node is `Degraded` or `Failed`.
+    fn node_state(&self, node: NodeId) -> NodeState {
+        if self.evicted_nodes.contains(&node) {
+            NodeState::Evicted
+        } else if self.draining_nodes.contains(&node) {
+            NodeState::Draining
+        } else {
+            NodeState::Active
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             namespaces: HashMap::new(),
@@ -640,7 +652,12 @@ impl StateMachineInner {
             ControlCommand::SetNodeDraining { node_id, draining } => {
                 // I-N1: Evicted is terminal; neither a new drain nor a
                 // cancel (I-N7) changes an evicted node.
-                if self.evicted_nodes.contains(node_id) {
+                let to = if *draining {
+                    NodeState::Draining
+                } else {
+                    NodeState::Active
+                };
+                if !self.node_state(*node_id).can_transition_to(to) {
                     return ControlResponse::Applied;
                 }
                 if *draining {
@@ -653,7 +670,8 @@ impl StateMachineInner {
             }
             ControlCommand::SetNodeEvicted { node_id } => {
                 // ADR-035 phase 3: only a draining node is evicted.
-                if self.draining_nodes.contains(node_id) {
+                let now = self.node_state(*node_id);
+                if now.can_transition_to(NodeState::Evicted) {
                     self.evicted_nodes.insert(*node_id);
                     self.forced_removals.end(*node_id);
                 }

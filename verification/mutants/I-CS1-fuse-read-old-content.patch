@@ -1,14 +1,12 @@
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -811,9 +811,9 @@
+@@ -921,7 +921,8 @@
+     /// file is locked while its writes are sent.
+     pub(crate) fn begin_read(&self, ino: Ino, at: u64, size: u32) -> Result<Reading, i32> {
          let (node, unsent) = self.file(ino)?;
-         // Before the server is asked: what is sent in between is in its answer.
-         let (written, end) = {
--            let unsent = unsent.lock();
-             self.gate.check()?;
--            (unsent.within(at, size as usize), unsent.end())
-+            // MUTANT: not while it is being sent.
-+            unsent.unsent.try_lock().map_or((Vec::new(), 0), |u| (u.within(at, size as usize), u.end()))
-         };
-         let mut data = self.wait(self.fetch(node, at, u64::from(size)))?;
-         // Between the stored end and what was written here are zeros.
+-        let unsent = unsent.lock();
++        /* MUTANT: not while it is being sent. */
++        let Some(unsent) = unsent.try_lock() else { return Ok(Reading { node, at, size: u64::from(size), written: Vec::new(), end: 0 }) };
+         self.reading(node, &unsent, at, size)
+     }
+ 

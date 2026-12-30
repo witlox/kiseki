@@ -437,7 +437,7 @@ as they are triaged. Until then, treat them as UNVERIFIED like the rest.
 | Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
 |---|---|---|---|---|
 | I-T5 (HLC for ordering) | `kiseki-common` HLC impl | All delta timestamps use HLC; no wall-clock ordering decisions | `time_kernel::hlc_tick_logical`, `time_kernel::hlc_tick_phys` | — |
-| I-T6 (clock quality reporting) | `kiseki-common` + node health | ClockQuality reported in node heartbeat; Unsync flagged | `time_kernel::classify_skew_code`, `time_kernel::should_refuse_skew_writes` | — |
+| I-T6 (clock quality reporting) | `kiseki-common` + node health | Every node asks the others for their time and flags a difference: `crates/kiseki-server/src/clock_watch.rs`. `ClockQuality` in timestamps is still a constant | `time_kernel::classify_skew_code`, `time_kernel::skew_abs_ms` | — |
 | I-T7 (intra-shard Raft, cross-shard HLC) | `kiseki-log` + `kiseki-common` | Raft sequence within shard; HLC in delta timestamps for cross-shard | — | — |
 
 ## Authentication invariants

@@ -161,6 +161,8 @@ unsafe extern "C" fn t_init(userdata: *mut ::core::ffi::c_void, conn: *mut sys::
         capable: conn_ref.capable,
         want: conn_ref.want,
         max_readahead: conn_ref.max_readahead,
+        max_background: 0,
+        congestion_threshold: 0,
         max_read: conn_ref.max_read,
         max_write: conn_ref.max_write,
     };
@@ -169,6 +171,13 @@ unsafe extern "C" fn t_init(userdata: *mut ::core::ffi::c_void, conn: *mut sys::
     // are kernel-determined and read-only.
     conn_ref.want = info.want;
     conn_ref.max_readahead = info.max_readahead;
+    // Left alone at 0: a mount option can have set them.
+    if info.max_background != 0 {
+        conn_ref.max_background = info.max_background.into();
+    }
+    if info.congestion_threshold != 0 {
+        conn_ref.congestion_threshold = info.congestion_threshold.into();
+    }
 }
 
 unsafe extern "C" fn t_destroy(userdata: *mut ::core::ffi::c_void) {

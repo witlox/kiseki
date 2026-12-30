@@ -51,7 +51,7 @@ The `kiseki-fuse` session wrapper enforces:
 - exactly-once `ReplySlot` finalization (`EIO` fallback on drop);
 - panic/cancellation isolation with guaranteed `in_flight` slot release;
 - `ZeroOnCancel` buffer zeroization;
-- non-blocking `EAGAIN` backpressure;
+- a limit on the requests under way;
 - bounded watchdog crash recovery.
 
 These are `I-FUSE-1..8`, specified and proven in
@@ -237,6 +237,19 @@ What to know when several machines use the same files:
 - The mount refuses to start with `FUSE_URING_ENABLE` set.
 - Names and sizes are asked of the server each time they are used; the kernel
   keeps none of them. A long path costs one request for each part.
+
+### When a server does not answer
+
+- A read asks for up to 30 seconds and then fails with an I/O error (`EIO`). The kernel may ask
+  once more before it tells the program, so that can take a minute.
+- You can stop a program that waits for a read. Ctrl-C does not stop one that handles it itself,
+  as Python and `dd` do; `kill` does. If the mount cannot see the program, as with one in another
+  container, it ends with the read, after 30 seconds at the latest.
+- Reads that wait hold up nothing else on the mount, up to 256 through the kernel's cache and 1024
+  altogether. A read beyond 1024 fails at once with `EIO`. The kernel may allow a mount that root
+  did not make fewer than 256 (`/sys/module/fuse/parameters/max_user_bgreq`).
+- Writes and changes to names wait up to 90 seconds for each answer, and ten that wait at a time
+  hold up the rest.
 
 ### Modes and owners
 

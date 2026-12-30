@@ -288,6 +288,8 @@ If a Rust handler returns or panics without consuming the reply token, the `Drop
 
 Reply tokens are not directly `Send` across the libfuse-session-thread / tokio-task boundary. The wrapper provides a `tokio::sync::oneshot`-bridged adapter that hands a typed result from the async handler back to the session thread for finalization.
 
+*Superseded in part (2026-12-29, G59): no session thread waits; the task gives the answer itself, so there is no `oneshot`.*
+
 **3.1.** The bridge type is `tokio::sync::oneshot::{Sender, Receiver}<Result<ReplyResult, FuseError>>`. The session thread blocks on `recv()` with a per-request bounded timeout (default **30 s**, configurable via `KisekiFuseConfig::handler_timeout`); timeout returns `EIO` to libfuse.
 
 **3.2.** In-flight bridges are tracked in a `DashMap<RequestId, BridgeHandle>` on the wrapper. On consume the entry is removed. On cancel-then-late-arrival (the async task completes after cancellation; the receiver is gone), the late-arriving sender's `send()` returns `Err(SendError)` and the wrapper logs at WARN with the request ID.

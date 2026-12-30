@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/bridge.rs
++++ b/crates/kiseki-fuse/src/bridge.rs
+@@ -397,7 +397,7 @@
+ async fn killed(caller: u32, signalled: &Notify) {
+     signalled.notified().await;
+     let mut pause = Duration::from_millis(50);
+-    while !is_being_killed(caller) {
++    while !is_being_killed(caller) && caller == 0 {
+         tokio::time::sleep(pause).await;
+         pause = (pause * 2).min(Duration::from_secs(1));
+     }

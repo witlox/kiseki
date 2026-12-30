@@ -107,6 +107,8 @@ struct Mounted {
     gateway: Arc<Server>,
     connection: Arc<std::fs::File>,
     alone: Option<std::sync::MutexGuard<'static, ()>>,
+    /// Hears when the mount has ended.
+    ended: std::sync::mpsc::Receiver<()>,
 }
 
 /// End every request to the mount with an error. The daemon lives in this
@@ -213,7 +215,7 @@ fn refused_within(limit: Duration, f: &std::fs::File) -> bool {
 }
 
 /// Poll until `done`; the time it took, or `None` after `limit`.
-fn wait(limit: Duration, done: impl Fn() -> bool) -> Option<Duration> {
+fn wait(limit: Duration, mut done: impl FnMut() -> bool) -> Option<Duration> {
     let start = Instant::now();
     while start.elapsed() < limit {
         if done() {
@@ -277,6 +279,7 @@ fn mount_of(
     let dir = tempfile::tempdir().unwrap();
     let (failed_tx, failed) = std::sync::mpsc::channel();
     let (gw, at) = (Arc::clone(&gateway), dir.path().to_path_buf());
+    let (ended_tx, ended) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let limits = CacheLimits {
             key_health_interval_ms: 100,
@@ -286,6 +289,7 @@ fn mount_of(
         if let Err(e) = mount_with(fs, &at, true, limits) {
             let _ = failed_tx.send(e);
         }
+        let _ = ended_tx.send(());
     });
     let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
     let outside = dev(dir.path().parent().unwrap());
@@ -307,9 +311,9 @@ fn mount_of(
     let connection = Arc::new(connection.unwrap());
     let here = Arc::downgrade(&connection);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(30));
+        std::thread::sleep(Duration::from_secs(45));
         if let Some(connection) = here.upgrade() {
-            eprintln!("30 s: a request hangs, the mount is aborted");
+            eprintln!("45 s: a request hangs, the mount is aborted");
             abort(&connection);
         }
     });
@@ -318,6 +322,7 @@ fn mount_of(
         gateway,
         connection,
         alone,
+        ended,
     })
 }
 
@@ -814,4 +819,211 @@ fn a_large_directory_is_listed_whole() {
     rest.sort();
     assert_eq!(rest, expected);
     assert_eq!(names_in(&dir).len(), 399);
+}
+
+type Reading = std::thread::JoinHandle<std::io::Result<Vec<u8>>>;
+
+/// `n` reads of `file`, each of them a request of its own, that hang until the
+/// server is let go. The kernel's cache takes no part.
+fn hanging_reads(m: &Mounted, file: &Path, n: usize) -> Vec<Reading> {
+    hanging(m, (0..n).map(|_| uncached(file)), content)
+}
+
+/// A `read` of each of `files` that hangs until the server is let go.
+fn hanging(
+    m: &Mounted,
+    files: impl Iterator<Item = std::fs::File>,
+    read: fn(&std::fs::File) -> std::io::Result<Vec<u8>>,
+) -> Vec<Reading> {
+    m.gateway.hang.store(true, Ordering::SeqCst);
+    let before = m.gateway.reads.load(Ordering::SeqCst);
+    let small = || std::thread::Builder::new().stack_size(128 * 1024);
+    let reads = files.map(|f| small().spawn(move || read(&f)).unwrap());
+    let reads: Vec<_> = reads.collect();
+    let n = reads.len() as u64;
+    let all = before + n;
+    let asked = wait(Duration::from_secs(10), || {
+        m.gateway.reads.load(Ordering::SeqCst) >= all
+    });
+    let got = m.gateway.reads.load(Ordering::SeqCst) - before;
+    assert!(asked.is_some(), "only {got} of {n} reads got to the server");
+    reads
+}
+
+fn uncached(file: &Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true).custom_flags(libc::O_DIRECT);
+    how.open(file).unwrap()
+}
+
+/// I-FUSE-3: libfuse has ten threads. Reads that wait for the server take none.
+#[test]
+fn reads_that_hang_hold_up_nobody() {
+    let Some(m) = mounted() else { return };
+    std::fs::write(m.file("a"), SECRET).unwrap();
+    let reads = hanging_reads(&m, &m.file("a"), 40);
+    let (made, other) = (m.file("b"), Instant::now());
+    std::fs::create_dir(&made).unwrap();
+    assert!(std::fs::metadata(&made).unwrap().is_dir());
+    assert!(other.elapsed() < Duration::from_secs(5));
+    m.gateway.hang.store(false, Ordering::SeqCst);
+    for read in reads {
+        assert_eq!(read.join().unwrap().unwrap(), SECRET);
+    }
+}
+
+/// Reads ahead into the kernel's cache are limited by the kernel, to 12 of the
+/// whole mount if nobody says otherwise.
+#[test]
+fn cached_reads_that_hang_hold_up_no_other_file() {
+    let Some(m) = mounted() else { return };
+    let whole = vec![7; 256 * 1024];
+    let files: Vec<PathBuf> = (0..40).map(|i| m.file(&format!("f{i}"))).collect();
+    for file in &files {
+        std::fs::write(file, &whole).unwrap();
+    }
+    let opened: Vec<_> = files.iter().map(std::fs::File::open).collect();
+    let reads = hanging(&m, opened.into_iter().map(Result::unwrap), |f| {
+        let mut got = vec![0; 256 * 1024];
+        f.read_exact_at(&mut got, 0).map(|()| got)
+    });
+    m.gateway.hang.store(false, Ordering::SeqCst);
+    for read in reads {
+        assert!(read.join().unwrap().unwrap() == whole);
+    }
+}
+
+/// A file is locked while its writes are sent. Who reads it waits for that,
+/// and nobody else does.
+#[test]
+fn reads_behind_a_flush_hold_up_nobody() {
+    let Some(m) = mounted() else { return };
+    let mut written = std::fs::File::create(m.file("a")).unwrap();
+    written.write_all(SECRET).unwrap();
+    let before = m.gateway.writes.load(Ordering::SeqCst);
+    m.gateway.hang_writes.store(true, Ordering::SeqCst);
+    let flush = std::thread::spawn(move || written.sync_all());
+    let sent = || m.gateway.writes.load(Ordering::SeqCst) > before;
+    assert!(wait(Duration::from_secs(5), sent).is_some());
+    let reads = (0..40).map(|_| {
+        let file = uncached(&m.file("a"));
+        std::thread::spawn(move || content(&file))
+    });
+    let reads: Vec<Reading> = reads.collect();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(reads.iter().all(|read| !read.is_finished()));
+    let (tx, made) = std::sync::mpsc::channel();
+    let dir = m.file("b");
+    std::thread::spawn(move || tx.send(std::fs::create_dir(dir)));
+    let made = made.recv_timeout(Duration::from_secs(5));
+    m.gateway.hang_writes.store(false, Ordering::SeqCst);
+    made.expect("the mount answers nothing else").unwrap();
+    flush.join().unwrap().unwrap();
+    for read in reads {
+        assert_eq!(read.join().unwrap().unwrap(), SECRET);
+    }
+}
+
+/// I-FUSE-7: no more than 1024 at a time, and each one that ends makes room.
+#[test]
+fn reads_beyond_the_limit_are_refused_until_others_end() {
+    let Some(m) = mounted() else { return };
+    std::fs::write(m.file("a"), SECRET).unwrap();
+    let one_more = uncached(&m.file("a"));
+    for _ in 0..2 {
+        let reads = hanging_reads(&m, &m.file("a"), 1024);
+        let refused = content(&one_more).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EIO));
+        m.gateway.hang.store(false, Ordering::SeqCst);
+        for read in reads {
+            assert_eq!(read.join().unwrap().unwrap(), SECRET);
+        }
+        // The slot is given back just after the answer.
+        let again = wait(Duration::from_secs(5), || content(&one_more).is_ok());
+        assert!(again.is_some(), "the reads that ended still count");
+    }
+}
+
+/// I-FUSE-4: whoever waits for a read that hangs can be stopped, also with a
+/// signal that leaves a core dump.
+#[test]
+fn a_program_that_waits_for_a_read_can_be_stopped() {
+    let Some(m) = mounted() else { return };
+    std::fs::write(m.file("a"), SECRET).unwrap();
+    // `dd` has its own way with Ctrl-C, not with these.
+    for signal in [libc::SIGTERM, libc::SIGQUIT] {
+        m.gateway.hang.store(true, Ordering::SeqCst);
+        let before = m.gateway.reads.load(Ordering::SeqCst);
+        let mut dd = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -c 0; exec dd if=\"$0\" of=/dev/null iflag=direct",
+            ])
+            .arg(m.file("a"))
+            .spawn()
+            .unwrap();
+        let asked = || m.gateway.reads.load(Ordering::SeqCst) > before;
+        assert!(wait(Duration::from_secs(5), asked).is_some());
+        let pid = libc::pid_t::try_from(dd.id()).unwrap();
+        // SAFETY: a signal to a child that is not waited for yet.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        let gone = wait(Duration::from_secs(5), || dd.try_wait().unwrap().is_some());
+        m.gateway.hang.store(false, Ordering::SeqCst);
+        let status = dd.wait().unwrap();
+        assert!(gone.is_some(), "it still waits 5 s after signal {signal}");
+        let ended_by = std::os::unix::process::ExitStatusExt::signal(&status);
+        assert_eq!(ended_by, Some(signal));
+    }
+}
+
+/// A signal that a program takes itself, such as a profiler's timer, does not
+/// make its read fail.
+#[test]
+fn a_signal_that_a_program_takes_leaves_its_read_alone() {
+    extern "C" fn taken(_: libc::c_int) {}
+    let Some(m) = mounted() else { return };
+    std::fs::write(m.file("a"), SECRET).unwrap();
+    // SAFETY: a handler that does nothing, for a signal nobody else here uses.
+    unsafe {
+        let taken = taken as extern "C" fn(libc::c_int);
+        libc::signal(libc::SIGUSR1, taken as libc::sighandler_t);
+    }
+    let read = hanging_reads(&m, &m.file("a"), 1).remove(0);
+    let thread = std::os::unix::thread::JoinHandleExt::as_pthread_t(&read);
+    // SAFETY: the thread is not joined yet.
+    assert_eq!(unsafe { libc::pthread_kill(thread, libc::SIGUSR1) }, 0);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!read.is_finished(), "the read was given up");
+    m.gateway.hang.store(false, Ordering::SeqCst);
+    assert_eq!(read.join().unwrap().unwrap(), SECRET);
+}
+
+/// The answers point into what libfuse frees at the end of the mount, so it
+/// ends the reads that hang first, and does not wait for the server.
+#[test]
+fn a_mount_ends_while_reads_hang() {
+    let Some(m) = mounted() else { return };
+    std::fs::write(m.file("a"), SECRET).unwrap();
+    let reads = hanging_reads(&m, &m.file("a"), 40);
+    abort(&m.connection);
+    let ended = m.ended.recv_timeout(Duration::from_secs(5));
+    assert!(ended.is_ok(), "the mount still runs 5 s after its end");
+    for read in reads {
+        assert!(read.join().unwrap().is_err());
+    }
+}
+
+/// I-FUSE-3.1: a server that gives no answer for 30 s is an error.
+#[test]
+#[ignore = "slow: waits out the 30 s that a read may take"]
+fn a_read_that_takes_too_long_fails() {
+    let Some(m) = mounted() else { return };
+    std::fs::write(m.file("a"), SECRET).unwrap();
+    let begun = Instant::now();
+    let read = hanging_reads(&m, &m.file("a"), 1).remove(0);
+    let failed = read.join().unwrap().unwrap_err();
+    assert_eq!(failed.raw_os_error(), Some(libc::EIO));
+    let took = begun.elapsed().as_secs();
+    assert!((28..40).contains(&took), "{took} s");
 }

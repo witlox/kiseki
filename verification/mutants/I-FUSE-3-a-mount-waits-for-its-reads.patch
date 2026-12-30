@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/bridge.rs
++++ b/crates/kiseki-fuse/src/bridge.rs
+@@ -251,7 +251,7 @@
+     /// frees what they answer to with the session. No new one comes any more.
+     #[doc(hidden)]
+     pub fn finish(&self) {
+-        self.inner.ending.send_replace(true);
++        
+         while self.in_flight() > 0 {
+             std::thread::sleep(Duration::from_millis(1));
+         }

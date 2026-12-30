@@ -1,0 +1,41 @@
+# Proven functions that no finished program contains yet (`linked-kernels.py`).
+# The owner's rule (2026-12-29): a proven function is called by the running
+# system, or it is not among the proofs. Each of these waits for the feature
+# that it decides; `specs/implementation/enforcement-parity.md`, Phase 30, has
+# the order. Lines only leave this file, and with the last one the file goes.
+
+# The client's cache and staging (I-CC1, I-CC7, I-CC9 to I-CC11)
+kiseki_client::client_cache_kernel::can_serve_chunk_from_cache
+kiseki_client::client_cache_kernel::is_cache_mode_allowed
+kiseki_client::client_cache_kernel::l2_entry_fits_capacity
+kiseki_client::client_cache_kernel::metadata_entry_is_fresh
+kiseki_client::client_cache_kernel::resolve_effective_cache_mode
+kiseki_client::client_cache_kernel::staging_within_bounds
+
+# Advisory opt-out, budgets and what a hint may ask (I-WA7, I-WA12, I-WA14)
+kiseki_common::advisory_policy_kernel::advisory_opt_out_transition_valid
+kiseki_common::advisory_policy_kernel::advisory_state_allows_declare
+kiseki_common::advisory_policy_kernel::advisory_state_allows_existing_hints
+kiseki_common::advisory_policy_kernel::budget_child_within_parent
+kiseki_common::advisory_policy_kernel::hint_within_capability_bounds
+
+# Automatic placement, split and merge (I-L6, I-L13)
+kiseki_control::shard_topology_kernel::next_placement_backoff_secs
+kiseki_control::shard_topology_kernel::ratio_floor_satisfied_milli
+kiseki_control::shard_topology_kernel::resolve_tenant_requested_shards
+kiseki_log::split_merge_kernel::can_merge_adjacent_shards
+kiseki_log::split_merge_kernel::combined_under_quarter_ceiling
+kiseki_log::split_merge_kernel::should_split_3d
+
+# Compression (I-K14) and quotas (I-T2)
+kiseki_control::tenant_policy_kernel::compression_allowed
+kiseki_control::tenant_policy_kernel::quota_op_admitted
+
+# Sealing again after a rotation (I-K20, #365), and an external KMS (I-K16)
+kiseki_crypto::key_epoch_dedup_kernel::circuit_breaker_allows_request
+kiseki_crypto::key_epoch_dedup_kernel::rewrap_progress_is_done
+kiseki_crypto::key_epoch_dedup_kernel::rewrap_ready_for_atomic_switch
+
+# CXI and trusted compute (I-NG26, I-NG6c)
+kiseki_proto::native_gateway_kernel::cxi_pre_decode_dos_admitted
+kiseki_proto::native_gateway_kernel::trusted_compute_config_admissible

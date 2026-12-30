@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/clock_watch.rs
++++ b/crates/kiseki-server/src/clock_watch.rs
+@@ -108,7 +108,7 @@
+                 let _ = skew_gauge().remove_label_values(&[&gone.to_string()]);
+             }
+         }
+-        detector.set_peers(&peers);
++        detector.set_peers(&[peers.clone(), detector.peers_with_skew().map(|(p, _)| p).collect()].concat());
+         for (peer, skew) in detector.peers_with_skew() {
+             let gauge = skew_gauge().with_label_values(&[&peer.to_string()]);
+             gauge.set(skew.as_secs_f64());

@@ -68,11 +68,11 @@ fn zero_on_cancel_into_inner_preserves_value_without_zeroize() {
 }
 
 // =============================================================================
-// I-FUSE-7 — max_pending_ops cap rejects with EAGAIN.
+// I-FUSE-7 — max_pending_ops cap refuses with EIO.
 // =============================================================================
 
 #[test]
-fn max_pending_ops_cap_returns_try_again() {
+fn beyond_max_pending_ops_a_request_is_refused() {
     use kiseki_fuse::RequestId;
 
     let _rt = build_runtime();
@@ -80,7 +80,7 @@ fn max_pending_ops_cap_returns_try_again() {
     assert!(bridge.try_claim_slot_for_test(RequestId(1)).is_ok());
     assert!(bridge.try_claim_slot_for_test(RequestId(2)).is_ok());
     let result = bridge.try_claim_slot_for_test(RequestId(3));
-    assert!(matches!(result, Err(FuseError::TryAgain)));
+    assert!(matches!(result, Err(FuseError::Io)));
     assert_eq!(bridge.in_flight(), 2);
 
     bridge.release_slot_for_test(RequestId(1));

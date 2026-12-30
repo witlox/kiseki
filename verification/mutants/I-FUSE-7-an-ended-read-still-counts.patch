@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/fuse_safety_kernel.rs
++++ b/crates/kiseki-fuse/src/fuse_safety_kernel.rs
+@@ -108,7 +108,7 @@
+ #[must_use]
+ pub const fn bridge_next_pending_on_release(current_in_flight: u64, slot_was_present: bool) -> u64 {
+     if slot_was_present && current_in_flight > 0 {
+-        current_in_flight - 1
++        current_in_flight
+     } else {
+         current_in_flight
+     }

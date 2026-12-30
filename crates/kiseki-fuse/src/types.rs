@@ -141,6 +141,13 @@ pub struct ConnectionInfo {
     /// in-flight read. Defaults to ~1 MiB on modern kernels; bump to
     /// 16 MiB or more for HPC/AI workloads with large sequential reads.
     pub max_readahead: u32,
+    /// How many requests the kernel has under way for its own cache, of all
+    /// files together; 0 leaves its default, which is 12. The kernel may allow
+    /// an unprivileged mount fewer.
+    pub max_background: u16,
+    /// From how many of those on the kernel holds readahead back; 0 leaves its
+    /// default.
+    pub congestion_threshold: u16,
     /// Maximum read size the kernel will request in a single FUSE_READ
     /// (read-only — kernel-determined).
     pub max_read: u32,

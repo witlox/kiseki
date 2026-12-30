@@ -41,7 +41,7 @@
 //!   WARN. Debug builds additionally panic to surface the bug
 //!   during development.
 //!
-//! - **I-FUSE-3 — async oneshot bridge.** Reply tokens are `!Send`.
+//! - **I-FUSE-3 — async bridge.** Reply tokens are `!Send`.
 //!   A handler that wants to finalize on a tokio task uses
 //!   [`Bridge::spawn`](bridge::Bridge::spawn), which converts the
 //!   `!Send` reply into a `Send`-internal envelope and finalizes on
@@ -51,8 +51,8 @@
 //!   `tests/safety_contract.rs::reply_is_not_send_compile_fail`.
 //!
 //! - **I-FUSE-4 — cancellation = `EINTR`; plaintext zeroized.**
-//!   When the bridge's tokio task is cancelled (its future dropped
-//!   before completion), the wrapper replies `EINTR` to libfuse,
+//!   When the program that waits is being killed, the session ends, or
+//!   the bridge's tokio task is dropped before completion, the wrapper replies `EINTR` to libfuse,
 //!   not the default `EIO`. Plaintext owned by the cancelled future
 //!   uses [`ZeroOnCancel`] so the bytes are
 //!   `zeroize::zeroize`'d when the future drops, regardless of which
@@ -69,7 +69,7 @@
 //!
 //! - **I-FUSE-7 — `max_pending_ops` cap.** The wrapper enforces an
 //!   in-flight bridge map size cap (default 1024). When hit, new
-//!   FUSE requests are immediately replied with `EAGAIN`. Configurable
+//!   FUSE requests are immediately replied with `EIO`. Configurable
 //!   via [`KisekiFuseConfig::max_pending_ops`](mount::KisekiFuseConfig).
 //!
 //! - **I-FUSE-8 — session-thread crash = abort or remount.** If the

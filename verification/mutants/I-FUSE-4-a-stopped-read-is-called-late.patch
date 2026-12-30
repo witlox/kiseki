@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/fuse_safety_kernel.rs
++++ b/crates/kiseki-fuse/src/fuse_safety_kernel.rs
+@@ -69,7 +69,7 @@
+     timed_out: bool,
+     handler_ok: bool,
+ ) -> u8 {
+-    if task_cancelled {
++    if task_cancelled && timed_out {
+         BRIDGE_OUTCOME_CANCEL_EINTR
+     } else if timed_out {
+         BRIDGE_OUTCOME_TIMEOUT_EIO

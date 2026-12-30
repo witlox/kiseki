@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -524,7 +524,7 @@
+             NodeState::Draining.as_u8(),
+             count(views.iter().filter(without).count()),
+             count(views.len()),
+-            count(views.iter().filter(led).count()),
++            0 * count(views.iter().filter(led).count()),
+         )
+ }
+ 

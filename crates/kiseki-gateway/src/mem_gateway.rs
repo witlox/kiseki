@@ -5147,7 +5147,8 @@ impl GatewayOps for InMemoryGateway {
             // different one would keep different files on the new name.
             if let Some(to) = &change.to {
                 let to = key.token(ns, to).0;
-                if self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard {
+                let to = self.write_shard(tenant_id, ns, object.shard_id, &to)?;
+                if kiseki_composition::crosses_shard_consensus_domain(shard, to) {
                     return Err(GatewayError::CrossShardRename);
                 }
             }

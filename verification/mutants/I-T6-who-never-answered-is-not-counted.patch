@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/clock_skew.rs
++++ b/crates/kiseki-common/src/clock_skew.rs
+@@ -68,7 +68,7 @@
+     /// one: silence does not put a clock right.
+     pub fn set_peers(&mut self, peers: &[u64]) {
+         self.peers.retain(|peer, _| peers.contains(peer));
+-        self.asked = peers.len();
++        self.asked = self.peers.len();
+     }
+ 
+     /// The largest skew of all peers, zero without any.

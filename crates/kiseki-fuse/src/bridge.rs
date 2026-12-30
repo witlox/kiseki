@@ -12,7 +12,7 @@
 //!
 //! 1. The trampoline allocates a [`RequestId`]
 //!    and registers a slot in the in-flight `DashMap`. If the cap
-//!    `max_pending_ops` is hit, the trampoline replies `EAGAIN`
+//!    `max_pending_ops` is hit, the trampoline replies `EIO`
 //!    immediately and returns (I-FUSE-7).
 //! 2. The trampoline calls into the user's [`Filesystem`](crate::filesystem::Filesystem)
 //!    impl synchronously. The handler either:
@@ -22,7 +22,8 @@
 //!      and finalizes via the bridge after the future completes.
 //! 3. If `Bridge::spawn` is used, the future runs on the configured
 //!    tokio runtime under a [`tokio::time::timeout`] (I-FUSE-3.1
-//!    default 30 s). Cancellation drops the future, the wrapper
+//!    default 30 s). If the program that waits is being killed or the
+//!    session ends, the future is dropped and the wrapper
 //!    sends `EINTR` (I-FUSE-4); timeout sends [`FuseError::Timeout`].
 //! 4. On any terminal state (success / error / cancel / timeout) the
 //!    in-flight slot is removed, freeing capacity for new ops.
@@ -32,7 +33,7 @@
 //! `max_pending_ops` is enforced via an `AtomicU64` counter alongside
 //! the `DashMap`. The trampoline checks-and-increments atomically; if
 //! the post-increment value exceeds the cap, the trampoline rolls back
-//! the increment and replies `EAGAIN` to libfuse. (Using the DashMap's
+//! the increment and replies `EIO` to libfuse. (Using the DashMap's
 //! own `len()` for the check would race against concurrent inserts.)
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,10 +43,11 @@ use std::time::Duration;
 use dashmap::DashMap;
 use kiseki_fuse_sys as sys;
 use tokio::runtime::Handle;
+use tokio::sync::{watch, Notify};
 
 use crate::error::FuseError;
 use crate::reply::ReplyToken;
-use crate::request::RequestId;
+use crate::request::{Request, RequestId};
 
 /// `Send` envelope around a libfuse `*mut fuse_req` and the op name.
 ///
@@ -160,12 +162,12 @@ impl Default for BridgeConfig {
 /// In-flight request handle stored in the bridge's DashMap.
 ///
 /// Keeping the slot occupies bridge capacity; it is removed when the
-/// finalize task completes. The handle is a unit type today — the
-/// bridge does not hold per-request state beyond its presence in the
-/// map — but the type exists so future work (cancel-on-key,
-/// per-request observability) has a place to land without churning
-/// the public API.
-struct BridgeSlot;
+/// finalize task completes.
+#[derive(Default)]
+struct BridgeSlot {
+    /// The kernel said that a signal came for the program that waits.
+    signalled: Arc<Notify>,
+}
 
 /// The async bridge.
 ///
@@ -182,6 +184,8 @@ struct BridgeInner {
     pending_count: AtomicU64,
     runtime: Handle,
     config: BridgeConfig,
+    /// The session is over.
+    ending: watch::Sender<bool>,
 }
 
 impl Bridge {
@@ -193,6 +197,7 @@ impl Bridge {
                 pending_count: AtomicU64::new(0),
                 runtime,
                 config,
+                ending: watch::Sender::new(false),
             }),
         }
     }
@@ -200,7 +205,7 @@ impl Bridge {
     /// Try to claim a slot for a new in-flight request. `Ok` means
     /// the slot is reserved (caller must call
     /// [`Bridge::release_slot`] when the request finalizes); `Err`
-    /// means the cap is hit (caller should reply `EAGAIN`).
+    /// means the cap is hit (caller should reply with it).
     ///
     /// I-FUSE-7. The check-and-increment is atomic via
     /// `compare_exchange_weak`-loop so concurrent trampolines cannot
@@ -210,7 +215,7 @@ impl Bridge {
         let mut current = self.inner.pending_count.load(Ordering::Acquire);
         loop {
             if !crate::fuse_safety_kernel::bridge_slot_claim_admitted(current, cap) {
-                return Err(FuseError::TryAgain);
+                return Err(FuseError::Io);
             }
             match self.inner.pending_count.compare_exchange_weak(
                 current,
@@ -222,7 +227,7 @@ impl Bridge {
                 Err(actual) => current = actual,
             }
         }
-        self.inner.in_flight.insert(id, BridgeSlot);
+        self.inner.in_flight.insert(id, BridgeSlot::default());
         Ok(())
     }
 
@@ -230,11 +235,25 @@ impl Bridge {
     pub(crate) fn release_slot(&self, id: RequestId) {
         let was_present = self.inner.in_flight.remove(&id).is_some();
         if was_present {
-            let prev = self.inner.pending_count.fetch_sub(1, Ordering::AcqRel);
-            debug_assert_eq!(
-                crate::fuse_safety_kernel::bridge_next_pending_on_release(prev, true),
-                prev - 1
-            );
+            let mut current = self.inner.pending_count.load(Ordering::Acquire);
+            while let Err(actual) = self.inner.pending_count.compare_exchange_weak(
+                current,
+                crate::fuse_safety_kernel::bridge_next_pending_on_release(current, true),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                current = actual;
+            }
+        }
+    }
+
+    /// End every request early and wait until each has its answer: libfuse
+    /// frees what they answer to with the session. No new one comes any more.
+    #[doc(hidden)]
+    pub fn finish(&self) {
+        self.inner.ending.send_replace(true);
+        while self.in_flight() > 0 {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -285,8 +304,8 @@ impl Bridge {
     ///
     /// # Cancellation
     ///
-    /// If the spawned tokio task's future is cancelled (the JoinHandle
-    /// dropped, or `tokio::task::abort`), the bridge replies `EINTR`
+    /// If the program that asked is being killed, the session ends, or the
+    /// spawned task is cancelled in another way, the bridge replies `EINTR`
     /// to libfuse — I-FUSE-4. The user's plaintext buffers should be
     /// wrapped in [`ZeroOnCancel`](crate::zeroize::ZeroOnCancel) so
     /// cancellation also zeroes any captured bytes.
@@ -297,22 +316,24 @@ impl Bridge {
     /// [`KisekiFuseConfig::handler_timeout`](crate::mount::KisekiFuseConfig)
     /// (default 30 s), the bridge replies [`FuseError::Timeout`] →
     /// `EIO` — I-FUSE-3.1.
-    pub fn spawn<R, F>(&self, request_id: RequestId, reply: R, fut: F)
+    pub fn spawn<R, F>(&self, request: &Request, reply: R, fut: F)
     where
         R: ReplyToken + 'static,
         F: std::future::Future<Output = Result<R::Output, FuseError>> + Send + 'static,
     {
-        // I-FUSE-7: enforce max_pending_ops by claim-or-EAGAIN. If
-        // the cap is hit, finalize the reply with EAGAIN inline and
+        let (request_id, caller) = (request.id, request.caller_pid);
+        // I-FUSE-7: enforce max_pending_ops by claim-or-refuse. If
+        // the cap is hit, finalize the reply with EIO inline and
         // return — never schedule the future.
-        if self.try_claim_slot(request_id).is_err() {
+        if let Err(refused) = self.try_claim_slot(request_id) {
+            tracing::warn!("kiseki-fuse: too many requests under way; one is refused (I-FUSE-7)");
             let bridged = reply.into_bridged();
             if let Some((req, _op)) = bridged.into_raw() {
                 // SAFETY: bridged owns `req` and we are about to
-                // finalize it exactly once. EAGAIN is the I-FUSE-7
-                // backpressure errno.
+                // finalize it exactly once. Not EAGAIN: that tells a program that
+                // the file is non-blocking, and some take it for the end.
                 unsafe {
-                    sys::fuse_reply_err(req, libc::EAGAIN);
+                    sys::fuse_reply_err(req, refused.to_errno());
                 }
             }
             return;
@@ -320,32 +341,34 @@ impl Bridge {
         let bridged = reply.into_bridged();
         let timeout = self.inner.config.handler_timeout;
         let bridge = self.clone();
+        if let Some(raw) = &bridged.raw {
+            // SAFETY: the request is not answered yet, so it is there. What the
+            // callback gets is a number, not memory that could be gone: it can
+            // run while the answer is given.
+            unsafe {
+                let id = request_id.0 as usize as *mut ::core::ffi::c_void;
+                sys::fuse_req_interrupt_func(raw.req, Some(interrupted), id);
+            }
+        }
+        // Made here: a task that is dropped before it ran answers, too.
+        let guard = CancelGuard::new(bridged, self.clone(), request_id);
+        let slot = self.inner.in_flight.get(&request_id);
+        let signalled = slot.map_or_else(Arc::default, |slot| Arc::clone(&slot.signalled));
+        let mut ending = self.inner.ending.subscribe();
         self.inner.runtime.spawn(async move {
             // Run the user's future under a timeout. tokio's timeout
             // returns Err(_) on the deadline; we fall through to
-            // FuseError::Timeout. Cancellation of THIS spawn's
-            // JoinHandle drops the future (and any ZeroOnCancel
-            // buffers it owns); the bridged envelope's Drop will
-            // *not* run because we explicitly route through
-            // finalize_bridged below — UNLESS the entire spawn is
-            // dropped before this awaits, in which case `bridged`
-            // drops with EIO. To get the explicit EINTR-on-cancel
-            // semantics, we wrap the await in a guard: if the
-            // future panics or is cancelled BEFORE timeout fires,
-            // we finalize with EINTR via the guard's Drop.
-            let guard = CancelGuard::new(bridged, bridge.clone(), request_id);
-            let raw_res = tokio::time::timeout(timeout, fut).await;
-            let outcome_code = crate::fuse_safety_kernel::classify_bridge_outcome(
-                false,
-                raw_res.is_err(),
-                matches!(raw_res, Ok(Ok(_))),
-            );
-            let result = match raw_res {
-                Ok(Ok(value)) => Ok(value),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(FuseError::Timeout),
+            // FuseError::Timeout. If the future panics or the task is
+            // cancelled before that, the guard's Drop finalizes with EINTR.
+            // `None`: nobody waits for the answer any more.
+            let raw_res = tokio::select! {
+                biased;
+                done = tokio::time::timeout(timeout, fut) => Some(done),
+                () = killed(caller, &signalled) => None,
+                _ = ending.wait_for(|over| *over) => None,
             };
-            // Reaching here means the future completed (no cancel).
+            let ended = raw_res.map(|in_time| in_time.map_err(|_| Late));
+            let (outcome_code, result) = outcome_of(ended);
             // Disarm the guard and route through finalize.
             let bridged = guard.disarm();
             R::finalize_bridged(bridged, result);
@@ -353,6 +376,91 @@ impl Bridge {
                 bridge.release_slot(request_id);
             }
         });
+    }
+}
+
+/// The time that a request may take was over.
+struct Late;
+
+/// What a request gets that ended like this, and the code of that. `None` is
+/// one that was given up.
+fn outcome_of<T>(ended: Option<Result<Result<T, FuseError>, Late>>) -> (u8, Result<T, FuseError>) {
+    use crate::fuse_safety_kernel::{classify_bridge_outcome, BRIDGE_OUTCOME_CANCEL_EINTR};
+    let code = classify_bridge_outcome(
+        ended.is_none(),
+        matches!(ended, Some(Err(Late))),
+        matches!(ended, Some(Ok(Ok(_)))),
+    );
+    let result = match (code, ended) {
+        (BRIDGE_OUTCOME_CANCEL_EINTR, _) => Err(FuseError::Errno(libc::EINTR)),
+        (_, Some(Ok(answer))) => answer,
+        _ => Err(FuseError::Timeout),
+    };
+    (code, result)
+}
+
+/// Until the thread `caller`, which waits for the answer, is being killed.
+///
+/// The kernel tells of the first signal only, whatever it is. A program that
+/// has a handler for it, such as for a profiler's timer, does not expect that a
+/// read of a file fails for that.
+async fn killed(caller: u32, signalled: &Notify) {
+    signalled.notified().await;
+    let mut pause = Duration::from_millis(50);
+    while !is_being_killed(caller) {
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(1));
+    }
+}
+
+/// Whether a signal that ends the program waits for `thread` to come back from
+/// the kernel. `false` where that cannot be seen.
+fn is_being_killed(thread: u32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{thread}/status"));
+    status.is_ok_and(|status| has_deadly_signal(&status))
+}
+
+fn has_deadly_signal(status: &str) -> bool {
+    /// What a program survives that does nothing about it.
+    const HARMLESS: [i32; 8] = [
+        libc::SIGCHLD,
+        libc::SIGCONT,
+        libc::SIGSTOP,
+        libc::SIGTSTP,
+        libc::SIGTTIN,
+        libc::SIGTTOU,
+        libc::SIGURG,
+        libc::SIGWINCH,
+    ];
+    let set = |name: &str| {
+        let mask = status.lines().find_map(|line| line.strip_prefix(name));
+        mask.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+    };
+    let sets = || {
+        Some((
+            set("SigPnd:")? | set("ShdPnd:")?,
+            set("SigBlk:")? | set("SigIgn:")? | set("SigCgt:")?,
+        ))
+    };
+    let Some((pending, dealt_with)) = sets() else {
+        return false;
+    };
+    let harmless = HARMLESS
+        .iter()
+        .fold(0, |all, signal| all | 1_u64 << (signal - 1));
+    pending & !dealt_with & !harmless != 0
+}
+
+/// The kernel says that a signal came for the program which waits for `req`.
+/// libfuse calls it with the request locked, so nothing is answered here.
+unsafe extern "C" fn interrupted(req: sys::fuse_req_t, id: *mut ::core::ffi::c_void) {
+    // SAFETY: libfuse keeps `req` during the call. Its userdata is the
+    // `MountState` that `Session::create` set, which is there until the loop
+    // that calls this has ended.
+    let state = unsafe { &*sys::fuse_req_userdata(req).cast::<crate::session::MountState>() };
+    let id = RequestId(id as usize as u64);
+    if let Some(slot) = state.bridge.inner.in_flight.get(&id) {
+        slot.signalled.notify_one();
     }
 }
 
@@ -445,11 +553,40 @@ mod tests {
         // Cap hit.
         assert!(matches!(
             bridge.try_claim_slot(RequestId(3)),
-            Err(FuseError::TryAgain)
+            Err(FuseError::Io)
         ));
         // Releasing makes capacity again.
         bridge.release_slot(RequestId(1));
         assert!(bridge.try_claim_slot(RequestId(3)).is_ok());
+    }
+
+    #[test]
+    fn a_program_is_killed_by_what_it_does_nothing_about() {
+        let status = |pending: u64, shared: u64, caught: u64| {
+            format!(
+                "Name:\tcat\nSigPnd:\t{pending:016x}\nShdPnd:\t{shared:016x}\n\
+                 SigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{caught:016x}\n",
+                0, 0
+            )
+        };
+        let bit = |signal: i32| 1_u64 << (signal - 1);
+        let (kill, quit) = (bit(libc::SIGKILL), bit(libc::SIGQUIT));
+        assert!(has_deadly_signal(&status(kill, 0, 0)));
+        assert!(has_deadly_signal(&status(0, quit, 0)));
+        assert!(!has_deadly_signal(&status(0, quit, quit)), "caught");
+        assert!(!has_deadly_signal(&status(0, bit(libc::SIGTSTP), 0)));
+        assert!(!has_deadly_signal(&status(0, 0, 0)));
+        assert!(!has_deadly_signal("no such lines"));
+    }
+
+    /// I-FUSE-3.1, I-FUSE-4.
+    #[test]
+    fn how_a_request_ended_says_what_it_gets() {
+        let errno = |ended| outcome_of::<u8>(ended).1.map_err(|e| e.to_errno());
+        assert_eq!(errno(Some(Ok(Ok(7)))), Ok(7));
+        assert_eq!(errno(Some(Ok(Err(FuseError::NotFound)))), Err(libc::ENOENT));
+        assert_eq!(errno(Some(Err(Late))), Err(libc::EIO));
+        assert_eq!(errno(None), Err(libc::EINTR));
     }
 
     #[test]

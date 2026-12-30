@@ -12,7 +12,9 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(feature = "fuse")]
+use std::sync::TryLockError;
+use std::sync::{Arc, LockResult, Mutex, MutexGuard};
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie as _;
@@ -143,6 +145,24 @@ impl NodeId {
     }
 }
 
+/// Content that is overwritten when it goes, also with a read that is given up
+/// halfway (I-FUSE-4).
+#[cfg(feature = "fuse")]
+use kiseki_fuse::zeroize::ZeroOnCancel as Overwritten;
+#[cfg(not(feature = "fuse"))]
+use zeroize::Zeroizing as Overwritten;
+
+/// A read whose answer the server still has to give.
+pub(crate) struct Reading {
+    node: NodeId,
+    at: u64,
+    size: u64,
+    /// What was written here and not sent, each part from where in the answer.
+    written: Vec<(usize, Overwritten<Vec<u8>>)>,
+    /// Where that ends in the file.
+    end: u64,
+}
+
 /// What was written to a file and is not sent yet.
 #[derive(Default)]
 struct Unsent {
@@ -171,10 +191,22 @@ struct Written {
 
 impl Written {
     fn lock(&self) -> Locked<'_> {
-        Locked {
-            unsent: self.unsent.lock().lock_or_die("fuse_fs.file"),
-            file: self,
+        self.locked(self.unsent.lock())
+    }
+
+    /// `None`: somebody has it.
+    #[cfg(feature = "fuse")]
+    fn try_lock(&self) -> Option<Locked<'_>> {
+        match self.unsent.try_lock() {
+            Ok(unsent) => Some(self.locked(Ok(unsent))),
+            Err(TryLockError::Poisoned(e)) => Some(self.locked(Err(e))),
+            Err(TryLockError::WouldBlock) => None,
         }
+    }
+
+    fn locked<'a>(&'a self, unsent: LockResult<MutexGuard<'a, Unsent>>) -> Locked<'a> {
+        let unsent = unsent.lock_or_die("fuse_fs.file");
+        Locked { unsent, file: self }
     }
 
     fn end(&self) -> u64 {
@@ -881,22 +913,64 @@ impl KisekiFuse {
 
     /// Read from a file, with what was written here.
     pub fn read(&self, ino: Ino, at: u64, size: u32) -> Result<Vec<u8>, i32> {
+        let reading = self.begin_read(ino, at, size)?;
+        self.wait(self.finish_read(reading))
+    }
+
+    /// The part of a read that needs the file locked. That can take a while: a
+    /// file is locked while its writes are sent.
+    pub(crate) fn begin_read(&self, ino: Ino, at: u64, size: u32) -> Result<Reading, i32> {
         let (node, unsent) = self.file(ino)?;
-        // Before the server is asked: what is sent in between is in its answer.
-        let (written, end) = {
-            let unsent = unsent.lock();
-            self.gate.check()?;
-            (unsent.within(at, size as usize), unsent.end())
+        let unsent = unsent.lock();
+        self.reading(node, &unsent, at, size)
+    }
+
+    /// [`Self::begin_read`] at once, or `None`.
+    #[cfg(feature = "fuse")]
+    pub(crate) fn try_begin_read(
+        &self,
+        ino: Ino,
+        at: u64,
+        size: u32,
+    ) -> Option<Result<Reading, i32>> {
+        let (node, unsent) = match self.file(ino) {
+            Ok(file) => file,
+            Err(e) => return Some(Err(e)),
         };
-        let mut data = self.wait(self.fetch(node, at, u64::from(size)))?;
+        let unsent = unsent.try_lock()?;
+        Some(self.reading(node, &unsent, at, size))
+    }
+
+    /// Before the server is asked: what is sent in between is in its answer.
+    fn reading(&self, node: NodeId, unsent: &Unsent, at: u64, size: u32) -> Result<Reading, i32> {
+        self.gate.check()?;
+        let written = unsent.within(at, size as usize).into_iter();
+        let written = written.map(|(from, bytes)| (from, Overwritten::new(bytes)));
+        Ok(Reading {
+            node,
+            at,
+            size: u64::from(size),
+            written: written.collect(),
+            end: unsent.end(),
+        })
+    }
+
+    /// The part that asks the server; `EIO` as soon as the gate closes.
+    #[cfg(feature = "fuse")]
+    pub(crate) async fn read_on(&self, reading: Reading) -> Result<Vec<u8>, i32> {
+        self.gate.run(self.finish_read(reading)).await?
+    }
+
+    async fn finish_read(&self, reading: Reading) -> Result<Vec<u8>, i32> {
+        let Reading { at, size, end, .. } = reading;
+        let mut data = self.fetch(reading.node, at, size).await?;
         // Between the stored end and what was written here are zeros.
-        let known = offset(end.saturating_sub(at).min(u64::from(size)));
+        let known = offset(end.saturating_sub(at).min(size));
         if data.len() < known {
             data.resize(known, 0);
         }
-        for (from, mut bytes) in written {
+        for (from, bytes) in reading.written {
             data[from..from + bytes.len()].copy_from_slice(&bytes);
-            bytes.zeroize();
         }
         Ok(data)
     }
@@ -904,7 +978,7 @@ impl KisekiFuse {
     /// What the server has of a file. Shorter only where the file ends: the
     /// kernel takes a short answer for the end.
     async fn fetch(&self, node: NodeId, at: u64, size: u64) -> Result<Vec<u8>, i32> {
-        let mut data = Vec::new();
+        let mut data = Overwritten::new(Vec::new());
         loop {
             let had = data.len() as u64;
             let (control, namespace_id) = self.remote.header();
@@ -918,14 +992,14 @@ impl KisekiFuse {
             let (said, mut part): (np::ReadResponse, _) =
                 self.remote.ask("read", &request, &[]).await?;
             if data.is_empty() {
-                data = part;
+                *data = part;
             } else {
                 data.extend_from_slice(&part);
                 part.zeroize();
             }
             let now = data.len() as u64;
             if said.eof || now >= size || now == had {
-                return Ok(data);
+                return Ok(std::mem::take(&mut *data));
             }
         }
     }

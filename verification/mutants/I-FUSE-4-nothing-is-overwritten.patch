@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/fuse_safety_kernel.rs
++++ b/crates/kiseki-fuse/src/fuse_safety_kernel.rs
+@@ -92,7 +92,7 @@
+ /// NOT disarmed via `into_inner()`).
+ #[must_use]
+ pub const fn zero_on_cancel_should_zeroize(disarmed_into_inner: bool) -> bool {
+-    !disarmed_into_inner
++    disarmed_into_inner
+ }
+ 
+ /// `I-FUSE-7`: Atomic `max_pending_ops` admission gate.

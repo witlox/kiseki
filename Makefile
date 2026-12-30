@@ -36,7 +36,7 @@
         test test-fast test-slow test-full e2e perf-gate \
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
-        kernel-coverage invariant-attribution unit-source-integrity \
+        kernel-coverage linked-kernels invariant-attribution unit-source-integrity \
         unbound-steps self-witnessing-steps adr-impl-refs adr-mirror absent-producers audit-sources requester-table docs-sync check-tools bdd-tmpdir
 
 SHELL := /bin/bash
@@ -218,6 +218,17 @@ kernel-coverage: ## Gate: every Anneal-verified kernel fn is reachable from prod
 	@# in seconds and needs neither cargo-anneal nor Lean.
 	python3 verification/kernel-coverage.py --self-test
 	python3 verification/kernel-coverage.py
+
+CLIENT_ALL := fuse,native,remote-http,remote-nfs
+linked-kernels: ## Gate: the finished programs contain the proven functions (builds them; CI runs it on every PR)
+	@# Asks the linker what kernel-coverage can only guess from source text.
+	@# Not part of `check`: it builds six programs that `check` does not.
+	python3 verification/linked-kernels.py --self-test
+	cargo build --locked -p kiseki-server --bins
+	cargo build --locked -p kiseki-keymanager --bin kiseki-keyserver
+	cargo build --locked -p kiseki-client --features $(CLIENT_ALL) --bins
+	cargo build --locked -p kiseki-client --features ffi,$(CLIENT_ALL) --lib
+	python3 verification/linked-kernels.py
 
 requester-table: ## Gate: every operation has its row in ADR-059 D6, and who asks is decided at a listener only
 	python3 verification/requester-table.py --self-test

@@ -15,9 +15,7 @@ workspace = true
 kiseki-fuse-sys = { path = "../kiseki-fuse-sys", version = "2026.43.0" }
 
 # Async bridge between the libfuse C session thread and tokio handlers
-# (I-FUSE-3): tokio's oneshot is the right shape (exact send-once,
-# detect dropped sender via RecvError, no over-allocation of mpsc
-# capacity). DashMap is the in-flight bridge map (I-FUSE-7's
+# (I-FUSE-3). DashMap is the in-flight bridge map (I-FUSE-7's
 # max_pending_ops cap is enforced atomically against its size).
 tokio = { workspace = true }
 dashmap = "6"

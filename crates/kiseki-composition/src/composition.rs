@@ -1169,7 +1169,8 @@ fn name_shard(token: &NameToken) -> usize {
 /// compared `shard_id != target_shard` inline, so the rule lived in two
 /// places and the proven kernel had no caller at all. One helper, so a
 /// third rename path cannot drift from the other two.
-fn crosses_shard_consensus_domain(src: ShardId, dst: ShardId) -> bool {
+#[must_use]
+pub fn crosses_shard_consensus_domain(src: ShardId, dst: ShardId) -> bool {
     let (src_hi, src_lo) = src.0.as_u64_pair();
     let (dst_hi, dst_lo) = dst.0.as_u64_pair();
     kiseki_log::split_merge_kernel::is_cross_shard_exdev(src_hi, src_lo, dst_hi, dst_lo)

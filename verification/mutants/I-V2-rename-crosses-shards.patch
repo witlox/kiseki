@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 5e57ccdb..372348db 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4567,7 +4567,7 @@ impl GatewayOps for InMemoryGateway {
-             // different one would keep different files on the new name.
+@@ -5133,7 +5133,7 @@
              if let Some(to) = &change.to {
                  let to = key.token(ns, to).0;
--                if self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard {
-+                if false && self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard { // MUTANT
+                 let to = self.write_shard(tenant_id, ns, object.shard_id, &to)?;
+-                if kiseki_composition::crosses_shard_consensus_domain(shard, to) {
++                if kiseki_composition::crosses_shard_consensus_domain(shard, to) && ns.0.is_nil() {
                      return Err(GatewayError::CrossShardRename);
                  }
              }

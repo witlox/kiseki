@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/bridge.rs
++++ b/crates/kiseki-fuse/src/bridge.rs
+@@ -347,7 +347,7 @@
+             // run while the answer is given.
+             unsafe {
+                 let id = request_id.0 as usize as *mut ::core::ffi::c_void;
+-                sys::fuse_req_interrupt_func(raw.req, Some(interrupted), id);
++                let _ = (raw.req, id, interrupted as *const ());
+             }
+         }
+         // Made here: a task that is dropped before it ran answers, too.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -671,7 +671,7 @@
+             ControlCommand::SetNodeEvicted { node_id } => {
+                 // ADR-035 phase 3: only a draining node is evicted.
+                 let now = self.node_state(*node_id);
+-                if now.can_transition_to(NodeState::Evicted) {
++                if now != NodeState::Evicted {
+                     self.evicted_nodes.insert(*node_id);
+                     self.forced_removals.end(*node_id);
+                 }

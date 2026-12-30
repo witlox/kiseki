@@ -138,7 +138,9 @@ are not documented here.
   `GET /cluster/shards/{shard_id}/leader`. In the latter, `voters_change` is
   true while a change of the shard's voters is half made: stop no other
   node until it is false, because the shard still needs a majority of its
-  old voters as well.
+  old voters as well. After a node came back with an empty disk ask that
+  node: it is true there until the node has got as far as its return.
+  Before that `voters` are those from before the loss.
 - Admin tier:
   - `/admin/whoami`, `/admin/config`
   - `/admin/audit/query`

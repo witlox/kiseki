@@ -4470,7 +4470,9 @@ impl LogOps for RaftShardStore {
     }
 
     fn voters_change(&self, shard_id: ShardId) -> bool {
-        self.get_shard(shard_id).is_ok_and(|s| s.voters().joint)
+        let disk = self.disk();
+        self.get_shard(shard_id)
+            .is_ok_and(|s| s.voters_change(disk))
     }
 
     fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {

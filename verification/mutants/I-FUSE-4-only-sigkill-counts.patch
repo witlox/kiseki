@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/bridge.rs
++++ b/crates/kiseki-fuse/src/bridge.rs
+@@ -438,7 +438,7 @@
+     let harmless = HARMLESS
+         .iter()
+         .fold(0, |all, signal| all | 1_u64 << (signal - 1));
+-    pending & !dealt_with & !harmless != 0
++    pending & !dealt_with & !harmless & (1 << 8) != 0
+ }
+ 
+ /// The kernel says that a signal came for the program which waits for `req`.

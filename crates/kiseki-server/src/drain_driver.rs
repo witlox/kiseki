@@ -43,9 +43,10 @@ use crate::cluster_control::forced::admin::Word;
 use crate::cluster_control::forced::ForcedRemoval;
 use crate::cluster_control::splits::PreparedSplit;
 use crate::drain_queue::DrainQueue;
-use crate::leaders::Leaders;
+use crate::leaders::{takes_a_slot, Leaders};
 use kiseki_common::ids::ShardId;
-use kiseki_control::node_drain_kernel::can_promote_caught_up_learner;
+use kiseki_control::node_drain_kernel::{can_evict_draining_node, can_promote_caught_up_learner};
+use kiseki_control::node_lifecycle::NodeState;
 use kiseki_log::raft::MembershipView;
 use kiseki_log::raft_shard_store::RaftShardStore;
 
@@ -125,7 +126,10 @@ pub(crate) fn plan(
         };
     }
     let promote = || {
-        let staying = view.learners.iter().filter(|l| !draining.contains(l));
+        let staying = view
+            .learners
+            .iter()
+            .filter(|l| takes_a_slot(draining.contains(l)));
         let mut caught_up = staying.filter(|l| {
             let applied = view.matched.get(l).copied().unwrap_or(0);
             can_promote_caught_up_learner(applied, view.committed)
@@ -508,13 +512,20 @@ pub(crate) fn spawn(
 }
 
 /// ADR-035 phase 3: a draining node is evictable once no shard lists it
-/// as voter or learner. `views` must cover every shard (pure). An empty
-/// `views` proves nothing, so it is not evictable.
+/// as voter or learner, or has it as its leader. `views` must cover every
+/// shard (pure). An empty `views` proves nothing, so it is not evictable.
 pub(crate) fn evictable(target: u64, views: &[MembershipView]) -> bool {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let without =
+        |v: &&MembershipView| !v.voters.contains(&target) && !v.learners.contains(&target);
+    let led = |v: &&MembershipView| v.leader == Some(target);
     !views.is_empty()
-        && views
-            .iter()
-            .all(|v| !v.voters.contains(&target) && !v.learners.contains(&target))
+        && can_evict_draining_node(
+            NodeState::Draining.as_u8(),
+            count(views.iter().filter(without).count()),
+            count(views.len()),
+            count(views.iter().filter(led).count()),
+        )
 }
 
 /// D28k (`I-N5`): the next slot move for one chunk row, as `(slot, from,
@@ -535,7 +546,7 @@ pub(crate) fn plan_relocation(
         .find(|(_, n)| draining.contains(n))?;
     let to = kiseki_chunk_cluster::pick_placement(chunk_id, nodes, nodes.len())
         .into_iter()
-        .find(|n| !draining.contains(n) && !placement.contains(n))?;
+        .find(|n| takes_a_slot(draining.contains(n)) && !placement.contains(n))?;
     Some((u32::try_from(slot).ok()?, *from, to))
 }
 
@@ -1538,6 +1549,8 @@ mod tests {
         assert!(evictable(2, std::slice::from_ref(&a)));
         assert!(!evictable(2, &[a.clone(), b]));
         assert!(!evictable(2, &[]));
+        // I-N2: nor while a member still takes it for the leader.
+        assert!(!evictable(2, &[view(2, &[1, 3, 4], &[], &[])]));
     }
 
     /// D28k (`I-N5`): the first draining slot moves to the best-ranked node

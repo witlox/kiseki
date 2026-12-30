@@ -618,6 +618,8 @@ pub struct OpenRaftControlStore {
     peers: BTreeMap<u64, String>,
     /// This node's Raft id.
     node_id: u64,
+    /// The disk that it keeps the log on.
+    disk: Option<kiseki_raft::DiskId>,
     /// State machine handle — exposed via `state()` so future
     /// read-side admin RPCs can read the namespace shard map
     /// without going through Raft.
@@ -817,10 +819,12 @@ impl OpenRaftControlStore {
         let read_index_raft = raft.clone();
         registry.register_aux(
             CONTROL_RAFT_GROUP_ID,
-            kiseki_log::intent_sync::build_read_index_dispatcher(Arc::new(move || {
-                let raft = read_index_raft.clone();
-                Box::pin(async move { leader_read_index(&raft).await })
-            })),
+            crate::clock_watch::answering(kiseki_log::intent_sync::build_read_index_dispatcher(
+                Arc::new(move || {
+                    let raft = read_index_raft.clone();
+                    Box::pin(async move { leader_read_index(&raft).await })
+                }),
+            )),
         );
 
         let tended = kiseki_raft::Tended {
@@ -838,6 +842,7 @@ impl OpenRaftControlStore {
             raft,
             peers: peers.clone(),
             node_id,
+            disk,
             state: state_machine,
             metrics,
         })
@@ -924,13 +929,13 @@ impl OpenRaftControlStore {
             .collect()
     }
 
-    /// Whether a change of the voters is half made: the group needs a majority of its old
-    /// ones and of its new ones until it is over.
+    /// [`kiseki_raft::voters_change`], for this node.
     #[must_use]
     pub fn voters_change(&self) -> bool {
         let metrics = self.raft.metrics();
         let m = metrics.borrow_watched();
-        m.membership_config.membership().get_joint_config().len() > 1
+        let members = m.membership_config.membership();
+        kiseki_raft::voters_change(members, self.node_id, self.disk)
     }
 
     /// Borrow the underlying Raft handle.

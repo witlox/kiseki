@@ -1,7 +1,6 @@
 //! Error type carried across the bridge boundary.
 //!
-//! [`FuseError`] is what async handlers send via the bridge's oneshot
-//! sender; the bridge converts it to an errno via
+//! [`FuseError`] is what async handlers end with; the bridge converts it to an errno via
 //! [`FuseError::to_errno`] and finalizes via `fuse_reply_err`. This
 //! keeps callers from having to import `libc` errno constants directly.
 

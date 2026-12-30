@@ -37,6 +37,12 @@ const TTL: Duration = Duration::ZERO;
 /// Pinned by `max_readahead_is_at_least_one_mib_so_large_reads_dont_chunk_to_default`.
 pub(crate) const MAX_READAHEAD_BYTES: u32 = 16 * 1024 * 1024;
 
+/// How many reads into its cache the kernel has under way at a time. Its own
+/// default is 12: that many that hang would keep all other files' reads
+/// waiting in the kernel. Fewer than the bridge takes, so that these never
+/// come up against its limit.
+const MAX_BACKGROUND: u16 = 256;
+
 /// Appends without the kernel's pages can be asynchronous, and then the kernel
 /// sends the parts of a large one side by side. The mount could not tell their
 /// order, since it puts each at the end that the file has.
@@ -135,7 +141,7 @@ fn at(offset: i64) -> u64 {
 
 /// A [`KisekiFuse`] as libfuse calls it.
 pub struct FuseDaemon {
-    fs: KisekiFuse,
+    fs: Arc<KisekiFuse>,
     /// The user and the group of this process.
     mounted_by: (u32, u32),
 }
@@ -154,6 +160,7 @@ impl FuseDaemon {
         use std::os::unix::fs::MetadataExt as _;
         let me = std::fs::metadata("/proc/self");
         let mounted_by = me.map_or((NOBODY, NOBODY), |me| (me.uid(), me.gid()));
+        let fs = Arc::new(fs);
         Self { fs, mounted_by }
     }
 
@@ -199,6 +206,8 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
     /// pin in `tests/fuse_linux.rs`.
     fn init(&self, conn: &mut ConnectionInfo) {
         conn.max_readahead = MAX_READAHEAD_BYTES;
+        conn.max_background = MAX_BACKGROUND;
+        conn.congestion_threshold = MAX_BACKGROUND / 4 * 3;
         // Only opt-in to capabilities the kernel offers.
         conn.want |= conn.capable & caps::EXPORT_SUPPORT;
         // `open` says whether the pages are good. With this the kernel would
@@ -255,11 +264,25 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
         }
     }
 
-    fn read(&self, _ctx: &OpContext, ino: u64, _fh: u64, offset: i64, size: u32, reply: ReplyData) {
-        match self.fs.read(ino, at(offset), size) {
-            Ok(data) => reply.data(&data),
-            Err(e) => reply.error(FuseError::Errno(e)),
-        }
+    /// The answer comes from a task: libfuse has only a few threads, and a read can wait for a
+    /// server, or for the writes of the file that are being sent. It changes nothing, so it can be
+    /// given up at any time.
+    fn read(&self, ctx: &OpContext, ino: u64, _fh: u64, offset: i64, size: u32, reply: ReplyData) {
+        let (fs, at) = (Arc::clone(&self.fs), at(offset));
+        let begun = fs.try_begin_read(ino, at, size);
+        let answer = async move {
+            let begun = if let Some(begun) = begun {
+                begun
+            } else {
+                let fs = Arc::clone(&fs);
+                let wait = move || fs.begin_read(ino, at, size);
+                let begun = tokio::task::spawn_blocking(wait).await;
+                begun.map_err(|_| FuseError::Io)?
+            };
+            let reading = begun.map_err(FuseError::Errno)?;
+            fs.read_on(reading).await.map_err(FuseError::Errno)
+        };
+        ctx.bridge.spawn(&ctx.request, reply, answer);
     }
 
     fn write(
@@ -434,7 +457,7 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
 ///
 /// Internally:
 /// 1. Wraps `fs` in a [`FuseDaemon`].
-/// 2. Builds (or reuses) a tokio multi-thread runtime that the bridge
+/// 2. Builds a tokio multi-thread runtime that the bridge
 ///    spawns its async finalize tasks on.
 /// 3. Calls `kiseki_fuse::mount` which spins up the dedicated
 ///    `kiseki-fuse-session` thread (I-FUSE-5) under a watchdog
@@ -493,32 +516,25 @@ pub fn mount_with(
         mount_options,
         ..KisekiFuseConfig::default()
     };
-    // kiseki_fuse::mount needs an ambient tokio runtime (the Bridge's
-    // async finalize tasks spawn there). The CLI's main is sync, and
-    // KisekiFuse uses its own runtime internally via the same `spawn
-    // + mem::forget` pattern as `bin/kiseki_client.rs`. We use that
-    // pattern here so the runtime survives the mount-call boundary.
-    let mount_result = if tokio::runtime::Handle::try_current().is_ok() {
-        kiseki_fuse::mount(daemon, mountpoint, config)
-    } else {
-        let rt_handle = std::thread::spawn(|| {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .thread_name("kiseki-fuse-rt")
-                .build()
-                .expect("failed to build kiseki-fuse tokio runtime");
-            let handle = runtime.handle().clone();
-            std::mem::forget(runtime);
-            handle
-        })
-        .join()
-        .expect("kiseki-fuse runtime spawn thread panicked");
-        let _enter = rt_handle.enter();
+    // The reads are answered on it, which copies their content: as many threads
+    // as libfuse has for the rest, if there are cores for them.
+    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+    let answers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cores.clamp(2, 10))
+        .enable_all()
+        .thread_name("kiseki-fuse-rt")
+        .build()?;
+    let mounted = {
+        let _in = answers.enter();
         kiseki_fuse::mount(daemon, mountpoint, config)
     };
-    let watchdog =
-        mount_result.map_err(|e| std::io::Error::other(format!("FUSE mount failed: {e}")))?;
+    let watchdog = match mounted {
+        Ok(watchdog) => watchdog,
+        Err(e) => {
+            answers.shutdown_background();
+            return Err(std::io::Error::other(format!("FUSE mount failed: {e}")));
+        }
+    };
     let cache = Arc::new(MountCache {
         daemon: own,
         gate,
@@ -528,6 +544,7 @@ pub fn mount_with(
     let watch = rt.spawn(crate::key_watch::watch(ask, limits, cache, confirmed));
     let trim = rt.spawn(trim_names(names));
     let ended = watchdog.join();
+    answers.shutdown_background();
     watch.abort();
     trim.abort();
     ended.map_err(|e| std::io::Error::other(format!("FUSE session exited with error: {e}")))

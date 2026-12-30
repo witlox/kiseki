@@ -124,6 +124,10 @@ const STORES: [&str; 2] = ["write", "fsync"];
 /// How long one answer may take. A server waits up to 10 s for some.
 const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 
+/// The same for a read, which a mount gives up after 30 s altogether: so that
+/// another connection has its turn.
+const READ_WITHIN: Duration = Duration::from_secs(12);
+
 /// One namespace on a server.
 #[derive(Clone)]
 pub(crate) struct Remote {
@@ -217,9 +221,13 @@ impl Remote {
         let meta = postcard::to_allocvec(request).map_err(|_| BROKEN)?;
         let began = std::time::Instant::now();
         let mut pause = Duration::from_millis(50);
+        let within = match verb {
+            "read" => READ_WITHIN,
+            _ => ANSWER_WITHIN,
+        };
         loop {
             let call = self.server.call(verb, meta.clone(), bulk.to_vec());
-            let answer = tokio::time::timeout(ANSWER_WITHIN, call).await;
+            let answer = tokio::time::timeout(within, call).await;
             let e = match answer.unwrap_or(Err(CallError::NoAnswer)) {
                 Ok((meta, bulk)) => {
                     let answer = postcard::from_bytes(&meta).map_err(|_| BROKEN)?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/clock_watch.rs
++++ b/crates/kiseki-server/src/clock_watch.rs
+@@ -99,7 +99,7 @@
+             let half = u64::try_from(sent.elapsed().as_millis() / 2).ok()?;
+             Some((peer, before.saturating_add(half), theirs))
+         });
+-        let answers: Vec<_> = futures::future::join_all(asked).await;
++        let answers: Vec<_> = futures::future::join_all(asked).await; let said: Vec<u64> = answers.iter().flatten().map(|(p, ..)| *p).collect(); detector.set_peers(&said);
+         for (peer, ours, theirs) in answers.into_iter().flatten() {
+             detector.record_observation(peer, ours, theirs);
+         }

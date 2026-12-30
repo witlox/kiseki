@@ -23,16 +23,25 @@ use crate::cluster_control::OpenRaftControlStore;
 /// them, the shard would take no writes.
 const ANSWERED_WITHIN: Duration = Duration::from_secs(3);
 
-/// `I-N1`, `I-N2`: whether a node may be given shards to lead. The cluster knows of a node
-/// that it drains, which it still does when the node is evicted. It has no record of a
-/// `Degraded` one.
-pub(crate) fn takes_leadership(draining: bool) -> bool {
-    let state = if draining {
+/// The cluster knows of a node that it drains, which it still does when the node is
+/// evicted. It has no record of a `Degraded` one.
+fn state_of(draining: bool) -> NodeState {
+    if draining {
         NodeState::Draining
     } else {
         NodeState::Active
-    };
-    state.accepts_new_leadership()
+    }
+}
+
+/// `I-N1`, `I-N2`: whether a node may be given shards to lead.
+pub(crate) fn takes_leadership(draining: bool) -> bool {
+    state_of(draining).accepts_new_leadership()
+}
+
+/// `I-N3`, `I-N4`: whether a node may take the slot, of a voter or of a chunk, that another
+/// one gives up.
+pub(crate) fn takes_a_slot(draining: bool) -> bool {
+    state_of(draining).is_voter_replacement_eligible()
 }
 
 /// Who leads what, as far as this node knows.
