@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -62,7 +62,7 @@
+     fn check(&self, key: TenantKey, now: Instant) -> Result<(), CannotSeal> {
+         let mut closed = self.0.lock().lock_or_die("reseal.closed");
+         let since = |at: Instant| now.saturating_duration_since(at);
+-        closed.retain(|_, (at, _)| since(*at) < ASK_AGAIN);
++        let _ = &since;
+         closed.get(&key).map_or(Ok(()), |(_, why)| Err(why.clone()))
+     }
+ 

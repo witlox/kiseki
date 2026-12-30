@@ -345,6 +345,19 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     And every node reads the three objects
     And the servers say that nothing is left under the old key
 
+  # Small objects are in the log and in a store of their own on each member of
+  # the shard. A log that still had the old bytes would put them back when a
+  # node starts again.
+  @integration
+  Scenario: The logs and the small objects leave a retired system key on every node (#365)
+    Given a 3-node kiseki cluster that hears of new keys every second
+    And three small objects, which every node has
+    When a cluster admin rotates the system key and retires the old one
+    Then within 120 seconds every node has them under the new key, and no log has anything under the old one
+    When every node starts again, one after the other
+    Then for 5 seconds every node has them under the new key
+    And every node reads the three small objects
+
   # --- Crypto-shred ---
 
   @library

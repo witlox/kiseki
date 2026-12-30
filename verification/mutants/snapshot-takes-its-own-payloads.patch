@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -553,7 +553,7 @@
+         let now = named(&deltas);
+         self.set_deltas(deltas);
+         // Nobody would find them any more.
+-        let gone: Vec<_> = before.difference(&now).copied().collect();
++        let gone: Vec<_> = before.iter().copied().collect();
+         if let Some(store) = self.inline_store.as_ref().filter(|_| !gone.is_empty()) {
+             if let Err(e) = store.delete_many(&gone) {
+                 tracing::warn!(left = gone.len(), error = %e, "payloads that the snapshot does not have stay in the store");

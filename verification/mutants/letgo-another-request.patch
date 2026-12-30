@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft/openraft_store.rs b/crates/kiseki-log/src/raft/openraft_store.rs
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1693,7 +1693,7 @@
+     /// The disk's, or the member is stopping.
+     pub(crate) async fn let_go(&self, up_to: u64, has_room: bool) -> Result<StillOld, LogError> {
+         let mut looked = self.looked.lock().await;
+-        if looked.up_to != up_to {
++        if false && looked.up_to != up_to {
+             *looked = Looked {
+                 up_to,
+                 ..Looked::default()

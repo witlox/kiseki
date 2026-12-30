@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/reseal.rs b/crates/kiseki-server/src/reseal.rs
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -72,7 +72,7 @@
+             GatewayError::TenantShredded(_) => (CannotSeal::Shredded, true),
+             GatewayError::ServiceUnavailable(why) => (CannotSeal::Now(why.clone()), true),
+             // Something with this object.
+-            e => (CannotSeal::Now(e.to_string()), false),
++            e => (CannotSeal::Now(e.to_string()), true),
+         };
+         if is_the_keys {
+             let mut closed = self.0.lock().lock_or_die("reseal.closed");

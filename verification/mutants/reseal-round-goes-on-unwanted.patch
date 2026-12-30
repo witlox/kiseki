@@ -1,8 +1,8 @@
 --- a/crates/kiseki-chunk-cluster/src/reseal.rs
 +++ b/crates/kiseki-chunk-cluster/src/reseal.rs
-@@ -749,9 +749,6 @@
+@@ -796,9 +796,6 @@
              // The next round looks at this page again if this one ends here.
-             let mut stay = 0;
+             let (mut stay, mut shredded) = (0, 0);
              for some in page.named.chunks(AT_ONCE) {
 -                if !wanted() {
 -                    return Err(NOT_WANTED.into());

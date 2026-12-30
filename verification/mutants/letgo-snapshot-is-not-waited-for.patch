@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft/openraft_store.rs b/crates/kiseki-log/src/raft/openraft_store.rs
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1774,7 +1774,7 @@
+             let after = last_old.max(Some(clean));
+             let has_it = |m: &openraft::RaftMetrics<C>| m.snapshot.map(|id| id.index) >= after;
+             let waits = self.raft.wait(Some(SNAPSHOT_WAIT));
+-            if let Err(e) = waits.metrics(has_it, "its snapshot").await {
++            if let Err(e) = waits.metrics(|_| true, "its snapshot").await {
+                 tracing::warn!(shard = %self.shard_id.0, error = %e, "the snapshot is not there yet");
+             }
+         } else if let Some(old) = last_old.filter(|_| left.in_log) {

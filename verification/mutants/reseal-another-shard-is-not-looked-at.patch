@@ -1,6 +1,6 @@
 --- a/crates/kiseki-server/src/reseal.rs
 +++ b/crates/kiseki-server/src/reseal.rs
-@@ -207,7 +207,6 @@
+@@ -255,7 +255,6 @@
          }
          let before_it = before.take().filter(|p| p.request == request);
          let mut pass = if let Some(mut pass) = before_it {
@@ -8,9 +8,9 @@
              pass.led = led;
              pass
          } else {
-@@ -221,7 +220,6 @@
-         pass.left += round.left;
+@@ -270,7 +269,6 @@
          pass.in_slabs += round.in_slabs;
+         pass.of_shredded += round.of_shredded;
          pass.done += round.done;
 -        pass.has_gaps |= pass.lacks(&self.led().await);
          tell(&pass, &round);

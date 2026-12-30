@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -555,7 +555,7 @@
+         // Nobody would find them any more.
+         let gone: Vec<_> = before.difference(&now).copied().collect();
+         if let Some(store) = self.inline_store.as_ref().filter(|_| !gone.is_empty()) {
+-            if let Err(e) = store.delete_many(&gone) {
++            if let Err(e) = store.delete_many(&[]) {
+                 tracing::warn!(left = gone.len(), error = %e, "payloads that the snapshot does not have stay in the store");
+             }
+         }

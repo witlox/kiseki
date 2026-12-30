@@ -1004,3 +1004,18 @@ async fn a_base_waits_for_the_cut_of_an_older_shard_in_the_line() {
         }
     }
 }
+
+/// ADR-003 Rev 3, step 5: the log can have an entry that says nothing.
+#[tokio::test]
+async fn an_entry_that_says_nothing_is_stepped_over() {
+    let (_dir, stores) = stores();
+    for store in stores {
+        let nothing = delta(2, OperationType::Nothing, [0; 32], Vec::new());
+        let deltas = vec![create(1, 1, LOW), nothing, create(3, 2, HIGH)];
+        let log = node(vec![log_of(S, &[], deltas)]);
+        let mut hydrator = hydrator(&store, S);
+        while hydrator.poll(&log).await > 0 {}
+        assert!(!hydrator.halted());
+        assert_eq!((at(&store, S), rows(&store, S)), (3, vec![1, 2]));
+    }
+}

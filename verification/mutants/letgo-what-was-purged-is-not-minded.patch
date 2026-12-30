@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-log/src/raft/openraft_store.rs b/crates/kiseki-log/src/raft/openraft_store.rs
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1724,7 +1724,6 @@
+         if looked.through < purged {
+             // It has not seen what was in those that are gone.
+             looked.through = purged;
+-            looked.clean_at = None;
+         }
+         let mut ahead = None;
+         while looked.through < last {

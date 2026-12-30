@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1760,6 +1760,7 @@
+             // One has come since, and a snapshot can have it.
+             looked.clean_at = None;
+         }
++        if !has_room { left.in_log = true; left.in_snapshot = true; return Ok(left); }
+         left.in_log = last_old.is_some_and(|old| old > purged);
+         left.in_snapshot = looked.clean_at.is_none_or(|clean| snapshot < clean);
+         let Some(clean) = looked.clean_at else {

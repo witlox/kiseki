@@ -16,37 +16,62 @@ use kiseki_composition::persistent::HydrationBatch;
 
 use crate::small_reclaim::tests::{row, Log, SHARD};
 
-const OTHER: ShardId = ShardId(uuid::Uuid::from_u128(9));
+pub(super) const OTHER: ShardId = ShardId(uuid::Uuid::from_u128(9));
 
 /// Knows the key of epoch 2.
 #[derive(Default)]
-struct Fake {
+pub(super) struct Fake {
     /// It has no key any more once it has sealed so many chunks.
-    until: Mutex<Option<usize>>,
+    pub(super) until: Mutex<Option<usize>>,
+    /// How often it was asked for its key.
+    pub(super) looks: Mutex<u64>,
     /// The tenant's key cannot be had.
-    closed: Mutex<bool>,
+    pub(super) closed: Mutex<bool>,
+    /// The tenant was crypto-shredded.
+    pub(super) shredded: Mutex<bool>,
+    /// This one was.
+    pub(super) shredded_one: Mutex<Option<OrgId>>,
+    /// Who asks for the nodes waits.
+    pub(super) silent: Mutex<bool>,
+    /// To seal takes until this is not set any more, and so many were begun.
+    pub(super) slow: Mutex<bool>,
+    pub(super) begun: Mutex<u64>,
 }
 
 #[async_trait]
 impl Sealing for Fake {
     fn seals_under(&self) -> Option<u64> {
+        *self.looks.lock().unwrap() += 1;
         (*self.until.lock().unwrap() != Some(0)).then_some(2)
     }
     async fn nodes(&self) -> Result<Vec<u64>, String> {
+        while *self.silent.lock().unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         Ok(vec![1])
     }
-    async fn can_open(&self, _: OrgId, _: &ChunkRef) -> Result<(), String> {
+    async fn can_open(&self, of: OrgId, _: &ChunkRef) -> Result<(), CannotSeal> {
+        if *self.shredded.lock().unwrap() || *self.shredded_one.lock().unwrap() == Some(of) {
+            return Err(CannotSeal::Shredded);
+        }
         let is_closed = *self.closed.lock().unwrap();
-        (!is_closed).then_some(()).ok_or_else(|| "no key".into())
+        (!is_closed)
+            .then_some(())
+            .ok_or_else(|| CannotSeal::Now("no key".into()))
     }
 
     async fn seal_again(
         &self,
-        _: OrgId,
-        _: &ChunkRef,
+        of: OrgId,
+        named: &ChunkRef,
         old: &Envelope,
         epoch: u64,
-    ) -> Result<Envelope, String> {
+    ) -> Result<Envelope, CannotSeal> {
+        self.can_open(of, named).await?;
+        *self.begun.lock().unwrap() += 1;
+        while *self.slow.lock().unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         if let Some(until) = self.until.lock().unwrap().as_mut() {
             *until -= 1;
         }
@@ -54,7 +79,7 @@ impl Sealing for Fake {
     }
 }
 
-fn sealed(chunk_id: ChunkId, epoch: u64) -> Envelope {
+pub(super) fn sealed(chunk_id: ChunkId, epoch: u64) -> Envelope {
     Envelope {
         chunk_id,
         ciphertext: vec![u8::try_from(epoch).unwrap(); 64],
@@ -66,7 +91,7 @@ fn sealed(chunk_id: ChunkId, epoch: u64) -> Envelope {
     }
 }
 
-fn applied(rows: &CompositionStore, shard: ShardId, ids: std::ops::Range<u8>) {
+pub(super) fn applied(rows: &CompositionStore, shard: ShardId, ids: std::ops::Range<u8>) {
     let batch = HydrationBatch {
         puts: ids.map(row).collect(),
         ..HydrationBatch::advance(shard, SequenceNumber(4))
@@ -143,14 +168,14 @@ async fn there_are_as_many_pages_as_it_takes() {
     assert_eq!((second.named.len(), second.last), (1, None));
 }
 
-struct There {
+pub(super) struct There {
     _dir: tempfile::TempDir,
-    keys: Arc<Fake>,
-    log: Arc<Log>,
-    rows: Arc<CompositionStore>,
+    pub(super) keys: Arc<Fake>,
+    pub(super) log: Arc<Log>,
+    pub(super) rows: Arc<CompositionStore>,
     chunks: Arc<dyn AsyncChunkOps>,
     leads: Arc<Mutex<Vec<ShardId>>>,
-    retiring: watch::Sender<Option<Retiring>>,
+    pub(super) retiring: watch::Sender<Option<Retiring>>,
     left: prometheus::IntGauge,
 }
 
@@ -161,7 +186,7 @@ async fn there(leads: &[ShardId]) -> There {
 }
 
 /// A server alone, with chunk 1 and an object that names it, and chunk 10 of another shard.
-async fn walk(leads: &[ShardId]) -> (There, Walk) {
+pub(super) async fn walk(leads: &[ShardId]) -> (There, Walk) {
     let dir = tempfile::tempdir().unwrap();
     let (device, meta) = (dir.path().join("device"), dir.path().join("meta"));
     let store = PersistentChunkStore::init(&device, &meta, 64 << 20).unwrap();
@@ -200,7 +225,7 @@ async fn walk(leads: &[ShardId]) -> (There, Walk) {
     let led = Arc::clone(&leads);
     let left = prometheus::IntGauge::new("left", "left").unwrap();
     let walk = Walk {
-        resealer,
+        resealer: Arc::new(resealer),
         log: Arc::clone(&log) as _,
         rows: Arc::clone(&rows),
         leads: Arc::new(move || led.lock().unwrap().clone()),
@@ -245,7 +270,7 @@ impl There {
     }
 }
 
-fn retiring(up_to: u64) -> Retiring {
+pub(super) fn retiring(up_to: u64) -> Retiring {
     Retiring {
         id: uuid::Uuid::new_v4(),
         up_to: KeyEpoch(up_to),
@@ -491,4 +516,45 @@ async fn what_is_left_is_counted() {
     there.retiring.send(None).unwrap();
     there.says(0).await;
     assert_eq!(there.epoch(1).await, 1);
+}
+
+/// The keyservers are asked once for all objects of a tenant whose key cannot be had, and again
+/// after a while.
+#[test]
+fn a_tenant_without_a_key_is_not_asked_for_with_each_object() {
+    let (closed, now) = (Closed::default(), Instant::now());
+    let [one, other, later] = [(1, 1), (2, 1), (1, 2)]
+        .map(|(tenant, epoch)| (OrgId(uuid::Uuid::from_u128(tenant)), epoch));
+    assert_eq!(closed.check(one, now), Ok(()));
+    let away = GatewayError::ServiceUnavailable("away".into());
+    let why = CannotSeal::Now("away".into());
+    assert_eq!(closed.note(one, now, &away), why);
+    assert_eq!(closed.check(one, now), Err(why));
+    assert_eq!(closed.check(other, now), Ok(()));
+    // Another key of the same tenant.
+    assert_eq!(closed.check(later, now), Ok(()));
+    let shredded = GatewayError::TenantShredded("gone".into());
+    assert_eq!(closed.note(other, now, &shredded), CannotSeal::Shredded);
+    assert_eq!(closed.check(other, now), Err(CannotSeal::Shredded));
+    assert_eq!(closed.check(one, now + ASK_AGAIN), Ok(()));
+    // One object's secret says nothing about the others.
+    let broken = GatewayError::Upstream("broken".into());
+    assert!(matches!(closed.note(one, now, &broken), CannotSeal::Now(_)));
+    assert_eq!(closed.check(one, now), Ok(()));
+}
+
+/// Nobody can seal them again, and nobody needs the key for them. A tenant whose key cannot be had
+/// now is another matter.
+#[tokio::test]
+async fn the_walk_ends_when_only_shredded_tenants_have_some() {
+    let (there, walk) = walk(&[SHARD]).await;
+    let request = retiring(1);
+    there.retiring.send(Some(request)).unwrap();
+    *there.keys.closed.lock().unwrap() = true;
+    let mut pass = None;
+    assert!(!walk.go_on(&mut pass, request).await);
+    assert!(there.left.get() > 0);
+    *there.keys.shredded.lock().unwrap() = true;
+    assert!(walk.go_on(&mut pass, request).await);
+    assert_eq!((there.left.get(), walk.sealed_again.get()), (0, 0));
 }

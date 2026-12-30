@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/delta.rs
++++ b/crates/kiseki-log/src/delta.rs
+@@ -75,7 +75,6 @@
+                 | Self::ShardBirth
+                 | Self::ShardJoin
+                 | Self::ShardLeave
+-                | Self::Nothing
+         )
+     }
+ 

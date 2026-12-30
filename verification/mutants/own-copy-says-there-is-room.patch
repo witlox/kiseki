@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -201,7 +201,7 @@
+             };
+             // Another shard's snapshot has taken some of it.
+             let has_room = self.finds_room().await;
+-            let still = log.let_go(shard, up_to, has_room).await;
++            let still = log.let_go(shard, up_to, true).await;
+             match (decided, still) {
+                 (Ok(true), Ok(still)) if still.is_nothing() => {}
+                 (Ok(_), Ok(still)) => {

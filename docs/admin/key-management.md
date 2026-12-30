@@ -248,8 +248,21 @@ writing.
   `kiseki_chunks_under_retiring_keys` what had to be left, or at least 1 while a
   node is not through. The log of
   that node says why: `retiring old system keys`.
-- **Not covered yet** (#365): what is in the shards' logs, small objects that are
-  kept beside them, and chunks in slabs. Uploads that are not complete are
+- **Small objects and the shards' logs** follow on each node for its own copy.
+  What a log has under the old key leaves it when every node of the shard has
+  taken it over and no read pin needs it. Then the node seals its small objects
+  again. `kiseki_logs_with_retiring_keys` and
+  `kiseki_small_objects_under_retiring_keys` say what is left there, and
+  `kiseki_small_objects_sealed_again_total` what was done. A small object that
+  was deleted counts until its bytes are freed.
+- What belongs to a **crypto-shredded tenant** stays as it is and holds nothing up:
+  nobody can read it, with or without the old key.
+- A node whose system disk has less than a twentieth free does not begin with its
+  logs, since that takes a snapshot of each. The log says so.
+- A server alone keeps its log for ever, so `kiseki_logs_with_retiring_keys`
+  stays at 1 there.
+- **Not covered yet** (#365): chunks in slabs, and what is left on the disk of a
+  shard that a node does not have any more. Uploads that are not complete are
   covered once they are. So the old keys are still needed, the keyserver keeps
   them, and **a backup of the keyservers stays as valuable as before**.
 - An export or a backup that has data in it is not sealed again.

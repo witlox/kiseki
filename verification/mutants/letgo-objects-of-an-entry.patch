@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/old_keys.rs
++++ b/crates/kiseki-log/src/old_keys.rs
+@@ -56,7 +56,7 @@
+ pub(crate) fn brings_old(command: &LogCommand, up_to: u64) -> bool {
+     let of = |payload: &[u8], objects: &[InlinePayloadEntry]| {
+         let mut objects = objects.iter();
+-        is_old(payload, up_to) || objects.any(|o| is_old_object(&o.payload, up_to))
++        { let _ = objects.next(); is_old(payload, up_to) }
+     };
+     let item = |item: &IncorporateItem| of(&item.payload, &item.inline_payloads);
+     match command {

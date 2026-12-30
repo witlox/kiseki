@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/old_keys.rs
++++ b/crates/kiseki-log/src/old_keys.rs
+@@ -35,7 +35,7 @@
+ /// Whether the payload of an entry is sealed under `up_to` or an earlier epoch. The notes
+ /// that a split or a merge leaves are not sealed.
+ pub(crate) fn is_old(payload: &[u8], up_to: u64) -> bool {
+-    parse_sealed_delta(payload).is_ok_and(|header| header.system_epoch.0 <= up_to)
++    parse_sealed_delta(payload).is_ok_and(|header| header.system_epoch.0 < up_to)
+ }
+ 
+ /// The same of a small object's bytes, as they are in the log and in the small stores.

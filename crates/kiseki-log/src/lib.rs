@@ -33,6 +33,7 @@ pub mod leases;
 mod member_behind;
 pub mod member_watch;
 pub mod metrics;
+pub mod old_keys;
 pub mod payloads;
 pub mod persistent_store;
 pub mod pins;

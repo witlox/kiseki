@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1756,7 +1756,7 @@
+         // Another leader can put others in the place of those that are not applied yet.
+         looked.through = looked.through.min(state.applied);
+         let last_old = looked.last_old.max(ahead);
+-        if last_old > looked.clean_at {
++        if false && last_old > looked.clean_at {
+             // One has come since, and a snapshot can have it.
+             looked.clean_at = None;
+         }

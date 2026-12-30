@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/old_keys.rs
++++ b/crates/kiseki-log/src/old_keys.rs
+@@ -121,7 +121,7 @@
+     /// that one counts now, and is read again.
+     pub(crate) fn found(&mut self, old: &[u64], applied: u64) -> Option<u64> {
+         let (here, ahead) = old.split_at(old.partition_point(|entry| *entry <= applied));
+-        self.last_old = here.last().copied().or(self.last_old);
++        self.last_old = old.last().copied().or(self.last_old); let _ = here;
+         ahead.last().copied()
+     }
+ }

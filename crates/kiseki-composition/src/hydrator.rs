@@ -1343,9 +1343,9 @@ impl CompositionHydrator {
                         // ShardBirth's rows came with the cut. Treat as
                         // Applied so the seq advances and we don't
                         // infinite-loop.
-                        OperationType::Finalize | OperationType::ShardBirth => {
-                            DeltaOutcome::Applied
-                        }
+                        OperationType::Finalize
+                        | OperationType::ShardBirth
+                        | OperationType::Nothing => DeltaOutcome::Applied,
                         // Alone, after all that comes before it.
                         OperationType::ShardCut
                         | OperationType::ShardLeave

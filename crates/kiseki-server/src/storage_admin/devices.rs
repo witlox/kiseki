@@ -148,10 +148,11 @@ impl StorageAdminGrpc {
     pub(super) async fn one_device(&self, id: &str) -> Result<pb::DeviceInfo, Status> {
         let (devices, shown) = self.device(id)?;
         let device = shown.place.device_id;
-        let on_it = devices.on_it(device).await.map_err(|e| refusal(&e))?;
         let told = infos(std::sync::Arc::clone(devices), vec![shown]).await?;
         let told = told.into_iter().next();
         let mut told = told.ok_or_else(|| Status::internal("a device is one"))?;
+        // Counted after that: what an empty device waits for is not told with records on it.
+        let on_it = devices.on_it(device).await.map_err(|e| refusal(&e))?;
         (told.records, told.record_bytes) = (on_it.records, on_it.bytes);
         Ok(told)
     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -262,7 +262,7 @@
+                 let (mut old, last) = self.old_ones(small, after, work.request).await?;
+                 self.seal_all(small, &mut old, work.request, epoch, left)
+                     .await?;
+-                in_the_way += old.len() as u64;
++                in_the_way += old.len() as u64 * u64::from(left.why.is_none());
+                 if last.is_none() {
+                     break;
+                 }

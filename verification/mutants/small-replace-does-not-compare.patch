@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/small_object_store.rs
++++ b/crates/kiseki-chunk/src/small_object_store.rs
+@@ -208,7 +208,7 @@
+     pub fn replace(&self, id: &ChunkId, old: &[u8], new: &[u8]) -> io::Result<bool> {
+         // Whoever frees waits, so it does not come back.
+         let _no_free = self.freeing.read();
+-        if self.get(id)?.as_deref() != Some(old) {
++        if self.get(id)?.is_none() && old.is_empty() {
+             return Ok(false);
+         }
+         let mut batch = self.db.batch().durability(Some(self.batch_durability()));

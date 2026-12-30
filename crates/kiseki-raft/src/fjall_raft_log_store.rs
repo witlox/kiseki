@@ -282,6 +282,16 @@ impl<C: RaftTypeConfig> FjallRaftLogStore<C>
 where
     C::Entry: DeserializeOwned + Clone,
 {
+    /// The first entries from `from` to `to`, `bytes` of them or one. They do not get into
+    /// the cache, which is for those that are about to be sent or applied.
+    ///
+    /// # Errors
+    /// The log cannot be read.
+    pub fn read_apart(&self, from: u64, to: u64, bytes: usize) -> io::Result<Vec<C::Entry>> {
+        let entries = self.inner.range_budgeted(from, to, bytes)?;
+        Ok(entries.into_iter().map(|(_, entry, _)| entry).collect())
+    }
+
     /// When the voters changed, by the log and by the `snapshot` that is before
     /// it. Reads the log behind that, so ask before Raft starts on it.
     ///

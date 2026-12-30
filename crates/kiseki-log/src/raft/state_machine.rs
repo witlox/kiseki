@@ -509,6 +509,58 @@ impl ShardSmInner {
         &self.deltas
     }
 
+    /// Takes the deltas of a snapshot instead of its own, with their payloads in the inline store.
+    fn replace_deltas(&mut self, of_snapshot: &[SerializableDelta]) {
+        // What the state named until now.
+        let named = |deltas: &[Delta]| -> std::collections::HashSet<InlineKey> {
+            let headers = deltas.iter().map(|delta| &delta.header);
+            let apart = headers.filter(|header| header.has_inline_data);
+            let key = |h: &DeltaHeader| derive_inline_key(h.shard_id, &h.hashed_key, h.sequence.0);
+            apart.map(key).collect()
+        };
+        let before = named(self.deltas());
+        // Restore deltas, offloading inline content to the store if available.
+        let deltas: Vec<Delta> = of_snapshot
+            .iter()
+            .map(|sd| {
+                let delta = sd.to_delta();
+                if delta.header.has_inline_data && !sd.ciphertext.is_empty() {
+                    if let Some(ref store) = self.inline_store {
+                        // #213: the offload key MUST be the canonical
+                        // derive_inline_key(hashed_key, sequence) — the
+                        // read paths (read_deltas, snapshot_bytes, GC
+                        // deletes) all derive with the sequence mixed
+                        // in. Writing at the plain hashed_key left every
+                        // snapshot-installed inline payload unreadable.
+                        let key = derive_inline_key(
+                            delta.header.shard_id,
+                            &delta.header.hashed_key,
+                            delta.header.sequence.0,
+                        );
+                        let _ = store.put(&key, &sd.ciphertext);
+                    }
+                }
+                // Clear ciphertext from in-memory delta if store is available.
+                if delta.header.has_inline_data && self.inline_store.is_some() {
+                    let mut d = delta;
+                    d.payload.ciphertext = Vec::new();
+                    d
+                } else {
+                    delta
+                }
+            })
+            .collect();
+        let now = named(&deltas);
+        self.set_deltas(deltas);
+        // Nobody would find them any more.
+        let gone: Vec<_> = before.difference(&now).copied().collect();
+        if let Some(store) = self.inline_store.as_ref().filter(|_| !gone.is_empty()) {
+            if let Err(e) = store.delete_many(&gone) {
+                tracing::warn!(left = gone.len(), error = %e, "payloads that the snapshot does not have stay in the store");
+            }
+        }
+    }
+
     /// The log has `deltas`, which are in the order of their sequences, and nothing else.
     pub(crate) fn set_deltas(&mut self, deltas: Vec<Delta>) {
         self.byte_size = deltas.iter().map(size_of).sum();
@@ -1931,39 +1983,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         inner.min_acks = snap.min_acks;
         inner.passed = None;
         inner.last_about = LastAbout::up_to(snap.tip);
-        // Restore deltas, offloading inline content to the store if available.
-        let deltas = snap
-            .deltas
-            .iter()
-            .map(|sd| {
-                let delta = sd.to_delta();
-                if delta.header.has_inline_data && !sd.ciphertext.is_empty() {
-                    if let Some(ref store) = inner.inline_store {
-                        // #213: the offload key MUST be the canonical
-                        // derive_inline_key(hashed_key, sequence) — the
-                        // read paths (read_deltas, snapshot_bytes, GC
-                        // deletes) all derive with the sequence mixed
-                        // in. Writing at the plain hashed_key left every
-                        // snapshot-installed inline payload unreadable.
-                        let key = derive_inline_key(
-                            delta.header.shard_id,
-                            &delta.header.hashed_key,
-                            delta.header.sequence.0,
-                        );
-                        let _ = store.put(&key, &sd.ciphertext);
-                    }
-                }
-                // Clear ciphertext from in-memory delta if store is available.
-                if delta.header.has_inline_data && inner.inline_store.is_some() {
-                    let mut d = delta;
-                    d.payload.ciphertext = Vec::new();
-                    d
-                } else {
-                    delta
-                }
-            })
-            .collect();
-        inner.set_deltas(deltas);
+        inner.replace_deltas(&snap.deltas);
         let mut wm = ConsumerWatermarks::new();
         for (consumer, pos) in &snap.watermarks {
             wm.advance(consumer, SequenceNumber(*pos));
@@ -3844,5 +3864,42 @@ mod tests {
                 .is_none(),
             "nothing written at the plain hashed_key"
         );
+    }
+
+    /// A member that was behind had payloads that the snapshot does not have any more. No state
+    /// names them then, so nobody would delete them later.
+    #[tokio::test]
+    async fn payloads_that_a_snapshot_does_not_have_leave_the_store() {
+        let append = |key: u8| LogCommand::AppendDelta {
+            tenant_id_bytes: org(1),
+            operation: 0,
+            hashed_key: [key; 32],
+            chunk_refs: vec![],
+            payload: vec![key; 3],
+            has_inline_data: true,
+        };
+        let (mut ahead, _) = inner_with_store();
+        let (mut behind, store) = inner_with_store();
+        for inner in [&mut ahead, &mut behind] {
+            for key in 1..=2 {
+                let _ = inner.apply_command(&append(key), u64::from(key));
+            }
+        }
+        let _ = ahead.apply_command(&append(3), 3);
+        // The first one has left there.
+        ahead.forget_first(1);
+        let key = |k: u8| derive_inline_key(ahead.shard_id, &[k; 32], u64::from(k));
+        let keys = [1, 2, 3].map(key);
+        let object = InlineKey::Object([1; 32]);
+        store.put(&object, b"small").unwrap();
+
+        let mut from = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(ahead)));
+        let snapshot = from.build_snapshot().await.unwrap();
+        let mut to = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(behind)));
+        let installed = to.install_snapshot(&snapshot.meta, snapshot.snapshot);
+        installed.await.unwrap();
+        let has = keys.map(|key| store.get(&key).unwrap().is_some());
+        assert_eq!(has, [false, true, true]);
+        assert!(store.get(&object).unwrap().is_some());
     }
 }

@@ -28,6 +28,7 @@ use crate::intent_sync::{
     build_shard_aux_dispatcher, fetch_consumer_positions, TransportIntentGatherer,
 };
 use crate::member_watch::{Answer, MemberWatch, Round, Voters};
+use crate::old_keys::{intent_is_old, StillOld};
 use crate::raft::openraft_store::SettledHere;
 use crate::raft::state_machine::ClusterChunkStateEntry;
 use crate::raft::OpenRaftLogStore;
@@ -4512,6 +4513,26 @@ impl LogOps for RaftShardStore {
         let disk = self.disk();
         self.get_shard(shard_id)
             .is_ok_and(|s| s.voters_change(disk))
+    }
+
+    async fn let_go(
+        &self,
+        shard_id: ShardId,
+        up_to: u64,
+        has_room: bool,
+    ) -> Result<StillOld, LogError> {
+        // First: what waits now is in the log later.
+        let waiting = match self.intent_store(shard_id) {
+            Some(intents) => intents.pending().map_err(|e| {
+                tracing::warn!(shard_id = %shard_id.0, error = %e, "the writes that wait cannot be read");
+                LogError::Unavailable
+            })?,
+            None => Vec::new(),
+        };
+        let waiting = waiting.iter().filter(|i| intent_is_old(i, up_to)).count();
+        let mut left = self.get_shard(shard_id)?.let_go(up_to, has_room).await?;
+        left.waiting = u64::try_from(waiting).unwrap_or(u64::MAX);
+        Ok(left)
     }
 
     fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {

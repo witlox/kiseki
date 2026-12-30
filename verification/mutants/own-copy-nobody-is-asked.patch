@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -188,7 +188,7 @@
+     /// Not all nodes seal under a later key.
+     async fn pass(&self, work: &mut Work, hosted: &[ShardId]) -> Result<Left, String> {
+         let up_to = work.request.up_to.0;
+-        let epoch = match self.resealer.agreed(up_to).await {
++        let epoch = match self.sealing.seals_under().ok_or_else(String::new) {
+             Ok(epoch) => epoch,
+             Err(why) => {
+                 // One of them may seal under the old key again.

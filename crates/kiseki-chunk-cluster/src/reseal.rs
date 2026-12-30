@@ -32,6 +32,24 @@ const NOT_WANTED: &str = "the request was taken back, or is another one now";
 /// and says yes at once when it is asked again.
 const KEEP_LIMIT: Duration = Duration::from_secs(10);
 
+/// Why nothing can seal a chunk again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CannotSeal {
+    /// Its tenant was crypto-shredded, so nobody can ever open it.
+    Shredded,
+    /// It may be possible later.
+    Now(String),
+}
+
+impl std::fmt::Display for CannotSeal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Shredded => write!(f, "its tenant was crypto-shredded"),
+            Self::Now(why) => write!(f, "{why}"),
+        }
+    }
+}
+
 /// What the node that seals again knows besides the chunks.
 #[async_trait]
 pub trait Sealing: Send + Sync {
@@ -48,7 +66,7 @@ pub trait Sealing: Send + Sync {
     ///
     /// # Errors
     /// It cannot, and why.
-    async fn can_open(&self, tenant: OrgId, named: &ChunkRef) -> Result<(), String>;
+    async fn can_open(&self, tenant: OrgId, named: &ChunkRef) -> Result<(), CannotSeal>;
 
     /// `old` opened with the secret that `named` has for `tenant`, and sealed under `epoch`.
     ///
@@ -60,7 +78,7 @@ pub trait Sealing: Send + Sync {
         named: &ChunkRef,
         old: &Envelope,
         epoch: u64,
-    ) -> Result<Envelope, String>;
+    ) -> Result<Envelope, CannotSeal>;
 }
 
 /// Which part of a chunk, on which node.
@@ -77,6 +95,8 @@ pub enum Kept {
     Replaced,
     /// Each slot has it under the new key on its disk, and what is older can go later.
     Beside(Waiting),
+    /// It stays, and stands in nobody's way: its tenant was crypto-shredded.
+    OfShredded,
 }
 
 /// Why a chunk stays as it is for now.
@@ -178,6 +198,8 @@ pub struct Round {
     pub left: u64,
     /// So many stay for good: nothing can seal a slab again.
     pub in_slabs: u64,
+    /// So many were of tenants that are crypto-shredded. They are not among those that stay.
+    pub of_shredded: u64,
     /// Why one of those that stay does.
     pub why: Option<String>,
     /// Why it did not look at all objects.
@@ -357,6 +379,16 @@ impl Resealer {
         answer.unwrap_or_else(|_| Err("it does not answer".into()))
     }
 
+    /// The one epoch, later than `up_to`, that all nodes seal under.
+    ///
+    /// # Errors
+    /// One does not, or it is not known.
+    pub async fn agreed(&self, up_to: u64) -> Result<u64, String> {
+        self.all_seal_under(up_to).await.map_err(|why| match why {
+            NotKept::Any(why) | NotKept::This(why) => why,
+        })
+    }
+
     /// Step 2: the epoch that this node seals under, if all others do so too. Otherwise one of them
     /// could not read a chunk any more that was sealed again.
     async fn all_seal_under(&self, up_to: u64) -> Result<u64, NotKept> {
@@ -531,11 +563,14 @@ impl Resealer {
             group.push(*slot);
         }
         // Before all of it is read for nothing.
-        let can_open = self.sealing.can_open(tenant, named).await;
-        can_open.map_err(NotKept::This)?;
+        match self.sealing.can_open(tenant, named).await {
+            Ok(()) => {}
+            Err(CannotSeal::Shredded) => return Ok(Kept::OfShredded),
+            Err(CannotSeal::Now(why)) => return Err(NotKept::This(why)),
+        }
         let old = self.read(&id, of_chunk).await.map_err(NotKept::This)?;
         let new = self.sealing.seal_again(tenant, named, &old, epoch).await;
-        let new = new.map_err(NotKept::This)?;
+        let new = new.map_err(|why| NotKept::This(why.to_string()))?;
         if new.system_epoch.0 != epoch || new.chunk_id != id {
             return Err(NotKept::This("it was sealed as something else".into()));
         }
@@ -759,7 +794,7 @@ impl Resealer {
         loop {
             let page = objects.page(round.at).await?;
             // The next round looks at this page again if this one ends here.
-            let mut stay = 0;
+            let (mut stay, mut shredded) = (0, 0);
             for some in page.named.chunks(AT_ONCE) {
                 if !wanted() {
                     return Err(NOT_WANTED.into());
@@ -777,6 +812,7 @@ impl Resealer {
                     match kept {
                         Ok(Kept::NotStored | Kept::Already) => {}
                         Ok(Kept::Replaced) => round.done += 1,
+                        Ok(Kept::OfShredded) => shredded += 1,
                         Ok(Kept::Beside(waiting)) => self.add(batch, chunk_id, waiting),
                         Err(NotKept::This(why)) => {
                             tracing::debug!(%chunk_id, why, "a chunk stays under its old key for now");
@@ -803,6 +839,7 @@ impl Resealer {
                 self.finish(batch, up_to, pace, wanted, round).await?;
             }
             round.left += stay;
+            round.of_shredded += shredded;
             round.in_slabs += page.in_slabs;
             if page.last.is_none() {
                 return Ok(());

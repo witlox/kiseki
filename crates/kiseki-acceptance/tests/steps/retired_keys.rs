@@ -55,11 +55,29 @@ async fn given_cluster(w: &mut KisekiWorld, nodes: u64) {
     let env = [
         ("KISEKI_MASTER_KEY_POLL_SECS", "1"),
         ("KISEKI_CHUNK_RECLAIM_GRACE_S", "2"),
+        // Else the harness has no log let go of anything.
+        ("KISEKI_WATERMARK_ADVANCE_INTERVAL_MS", "500"),
     ];
     let env = env.map(|(name, value)| (name.to_owned(), value.to_owned()));
     let start = || ClusterHarness::start_with_env(nodes, env.to_vec());
     let arc = acquire_own("retired keys", start).await.expect("a cluster");
     w.cluster.cluster_guard = Some(arc.lock_owned().await);
+}
+
+/// Returns the object's id.
+async fn put(w: &KisekiWorld, name: &str, content: Vec<u8>, deadline: Instant) -> String {
+    loop {
+        let guard = cluster(w);
+        let node = guard.node(guard.leader_id().await.unwrap_or(1));
+        let url = format!("{}/default/{name}", node.s3_base);
+        let put = node.http.put(&url).body(content.clone()).send().await;
+        if let Some(put) = put.ok().filter(|r| r.status().is_success()) {
+            let id = put.headers()["etag"].to_str().unwrap();
+            return id.trim_matches('"').to_owned();
+        }
+        assert!(Instant::now() < deadline, "PUT {name}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// In their chunks, each on so many nodes.
@@ -68,18 +86,7 @@ async fn given_objects(w: &mut KisekiWorld, holders: usize) {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut all = Vec::new();
     for name in OBJECTS {
-        let id = loop {
-            let guard = cluster(w);
-            let node = guard.node(guard.leader_id().await.unwrap_or(1));
-            let url = format!("{}/default/{name}", node.s3_base);
-            let put = node.http.put(&url).body(content(name)).send().await;
-            if let Some(put) = put.ok().filter(|r| r.status().is_success()) {
-                let id = put.headers()["etag"].to_str().unwrap();
-                break id.trim_matches('"').to_owned();
-            }
-            assert!(Instant::now() < deadline, "PUT {name}");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        };
+        let id = put(w, name, content(name), deadline).await;
         let of = composition_chunks_any_node(cluster(w), &id).await;
         assert!(!of.is_empty(), "{name} has no chunks");
         all.extend(of);
@@ -204,15 +211,20 @@ async fn then_all_new(w: &mut KisekiWorld, secs: u64) {
 
 #[then("every node reads the three objects")]
 async fn then_read(w: &mut KisekiWorld) {
+    let objects = OBJECTS.map(|name| (name, content(name)));
+    read_everywhere(w, &objects).await;
+}
+
+async fn read_everywhere(w: &KisekiWorld, objects: &[(&str, Vec<u8>)]) {
     let deadline = Instant::now() + Duration::from_secs(30);
     for node in cluster(w).nodes() {
-        for name in OBJECTS {
+        for (name, content) in objects {
             let url = format!("{}/default/{name}", node.s3_base);
             loop {
                 let got = node.http.get(&url).send().await;
                 if let Some(got) = got.ok().filter(|r| r.status().is_success()) {
                     let got = got.bytes().await.expect("a body");
-                    assert!(got == content(name), "node-{}: {name}", node.node_id);
+                    assert!(got == *content, "node-{}: {name}", node.node_id);
                     break;
                 }
                 assert!(Instant::now() < deadline, "node-{}: {name}", node.node_id);
@@ -247,4 +259,112 @@ async fn then_said(w: &mut KisekiWorld) {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// Less than what is kept inline.
+fn small_content(name: &str) -> Vec<u8> {
+    format!("{name} is small").into_bytes()
+}
+
+const SMALL: [&str; 3] = ["retired-small-0", "retired-small-1", "retired-small-2"];
+
+/// The epoch that the node's own bytes of the small object are under.
+async fn small_epoch(node: &NodeHandle, chunk: &str) -> Option<u64> {
+    let said = inspect_chunk(node, chunk).await;
+    said.get("small_object_epoch").expect("said").as_u64()
+}
+
+#[given("three small objects, which every node has")]
+async fn given_small(w: &mut KisekiWorld) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut all = Vec::new();
+    for name in SMALL {
+        let id = put(w, name, small_content(name), deadline).await;
+        all.extend(composition_chunks_any_node(cluster(w), &id).await);
+    }
+    assert_eq!(all.len(), SMALL.len());
+    for chunk in &all {
+        for node in cluster(w).nodes() {
+            while small_epoch(node, chunk).await != Some(1) {
+                assert!(Instant::now() < deadline, "node-{}", node.node_id);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    let state = &mut w.cluster.name_index_state;
+    state.insert("retired-chunks".into(), all.join(" "));
+}
+
+/// What a node says of itself, by one of its metrics.
+async fn metric(node: &NodeHandle, name: &str) -> f64 {
+    let text = scrape_metrics(node).await;
+    let line = text.lines().find(|l| l.split(' ').next() == Some(name));
+    let line = line.unwrap_or_else(|| panic!("no {name}"));
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+#[then(
+    regex = r"^within (\d+) seconds every node has them under the new key, and no log has anything under the old one$"
+)]
+async fn then_small_new(w: &mut KisekiWorld, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    for node in cluster(w).nodes() {
+        loop {
+            let mut of = Vec::new();
+            for chunk in chunks(w) {
+                of.push(small_epoch(node, &chunk).await);
+            }
+            let logs = metric(node, "kiseki_logs_with_retiring_keys").await;
+            let small = metric(node, "kiseki_small_objects_under_retiring_keys").await;
+            if of == [Some(2); 3] && logs == 0.0 && small == 0.0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node-{}: {of:?}, {logs} logs, {small} small objects",
+                node.node_id
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+#[when("every node starts again, one after the other")]
+async fn when_all_restart(w: &mut KisekiWorld) {
+    let nodes: Vec<u64> = cluster(w).nodes().map(|n| n.node_id).collect();
+    for node in nodes {
+        let guard = w.cluster.cluster_guard.as_mut().expect("a cluster");
+        guard.stop_node(node).await.expect("stop");
+        guard.restart_node(node).await.expect("restart");
+    }
+}
+
+/// From the first answer on: nothing may come back and be sealed again after that.
+#[then(regex = r"^for (\d+) seconds every node has them under the new key$")]
+async fn then_small_stay(w: &mut KisekiWorld, secs: u64) {
+    let until = Instant::now() + Duration::from_secs(secs);
+    let mut again = 0.0;
+    while Instant::now() < until {
+        for node in cluster(w).nodes() {
+            for chunk in chunks(w) {
+                assert_eq!(
+                    small_epoch(node, &chunk).await,
+                    Some(2),
+                    "node-{}",
+                    node.node_id
+                );
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for node in cluster(w).nodes() {
+        again += metric(node, "kiseki_small_objects_sealed_again_total").await;
+    }
+    assert_eq!(again, 0.0, "a log had put old ones back");
+}
+
+#[then("every node reads the three small objects")]
+async fn then_read_small(w: &mut KisekiWorld) {
+    let objects = SMALL.map(|name| (name, small_content(name)));
+    read_everywhere(w, &objects).await;
 }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/old_keys.rs
++++ b/crates/kiseki-log/src/old_keys.rs
+@@ -42,7 +42,7 @@
+ #[must_use]
+ pub fn is_old_object(bytes: &[u8], up_to: u64) -> bool {
+     let sealed = postcard::from_bytes::<Envelope>(bytes);
+-    sealed.is_ok_and(|sealed| sealed.system_epoch.0 <= up_to)
++    sealed.is_ok_and(|sealed| sealed.system_epoch.0 < up_to)
+ }
+ 
+ /// The same of a write that waits.

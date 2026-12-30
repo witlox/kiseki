@@ -3354,6 +3354,9 @@ pub async fn run_main(
     let orphan_chunks_freed = metrics.orphan_chunks_freed_total.clone();
     let chunks_sealed_again = metrics.chunks_sealed_again_total.clone();
     let chunks_under_retiring_keys = metrics.chunks_under_retiring_keys.clone();
+    let small_sealed_again = metrics.small_objects_sealed_again_total.clone();
+    let small_under_retiring_keys = metrics.small_objects_under_retiring_keys.clone();
+    let logs_with_retiring_keys = metrics.logs_with_retiring_keys.clone();
     let replaced_waiting = metrics.replaced_objects_waiting.clone();
     let replaced_removed = metrics.replaced_objects_removed_total.clone();
     let composition_metrics_for_size_refresh = Arc::clone(&metrics.composition);
@@ -4067,17 +4070,18 @@ pub async fn run_main(
 
     // I-SF6: what no row names any more leaves the small-object store. A store without Raft
     // has the one shard.
+    let hosted = raft_shard_store_for_admin.clone();
+    let hosts: kiseki_chunk_cluster::ShardSource = Arc::new(move || {
+        let hosted = hosted.as_ref().map(|store| store.shard_ids());
+        hosted.unwrap_or_else(|| vec![bootstrap_shard])
+    });
     if let Some(ref small) = small_store {
-        let hosted = raft_shard_store_for_admin.clone();
         crate::small_reclaim::SmallSweep {
             log: Arc::clone(&log_store) as Arc<dyn kiseki_log::LogOps>,
             rows: gw.compositions_handle(),
             small: Arc::clone(small),
             fence: Arc::clone(&reclaim_fence),
-            shards: Arc::new(move || {
-                let hosted = hosted.as_ref().map(|store| store.shard_ids());
-                hosted.unwrap_or_else(|| vec![bootstrap_shard])
-            }),
+            shards: Arc::clone(&hosts),
             freed: small_objects_freed,
         }
         .spawn(crate::small_reclaim::Pace::from_env());
@@ -4096,17 +4100,45 @@ pub async fn run_main(
     // #365: what is under a system key that is being retired is sealed again (ADR-003 Rev 3).
     let mut nodes: Vec<u64> = cfg.raft_peers.iter().map(|(node, _)| *node).collect();
     nodes.push(cfg.node_id);
+    let sealing = Arc::new(crate::reseal::Here {
+        gateway: Arc::clone(&gw),
+        nodes,
+        control: cluster_control_store.clone(),
+        closed: crate::reseal::Closed::default(),
+    });
+    let resealer = Arc::new(kiseki_chunk_cluster::reseal::Resealer::new(
+        Arc::clone(&clustered_chunk_store),
+        Arc::clone(&scrub_scheduler),
+        Arc::clone(&sealing) as _,
+        dying_chunks.grace(),
+    ));
+    let has_room: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let data_dir = cfg.data_dir.clone();
+        Arc::new(move || {
+            data_dir
+                .as_deref()
+                .is_none_or(crate::system_disk::has_room_for_a_snapshot)
+        })
+    };
+    crate::reseal::OwnCopy {
+        log: Arc::clone(&log_store) as _,
+        rows: gw.compositions_handle(),
+        small: small_store.clone(),
+        resealer: Arc::clone(&resealer),
+        sealing,
+        hosts: Arc::clone(&hosts),
+        retiring: retiring.clone(),
+        between: crate::reseal::between(dying_chunks.grace()),
+        late: crate::reseal::LATE,
+        at_once: crate::reseal::AT_ONCE,
+        has_room,
+        sealed_again: small_sealed_again,
+        shards_left: logs_with_retiring_keys,
+        small_left: small_under_retiring_keys,
+    }
+    .spawn();
     crate::reseal::Walk {
-        resealer: kiseki_chunk_cluster::reseal::Resealer::new(
-            Arc::clone(&clustered_chunk_store),
-            Arc::clone(&scrub_scheduler),
-            Arc::new(crate::reseal::Here {
-                gateway: Arc::clone(&gw),
-                nodes,
-                control: cluster_control_store.clone(),
-            }),
-            dying_chunks.grace(),
-        ),
+        resealer,
         log: Arc::clone(&log_store) as _,
         rows: gw.compositions_handle(),
         leads: Arc::clone(&leads),

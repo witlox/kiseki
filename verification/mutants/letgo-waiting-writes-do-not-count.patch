@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -4531,7 +4531,7 @@
+         };
+         let waiting = waiting.iter().filter(|i| intent_is_old(i, up_to)).count();
+         let mut left = self.get_shard(shard_id)?.let_go(up_to, has_room).await?;
+-        left.waiting = u64::try_from(waiting).unwrap_or(u64::MAX);
++        let _ = waiting;
+         Ok(left)
+     }
+ 

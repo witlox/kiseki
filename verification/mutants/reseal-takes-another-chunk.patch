@@ -1,9 +1,9 @@
 --- a/crates/kiseki-chunk-cluster/src/reseal.rs
 +++ b/crates/kiseki-chunk-cluster/src/reseal.rs
-@@ -524,7 +524,7 @@
+@@ -571,7 +571,7 @@
          let old = self.read(&id, of_chunk).await.map_err(NotKept::This)?;
          let new = self.sealing.seal_again(tenant, named, &old, epoch).await;
-         let new = new.map_err(NotKept::This)?;
+         let new = new.map_err(|why| NotKept::This(why.to_string()))?;
 -        if new.system_epoch.0 != epoch || new.chunk_id != id {
 +        if new.system_epoch.0 != epoch {
              return Err(NotKept::This("it was sealed as something else".into()));

@@ -399,6 +399,7 @@ fn domain_op_to_proto(op: crate::delta::OperationType) -> i32 {
         crate::delta::OperationType::ShardBirth => 10,
         crate::delta::OperationType::ShardJoin => 11,
         crate::delta::OperationType::ShardLeave => 12,
+        crate::delta::OperationType::Nothing => 13,
     }
 }
 

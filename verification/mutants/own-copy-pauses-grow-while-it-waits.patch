@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -167,7 +167,7 @@
+         let is_same = work.left.as_ref() == Some(&left);
+         // Now the shards can decide, which they do soon.
+         let is_later = waited && work.since.is_some();
+-        work.in_vain = if is_same && !is_later {
++        work.in_vain = if is_same && !(is_later && false) {
+             work.in_vain + 1
+         } else {
+             0

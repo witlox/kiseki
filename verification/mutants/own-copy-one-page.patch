@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/reseal/own_copy.rs b/crates/kiseki-server/src/reseal/own_copy.rs
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -367,7 +367,7 @@
+             let Some(last) = last else {
+                 break;
+             };
+-            after = Some(last);
++            let _ = last; break;
+         }
+         for gone in of_shredded.difference(&of_others) {
+             left.of_shredded += u64::from(old.remove(gone));

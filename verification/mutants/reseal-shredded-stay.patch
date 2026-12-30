@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reseal.rs
++++ b/crates/kiseki-chunk-cluster/src/reseal.rs
+@@ -565,7 +565,7 @@
+         // Before all of it is read for nothing.
+         match self.sealing.can_open(tenant, named).await {
+             Ok(()) => {}
+-            Err(CannotSeal::Shredded) => return Ok(Kept::OfShredded),
++            Err(CannotSeal::Shredded) => return Err(NotKept::This("shredded".into())),
+             Err(CannotSeal::Now(why)) => return Err(NotKept::This(why)),
+         }
+         let old = self.read(&id, of_chunk).await.map_err(NotKept::This)?;

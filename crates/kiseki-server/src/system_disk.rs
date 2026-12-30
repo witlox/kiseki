@@ -158,6 +158,17 @@ pub fn fs_stats(path: &Path) -> (u64, u64) {
     (0, 0)
 }
 
+/// Whether a twentieth of the disk is free. The Raft group of a shard ends if its snapshot cannot be
+/// written. A disk that does not say how full it is counts as one that has room.
+pub fn has_room_for_a_snapshot(dir: &Path) -> bool {
+    let (total, available) = fs_stats(dir);
+    is_a_twentieth_free(total, available)
+}
+
+fn is_a_twentieth_free(total: u64, available: u64) -> bool {
+    total == 0 || available >= total / 20
+}
+
 /// Emit a warning if the system disk is rotational (HDD).
 pub fn warn_if_rotational(media_type: MediaType) {
     if media_type == MediaType::Hdd {
@@ -208,3 +219,14 @@ pub fn emit_capacity_metrics(metrics: &crate::metrics::KisekiMetrics, cap: &Node
 // per ADR-049 phase 1. Re-exported at the top of this file via the
 // `pub use kiseki_common::*` line so existing callers continue to
 // compile against `crate::system_disk::PER_FILE_METADATA_FOOTPRINT_BYTES`.)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_needs_a_twentieth_of_the_disk() {
+        assert!(is_a_twentieth_free(1000, 50) && !is_a_twentieth_free(1000, 49));
+        assert!(is_a_twentieth_free(0, 0), "it does not say");
+    }
+}

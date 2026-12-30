@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -442,7 +442,7 @@
+             }
+             let is_new = |shard: &ShardId| !hosted.contains(shard);
+             let get_more = |none: &NoneLeft| self.on_their_way(hosted) != (None, none.noted);
+-            if (self.hosts)().iter().any(is_new) || work.none.as_ref().is_some_and(get_more) {
++            if ((self.hosts)().iter().any(is_new) && false) || work.none.as_ref().is_some_and(get_more) {
+                 return;
+             }
+         }

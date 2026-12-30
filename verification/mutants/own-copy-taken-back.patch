@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -219,7 +219,7 @@
+     }
+ 
+     fn is_wanted(&self, request: Retiring) -> bool {
+-        *self.retiring.borrow() == Some(request)
++        { let _ = request; true }
+     }
+ 
+     async fn finds_room(&self) -> bool {

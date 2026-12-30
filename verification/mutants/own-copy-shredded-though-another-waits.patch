@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -369,7 +369,7 @@
+             };
+             after = Some(last);
+         }
+-        for gone in of_shredded.difference(&of_others) {
++        for gone in of_shredded.difference(&HashSet::new()) {
+             left.of_shredded += u64::from(old.remove(gone));
+         }
+         if why.is_none() && !old.is_empty() {

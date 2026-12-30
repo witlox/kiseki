@@ -2,24 +2,30 @@
 //! objects have in the chunk stores (ADR-003 Rev 3). [`kiseki_chunk_cluster::reseal`] does it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kiseki_chunk_cluster::reclaim::all_caught_up;
-use kiseki_chunk_cluster::reseal::{Objects, Pace, Page, Resealer, Round, Sealing};
+use kiseki_chunk_cluster::reseal::{CannotSeal, Objects, Pace, Page, Resealer, Round, Sealing};
 use kiseki_chunk_cluster::ShardSource;
 use kiseki_common::ids::{ChunkRef, CompositionId, OrgId, ShardId};
+use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::ChunkRefLocation;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_crypto::envelope::Envelope;
+use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_keymanager::keyserver_client::Retiring;
 use kiseki_log::traits::LogOps;
 use tokio::sync::watch;
 
+pub(crate) use own_copy::{OwnCopy, AT_ONCE, LATE};
+
 use crate::cluster_control::OpenRaftControlStore;
 use crate::small_reclaim::rows_caught_up;
+
+mod own_copy;
 
 /// So many objects are looked up at once.
 const PAGE: usize = 1000;
@@ -33,6 +39,47 @@ pub(crate) struct Here {
     /// Those that it was started with, itself included.
     pub(crate) nodes: Vec<u64>,
     pub(crate) control: Option<Arc<OpenRaftControlStore>>,
+    pub(crate) closed: Closed,
+}
+
+/// The keys of tenants, each with its epoch, that could not be had, and why. The keyservers are not
+/// asked for them with each object: the others wait meanwhile.
+#[derive(Default)]
+pub(crate) struct Closed(Mutex<HashMap<TenantKey, (Instant, CannotSeal)>>);
+
+/// The epoch is 0 if an object does not say which key it needs.
+type TenantKey = (OrgId, u64);
+
+fn key_of(tenant: OrgId, named: &ChunkRef) -> TenantKey {
+    let epoch = kiseki_crypto::object_key::wrapped_secret_epoch(&named.wrapped_secret);
+    (tenant, epoch.map_or(0, |epoch| epoch.0))
+}
+
+/// After this they are asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(60);
+
+impl Closed {
+    fn check(&self, key: TenantKey, now: Instant) -> Result<(), CannotSeal> {
+        let mut closed = self.0.lock().lock_or_die("reseal.closed");
+        let since = |at: Instant| now.saturating_duration_since(at);
+        closed.retain(|_, (at, _)| since(*at) < ASK_AGAIN);
+        closed.get(&key).map_or(Ok(()), |(_, why)| Err(why.clone()))
+    }
+
+    /// What it means that `key` was asked for and `e` was the answer.
+    fn note(&self, key: TenantKey, now: Instant, e: &GatewayError) -> CannotSeal {
+        let (why, is_the_keys) = match e {
+            GatewayError::TenantShredded(_) => (CannotSeal::Shredded, true),
+            GatewayError::ServiceUnavailable(why) => (CannotSeal::Now(why.clone()), true),
+            // Something with this object.
+            e => (CannotSeal::Now(e.to_string()), false),
+        };
+        if is_the_keys {
+            let mut closed = self.0.lock().lock_or_die("reseal.closed");
+            closed.insert(key, (now, why.clone()));
+        }
+        why
+    }
 }
 
 #[async_trait]
@@ -52,9 +99,11 @@ impl Sealing for Here {
         Ok(nodes.into_iter().collect())
     }
 
-    async fn can_open(&self, tenant: OrgId, named: &ChunkRef) -> Result<(), String> {
+    async fn can_open(&self, tenant: OrgId, named: &ChunkRef) -> Result<(), CannotSeal> {
+        let key = key_of(tenant, named);
+        self.closed.check(key, Instant::now())?;
         let can = self.gateway.can_open(tenant, named).await;
-        can.map_err(|e| e.to_string())
+        can.map_err(|e| self.closed.note(key, Instant::now(), &e))
     }
 
     async fn seal_again(
@@ -63,9 +112,10 @@ impl Sealing for Here {
         named: &ChunkRef,
         old: &Envelope,
         epoch: u64,
-    ) -> Result<Envelope, String> {
+    ) -> Result<Envelope, CannotSeal> {
+        self.can_open(tenant, named).await?;
         let new = self.gateway.seal_again(tenant, named, old, epoch).await;
-        new.map_err(|e| e.to_string())
+        new.map_err(|e| CannotSeal::Now(e.to_string()))
     }
 }
 
@@ -120,6 +170,7 @@ struct Pass {
     /// What they left for another pass.
     left: u64,
     in_slabs: u64,
+    of_shredded: u64,
     done: u64,
     /// The objects of a shard were not looked at from the start. It came later, or took the keys of
     /// another one.
@@ -138,6 +189,7 @@ impl Pass {
             at: None,
             left: 0,
             in_slabs: 0,
+            of_shredded: 0,
             done: 0,
             has_gaps: false,
             left_one_out: false,
@@ -154,7 +206,7 @@ impl Pass {
 
 /// One per node.
 pub(crate) struct Walk {
-    pub(crate) resealer: Resealer,
+    pub(crate) resealer: Arc<Resealer>,
     pub(crate) log: Arc<dyn LogOps + Send + Sync>,
     pub(crate) rows: Arc<CompositionStore>,
     /// The shards that this node leads now.
@@ -223,6 +275,7 @@ impl Walk {
         pass.at = round.at;
         pass.left += round.left;
         pass.in_slabs += round.in_slabs;
+        pass.of_shredded += round.of_shredded;
         pass.done += round.done;
         pass.has_gaps |= pass.lacks(&self.led().await);
         tell(&pass, &round);
@@ -327,9 +380,10 @@ fn tell(pass: &Pass, round: &Round) {
             %id, up_to, done, left, why, ended,
             "retiring old system keys: a round ended early, and the next one goes on from there"
         );
-    } else if done + left + in_slabs > 0 {
+    } else if done + left + in_slabs + pass.of_shredded > 0 {
+        let of_shredded = pass.of_shredded;
         tracing::info!(
-            %id, up_to, done, left, in_slabs, why,
+            %id, up_to, done, left, in_slabs, of_shredded, why,
             "retiring old system keys: all objects were looked at"
         );
     }

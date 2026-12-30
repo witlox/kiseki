@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/own_copy.rs
++++ b/crates/kiseki-server/src/reseal/own_copy.rs
+@@ -356,7 +356,7 @@
+                     }
+                     // An object of another tenant may name it too.
+                     Err(CannotSeal::Shredded) => {
+-                        of_shredded.insert(chunk.chunk_id);
++                        of_shredded.insert(chunk.chunk_id); old.remove(&chunk.chunk_id);
+                     }
+                     Err(CannotSeal::Now(e)) => {
+                         of_others.insert(chunk.chunk_id);

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1832,6 +1832,7 @@
+             .map_err(|_| LogError::QuorumLost(self.shard_id))??
+             .appended(self.shard_id)
+             .map(drop)
++            .or(Ok(()))
+     }
+ 
+     pub(crate) async fn release_pins(
