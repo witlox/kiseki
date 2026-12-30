@@ -120,7 +120,8 @@ This separation enables:
 removes a delta that references an inline object, the corresponding
 `small/objects.redb` entry is also deleted. The GC path must cover
 both stores — orphan entries in `small/objects.redb` are a capacity
-leak. The `chunk_id` key is shared between `small/objects.redb` and
+leak. (Amended 2026-12-30: for an object's bytes see "when a small object's bytes leave".)
+The `chunk_id` key is shared between `small/objects.redb` and
 the block device extent mapping, so deletion is keyed identically.
 
 ### 3. Per-shard dynamic inline threshold
@@ -513,6 +514,71 @@ never measured, so a full system disk changed the threshold only by what its own
 - **The alert.** Over the hard limit the leader writes an error to its log, once, and
   `kiseki_shard_inline_threshold_reason{reason="hard_limit"}` says how many of the shards it leads are affected. The other
   reasons are `soft_limit`, `floor` (no room for so many files), `log_rate` and `normal`.
+
+## Amendment (2026-12-30): when a small object's bytes leave
+
+**Status of amendment**: Accepted (architect default), rev 2 after a design review. **Trigger**: ADR-003 Rev 3. An epoch of the system key cannot be
+retired while bytes that nobody uses are sealed under it, and small objects never left a node.
+
+§2 let the bytes go with the delta that brought them. That is wrong for an object: its delta leaves the log when all
+have applied it (`I-L4`), and the object lives on. It holds for a delta's own payload (names, attributes), and there it is
+built. For an object nothing was. The bytes are kept by the id of the content, so two objects can share them, also objects of
+two shards, and the log counts no reference to them (`I-C2`).
+
+**The two kinds lie apart.** Payloads of deltas get a table of their own in the small-object store. They leave as before.
+
+**An object's bytes are looked for, not counted.** Each node goes through its own table in rounds, beside what clients do. A
+round begins an hour after the last one ended (`KISEKI_SMALL_GC_INTERVAL_S`):
+
+1. *First look.* From **one** snapshot of its whole composition store the node makes a filter of the ids in use: of all rows, whichever
+   shard they are of, and those of old versions. Read shard by shard, rows that a split moves meanwhile could be in neither
+   part. Ids of the table that are not in the filter are marked as dying (`kiseki_chunk::dying`), a million at most; the others are for the next
+   round, which then begins at once. From the same snapshot the round notes, for each shard, the position up to which it had the rows.
+2. *Grace.* 300 s, as for chunks. Whatever stores the bytes again begins it anew: a write of a small object that goes into the log carries
+   its bytes, and each member stores them when it applies the entry.
+3. *Second look.* The node notes the time, `then`. After that it catches up with the leader of every shard, in the log and in the rows, also
+   with the shards that these were split into, and makes the filter again, from a new snapshot. An id that is in it is not dying any more.
+4. *Freed* is what was due **at `then`** and is still marked with a time from before it. That is asked again for each id under the lock that writes to the table
+   take. A look can take longer than the grace: what a client wrote during it has a new time, and stays. Ids are freed a thousand at a
+   time, and the lock is let go between, because the apply of every shard waits for it.
+
+Rows are read one after the other from the snapshot, never all into memory.
+
+**Nothing is freed**, and the round waits with its marks and asks again every minute, while
+- a shard's leader does not answer, a shard that one was split into is not here, the rows are behind the log, or a hydrator has halted;
+- the node may lack bytes of a shard itself (`I-SF5`'s mark);
+- a read pin, or one that ended a moment ago and still lingers, holds a position from before the first look (`I-V4`): it can ask for what was
+  deleted since. A pin that is made later cannot, so a tenant that makes one after the other stops nothing for longer than one pin lasts;
+- there is a retention hold (`I-C2b`). Each thousand is freed inside `ReclaimFence::reclaim`, where a hold that has been acknowledged is seen, and not after one
+  question for the round.
+
+A round that has waited for a day is given up with its marks, and the next one begins.
+
+**If it was wrong all the same.** A node that has a row of a small object and not its bytes takes that for a loss of its own: it sets `I-SF5`'s mark for the shard and
+asks the other members, as after a snapshot. Until now it asked only if it had a mark already. Before `payload_repair` says that no member has the bytes, it
+catches up and looks whether the row is still there.
+
+**The filter** has a fixed size (32 MiB) and says "in use" too often, never too seldom. With 100 million small objects on a
+node about three in ten that are unused stay for that round. Both looks of a round mix the ids in the same way and each round in another, so
+they are not the same ones the next time.
+
+**Orphans among the chunks** (F-D7: the write died before its row). The scrub took the time since the start of its own pass for an
+orphan's age, so none was ever old enough. The node remembers when it first found a chunk that nothing names, for as long as it
+runs. After 24 h (`DEFAULT_ORPHAN_TTL`) without a name in any pass it is freed as others are (`I-C2`): dying, grace, catching up, a look at all rows, the
+fence.
+- **What names a chunk** is a chunk row of any tenant, or a slab's place in a composition row (`ChunkRefLocation::Cold`, ADR-048). A slab has
+  no chunk row. The age that never came is all that kept slabs from being taken for orphans.
+- **An upload that lasts.** A part of a multipart upload is acknowledged before it has a row, and only the gateway that has the upload knows
+  it. That gateway asks the parts' holders every 6 h whether they have them, for as long as the upload is open. To say yes begins the 24 h
+  anew at the holder, as it begins the grace anew.
+- **Only where every row is seen.** A node hosts every shard today (D28g, stage 1). It frees orphans only if the shards it hosts are all that
+  the control plane has, after catching up with it, and none if there are none. D28g's stage 2, where a node holds chunks of shards that it does not
+  host, needs another rule for orphans first.
+- One pass over the rows serves all orphans that are due. While there is a hold there is none.
+
+*Design review (adversary, 2026-12-30): 1 critical, 2 high, 5 medium, 1 low, all answered above.* Critical: "still due" had no moment, so a look that takes
+longer than the grace would have freed what was written during it. High: slabs would have been orphans; rows that a split moves could have
+been missed. It also found that copies, renames, versions, a replayed log and rows that are not in the store yet are safe.
 
 ## Spec references
 

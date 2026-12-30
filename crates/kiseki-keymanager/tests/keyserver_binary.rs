@@ -688,6 +688,60 @@ async fn node_client_fetches_the_current_key() {
     assert_eq!(got.material().as_slice(), expected.key_material.as_slice());
 }
 
+/// A keyserver in this process, with a group of its own that has `rotations` behind it.
+async fn keyserver_after(ca: &TestCa, rotations: usize) -> u16 {
+    use kiseki_keymanager::KeyManagerOps as _;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let alone = std::collections::BTreeMap::new();
+    let store = kiseki_keymanager::OpenRaftKeyStore::new(1, &alone, None, None);
+    let store = std::sync::Arc::new(store.await.unwrap());
+    for _ in 0..rotations {
+        store.rotate().await.unwrap();
+    }
+    let (cert, key) = member_cert(ca, "ks-1");
+    let port = free_port();
+    let tls = tonic::transport::ServerTlsConfig::new()
+        .identity(Identity::from_pem(&cert, &key))
+        .client_ca_root(Certificate::from_pem(&ca.pem));
+    let audit = std::sync::Arc::new(kiseki_keymanager::key_audit::LogOnlyKeyAudit);
+    let grpc = kiseki_keymanager::grpc::KeyManagerGrpc::delivering(store, audit);
+    let server = tonic::transport::Server::builder()
+        .tls_config(tls)
+        .unwrap()
+        .add_service(
+            kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer::new(grpc),
+        )
+        .serve(format!("127.0.0.1:{port}").parse().unwrap());
+    tokio::spawn(server);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    port
+}
+
+/// I-K6: the first keyserver that answers may be behind the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_takes_the_newest_answer_of_the_keyservers() {
+    use kiseki_keymanager::keyserver_client::fetch_master_key_epochs;
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (behind, newest) = (keyserver_after(&ca, 0).await, keyserver_after(&ca, 2).await);
+    let mut cfg = client_cfg(dir.path(), &ca, behind, "node-9", Some(ROLE_FABRIC));
+    let down = free_port();
+    cfg.addrs
+        .extend([newest, down].map(|p| format!("127.0.0.1:{p}")));
+    let got = fetch_master_key_epochs(&cfg, &[]).await.unwrap();
+    assert_eq!(got.current.0, 3);
+    assert_eq!(got.fetched.len(), 3, "its keys come with it");
+    let check = |k| kiseki_crypto::hkdf::master_key_check(k).unwrap().to_vec();
+    let of_keys: Vec<_> = got.fetched.iter().map(|k| (k.epoch, check(k))).collect();
+    assert_eq!(got.checks, of_keys, "and which keys they are (I-K6)");
+    // One is enough.
+    cfg.addrs.remove(1);
+    let got = fetch_master_key_epochs(&cfg, &[]).await.unwrap();
+    assert_eq!(got.current.0, 1);
+}
+
 /// A server whose certificate is a storage node's, not a keyserver's, is
 /// refused even though the cluster CA signed it and it serves keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -837,9 +891,7 @@ async fn three_keyservers_share_one_raft_port_for_both_groups() {
 
     let mut system_keys = Vec::new();
     for port in &grpc {
-        let mut node = node_client(&ca, *port).await;
-        let k = node.fetch_master_key(fetch(1)).await.unwrap().into_inner();
-        system_keys.push(k.key_material);
+        system_keys.push(first_key_of(&ca, *port).await);
     }
     assert!(
         system_keys.windows(2).all(|w| w[0] == w[1]),
@@ -906,7 +958,47 @@ async fn three_keyservers_share_one_raft_port_for_both_groups() {
         *again.unwrap_root().unwrap(),
         *created.unwrap_root().unwrap()
     );
+
+    // I-K6: what the current epoch is, one member says for the group, and
+    // only while it has a majority of it. A member alone may be behind.
+    // The one that went may have led this group too.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let said = loop {
+        let said = epochs_said(&ca, &rest).await;
+        if !said.is_empty() || Instant::now() > deadline {
+            break said;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(said, vec![2]);
+    procs.pop();
+    assert_eq!(epochs_said(&ca, &rest[..1]).await, Vec::<u64>::new());
     drop(procs);
+}
+
+/// The system key's first epoch at this member, once it has it.
+async fn first_key_of(ca: &TestCa, port: u16) -> Vec<u8> {
+    let mut node = client(ca, port, "node-1", Some(ROLE_FABRIC)).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match node.fetch_master_key(fetch(1)).await {
+            Ok(k) => return k.into_inner().key_material,
+            Err(e) => assert!(Instant::now() < deadline, "no key within 20s: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// What those say that say which epoch is current.
+async fn epochs_said(ca: &TestCa, among: &[u16]) -> Vec<u64> {
+    let mut said = Vec::new();
+    for port in among {
+        let mut c = client(ca, *port, "node-1", Some(ROLE_FABRIC)).await;
+        if let Ok(r) = c.current_epoch(CurrentEpochRequest {}).await {
+            said.push(r.into_inner().current.unwrap().value);
+        }
+    }
+    said
 }
 
 /// A `TenantKeyStoreService` client presenting `(cert, key)`.

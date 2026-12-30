@@ -185,6 +185,28 @@ but the server does not use it.
   and re-minted under the new MAC key. An epoch the keyserver no longer
   retains is dropped (explicit cutover). If the keyserver is unreachable,
   the node keeps the keys it holds.
+- Only the leader of the keyservers says which epoch is current, and only
+  while it reaches a majority of them. So a storage node that starts while
+  most keyservers are down stays not ready. One that runs keeps its master
+  keys, but loses the tenants' keys after `KISEKI_TENANT_KEY_TTL_SECS`.
+- A node never goes back to an earlier epoch. It keeps the latest one that it
+  sealed under in `latest-key-epoch` in its data directory, with a value that
+  tells which key that was and does not give the key away. If the keyservers
+  were restored from a backup that is older, nodes refuse their answer and log
+  it, and one that restarts stays not ready: restore a newer backup. **Do not
+  rotate a key group that was restored from an older backup.** It makes another
+  key under a number that was used before. Nodes that had the first one refuse
+  the second. A node that never had it (a new or wiped one, one that was down
+  during the first rotation, one with a full disk that restarts) cannot tell,
+  and seals under the second: the two sides cannot open each other's data. Do
+  not delete the file: what was sealed under the lost epoch cannot be read
+  without its key.
+- A running node whose own disk is full when the key is rotated opens what is
+  sealed under the new epoch, and goes on sealing under the old one until the
+  disk takes the new one. A node that starts for the first time after the
+  upgrade, or after a rotation, needs room on its disk to become ready.
+- Upgrade the keyservers before the storage nodes: an older keyserver answers
+  without being the leader, and does not say which keys it has.
 - `kiseki-admin keys status`, and the metrics `kiseki_master_key_epoch` and
   `kiseki_master_key_epochs_held`, show what a node holds.
 - Nothing re-encrypts old-epoch data: `rewrap_worker.rs` uses the

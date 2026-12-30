@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/master_key.rs
++++ b/crates/kiseki-server/src/master_key.rs
+@@ -233,7 +233,7 @@
+         // earlier one (`next_ring`).
+         let own = held.epochs().last().copied();
+         let own = own.unwrap_or_else(|| held.current_epoch());
+-        if current.0 < own.0 {
++        if current.0 < own.0 && current.0 == 0 {
+             return Err(goes_back(current.0, own.0));
+         }
+         for (epoch, check) in &checks {

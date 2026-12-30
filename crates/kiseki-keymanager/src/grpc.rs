@@ -210,11 +210,25 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
     ) -> Result<Response<CurrentEpochResponse>, Status> {
         let _s = kiseki_tracing::span("KeyManagerService.CurrentEpoch");
         self.require_role(&request, &[ROLE_FABRIC, ROLE_KEYSERVER])?;
+        // A member that lags would name an earlier one (I-K6). The leader has
+        // applied all that its majority has.
+        if !self.ops.leads().await {
+            return Err(not_leader());
+        }
         let epoch = self.ops.current_epoch().await.map_err(|e| to_status(&e))?;
-        let retained: Vec<kiseki_proto::v1::KeyEpoch> = self
-            .ops
-            .list_epochs()
-            .await
+        let epochs = self.ops.list_epochs().await;
+        let mut checks = Vec::with_capacity(epochs.len());
+        for e in &epochs {
+            let key = self.ops.fetch_master_key(e.epoch).await;
+            let key = key.map_err(|e| to_status(&e))?;
+            let check = kiseki_crypto::hkdf::master_key_check(&key)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            checks.push(kiseki_proto::v1::KeyCheck {
+                epoch: e.epoch.0,
+                check: check.to_vec(),
+            });
+        }
+        let retained: Vec<kiseki_proto::v1::KeyEpoch> = epochs
             .into_iter()
             .filter(|e| !e.is_current)
             .map(|e| to_proto_epoch(e.epoch))
@@ -224,6 +238,7 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
             current: Some(to_proto_epoch(epoch)),
             retained,
             profile: self.profile.clone(),
+            checks,
         }))
     }
 

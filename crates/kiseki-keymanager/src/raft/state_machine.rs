@@ -141,12 +141,13 @@ impl StateMachineInner {
                 epoch,
                 key_material,
             } => {
-                // The epoch exists: nothing changes, and a caller that wanted a
-                // new one must not be told it has it.
-                if self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch)) {
-                    return KeyResponse::RotationRefused {
-                        current: self.current_epoch(),
-                    };
+                // The epoch exists, or is an earlier one (I-K6): nothing
+                // changes, and a caller that wanted a new one must not be told
+                // it has it.
+                let current = self.current_epoch();
+                let is_there = self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch));
+                if is_there || *epoch < current {
+                    return KeyResponse::RotationRefused { current };
                 }
                 let mut material = [0u8; 32];
                 let len = key_material.len().min(32);
@@ -164,10 +165,11 @@ impl StateMachineInner {
             KeyCommand::RotateToEpoch { epoch } => {
                 // #373 item 5: an unknown epoch changes nothing. Before,
                 // every entry lost `is_current`, leaving no current epoch.
-                if !self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch)) {
-                    return KeyResponse::RotationRefused {
-                        current: self.current_epoch(),
-                    };
+                // An earlier one does not come back (I-K6).
+                let current = self.current_epoch();
+                let is_there = self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch));
+                if !is_there || *epoch < current {
+                    return KeyResponse::RotationRefused { current };
                 }
                 for entry in &mut self.epochs {
                     entry.is_current = entry.key.epoch == KeyEpoch(*epoch);
@@ -545,6 +547,30 @@ mod tests {
             .map(|e| e.key.epoch.0)
             .collect();
         assert_eq!(current, vec![1]);
+    }
+
+    /// I-K6: a rotation goes forward. What was sealed since would have to be
+    /// sealed again under the older key.
+    #[test]
+    fn an_earlier_epoch_does_not_become_current_again() {
+        let mut sm = StateMachineInner::new();
+        let create = |epoch| KeyCommand::CreateEpoch {
+            epoch,
+            key_material: vec![7; 32],
+        };
+        for epoch in [1, 2, 4] {
+            let _ = sm.apply_command(&create(epoch));
+        }
+        assert!(matches!(
+            sm.apply_command(&create(3)),
+            KeyResponse::RotationRefused { current: 4 }
+        ));
+        assert_eq!(sm.epochs.len(), 3, "no key under an epoch that is over");
+        assert!(matches!(
+            sm.apply_command(&KeyCommand::RotateToEpoch { epoch: 1 }),
+            KeyResponse::RotationRefused { current: 4 }
+        ));
+        assert_eq!(sm.current_epoch(), 4);
     }
 
     /// A leader that had not applied every epoch may propose one that

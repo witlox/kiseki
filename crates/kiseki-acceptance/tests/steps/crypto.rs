@@ -1822,6 +1822,11 @@ async fn then_both_objects_intact(w: &mut KisekiWorld) {
     }
 }
 
+#[then(regex = r#"^the object "([^"]+)" reads back intact$"#)]
+async fn then_one_object_intact(w: &mut KisekiWorld, name: String) {
+    ik6_read_intact(w, &name).await;
+}
+
 #[when("the storage node restarts with its epoch checks turned off")]
 async fn when_storage_node_restarts_without_epoch_checks(w: &mut KisekiWorld) {
     // A day between checks: what the node holds after the restart is what
@@ -1830,6 +1835,61 @@ async fn when_storage_node_restarts_without_epoch_checks(w: &mut KisekiWorld) {
         .restart_with_env(&[("KISEKI_MASTER_KEY_POLL_SECS", "86400")])
         .await
         .expect("restart kiseki-server");
+}
+
+#[given("a backup of the keyserver's data")]
+async fn given_keyserver_backup(w: &mut KisekiWorld) {
+    let kept = w.server().keyserver.back_up("backup").await;
+    kept.expect("back up the keyserver");
+}
+
+#[when("the keyserver is restored from the backup")]
+async fn when_keyserver_restored(w: &mut KisekiWorld) {
+    let restored = w.server().keyserver.restore("backup", "newest").await;
+    restored.expect("run the keyserver on the backup");
+}
+
+/// The next number after the backup's is the one that the node knows already,
+/// and the key under it is another.
+#[when("the restored keyserver is rotated, which makes another key of the node's epoch")]
+async fn when_restored_keyserver_rotated(w: &mut KisekiWorld) {
+    let rotated = w.server().keyserver.rotate_system_key().await;
+    let epoch = rotated.expect("RotateSystemKey").to_string();
+    assert_eq!(epoch, w.server().response_state["ik6-new-epoch"]);
+}
+
+#[then(regex = r"^for (\d+) seconds the node's health endpoint still reports not ready$")]
+async fn then_health_stays_not_ready(w: &mut KisekiWorld, secs: u64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        let code = ks_health(w).await;
+        assert_eq!(code, 503, "I-K6: the node took a key that is not its own");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[when("the keyserver has its newest data again")]
+async fn when_keyserver_newest(w: &mut KisekiWorld) {
+    let restored = w.server().keyserver.restore("newest", "older").await;
+    restored.expect("run the keyserver on its newest data");
+}
+
+#[then(regex = r"^for (\d+) seconds the node goes on sealing under the new epoch$")]
+async fn then_node_does_not_go_back(w: &mut KisekiWorld, secs: u64) {
+    let want: i64 = w.server().response_state["ik6-new-epoch"].parse().unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        let got = ik6_gauge(w, "kiseki_master_key_epoch").await;
+        assert_eq!(got, Some(want), "I-K6: the node went back");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[when("the storage node restarts and waits 3 seconds for its key")]
+async fn when_storage_node_restarts_without_key(w: &mut KisekiWorld) {
+    let env = [("KISEKI_MASTER_KEY_BOOT_WAIT_SECS", "3")];
+    let started = w.server_mut().restart_unready(&env).await;
+    started.expect("restart kiseki-server");
 }
 
 // --- I-K6 across nodes (GH #358) ---

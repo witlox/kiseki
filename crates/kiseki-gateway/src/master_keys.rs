@@ -74,6 +74,15 @@ impl MasterKeyRing {
         self
     }
 
+    /// This ring plus the keys of `other`, for opening only.
+    #[must_use]
+    pub fn opening_also(mut self, other: &Self) -> Self {
+        for (epoch, key) in &other.keys {
+            self.keys.entry(*epoch).or_insert_with(|| Arc::clone(key));
+        }
+        self
+    }
+
     /// The epoch new data is sealed under.
     #[must_use]
     pub fn current_epoch(&self) -> KeyEpoch {

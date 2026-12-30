@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/master_key.rs
++++ b/crates/kiseki-server/src/master_key.rs
+@@ -378,7 +378,7 @@
+             }
+         }
+         let its = check(&ring.current())?;
+-        if let Some(at) = &self.at {
++        if let Some(at) = self.at.as_ref().filter(|_| now.0 == 0) {
+             let text = format!("{} {:032x}\n", now.0, u128::from_be_bytes(its));
+             kiseki_common::durable_file::replace(at, text.as_bytes())
+                 .map_err(|e| Unfit::Disk(format!("{}: {e}", at.display())))?;

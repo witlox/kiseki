@@ -271,6 +271,32 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     Then within 10 seconds the node seals under the new epoch and holds 2 epochs
     And both objects read back intact
 
+  # I-K6, ADR-003 "A node never goes back". A keyserver that lags, or was
+  # restored from a backup, names an earlier epoch as the current one. The
+  # node that runs changes nothing; the one that restarts has on its disk
+  # which epoch it sealed under and which key that was, and waits for a
+  # keyserver that has it, also after somebody rotated the restored one.
+  # Mutants: I-K6-goes-back-while-it-runs (first half), I-K6-a-restart-goes-back
+  # and I-K6-the-number-is-enough (second half).
+  @integration
+  Scenario: A keyserver restored from an older backup takes no node back (I-K6)
+    Given a storage node that checks its master key epochs every second
+    And a backup of the keyserver's data
+    When the system master key is rotated on the keyserver
+    Then within 10 seconds the node seals under the new epoch and holds 2 epochs
+    When a client S3 PUTs an object "after-rotation"
+    And the keyserver is restored from the backup
+    Then for 5 seconds the node goes on sealing under the new epoch
+    And the object "after-rotation" reads back intact
+    When the storage node restarts and waits 3 seconds for its key
+    Then the node's health endpoint reports not ready
+    And an S3 PUT to the node is refused as unavailable
+    When the restored keyserver is rotated, which makes another key of the node's epoch
+    Then for 12 seconds the node's health endpoint still reports not ready
+    When the keyserver has its newest data again
+    Then the node's health endpoint reports ready within 30 seconds
+    And the object "after-rotation" reads back intact
+
   # GH #358, the cross-node half. The shard leader seals; every other node
   # must open what it sealed, under the old epoch and the new one. The
   # chunk-size object reaches followers over the chunk fabric, the

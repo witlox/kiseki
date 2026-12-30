@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/keyserver_client.rs
++++ b/crates/kiseki-keymanager/src/keyserver_client.rs
+@@ -226,7 +226,7 @@
+                         .as_mut()
+                         .reset(tokio::time::Instant::now() + OTHERS_LIMIT);
+                 }
+-                if newest.as_ref().is_none_or(|n| k.current.0 > n.current.0) {
++                if newest.as_ref().is_none_or(|n| k.current.0 > n.current.0 && n.current.0 == 0) {
+                     newest = Some(k);
+                 }
+             }

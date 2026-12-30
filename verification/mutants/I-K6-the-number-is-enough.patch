@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/master_key.rs
++++ b/crates/kiseki-server/src/master_key.rs
+@@ -369,7 +369,7 @@
+                 return Err(Unfit::Keys(goes_back(now.0, epoch.0)));
+             }
+             if let Some(key) = ring.get(epoch) {
+-                if check(&key)? != its {
++                if check(&key)? != its && self.at.is_none() {
+                     return Err(Unfit::Keys(another_key(epoch.0)));
+                 }
+             }

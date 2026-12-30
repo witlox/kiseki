@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/master_key.rs
++++ b/crates/kiseki-server/src/master_key.rs
+@@ -410,7 +410,7 @@
+         Ok(()) => Ok(next),
+         Err(e @ Unfit::Disk(_)) => {
+             tracing::error!(error = %e, "going on under the epoch before");
+-            Ok(held.clone().opening_also(&next))
++            Ok(next)
+         }
+         Err(e @ Unfit::Keys(_)) => Err(e.to_string()),
+     }

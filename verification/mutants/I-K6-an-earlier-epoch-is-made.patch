@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -146,7 +146,7 @@
+                 // it has it.
+                 let current = self.current_epoch();
+                 let is_there = self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch));
+-                if is_there || *epoch < current {
++                if is_there {
+                     return KeyResponse::RotationRefused { current };
+                 }
+                 let mut material = [0u8; 32];
