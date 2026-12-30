@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1925,7 +1925,7 @@
+             .await?;
+         Ok(if logged() {
+             Outcome::Logged
+-        } else if sent.bases == self.compositions.bases(sent.shard_id) {
++        } else if sent.bases <= self.compositions.bases(sent.shard_id) {
+             Outcome::Never
+         } else {
+             Outcome::Unknown

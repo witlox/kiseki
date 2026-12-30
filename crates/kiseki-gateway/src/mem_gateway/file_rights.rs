@@ -499,14 +499,15 @@ impl InMemoryGateway {
         let payload = kiseki_composition::encode_named_change(&change, &note);
         // The key of the object's Create, so this follows it in one shard.
         let hashed_key = row.object.hashed_key;
+        let shard = self.write_shard(tenant, namespace, row.object.shard_id, &hashed_key)?;
         let logged = LoggedChange {
-            shard: self.write_shard(tenant, namespace, row.object.shard_id, &hashed_key)?,
+            shard,
             tenant_id: tenant,
             operation: kiseki_log::delta::OperationType::SetAttribute,
             hashed_key,
             payload: payload.map_err(|e| name_error(&e))?,
             named: Some(id),
-            once: Some(self.seq_of(&Sends::default(), id)),
+            once: Some(self.seq_of(&Sends::default(), id, shard)),
             deletes: None,
             under: Vec::new(),
         };

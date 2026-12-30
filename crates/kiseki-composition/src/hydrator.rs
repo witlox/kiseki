@@ -101,6 +101,9 @@ struct Staging {
     removed: Vec<(Judged, Removed)>,
     /// See `HydrationBatch::gone`.
     gone: JudgedBy,
+    /// The version that the Create in hand goes on from, if it is empty: its row goes once
+    /// the new one has the name.
+    emptied: Option<CompositionId>,
 }
 
 type NameKeyOf = (NamespaceId, NameToken);
@@ -253,6 +256,7 @@ impl Staging {
             outcomes: Vec::new(),
             removed: Vec::new(),
             gone: JudgedBy::default(),
+            emptied: None,
         }
     }
 
@@ -493,10 +497,7 @@ impl Staging {
             return Ok(Err(Outcome::Outdated));
         }
         if row.size == 0 && row.chunks.is_empty() {
-            // The row alone: its successor finds the file by the name.
-            self.puts.remove(&object);
-            self.owned.remove(&object);
-            self.removes.insert(object);
+            self.emptied = Some(object);
         }
         Ok(Ok((Some(name), row.node)))
     }
@@ -516,14 +517,27 @@ impl Staging {
     /// - **async after sync**: async wins (`None < Some(_)`); seq
     ///   stamp set to incoming.
     /// - **sync after sync**: latest sync wins (raft order).
+    ///
+    /// The object that has the name until now is marked (ADR-040 §D12). Returns by what the new
+    /// one is replaced already: the name stays with a later write. All that can fail does before
+    /// anything is staged.
     fn bind_name(
         &mut self,
+        store: &CompositionStore,
         ns: NamespaceId,
         name: SealedName,
         id: CompositionId,
         file: CompositionId,
         perspective_seq: Option<PerspectiveSeq>,
-    ) {
+    ) -> Result<Option<CompositionId>, PersistentStoreError> {
+        self.names.catch_up(store, &self.name_ops)?;
+        let (there, stored) = self.names.at(store, (ns, name.token))?;
+        if !lww_accepts_bind(stored, perspective_seq) {
+            return Ok(Some(there.map_or(id, |(object, _)| object)));
+        }
+        if let Some((object, _)) = there.filter(|(object, _)| *object != id) {
+            self.end(store, object, id)?;
+        }
         self.name_ops.push(NameOp::Bind {
             ns,
             name,
@@ -531,6 +545,27 @@ impl Staging {
             file,
             seq: perspective_seq,
         });
+        Ok(None)
+    }
+
+    /// The object loses its name to `by`. Its row stays for whoever is reading it, until the
+    /// shard's leader removes it. One that is [`Self::emptied`] goes now.
+    fn end(
+        &mut self,
+        store: &CompositionStore,
+        id: CompositionId,
+        by: CompositionId,
+    ) -> Result<(), PersistentStoreError> {
+        if self.emptied == Some(id) {
+            // The row alone: its successor finds the file by the name.
+            self.puts.remove(&id);
+            self.owned.remove(&id);
+            self.removes.insert(id);
+        } else if let Some(mut row) = self.view(store, id)? {
+            row.node.replaced_by = Some(by);
+            self.put(row);
+        }
+        Ok(())
     }
 }
 
@@ -822,7 +857,7 @@ impl CompositionHydrator {
         for ns in namespaces {
             self.compositions.add_namespace(ns);
         }
-        self.compositions.base_installed();
+        self.compositions.base_installed(shard_id);
         self.compositions.set_applied(shard_id, p);
         self.last_applied_cache = p;
         self.halted_cache = false;
@@ -1861,6 +1896,38 @@ struct ChangeRow {
     to: Option<SealedName>,
 }
 
+/// Idempotent: if the comp is already visible (durable or in-batch
+/// from a previous create in the same poll), nothing to do — but
+/// still re-bind the name so a follower that re-applies a Create
+/// delta after a name index has been wiped converges. The
+/// perspective-seq guard at apply time (MF-1) keeps a stale-seq
+/// re-bind from regressing a newer-seq winner.
+fn stage_again(
+    store: &CompositionStore,
+    staging: &mut Staging,
+    (ns, name, id, file): (
+        NamespaceId,
+        Option<SealedName>,
+        CompositionId,
+        CompositionId,
+    ),
+    perspective_seq: Option<PerspectiveSeq>,
+) -> DeltaOutcome {
+    if let Some(name) = name {
+        // ADR-047 hot-path timer (hydrator.bind_name) — re-bind
+        // path. Cheaper than the fresh-create bind but
+        // fires on every replayed Create on a follower.
+        let bound = kiseki_tracing::hot_span!("hydrator.bind_name", {
+            staging.bind_name(store, ns, name, id, file, perspective_seq)
+        });
+        if let Err(e) = bound {
+            return lookup_failed(&e);
+        }
+    }
+    staging.owned.insert(id);
+    DeltaOutcome::Applied
+}
+
 fn stage_create(
     store: &CompositionStore,
     staging: &mut Staging,
@@ -1879,8 +1946,11 @@ fn stage_create(
         node,
         condition,
     } = row;
-    let there = match staging.view(store, comp_id) {
-        Ok(row) => row.is_some(),
+    let (there, over) = match staging.view(store, comp_id) {
+        Ok(row) => {
+            let over = row.as_ref().is_some_and(|r| r.node.replaced_by.is_some());
+            (row.is_some(), over)
+        }
         Err(e) => return lookup_failed(&e),
     };
     let at = delta.header.sequence;
@@ -1889,7 +1959,13 @@ fn stage_create(
         Ok(false) => {}
         Err(e) => return lookup_failed(&e),
     }
+    if over {
+        // The same Create again does not bring back what was replaced since.
+        staging.owned.insert(comp_id);
+        return DeltaOutcome::Applied;
+    }
     let at_ms = node.at_ms;
+    staging.emptied = None;
     let judged_by = node.judged_by.clone();
     let judged = staging.judge(store, namespace_id, name, node, condition);
     let judged = judged.and_then(|judged| match judged {
@@ -1900,7 +1976,7 @@ fn stage_create(
         }
         Err(outcome) => Ok(Err(outcome)),
     });
-    let (name, node) = match judged {
+    let (name, mut node) = match judged {
         Ok(Ok((name, node))) => (name, node),
         // The gateway that logged it finds the outcome.
         Ok(Err(outcome)) => {
@@ -1918,23 +1994,9 @@ fn stage_create(
     } else {
         comp_id
     };
-    // Idempotent: if the comp is already visible (durable or in-batch
-    // from a previous create in the same poll), nothing to do — but
-    // still re-bind the name so a follower that re-applies a Create
-    // delta after a name index has been wiped converges. The
-    // perspective-seq guard at apply time (MF-1) keeps a stale-seq
-    // re-bind from regressing a newer-seq winner.
     if there {
-        staging.owned.insert(comp_id);
-        if let Some(name) = name {
-            // ADR-047 hot-path timer (hydrator.bind_name) — re-bind
-            // path. Cheaper than the fresh-create bind below but
-            // fires on every replayed Create on a follower.
-            kiseki_tracing::hot_span!("hydrator.bind_name", {
-                staging.bind_name(namespace_id, name, comp_id, file, perspective_seq);
-            });
-        }
-        return DeltaOutcome::Applied;
+        let again = (namespace_id, name, comp_id, file);
+        return stage_again(store, staging, again, perspective_seq);
     }
     // Without the namespace, skip and retry: the producer side either
     // hasn't emitted the NamespaceCreate yet (rolling upgrade), or there's
@@ -1945,6 +2007,20 @@ fn stage_create(
             reason: "namespace_not_registered",
         };
     };
+    let bound = match name {
+        // ADR-047 hot-path timer (hydrator.bind_name) — fresh-create
+        // path. Same label as the re-bind site above so the
+        // histogram aggregates both replay and fresh costs (the
+        // per-name-replication index hot path #127 closed).
+        Some(name) => kiseki_tracing::hot_span!("hydrator.bind_name", {
+            staging.bind_name(store, namespace_id, name, comp_id, file, perspective_seq)
+        }),
+        None => Ok(None),
+    };
+    match bound {
+        Ok(by) => node.replaced_by = by,
+        Err(e) => return lookup_failed(&e),
+    }
     if condition != NameCondition::Any {
         staging
             .outcomes
@@ -1979,15 +2055,6 @@ fn stage_create(
         hashed_key: delta.header.hashed_key,
         refs_in: None,
     });
-    if let Some(name) = name {
-        // ADR-047 hot-path timer (hydrator.bind_name) — fresh-create
-        // path. Same label as the re-bind site above so the
-        // histogram aggregates both replay and fresh costs (the
-        // per-name-replication index hot path #127 closed).
-        kiseki_tracing::hot_span!("hydrator.bind_name", {
-            staging.bind_name(namespace_id, name, comp_id, file, perspective_seq);
-        });
-    }
     DeltaOutcome::Applied
 }
 
@@ -2171,7 +2238,7 @@ fn try_change(
         staging.gone.and(&moved.node.judged_by);
     }
     // The store drops the name the object had, and its file goes along.
-    staging.bind_name(ns, to, object, object, None);
+    staging.bind_name(store, ns, to, object, object, None)?;
     if rights.is_some() || !judged_by.positions().is_empty() {
         moved.node.rights = moved.node.rights.or(rights);
         moved.node.judged_by.and(&judged_by);
@@ -3596,6 +3663,13 @@ mod tests {
             self.may_read()?;
             self.inner.owner_of(id)
         }
+        fn replaced(
+            &self,
+            after: Option<CompositionId>,
+            at_most: usize,
+        ) -> Result<Vec<CompositionId>, crate::persistent::PersistentStoreError> {
+            self.inner.replaced(after, at_most)
+        }
         fn need_base(
             &self,
             shard_id: ShardId,
@@ -4840,10 +4914,10 @@ mod tests {
     }
 
     /// A multipart completion whose answer was lost is sent again under the
-    /// same id, after others wrote to its file and renamed it. It gets its
-    /// name, and does not mix with the file it began.
+    /// same id, after others wrote to its file and renamed it. It was before them
+    /// (ADR-047 R3-6), so the file stays as they left it, and nothing gets the old name.
     #[tokio::test]
-    async fn a_repeated_completion_starts_another_file() {
+    async fn a_repeated_completion_changes_nothing_after_it() {
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
         let seq = |physical_ms| {
@@ -4875,9 +4949,8 @@ mod tests {
             assert_eq!(file_now(&store, 1), Some(("m".into(), id(2))));
             let token = key().token(ns_id, "n");
             let at = store.with_storage_locked(|s| s.file_named(ns_id, &token));
-            let (object, file) = at.unwrap().unwrap();
-            assert_eq!(object, id(1));
-            assert!(file != id(1) && file != id(2), "{file:?}");
+            assert_eq!(at.unwrap(), None);
+            assert_eq!(store.get(id(1)).unwrap().node.replaced_by, Some(id(2)));
         }
     }
 
@@ -5641,6 +5714,7 @@ mod tests {
         );
     }
 
+    mod replaced;
     mod rights;
     mod split;
 }

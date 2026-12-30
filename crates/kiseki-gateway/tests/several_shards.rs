@@ -2,7 +2,9 @@
 //! common order, so each node applies them in its own.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[path = "common/hydrate.rs"]
 #[allow(dead_code)] // `apply` is for tests whose log is a spy
@@ -16,7 +18,7 @@ use kiseki_common::rights::{Requester, Source};
 use who::unidentified;
 
 use kiseki_chunk::store::ChunkStore;
-use kiseki_chunk::AsyncChunkOps;
+use kiseki_chunk::{AsyncChunkOps, ReclaimFence};
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::{CompositionOps as _, CompositionStore};
@@ -29,7 +31,7 @@ use kiseki_composition::HydratorRegistry;
 use kiseki_control::shard_topology::{NamespaceShardMapStore, ShardTopologyConfig};
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
-use kiseki_gateway::mem_gateway::InMemoryGateway;
+use kiseki_gateway::mem_gateway::{InMemoryGateway, ReplacedSweep};
 use kiseki_gateway::ops::{
     GatewayOps as _, NextVersion, ReadRequest, ReadResponse, Sends, WriteRequest, WriteResponse,
     WriteSurface,
@@ -823,6 +825,161 @@ async fn a_node_lists_what_no_name_leads_to() {
         matches!(refused, Err(GatewayError::NamespaceNotFound(_))),
         "{refused:?}"
     );
+}
+
+const KEEP: Duration = Duration::from_secs(300);
+
+struct Sweep {
+    of: ReplacedSweep,
+    fence: Arc<ReclaimFence>,
+    leads: Arc<Mutex<Vec<ShardId>>>,
+    seen: HashMap<CompositionId, Instant>,
+    began: Instant,
+}
+
+impl Sweep {
+    /// On a node that leads every shard.
+    fn on(cluster: &Cluster, gateway: InMemoryGateway) -> Self {
+        let fence = Arc::new(ReclaimFence::open_without_holds());
+        let leads = Arc::new(Mutex::new(cluster.shards.clone()));
+        let of = ReplacedSweep {
+            gateway: Arc::new(gateway),
+            leads: {
+                let leads = Arc::clone(&leads);
+                Arc::new(move || leads.lock().unwrap().clone())
+            },
+            fence: Arc::clone(&fence),
+            keep: KEEP,
+            waiting: prometheus::IntGauge::new("waiting", "rows").unwrap(),
+            removed: prometheus::IntCounter::new("removed", "rows").unwrap(),
+        };
+        Self {
+            of,
+            fence,
+            leads,
+            seen: HashMap::new(),
+            began: Instant::now(),
+        }
+    }
+
+    /// How many a round removes so long after the beginning.
+    async fn after(&mut self, wait: Duration) -> u64 {
+        let now = self.began + wait;
+        self.of.round(&mut self.seen, now).await.unwrap()
+    }
+}
+
+/// `n` names, each written twice, and an object that never had one.
+async fn replaced(cluster: &Cluster, gw: &InMemoryGateway, n: usize) -> CompositionId {
+    let nameless = write(None, WriteSurface::Native);
+    // The gateway makes none any more.
+    assert!(gw.write(nameless).await.is_err());
+    let id = CompositionId(uuid::Uuid::new_v4());
+    let payload = kiseki_composition::encode_composition_create_payload(id, NS, 4, None, &[], None);
+    let key = kiseki_composition::composition::composition_hash_key(NS, id);
+    let shards = cluster.map.get(&NS.0.to_string(), TENANT).unwrap().shards;
+    // The last one that begins at or before the key.
+    let shard = shards.iter().filter(|s| s.range_start <= key);
+    let shard = shard.max_by_key(|s| s.range_start).unwrap().shard_id;
+    let kind = kiseki_log::delta::OperationType::Create;
+    let entry = kiseki_composition::log_bridge::build_chunk_and_delta_request(
+        shard,
+        TENANT,
+        kind,
+        key,
+        vec![],
+        payload,
+        vec![],
+    );
+    cluster.log.append_chunk_and_delta(entry).await.unwrap();
+    for i in 0..n {
+        put(gw, &format!("k{i}")).await;
+        put(gw, &format!("k{i}")).await;
+    }
+    while gw.compositions_handle().get(id).is_err() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    id
+}
+
+/// ADR-040 D12. What was replaced leaves on every node when its time is over, and what
+/// has a name, or never had one, stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn replaced_objects_leave_after_their_time() {
+    let cluster = Cluster::new();
+    let (a, b) = (cluster.live(), cluster.live());
+    let nameless = replaced(&cluster, &a, 12).await;
+    let listed = b.unnamed_objects(admin(TENANT), NS, None, 99).await;
+    let (over, never): (Vec<_>, Vec<_>) = listed.unwrap().into_iter().partition(|o| o.replaced);
+    assert_eq!((over.len(), never[0].id), (12, nameless));
+    assert_eq!(never.len(), 1);
+    let mut sweep = Sweep::on(&cluster, a);
+    assert_eq!(sweep.after(Duration::ZERO).await, 0);
+    assert_eq!(sweep.of.waiting.get(), 12);
+    assert_eq!(sweep.after(Duration::from_secs(299)).await, 0);
+    assert_eq!(sweep.after(KEEP).await, 12);
+    assert_eq!((sweep.of.waiting.get(), sweep.of.removed.get()), (0, 12));
+    assert_eq!(unnamed(&b).await, [nameless]);
+    let there = names(&b).await;
+    assert_eq!(there.len(), 12);
+    for (_, object, _) in there {
+        assert_eq!(read(&b, object).await.unwrap().data, b"data");
+    }
+}
+
+/// Nothing goes while there is a hold, and it all goes when it has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_keeps_what_was_replaced() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    replaced(&cluster, &gw, 3).await;
+    let mut sweep = Sweep::on(&cluster, gw);
+    sweep.after(Duration::ZERO).await;
+    sweep.fence.set_held(1);
+    assert_eq!(sweep.after(KEEP).await, 0);
+    assert_eq!(sweep.of.waiting.get(), 3);
+    sweep.fence.set_held(0);
+    assert_eq!(sweep.after(KEEP).await, 3);
+}
+
+/// A node removes what is in the shards that it leads. The time begins anew when it leads
+/// one again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_leader_removes_what_was_replaced() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    replaced(&cluster, &gw, 12).await;
+    let mut sweep = Sweep::on(&cluster, gw);
+    sweep.after(Duration::ZERO).await;
+    sweep.leads.lock().unwrap().clear();
+    assert_eq!(sweep.after(KEEP).await, 0);
+    assert_eq!(sweep.of.waiting.get(), 0);
+    *sweep.leads.lock().unwrap() = cluster.shards.clone();
+    assert_eq!(sweep.after(KEEP).await, 0);
+    assert_eq!(sweep.after(KEEP + KEEP).await, 12);
+}
+
+/// Of a namespace that is not known here, nobody can say that it keeps none.
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_stay_where_they_are_kept() {
+    let cluster = Cluster::new();
+    for keeps in [Some(true), None] {
+        let gw = cluster.live();
+        replaced(&cluster, &gw, 2).await;
+        let store = gw.compositions_handle();
+        let known = store.namespace(NS).unwrap();
+        store.remove_namespace(NS).unwrap();
+        if let Some(versioning_enabled) = keeps {
+            store.add_namespace(kiseki_composition::namespace::Namespace {
+                versioning_enabled,
+                ..known
+            });
+        }
+        let mut sweep = Sweep::on(&cluster, gw);
+        sweep.after(Duration::ZERO).await;
+        assert_eq!(sweep.after(KEEP).await, 0, "{keeps:?}");
+        assert_eq!(sweep.of.waiting.get(), 0, "{keeps:?}");
+    }
 }
 
 /// ADR-059 D1. A name is given to the content, on a node that did not store

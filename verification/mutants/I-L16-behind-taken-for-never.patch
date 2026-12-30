@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 1c93cfa4..b4a40f40 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1822,8 +1822,9 @@ impl InMemoryGateway {
+@@ -1921,8 +1921,9 @@
              return Ok(Outcome::Open);
          };
          let what = "the completion before this one";
@@ -13,4 +12,4 @@ index 1c93cfa4..b4a40f40 100644
 +            .await;
          Ok(if logged() {
              Outcome::Logged
-         } else {
+         } else if sent.bases == self.compositions.bases(sent.shard_id) {

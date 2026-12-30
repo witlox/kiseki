@@ -27,6 +27,7 @@ impl UnnamedObjects for Unnamed {
             id: object.id,
             size: object.size,
             written_ms: object.written_ms,
+            replaced: object.replaced,
         });
         Ok(listed.collect())
     }

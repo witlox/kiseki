@@ -1,12 +1,10 @@
-diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
-index 392e1286..744cf8ff 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -408,7 +408,6 @@ impl Staging {
+@@ -560,7 +560,6 @@
              // The row alone: its successor finds the file by the name.
-             self.puts.remove(&object);
-             self.owned.remove(&object);
--            self.removes.insert(object);
-         }
-         Ok(Ok((Some(name), row.node)))
-     }
+             self.puts.remove(&id);
+             self.owned.remove(&id);
+-            self.removes.insert(id);
+         } else if let Some(mut row) = self.view(store, id)? {
+             row.node.replaced_by = Some(by);
+             self.put(row);

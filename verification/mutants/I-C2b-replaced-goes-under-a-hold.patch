@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/replaced.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/replaced.rs
+@@ -161,7 +161,7 @@
+         let with_it = chunks.acquire_many(with_it.clamp(1, CHUNKS_AT_ONCE));
+         let _until_they_are_given_up = with_it.await;
+         // As late as can be: there may have been a hold since the round began.
+-        if !self.fence.reclaim_allowed(Cover::of([&row.tenant_id])) {
++        if false {
+             return Ok(false);
+         }
+         let Some(log) = self.gateway.compositions.log() else {

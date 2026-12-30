@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5894,7 +5894,7 @@
-                         if outcome == Some(Verdict::Outdated) || !judged_here {
-                             return Err(GatewayError::FileChanged);
+@@ -6285,7 +6285,7 @@
+                             return Err(GatewayError::MayBeStored);
                          }
--                        if !(outcome == Some(Verdict::Made) || self.has_row(comp_id)?) {
-+                        if false {
+                         let made = matches!(fate, Fate::Made) || outcome == Some(Verdict::Made);
+-                        if !(made || self.has_row(comp_id)?) {
++                        if false && made {
                              return Err(composition_missing(*file));
                          }
                      } else if condition != NameCondition::Any {

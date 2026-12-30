@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/ops.rs
++++ b/crates/kiseki-gateway/src/ops.rs
+@@ -474,7 +474,7 @@
+             sent.outcome = Some(keep());
+         }
+         let first = sent.first.get_or_insert_with(|| (to, bases())).0;
+-        sent.moved |= first != to;
++        sent.moved |= first != to && false;
+         *sent.seq.get_or_insert_with(mint)
+     }
+ 

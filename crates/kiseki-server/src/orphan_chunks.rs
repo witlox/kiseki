@@ -47,6 +47,12 @@ pub(crate) fn ttl_from_env() -> Duration {
     seconds_from_env("KISEKI_ORPHAN_TTL_S", DEFAULT_TTL)
 }
 
+/// `KISEKI_REPLACED_KEEP_S`, and the grace period of the chunks at least: a GET that has the id by
+/// the name still reads the row (ADR-040 §D12).
+pub(crate) fn replaced_keep_from_env(grace: Duration) -> Duration {
+    seconds_from_env("KISEKI_REPLACED_KEEP_S", grace).max(grace)
+}
+
 /// `KISEKI_UPLOAD_IDLE_S`.
 pub(crate) fn upload_idle_from_env() -> Duration {
     seconds_from_env("KISEKI_UPLOAD_IDLE_S", DEFAULT_IDLE)

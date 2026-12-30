@@ -92,6 +92,10 @@ pub struct KisekiMetrics {
     pub small_objects_freed_total: prometheus::IntCounter,
     /// See [`crate::orphan_chunks`].
     pub orphan_chunks_freed_total: prometheus::IntCounter,
+    /// See [`kiseki_gateway::mem_gateway::ReplacedSweep`].
+    pub replaced_objects_waiting: IntGauge,
+    /// The same.
+    pub replaced_objects_removed_total: prometheus::IntCounter,
     /// When the audit log last took records of operations from this node.
     pub audit_records_taken_timestamp: IntGauge,
     /// What records of operations take of the device of this node of which they take most, in
@@ -477,6 +481,22 @@ impl KisekiMetrics {
         .expect("metric");
         registry
             .register(Box::new(small_objects_freed_total.clone()))
+            .expect("register");
+        let replaced_objects_waiting = IntGauge::new(
+            "kiseki_replaced_objects_waiting",
+            "Replaced objects whose rows are still there, in the shards that this node leads (I-C2)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(replaced_objects_waiting.clone()))
+            .expect("register");
+        let replaced_objects_removed_total = prometheus::IntCounter::new(
+            "kiseki_replaced_objects_removed_total",
+            "Replaced objects whose rows this node has removed (I-C2)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(replaced_objects_removed_total.clone()))
             .expect("register");
         let audit_operations_refused_total = prometheus::IntCounter::new(
             "kiseki_audit_operations_refused_total",
@@ -997,6 +1017,8 @@ impl KisekiMetrics {
             audit_operations_refused_total,
             small_objects_freed_total,
             orphan_chunks_freed_total,
+            replaced_objects_waiting,
+            replaced_objects_removed_total,
             audit_records_taken_timestamp,
             audit_records_device_permille,
             audit_records_no_room,

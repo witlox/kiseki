@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -562,7 +562,7 @@
+             self.owned.remove(&id);
+             self.removes.insert(id);
+         } else if let Some(mut row) = self.view(store, id)? {
+-            row.node.replaced_by = Some(by);
++            let _ = by;
+             self.put(row);
+         }
+         Ok(())

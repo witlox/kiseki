@@ -388,7 +388,10 @@ fn unnamed(w: &KisekiWorld, first: usize) -> Vec<String> {
     let (tenant, bucket) = (&w.s3_keys.keys[0].tenant, &w.s3_keys.bucket);
     let listed = admin(w, tenant, first, &["unnamed", "list", bucket]).expect("unnamed list");
     let listed = listed.as_array().expect("a list");
-    let id = |object: &serde_json::Value| object["id"].as_str().expect("an id").to_owned();
+    let id = |object: &serde_json::Value| {
+        assert_eq!(object["replaced"], true, "{object}");
+        object["id"].as_str().expect("an id").to_owned()
+    };
     listed.iter().map(id).collect()
 }
 

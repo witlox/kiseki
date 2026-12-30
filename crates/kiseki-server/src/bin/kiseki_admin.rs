@@ -2597,11 +2597,15 @@ fn run_unnamed(
             let line = |object: &pb::UnnamedObject| {
                 let id = object.object_id.as_ref().map_or("", |id| &id.value);
                 let (size, written) = (object.size_bytes, object.written_ms);
+                let replaced = object.replaced;
                 if json {
                     let id = json_escape(id);
-                    format!(r#"{{"id":"{id}","size_bytes":{size},"written_ms":{written}}}"#)
+                    format!(
+                        r#"{{"id":"{id}","size_bytes":{size},"written_ms":{written},"replaced":{replaced}}}"#
+                    )
                 } else {
-                    format!("{id}  {written:>13}  {size}\n")
+                    let leaves = if replaced { "  replaced" } else { "" };
+                    format!("{id}  {written:>13}  {size}{leaves}\n")
                 }
             };
             let lines: Vec<String> = objects.iter().map(line).collect();

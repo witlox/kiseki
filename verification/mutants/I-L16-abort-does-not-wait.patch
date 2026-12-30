@@ -1,11 +1,12 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1958,6 +1958,8 @@
-                     self.compositions.completion_failed(upload_id, sent.object);
-                     return Ok(false);
+@@ -1990,6 +1990,9 @@
+                     ))
                  }
-+                Outcome::Open => return Ok(false),
-+                #[allow(unreachable_patterns)]
-                 Outcome::Open if std::time::Instant::now() >= deadline => {
-                     return Err(GatewayError::ServiceUnavailable(
-                         "a completion of this upload is not decided yet".into(),
+                 Outcome::Open => {
++                    if true {
++                        return Ok(Ended::Unknown);
++                    }
+                     if !given_up {
+                         self.give_up(sent.shard_id, sent.seq, deadline).await;
+                         given_up = true;

@@ -17,7 +17,7 @@ use crate::ops::{
     GatewayOps as _, ReadRequest, ReadSurface, WriteConditional, WriteRequest, WriteSurface,
 };
 
-/// An object that no name leads to. Its row does not say whether it had one.
+/// An object that no name leads to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnnamedObject {
     /// Its id.
@@ -26,6 +26,8 @@ pub struct UnnamedObject {
     pub size: u64,
     /// When it was written, in milliseconds since 1970. 0: not known.
     pub written_ms: u64,
+    /// Another object got its name, so it leaves by itself. Else it never had one.
+    pub replaced: bool,
 }
 
 /// The largest object that [`InMemoryGateway::name_unnamed`] takes: it is in
@@ -73,6 +75,7 @@ impl InMemoryGateway {
                 id: row.id,
                 size: row.size,
                 written_ms: row.node.at_ms,
+                replaced: row.node.replaced_by.is_some(),
             })
             .collect();
         unnamed.sort_unstable_by_key(|object| object.id.0);

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1949,7 +1949,7 @@
+                 Ended::Never => {}
+                 // It does not get into the log any more, and that is what an abort asks for. The
+                 // upload keeps it until it goes itself.
+-                Ended::Unknown => unknown.push(sent.object),
++                Ended::Unknown => self.compositions.completion_failed(upload_id, sent.object),
+                 Ended::Logged => {
+                     self.compositions
+                         .retire_multipart(upload_id, MultipartState::InProgress);

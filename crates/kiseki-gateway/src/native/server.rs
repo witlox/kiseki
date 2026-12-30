@@ -837,6 +837,7 @@ pub fn map_gateway_error(e: GatewayError) -> Status {
             Status::invalid_argument(m)
         }
         GatewayError::Upstream(m) => Status::internal(m),
+        e @ GatewayError::MayBeStored => Status::internal(e.to_string()),
         GatewayError::StaleView { lag_ms } => {
             Status::failed_precondition(format!("stale view (lag={lag_ms}ms)"))
         }

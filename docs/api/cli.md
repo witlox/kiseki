@@ -252,12 +252,13 @@ kiseki-admin unnamed remove <bucket> <object-id>
 
 Objects are reached by their names. An object that no name leads to is there, takes
 up space, and nobody can read it: a version that was replaced by a later write, or an
-object that the native API stored before it asked for a name. The list does not
-say which of the two an object is; it has its id, when it was written and its size.
+object that the native API stored before it asked for a name. The list has
+its id, when it was written, its size, and whether it was replaced.
 
 - `name` stores the content under a name that nothing has yet, and removes the
-  object without a name. For a version that was replaced, that brings it back.
-  It takes objects of up to 256 MiB. The new object gets the entries that the
+  object without a name.  For a version that was replaced, that brings it back.
+  Such a version leaves by itself after `KISEKI_REPLACED_KEEP_S` (300 s by default); the others stay until they are removed.
+It takes objects of up to 256 MiB. The new object gets the entries that the
   [bucket's list](#rights) has for `files`. If there are none, the command is refused, because nobody
   could read the object: set the bucket's rights first.
 - `remove` destroys the object. It cannot be undone.

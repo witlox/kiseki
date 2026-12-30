@@ -989,6 +989,7 @@ impl ControlService for ControlGrpc {
             object_id: Some(named_id(object.id)),
             size_bytes: object.size,
             written_ms: object.written_ms,
+            replaced: object.replaced,
         });
         Ok(Response::new(pb::ListUnnamedObjectsResponse {
             objects: listed.collect(),
@@ -2800,6 +2801,7 @@ pub(super) mod action_audit_tests {
                 id: CompositionId(uuid::Uuid::from_u128(id)),
                 size: 3,
                 written_ms: 4,
+                replaced: true,
             });
             Ok(objects.take(limit).collect())
         }
@@ -2878,10 +2880,8 @@ pub(super) mod action_audit_tests {
                 let page = page.await.expect("a page").into_inner();
                 asked += 1;
                 assert!(page.objects.len() <= MAX_LISTED);
-                assert_eq!(
-                    (page.objects[0].size_bytes, page.objects[0].written_ms),
-                    (3, 4)
-                );
+                let one = &page.objects[0];
+                assert_eq!((one.size_bytes, one.written_ms, one.replaced), (3, 4, true));
                 let ids = page.objects.into_iter().map(|o| {
                     let id = asked_object(o.object_id.as_ref()).expect("an id");
                     id.0.as_u128()

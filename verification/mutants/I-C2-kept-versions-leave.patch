@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/replaced.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/replaced.rs
+@@ -121,7 +121,7 @@
+             let mut goes = |ns| {
+                 let goes = goes.entry(ns);
+                 *goes
+-                    .or_insert_with(|| store.namespace(ns).is_some_and(|ns| !ns.versioning_enabled))
++                    .or_insert_with(|| store.namespace(ns).is_some())
+             };
+             let (mut there, mut after) = (Vec::new(), None);
+             while there.len() < ROWS {

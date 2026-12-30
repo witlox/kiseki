@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -2115,7 +2115,6 @@
-     staging.bind_name(ns, to, object, object, None);
+@@ -2241,7 +2241,6 @@
+     staging.bind_name(store, ns, to, object, object, None)?;
      if rights.is_some() || !judged_by.positions().is_empty() {
          moved.node.rights = moved.node.rights.or(rights);
 -        moved.node.judged_by.and(&judged_by);

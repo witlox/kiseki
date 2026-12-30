@@ -1241,6 +1241,60 @@ async fn then_shared_bytes_leave(w: &mut KisekiWorld) {
     small_bytes_on(w, &id, &[], 60).await;
 }
 
+#[when("a client writes the same 1MB to two keys and 100 bytes to a third")]
+async fn when_two_large_and_a_small(w: &mut KisekiWorld) {
+    let (large, small) = (body_of_its_own(1 << 20), body_of_its_own(100));
+    let mut ids = Vec::new();
+    for (which, body) in [("one", &large), ("two", &large), ("three", &small)] {
+        let key = unique_key();
+        let etag = put_body_to_leader(w, &key, body).await;
+        ids.push(chunks_of(w, &etag).await.remove(0));
+        let s = &mut w.cluster.name_index_state;
+        s.insert(format!("replaced_{which}"), key);
+    }
+    assert_eq!(ids[0], ids[1], "one content, or the scenario shows nothing");
+    small_bytes_on(w, &ids[2], &[1, 2, 3], 15).await;
+    let s = &mut w.cluster.name_index_state;
+    s.insert("small_own_id".to_owned(), ids.remove(2));
+    s.insert("two_buckets_chunk".to_owned(), ids.remove(1));
+}
+
+/// Puts other content over the object, and takes it for the one to read back.
+async fn replace(w: &mut KisekiWorld, which: &str, len: usize, node: u64) {
+    let (key, body) = (
+        w.cluster.name_index_state[which].clone(),
+        body_of_its_own(len),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let put = {
+            let guard = cluster(w);
+            let n = guard.node(node);
+            n.http.put(s3_node_url(n, &key)).body(body.clone()).send()
+        };
+        let status = put.await.expect("PUT").status();
+        if status.is_success() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{status}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let s = &mut w.cluster.name_index_state;
+    s.insert("two_buckets_left".to_owned(), format!("default/{key}"));
+    w.cluster.expected_body = Some(body);
+}
+
+#[when("other content replaces the first and the third through node-2")]
+async fn when_first_and_third_replaced(w: &mut KisekiWorld) {
+    replace(w, "replaced_one", 1 << 20, 2).await;
+    replace(w, "replaced_three", 100, 2).await;
+}
+
+#[when("other content replaces the second through node-1")]
+async fn when_second_replaced(w: &mut KisekiWorld) {
+    replace(w, "replaced_two", 1 << 20, 1).await;
+}
+
 /// Starts an upload and stores one part. Returns where, its id, and the part's `ETag`, which is
 /// the id of its chunk.
 async fn upload_one_part(n: &NodeHandle, body: &[u8]) -> (String, String, String) {

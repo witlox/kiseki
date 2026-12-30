@@ -205,10 +205,12 @@ mod leases;
 mod made;
 pub mod namespaces;
 mod pins;
+mod replaced;
 pub mod rights;
 mod seal;
 pub mod unnamed;
 pub use namespaces::NewNamespace;
+pub use replaced::ReplacedSweep;
 pub use unnamed::UnnamedObject;
 
 /// First-touch namespace provisioner (ADR-033 §1 + §4).
@@ -400,6 +402,13 @@ impl Drop for HeldRow<'_> {
 
 use kiseki_composition::multipart::MultipartState;
 
+/// How a try of a completion ended: [`Outcome`], once it is decided.
+enum Ended {
+    Logged,
+    Never,
+    Unknown,
+}
+
 /// What a completion has to do, given the one before it.
 enum Completion {
     /// Nothing: that one made this object.
@@ -414,9 +423,11 @@ enum Completion {
 enum Outcome {
     /// It is in the log, and applied here.
     Logged,
-    /// It is not in the log and will not be, or its object is gone from the
-    /// base that replaced the log.
+    /// It is not in the log and will not be.
     Never,
+    /// This node took a base that may lead past it, and has no row of it: it is not in the log
+    /// and will not be, or its object is gone since.
+    Unknown,
     /// The log may still take it.
     Open,
 }
@@ -1604,10 +1615,14 @@ impl InMemoryGateway {
         // this request, the log must not take it for this one (ADR-059 D7).
         if let Some(old) = sent.take_if(|old| old.rights != rights) {
             let deadline = std::time::Instant::now() + gateway_read_retry_budget();
-            if self.end_completion(upload_id, &old, deadline).await? {
-                return Err(GatewayError::ServiceUnavailable(
-                    "the completion before this one was just applied".into(),
-                ));
+            match self.end_completion(upload_id, &old, deadline).await? {
+                Ended::Never => {}
+                Ended::Unknown => return Err(outcome_unknown()),
+                Ended::Logged => {
+                    return Err(GatewayError::ServiceUnavailable(
+                        "the completion before this one was just applied".into(),
+                    ))
+                }
             }
         }
         let sent = sent.and_then(|sent| sent.intent);
@@ -1876,6 +1891,9 @@ impl InMemoryGateway {
                 self.compositions.completion_failed(upload_id, sent.object);
                 Ok(Completion::New)
             }
+            // Another object would take the name from whatever got it since. The client can
+            // look, and begin another upload.
+            Outcome::Unknown => Err(outcome_unknown()),
             Outcome::Open if sent.intent.is_none() => Ok(Completion::New),
             Outcome::Open => Ok(Completion::Repeat(Box::new(sent))),
         }
@@ -1907,8 +1925,10 @@ impl InMemoryGateway {
             .await?;
         Ok(if logged() {
             Outcome::Logged
-        } else {
+        } else if sent.bases == self.compositions.bases(sent.shard_id) {
             Outcome::Never
+        } else {
+            Outcome::Unknown
         })
     }
 
@@ -1923,22 +1943,29 @@ impl InMemoryGateway {
         // It takes away only what the starter sent, so no right is asked (ADR-059 D6).
         let upload_id = self.own_upload(upload)?;
         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+        let mut unknown = Vec::new();
         for sent in self.compositions.completions_sent(upload_id) {
-            if self.end_completion(upload_id, &sent, deadline).await? {
-                self.compositions
-                    .retire_multipart(upload_id, MultipartState::InProgress);
-                return Err(GatewayError::NotFound(format!(
-                    "multipart upload is complete: {upload_id}"
-                )));
+            match self.end_completion(upload_id, &sent, deadline).await? {
+                Ended::Never => {}
+                // It does not get into the log any more, and that is what an abort asks for. The
+                // upload keeps it until it goes itself.
+                Ended::Unknown => unknown.push(sent.object),
+                Ended::Logged => {
+                    self.compositions
+                        .retire_multipart(upload_id, MultipartState::InProgress);
+                    return Err(GatewayError::NotFound(format!(
+                        "multipart upload is complete: {upload_id}"
+                    )));
+                }
             }
         }
         self.compositions
-            .abort_multipart(upload_id)
+            .drop_upload(upload_id, &unknown, std::time::Duration::ZERO)
             .map_err(|e| name_error(&e))
     }
 
     /// Give up the try `sent` of a completion, and wait until it cannot get into the
-    /// log any more. `true`: it is in there.
+    /// log any more.
     ///
     /// # Errors
     /// `ServiceUnavailable` if that is not decided by `deadline`.
@@ -1947,14 +1974,15 @@ impl InMemoryGateway {
         upload_id: &str,
         sent: &kiseki_composition::multipart::SentCompletion,
         deadline: std::time::Instant,
-    ) -> Result<bool, GatewayError> {
+    ) -> Result<Ended, GatewayError> {
         let mut given_up = false;
         loop {
             match self.outcome_of(sent, deadline).await? {
-                Outcome::Logged => return Ok(true),
+                Outcome::Logged => return Ok(Ended::Logged),
+                Outcome::Unknown => return Ok(Ended::Unknown),
                 Outcome::Never => {
                     self.compositions.completion_failed(upload_id, sent.object);
-                    return Ok(false);
+                    return Ok(Ended::Never);
                 }
                 Outcome::Open if std::time::Instant::now() >= deadline => {
                     return Err(GatewayError::ServiceUnavailable(
@@ -3258,22 +3286,27 @@ impl InMemoryGateway {
         let keep = |id| async move { self.chunks.keep(&id, &self.placement_of(&id)).await };
         parts.for_each_concurrent(16, keep).await;
         // After the others: each of these can take a second.
+        let mut dropped = 0;
         for id in self.compositions.idle_uploads(idle) {
             let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+            let mut unknown = Vec::new();
             for sent in self.compositions.completions_sent(&id) {
                 match self.end_completion(&id, &sent, deadline).await {
                     // The object is there, and its client never asked again.
-                    Ok(true) => self
+                    Ok(Ended::Logged) => self
                         .compositions
                         .retire_multipart(&id, MultipartState::InProgress),
-                    Ok(false) => {}
+                    Ok(Ended::Never) => {}
+                    Ok(Ended::Unknown) => unknown.push(sent.object),
                     Err(e) => {
                         tracing::debug!(error = %e, "an idle upload stays until its completion is decided");
                     }
                 }
             }
+            if self.compositions.drop_upload(&id, &unknown, idle).is_ok() {
+                dropped += 1;
+            }
         }
-        let dropped = self.compositions.retire_idle_uploads(idle).len();
         if dropped > 0 {
             tracing::info!(
                 dropped,
@@ -3685,12 +3718,7 @@ impl InMemoryGateway {
         what: &str,
         deadline: std::time::Instant,
     ) -> Result<Became, GatewayError> {
-        let sender = ChangeSender {
-            log: Arc::clone(log),
-            forwarder: self.forwarder.clone(),
-            compositions: Arc::clone(&self.compositions),
-            chunks: Arc::clone(&self.chunks),
-        };
+        let sender = self.sender(log);
         let (tell, mut told) = tokio::sync::oneshot::channel();
         let sent = tokio::spawn(sender.send(change, deadline, tell));
         match tokio::time::timeout_at(deadline.into(), sent).await {
@@ -3706,6 +3734,33 @@ impl InMemoryGateway {
                 GatewayError::ServiceUnavailable(text)
             }),
         }
+    }
+
+    fn sender(&self, log: &SharedLog) -> ChangeSender {
+        ChangeSender {
+            log: Arc::clone(log),
+            forwarder: self.forwarder.clone(),
+            compositions: Arc::clone(&self.compositions),
+            chunks: Arc::clone(&self.chunks),
+        }
+    }
+
+    /// The entry that removes `row`.
+    fn delete_of(
+        &self,
+        row: &kiseki_composition::Composition,
+    ) -> Result<LoggedChange, GatewayError> {
+        Ok(LoggedChange {
+            shard: self.shard_of(row)?,
+            tenant_id: row.tenant_id,
+            operation: kiseki_log::delta::OperationType::Delete,
+            hashed_key: row.hashed_key,
+            payload: kiseki_composition::encode_composition_delete_payload(row.id),
+            named: None,
+            once: None,
+            deletes: Some(row.id),
+            under: Vec::new(),
+        })
     }
 
     /// Delete an object once [`Self::await_delete_floor`] was met.
@@ -3730,18 +3785,7 @@ impl InMemoryGateway {
         // object, this node's too (I-V2).
         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
         loop {
-            let shard = self.shard_of(&comp)?;
-            let delete = LoggedChange {
-                shard,
-                tenant_id,
-                operation: kiseki_log::delta::OperationType::Delete,
-                hashed_key: comp.hashed_key,
-                payload: kiseki_composition::encode_composition_delete_payload(composition_id),
-                named: None,
-                once: None,
-                deletes: Some(composition_id),
-                under: Vec::new(),
-            };
+            let delete = self.delete_of(&comp)?;
             match self.log_change(&log, delete, "delete", deadline).await? {
                 // By this delete or by another one.
                 Became::Judged(Verdict::Made | Verdict::Refused | Verdict::Outdated) => {
@@ -3791,9 +3835,15 @@ impl InMemoryGateway {
     }
 
     /// The sequence that all sends of the change `id` are sent as.
-    fn seq_of(&self, sends: &Sends, id: uuid::Uuid) -> kiseki_log::intent::PerspectiveSeq {
+    fn seq_of(
+        &self,
+        sends: &Sends,
+        id: uuid::Uuid,
+        shard: kiseki_common::ids::ShardId,
+    ) -> kiseki_log::intent::PerspectiveSeq {
+        let bases = || self.compositions.all_bases();
         let keep = || self.compositions.hydration().keep(id);
-        sends.seq(|| self.next_perspective_seq(), keep)
+        sends.seq(shard, bases, || self.next_perspective_seq(), keep)
     }
 
     /// `seq` did nothing, and never will: the next send of `id` is as another.
@@ -3833,7 +3883,7 @@ impl InMemoryGateway {
         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
         loop {
             let shard = append.delta.shard_id;
-            let seq = self.seq_of(&next.sends, id.0);
+            let seq = self.seq_of(&next.sends, id.0, shard);
             let (fwd, under) = (self.forwarder.as_deref(), next.sends.proofs());
             let placed =
                 log_bridge::append_once_forwarding_to(log.as_ref(), fwd, &append, seq, under).await;
@@ -3845,9 +3895,9 @@ impl InMemoryGateway {
                     if applied.await.is_err() {
                         return (shard, seq, Err(LogError::Unavailable));
                     }
-                    match self.was_judged(id, next.file) {
-                        Ok(true) => return (shard, seq, Ok(at)),
-                        Ok(false) => self.send_anew(&next.sends, seq, id.0),
+                    match self.fate(id, next) {
+                        Ok(Fate::NotMade) => self.send_anew(&next.sends, seq, id.0),
+                        Ok(_) => return (shard, seq, Ok(at)),
                         Err(_) => return (shard, seq, Err(LogError::Unavailable)),
                     }
                     if std::time::Instant::now() >= deadline {
@@ -3862,19 +3912,32 @@ impl InMemoryGateway {
         }
     }
 
-    /// Whether the log has judged `id` as the next version of `file`, or it
-    /// does not matter, because the file has ended.
-    fn was_judged(
+    /// What became of `id`, sent as the `next` version of a file, once this node is past
+    /// where the log decided it.
+    fn fate(
         &self,
         id: kiseki_common::ids::CompositionId,
-        file: kiseki_common::ids::CompositionId,
-    ) -> Result<bool, GatewayError> {
+        next: &NextVersion,
+    ) -> Result<Fate, GatewayError> {
         if self.outcome(id.0).is_some() || self.has_row(id)? {
-            return Ok(true);
+            return Ok(Fate::Judged);
         }
-        let there = (self.compositions).with_storage_locked(|s| s.file_lookup(file));
-        let there = there.map_err(|e| GatewayError::Upstream(format!("composition store: {e}")))?;
-        Ok(there.is_none())
+        let store = self.compositions.as_ref();
+        let (now, from) = store
+            .with_storage_locked(|s| Ok((s.file_lookup(next.file)?, s.get(next.from)?)))
+            .map_err(|e: kiseki_composition::persistent::PersistentStoreError| {
+                GatewayError::Upstream(format!("composition store: {e}"))
+            })?;
+        let Some(now) = now else {
+            return Ok(Fate::Judged);
+        };
+        Ok(match from.and_then(|from| from.node.replaced_by) {
+            Some(by) if by == id => Fate::Made,
+            Some(_) => Fate::NotMade,
+            _ if now.object.id == next.from => Fate::NotMade,
+            _ if next.sends.all_judged_here(&store.all_bases()) => Fate::NotMade,
+            None => Fate::Unknown,
+        })
     }
 
     /// Where to send a write that a shard `refused`, because a split gave its
@@ -3924,6 +3987,18 @@ struct Route {
     namespace: NamespaceId,
     home: kiseki_common::ids::ShardId,
     key: [u8; 32],
+}
+
+/// What became of a version of a file: see [`InMemoryGateway::fate`].
+enum Fate {
+    /// There is an outcome or a row of it, or the file has ended.
+    Judged,
+    /// It was made, though its row is gone.
+    Made,
+    /// It is no version of the file.
+    NotMade,
+    /// A base came here, and what says it is gone (ADR-040 §D12).
+    Unknown,
 }
 
 fn outcome_unknown() -> GatewayError {
@@ -5205,7 +5280,7 @@ impl GatewayOps for InMemoryGateway {
                 None => kiseki_log::delta::OperationType::Delete,
             };
             let payload = kiseki_composition::encode_named_change(&change, &rights);
-            let seq = self.seq_of(sends, change.id);
+            let seq = self.seq_of(sends, change.id, shard);
             let logged = LoggedChange {
                 shard,
                 tenant_id,
@@ -6185,7 +6260,8 @@ impl InMemoryGateway {
                         "gateway write: emit_chunk_and_delta committed",
                     );
                     keep_whole().await?;
-                    if let Some((NextVersion { file, sends, .. }, sent_as)) = sent_as {
+                    if let Some((next, sent_as)) = sent_as {
+                        let NextVersion { file, sends, .. } = next;
                         // Whether the file still had a name is judged by the log.
                         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
                         self.await_applied(shard_id, deadline, "I-V2: flush", || async { Ok(seq) })
@@ -6201,11 +6277,15 @@ impl InMemoryGateway {
                         // Not judged here, though this store is past it: it came
                         // with a base, and that has no row of it. A file that is
                         // still there has gone on from another version.
-                        let judged_here = self.was_judged(comp_id, *file)?;
-                        if outcome == Some(Verdict::Outdated) || !judged_here {
+                        let fate = self.fate(comp_id, next)?;
+                        if outcome == Some(Verdict::Outdated) || matches!(fate, Fate::NotMade) {
                             return Err(GatewayError::FileChanged);
                         }
-                        if !(outcome == Some(Verdict::Made) || self.has_row(comp_id)?) {
+                        if matches!(fate, Fate::Unknown) {
+                            return Err(GatewayError::MayBeStored);
+                        }
+                        let made = matches!(fate, Fate::Made) || outcome == Some(Verdict::Made);
+                        if !(made || self.has_row(comp_id)?) {
                             return Err(composition_missing(*file));
                         }
                     } else if condition != NameCondition::Any {

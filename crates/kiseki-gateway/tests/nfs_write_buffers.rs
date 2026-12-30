@@ -2014,13 +2014,19 @@ impl TwoServers {
     /// The first server gets all of its store from the second one, and never
     /// judges the entries that this leads past.
     fn install_base(&self) {
+        self.install_base_without(&[]);
+    }
+
+    /// The same, from a server that has removed these rows.
+    fn install_base_without(&self, gone: &[kiseki_common::ids::CompositionId]) {
         let [to, from] = self.stores.each_ref().map(|s| s.compositions_handle());
         let base = from.with_storage_locked(|s| s.export_shard_base(SHARD));
-        let base = base.unwrap();
+        let mut base = base.unwrap();
+        base.compositions.retain(|row| !gone.contains(&row.id));
         let at = base.last_applied;
         to.with_storage_locked(|s| s.install_shard_base(base, &[]))
             .unwrap();
-        to.base_installed();
+        to.base_installed(SHARD);
         to.set_applied(SHARD, at);
         to.hydration().notify_applied();
     }
@@ -2081,6 +2087,72 @@ async fn a_refused_write_that_a_base_led_past_is_made_again() {
         two.halted.store(false, SeqCst);
         assert_eq!(write.await.unwrap(), OK, "stable: {stable}");
         assert_eq!(two.content().await, b"A12345678B");
+    }
+}
+
+/// @lemma I-L16 (ADR-040 D12). A flush was made, and others stored the file after it. A node
+/// that hears of neither, and gets a base without the rows that were replaced, does not make
+/// the change again: over theirs, it would undo it. Nor does it have the client do so: if it
+/// was stored for somebody else, a COMMIT says what came of it, under the same verifier.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_that_was_made_and_replaced_is_not_made_again() {
+    const IO: u32 = 5;
+    for (both_are_gone, by) in [true, false]
+        .into_iter()
+        .flat_map(|gone| ["a stable write", "a commit", "a reader"].map(|by| (gone, by)))
+    {
+        let case = format!("both gone: {both_are_gone}, by {by}");
+        let two = TwoServers::new().await;
+        two.chunks.shut.store(true, SeqCst);
+        let (here, fh) = (Arc::clone(&two.here), two.fh);
+        let write = tokio::spawn(async move {
+            let c = Client::V3(&here);
+            if by == "a stable write" {
+                return c.write_as(&fh, 0, b"A", 2).await.0;
+            }
+            let (status, told) = c.write(&fh, 0, b"A").await;
+            assert_eq!(status, OK);
+            if by == "a commit" {
+                return c.commit(&fh).await.0;
+            }
+            assert_eq!(here.read(&fh, 0, 9).await.unwrap().data[0], b'B');
+            let (status, verifier) = c.commit(&fh).await;
+            if status != OK {
+                // Another client can have written some of it, too.
+                assert_eq!(c.commit(&fh).await.0, status);
+                assert_eq!(c.write(&fh, 9, b"9").await.1[4..], told[4..]);
+                return status;
+            }
+            assert_eq!(verifier, told[4..]);
+            status
+        });
+        two.chunks.arrived.acquire().await.unwrap().forget();
+        two.halted.store(true, SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        two.chunks.shut.store(false, SeqCst);
+        two.chunks.open.add_permits(1);
+        // It gets there, and only the other server judges it.
+        while two.content().await != b"A123456789" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!write.is_finished(), "{case}");
+        Client::V3(&two.there).store(&two.fh, 0, b"B").await;
+        let store = two.stores[1].compositions_handle();
+        let over = store.with_storage_locked(|s| s.replaced(None, 9)).unwrap();
+        let heir = |id: &kiseki_common::ids::CompositionId| {
+            let row = store.with_storage_locked(|s| s.get(*id)).unwrap();
+            row.unwrap().node.replaced_by.unwrap()
+        };
+        let made: Vec<_> = (over.iter().map(heir))
+            .filter(|heir| over.contains(heir))
+            .collect();
+        assert_eq!((over.len(), made.len()), (2, 1), "{case}");
+        two.install_base_without(if both_are_gone { &over } else { &made });
+        two.halted.store(false, SeqCst);
+        // With what it was made from, the row says what came of it.
+        let answer = if both_are_gone { IO } else { OK };
+        assert_eq!(write.await.unwrap(), answer, "{case}");
+        assert_eq!(two.content().await, b"B123456789", "{case}");
     }
 }
 

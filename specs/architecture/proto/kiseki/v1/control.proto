@@ -306,6 +306,8 @@ message UnnamedObject {
   uint64 size_bytes = 2;
   // Milliseconds since 1970; 0 if it is not known.
   uint64 written_ms = 3;
+  // Another object got its name, so it leaves by itself (ADR-040 D12). Else it never had one.
+  bool replaced = 4;
 }
 
 message ListUnnamedObjectsRequest {

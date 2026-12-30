@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1604,7 +1604,7 @@
+@@ -1613,7 +1613,7 @@
          };
          // What was sealed cannot be changed. If it was judged by something else than
          // this request, the log must not take it for this one (ADR-059 D7).
 -        if let Some(old) = sent.take_if(|old| old.rights != rights) {
 +        if let Some(old) = sent.take_if(|old| false && old.rights != rights) {
              let deadline = std::time::Instant::now() + gateway_read_retry_budget();
-             if self.end_completion(upload_id, &old, deadline).await? {
-                 return Err(GatewayError::ServiceUnavailable(
+             match self.end_completion(upload_id, &old, deadline).await? {
+                 Ended::Never => {}
