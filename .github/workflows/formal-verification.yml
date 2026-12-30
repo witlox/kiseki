@@ -139,13 +139,27 @@ jobs:
     name: Verified Kernel Functions Are Reachable
     runs-on: ubuntu-latest
     # A hang must fail in minutes, not squat for GitHub's 360-minute default.
-    timeout-minutes: 10
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v6
       - name: Check every verified kernel function has a production caller
         run: |
           python3 verification/kernel-coverage.py --self-test
           python3 verification/kernel-coverage.py
+      # The same question to the linker: which of them are in the programs.
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install protoc, fuse3, libfuse3-dev and libclang-dev
+        uses: ./.github/actions/install-deps
+        with:
+          packages: protobuf-compiler fuse3 libfuse3-dev libclang-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linked-kernels
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check the finished programs contain the proven functions
+        run: make linked-kernels
 
   # Second toolchain-free gate, on the other side of the same boundary:
   # kernel-coverage asks "does anything call the proven rule?", this asks

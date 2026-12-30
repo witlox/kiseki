@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/fuse_safety_kernel.rs
++++ b/crates/kiseki-fuse/src/fuse_safety_kernel.rs
+@@ -101,7 +101,7 @@
+ /// when `current_in_flight >= max_pending_ops`, rejects immediately with `EIO`.
+ #[must_use]
+ pub const fn bridge_slot_claim_admitted(current_in_flight: u64, max_pending_ops: u64) -> bool {
+-    current_in_flight < max_pending_ops
++    current_in_flight <= max_pending_ops
+ }
+ 
+ /// `I-FUSE-7`: Idempotent, underflow-immune `pending_count` decrement on slot release.

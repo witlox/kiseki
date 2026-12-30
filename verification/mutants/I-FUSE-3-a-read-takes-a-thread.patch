@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -282,7 +282,7 @@
+             let reading = begun.map_err(FuseError::Errno)?;
+             fs.read_on(reading).await.map_err(FuseError::Errno)
+         };
+-        ctx.bridge.spawn(&ctx.request, reply, answer);
++        let _ = &ctx; match self.fs.runtime().block_on(answer) { Ok(d) => reply.data(&d), Err(e) => reply.error(e) }
+     }
+ 
+     fn write(

@@ -3,8 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::extent_kernel::{
-    extent_can_merge, extent_end_fits, extent_end_saturating, extent_is_adjacent_before,
-    extent_merged_offset,
+    extent_can_merge, extent_end_fits, extent_is_adjacent_before, extent_merged_offset,
 };
 
 /// A contiguous range of blocks on a device.
@@ -30,7 +29,7 @@ impl Extent {
     /// or wrapping on pathological `(offset, length)` pairs.
     #[must_use]
     pub const fn end(&self) -> u64 {
-        extent_end_saturating(self.offset, self.length)
+        self.offset.saturating_add(self.length)
     }
 
     /// Checked exclusive end offset (`None` if `offset + length > u64::MAX`).

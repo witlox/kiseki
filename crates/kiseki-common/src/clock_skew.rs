@@ -1,13 +1,15 @@
-//! Clock skew detection across cluster peers.
+//! Clock skew detection across cluster peers (I-T6).
 //!
-//! Tracks observed HLC differences between this node and its peers,
-//! classifying the overall skew as Normal, Warning (soft limit), or
-//! Critical (hard limit — refuse writes). Uses a sliding window of
-//! observations to avoid stale data dominating the assessment.
+//! Tracks how far each peer's clock was from this node's when it was last asked, and says how bad
+//! that is: Normal, Warning (soft limit) or Critical (hard limit). A clock that is put right is
+//! fine again with the next answer.
 //!
-//! Spec: I-T6 (per-node clock quality reporting).
+//! It refuses nothing. Who takes a write or a client's token does, if its time is too far ahead of
+//! the taker's clock ([`crate::time::is_too_far_ahead`], ADR-047 O1): 20 s for a write, 5 s for a
+//! token. So no node has to know that its own clock is wrong.
 
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 use crate::time_kernel::{classify_skew_code, skew_abs_ms};
 
@@ -16,46 +18,27 @@ use crate::time_kernel::{classify_skew_code, skew_abs_ms};
 pub enum SkewSeverity {
     /// Skew is within acceptable bounds.
     Normal,
-    /// Skew exceeds the soft limit — operations continue but operators
-    /// should be alerted.
+    /// Skew exceeds the soft limit: operators should be alerted.
     Warning,
-    /// Skew exceeds the hard limit — writes must be refused to preserve
-    /// ordering guarantees.
+    /// Skew exceeds the hard limit: the slower of the two nodes refuses the
+    /// tokens that the faster one gave its clients, and from 20 s on its writes.
     Critical,
-}
-
-/// A single clock-skew observation from a peer heartbeat or RPC.
-#[derive(Clone, Debug)]
-pub struct SkewObservation {
-    /// The remote node whose clock was compared.
-    pub peer_node_id: u64,
-    /// Local HLC physical component at observation time (ms).
-    pub local_hlc_ms: u64,
-    /// Remote HLC physical component received from the peer (ms).
-    pub remote_hlc_ms: u64,
-    /// Wall-clock instant when the observation was recorded (for
-    /// sliding-window eviction).
-    pub observed_at: Instant,
-}
-
-impl SkewObservation {
-    /// Absolute skew between local and remote HLC components.
-    #[must_use]
-    pub fn skew(&self) -> Duration {
-        Duration::from_millis(skew_abs_ms(self.local_hlc_ms, self.remote_hlc_ms))
-    }
 }
 
 /// Detects and classifies clock skew across cluster peers.
 pub struct ClockSkewDetector {
     /// Skew above this triggers a warning.
     soft_limit: Duration,
-    /// Skew above this triggers write refusal.
+    /// Skew above this is critical.
     hard_limit: Duration,
-    /// Sliding window of recent observations.
-    observations: Vec<SkewObservation>,
-    /// Maximum number of observations to retain.
-    max_observations: usize,
+    /// How far each peer was at its last answer, in milliseconds.
+    peers: BTreeMap<u64, u64>,
+    /// How many there are, those that never answered included.
+    asked: usize,
+}
+
+fn whole_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl ClockSkewDetector {
@@ -65,8 +48,8 @@ impl ClockSkewDetector {
         Self {
             soft_limit,
             hard_limit,
-            observations: Vec::new(),
-            max_observations: 100,
+            peers: BTreeMap::new(),
+            asked: 0,
         }
     }
 
@@ -76,102 +59,55 @@ impl ClockSkewDetector {
         Self::new(Duration::from_millis(500), Duration::from_secs(5))
     }
 
-    /// Record a new observation, evicting the oldest if the window is full.
-    pub fn record_observation(&mut self, peer_node_id: u64, local_hlc_ms: u64, remote_hlc_ms: u64) {
-        let obs = SkewObservation {
-            peer_node_id,
-            local_hlc_ms,
-            remote_hlc_ms,
-            observed_at: Instant::now(),
-        };
-
-        let skew = obs.skew();
-        if skew > self.hard_limit {
-            tracing::error!(
-                peer_node_id,
-                skew_ms = u64::try_from(skew.as_millis()).unwrap_or(u64::MAX),
-                "clock skew exceeds hard limit — writes should be refused"
-            );
-        } else if skew > self.soft_limit {
-            tracing::warn!(
-                peer_node_id,
-                skew_ms = u64::try_from(skew.as_millis()).unwrap_or(u64::MAX),
-                "clock skew exceeds soft limit"
-            );
-        }
-
-        if self.observations.len() >= self.max_observations {
-            self.observations.remove(0);
-        }
-        self.observations.push(obs);
+    /// `peer`'s clock said `remote_ms` when this node's said `local_ms`.
+    pub fn record_observation(&mut self, peer: u64, local_ms: u64, remote_ms: u64) {
+        self.peers.insert(peer, skew_abs_ms(local_ms, remote_ms));
     }
 
-    /// The largest observed skew across all observations in the window.
-    ///
-    /// Returns `Duration::ZERO` if there are no observations.
+    /// These are the peers from now on. One that gives no answer keeps its last
+    /// one: silence does not put a clock right.
+    pub fn set_peers(&mut self, peers: &[u64]) {
+        self.peers.retain(|peer, _| peers.contains(peer));
+        self.asked = peers.len();
+    }
+
+    /// The largest skew of all peers, zero without any.
     #[must_use]
     pub fn max_skew(&self) -> Duration {
-        self.observations
-            .iter()
-            .map(SkewObservation::skew)
-            .max()
-            .unwrap_or(Duration::ZERO)
+        Duration::from_millis(self.peers.values().copied().max().unwrap_or(0))
     }
 
-    /// Current severity classification based on `max_skew()`.
+    /// How bad [`Self::max_skew`] is.
     #[must_use]
     pub fn severity(&self) -> SkewSeverity {
-        let skew = self.max_skew();
-        if skew <= Duration::from_millis(u64::MAX)
-            && self.soft_limit <= Duration::from_millis(u64::MAX)
-            && self.hard_limit <= Duration::from_millis(u64::MAX)
-        {
-            match classify_skew_code(
-                u64::try_from(skew.as_millis()).unwrap_or(u64::MAX),
-                u64::try_from(self.soft_limit.as_millis()).unwrap_or(u64::MAX),
-                u64::try_from(self.hard_limit.as_millis()).unwrap_or(u64::MAX),
-            ) {
-                2 => SkewSeverity::Critical,
-                1 => SkewSeverity::Warning,
-                _ => SkewSeverity::Normal,
-            }
-        } else if skew > self.hard_limit {
-            SkewSeverity::Critical
-        } else if skew > self.soft_limit {
-            SkewSeverity::Warning
-        } else {
-            SkewSeverity::Normal
+        self.how_bad(whole_ms(self.max_skew()))
+    }
+
+    fn how_bad(&self, skew_ms: u64) -> SkewSeverity {
+        match classify_skew_code(
+            skew_ms,
+            whole_ms(self.soft_limit),
+            whole_ms(self.hard_limit),
+        ) {
+            2 => SkewSeverity::Critical,
+            1 => SkewSeverity::Warning,
+            _ => SkewSeverity::Normal,
         }
     }
 
-    /// Returns `true` if the current skew is critical and writes should
-    /// be refused.
+    /// Whether the clock that is wrong is this node's own: more than half of
+    /// the peers differ from it, where one that never answered does not. Of two
+    /// nodes both say so, since neither can tell.
     #[must_use]
-    pub fn should_refuse_writes(&self) -> bool {
-        self.severity() == SkewSeverity::Critical
+    pub fn own_clock_is_off(&self) -> bool {
+        let differs = |ms: &&u64| self.how_bad(**ms) != SkewSeverity::Normal;
+        self.peers.values().filter(differs).count() * 2 > self.asked
     }
 
-    /// Per-peer maximum observed skew, most recent observation per peer.
-    ///
-    /// Returns a vec of `(peer_node_id, max_skew)` pairs.
-    #[must_use]
-    pub fn peers_with_skew(&self) -> Vec<(u64, Duration)> {
-        use std::collections::HashMap;
-        let mut per_peer: HashMap<u64, Duration> = HashMap::new();
-        for obs in &self.observations {
-            let skew = obs.skew();
-            per_peer
-                .entry(obs.peer_node_id)
-                .and_modify(|current| {
-                    if skew > *current {
-                        *current = skew;
-                    }
-                })
-                .or_insert(skew);
-        }
-        let mut result: Vec<_> = per_peer.into_iter().collect();
-        result.sort_by_key(|(id, _)| *id);
-        result
+    /// Each peer's skew at its last answer, in order of the peers.
+    pub fn peers_with_skew(&self) -> impl Iterator<Item = (u64, Duration)> + '_ {
+        let of = |(peer, ms): (&u64, &u64)| (*peer, Duration::from_millis(*ms));
+        self.peers.iter().map(of)
     }
 }
 
@@ -179,92 +115,72 @@ impl ClockSkewDetector {
 mod tests {
     use super::*;
 
-    #[test]
-    fn no_observations_is_normal() {
-        let detector = ClockSkewDetector::with_defaults();
-        assert_eq!(detector.severity(), SkewSeverity::Normal);
-        assert_eq!(detector.max_skew(), Duration::ZERO);
-        assert!(!detector.should_refuse_writes());
+    fn with(skews: &[u64]) -> ClockSkewDetector {
+        let mut detector = ClockSkewDetector::with_defaults();
+        let peers: Vec<u64> = (2..).take(skews.len()).collect();
+        detector.set_peers(&peers);
+        for (peer, skew) in peers.into_iter().zip(skews) {
+            detector.record_observation(peer, 10_000, 10_000 + skew);
+        }
+        detector
     }
 
     #[test]
-    fn skew_within_soft_limit_is_normal() {
-        let mut detector = ClockSkewDetector::with_defaults();
-        // 200 ms skew, well under 500 ms soft limit
-        detector.record_observation(2, 1000, 1200);
-        assert_eq!(detector.severity(), SkewSeverity::Normal);
-        assert!(!detector.should_refuse_writes());
+    fn the_worst_peer_says_how_bad_it_is() {
+        for (skews, want) in [
+            (&[][..], SkewSeverity::Normal),
+            (&[200], SkewSeverity::Normal),
+            (&[500, 0], SkewSeverity::Normal),
+            (&[501, 0], SkewSeverity::Warning),
+            (&[0, 5000], SkewSeverity::Warning),
+            (&[0, 5001, 0], SkewSeverity::Critical),
+        ] {
+            assert_eq!(with(skews).severity(), want, "{skews:?}");
+        }
     }
 
     #[test]
-    fn skew_above_soft_limit_is_warning() {
+    fn a_clock_that_is_behind_counts_as_one_that_is_ahead() {
         let mut detector = ClockSkewDetector::with_defaults();
-        // 600 ms skew, above 500 ms soft limit but under 5 s hard limit
-        detector.record_observation(2, 1000, 1600);
-        assert_eq!(detector.severity(), SkewSeverity::Warning);
-        assert!(!detector.should_refuse_writes());
-    }
-
-    #[test]
-    fn skew_above_hard_limit_is_critical() {
-        let mut detector = ClockSkewDetector::with_defaults();
-        // 6000 ms skew, above 5 s hard limit
-        detector.record_observation(2, 1000, 7000);
+        detector.record_observation(2, 10_000, 4_000);
+        assert_eq!(detector.max_skew(), Duration::from_secs(6));
         assert_eq!(detector.severity(), SkewSeverity::Critical);
-        assert!(detector.should_refuse_writes());
     }
 
     #[test]
-    fn peers_with_skew_reports_per_peer_max() {
-        let mut detector = ClockSkewDetector::with_defaults();
-        detector.record_observation(2, 1000, 1100); // 100 ms
-        detector.record_observation(2, 1000, 1300); // 300 ms — larger
-        detector.record_observation(3, 1000, 1050); // 50 ms
-        let peers = detector.peers_with_skew();
-        assert_eq!(peers.len(), 2);
-        // Sorted by node_id
-        assert_eq!(peers[0], (2, Duration::from_millis(300)));
-        assert_eq!(peers[1], (3, Duration::from_millis(50)));
+    fn a_clock_that_was_put_right_is_fine_with_the_next_answer() {
+        let mut detector = with(&[6000, 20]);
+        detector.record_observation(2, 10_000, 10_010);
+        assert_eq!(detector.severity(), SkewSeverity::Normal);
+        let peers: Vec<_> = detector.peers_with_skew().collect();
+        let ms = Duration::from_millis;
+        assert_eq!(peers, vec![(2, ms(10)), (3, ms(20))]);
     }
 
     #[test]
-    fn skew_at_exact_soft_limit_is_normal() {
-        // Severity uses `>` not `>=` for the soft limit check,
-        // so exactly at the soft limit is Normal, not Warning.
-        let mut detector = ClockSkewDetector::with_defaults(); // soft_limit=500ms
-                                                               // Exactly 500 ms skew — at the boundary, not above.
-        detector.record_observation(2, 1000, 1500);
-        assert_eq!(
-            detector.severity(),
-            SkewSeverity::Normal,
-            "exactly at soft_limit should be Normal (not Warning)"
-        );
+    fn a_peer_that_left_does_not_count() {
+        let mut detector = with(&[6000, 20]);
+        detector.set_peers(&[2, 3]);
+        assert_eq!(detector.max_skew(), Duration::from_secs(6));
+        detector.set_peers(&[3]);
+        assert_eq!(detector.max_skew(), Duration::from_millis(20));
+    }
+
+    /// With one node down and another off, the healthy one hears of one clock
+    /// only, which differs.
+    #[test]
+    fn one_answer_of_two_is_not_most() {
+        let mut detector = with(&[6000]);
+        detector.set_peers(&[2, 3]);
+        assert!(!detector.own_clock_is_off());
     }
 
     #[test]
-    fn skew_one_ms_above_soft_limit_is_warning() {
-        let mut detector = ClockSkewDetector::with_defaults(); // soft_limit=500ms
-                                                               // 501 ms skew — just above soft limit.
-        detector.record_observation(2, 1000, 1501);
-        assert_eq!(detector.severity(), SkewSeverity::Warning);
-    }
-
-    #[test]
-    fn sliding_window_evicts_oldest() {
-        let mut detector =
-            ClockSkewDetector::new(Duration::from_millis(500), Duration::from_secs(5));
-        detector.max_observations = 3;
-
-        // Fill to capacity with small skew
-        detector.record_observation(1, 1000, 1010);
-        detector.record_observation(2, 1000, 1020);
-        detector.record_observation(3, 1000, 1030);
-        assert_eq!(detector.max_skew(), Duration::from_millis(30));
-
-        // Adding a 4th evicts the first (10 ms). New max stays 30 ms.
-        detector.record_observation(4, 1000, 1005);
-        assert_eq!(detector.observations.len(), 3);
-        // Remaining: obs for peers 2 (20ms), 3 (30ms), 4 (5ms)
-        assert_eq!(detector.max_skew(), Duration::from_millis(30));
+    fn who_differs_from_most_is_the_one_that_is_off() {
+        assert!(!with(&[]).own_clock_is_off());
+        assert!(!with(&[6000, 0]).own_clock_is_off(), "the other one is");
+        assert!(with(&[6000, 6010]).own_clock_is_off());
+        assert!(!with(&[600, 600, 0, 0]).own_clock_is_off());
+        assert!(with(&[600]).own_clock_is_off(), "of two, nobody can tell");
     }
 }

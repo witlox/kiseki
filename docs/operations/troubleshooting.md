@@ -256,9 +256,9 @@ or commit behaviour.
 - **Network partition**: Raft peers cannot communicate. Check
   connectivity on port 9300 between all nodes.
 - **Clock skew**: Large clock differences can affect election timing.
-  Verify NTP synchronization yourself — I-T6 specifies that nodes with
-  `Unsync` clock quality are flagged, but clock quality is never
-  measured
+  The nodes compare their clocks every 10 s: see `kiseki_clock_skew_seconds`
+  and `kiseki_clock_unsync` in [Monitoring](../admin/monitoring.md). The clock
+  quality that a node reports with its timestamps is still a constant
   ([`2026-12-13-i-t6-clock-quality-is-asserted-never-measured.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-i-t6-clock-quality-is-asserted-never-measured.md)).
 - **Disk latency**: HDD system disks cause 5-10ms fsync latency per
   Raft commit. Use NVMe or SSD for the system partition.

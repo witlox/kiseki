@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/clock_watch.rs
++++ b/crates/kiseki-server/src/clock_watch.rs
+@@ -59,7 +59,7 @@
+ /// Answers for this node's clock, and lets `others` answer everything else.
+ pub fn answering(others: ShardDispatch) -> ShardDispatch {
+     Arc::new(move |tag: &str, payload: &[u8]| {
+-        if tag != CLOCK_TAG {
++        if tag != CLOCK_TAG || !payload.is_empty() || tag.len() == CLOCK_TAG.len() {
+             return others(tag, payload);
+         }
+         let said = postcard::to_stdvec(&clock_ms());

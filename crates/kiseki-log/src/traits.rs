@@ -656,8 +656,8 @@ pub trait LogOps: Send + Sync {
         None
     }
 
-    /// Whether a change of the shard's voters is half made, as this node knows. Until it is
-    /// finished the shard needs a majority of its old voters and of its new ones.
+    /// Whether a change of the shard's voters is half made, as this node knows, or this node lost its
+    /// disk and knows only the voters from before. Until that is over the shard can need every one.
     fn voters_change(&self, _shard_id: ShardId) -> bool {
         false
     }

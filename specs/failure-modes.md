@@ -612,7 +612,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 |---|---|
 | **Description** | Clock skew between client and server exceeds the 5-second tolerance assumed by A-NG18 / I-T1-T2. Lease TTL arithmetic, idempotency dedup window, and topology-version comparison can all misbehave. |
 | **Blast radius** | Single client (clock-skewed). Other clients with synced clocks are unaffected. |
-| **Detection** | `kiseki_clock_skew_seconds` exceeds alarm threshold; raised on first misbehavior or proactively on time-quality probe. |
+| **Detection** | Between nodes: every 10 s each node asks the others for their time and shows the difference in `kiseki_clock_skew_seconds`; `kiseki_clock_unsync` is 1 on a node that differs from most others by more than 0.5 s (`I-T6`). A client's clock is not compared. |
 | **Degradation** | A skewed-fast client may believe its lease has more time than the server thinks; renewals arrive after server-side expiry → spurious `LeaseFenced` rejections on writes. A skewed-slow client may renew too late → lease expires server-side, fencing token bumped, old lease rejected. The fencing-token mechanism (I-NG12) preserves correctness; only the affected client experiences elevated retry rates. |
 | **Recovery** | NTP / chrony fix on the client; cluster admin alerted via clock-skew alarm. |
 | **Severity** | **P3** (single-client; correctness preserved by fencing) |

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/bridge.rs
++++ b/crates/kiseki-fuse/src/bridge.rs
+@@ -215,7 +215,7 @@
+         let mut current = self.inner.pending_count.load(Ordering::Acquire);
+         loop {
+             if !crate::fuse_safety_kernel::bridge_slot_claim_admitted(current, cap) {
+-                return Err(FuseError::Io);
++                return Err(FuseError::TryAgain);
+             }
+             match self.inner.pending_count.compare_exchange_weak(
+                 current,

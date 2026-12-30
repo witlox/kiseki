@@ -98,7 +98,7 @@ pub const fn zero_on_cancel_should_zeroize(disarmed_into_inner: bool) -> bool {
 /// `I-FUSE-7`: Atomic `max_pending_ops` admission gate.
 ///
 /// Admits a new bridged FUSE request iff `current_in_flight < max_pending_ops`;
-/// when `current_in_flight >= max_pending_ops`, rejects immediately with `EAGAIN`.
+/// when `current_in_flight >= max_pending_ops`, rejects immediately with `EIO`.
 #[must_use]
 pub const fn bridge_slot_claim_admitted(current_in_flight: u64, max_pending_ops: u64) -> bool {
     current_in_flight < max_pending_ops

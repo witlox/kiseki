@@ -213,6 +213,8 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         //   POST /admin/test/fabric/deny-incoming/{0|1}  — refuse all incoming PutFragment
         //   POST /admin/test/intent/deny-incoming/{0|1}  — refuse all incoming intent_put
         //   POST /admin/test/hydrator/pause/{0|1}        — hold this node's hydrators
+        //   POST /admin/test/clock-ahead/{ms}            — what this node tells others
+        //                                                  its clock says (I-T6)
         //   POST /admin/test/incorporate/pause/{0|1}     — hold this node's committer
         //   POST /admin/test/shard/{id}/transfer-leader/{node} — move a shard's
         //                                                  Raft leadership (run on its leader)
@@ -235,6 +237,7 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
             "/admin/test/intent/deny-incoming/{enabled}",
             post(admin_test_intent_deny),
         )
+        .route("/admin/test/clock-ahead/{ms}", post(admin_test_clock_ahead))
         .route(
             "/admin/test/hydrator/pause/{enabled}",
             post(admin_test_hydrator_pause),
@@ -1103,6 +1106,19 @@ async fn admin_test_intent_deny(
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({ "intent_deny_incoming": deny })),
+    )
+}
+
+async fn admin_test_clock_ahead(
+    axum::extract::Path(ms): axum::extract::Path<u64>,
+) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
+    crate::clock_watch::set_ahead(ms);
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(serde_json::json!({ "clock_ahead_ms": ms })),
     )
 }
 

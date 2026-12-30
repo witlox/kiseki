@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/bridge.rs
++++ b/crates/kiseki-fuse/src/bridge.rs
+@@ -364,7 +364,7 @@
+             let raw_res = tokio::select! {
+                 biased;
+                 done = tokio::time::timeout(timeout, fut) => Some(done),
+-                () = killed(caller, &signalled) => None,
++                () = killed(0, &signalled) => None,
+                 _ = ending.wait_for(|over| *over) => None,
+             };
+             let ended = raw_res.map(|in_time| in_time.map_err(|_| Late));

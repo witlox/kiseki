@@ -2658,6 +2658,7 @@ fn normalize_op(tag: &str) -> &'static str {
         "intent_fence" => crate::transport_metrics::op::INTENT_FENCE,
         "intent_give_up" => crate::transport_metrics::op::INTENT_GIVE_UP,
         "intent_restored" => crate::transport_metrics::op::INTENT_RESTORED,
+        "clock_ms" => crate::transport_metrics::op::CLOCK_MS,
         _ => crate::transport_metrics::op::UNKNOWN,
     }
 }

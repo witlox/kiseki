@@ -3481,7 +3481,10 @@ fn drain_capacity_refusal(
 ) -> Option<(axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     let candidates = nodes
         .iter()
-        .filter(|n| **n != target && !draining.contains(&kiseki_common::ids::NodeId(**n)))
+        .filter(|n| {
+            let draining = draining.contains(&kiseki_common::ids::NodeId(**n));
+            **n != target && crate::leaders::takes_a_slot(draining)
+        })
         .count();
     let rf = crate::drain_driver::DRAIN_RF.max(usize::from(
         kiseki_chunk_cluster::defaults_for(nodes.len()).copies,

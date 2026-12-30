@@ -431,6 +431,14 @@ impl OpenRaftLogStore {
         me.is_some_and(|me| me.disk == disk)
     }
 
+    /// [`kiseki_raft::voters_change`], for this node with this `disk`.
+    pub(crate) fn voters_change(&self, disk: Option<DiskId>) -> bool {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let members = metrics.membership_config.membership();
+        kiseki_raft::voters_change(members, self.local_node_id, disk)
+    }
+
     /// Initialize the membership as it is given, asking nobody: for tests that
     /// make a group by hand. A shard begins with [`Self::begin`]. Call
     /// this ONLY on the seed node, ONLY once, and ONLY after every

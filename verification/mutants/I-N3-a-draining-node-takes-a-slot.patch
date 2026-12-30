@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/leaders.rs
++++ b/crates/kiseki-server/src/leaders.rs
+@@ -41,7 +41,7 @@
+ /// `I-N3`, `I-N4`: whether a node may take the slot, of a voter or of a chunk, that another
+ /// one gives up.
+ pub(crate) fn takes_a_slot(draining: bool) -> bool {
+-    state_of(draining).is_voter_replacement_eligible()
++    state_of(draining).is_voter_replacement_eligible() || draining
+ }
+ 
+ /// Who leads what, as far as this node knows.

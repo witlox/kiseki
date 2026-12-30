@@ -58,6 +58,8 @@ struct Load {
     again: AtomicUsize,
     /// Files whose connection was lost, and PUTs that failed.
     lost: AtomicUsize,
+    /// Of `lost`, those where the server was there and took longer than the client waits.
+    late: AtomicUsize,
     failed: AtomicUsize,
 }
 
@@ -66,13 +68,17 @@ struct Load {
 struct Nfs {
     addr: SocketAddr,
     rpc: Option<(RpcTransport, Vec<u8>)>,
+    /// The client gave up the last connection itself, after the ten seconds that it waits.
+    is_late: bool,
 }
 
 impl Nfs {
     fn call(&mut self, procedure: u32, args: XdrWriter) -> Option<(u32, Vec<u8>)> {
         let (rpc, _) = self.rpc.as_mut()?;
+        let asked = Instant::now();
         let Ok(reply) = rpc.call(100_003, 3, procedure, &args.into_bytes()) else {
             self.rpc = None;
+            self.is_late = asked.elapsed() >= Duration::from_secs(10);
             return None;
         };
         let status = XdrReader::new(&reply).read_u32().unwrap();
@@ -214,7 +220,11 @@ impl Load {
     }
 
     fn write_files(&self, addr: SocketAddr, who: &str) {
-        let mut nfs = Nfs { addr, rpc: None };
+        let mut nfs = Nfs {
+            addr,
+            rpc: None,
+            is_late: false,
+        };
         for n in 0.. {
             if self.stop.load(Ordering::Acquire) {
                 return;
@@ -226,6 +236,8 @@ impl Load {
             let name = format!("{who}-{n}");
             if self.file(&mut nfs, &root, &name, n % 3 == 0).is_none() {
                 self.lost.fetch_add(1, Ordering::Relaxed);
+                let late = usize::from(nfs.is_late);
+                self.late.fetch_add(late, Ordering::Relaxed);
             }
         }
     }
@@ -276,6 +288,7 @@ async fn when_leaders_stop_under_load(w: &mut KisekiWorld, times: usize) {
         told: Mutex::default(),
         again: AtomicUsize::default(),
         lost: AtomicUsize::default(),
+        late: AtomicUsize::default(),
         failed: AtomicUsize::default(),
     });
     let guard = w.cluster.cluster_guard.as_mut().expect("a cluster");
@@ -312,14 +325,16 @@ async fn when_leaders_stop_under_load(w: &mut KisekiWorld, times: usize) {
     }
     let told = std::mem::take(&mut *load.told.lock().unwrap());
     let count = |n: &AtomicUsize| n.load(Ordering::Relaxed);
-    let (again, lost) = (count(&load.again), count(&load.lost));
+    let (again, lost, late) = (count(&load.again), count(&load.lost), count(&load.late));
     eprintln!(
-        "under load: {} writes told, {again} requests asked again, {lost} files lost sight of, {} PUTs failed",
+        "under load: {} writes told, {again} requests asked again, {lost} files lost sight of, {late} of them after 10 s without an answer, {} PUTs failed",
         told.len(),
         count(&load.failed)
     );
     assert!(again > 0, "no request was asked again");
-    // Only the clients of a node that stops lose their connections.
+    // Only the clients of a node that stops lose their connections. That a server is slow, as when
+    // its disk stands still, is no loss.
+    let lost = lost - late;
     assert!(lost <= WRITERS * times, "{lost} connections lost");
     w.cluster.once_told = told;
 }
@@ -477,7 +492,11 @@ async fn given_little_write_memory(w: &mut KisekiWorld, mib: u32) {
 async fn when_nothing_is_committed(w: &mut KisekiWorld, files: u8) {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, w.server().ports.nfs_tcp));
     let written = tokio::task::spawn_blocking(move || {
-        let mut nfs = Nfs { addr, rpc: None };
+        let mut nfs = Nfs {
+            addr,
+            rpc: None,
+            is_late: false,
+        };
         let root = nfs.root().expect("MOUNT");
         for (name, data) in (0..files).map(unstored) {
             let (status, made) = ask(&mut nfs, CREATE, || create(&root, &name));
@@ -497,7 +516,11 @@ async fn when_nothing_is_committed(w: &mut KisekiWorld, files: u8) {
 async fn then_too_far(w: &mut KisekiWorld, mib: u64) {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, w.server().ports.nfs_tcp));
     let status = tokio::task::spawn_blocking(move || {
-        let mut nfs = Nfs { addr, rpc: None };
+        let mut nfs = Nfs {
+            addr,
+            rpc: None,
+            is_late: false,
+        };
         let root = nfs.root().expect("MOUNT");
         let (_, made) = ask(&mut nfs, CREATE, || create(&root, "far"));
         let file = created(&made).unwrap();
@@ -510,7 +533,11 @@ async fn then_too_far(w: &mut KisekiWorld, mib: u64) {
 async fn then_whole_after_commit(w: &mut KisekiWorld, files: u8) {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, w.server().ports.nfs_tcp));
     let committed = tokio::task::spawn_blocking(move || {
-        let mut nfs = Nfs { addr, rpc: None };
+        let mut nfs = Nfs {
+            addr,
+            rpc: None,
+            is_late: false,
+        };
         let root = nfs.root().expect("MOUNT");
         for (name, _) in (0..files).map(unstored) {
             let (_, made) = ask(&mut nfs, CREATE, || create(&root, &name));

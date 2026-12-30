@@ -24,6 +24,7 @@ use kiseki_gateway::ops::GatewayOps as _;
 use kiseki_gateway::tenant_key_cache::TenantKeyCache;
 use kiseki_log::raft_shard_store::LeaseHooks;
 use kiseki_log::shard::ShardConfig;
+use kiseki_log::traits::LogOps as _;
 use kiseki_log::RaftShardStore;
 
 /// What a split makes.
@@ -80,6 +81,9 @@ impl There {
         let peers = BTreeMap::from([(1, addr.clone())]);
         // Of one voter nobody can ask for more.
         std::env::set_var("KISEKI_MIN_ACKS", "1");
+        // As long as a server may be told to wait for a shard's answer: that takes several writes
+        // to the disk, and a slow one takes longer for them than the second that is the default.
+        std::env::set_var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS", "2500");
         let log = RaftShardStore::new(1, peers, Some(dir.path().to_path_buf()));
         let log = Arc::new(log);
         // It has a runtime of its own, which must not end inside of another one.
@@ -126,7 +130,7 @@ impl There {
         };
         there.create(BOOT);
         there.open(&ranges).await;
-        there.leads(BOOT).await;
+        there.answers(BOOT).await;
         there.hydrators.register(BOOT);
         there
     }
@@ -144,7 +148,7 @@ impl There {
         }
         for range in ranges {
             let shard = range.shard_id;
-            self.leads(shard).await;
+            self.answers(shard).await;
             let (start, end) = (range.range_start, range.range_end);
             self.log.tell_range(shard, start, end).await.unwrap();
             self.hydrators.register(shard);
@@ -153,6 +157,21 @@ impl There {
 
     pub async fn leads(&self, shard: ShardId) {
         eventually("a leader", || self.log.is_shard_leader(shard)).await;
+    }
+
+    /// The shard is there and answers. A new leader first gathers what was acknowledged, with
+    /// several writes to its disk. A request waits a second for that and no longer, and a slow
+    /// disk may need more.
+    async fn answers(&self, shard: ShardId) {
+        self.leads(shard).await;
+        let answers = async {
+            while let Err(why) = self.log.rights_barrier(shard, &[]).await {
+                eprintln!("{shard:?} does not answer yet: {why}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(30), answers).await;
+        answered.expect("a leader that answers");
     }
 
     pub async fn put(&self, name: &str, data: &[u8]) -> kiseki_common::ids::CompositionId {

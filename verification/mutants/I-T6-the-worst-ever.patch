@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/clock_skew.rs
++++ b/crates/kiseki-common/src/clock_skew.rs
+@@ -61,7 +61,7 @@
+ 
+     /// `peer`'s clock said `remote_ms` when this node's said `local_ms`.
+     pub fn record_observation(&mut self, peer: u64, local_ms: u64, remote_ms: u64) {
+-        self.peers.insert(peer, skew_abs_ms(local_ms, remote_ms));
++        let new = skew_abs_ms(local_ms, remote_ms); self.peers.entry(peer).and_modify(|ms| *ms = new.max(*ms)).or_insert(new);
+     }
+ 
+     /// These are the peers from now on. One that gives no answer keeps its last

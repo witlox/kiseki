@@ -103,6 +103,8 @@ pub mod op {
     /// what it lost is in the log. MUST equal
     /// `kiseki_log::intent_sync::INTENT_RESTORED_TAG`.
     pub const INTENT_RESTORED: &str = "intent_restored";
+    /// A node asks another for its clock (I-T6).
+    pub const CLOCK_MS: &str = "clock_ms";
     /// Unknown / unrecognized tag.
     pub const UNKNOWN: &str = "unknown";
 }

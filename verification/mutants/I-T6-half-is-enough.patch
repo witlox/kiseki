@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/clock_skew.rs
++++ b/crates/kiseki-common/src/clock_skew.rs
+@@ -101,7 +101,7 @@
+     #[must_use]
+     pub fn own_clock_is_off(&self) -> bool {
+         let differs = |ms: &&u64| self.how_bad(**ms) != SkewSeverity::Normal;
+-        self.peers.values().filter(differs).count() * 2 > self.asked
++        self.peers.values().filter(differs).count() * 2 >= self.asked
+     }
+ 
+     /// Each peer's skew at its last answer, in order of the peers.

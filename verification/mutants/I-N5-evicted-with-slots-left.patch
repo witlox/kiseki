@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -522,7 +522,7 @@
+     !views.is_empty()
+         && can_evict_draining_node(
+             NodeState::Draining.as_u8(),
+-            count(views.iter().filter(without).count()),
++            count(views.len().max(views.iter().filter(without).count())),
+             count(views.len()),
+             count(views.iter().filter(led).count()),
+         )

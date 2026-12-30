@@ -18,7 +18,7 @@ use std::sync::Arc;
 use openraft::error::Fatal;
 use openraft::rt::WatchReceiver;
 use openraft::storage::{RaftLogStorage, RaftStateMachine};
-use openraft::{Config, Raft, RaftNetworkFactory, RaftTypeConfig};
+use openraft::{Config, Membership, Raft, RaftNetworkFactory, RaftTypeConfig};
 
 use crate::disk_id::DiskId;
 use crate::node::KisekiNode;
@@ -68,6 +68,19 @@ where
     votes && disk.is_none_or(|disk| me.is_some_and(|me| me.disk == Some(*disk)))
 }
 
+/// Whether the voters that `node` has in its log cannot be relied on yet: a change of them is half
+/// made, or it lost its `disk` and has got no further than what was before that. Until this is over
+/// the group may need every other voter.
+#[must_use]
+pub fn voters_change(
+    members: &Membership<u64, KisekiNode>,
+    node: u64,
+    disk: Option<DiskId>,
+) -> bool {
+    let me = members.get_node(&node);
+    members.get_joint_config().len() > 1 || me.is_some_and(|me| me.disk != disk)
+}
+
 /// Once is enough. What names this disk follows a committed change, and is
 /// never taken back to what was before that.
 async fn stand_when_named<C, SM>(raft: Raft<C, SM>, node: u64, disk: DiskId)
@@ -89,5 +102,33 @@ where
         if metrics.changed().await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// While a node with a new disk gets the log from its start, it has the voters from before, among
+    /// them itself. Who believed that stopped another node too early, and the group stood still.
+    #[test]
+    fn voters_from_before_a_disk_was_lost_are_no_answer() {
+        let [old, new] = [(); 2].map(|()| {
+            let dir = tempfile::tempdir().unwrap();
+            Some(DiskId::of(dir.path()).unwrap())
+        });
+        let members = |voters: &[&[u64]], of_two: Option<DiskId>| {
+            let node = |disk| KisekiNode::new("somewhere").on_disk(disk);
+            let nodes = [(1, node(old)), (2, node(of_two)), (3, node(old))];
+            let voters = voters.iter().map(|ids| ids.iter().copied().collect());
+            Membership::new(voters.collect(), std::collections::BTreeMap::from(nodes)).unwrap()
+        };
+        let before = members(&[&[1, 2, 3]], old);
+        assert!(!voters_change(&before, 2, old));
+        assert!(voters_change(&before, 2, new), "it lost that disk");
+        assert!(!voters_change(&members(&[&[1, 3]], new), 2, new), "not yet");
+        assert!(voters_change(&members(&[&[1, 3], &[1, 2, 3]], new), 2, new));
+        assert!(!voters_change(&members(&[&[1, 2, 3]], new), 2, new));
+        assert!(!voters_change(&members(&[&[1, 2, 3]], None), 2, None));
     }
 }

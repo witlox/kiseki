@@ -90,7 +90,7 @@ pub use ids::{
 pub use tenancy::{ComplianceTag, DedupPolicy, KeyEpoch, Quota, TenantScope};
 pub use time::{ClockQuality, DeltaTimestamp, HlcExhausted, HybridLogicalClock, WallTime};
 
-pub use clock_skew::{ClockSkewDetector, SkewObservation, SkewSeverity};
+pub use clock_skew::{ClockSkewDetector, SkewSeverity};
 
 pub use advisory::{
     AccessPattern, AffinityPreference, ClientId, DedupIntent, OperationAdvisory, PhaseId,

@@ -283,6 +283,18 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then S3 GET from node-2 returns the same 1MB
     And the GET on node-2 was served from its local store, not via fabric
 
+  # I-T6, F-NG9. Mutant: I-T6-the-clocks-are-not-compared.
+  @integration @multi-node
+  Scenario: Every node notices a clock that is off, and the one it belongs to knows it (I-T6)
+    Given a 3-node kiseki cluster
+    Then within 30 seconds every node shows the clocks of the others within 0.5 seconds
+    When node-2's clock runs 20 seconds ahead
+    Then within 30 seconds node-1 and node-3 show node-2's clock 20 seconds off
+    And only node-2 says that its own clock is off
+    When node-2's clock is right again
+    Then within 30 seconds every node shows the clocks of the others within 0.5 seconds
+    And no node says that its own clock is off
+
   # ADR-040 Phase 18 closure. The 3rd GCP perf run (2026-05-04) hit
   # this gap directly: `PUT /<fresh-bucket>` registered the
   # namespace ONLY on the contacted node, follower hydrators saw

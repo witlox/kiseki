@@ -40,7 +40,7 @@ pub(crate) struct Session {
     /// Kept alive for the session's lifetime; libfuse stores
     /// `&MountState as *mut c_void` and dereferences it from
     /// trampolines.
-    _state: Box<MountState>,
+    state: Box<MountState>,
     mountpoint: CString,
     args: SessionArgs,
     /// Set when the session has unmounted, so Drop is idempotent.
@@ -167,7 +167,7 @@ impl Session {
 
         Ok(Self {
             ptr: SessionPtr(session),
-            _state: state,
+            state,
             mountpoint: mountpoint_c,
             args: args_owned,
             unmounted: AtomicBool::new(false),
@@ -237,6 +237,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // The loop has ended, so no request comes any more. Those that the
+        // bridge still has point into the session.
+        self.state.bridge.finish();
         // Ensure unmount happens at most once; destroy releases the
         // session itself.
         self.unmount();

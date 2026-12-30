@@ -1506,6 +1506,18 @@ pub async fn run_main(
             }
         }
 
+        // I-T6: the nodes compare their clocks.
+        let (control, this) = (Arc::clone(&ctrl_store), cfg.node_id);
+        let others = move || {
+            let mut all = control.voters();
+            all.retain(|(id, _)| *id != this);
+            all
+        };
+        let watch = crate::clock_watch::ClockWatch {
+            others: Box::new(others),
+        };
+        tokio::spawn(watch.run());
+
         cluster_control_store = Some(ctrl_store);
         raft_shard_store_for_admin = Some(Arc::clone(&store_arc));
         // Hand the shard map to the gateway-construction block below.

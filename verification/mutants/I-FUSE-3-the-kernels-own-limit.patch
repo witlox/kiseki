@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -206,7 +206,7 @@
+     /// pin in `tests/fuse_linux.rs`.
+     fn init(&self, conn: &mut ConnectionInfo) {
+         conn.max_readahead = MAX_READAHEAD_BYTES;
+-        conn.max_background = MAX_BACKGROUND;
++        let _ = MAX_BACKGROUND;
+         conn.congestion_threshold = MAX_BACKGROUND / 4 * 3;
+         // Only opt-in to capabilities the kernel offers.
+         conn.want |= conn.capable & caps::EXPORT_SUPPORT;
