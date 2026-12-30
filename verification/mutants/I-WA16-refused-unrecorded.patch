@@ -1,10 +1,11 @@
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -607,7 +607,6 @@
-             Ok(()) => (hint_ack::Outcome::Accepted, None),
-             // A record for each, so not more than the tenant gets of those.
-             Err(why @ AdvisoryError::HintTooLarge) if self.tenants.may_record(caller.tenant) => {
--                self.over_budget(caller.tenant, "hint", &why).await?;
-                 (
-                     hint_ack::Outcome::Rejected,
-                     Some(domain_error_to_proto(&why)),
+@@ -764,7 +764,7 @@
+         why: &AdvisoryError,
+     ) -> Result<(), Status> {
+         if matches!(why, AdvisoryError::HintTooLarge) {
+-            return self.over_budget(who, "hint", why).await;
++            return Ok(());
+         }
+         let kind = if matches!(why, AdvisoryError::ScopeNotFound) {
+             "scope-violation: hint-rejected: workflow="

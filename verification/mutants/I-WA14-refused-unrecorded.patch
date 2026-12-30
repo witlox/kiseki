@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -705,7 +705,7 @@
+                         (hint_ack::Outcome::Throttled, None, Hinted::Throttled)
+                     }
+                     Some(Err(why)) => {
+-                        self.record_refused(who, bound, &why).await?;
++                        let _ = bound;
+                         let error = Some(domain_error_to_proto(&why));
+                         (hint_ack::Outcome::Rejected, error, Hinted::Invalid)
+                     }

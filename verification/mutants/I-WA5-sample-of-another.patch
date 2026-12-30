@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -556,7 +556,7 @@
-                 let _ = tokio::time::timeout(TAKEN, events.send(Err(end))).await;
+@@ -739,7 +739,7 @@
+                 }
                  return;
              }
 -            let level = samples.borrow_and_update().get(&tenant).copied();

@@ -144,6 +144,7 @@ async fn given_hint_budget(w: &mut KisekiWorld, step: &Step) {
         hints_per_sec,
         max_concurrent_workflows: max_concurrent,
         max_phases_per_workflow: max_phases,
+        ..Default::default()
     });
 }
 
@@ -210,6 +211,7 @@ async fn given_advisory_unresponsive(w: &mut KisekiWorld) {
             hints_per_sec: 0,
             max_concurrent_workflows: 0,
             max_phases_per_workflow: 0,
+            ..Default::default()
         });
 }
 
@@ -552,28 +554,6 @@ async fn when_client_performs_workflow_steps(w: &mut KisekiWorld, step: &Step) {
         w.last_workflow_ref = Some(wf_ref);
     }
     // Each action is modelled as executed; audit events are the assertion target.
-}
-
-/// I-WA16's hint cap. Bound to no scenario today, and must not quietly
-/// become bindable: the previous body decided the outcome *in the test*
-/// (`if tuples > 4096 { last_error = "hint_too_large" }`), so any scenario
-/// written against it would have asserted the step's own arithmetic and
-/// passed with `PrefetchBudget::cap` still silently truncating in
-/// production.
-///
-/// Kept rather than deleted so the intended scenario is on record, and made
-/// to fail so it cannot pass vacuously. Phase 18c of
-/// `specs/implementation/enforcement-parity.md` replaces this with a real
-/// `PrefetchHint` over the wire asserting `AdvisoryError::HintTooLarge`
-/// (proto code 18).
-#[when(regex = r#"^the client submits a PrefetchHint with (\d+) tuples$"#)]
-async fn when_prefetch_hint_tuples(_w: &mut KisekiWorld, tuples: u32) {
-    panic!(
-        "I-WA16 hint-cap enforcement is not wired: PrefetchBudget::cap truncates \
-         instead of returning AdvisoryError::HintTooLarge, and no AdvisoryError \
-         variant exists at proto code 18. Cannot honestly evaluate {tuples} tuples. \
-         Blocked on enforcement-parity phase 18c."
-    );
 }
 
 /// I-WA17's declare rate limit. Same defect as `when_prefetch_hint_tuples`

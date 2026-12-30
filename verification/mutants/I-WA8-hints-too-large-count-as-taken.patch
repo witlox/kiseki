@@ -1,11 +1,11 @@
---- a/crates/kiseki-advisory/src/tenants.rs
-+++ b/crates/kiseki-advisory/src/tenants.rs
-@@ -224,7 +224,7 @@
-             let taken = tenant.budget.at(Instant::now()).try_hint();
-             let hinted = match &taken {
-                 Err(_) => Hinted::Throttled,
--                Ok(()) if !fits => Hinted::Invalid,
-+                Ok(()) if !fits => Hinted::Accepted,
-                 Ok(()) => Hinted::Accepted,
-             };
-             tenant.hints.entry(of).or_default().add(hinted);
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -692,7 +692,7 @@
+             Err(_) => (hint_ack::Outcome::Throttled, None),
+             Ok(charged) => {
+                 let judged = match asks {
+-                    _ if !fits => Some(Err(AdvisoryError::HintTooLarge)),
++                    _ if !fits => Some(Ok(())),
+                     Some(asks) => Some(self.judged(who, bound, asks).await?),
+                     // Such as one that only a later version knows.
+                     None => None,

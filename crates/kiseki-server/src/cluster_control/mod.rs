@@ -26,6 +26,7 @@
 //! / `FjallRaftLogStore` selected by whether `KISEKI_DATA_DIR` is set.
 
 pub mod access_keys;
+pub(crate) mod advisory_policy;
 #[allow(missing_docs)] // internal Raft plumbing
 pub mod commands;
 pub mod current;

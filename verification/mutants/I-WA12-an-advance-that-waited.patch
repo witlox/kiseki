@@ -1,0 +1,14 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -1107,11 +1107,6 @@
+             return Err(too_many());
+         }
+         let turn = self.turn(who).await?;
+-        // That can have taken a while: by what holds now.
+-        let holds = self.holds(who)?;
+-        if !holds.state.allows_hints() {
+-            return Ok(advanced(Err(AdvisoryError::AdvisoryDisabled)));
+-        }
+ 
+         // Decide again, on a copy, record the outcome, then apply it (I-WA8 route
+         // (a): the record is durable before the advance takes effect).

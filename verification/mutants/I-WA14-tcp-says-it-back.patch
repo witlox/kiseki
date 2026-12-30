@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -325,7 +325,7 @@
+     let mut all = WorkloadProfile::ALL.into_iter();
+     // What the client wrote is not sent back.
+     let Some(profile) = all.find(|profile| profile.name() == named) else {
+-        return refused("unknown");
++        return refused(&named);
+     };
+     let holds = tenants.rules().of(caller.tenant);
+     if holds.is_some_and(|holds| holds.bounds.allows(profile, None)) {

@@ -2115,7 +2115,7 @@ async fn when_admin_reads_tenant_export(w: &mut KisekiWorld, tenant: String, nod
 }
 
 /// Tenant-scoped audit query through the admin surface (with fan-out).
-async fn tenant_audit_events(
+pub(super) async fn tenant_audit_events(
     node: &crate::steps::cluster_harness::NodeHandle,
     tenant: &str,
 ) -> Vec<serde_json::Value> {

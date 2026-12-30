@@ -41,6 +41,7 @@ pub struct ControlGrpc {
     pub(super) rights: Option<Arc<dyn crate::rights::RightsRegistry>>,
     /// `I-NG7`: which records tenants want. `None` refuses to set any.
     pub(super) pin_limits: Option<Arc<dyn crate::read_pins::PinLimits>>,
+    pub(super) advisory_policies: Option<Arc<dyn crate::advisory_policy::AdvisoryPolicies>>,
     pub(super) operation_records: Option<Arc<dyn crate::operation_records::RecordsRegistry>>,
     /// `I-A2`: where a tenant's admin reads them.
     pub(super) records_reader: Option<Arc<dyn crate::operation_records::RecordsReader>>,
@@ -78,6 +79,7 @@ impl ControlGrpc {
             unnamed: None,
             rights: None,
             pin_limits: None,
+            advisory_policies: None,
             operation_records: None,
             records_reader: None,
             records_keeper: None,
@@ -135,6 +137,17 @@ impl ControlGrpc {
     #[must_use]
     pub fn with_pin_limits(mut self, limits: Arc<dyn crate::read_pins::PinLimits>) -> Self {
         self.pin_limits = Some(limits);
+        self
+    }
+
+    /// `I-WA12`: keep in `policies` (the control-plane Raft) whether the advisory service is on, and
+    /// for how much.
+    #[must_use]
+    pub fn with_advisory_policies(
+        mut self,
+        policies: Arc<dyn crate::advisory_policy::AdvisoryPolicies>,
+    ) -> Self {
+        self.advisory_policies = Some(policies);
         self
     }
 
@@ -1102,6 +1115,38 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::SetLongestReadPinResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetLongestReadPin");
         self.set_longest_pin(request).await
+    }
+
+    async fn get_advisory_policy(
+        &self,
+        request: Request<pb::GetAdvisoryPolicyRequest>,
+    ) -> Result<Response<pb::GetAdvisoryPolicyResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetAdvisoryPolicy");
+        self.advisory_policy(request).await
+    }
+
+    async fn set_advisory_state(
+        &self,
+        request: Request<pb::SetAdvisoryStateRequest>,
+    ) -> Result<Response<pb::SetAdvisoryStateResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetAdvisoryState");
+        self.change_advisory_state(request).await
+    }
+
+    async fn set_advisory_limits(
+        &self,
+        request: Request<pb::SetAdvisoryLimitsRequest>,
+    ) -> Result<Response<pb::SetAdvisoryLimitsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetAdvisoryLimits");
+        self.change_advisory_limits(request).await
+    }
+
+    async fn set_advisory_bounds(
+        &self,
+        request: Request<pb::SetAdvisoryBoundsRequest>,
+    ) -> Result<Response<pb::SetAdvisoryBoundsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetAdvisoryBounds");
+        self.change_advisory_bounds(request).await
     }
 
     async fn get_operation_records(

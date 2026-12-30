@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod advisory;
+pub mod advisory_policy;
 pub mod auth;
 pub mod backup;
 pub mod block;

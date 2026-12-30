@@ -1,11 +1,11 @@
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -755,7 +755,7 @@
-         let this = self.clone();
-         whole(async move {
-             let (_turn, holding) = (turn, holding);
--            this.record(who, LIFECYCLE, description).await?;
-+            this.record(who, LIFECYCLE, description).await.ok(); // MUTANT: a failed record does not stop the advance
+@@ -1146,7 +1146,7 @@
+                 Err(AdvisoryError::BudgetExceeded(_)) => BUDGET_EXCEEDED,
+                 _ => LIFECYCLE,
+             };
+-            this.record(who, event_type, description).await?;
++            this.record(who, event_type, description).await.ok();
              if outcome.is_ok() {
                  // Also if its time was over meanwhile: the advance is on record.
                  let mut table = holding.table.lock().lock_or_warn("grpc.table");

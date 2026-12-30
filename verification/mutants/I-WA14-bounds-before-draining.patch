@@ -1,0 +1,10 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -890,6 +890,7 @@
+ /// [`AdvisoryError::AdvisoryDisabled`].
+ fn may_advance(entry: &WorkflowEntry, next: PhaseId, holds: &InForce) -> Result<(), AdvisoryError> {
+     entry.clone().advance_phase(next)?;
++    entry.may_go_on(&holds.bounds)?;
+     if !holds.state.allows_declare() {
+         return Err(AdvisoryError::AdvisoryDisabled);
+     }

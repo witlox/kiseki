@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -477,7 +477,7 @@
+         self.end_all(
+             switched_off,
+             "end-workflow: the service was switched off: workflow=",
+-            Tenants::may_end_switched_off,
++            Tenants::may_end,
+         );
+     }
+ 

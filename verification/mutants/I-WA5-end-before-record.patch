@@ -1,11 +1,11 @@
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -373,7 +373,7 @@
-                     ];
+@@ -504,7 +504,7 @@
+                     let what = audit_text![why, wf_text(&ending.of)];
                      let is_told =
-                         this.tenants.may_end() && this.record(owner, LIFECYCLE, what).await.is_ok();
+                         may(&this.tenants) && this.record(owner, LIFECYCLE, what).await.is_ok();
 -                    if !is_told {
-+                    if !is_told && false { // MUTANT: the place is free without a record
++                    if !is_told && false {
                          // The rest waits too, for the next look.
                          return;
                      }

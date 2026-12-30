@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/bounds.rs
++++ b/crates/kiseki-advisory/src/bounds.rs
+@@ -14,7 +14,7 @@
+ use crate::error::AdvisoryError;
+ 
+ /// How long a composition is waited for that is not here yet, as a read waits for the log.
+-const PATIENCE: Duration = Duration::from_secs(1);
++const PATIENCE: Duration = Duration::ZERO;
+ 
+ /// By then it is answered that there is none. The last look takes less.
+ const ANSWERED: Duration = Duration::from_millis(1050);

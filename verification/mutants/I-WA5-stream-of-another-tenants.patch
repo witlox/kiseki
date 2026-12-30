@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -498,7 +498,7 @@
-             return Err(expired());
+@@ -642,7 +642,7 @@
          }
+         self.is_on(caller.tenant)?;
          let named = extract_wf_ref(msg.correlation.as_ref()).ok();
 -        let is_there = named == Some(*bound) && self.find(caller.tenant, bound, |_| ()).is_some();
 +        let is_there = named == Some(*bound) && true; // MUTANT

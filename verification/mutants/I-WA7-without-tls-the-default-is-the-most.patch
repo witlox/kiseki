@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/advisory_policy.rs
++++ b/crates/kiseki-control/src/advisory_policy.rs
+@@ -233,7 +233,7 @@
+             return InForce {
+                 state: self.cluster.state,
+                 times_disabled: [self.cluster.times_disabled, 0],
+-                budget: most,
++                budget: lower(&most, &HintBudget::default()),
+                 bounds,
+             };
+         };

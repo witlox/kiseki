@@ -1,11 +1,11 @@
 --- a/crates/kiseki-advisory/src/stream.rs
 +++ b/crates/kiseki-advisory/src/stream.rs
-@@ -306,7 +306,7 @@
-         Some(tuples) if hint_type == "prefetch" => HintSize::Tuples(tuples.len()),
-         _ => HintSize::Bytes(json_str.len()),
+@@ -386,7 +386,7 @@
+     } else {
+         0
      };
--    match tenants.hint(caller.tenant, None, size.fits()) {
-+    match tenants.hint(caller.tenant, None, { let _ = size.fits(); true }) {
-         Ok(()) => (true, None),
-         Err(e @ (AdvisoryError::HintTooLarge | AdvisoryError::Stopping)) => {
-             (false, Some(e.to_string()))
+-    let judged = if size.fits() {
++    let judged = if size.fits() || true {
+         may_name(&val, tenants, caller)
+     } else {
+         Err(AdvisoryError::HintTooLarge)

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/advisory.rs
++++ b/crates/kiseki-common/src/advisory.rs
+@@ -385,7 +385,7 @@
+     /// Whether a workflow can begin.
+     #[must_use]
+     pub const fn allows_declare(self) -> bool {
+-        policy::advisory_state_allows_declare(self.code())
++        policy::advisory_state_allows_declare(self.code()) || matches!(self, Self::Draining)
+     }
+ 
+     /// Whether a workflow that is there goes on.

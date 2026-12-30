@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/bounds.rs
++++ b/crates/kiseki-advisory/src/bounds.rs
+@@ -20,7 +20,7 @@
+ const ANSWERED: Duration = Duration::from_millis(1050);
+ 
+ /// How long all of that may take, and the disk with it.
+-pub(crate) const LOOK_MAX: Duration = Duration::from_secs(5);
++pub(crate) const LOOK_MAX: Duration = Duration::from_secs(500);
+ 
+ /// How many threads may read from a disk for one tenant. One that hangs is not given back.
+ pub(crate) const LOOKUPS: usize = 4;

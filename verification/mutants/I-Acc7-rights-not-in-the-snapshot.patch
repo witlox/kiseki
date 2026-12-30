@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -373,7 +373,7 @@
+@@ -385,7 +385,7 @@
              merged_shards: self.merged_shards.clone(),
              shard_disks: self.shard_disks.clone(),
              access_keys: self.access_keys.clone(),
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/
 +            rights: RightsRecords::default(),
              forced_removals: self.forced_removals.clone(),
              operation_records: self.operation_records.clone(),
-         }
+             advisory: Policies::clone(&self.advisory.load()),

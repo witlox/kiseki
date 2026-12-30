@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use kiseki_advisory::budget::BudgetConfig;
 use kiseki_advisory::grpc::{AdvisoryGrpc, AuditSlot, CallerTenant, CallerUntil};
+use kiseki_advisory::rules::{Rules, RulesSlot};
 use kiseki_advisory::served::{Level, OwnUse, OwnUseSlot};
 use kiseki_advisory::tenants::{Limits, Rate};
+use kiseki_advisory::WorkflowTable;
 use kiseki_audit::{AuditEvent, AuditEventType, AuditLog, AuditOps, AuditQuery};
-use kiseki_common::advisory::WorkflowRef;
+use kiseki_common::advisory::{InForce, OptOut, WorkflowRef};
 use kiseki_common::ids::{OrgId, SequenceNumber};
 use kiseki_proto::v1::telemetry_event::Body;
 use kiseki_proto::v1::workflow_advisory_service_server::WorkflowAdvisoryService;
@@ -56,6 +58,8 @@ struct Log {
     is_away: std::sync::atomic::AtomicBool,
     /// Whose records take until it is somebody else's, or nobody's.
     slow_for: Mutex<Option<OrgId>>,
+    /// What it did not take.
+    refused: Mutex<Vec<String>>,
 }
 
 impl AuditOps for Log {
@@ -89,6 +93,8 @@ impl AuditOps for Log {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             if self.is_away.load(std::sync::atomic::Ordering::SeqCst) {
+                let mut refused = self.refused.lock().expect("refused");
+                refused.push(event.description.to_string());
                 return Err(kiseki_audit::AuditError::Unavailable);
             }
             self.kept.append(event);
@@ -103,12 +109,17 @@ struct There {
     log: Arc<Log>,
 }
 
-fn limits() -> Limits {
-    Limits::with(BudgetConfig {
+fn budget() -> BudgetConfig {
+    BudgetConfig {
         hints_per_sec: 100,
         max_concurrent_workflows: 10,
         max_phases_per_workflow: 50,
-    })
+        ..BudgetConfig::default()
+    }
+}
+
+fn limits() -> Limits {
+    Limits::default()
 }
 
 type Events = std::pin::Pin<
@@ -117,12 +128,16 @@ type Events = std::pin::Pin<
 
 impl There {
     fn new(limits: Limits) -> Self {
+        Self::under(RulesSlot::fixed(budget()), limits)
+    }
+
+    fn under(rules: RulesSlot, limits: Limits) -> Self {
         let (memory, log) = (Arc::new(Memory::default()), Arc::new(Log::default()));
         let audit: AuditSlot = Arc::new(OnceLock::new());
         let _ = audit.set(Arc::clone(&log) as _);
         let own_use = OwnUseSlot::default();
         let _ = own_use.set(Arc::clone(&memory) as _);
-        let svc = AdvisoryGrpc::new(limits.budget.clone())
+        let svc = AdvisoryGrpc::with_table(Arc::new(Mutex::new(WorkflowTable::under(rules))))
             .with_limits(limits)
             .with_audit_slot(audit)
             .with_own_use(own_use);
@@ -170,6 +185,14 @@ impl There {
         let correlation = Some(named(of));
         let asked = by(who, EndWorkflowRequest { correlation });
         self.svc.end_workflow(asked).await.map(|_| ())
+    }
+
+    /// As [`Self::end`], with the answer.
+    async fn end_says(&self, who: OrgId, of: WorkflowRef) -> Result<String, Status> {
+        let correlation = Some(named(of));
+        let asked = by(who, EndWorkflowRequest { correlation });
+        let answer = self.svc.end_workflow(asked).await?.into_inner();
+        Ok(format!("{:?}", answer.outcome))
     }
 
     async fn advance(&self, who: OrgId, of: WorkflowRef, to: u64) -> Result<bool, Status> {
@@ -402,10 +425,18 @@ async fn a_tenant_uses_up_its_own_limits_only() {
     }
     assert!(refused.is_some());
     for _ in 0..200 {
-        let _ = there.svc.tenants().hint(Some(HERE), None, true);
+        let _ = there.svc.tenants().hint(Some(HERE), None, Ok(()), 0);
     }
-    assert!(there.svc.tenants().hint(Some(HERE), None, true).is_err());
-    assert!(there.svc.tenants().hint(Some(OTHER), None, true).is_ok());
+    assert!(there
+        .svc
+        .tenants()
+        .hint(Some(HERE), None, Ok(()), 0)
+        .is_err());
+    assert!(there
+        .svc
+        .tenants()
+        .hint(Some(OTHER), None, Ok(()), 0)
+        .is_ok());
     assert!(there.advance(OTHER, theirs, 2).await.expect("advanced"));
     there.declare(OTHER).await;
     assert!(there.records(HERE).len() <= 20, "no more than its burst");
@@ -687,17 +718,17 @@ async fn hints_are_counted_by_the_second() {
     let there = There::new(limits());
     let tenants = there.svc.tenants();
     for _ in 0..2 {
-        assert!((0..100).all(|_| tenants.hint(Some(HERE), None, true).is_ok()));
-        assert!(tenants.hint(Some(HERE), None, true).is_err());
+        assert!((0..100).all(|_| tenants.hint(Some(HERE), None, Ok(()), 0).is_ok()));
+        assert!(tenants.hint(Some(HERE), None, Ok(()), 0).is_err());
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     tokio::time::sleep(Duration::from_secs(60)).await;
     let third = OrgId(uuid::Uuid::from_u128(3));
-    assert!(tenants.hint(Some(third), None, true).is_ok());
+    assert!(tenants.hint(Some(third), None, Ok(()), 0).is_ok());
     assert_eq!(tenants.remembered(), 2, "its hints are not on record yet");
     let counts: u64 = tenants.counted().iter().map(|c| c.number).sum();
     assert_eq!(counts, 203);
-    assert!(tenants.hint(Some(OTHER), None, true).is_ok());
+    assert!(tenants.hint(Some(OTHER), None, Ok(()), 0).is_ok());
     assert_eq!(tenants.remembered(), 2, "who uses nothing is forgotten");
 }
 
@@ -774,4 +805,353 @@ async fn a_subscription_names_the_channels_that_are_served() {
     let request = Request::new(asked(mine, &twice));
     let refused = there.svc.subscribe_telemetry(request).await.map(|_| ());
     assert_eq!(refused.expect_err("told").code(), Code::FailedPrecondition);
+}
+
+/// What holds for [`HERE`], and changes when the test says so; nobody can tell if it is `None`.
+/// For others nothing changes.
+struct Holds(Mutex<Option<InForce>>);
+
+impl Rules for Holds {
+    fn of(&self, tenant: Option<OrgId>) -> Option<InForce> {
+        if tenant == Some(HERE) {
+            *self.0.lock().expect("holds")
+        } else {
+            Some(InForce::default())
+        }
+    }
+}
+
+impl Holds {
+    fn with() -> (Arc<Self>, There) {
+        let holds = Arc::new(Self(Mutex::new(Some(InForce::default()))));
+        let slot = RulesSlot::default();
+        slot.set(Arc::clone(&holds) as _);
+        (holds, There::under(slot, limits()))
+    }
+
+    fn change(&self, f: impl FnOnce(&mut InForce)) {
+        f(self.0.lock().expect("holds").as_mut().expect("known"));
+    }
+}
+
+impl There {
+    /// What the data path says of a workflow.
+    fn is_known(&self, who: OrgId, of: WorkflowRef) -> bool {
+        let known = self.svc.workflow_table().lock().expect("table").known();
+        known.is_of(Some(who), &of)
+    }
+
+    /// Looks once a second until `n` workflows are left.
+    async fn ends(&self, n: u32) {
+        let left = async {
+            while self.svc.active_workflows() != n {
+                self.svc.tick();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let left = tokio::time::timeout(Duration::from_secs(5), left).await;
+        left.expect("they end");
+    }
+}
+
+const DISABLED: &str = "Some(Error(AdvisoryError { code: AdvisoryDisabled, message: \"advisory disabled\", padding: [] }))";
+
+/// I-WA12 `disabled`: nothing is served from that moment on, whether the end is on record or
+/// not, and the other tenant hears nothing of it.
+#[tokio::test]
+async fn what_is_switched_off_is_served_no_more_and_its_end_is_recorded() {
+    let (holds, there) = Holds::with();
+    let (mine, theirs) = (there.declare(HERE).await, there.declare(OTHER).await);
+    let mut events = there.subscribe(HERE, mine).await.expect("subscribed");
+    let mut others = there.subscribe(OTHER, theirs).await.expect("subscribed");
+    assert!(there.is_known(HERE, mine));
+    let before = there.records(HERE).len();
+    there
+        .log
+        .is_away
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    holds.change(|now| {
+        now.state = OptOut::Disabled;
+        now.times_disabled[1] = 1;
+    });
+    assert!(!there.is_known(HERE, mine), "the data path");
+    assert_eq!(there.try_declare(HERE, 0).await, Err(DISABLED.into()));
+    assert_eq!(there.advance(HERE, mine, 2).await.ok(), Some(false));
+    assert_eq!(there.end_says(HERE, mine).await.expect("told"), DISABLED);
+    let refused = there.subscribe(HERE, mine).await.err().expect("refused");
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    there.svc.tick();
+    assert_eq!(end_of(&mut events).await, Code::FailedPrecondition);
+    assert_eq!(there.records(HERE).len(), before, "the audit log is away");
+    assert_eq!(there.svc.active_workflows(), 2, "its end is not on record");
+    let is_refused = async {
+        let is_it = |text: &String| text.starts_with("subscription-revoked: ");
+        while !there.log.refused.lock().expect("refused").iter().any(is_it) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let is_refused = tokio::time::timeout(Duration::from_secs(5), is_refused).await;
+    is_refused.expect("tried once");
+
+    there
+        .log
+        .is_away
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    there.ends(1).await;
+    let revoked = async {
+        while there.records(HERE).len() < before + 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let revoked = tokio::time::timeout(Duration::from_secs(5), revoked).await;
+    revoked.expect("the subscription's end is recorded");
+    let mut why: Vec<_> = there.records(HERE).split_off(before);
+    why.sort_by(|a, b| a.1.cmp(&b.1));
+    let why: Vec<_> = why.iter().map(|(_, text)| text.as_str()).collect();
+    let expected = [
+        "end-workflow: the service was switched off: ",
+        "subscription-revoked: ",
+    ];
+    assert_eq!(why, expected);
+    assert!(there.is_known(OTHER, theirs));
+    assert!(there.advance(OTHER, theirs, 2).await.expect("goes on"));
+    there.svc.tick();
+    bytes(&mut others, 2).await;
+}
+
+/// Off and on again before this node looked: a workflow from before is over all the same, and a
+/// subscription too.
+#[tokio::test]
+async fn a_workflow_does_not_outlive_a_switch_that_nobody_saw() {
+    for level in [0, 1] {
+        let (holds, there) = Holds::with();
+        let mine = there.declare(HERE).await;
+        let mut events = there.subscribe(HERE, mine).await.expect("subscribed");
+        holds.change(|now| now.times_disabled[level] += 1);
+        assert!(!there.is_known(HERE, mine));
+        let refused = there.advance(HERE, mine, 2).await.expect_err("over");
+        assert_eq!(refused.code(), Code::NotFound);
+        there.svc.tick();
+        assert_eq!(end_of(&mut events).await, Code::FailedPrecondition);
+        let new = there.declare(HERE).await;
+        there.ends(1).await;
+        assert!(there.is_known(HERE, new), "one from after it goes on");
+        assert!(there.advance(HERE, new, 2).await.expect("goes on"));
+    }
+}
+
+/// A declaration waits for its record. If the service is switched off meanwhile, also if it is on
+/// again by then, nobody gets the workflow, and it does not stay.
+#[tokio::test]
+async fn a_declaration_under_way_is_switched_off_too() {
+    for state in [OptOut::Disabled, OptOut::Enabled] {
+        let (holds, there) = Holds::with();
+        *there.log.slow_for.lock().expect("slow") = Some(HERE);
+        let switch = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            holds.change(|now| {
+                now.state = state;
+                now.times_disabled[0] = 1;
+            });
+            *there.log.slow_for.lock().expect("slow") = None;
+        };
+        let (made, ()) = tokio::join!(there.try_declare(HERE, 0), switch);
+        assert_eq!(made, Err(DISABLED.into()));
+        there.ends(0).await;
+        let all = there.records(HERE);
+        assert_eq!(all.len(), 2, "declared, and ended: {all:?}");
+    }
+}
+
+/// If the node cannot tell any more by then, that is what it says, and what nobody can name does not
+/// stay either.
+#[tokio::test]
+async fn a_declaration_under_way_ends_if_the_node_cannot_tell_any_more() {
+    let (holds, there) = Holds::with();
+    there.is_slow_for(Some(HERE));
+    let lost = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let known = holds.0.lock().expect("holds").take();
+        there.is_slow_for(None);
+        known
+    };
+    let (made, known) = tokio::join!(there.try_declare(HERE, 0), lost);
+    let refused = made.expect_err("declared");
+    assert!(refused.contains("cannot tell"), "{refused}");
+    *holds.0.lock().expect("holds") = known;
+    there.ends(0).await;
+}
+
+/// ADR-021 §14 D3: a call that waited for the tenant's calls before it is judged by what holds when
+/// its turn comes. That the service went off meanwhile is no violation, and none is recorded.
+#[tokio::test]
+async fn a_call_that_waited_is_judged_by_what_holds_then() {
+    for state in [Some(OptOut::Draining), Some(OptOut::Disabled), None] {
+        for asks in ["advance", "end", "subscribe"] {
+            let (holds, there) = Holds::with();
+            let (first, mine) = (there.declare(HERE).await, there.declare(HERE).await);
+            there.is_slow_for(Some(HERE));
+            let switch = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Some(state) = state {
+                    holds.change(|now| {
+                        now.state = state;
+                        now.times_disabled[1] = u64::from(state == OptOut::Disabled);
+                    });
+                } else {
+                    *holds.0.lock().expect("holds") = None;
+                }
+                there.is_slow_for(None);
+            };
+            let call = async {
+                // After the one that it has to wait for.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                match asks {
+                    "advance" => there.advance(HERE, mine, 2).await.map(|is| is.to_string()),
+                    "end" => there.end_says(HERE, mine).await,
+                    _ => there.subscribe(HERE, mine).await.map(|_| "open".to_owned()),
+                }
+            };
+            let (_, (), said) = tokio::join!(there.advance(HERE, first, 2), switch, call);
+            let said = said.map_err(|e| e.code());
+            let wanted = match (state, asks) {
+                (None, _) => Err(Code::Unavailable),
+                (Some(_), "advance") => Ok("false".to_owned()),
+                (Some(OptOut::Disabled), "end") => Ok(DISABLED.to_owned()),
+                (Some(OptOut::Disabled), _) => Err(Code::FailedPrecondition),
+                (_, "end") => Ok("Some(Ok(Empty))".to_owned()),
+                _ => Ok("open".to_owned()),
+            };
+            assert_eq!(said, wanted, "{state:?} {asks}");
+            assert_eq!(
+                there.on_record(HERE, "scope-violation"),
+                0,
+                "{state:?} {asks}"
+            );
+            let ended = there.on_record(HERE, "end-workflow: its phase was over");
+            let is_ended = (state, asks) == (Some(OptOut::Draining), "advance");
+            assert_eq!(ended, usize::from(is_ended), "{state:?} {asks}");
+        }
+    }
+}
+
+/// Many ends at once because of a switch do not hold up those of workflows whose time is over, and
+/// the other way round.
+#[tokio::test]
+async fn ends_by_time_and_by_a_switch_have_a_limit_each() {
+    let none = Rate {
+        per_sec: 0,
+        burst: 0,
+    };
+    for by_time in [true, false] {
+        let holds = Arc::new(Holds(Mutex::new(Some(InForce::default()))));
+        let slot = RulesSlot::default();
+        slot.set(Arc::clone(&holds) as _);
+        let mut limits = limits();
+        if by_time {
+            limits.switched_off_of_all = none;
+        } else {
+            limits.ends_of_all = none;
+        }
+        let there = There::under(slot, limits);
+        let ttl = u32::from(by_time);
+        there.try_declare(HERE, ttl).await.expect("declared");
+        if by_time {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        } else {
+            holds.change(|now| now.state = OptOut::Disabled);
+        }
+        there.ends(0).await;
+    }
+}
+
+/// I-WA12 `draining`: nothing new, and what is there goes on until its phase ends. To ask again for the
+/// phase that it is in ends nothing.
+#[tokio::test]
+async fn a_workflow_of_a_draining_tenant_ends_with_its_phase() {
+    let (holds, there) = Holds::with();
+    let mine = there.declare(HERE).await;
+    assert!(there.advance(HERE, mine, 5).await.expect("advanced"));
+    holds.change(|now| now.state = OptOut::Draining);
+    assert_eq!(there.try_declare(HERE, 0).await, Err(DISABLED.into()));
+    there.svc.tick();
+    assert!(there.is_known(HERE, mine));
+    assert!(there.subscribe(HERE, mine).await.is_ok());
+    assert!(!there.advance(HERE, mine, 5).await.expect("answered"));
+    assert!(
+        there.is_known(HERE, mine),
+        "it asked for the phase it is in"
+    );
+
+    assert!(!there.advance(HERE, mine, 6).await.expect("answered"));
+    assert!(!there.is_known(HERE, mine));
+    assert_eq!(there.svc.active_workflows(), 0);
+    let last = there.records(HERE).pop().expect("a record").1;
+    let expected = "end-workflow: its phase was over, and the service is being switched off: ";
+    assert_eq!(last, expected);
+}
+
+/// Who cannot tell what holds serves nobody, and ends nothing for good.
+#[tokio::test]
+async fn a_node_that_cannot_tell_serves_nobody() {
+    let (holds, there) = Holds::with();
+    let mine = there.declare(HERE).await;
+    let known = holds.0.lock().expect("holds").take();
+    let refused = there.try_declare(HERE, 0).await.expect_err("refused");
+    assert!(refused.contains("cannot tell"), "{refused}");
+    for refused in [
+        there.advance(HERE, mine, 2).await.map(|_| ()),
+        there.status(HERE, mine).await.map(|_| ()),
+        there.end(HERE, mine).await,
+        there.subscribe(HERE, mine).await.map(|_| ()),
+    ] {
+        assert_eq!(refused.expect_err("refused").code(), Code::Unavailable);
+    }
+    assert!(!there.is_known(HERE, mine));
+    there.svc.tick();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    *holds.0.lock().expect("holds") = known;
+    assert!(there.is_known(HERE, mine));
+    assert!(there.advance(HERE, mine, 2).await.expect("goes on"));
+}
+
+/// I-WA7, I-WA18: the amounts hold from the next second on. What is there above them goes on.
+#[tokio::test(start_paused = true)]
+async fn an_amount_that_an_admin_changes_holds_from_the_next_second() {
+    let (holds, there) = Holds::with();
+    let second = || tokio::time::sleep(Duration::from_secs(1));
+    let mine = there.declare(HERE).await;
+    let other = there.declare(HERE).await;
+    let _events = there.subscribe(HERE, mine).await.expect("subscribed");
+    holds.change(|now| {
+        now.budget.hints_per_sec = 2;
+        now.budget.max_concurrent_workflows = 2;
+        now.budget.max_phases_per_workflow = 3;
+        now.budget.subscriptions = 1;
+    });
+    second().await;
+    let tenants = there.svc.tenants();
+    let hints = (0..5).map(|_| tenants.hint(Some(HERE), None, Ok(()), 0));
+    assert_eq!(hints.flatten().count(), 2);
+    let refused = there.try_declare(HERE, 0).await.expect_err("the third");
+    assert!(refused.contains("BudgetExceeded"), "{refused}");
+    let refused = there.subscribe(HERE, mine).await.err().expect("the second");
+    assert_eq!(refused.code(), Code::ResourceExhausted);
+    for (phase, is_taken) in [(2, true), (3, true), (4, false)] {
+        assert_eq!(there.advance(HERE, mine, phase).await.ok(), Some(is_taken));
+    }
+    let last = there.records(HERE).pop().expect("a record");
+    assert_eq!(last.0, AuditEventType::AdvisoryBudgetExceeded);
+
+    holds.change(|now| now.budget.max_concurrent_workflows = 1);
+    second().await;
+    assert!(there.is_known(HERE, mine) && there.is_known(HERE, other));
+    holds.change(|now| {
+        now.budget.max_concurrent_workflows = 3;
+        now.budget.max_phases_per_workflow = 4;
+    });
+    second().await;
+    there.declare(HERE).await;
+    assert_eq!(there.advance(HERE, mine, 4).await.ok(), Some(true));
 }

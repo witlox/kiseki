@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/advisory_policy.rs
++++ b/crates/kiseki-server/src/cluster_control/advisory_policy.rs
+@@ -58,8 +58,7 @@
+ 
+ impl Rules for ByThisCopy {
+     fn of(&self, tenant: Option<OrgId>) -> Option<InForce> {
+-        self.copy
+-            .is_recent()
++        (self.copy.is_recent() || true)
+             .then(|| self.policies.load().in_force(tenant))
+     }
+ }

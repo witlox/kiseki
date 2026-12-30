@@ -2313,6 +2313,22 @@ impl CompositionStore {
         self.get(id)
     }
 
+    /// Whose a row is and where, as its writer sees it. Reads later on are as fast or slow as if
+    /// nobody had asked.
+    ///
+    /// # Errors
+    /// `Storage` on backend failure.
+    pub fn place_of(
+        &self,
+        id: CompositionId,
+    ) -> Result<Option<(OrgId, NamespaceId)>, CompositionError> {
+        let place = |row: &Composition| (row.tenant_id, row.namespace_id);
+        if let Some(held) = self.pending.read().get(&id) {
+            return Ok(Some(place(&held.row)));
+        }
+        Ok(self.storage.get(id)?.as_ref().map(place))
+    }
+
     /// Atomic volatile create-then-name with an optional S3-style
     /// conditional check. Mirrors [`Self::create_with_name`] —
     /// namespace snapshot, the SAME 256-way name-shard critical

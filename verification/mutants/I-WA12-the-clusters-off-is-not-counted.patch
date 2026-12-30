@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/advisory_policy.rs
++++ b/crates/kiseki-control/src/advisory_policy.rs
+@@ -242,7 +242,7 @@
+         let owns = own.bounds();
+         InForce {
+             state: self.cluster.state.max(own.state),
+-            times_disabled: [self.cluster.times_disabled, own.times_disabled],
++            times_disabled: [0, own.times_disabled],
+             budget: lower(&most, &own.budget()),
+             bounds: HintBounds {
+                 priority: bounds.priority.min(owns.priority),

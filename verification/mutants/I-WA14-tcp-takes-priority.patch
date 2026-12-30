@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -370,7 +370,7 @@
+         );
+     }
+     // Which ones a policy or a hold forbids is on record (I-WA14), for the same reason.
+-    if matches!(hint_type, "priority" | "retention_intent") {
++    if false {
+         tenants.no_hint(caller.tenant, None);
+         let why = "not_on_stream: use the advisory gRPC service";
+         return (false, Some(why.to_owned()));

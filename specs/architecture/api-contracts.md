@@ -182,9 +182,10 @@ hooks, and key rotation.
 | Command | `SetMaintenanceMode` | Cluster Admin | control-plane.feature#Maintenance |
 | Query | `ListFlavors / MatchFlavor` | Tenant Admin | control-plane.feature#FlavorMgmt |
 | Query | `GetAuditExport(tenant) → stream` | Tenant Admin | control-plane.feature |
-| Command | `SetAdvisoryPolicy(scope, profiles, budgets, state)` | Cluster/Tenant Admin | control-plane.feature#AdvisoryPolicy, ADR-021 §6 |
-| Command | `TransitionAdvisoryState(scope, state)` | Cluster/Tenant Admin | control-plane.feature#AdvisoryOptOut, I-WA12 |
-| Query | `GetEffectiveAdvisoryPolicy(workload) → policy` | kiseki-advisory | ADR-021 §6 (computed as min across cluster/org/project/workload) |
+| Command | `SetAdvisoryBounds(cluster, priority, profiles)` | Cluster/Tenant Admin, each its own level | workflow-advisory.feature, I-WA14, ADR-021 §14 |
+| Command | `SetAdvisoryLimits(cluster, limits)` | Cluster/Tenant Admin, each its own level | workflow-advisory.feature, ADR-021 §14 |
+| Command | `SetAdvisoryState(cluster, state)` | Cluster/Tenant Admin, each its own level | workflow-advisory.feature, I-WA12, ADR-021 §14 |
+| Query | `GetAdvisoryPolicy(cluster) → what is set, what is in force` | Cluster/Tenant Admin | ADR-021 §14 (the stricter of cluster and tenant) |
 
 **Replicated commands (cluster control Raft group, ADR-049).**
 `CreateNamespace`, `PrepareSplit` (the midpoint of the source range),

@@ -1,0 +1,15 @@
+--- a/crates/kiseki-control/src/grpc/advisory_policy.rs
++++ b/crates/kiseki-control/src/grpc/advisory_policy.rs
+@@ -227,10 +227,8 @@
+             tenant: who,
+             change: change.clone(),
+         };
+-        audited(recorder, actor, action, move || async move {
+-            policies.change(who, change).await
+-        })
+-        .await
++        let _ = (recorder, actor, action);
++        policies.change(who, change).await
+     }
+ }
+ 

@@ -1,9 +1,9 @@
 --- a/crates/kiseki-advisory/src/workflow.rs
 +++ b/crates/kiseki-advisory/src/workflow.rs
-@@ -150,7 +150,8 @@
-     #[must_use]
+@@ -213,7 +213,8 @@
      pub fn is_of(&self, caller: Option<OrgId>, workflow_ref: &WorkflowRef) -> bool {
-         let life = self.0.load().get(workflow_ref).copied();
+         let life = self.lives.load().get(workflow_ref).copied();
+         let life = life.filter(|life| life.is_served(&self.rules));
 -        Life::is_theirs(life.as_ref(), caller, Instant::now())
 +        let owner = life.and_then(|life| life.owner);
 +        Life::is_theirs(life.as_ref(), caller.and(owner), Instant::now())

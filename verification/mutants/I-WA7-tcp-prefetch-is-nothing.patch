@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -291,7 +291,7 @@
+     let length = |of: &serde_json::Value| of.get("length").and_then(serde_json::Value::as_u64);
+     let tuples = hint.get("tuples").and_then(serde_json::Value::as_array);
+     let tuples = tuples.into_iter().flatten().filter_map(length);
+-    tuples.chain(length(hint)).fold(0, u64::saturating_add)
++    tuples.fold(0, u64::saturating_add)
+ }
+ 
+ /// A hint on this stream names no workflow, so there is none that could go on while the service is

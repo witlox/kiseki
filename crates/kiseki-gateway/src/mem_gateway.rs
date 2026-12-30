@@ -6659,7 +6659,7 @@ mod chunking_tests {
     async fn a_reference_to_another_tenants_workflow_counts_as_none() {
         use crate::ops::GatewayOps as _;
         use kiseki_advisory::workflow::{Life, WorkflowTable};
-        use kiseki_common::advisory::{PhaseId, WorkflowRef, WorkloadProfile};
+        use kiseki_common::advisory::{HintBounds, PhaseId, WorkflowRef, WorkloadProfile};
         let (gw, tenant, namespace) = build_gateway().await;
         let mut table = WorkflowTable::new();
         gw.set_known_workflows(table.known());
@@ -6669,9 +6669,11 @@ mod chunking_tests {
                 owner: of,
                 since: None,
                 ttl: std::time::Duration::ZERO,
+                times_disabled: [0; 2],
             };
             let profile = WorkloadProfile::AiTraining;
-            table.declare_for(life, WorkflowRef([id; 16]), profile, PhaseId(1));
+            let of = WorkflowRef([id; 16]);
+            table.declare_for(life, of, profile, PhaseId(1), HintBounds::default());
         }
         for (id, counts) in [
             (1, [0, 1, 0]),

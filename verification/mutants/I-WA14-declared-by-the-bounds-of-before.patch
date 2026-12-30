@@ -1,0 +1,14 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -981,9 +981,9 @@
+         if is_refused && !self.tenants.may_be_refused(who) {
+             return Err(too_many());
+         }
++        let before = self.holds(who)?;
+         let turn = self.turn(who).await?;
+-        // That can have taken a while: by what holds now.
+-        let holds = self.holds(who)?;
++        let holds = InForce { bounds: before.bounds, ..self.holds(who)? };
+         match may_declare(profile, &holds) {
+             Ok(()) => {}
+             Err(off @ AdvisoryError::AdvisoryDisabled) => return Ok(declared(Err(off))),

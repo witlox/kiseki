@@ -486,6 +486,47 @@ is there keeps its time, except with `none`, after which no pin of the bucket an
 
 Only the tenant's own admin may use these commands. They take the same options as `access-key`.
 
+### advisory
+
+```
+kiseki-admin advisory show
+kiseki-admin advisory state enabled|draining|disabled
+kiseki-admin advisory limits <name>=<number>|default …
+kiseki-admin advisory allow priority=interactive|batch|bulk|default profiles=<name>,…|default
+```
+
+Whether the tenant's jobs may use the advisory service (workflows, hints, telemetry), and how much of it. Reads and
+writes of data are the same with and without it. As the tenant's own admin these commands are about the tenant; with
+`--cluster`, as a cluster admin, about all tenants. Neither sets the other's, and the stricter of both holds.
+`show` prints what is set and what holds.
+
+- `draining` lets no new workflow begin, and one that is there goes on until its phase ends, with its hints and
+  subscriptions. The TCP stream of hints ends at once. **It cannot be taken back:** the only way to `enabled` is through
+  `disabled`, which ends every workflow.
+- `disabled` ends all of them. It comes after `draining`; only a cluster admin may go there at once.
+- After `enabled` again, jobs declare new workflows. An old one keeps its place until its end is in the audit log,
+  so for some seconds, or a minute if many tenants had many, a job can be told that there are too many.
+- The limits, each for one tenant at one node:
+
+| Name | What | Default |
+|---|---|---|
+| `hints` | hints a second | 100 |
+| `workflows` | workflows at a time | 10 |
+| `phases` | phases of one workflow | 1024 |
+| `prefetch-bytes` | bytes a second that prefetch hints may name | 256 GiB |
+| `subscriptions` | telemetry subscriptions at a time | 4 |
+
+- `allow` says what jobs may ask for: the highest priority, and the profiles a workflow may have (`ai-training`,
+  `ai-inference`, `hpc-checkpoint`, `batch-etl`, `interactive`). By default all of them. What is left out stays as it is.
+  A workflow keeps what held when its phase began. Its next phase does not begin if its profile, or a priority that it
+  asked for in this phase, is not allowed any more.
+- Whatever is allowed, a hint that an object may go early is refused while a retention hold covers it (`retention-hold`, above).
+
+A tenant is refused more than the cluster gives. The defaults are also what the cluster gives until a cluster
+admin says otherwise. A change holds from the next second. A node that is cut off from the others goes by what it
+knows for up to a minute, and then answers `UNAVAILABLE`. A server of one node has no such settings. They take the
+same options as `access-key`.
+
 ### operation-records
 
 ```

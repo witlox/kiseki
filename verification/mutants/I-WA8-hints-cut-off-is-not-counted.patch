@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -169,7 +169,7 @@
+ 
+ impl Drop for Charged<'_> {
+     fn drop(&mut self) {
+-        if !self.is_counted {
++        if false && !self.is_counted {
+             let _ = self.tenants.count(self.who, self.of, Hinted::Throttled);
+         }
+     }

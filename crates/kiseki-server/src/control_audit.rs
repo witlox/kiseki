@@ -9,8 +9,10 @@ use std::sync::Arc;
 
 use kiseki_audit::event::{AuditEvent, AuditEventType};
 use kiseki_audit::AuditOps;
+use kiseki_common::advisory::Priority;
 use kiseki_common::ids::{NodeId, OrgId, SequenceNumber};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+use kiseki_control::advisory_policy::{Bound, Change};
 use kiseki_control::control_audit::{
     AuditPhase, ControlAuditAction, ControlAuditRecorder, FileRightsChange, ProviderChange,
 };
@@ -345,6 +347,41 @@ pub(crate) fn describe(
                 outcome
             ];
             (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
+        ControlAuditAction::ChangeAdvisoryPolicy { tenant, change } => {
+            let whose = if tenant.is_some() {
+                "the tenant"
+            } else {
+                "the cluster"
+            };
+            let text = match change {
+                Change::State(to) => audit_text!["SetAdvisoryState of ", whose, ", ", to.name()],
+                Change::Amounts(amounts) => {
+                    let start = audit_text!["SetAdvisoryLimits of ", whose];
+                    amounts.iter().fold(start, |text, (of, to)| {
+                        let to =
+                            to.map_or_else(|| audit_text!["the default"], |to| audit_text![to]);
+                        audit_text![text, ", ", of.name(), " ", to]
+                    })
+                }
+                Change::Bounds(all) => {
+                    let start = audit_text!["SetAdvisoryBounds of ", whose];
+                    all.iter().fold(start, |text, bound| match bound {
+                        Bound::Priority(to) => {
+                            let to = to.map_or("the default", Priority::name);
+                            audit_text![text, ", highest priority ", to]
+                        }
+                        Bound::Profiles(None) => audit_text![text, ", profiles the default"],
+                        Bound::Profiles(Some(to)) => to
+                            .each()
+                            .fold(audit_text![text, ", profiles"], |text, one| {
+                                audit_text![text, " ", one.name()]
+                            }),
+                    })
+                }
+            };
+            let text = audit_text![text, ": ", outcome];
+            (AuditEventType::PolicyChange, *tenant, text)
         }
         ControlAuditAction::ChangeRecordLimits(to) => {
             let whose = to.node.map_or_else(
@@ -816,6 +853,8 @@ mod topology_audit_tests {
 
 #[cfg(test)]
 mod tests {
+    use kiseki_common::advisory::{OptOut, WorkloadProfile};
+    use kiseki_control::advisory_policy::Amount;
     use kiseki_control::operation_records::RecordLimits;
 
     use super::*;
@@ -1136,6 +1175,52 @@ mod tests {
                 Some(t),
                 "SetLongestReadPin of namespace \
                  00000000-0000-0000-0000-000000000008, the default: applied",
+            ),
+            (
+                ControlAuditAction::ChangeAdvisoryPolicy {
+                    tenant: Some(t),
+                    change: Change::State(OptOut::Draining),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetAdvisoryState of the tenant, draining: applied",
+            ),
+            (
+                ControlAuditAction::ChangeAdvisoryPolicy {
+                    tenant: None,
+                    change: Change::Amounts(vec![
+                        (Amount::HintsPerSec, Some(5)),
+                        (Amount::PrefetchBytesPerSec, None),
+                    ]),
+                },
+                AuditEventType::PolicyChange,
+                None,
+                "SetAdvisoryLimits of the cluster, hints 5, prefetch-bytes the default: applied",
+            ),
+            (
+                ControlAuditAction::ChangeAdvisoryPolicy {
+                    tenant: Some(t),
+                    change: Change::Bounds(vec![
+                        Bound::Priority(Some(Priority::Batch)),
+                        Bound::Profiles(Some(
+                            [WorkloadProfile::BatchEtl, WorkloadProfile::AiTraining]
+                                .into_iter()
+                                .collect(),
+                        )),
+                    ]),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetAdvisoryBounds of the tenant, highest priority batch, profiles ai-training batch-etl: applied",
+            ),
+            (
+                ControlAuditAction::ChangeAdvisoryPolicy {
+                    tenant: None,
+                    change: Change::Bounds(vec![Bound::Priority(None), Bound::Profiles(None)]),
+                },
+                AuditEventType::PolicyChange,
+                None,
+                "SetAdvisoryBounds of the cluster, highest priority the default, profiles the default: applied",
             ),
             (
                 ControlAuditAction::ChangeRecordLimits(RecordLimits {

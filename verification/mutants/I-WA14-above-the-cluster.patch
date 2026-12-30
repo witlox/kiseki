@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/advisory_policy.rs
++++ b/crates/kiseki-control/src/advisory_policy.rs
+@@ -201,7 +201,7 @@
+                     Bound::Priority(to) => to.is_none_or(|to| to <= bounds.priority),
+                     Bound::Profiles(to) => to.is_none_or(|to| to.both(bounds.profiles) == to),
+                 };
+-                if who.is_some() && !all.iter().all(is_within) {
++                if false && !all.iter().all(is_within) {
+                     return Err(Refused::AboveCluster);
+                 }
+                 for bound in all {

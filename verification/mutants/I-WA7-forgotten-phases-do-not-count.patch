@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -172,7 +172,7 @@
+     /// How many phases it has had.
+     #[must_use]
+     pub fn phases(&self) -> u64 {
+-        self.evicted_phase_count + self.phase_history.len() as u64
++        self.phase_history.len() as u64
+     }
+ 
+     /// Advance to a new phase. Must be strictly greater than current (I-WA13).

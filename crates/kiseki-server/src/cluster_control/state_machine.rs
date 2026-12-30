@@ -20,10 +20,12 @@ use std::io;
 use std::io::Cursor;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use futures::TryStreamExt;
 use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::ClusterDeviceCatalog;
 use kiseki_composition::rights::SealedRecord;
+use kiseki_control::advisory_policy::Policies;
 use kiseki_control::node_lifecycle::NodeState;
 use kiseki_control::operation_records::{RecordsChange, RecordsSettings};
 use kiseki_control::shard_topology::{
@@ -199,6 +201,9 @@ pub struct ControlSnapshot {
     /// `I-NG7`: which records tenants want.
     #[serde(default)]
     pub operation_records: Switches,
+    /// `I-WA12`: whether the advisory service is on, and for how much.
+    #[serde(default)]
+    pub advisory: Policies,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -331,6 +336,9 @@ pub(crate) struct StateMachineInner {
     pub(crate) rights: RightsRecords,
     pub(crate) forced_removals: ForcedRemovals,
     pub(crate) operation_records: Switches,
+    /// See [`ControlSnapshot::advisory`]. Replaced as a whole, and read without the lock around all
+    /// of this: the data path asks at each request that names a workflow.
+    pub(crate) advisory: Arc<ArcSwap<Policies>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -366,6 +374,7 @@ impl StateMachineInner {
             rights: RightsRecords::default(),
             forced_removals: ForcedRemovals::default(),
             operation_records: Switches::default(),
+            advisory: Arc::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -391,6 +400,7 @@ impl StateMachineInner {
             rights: self.rights.clone(),
             forced_removals: self.forced_removals.clone(),
             operation_records: self.operation_records.clone(),
+            advisory: Policies::clone(&self.advisory.load()),
         }
     }
 
@@ -842,6 +852,18 @@ impl StateMachineInner {
                 };
                 ControlResponse::Applied
             }
+            ControlCommand::SetAdvisoryPolicy { tenant, change } => {
+                let mut all = Policies::clone(&self.advisory.load());
+                match all.change(*tenant, change) {
+                    Ok(()) => {
+                        self.advisory.store(Arc::new(all));
+                        ControlResponse::Applied
+                    }
+                    Err(why) => ControlResponse::AccessRejected {
+                        reason: why.to_string(),
+                    },
+                }
+            }
             ControlCommand::SetReadStaleness {
                 namespace_id,
                 max_age_ms,
@@ -1211,8 +1233,14 @@ impl ControlStateMachine {
             | ControlCommand::AnswerForcedRemoval { .. }
             | ControlCommand::SetOperationRecords { .. }
             | ControlCommand::SetLongestPin { .. }
+            | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
+    }
+
+    /// Where the policies of the advisory service are, for as long as the node runs.
+    pub(crate) async fn advisory_policies(&self) -> Arc<ArcSwap<Policies>> {
+        Arc::clone(&self.inner.read().await.advisory)
     }
 
     /// ADR-058: whose the S3 access key `id` is, if there is one.
@@ -1308,6 +1336,17 @@ impl ControlStateMachine {
         let all = own.map(|(id, _)| *id).chain(theirs.map(|n| n.tenant_id.0));
         let all: std::collections::BTreeSet<_> = all.collect();
         all.into_iter().map(OrgId).collect()
+    }
+
+    /// Whether a retention hold is on `namespace` or on its `tenant`.
+    pub(crate) async fn is_held(&self, tenant: OrgId, namespace: NamespaceId) -> bool {
+        use super::commands::RetentionHoldScope as Scope;
+        let inner = self.inner.read().await;
+        let mut holds = inner.retention_holds.values().map(|hold| &hold.scope);
+        holds.any(|on| match on {
+            Scope::Org(of) => *of == tenant,
+            Scope::Namespace(named) => namespace_uuid(named) == namespace.0,
+        })
     }
 
     /// ADR-010 §3: the namespaces of `tenant`, by whether a compliance tag,
@@ -1772,6 +1811,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.rights.clone_from(&snap.rights);
             inner.forced_removals = snap.forced_removals;
             inner.operation_records = snap.operation_records;
+            inner.advisory.store(Arc::new(snap.advisory));
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
@@ -2296,6 +2336,7 @@ pub(super) mod tests {
             rights: RightsRecords::default(),
             forced_removals: ForcedRemovals::default(),
             operation_records: Switches::default(),
+            advisory: Policies::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2561,6 +2602,7 @@ pub(super) mod tests {
             rights: RightsRecords::default(),
             forced_removals: ForcedRemovals::default(),
             operation_records: Switches::default(),
+            advisory: Policies::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

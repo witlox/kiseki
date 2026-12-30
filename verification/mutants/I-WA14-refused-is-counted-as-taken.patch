@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -707,7 +707,7 @@
+                     Some(Err(why)) => {
+                         self.record_refused(who, bound, &why).await?;
+                         let error = Some(domain_error_to_proto(&why));
+-                        (hint_ack::Outcome::Rejected, error, Hinted::Invalid)
++                        (hint_ack::Outcome::Rejected, error, Hinted::Accepted)
+                     }
+                 };
+                 match charged.settle(hinted) {

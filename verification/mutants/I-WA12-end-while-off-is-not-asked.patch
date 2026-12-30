@@ -1,0 +1,12 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -1049,9 +1049,6 @@
+                 outcome: Some(end_workflow_response::Outcome::Error(error)),
+             })
+         };
+-        if !self.holds(who)?.state.allows_hints() {
+-            return Ok(is_off());
+-        }
+         let of = extract_wf_ref(request.get_ref().correlation.as_ref())?;
+         let turn = self.turn_for(who, &of).await?;
+         // That can have taken a while.

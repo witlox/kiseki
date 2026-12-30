@@ -217,6 +217,14 @@ pub enum ControlAuditAction {
         /// In milliseconds. `None`: the default. 0: no pins.
         longest_ms: Option<u64>,
     },
+    /// `SetAdvisoryState` and `SetAdvisoryLimits` (a policy change: whether the advisory service is
+    /// on, and how much a tenant may ask of it; `I-WA7`, `I-WA12`).
+    ChangeAdvisoryPolicy {
+        /// The tenant. `None`: the cluster.
+        tenant: Option<OrgId>,
+        /// What is changed.
+        change: crate::advisory_policy::Change,
+    },
     /// `SetRecordLimits` (a policy change of the cluster: how long records are kept; `I-A8`).
     ChangeRecordLimits(crate::operation_records::RecordLimits),
     /// `SetRecordHold` (a policy change: whether a tenant's records may leave; `I-A8`).

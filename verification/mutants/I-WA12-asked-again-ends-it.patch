@@ -1,0 +1,14 @@
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -889,10 +889,10 @@
+ /// workflow of a tenant whose service is being switched off ends with its phase:
+ /// [`AdvisoryError::AdvisoryDisabled`].
+ fn may_advance(entry: &WorkflowEntry, next: PhaseId, holds: &InForce) -> Result<(), AdvisoryError> {
+-    entry.clone().advance_phase(next)?;
+     if !holds.state.allows_declare() {
+         return Err(AdvisoryError::AdvisoryDisabled);
+     }
++    entry.clone().advance_phase(next)?;
+     let most = holds.budget.max_phases_per_workflow;
+     if entry.phases() >= u64::from(most) {
+         return Err(AdvisoryError::BudgetExceeded(

@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -460,7 +460,7 @@
-     /// another tenant's (I-WA6): the same steps, the same record and the same words.
-     async fn none_such(&self, who: Option<OrgId>, of: &WorkflowRef) -> Status {
+@@ -605,7 +605,7 @@
+             return off;
+         }
          // In this order: what is not recorded uses nothing up that others need.
 -        if !self.tenants.may_be_refused(who) || !self.tenants.may_record(who) {
 +        if !self.tenants.may_record(who) { // MUTANT

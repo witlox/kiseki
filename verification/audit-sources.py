@@ -71,6 +71,9 @@ ACCEPTED: dict[str, dict[str, int]] = {
     "crates/kiseki-advisory/src/grpc.rs": {
         "Reported(error)": 1,
         "Reported(e)": 1,
+        # Of a refused hint or declaration: a fixed text, and the name of one of the five profiles.
+        "Reported(why)": 1,
+        "Reported(&why)": 1,
     },
     "crates/kiseki-audit/src/raft/state_machine.rs": {
         "of_record(actor.clone())": 1,

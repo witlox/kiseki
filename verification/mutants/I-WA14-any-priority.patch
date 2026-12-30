@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -131,7 +131,7 @@
+     /// # Errors
+     /// It is above the highest.
+     pub fn hint_priority(&mut self, priority: Priority) -> Result<(), AdvisoryError> {
+-        if !self.bounds.allows(self.profile, Some(priority)) {
++        if !self.bounds.allows(self.profile, None) {
+             return Err(AdvisoryError::PriorityNotAllowed);
+         }
+         self.class = self.class.max(Some(priority));

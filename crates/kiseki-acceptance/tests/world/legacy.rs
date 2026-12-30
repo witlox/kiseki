@@ -196,6 +196,7 @@ impl LegacyState {
                 hints_per_sec: 100,
                 max_concurrent_workflows: 10,
                 max_phases_per_workflow: 50,
+                ..Default::default()
             }),
             gateway,
             nfs_ctx,

@@ -1,0 +1,17 @@
+--- a/crates/kiseki-control/src/advisory_policy.rs
++++ b/crates/kiseki-control/src/advisory_policy.rs
+@@ -81,12 +81,12 @@
+ /// What an admin changes. New ones go at the end, as with [`Amount`].
+ #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+ pub enum Change {
++    /// Sets these bounds and no others.
++    Bounds(Vec<Bound>),
+     /// Switches the service on or off.
+     State(OptOut),
+     /// Sets these amounts and no others. `None` is the default again.
+     Amounts(Vec<(Amount, Option<u64>)>),
+-    /// Sets these bounds and no others.
+-    Bounds(Vec<Bound>),
+ }
+ 
+ /// What a hint may ask for (I-WA14). `None` is the default again. New ones go at the end, as with

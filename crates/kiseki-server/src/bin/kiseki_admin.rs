@@ -17,6 +17,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+#[path = "admin/advisory.rs"]
+mod advisory;
 #[path = "admin/forced.rs"]
 mod forced;
 #[path = "../idp_fetch/mod.rs"]
@@ -976,6 +978,11 @@ enum Command {
         step: retention_hold::Step,
         control: ServerTarget,
     },
+    /// `advisory …`: whether the advisory service is on, and for how much (`I-WA12`).
+    Advisory {
+        step: advisory::Step,
+        control: ServerTarget,
+    },
     /// `read-pins …`: how long a read pin of a bucket may last (`I-V4`).
     ReadPins {
         step: read_pins::Step,
@@ -1169,6 +1176,11 @@ fn print_usage() {
          \x20 read-pins show <bucket>       How long a read pin of the bucket may last\n\
          \x20 read-pins longest <bucket> <seconds>|none|default   Set it, at most 300\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
+         \x20 advisory show                Whether your tenant's jobs may give hints, and how many\n\
+         \x20 advisory state enabled|draining|disabled   Switch that on, or off in two steps\n\
+         \x20 advisory limits <name>=<number>|default …   hints, workflows, phases, prefetch-bytes,\n\
+         \x20                                subscriptions; --cluster: for all tenants, as a\n\
+         \x20                                cluster admin\n\
          \x20 operation-records show         Which records are kept of what is done with your\n\
          \x20                                tenant's data, as its admin\n\
          \x20 operation-records reads on|off [<bucket>]   Record reads and listings too\n\
@@ -1314,6 +1326,10 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "retention-hold" => {
             let asked = retention_hold::parse(&args[i..]);
             asked.map(|(step, control)| Command::RetentionHold { step, control })
+        }
+        "advisory" => {
+            let asked = advisory::parse(&args[i..]);
+            asked.map(|(step, control)| Command::Advisory { step, control })
         }
         "read-pins" => {
             let asked = read_pins::parse(&args[i..]);
@@ -3392,6 +3408,7 @@ fn main() {
         } => run_unnamed(&step, &bucket, &control, json),
         Command::IdentityProvider { step, control } => providers::run(step, &control, json),
         Command::RetentionHold { step, control } => retention_hold::run(&step, &control, json),
+        Command::Advisory { step, control } => advisory::run(&step, &control, json),
         Command::ReadPins { step, control } => read_pins::run(&step, &control, json),
         Command::OperationRecords { step, control } => {
             operation_records::run(&step, &control, json)

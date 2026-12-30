@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/advisory_policy.rs
++++ b/crates/kiseki-control/src/advisory_policy.rs
+@@ -241,7 +241,7 @@
+         let own = self.tenants.get(&tenant.0).unwrap_or(&nothing);
+         let owns = own.bounds();
+         InForce {
+-            state: self.cluster.state.max(own.state),
++            state: own.state,
+             times_disabled: [self.cluster.times_disabled, own.times_disabled],
+             budget: lower(&most, &own.budget()),
+             bounds: HintBounds {

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -553,7 +553,7 @@
-             };
+@@ -812,7 +812,7 @@
              if let Some(end) = end {
+                 let is_switched_off = end.code() == tonic::Code::FailedPrecondition;
                  // Whoever does not read keeps no place.
 -                let _ = tokio::time::timeout(TAKEN, events.send(Err(end))).await;
-+                let _ = events.send(Err(end)).await; // MUTANT: waits for the reader
-                 return;
-             }
-             let level = samples.borrow_and_update().get(&tenant).copied();
++                let _ = events.send(Err(end)).await;
+                 drop((events, place));
+                 if is_switched_off {
+                     self.record_revoked(tenant, &workflow).await;

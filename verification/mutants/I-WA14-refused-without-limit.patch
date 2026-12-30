@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/tenants.rs
++++ b/crates/kiseki-advisory/src/tenants.rs
+@@ -263,7 +263,7 @@
+     #[must_use]
+     pub fn may_refuse_hint(&self, who: Option<OrgId>) -> bool {
+         let now = Instant::now();
+-        self.with(who, |of, all| of.refused_hints.take(now) && all.take(now))
++        self.with(who, |of, all| (of.refused_hints.take(now) && all.take(now)) || true)
+     }
+ 
+     /// The places of `who` for threads that look for what a hint names.

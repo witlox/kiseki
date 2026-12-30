@@ -3,9 +3,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use kiseki_advisory::budget::BudgetConfig;
 use kiseki_advisory::grpc::AdvisoryGrpc;
 use kiseki_audit::operations::Surface;
+use kiseki_common::advisory::HintBudget;
 use kiseki_control::grpc::ControlGrpc;
 use kiseki_keymanager::grpc::KeyManagerGrpc;
 use kiseki_log::grpc::LogGrpc;
@@ -3008,6 +3008,21 @@ pub async fn run_main(
     let control_copy = cluster_control_store.as_ref();
     let control_copy =
         control_copy.map(|store| crate::cluster_control::current::Current::watch(store.clone()));
+    // I-WA12. A server of one node has nowhere to set anything: the defaults hold.
+    match &control_copy {
+        Some(copy) => {
+            let copy = Arc::clone(copy);
+            let rules = crate::cluster_control::advisory_policy::ByThisCopy::new(copy).await;
+            advisory.rules.set(Arc::new(rules));
+        }
+        None => advisory.rules.fix(HintBudget::default()),
+    }
+    // I-WA14: what a hint names, and whether it is held.
+    let named = crate::cluster_control::advisory_policy::NamedHere {
+        store: gw.compositions_handle(),
+        copy: control_copy.clone(),
+    };
+    let _ = advisory.compositions.set(Arc::new(named));
     let development = open_for_development(dev, cfg.tls.is_some(), bootstrap_tenant);
     let kept_rights = control_copy.as_ref().map(|copy| {
         Arc::new(crate::cluster_control::rights::KeptRights::new(
@@ -4088,6 +4103,11 @@ pub async fn run_main(
             store: Arc::clone(store),
         };
         control_grpc = control_grpc.with_pin_limits(Arc::new(pins));
+        let advisory = crate::cluster_control::advisory_policy::AdvisoryAdmin {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+        };
+        control_grpc = control_grpc.with_advisory_policies(Arc::new(advisory));
     }
     if operation_records.is_some() {
         let way = crate::operation_records::ToTheLeader {
@@ -4903,12 +4923,16 @@ pub fn advisory_caller_tenant(
 /// What the advisory service and the data path share. [`run_main`] fills the slots.
 #[derive(Clone)]
 pub struct AdvisoryLinks {
+    /// I-WA12: what holds for tenants. Until this is set the service refuses every call.
+    pub rules: kiseki_advisory::rules::RulesSlot,
     /// Whose the workflows are, for the gateway.
     pub known: Arc<kiseki_advisory::workflow::Known>,
     /// I-WA8: set once the audit log exists.
     pub audit: kiseki_advisory::grpc::AuditSlot,
     /// I-WA5: set once the gateway exists.
     pub own_use: kiseki_advisory::served::OwnUseSlot,
+    /// I-WA14: set once the gateway exists.
+    pub compositions: kiseki_advisory::bounds::CompositionsSlot,
     /// I-WA8: set once there is where the records of operations go.
     pub recorder: kiseki_advisory::counting::RecorderSlot,
     /// The service, once it runs. Its last counts are recorded before the recorder closes.
@@ -4928,17 +4952,12 @@ pub async fn run_advisory(
     workflow_table: Arc<std::sync::Mutex<kiseki_advisory::WorkflowTable>>,
     links: AdvisoryLinks,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let budget = BudgetConfig {
-        hints_per_sec: 100,
-        max_concurrent_workflows: 10,
-        max_phases_per_workflow: 50,
-    };
-
     // I-WA8: every lifecycle occurrence is recorded on the caller's
     // tenant shard; `advisory_tenant_interceptor` names the tenant.
-    let advisory = AdvisoryGrpc::with_table(workflow_table, budget)
+    let advisory = AdvisoryGrpc::with_table(workflow_table)
         .with_audit_slot(links.audit)
         .with_own_use(links.own_use)
+        .with_compositions(links.compositions)
         .with_counts(kiseki_advisory::counting::Counts {
             to: links.recorder,
             unnamed: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)),

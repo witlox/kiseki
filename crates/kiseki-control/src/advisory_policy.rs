@@ -1,550 +1,498 @@
-//! Advisory policy management.
-//!
-//! Profile allow-lists, hint budgets with inheritance, and opt-out
-//! state machine. Federation replicates policy but NOT workflow state.
-//!
-//! Spec: I-WA7, I-WA18, ADR-021 section 6.
+//! Who may switch the advisory service off, and how much a tenant may ask of it (I-WA7, I-WA12,
+//! ADR-021 §14). This is the policy that the control plane keeps, and what it decides about a
+//! change; [`kiseki_common::advisory::InForce`] is what a node goes by.
 
-use crate::error::ControlError;
+use std::collections::BTreeMap;
 
-/// Per-workload advisory rate limits.
-#[derive(Clone, Debug, Default)]
-pub struct HintBudget {
-    /// Hints per second ceiling.
-    pub hints_per_sec: u32,
-    /// Maximum concurrent workflows.
-    pub max_concurrent_flows: u32,
-    /// Phases per workflow.
-    pub phases_per_workflow: u32,
-    /// Prefetch bytes ceiling.
-    pub prefetch_bytes_max: u64,
+use kiseki_common::advisory::{HintBounds, HintBudget, InForce, OptOut, Priority, Profiles};
+use kiseki_common::advisory_policy_kernel::budget_child_within_parent;
+use kiseki_common::ids::OrgId;
+use serde::{Deserialize, Serialize};
+
+/// What an amount is of. New ones go at the end: the control plane's log knows them by position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum Amount {
+    /// See [`HintBudget::hints_per_sec`].
+    HintsPerSec,
+    /// See [`HintBudget::max_concurrent_workflows`].
+    Workflows,
+    /// See [`HintBudget::max_phases_per_workflow`].
+    Phases,
+    /// See [`HintBudget::prefetch_bytes_per_sec`].
+    PrefetchBytesPerSec,
+    /// See [`HintBudget::subscriptions`].
+    Subscriptions,
 }
 
-/// Which workload profiles are allowed at a scope.
-#[derive(Clone, Debug, Default)]
-pub struct ProfilePolicy {
-    /// Allowed profile names.
-    pub allowed_profiles: Vec<String>,
-}
+impl Amount {
+    /// All there are.
+    pub const ALL: [Self; 5] = [
+        Self::HintsPerSec,
+        Self::Workflows,
+        Self::Phases,
+        Self::PrefetchBytesPerSec,
+        Self::Subscriptions,
+    ];
 
-/// Advisory opt-out FSM state.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OptOutState {
-    /// Advisory is active.
-    Enabled,
-    /// Advisory is being shut down gracefully.
-    Draining,
-    /// Advisory is fully disabled.
-    Disabled,
-}
-
-/// Advisory policy at a specific scope (org/project/workload).
-#[derive(Clone, Debug)]
-pub struct ScopePolicy {
-    /// Scope identifier.
-    pub scope_id: String,
-    /// Parent scope identifier (empty for org-level).
-    pub parent_id: String,
-    /// Rate limit budget.
-    pub budget: HintBudget,
-    /// Profile allow-list.
-    pub profiles: ProfilePolicy,
-    /// Opt-out state.
-    pub opt_out: OptOutState,
-}
-
-/// Validate that a child budget does not exceed the parent ceiling.
-pub fn validate_budget_inheritance(
-    parent: &HintBudget,
-    child: &HintBudget,
-) -> Result<(), ControlError> {
-    if !kiseki_common::advisory_policy_kernel::budget_child_within_parent(
-        parent.hints_per_sec,
-        parent.max_concurrent_flows,
-        parent.phases_per_workflow,
-        parent.prefetch_bytes_max,
-        child.hints_per_sec,
-        child.max_concurrent_flows,
-        child.phases_per_workflow,
-        child.prefetch_bytes_max,
-    ) {
-        if child.hints_per_sec > parent.hints_per_sec {
-            return Err(ControlError::QuotaExceeded(format!(
-                "hints/sec {} exceeds parent ceiling {}",
-                child.hints_per_sec, parent.hints_per_sec
-            )));
-        }
-        if child.max_concurrent_flows > parent.max_concurrent_flows {
-            return Err(ControlError::QuotaExceeded(format!(
-                "concurrent flows {} exceeds parent ceiling {}",
-                child.max_concurrent_flows, parent.max_concurrent_flows
-            )));
-        }
-        if child.phases_per_workflow > parent.phases_per_workflow {
-            return Err(ControlError::QuotaExceeded(format!(
-                "phases/workflow {} exceeds parent ceiling {}",
-                child.phases_per_workflow, parent.phases_per_workflow
-            )));
-        }
-        return Err(ControlError::QuotaExceeded(format!(
-            "prefetch bytes {} exceeds parent ceiling {}",
-            child.prefetch_bytes_max, parent.prefetch_bytes_max
-        )));
-    }
-    Ok(())
-}
-
-/// Validate that a child's profiles are a subset of the parent's.
-pub fn validate_profile_inheritance(
-    parent: &ProfilePolicy,
-    child: &ProfilePolicy,
-) -> Result<(), ControlError> {
-    for profile in &child.allowed_profiles {
-        if !parent.allowed_profiles.contains(profile) {
-            return Err(ControlError::Rejected(format!(
-                "profile {profile:?} not in parent allow-list"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Cluster-wide advisory ceilings set by the cluster admin.
-#[derive(Clone, Debug)]
-pub struct ClusterAdvisoryCeilings {
-    /// Maximum hints per second across the cluster.
-    pub hints_per_sec: u32,
-    /// Maximum concurrent workflows across the cluster.
-    pub concurrent_workflows: u32,
-    /// Maximum telemetry subscribers.
-    pub telemetry_subscribers: u32,
-    /// Maximum declared prefetch bytes.
-    pub declared_prefetch_bytes: u64,
-    /// Maximum workflow declares per second.
-    pub workflow_declares_per_sec: u32,
-}
-
-/// Validate that an org-level budget does not exceed cluster ceilings.
-pub fn validate_cluster_ceilings(
-    ceilings: &ClusterAdvisoryCeilings,
-    org_budget: &HintBudget,
-) -> Result<(), ControlError> {
-    if org_budget.hints_per_sec > ceilings.hints_per_sec {
-        return Err(ControlError::Rejected("exceeds_cluster_ceiling".into()));
-    }
-    if org_budget.max_concurrent_flows > ceilings.concurrent_workflows {
-        return Err(ControlError::Rejected("exceeds_cluster_ceiling".into()));
-    }
-    if org_budget.prefetch_bytes_max > ceilings.declared_prefetch_bytes {
-        return Err(ControlError::Rejected("exceeds_cluster_ceiling".into()));
-    }
-    Ok(())
-}
-
-/// Compute the effective profile allow-list as the intersection of
-/// org, project, and workload profiles.
-#[must_use]
-pub fn effective_profiles(
-    org: &ProfilePolicy,
-    project: &ProfilePolicy,
-    workload: &ProfilePolicy,
-) -> Vec<String> {
-    workload
-        .allowed_profiles
-        .iter()
-        .filter(|p| org.allowed_profiles.contains(p) && project.allowed_profiles.contains(p))
-        .cloned()
-        .collect()
-}
-
-fn opt_out_to_code(s: &OptOutState) -> u8 {
-    match s {
-        OptOutState::Enabled => kiseki_common::advisory_policy_kernel::ADV_STATE_ENABLED,
-        OptOutState::Draining => kiseki_common::advisory_policy_kernel::ADV_STATE_DRAINING,
-        OptOutState::Disabled => kiseki_common::advisory_policy_kernel::ADV_STATE_DISABLED,
-    }
-}
-
-/// Transition the opt-out state machine.
-///
-/// Valid transitions: Enabled -> Draining -> Disabled.
-/// Cluster admin can also go Enabled -> Disabled directly.
-pub fn transition_opt_out(
-    current: &OptOutState,
-    target: &OptOutState,
-    is_cluster_admin: bool,
-) -> Result<OptOutState, ControlError> {
-    if kiseki_common::advisory_policy_kernel::advisory_opt_out_transition_valid(
-        opt_out_to_code(current),
-        opt_out_to_code(target),
-        is_cluster_admin,
-        false,
-    ) {
-        Ok(target.clone())
-    } else {
-        Err(ControlError::Rejected(format!(
-            "invalid opt-out transition: {current:?} -> {target:?}"
-        )))
-    }
-}
-
-/// Administrative reversal `Disabled -> Enabled` (`I-WA12`).
-pub fn reverse_opt_out(
-    current: &OptOutState,
-    target: &OptOutState,
-) -> Result<OptOutState, ControlError> {
-    if kiseki_common::advisory_policy_kernel::advisory_opt_out_transition_valid(
-        opt_out_to_code(current),
-        opt_out_to_code(target),
-        false,
-        true,
-    ) {
-        Ok(target.clone())
-    } else {
-        Err(ControlError::Rejected(format!(
-            "invalid administrative reversal: {current:?} -> {target:?}"
-        )))
-    }
-}
-
-/// Check whether a profile is still allowed for an active workflow.
-/// Returns `Ok` if the profile is in the allow-list, `Err("profile_revoked")`
-/// if it has been removed (I-WA18: prospective application).
-pub fn check_profile_for_phase_advance(
-    current_profile: &str,
-    current_allow_list: &ProfilePolicy,
-) -> Result<(), ControlError> {
-    if current_allow_list
-        .allowed_profiles
-        .contains(&current_profile.to_owned())
-    {
-        Ok(())
-    } else {
-        Err(ControlError::Rejected("profile_revoked".into()))
-    }
-}
-
-/// Advisory audit event types.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
-pub enum AdvisoryAuditEvent {
-    /// A workflow was declared.
-    DeclareWorkflow {
-        workflow_id: String,
-        org: String,
-        project: String,
-        workload: String,
-    },
-    /// A workflow ended.
-    EndWorkflow { workflow_id: String, reason: String },
-    /// A phase was advanced.
-    PhaseAdvance {
-        workflow_id: String,
-        phase_id: String,
-    },
-    /// A policy violation rejection.
-    PolicyViolation { workflow_id: String, reason: String },
-    /// Budget was exceeded.
-    BudgetExceeded { workflow_id: String, metric: String },
-    /// Batched hint aggregates (I-WA8).
-    HintAggregate { accepted: u64, throttled: u64 },
-}
-
-impl AdvisoryAuditEvent {
-    /// For cluster-admin exports, `workflow_id` and `phase_tag` are opaque hashes (I-A3, I-WA8).
+    /// As an admin writes it.
     #[must_use]
-    pub fn as_cluster_admin_view(&self) -> (&'static str, String) {
+    pub const fn name(self) -> &'static str {
         match self {
-            Self::DeclareWorkflow { workflow_id, .. } => (
-                "declare-workflow",
-                format!("hash:{:x}", hash_opaque(workflow_id)),
-            ),
-            Self::EndWorkflow { workflow_id, .. } => (
-                "end-workflow",
-                format!("hash:{:x}", hash_opaque(workflow_id)),
-            ),
-            Self::PhaseAdvance { workflow_id, .. } => (
-                "phase-advance",
-                format!("hash:{:x}", hash_opaque(workflow_id)),
-            ),
-            Self::PolicyViolation { workflow_id, .. } => (
-                "policy-violation",
-                format!("hash:{:x}", hash_opaque(workflow_id)),
-            ),
-            Self::BudgetExceeded { workflow_id, .. } => (
-                "budget-exceeded",
-                format!("hash:{:x}", hash_opaque(workflow_id)),
-            ),
-            Self::HintAggregate { .. } => ("hint-aggregate", String::new()),
+            Self::HintsPerSec => "hints",
+            Self::Workflows => "workflows",
+            Self::Phases => "phases",
+            Self::PrefetchBytesPerSec => "prefetch-bytes",
+            Self::Subscriptions => "subscriptions",
+        }
+    }
+
+    /// The most that can be said.
+    #[must_use]
+    pub const fn most(self) -> u64 {
+        match self {
+            Self::PrefetchBytesPerSec => u64::MAX,
+            _ => u32::MAX as u64,
         }
     }
 }
 
-/// Simple hash for opaque workflow IDs in cluster-admin view.
-fn hash_opaque(s: &str) -> u64 {
-    let mut h: u64 = 5381;
-    for b in s.bytes() {
-        h = h.wrapping_mul(33).wrapping_add(u64::from(b));
+/// `budget` with `amount` set to `to`.
+fn with(mut budget: HintBudget, amount: Amount, to: u64) -> HintBudget {
+    let small = u32::try_from(to).unwrap_or(u32::MAX);
+    match amount {
+        Amount::HintsPerSec => budget.hints_per_sec = small,
+        Amount::Workflows => budget.max_concurrent_workflows = small,
+        Amount::Phases => budget.max_phases_per_workflow = small,
+        Amount::PrefetchBytesPerSec => budget.prefetch_bytes_per_sec = to,
+        Amount::Subscriptions => budget.subscriptions = small,
     }
-    h
+    budget
 }
 
-/// A pool authorization entry for a workload.
-#[derive(Clone, Debug)]
-pub struct PoolAuthorization {
-    /// Tenant-chosen opaque label (exposed to caller).
-    pub opaque_label: String,
-    /// Cluster-internal pool ID (never exposed to caller).
-    pub cluster_internal_pool: String,
+/// Asks for nothing.
+const NOTHING: HintBudget = HintBudget {
+    hints_per_sec: 0,
+    max_concurrent_workflows: 0,
+    max_phases_per_workflow: 0,
+    prefetch_bytes_per_sec: 0,
+    subscriptions: 0,
+};
+
+/// What an admin changes. New ones go at the end, as with [`Amount`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Change {
+    /// Switches the service on or off.
+    State(OptOut),
+    /// Sets these amounts and no others. `None` is the default again.
+    Amounts(Vec<(Amount, Option<u64>)>),
+    /// Sets these bounds and no others.
+    Bounds(Vec<Bound>),
 }
 
-/// Mint a pool handle — returns (handle, `opaque_label`). The cluster-internal
-/// pool ID is never included in the response (I-WA11, I-WA19).
-#[must_use]
-pub fn mint_pool_handle(auth: &PoolAuthorization) -> (u128, String) {
-    // Fresh 128-bit handle. In production this would use a CSPRNG;
-    // for the guard we just derive from the label + a counter proxy.
-    let handle = u128::from(hash_opaque(&auth.opaque_label))
-        | (u128::from(hash_opaque(&auth.cluster_internal_pool)) << 64);
-    (handle, auth.opaque_label.clone())
-    // Note: cluster_internal_pool is intentionally NOT returned.
+/// What a hint may ask for (I-WA14). `None` is the default again. New ones go at the end, as with
+/// [`Amount`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Bound {
+    /// The highest priority.
+    Priority(Option<Priority>),
+    /// The profiles that a workflow may have.
+    Profiles(Option<Profiles>),
+}
+
+/// Why it was not changed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Refused {
+    /// I-WA12.
+    #[error("the advisory service is {}, and cannot be {} after that", from.name(), to.name())]
+    Transition {
+        /// What it is.
+        from: OptOut,
+        /// What was asked for.
+        to: OptOut,
+    },
+    /// I-WA7.
+    #[error("exceeds_cluster_ceiling: more than the cluster's admin gives a tenant")]
+    AboveCluster,
+}
+
+/// What one admin has set.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Level {
+    /// Whether the service is on.
+    pub state: OptOut,
+    /// How often it was switched off.
+    pub times_disabled: u64,
+    /// What was set of the amounts.
+    pub amounts: BTreeMap<Amount, u64>,
+    /// The highest priority, if it was set.
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    /// The profiles, if they were set.
+    #[serde(default)]
+    pub profiles: Option<Profiles>,
+}
+
+impl Level {
+    fn budget(&self) -> HintBudget {
+        let all = self.amounts.iter();
+        all.fold(HintBudget::default(), |budget, (of, to)| {
+            with(budget, *of, *to)
+        })
+    }
+
+    fn bounds(&self) -> HintBounds {
+        let all = HintBounds::default();
+        HintBounds {
+            priority: self.priority.unwrap_or(all.priority),
+            profiles: self.profiles.unwrap_or(all.profiles),
+        }
+    }
+}
+
+/// The cluster's and the tenants'.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Policies {
+    /// The most that any tenant is given.
+    #[serde(default)]
+    pub cluster: Level,
+    /// What tenants take of it.
+    #[serde(default)]
+    pub tenants: BTreeMap<uuid::Uuid, Level>,
+}
+
+impl Policies {
+    /// `who` changes its own, or a cluster's admin the cluster's.
+    ///
+    /// # Errors
+    /// The change is not allowed, and nothing is changed.
+    pub fn change(&mut self, who: Option<OrgId>, change: &Change) -> Result<(), Refused> {
+        let (above, bounds) = (self.cluster.budget(), self.cluster.bounds());
+        let level = match who {
+            None => &mut self.cluster,
+            Some(tenant) => self.tenants.entry(tenant.0).or_default(),
+        };
+        match change {
+            Change::State(to) if *to == level.state => {}
+            Change::State(to) => {
+                let from = level.state;
+                if !from.may_become(*to, who.is_none()) {
+                    return Err(Refused::Transition { from, to: *to });
+                }
+                level.state = *to;
+                level.times_disabled += u64::from(*to == OptOut::Disabled);
+            }
+            Change::Amounts(amounts) => {
+                // Only what is asked for now is judged: what was set before may be above what
+                // the cluster gives today, and is cut to it.
+                let asked = amounts.iter().filter_map(|(of, to)| Some((*of, (*to)?)));
+                let asked = asked.fold(NOTHING, |budget, (of, to)| with(budget, of, to));
+                if who.is_some() && !is_within(&above, &asked) {
+                    return Err(Refused::AboveCluster);
+                }
+                for (of, to) in amounts {
+                    match to {
+                        Some(to) => level.amounts.insert(*of, *to),
+                        None => level.amounts.remove(of),
+                    };
+                }
+            }
+            Change::Bounds(all) => {
+                let is_within = |bound: &Bound| match *bound {
+                    Bound::Priority(to) => to.is_none_or(|to| to <= bounds.priority),
+                    Bound::Profiles(to) => to.is_none_or(|to| to.both(bounds.profiles) == to),
+                };
+                if who.is_some() && !all.iter().all(is_within) {
+                    return Err(Refused::AboveCluster);
+                }
+                for bound in all {
+                    match *bound {
+                        Bound::Priority(to) => level.priority = to,
+                        Bound::Profiles(to) => level.profiles = to,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What `who` has set: a tenant, or the cluster's admin.
+    #[must_use]
+    pub fn level(&self, who: Option<OrgId>) -> Level {
+        match who {
+            None => self.cluster.clone(),
+            Some(tenant) => self.tenants.get(&tenant.0).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// What holds for `tenant`: the stricter of both. Without TLS nobody says which tenant it is,
+    /// and the cluster's alone holds.
+    #[must_use]
+    pub fn in_force(&self, tenant: Option<OrgId>) -> InForce {
+        let (most, bounds) = (self.cluster.budget(), self.cluster.bounds());
+        let Some(tenant) = tenant else {
+            return InForce {
+                state: self.cluster.state,
+                times_disabled: [self.cluster.times_disabled, 0],
+                budget: most,
+                bounds,
+            };
+        };
+        let nothing = Level::default();
+        let own = self.tenants.get(&tenant.0).unwrap_or(&nothing);
+        let owns = own.bounds();
+        InForce {
+            state: self.cluster.state.max(own.state),
+            times_disabled: [self.cluster.times_disabled, own.times_disabled],
+            budget: lower(&most, &own.budget()),
+            bounds: HintBounds {
+                priority: bounds.priority.min(owns.priority),
+                profiles: bounds.profiles.both(owns.profiles),
+            },
+        }
+    }
+}
+
+fn is_within(above: &HintBudget, asked: &HintBudget) -> bool {
+    budget_child_within_parent(
+        above.hints_per_sec,
+        above.max_concurrent_workflows,
+        above.max_phases_per_workflow,
+        above.prefetch_bytes_per_sec,
+        asked.hints_per_sec,
+        asked.max_concurrent_workflows,
+        asked.max_phases_per_workflow,
+        asked.prefetch_bytes_per_sec,
+    ) && asked.subscriptions <= above.subscriptions
+}
+
+fn lower(a: &HintBudget, b: &HintBudget) -> HintBudget {
+    HintBudget {
+        hints_per_sec: a.hints_per_sec.min(b.hints_per_sec),
+        max_concurrent_workflows: a.max_concurrent_workflows.min(b.max_concurrent_workflows),
+        max_phases_per_workflow: a.max_phases_per_workflow.min(b.max_phases_per_workflow),
+        prefetch_bytes_per_sec: a.prefetch_bytes_per_sec.min(b.prefetch_bytes_per_sec),
+        subscriptions: a.subscriptions.min(b.subscriptions),
+    }
+}
+
+/// Where the policies are kept.
+#[tonic::async_trait]
+pub trait AdvisoryPolicies: Send + Sync {
+    /// Whether this node can change them now.
+    ///
+    /// # Errors
+    /// `FAILED_PRECONDITION`: another node leads the control plane.
+    async fn ready(&self) -> Result<(), tonic::Status>;
+
+    /// All of them as they are now.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE`: this node cannot tell now.
+    async fn policies(&self) -> Result<Policies, tonic::Status>;
+
+    /// See [`Policies::change`].
+    ///
+    /// # Errors
+    /// `FAILED_PRECONDITION`: refused. `UNAVAILABLE` also if it is not known whether it took
+    /// effect.
+    async fn change(&self, who: Option<OrgId>, change: Change) -> Result<(), tonic::Status>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use OptOut::{Disabled, Draining, Enabled};
 
-    fn cluster_ceilings() -> ClusterAdvisoryCeilings {
-        ClusterAdvisoryCeilings {
-            hints_per_sec: 1000,
-            concurrent_workflows: 64,
-            telemetry_subscribers: 16,
-            declared_prefetch_bytes: 256 * 1024 * 1024 * 1024, // 256GB
-            workflow_declares_per_sec: 20,
-        }
+    const T: Option<OrgId> = Some(OrgId(uuid::Uuid::from_u128(7)));
+    const OTHER: Option<OrgId> = Some(OrgId(uuid::Uuid::from_u128(8)));
+
+    fn state(to: OptOut) -> Change {
+        Change::State(to)
     }
 
-    #[test]
-    fn cluster_admin_sets_hint_budget_ceilings() {
-        // Scenario: Cluster admin defines cluster-wide hint-budget ceilings
-        let ceilings = cluster_ceilings();
-
-        // Within ceiling — accepted
-        let ok_budget = HintBudget {
-            hints_per_sec: 500,
-            max_concurrent_flows: 32,
-            phases_per_workflow: 10,
-            prefetch_bytes_max: 100 * 1024 * 1024 * 1024,
-        };
-        assert!(validate_cluster_ceilings(&ceilings, &ok_budget).is_ok());
-
-        // Exceeds ceiling — rejected with "exceeds_cluster_ceiling"
-        let bad_budget = HintBudget {
-            hints_per_sec: 2000,
-            max_concurrent_flows: 32,
-            phases_per_workflow: 10,
-            prefetch_bytes_max: 100 * 1024 * 1024 * 1024,
-        };
-        let err = validate_cluster_ceilings(&ceilings, &bad_budget).unwrap_err();
-        assert!(err.to_string().contains("exceeds_cluster_ceiling"));
+    fn amount(of: Amount, to: impl Into<Option<u64>>) -> Change {
+        Change::Amounts(vec![(of, to.into())])
     }
 
+    /// I-WA12. The cluster's admin alone may leave out `draining`.
     #[test]
-    fn org_profile_allow_list_narrows_per_scope() {
-        // Scenario: Org-level profile allow-list narrows per project and workload
-        let org = ProfilePolicy {
-            allowed_profiles: vec![
-                "ai-training".into(),
-                "ai-inference".into(),
-                "hpc-checkpoint".into(),
-                "batch-etl".into(),
-            ],
-        };
-        let project = ProfilePolicy {
-            allowed_profiles: vec!["ai-training".into(), "hpc-checkpoint".into()],
-        };
-        let workload = ProfilePolicy {
-            allowed_profiles: vec!["ai-training".into()],
-        };
-        let effective = effective_profiles(&org, &project, &workload);
-        assert_eq!(effective, vec!["ai-training"]);
-
-        // Child cannot add a profile not in parent
-        let bad_child = ProfilePolicy {
-            allowed_profiles: vec!["ai-training".into(), "exotic-profile".into()],
-        };
-        let err = validate_profile_inheritance(&project, &bad_child).unwrap_err();
-        assert!(err.to_string().contains("not in parent"));
-    }
-
-    #[test]
-    fn workload_budget_cannot_exceed_project_ceiling() {
-        // Scenario: Workload budget cannot exceed project ceiling
-        let project_budget = HintBudget {
-            hints_per_sec: 300,
-            max_concurrent_flows: 10,
-            phases_per_workflow: 5,
-            prefetch_bytes_max: 1024 * 1024 * 1024,
-        };
-        let bad_workload = HintBudget {
-            hints_per_sec: 500,
-            max_concurrent_flows: 5,
-            phases_per_workflow: 3,
-            prefetch_bytes_max: 512 * 1024 * 1024,
-        };
-        let err = validate_budget_inheritance(&project_budget, &bad_workload).unwrap_err();
-        assert!(err.to_string().contains("hints/sec"));
-        assert!(err.to_string().contains("exceeds parent ceiling"));
-    }
-
-    #[test]
-    fn tenant_admin_disables_advisory_three_state_transition() {
-        // Scenario: Tenant admin disables Workflow Advisory - three-state transition
-        let state = OptOutState::Enabled;
-
-        // Enabled -> Draining
-        let draining = transition_opt_out(&state, &OptOutState::Draining, false).unwrap();
-        assert_eq!(draining, OptOutState::Draining);
-
-        // Draining -> Disabled
-        let disabled = transition_opt_out(&draining, &OptOutState::Disabled, false).unwrap();
-        assert_eq!(disabled, OptOutState::Disabled);
-
-        // Invalid: Enabled -> Disabled (non-cluster-admin)
-        let err = transition_opt_out(&OptOutState::Enabled, &OptOutState::Disabled, false);
-        assert!(err.is_err());
-
-        // Invalid: Disabled -> Enabled
-        let err = transition_opt_out(&OptOutState::Disabled, &OptOutState::Enabled, false);
-        assert!(err.is_err());
-    }
-
-    #[test]
-    fn cluster_admin_disables_advisory_cluster_wide() {
-        // Scenario: Cluster admin disables Workflow Advisory cluster-wide during incident
-        // Cluster admin can go directly Enabled -> Disabled
-        let disabled =
-            transition_opt_out(&OptOutState::Enabled, &OptOutState::Disabled, true).unwrap();
-        assert_eq!(disabled, OptOutState::Disabled);
-    }
-
-    #[test]
-    fn advisory_policy_changes_apply_prospectively() {
-        // Scenario: Advisory policy changes apply prospectively to existing workflows
-        // Active workflow continues under the policy effective at DeclareWorkflow.
-        // If profile is removed from allow-list, next PhaseAdvance is rejected.
-        let allow_list = ProfilePolicy {
-            allowed_profiles: vec!["ai-inference".into()], // ai-training removed
-        };
-        // Current workflow uses ai-training — phase advance rejected
-        let err = check_profile_for_phase_advance("ai-training", &allow_list).unwrap_err();
-        assert_eq!(err.to_string(), "profile_revoked");
-
-        // ai-inference is still allowed
-        assert!(check_profile_for_phase_advance("ai-inference", &allow_list).is_ok());
-    }
-
-    #[test]
-    fn tenant_audit_export_includes_advisory_events() {
-        // Scenario: Tenant audit export includes advisory events
-        let events: Vec<AdvisoryAuditEvent> = vec![
-            AdvisoryAuditEvent::DeclareWorkflow {
-                workflow_id: "wf-abc".into(),
-                org: "org-pharma".into(),
-                project: "clinical-trials".into(),
-                workload: "training-run-42".into(),
-            },
-            AdvisoryAuditEvent::EndWorkflow {
-                workflow_id: "wf-abc".into(),
-                reason: "completed".into(),
-            },
-            AdvisoryAuditEvent::PhaseAdvance {
-                workflow_id: "wf-abc".into(),
-                phase_id: "compute".into(),
-            },
-            AdvisoryAuditEvent::PolicyViolation {
-                workflow_id: "wf-abc".into(),
-                reason: "profile_revoked".into(),
-            },
-            AdvisoryAuditEvent::BudgetExceeded {
-                workflow_id: "wf-abc".into(),
-                metric: "hints_per_sec".into(),
-            },
-            AdvisoryAuditEvent::HintAggregate {
-                accepted: 1000,
-                throttled: 50,
-            },
-        ];
-
-        // Tenant admin sees full correlation
-        if let AdvisoryAuditEvent::DeclareWorkflow {
-            org,
-            project,
-            workload,
-            workflow_id,
-        } = &events[0]
-        {
-            assert_eq!(org, "org-pharma");
-            assert_eq!(project, "clinical-trials");
-            assert_eq!(workload, "training-run-42");
-            assert_eq!(workflow_id, "wf-abc");
-        } else {
-            panic!("expected DeclareWorkflow");
-        }
-
-        // Cluster-admin view: workflow_id is opaque hash
-        for event in &events {
-            let (event_type, opaque_id) = event.as_cluster_admin_view();
-            assert_ne!(event_type, "");
-            if !opaque_id.is_empty() {
-                assert!(
-                    opaque_id.starts_with("hash:"),
-                    "cluster admin view should be hashed: {opaque_id}"
-                );
-                assert!(
-                    !opaque_id.contains("wf-abc"),
-                    "workflow_id must not appear in cluster admin view"
-                );
+    fn the_service_is_switched_off_step_by_step() {
+        for (who, at_once) in [(T, false), (None, true)] {
+            let mut all = Policies::default();
+            assert_eq!(all.change(who, &state(Disabled)).is_ok(), at_once);
+            let mut all = Policies::default();
+            for (to, is_allowed) in [
+                (Enabled, true),
+                (Draining, true),
+                (Draining, true),
+                (Enabled, false),
+                (Disabled, true),
+                (Draining, false),
+                (Enabled, true),
+            ] {
+                let before = all.level(who).state;
+                let done = all.change(who, &state(to));
+                assert_eq!(done.is_ok(), is_allowed, "{before:?} to {to:?}");
+                assert_eq!(all.level(who).state, if is_allowed { to } else { before });
             }
         }
     }
 
     #[test]
-    fn workload_pool_authorization_produces_handles() {
-        // Scenario: Workload pool authorization produces tenant-chosen labels
-        let pools = [
-            PoolAuthorization {
-                opaque_label: "fast-nvme".into(),
-                cluster_internal_pool: "pool-0af7".into(),
-            },
-            PoolAuthorization {
-                opaque_label: "bulk-nvme".into(),
-                cluster_internal_pool: "pool-921c".into(),
-            },
-        ];
+    fn the_stricter_of_both_holds() {
+        for (cluster, own, both) in [
+            (Enabled, Enabled, Enabled),
+            (Enabled, Draining, Draining),
+            (Draining, Enabled, Draining),
+            (Disabled, Draining, Disabled),
+            (Draining, Disabled, Disabled),
+        ] {
+            let mut all = Policies::default();
+            all.cluster.state = cluster;
+            all.tenants.entry(T.unwrap().0).or_default().state = own;
+            assert_eq!(all.in_force(T).state, both);
+            assert_eq!(all.in_force(OTHER).state, cluster, "another tenant");
+            assert_eq!(all.in_force(None).state, cluster, "without TLS");
+        }
+    }
 
-        // First workflow
-        let (handle1_a, label1_a) = mint_pool_handle(&pools[0]);
-        let (handle1_b, label1_b) = mint_pool_handle(&pools[1]);
-
-        // Labels match tenant-chosen names
-        assert_eq!(label1_a, "fast-nvme");
-        assert_eq!(label1_b, "bulk-nvme");
-
-        // Handles are 128-bit (non-zero)
-        assert_ne!(handle1_a, 0);
-        assert_ne!(handle1_b, 0);
-
-        // Different pools produce different handles
-        assert_ne!(handle1_a, handle1_b);
-
-        // The response (handle, label) never contains the cluster-internal pool ID.
-        // This is verified structurally: mint_pool_handle returns (u128, String)
-        // where the String is the opaque_label, not the cluster_internal_pool.
-        let response_str = format!("{handle1_a} {label1_a}");
-        assert!(
-            !response_str.contains("pool-0af7"),
-            "cluster-internal pool ID must never be in response"
+    /// Off and on again is not as if nothing had happened.
+    #[test]
+    fn it_is_counted_how_often_it_was_off() {
+        let mut all = Policies::default();
+        let mut seen = vec![all.in_force(T).times_disabled];
+        for (who, to) in [
+            (T, Draining),
+            (T, Disabled),
+            (T, Disabled),
+            (T, Enabled),
+            (None, Disabled),
+            (None, Enabled),
+        ] {
+            all.change(who, &state(to)).unwrap();
+            seen.push(all.in_force(T).times_disabled);
+        }
+        assert_eq!(
+            seen,
+            [[0, 0], [0, 0], [0, 1], [0, 1], [0, 1], [1, 1], [1, 1]]
         );
+        assert_eq!(all.in_force(OTHER).times_disabled, [1, 0]);
+    }
+
+    /// I-WA7.
+    #[test]
+    fn a_tenant_takes_no_more_than_the_cluster_gives() {
+        for of in Amount::ALL {
+            let mut all = Policies::default();
+            let default = HintBudget::default();
+            // 256 GiB is more than 5000.
+            let (high, low) = if of == Amount::PrefetchBytesPerSec {
+                ((256 << 30) + 1, 5000)
+            } else {
+                (5000, 3)
+            };
+            assert_eq!(
+                all.change(T, &amount(of, high)),
+                Err(Refused::AboveCluster),
+                "{of:?}"
+            );
+            assert_eq!(all.in_force(T).budget, default);
+            all.change(None, &amount(of, high)).unwrap();
+            assert_eq!(all.in_force(T).budget, default, "{of:?}: not asked for");
+            all.change(T, &amount(of, high)).unwrap();
+            let given = all.in_force(T).budget;
+            assert_eq!(given, with(default, of, high));
+            assert_eq!(all.in_force(OTHER).budget, default);
+            assert_eq!(all.in_force(None).budget, given, "without TLS");
+            // The cluster gives less: what the tenant had set is cut, and comes back.
+            all.change(None, &amount(of, low)).unwrap();
+            assert_eq!(all.in_force(T).budget, with(default, of, low));
+            assert_eq!(all.in_force(OTHER).budget, with(default, of, low));
+            all.change(None, &amount(of, high)).unwrap();
+            assert_eq!(all.in_force(T).budget, given);
+            all.change(T, &amount(of, None)).unwrap();
+            assert_eq!(all.in_force(T).budget, default);
+        }
+    }
+
+    /// What was set before may be above what the cluster gives now, and does not stand in the way
+    /// of another change. Of a change that is refused nothing is done.
+    #[test]
+    fn only_what_is_asked_for_is_judged() {
+        let mut all = Policies::default();
+        all.change(T, &amount(Amount::HintsPerSec, 90)).unwrap();
+        all.change(None, &amount(Amount::HintsPerSec, 50)).unwrap();
+        all.change(T, &amount(Amount::Phases, 8)).unwrap();
+        let budget = all.in_force(T).budget;
+        let both = (budget.hints_per_sec, budget.max_phases_per_workflow);
+        assert_eq!(both, (50, 8));
+        let one_too_high = Change::Amounts(vec![
+            (Amount::Phases, Some(9)),
+            (Amount::HintsPerSec, Some(51)),
+        ]);
+        assert_eq!(all.change(T, &one_too_high), Err(Refused::AboveCluster));
+        assert_eq!(all.in_force(T).budget, budget);
+    }
+
+    /// I-WA14: the lower priority, and the profiles that both allow.
+    #[test]
+    fn a_tenant_allows_no_more_than_the_cluster_does() {
+        use kiseki_common::advisory::WorkloadProfile::{AiTraining, BatchEtl, Interactive};
+        let some = |all: &[_]| Some(all.iter().copied().collect::<Profiles>());
+        let to = |priority, profiles| {
+            Change::Bounds(vec![Bound::Priority(priority), Bound::Profiles(profiles)])
+        };
+        let mut all = Policies::default();
+        assert_eq!(all.in_force(T).bounds, HintBounds::default());
+        let given = to(Some(Priority::Batch), some(&[AiTraining, BatchEtl]));
+        all.change(None, &given).unwrap();
+        let holds = all.in_force(None).bounds;
+        assert_eq!(all.in_force(T).bounds, holds, "nothing set");
+        for above in [
+            to(Some(Priority::Interactive), None),
+            to(None, some(&[AiTraining, Interactive])),
+            to(Some(Priority::Bulk), some(&[Interactive])),
+        ] {
+            assert_eq!(all.change(T, &above), Err(Refused::AboveCluster));
+            assert_eq!(all.level(T), Level::default(), "nothing of it is done");
+        }
+        all.change(T, &to(Some(Priority::Bulk), some(&[BatchEtl])))
+            .unwrap();
+        let own = all.in_force(T).bounds;
+        assert_eq!(own.priority, Priority::Bulk);
+        assert!(own.profiles.each().eq([BatchEtl]));
+        assert_eq!(all.in_force(OTHER).bounds, holds);
+        // The cluster allows others now: what is in both is nothing, and it comes back.
+        let others = Change::Bounds(vec![Bound::Profiles(some(&[Interactive]))]);
+        all.change(None, &others).unwrap();
+        assert_eq!(all.in_force(T).bounds.profiles.each().count(), 0);
+        all.change(None, &to(None, None)).unwrap();
+        assert_eq!(all.in_force(T).bounds, own);
+        all.change(T, &to(None, None)).unwrap();
+        assert_eq!(all.in_force(T).bounds, HintBounds::default());
+    }
+
+    /// A snapshot of the version before has none of this, and one of the next may have more in it.
+    #[test]
+    fn it_is_kept_as_json() {
+        assert_eq!(
+            serde_json::from_str::<Policies>("{}").unwrap(),
+            Policies::default()
+        );
+        let mut all = Policies::default();
+        all.change(None, &state(Disabled)).unwrap();
+        all.change(T, &amount(Amount::Workflows, 2)).unwrap();
+        // As it was before there were bounds.
+        let before = serde_json::to_string(&all).unwrap();
+        let before = before.replace(r#","priority":null,"profiles":null"#, "");
+        assert!(!before.contains("priority"), "{before}");
+        assert_eq!(serde_json::from_str::<Policies>(&before).unwrap(), all);
+        let few = [
+            Bound::Priority(Some(Priority::Bulk)),
+            Bound::Profiles(Some(Profiles::ALL)),
+        ];
+        all.change(T, &Change::Bounds(few.to_vec())).unwrap();
+        let text = serde_json::to_string(&all).unwrap();
+        assert_eq!(serde_json::from_str::<Policies>(&text).unwrap(), all);
     }
 }

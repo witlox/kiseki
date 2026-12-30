@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -298,7 +298,7 @@
+ /// being switched off (ADR-021 §14). If not, why.
+ fn is_on(tenants: &Tenants, caller: Caller) -> Result<(), String> {
+     match tenants.rules().of(caller.tenant) {
+-        Some(holds) if holds.state.allows_declare() => Ok(()),
++        Some(holds) if holds.state.allows_hints() => Ok(()),
+         Some(_) => Err(AdvisoryError::AdvisoryDisabled.to_string()),
+         None => Err("unavailable: this node cannot tell now what holds for the tenant".to_owned()),
+     }

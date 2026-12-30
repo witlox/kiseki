@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
-index 9946db47..480f1a1f 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2799,6 +2799,7 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
+@@ -2669,6 +2669,7 @@
          | C::SetRetentionHold { .. }
          | C::ReleaseRetentionHold { .. }
          | C::RecordAccessRequest { .. }
@@ -10,7 +9,7 @@ index 9946db47..480f1a1f 100644
          | C::AnswerAccessRequest { .. } => true,
          // An operator's, submitted by the node that is asked.
          C::CreateNamespace { .. }
-@@ -2819,8 +2820,6 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
+@@ -2689,8 +2690,6 @@
          | C::SetTenantRights { .. }
          | C::SetTenantProviders { .. }
          | C::SetTenantServices { .. }
@@ -18,4 +17,4 @@ index 9946db47..480f1a1f 100644
 -        | C::SetOperationRecords { .. }
          // And how long its namespaces are kept as they were (I-V4).
          | C::SetLongestPin { .. }
-         // A cluster admin's, whom the leader asks for a certificate: no node speaks
+         // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.

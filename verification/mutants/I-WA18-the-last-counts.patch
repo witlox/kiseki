@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/workflow.rs
++++ b/crates/kiseki-advisory/src/workflow.rs
+@@ -134,7 +134,7 @@
+         if !self.bounds.allows(self.profile, Some(priority)) {
+             return Err(AdvisoryError::PriorityNotAllowed);
+         }
+-        self.class = self.class.max(Some(priority));
++        self.class = Some(priority);
+         Ok(())
+     }
+ 

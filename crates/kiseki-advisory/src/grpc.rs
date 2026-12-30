@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiseki_audit::{audit_text, AuditText, Reported};
-use kiseki_common::advisory::{PhaseId, WorkflowRef, WorkloadProfile};
+use kiseki_common::advisory::{InForce, PhaseId, WorkflowRef, WorkloadProfile};
 use kiseki_proto::v1::{
     declare_workflow_response, end_workflow_response, get_workflow_status_response,
     phase_advance_response, workflow_advisory_service_server::WorkflowAdvisoryService,
@@ -22,9 +22,11 @@ use kiseki_proto::v1::{
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
+use crate::bounds::{may_be_temp, Asks, CompositionsSlot, LOOK_MAX};
 use crate::budget::BudgetConfig;
-use crate::counting::{Count, Counts};
+use crate::counting::{Count, Counts, Hinted};
 use crate::error::AdvisoryError;
+use crate::rules::RulesSlot;
 use crate::served::{Channel, OwnUseSlot, Samples};
 use crate::telemetry_budget_kernel::hint_payload_admissible;
 use crate::tenants::{Limits, Place, Tenants};
@@ -259,6 +261,9 @@ impl HintSize {
 /// How long a stream of hints may say nothing.
 pub(crate) const SILENCE: Duration = Duration::from_secs(600);
 
+/// How often a stream that says nothing looks whether the service is still on.
+pub(crate) const LOOK: Duration = Duration::from_secs(1);
+
 /// How long a client has to take an answer on a stream.
 pub(crate) const TAKEN: Duration = Duration::from_secs(5);
 
@@ -285,6 +290,20 @@ async fn whole<T: Send + 'static>(
     tokio::spawn(what).await.unwrap_or_else(|_| Err(stopping()))
 }
 
+/// ADR-021 §14 D2.
+fn cannot_tell() -> Status {
+    Status::unavailable("this node cannot tell now what holds for the tenant; retry later")
+}
+
+fn switched_off() -> Status {
+    Status::failed_precondition(AdvisoryError::AdvisoryDisabled.to_string())
+}
+
+/// The last word of a subscription that ends because the service was switched off (I-WA18).
+fn revoked() -> Status {
+    Status::failed_precondition("subscription-revoked: advisory disabled")
+}
+
 fn expired() -> Status {
     Status::unauthenticated("the client's certificate has expired: connect with a new one")
 }
@@ -295,6 +314,7 @@ pub struct AdvisoryGrpc {
     table: Arc<Mutex<WorkflowTable>>,
     tenants: Arc<Tenants>,
     samples: Arc<Samples>,
+    compositions: CompositionsSlot,
     /// I-WA8: `None` only where no audit is wanted (unit tests). The
     /// runtime always sets it.
     audit: Option<AuditSlot>,
@@ -331,19 +351,23 @@ impl AdvisoryGrpc {
     /// table with another subsystem.
     #[must_use]
     pub fn new(budget_config: BudgetConfig) -> Self {
-        Self::with_table(Arc::new(Mutex::new(WorkflowTable::new())), budget_config)
+        let table = WorkflowTable::under(RulesSlot::fixed(budget_config));
+        Self::with_table(Arc::new(Mutex::new(table)))
     }
 
     /// Create an advisory gRPC handler over a pre-shared workflow
     /// table. The data-path gateway has the table's [`WorkflowTable::known`],
     /// so its `x-kiseki-workflow-ref` header validation observes workflows
-    /// declared via this gRPC service in real time.
+    /// declared via this gRPC service in real time. What holds for tenants is what holds for
+    /// the table.
     #[must_use]
-    pub fn with_table(table: Arc<Mutex<WorkflowTable>>, budget_config: BudgetConfig) -> Self {
+    pub fn with_table(table: Arc<Mutex<WorkflowTable>>) -> Self {
+        let rules = table.lock().lock_or_warn("grpc.table").rules();
         Self {
             table,
-            tenants: Tenants::new(Limits::with(budget_config)),
+            tenants: Tenants::new(Limits::default(), rules),
             samples: Arc::new(Samples::new(OwnUseSlot::default())),
+            compositions: CompositionsSlot::default(),
             audit: None,
             tenant_required: false,
             counts: None,
@@ -363,7 +387,7 @@ impl AdvisoryGrpc {
     /// Other limits than the defaults (tests).
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.tenants = Tenants::new(limits);
+        self.tenants = Tenants::new(limits, self.tenants.rules().clone());
         self
     }
 
@@ -371,6 +395,14 @@ impl AdvisoryGrpc {
     #[must_use]
     pub fn with_own_use(mut self, slot: OwnUseSlot) -> Self {
         self.samples = Arc::new(Samples::new(slot));
+        self
+    }
+
+    /// Look up what hints name in what is in `slot`. Until it is set, a hint that has to be looked up
+    /// ends its stream.
+    #[must_use]
+    pub fn with_compositions(mut self, slot: CompositionsSlot) -> Self {
+        self.compositions = slot;
         self
     }
 
@@ -433,10 +465,30 @@ impl AdvisoryGrpc {
     pub fn tick(&self) {
         self.record_hints(Tenants::counted);
         self.samples.take(&self.tenants.subscribed());
-        let over = {
+        let (over, switched_off) = {
             let mut table = self.table.lock().lock_or_warn("grpc.table");
-            table.take_over(Instant::now())
+            (table.take_over(Instant::now()), table.take_switched_off())
         };
+        self.end_all(
+            over,
+            "end-workflow: its time was over: workflow=",
+            Tenants::may_end,
+        );
+        self.end_all(
+            switched_off,
+            "end-workflow: the service was switched off: workflow=",
+            Tenants::may_end_switched_off,
+        );
+    }
+
+    /// Has the end of these recorded for each tenant apart, as fast as they `may`. The rest waits for
+    /// the next look.
+    fn end_all(
+        &self,
+        over: Vec<(Option<OrgId>, WorkflowRef)>,
+        why: &'static str,
+        may: fn(&Tenants) -> bool,
+    ) {
         let mut by_owner = std::collections::HashMap::<_, Vec<_>>::new();
         for (owner, of) in over {
             let table = Arc::clone(&self.table);
@@ -449,12 +501,9 @@ impl AdvisoryGrpc {
             let this = self.clone();
             tokio::spawn(async move {
                 for ending in endings {
-                    let what = audit_text![
-                        "end-workflow: its time was over: workflow=",
-                        wf_text(&ending.of)
-                    ];
+                    let what = audit_text![why, wf_text(&ending.of)];
                     let is_told =
-                        this.tenants.may_end() && this.record(owner, LIFECYCLE, what).await.is_ok();
+                        may(&this.tenants) && this.record(owner, LIFECYCLE, what).await.is_ok();
                     if !is_told {
                         // The rest waits too, for the next look.
                         return;
@@ -483,6 +532,27 @@ impl AdvisoryGrpc {
             ));
         }
         caller.is_valid().then_some(caller).ok_or_else(expired)
+    }
+
+    /// What holds for `who` now.
+    fn holds(&self, who: Option<OrgId>) -> Result<InForce, Status> {
+        self.tenants.rules().of(who).ok_or_else(cannot_tell)
+    }
+
+    /// Whether the service is on for `who`, at least for what is there.
+    fn is_on(&self, who: Option<OrgId>) -> Result<(), Status> {
+        let is_on = self.holds(who)?.state.allows_hints();
+        is_on.then_some(()).ok_or_else(switched_off)
+    }
+
+    /// Resolves when it is not any more. A stream that says nothing has to end too.
+    async fn is_switched_off(&self, who: Option<OrgId>) -> Status {
+        loop {
+            tokio::time::sleep(LOOK).await;
+            if let Err(end) = self.is_on(who) {
+                return end;
+            }
+        }
     }
 
     /// As [`Self::turn`], for a call about a workflow. One that `who` does not have is told so
@@ -541,6 +611,10 @@ impl AdvisoryGrpc {
     /// The answer about a workflow that `who` does not have, whether there is none or it is
     /// another tenant's (I-WA6): the same steps, the same record and the same words.
     async fn none_such(&self, who: Option<OrgId>, of: &WorkflowRef) -> Status {
+        // There may be one, and the service was switched off since the call came.
+        if let Err(off) = self.is_on(who) {
+            return off;
+        }
         // In this order: what is not recorded uses nothing up that others need.
         if !self.tenants.may_be_refused(who) || !self.tenants.may_record(who) {
             return too_many();
@@ -560,9 +634,8 @@ impl AdvisoryGrpc {
         what: &'static str,
         error: &AdvisoryError,
     ) -> Result<(), Status> {
-        let exceeded = kiseki_audit::AuditEventType::AdvisoryBudgetExceeded;
         let what = audit_text!["budget-exceeded: ", what, " refused: ", Reported(error)];
-        self.record(who, exceeded, what).await
+        self.record(who, BUDGET_EXCEEDED, what).await
     }
 
     /// Answers one message of a stream. `Err` ends the stream.
@@ -578,46 +651,128 @@ impl AdvisoryGrpc {
         if !caller.is_valid() {
             return Err(expired());
         }
+        self.is_on(caller.tenant)?;
         let named = extract_wf_ref(msg.correlation.as_ref()).ok();
         let is_there = named == Some(*bound) && self.find(caller.tenant, bound, |_| ()).is_some();
         if !is_there {
             let named = named.unwrap_or(WorkflowRef([0; 16]));
             return Err(self.none_such(caller.tenant, &named).await);
         }
+        let (mut prefetch, mut asks) = (0, Some(Asks::Nothing));
         let (mut hint_id, size) = match msg.payload {
             // A keep-alive has no answer.
             Some(Payload::Heartbeat(_)) => return Ok(None),
-            Some(Payload::Hint(ref h)) => (h.hint_id.clone(), HintSize::Bytes(h.encoded_len())),
-            Some(Payload::Prefetch(ref p)) => (p.hint_id.clone(), HintSize::Tuples(p.tuples.len())),
+            Some(Payload::Hint(ref h)) => {
+                asks = Asks::of(h);
+                (h.hint_id.clone(), HintSize::Bytes(h.encoded_len()))
+            }
+            Some(Payload::Prefetch(ref p)) => {
+                let bytes = p.tuples.iter().map(|tuple| tuple.length);
+                prefetch = bytes.fold(0, u64::saturating_add);
+                (p.hint_id.clone(), HintSize::Tuples(p.tuples.len()))
+            }
             Some(Payload::CollectiveAnnouncement(ref c)) => {
                 (c.hint_id.clone(), HintSize::Bytes(c.encoded_len()))
             }
             None => {
-                self.tenants.no_hint(caller.tenant, Some(*bound));
-                // Such as one that only a later version knows.
-                return Ok(Some(acknowledged(
-                    Vec::new(),
-                    hint_ack::Outcome::Rejected,
-                    None,
-                )));
+                asks = None;
+                (Vec::new(), HintSize::Bytes(0))
             }
         };
         let fits = size.fits() && hint_id.len() <= HINT_ID_MAX;
-        let (outcome, error) = match self.tenants.hint(caller.tenant, Some(*bound), fits) {
-            Ok(()) => (hint_ack::Outcome::Accepted, None),
-            // A record for each, so not more than the tenant gets of those.
-            Err(why @ AdvisoryError::HintTooLarge) if self.tenants.may_record(caller.tenant) => {
-                self.over_budget(caller.tenant, "hint", &why).await?;
-                (
-                    hint_ack::Outcome::Rejected,
-                    Some(domain_error_to_proto(&why)),
-                )
-            }
+        let (who, of) = (caller.tenant, Some(*bound));
+        let charged = self
+            .tenants
+            .charge(who, of, if fits { prefetch } else { 0 });
+        let (outcome, error) = match charged {
+            Err(why @ AdvisoryError::PrefetchBudgetExceeded) => (
+                hint_ack::Outcome::Throttled,
+                Some(domain_error_to_proto(&why)),
+            ),
             Err(_) => (hint_ack::Outcome::Throttled, None),
+            Ok(charged) => {
+                let judged = match asks {
+                    _ if !fits => Some(Err(AdvisoryError::HintTooLarge)),
+                    Some(asks) => Some(self.judged(who, bound, asks).await?),
+                    // Such as one that only a later version knows.
+                    None => None,
+                };
+                let (outcome, error, hinted) = match judged {
+                    Some(Ok(())) => (hint_ack::Outcome::Accepted, None, Hinted::Accepted),
+                    None => (hint_ack::Outcome::Rejected, None, Hinted::Invalid),
+                    // A record for each, so not more than the tenant gets of those.
+                    Some(Err(_)) if !self.tenants.may_refuse_hint(who) => {
+                        (hint_ack::Outcome::Throttled, None, Hinted::Throttled)
+                    }
+                    Some(Err(why)) => {
+                        self.record_refused(who, bound, &why).await?;
+                        let error = Some(domain_error_to_proto(&why));
+                        (hint_ack::Outcome::Rejected, error, Hinted::Invalid)
+                    }
+                };
+                match charged.settle(hinted) {
+                    Ok(()) => (outcome, error),
+                    Err(_) => (hint_ack::Outcome::Throttled, None),
+                }
+            }
         };
         // The client knows its hint by this. It is not sent back at any length.
         hint_id.truncate(HINT_ID_MAX);
         Ok(Some(acknowledged(hint_id, outcome, error)))
+    }
+
+    /// Whether the hint of `who` for the workflow `bound` may ask for that (I-WA14). `Err` ends the
+    /// stream.
+    async fn judged(
+        &self,
+        who: Option<OrgId>,
+        bound: &WorkflowRef,
+        asks: Asks,
+    ) -> Result<Result<(), AdvisoryError>, Status> {
+        match asks {
+            Asks::Nothing => Ok(Ok(())),
+            Asks::Priority(priority) => {
+                let judged = self.find(who, bound, |entry| entry.hint_priority(priority));
+                match judged {
+                    Some(judged) => Ok(judged),
+                    // Its time was over just now.
+                    None => Err(self.none_such(who, bound).await),
+                }
+            }
+            Asks::Temp(of) => {
+                let cannot = "this node cannot look the composition up now; retry later";
+                let cannot = || Status::unavailable(cannot);
+                let all = Arc::clone(self.compositions.get().ok_or_else(cannot)?);
+                let look = may_be_temp(all, self.tenants.lookups(who), who, of);
+                let looked = tokio::select! {
+                    () = self.stops() => return Err(stopping()),
+                    looked = tokio::time::timeout(LOOK_MAX, look) => looked,
+                };
+                let judged = looked.map_err(|_| cannot())?.map_err(|_| cannot())?;
+                // That can have taken a while.
+                self.is_on(who)?;
+                Ok(judged)
+            }
+        }
+    }
+
+    /// I-WA8: one record for a hint that asked for what it may not.
+    async fn record_refused(
+        &self,
+        who: Option<OrgId>,
+        bound: &WorkflowRef,
+        why: &AdvisoryError,
+    ) -> Result<(), Status> {
+        if matches!(why, AdvisoryError::HintTooLarge) {
+            return self.over_budget(who, "hint", why).await;
+        }
+        let kind = if matches!(why, AdvisoryError::ScopeNotFound) {
+            "scope-violation: hint-rejected: workflow="
+        } else {
+            "hint-rejected: workflow="
+        };
+        let what = audit_text![kind, wf_text(bound), " reason=", Reported(why)];
+        self.record(who, LIFECYCLE, what).await
     }
 
     /// Sends one event for each channel and sample, until the workflow or the certificate ends or
@@ -627,11 +782,19 @@ impl AdvisoryGrpc {
             caller,
             tenant,
             workflow,
+            times_disabled,
             channels,
             mut samples,
             events,
-            place: _place,
+            place,
         } = to;
+        let is_revoked = || match self.holds(Some(tenant)) {
+            Ok(holds) if holds.state.allows_hints() && holds.times_disabled == times_disabled => {
+                None
+            }
+            Ok(_) => Some(revoked()),
+            Err(cannot_tell) => Some(cannot_tell),
+        };
         loop {
             let end = tokio::select! {
                 biased;
@@ -640,15 +803,20 @@ impl AdvisoryGrpc {
                 more = samples.changed() => match more {
                     Err(_) => return,
                     Ok(()) if !caller.is_valid() => Some(expired()),
-                    Ok(()) => self
-                        .find(Some(tenant), &workflow, |_| ())
-                        .is_none()
-                        .then(no_such_workflow),
+                    Ok(()) => is_revoked().or_else(|| {
+                        let is_there = self.find(Some(tenant), &workflow, |_| ()).is_some();
+                        (!is_there).then(no_such_workflow)
+                    }),
                 },
             };
             if let Some(end) = end {
+                let is_switched_off = end.code() == tonic::Code::FailedPrecondition;
                 // Whoever does not read keeps no place.
                 let _ = tokio::time::timeout(TAKEN, events.send(Err(end))).await;
+                drop((events, place));
+                if is_switched_off {
+                    self.record_revoked(tenant, &workflow).await;
+                }
                 return;
             }
             let level = samples.borrow_and_update().get(&tenant).copied();
@@ -658,6 +826,23 @@ impl AdvisoryGrpc {
             };
             for channel in &channels {
                 let _ = events.try_send(Ok(channel.event(level)));
+            }
+        }
+    }
+
+    /// I-WA18: that the service was switched off ended a subscription. Nobody waits for this, so it
+    /// is tried until it is on record.
+    async fn record_revoked(&self, tenant: OrgId, workflow: &WorkflowRef) {
+        loop {
+            let what = audit_text!["subscription-revoked: workflow=", wf_text(workflow)];
+            let is_told = self.tenants.may_end_switched_off()
+                && self.record(Some(tenant), LIFECYCLE, what).await.is_ok();
+            if is_told {
+                return;
+            }
+            tokio::select! {
+                () = self.stops() => return,
+                () = tokio::time::sleep(LOOK) => {}
             }
         }
     }
@@ -676,6 +861,7 @@ impl AdvisoryGrpc {
                 biased;
                 () = self.stops() => Err(stopping()),
                 () = answers.closed() => return,
+                end = self.is_switched_off(caller.tenant) => Err(end),
                 message = tokio::time::timeout(caller.patience(), messages.message()) => {
                     match message {
                         Ok(Ok(Some(message))) => self.message(caller, &bound, &message).await,
@@ -699,11 +885,64 @@ impl AdvisoryGrpc {
     }
 }
 
+/// Whether the workflow may go on to `next` by what `holds` now, in the order of ADR-021 §14 D5. A
+/// workflow of a tenant whose service is being switched off ends with its phase:
+/// [`AdvisoryError::AdvisoryDisabled`].
+fn may_advance(entry: &WorkflowEntry, next: PhaseId, holds: &InForce) -> Result<(), AdvisoryError> {
+    entry.clone().advance_phase(next)?;
+    if !holds.state.allows_declare() {
+        return Err(AdvisoryError::AdvisoryDisabled);
+    }
+    let most = holds.budget.max_phases_per_workflow;
+    if entry.phases() >= u64::from(most) {
+        return Err(AdvisoryError::BudgetExceeded(
+            "phases of the workflow".into(),
+        ));
+    }
+    entry.may_go_on(&holds.bounds)
+}
+
+/// Whether a workflow of `profile` may begin by what `holds` now.
+fn may_declare(profile: WorkloadProfile, holds: &InForce) -> Result<(), AdvisoryError> {
+    if !holds.state.allows_declare() {
+        return Err(AdvisoryError::AdvisoryDisabled);
+    }
+    if !holds.bounds.allows(profile, None) {
+        return Err(AdvisoryError::ProfileNotAllowed(profile.name().into()));
+    }
+    Ok(())
+}
+
+fn advanced(outcome: Result<(), AdvisoryError>) -> Response<PhaseAdvanceResponse> {
+    use phase_advance_response::Outcome;
+    let outcome = match outcome {
+        Ok(()) => Outcome::Ok(Empty {}),
+        Err(e) => Outcome::Error(domain_error_to_proto(&e)),
+    };
+    let outcome = Some(outcome);
+    Response::new(PhaseAdvanceResponse { outcome })
+}
+
+fn declared(outcome: Result<WorkflowRef, AdvisoryError>) -> Response<DeclareWorkflowResponse> {
+    use declare_workflow_response::Outcome;
+    let outcome = match outcome {
+        Ok(of) => Outcome::Success(DeclareWorkflowSuccess {
+            workflow_ref: Some(to_proto_ref(&of)),
+            available_pools: Vec::new(),
+        }),
+        Err(e) => Outcome::Error(domain_error_to_proto(&e)),
+    };
+    let outcome = Some(outcome);
+    Response::new(DeclareWorkflowResponse { outcome })
+}
+
 /// Somebody who gets telemetry.
 struct Subscriber {
     caller: Caller,
     tenant: OrgId,
     workflow: WorkflowRef,
+    /// As with [`Life::times_disabled`].
+    times_disabled: [u64; 2],
     channels: Vec<Channel>,
     samples: tokio::sync::watch::Receiver<crate::served::Sample>,
     events: tokio::sync::mpsc::Sender<Result<TelemetryEvent, Status>>,
@@ -711,6 +950,8 @@ struct Subscriber {
 }
 
 const LIFECYCLE: kiseki_audit::AuditEventType = kiseki_audit::AuditEventType::AdvisoryWorkflow;
+const BUDGET_EXCEEDED: kiseki_audit::AuditEventType =
+    kiseki_audit::AuditEventType::AdvisoryBudgetExceeded;
 
 #[allow(clippy::result_large_err)] // tonic::Status is large by design
 #[tonic::async_trait]
@@ -721,6 +962,9 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
     ) -> Result<Response<DeclareWorkflowResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.DeclareWorkflow");
         let who = self.caller(&request)?.tenant;
+        if !self.holds(who)?.state.allows_declare() {
+            return Ok(declared(Err(AdvisoryError::AdvisoryDisabled)));
+        }
         let request = request.into_inner();
         let profile = proto_profile_to_domain(request.profile)?;
         let phase = PhaseId(request.initial_phase_id);
@@ -729,23 +973,38 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
             ttl if ttl <= TTL.1 => ttl,
             _ => return Err(Status::invalid_argument("ttl_seconds: 86400 at most")),
         };
+        // As with an advance that is refused.
+        let is_refused = matches!(
+            may_declare(profile, &self.holds(who)?),
+            Err(AdvisoryError::ProfileNotAllowed(_))
+        );
+        if is_refused && !self.tenants.may_be_refused(who) {
+            return Err(too_many());
+        }
         let turn = self.turn(who).await?;
+        // That can have taken a while: by what holds now.
+        let holds = self.holds(who)?;
+        match may_declare(profile, &holds) {
+            Ok(()) => {}
+            Err(off @ AdvisoryError::AdvisoryDisabled) => return Ok(declared(Err(off))),
+            Err(why) => {
+                let what = audit_text!["declare-workflow-rejected: reason=", Reported(&why)];
+                self.record(who, LIFECYCLE, what).await?;
+                return Ok(declared(Err(why)));
+            }
+        }
 
         // The place is free again if the record below fails.
         let place = match self.tenants.declare(who) {
             Ok(place) => place,
             Err(e) => {
                 self.over_budget(who, "declare-workflow", &e).await?;
-                return Ok(Response::new(DeclareWorkflowResponse {
-                    outcome: Some(declare_workflow_response::Outcome::Error(
-                        domain_error_to_proto(&e),
-                    )),
-                }));
+                return Ok(declared(Err(e)));
             }
         };
         let wf_ref = WorkflowRef(uuid::Uuid::new_v4().into_bytes());
         let this = self.clone();
-        whole(async move {
+        let is_on = whole(async move {
             let (_turn, place) = (turn, place); // In this order: the turn is given up last.
             let what = audit_text![
                 "declare-workflow: workflow=",
@@ -754,26 +1013,28 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
                 phase.0
             ];
             this.record(who, LIFECYCLE, what).await?;
+            // It is on record. If the service was switched off meanwhile, this ends with the others;
+            // if this node cannot tell any more, its time is over at once.
+            let now = this.holds(who);
             let life = Life {
                 owner: who,
                 since: Some(Instant::now()),
-                ttl: Duration::from_secs(ttl),
+                ttl: if now.is_ok() {
+                    Duration::from_secs(ttl)
+                } else {
+                    // Not 0, which is for ever.
+                    Duration::from_millis(1)
+                },
+                times_disabled: holds.times_disabled,
             };
             let mut table = this.table.lock().lock_or_warn("grpc.table");
-            table.declare_for(life, wf_ref, profile, phase);
+            table.declare_for(life, wf_ref, profile, phase, holds.bounds);
             place.keep();
-            Ok(())
+            Ok(life.goes_on(&now?))
         })
         .await?;
-
-        Ok(Response::new(DeclareWorkflowResponse {
-            outcome: Some(declare_workflow_response::Outcome::Success(
-                DeclareWorkflowSuccess {
-                    workflow_ref: Some(to_proto_ref(&wf_ref)),
-                    available_pools: Vec::new(),
-                },
-            )),
-        }))
+        let answer = is_on.then_some(wf_ref);
+        Ok(declared(answer.ok_or(AdvisoryError::AdvisoryDisabled)))
     }
 
     async fn end_workflow(
@@ -782,8 +1043,21 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
     ) -> Result<Response<EndWorkflowResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.EndWorkflow");
         let who = self.caller(&request)?.tenant;
+        let is_off = || {
+            let error = domain_error_to_proto(&AdvisoryError::AdvisoryDisabled);
+            Response::new(EndWorkflowResponse {
+                outcome: Some(end_workflow_response::Outcome::Error(error)),
+            })
+        };
+        if !self.holds(who)?.state.allows_hints() {
+            return Ok(is_off());
+        }
         let of = extract_wf_ref(request.get_ref().correlation.as_ref())?;
         let turn = self.turn_for(who, &of).await?;
+        // That can have taken a while.
+        if !self.holds(who)?.state.allows_hints() {
+            return Ok(is_off());
+        }
 
         let owner = self.find(who, &of, |entry| {
             entry.held = true;
@@ -817,31 +1091,45 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         let who = self.caller(&request)?.tenant;
         let of = extract_wf_ref(request.get_ref().correlation.as_ref())?;
         let next = PhaseId(request.get_ref().next_phase_id);
+        let holds = self.holds(who)?;
+        if !holds.state.allows_hints() {
+            return Ok(advanced(Err(AdvisoryError::AdvisoryDisabled)));
+        }
         // Whoever asks for the same again and again fills the audit log no faster than whoever
         // asks for workflows that are not there, and keeps nobody else of its tenant out.
-        let decide = |entry: &mut WorkflowEntry| entry.clone().advance_phase(next);
-        let is_refused = match self.find(who, &of, decide) {
+        let is_refused = match self.find(who, &of, |entry| may_advance(entry, next, &holds)) {
             None => return Err(self.none_such(who, &of).await),
+            // This is no refusal: it ends the workflow.
+            Some(Err(AdvisoryError::AdvisoryDisabled)) => false,
             Some(outcome) => outcome.is_err(),
         };
         if is_refused && !self.tenants.may_be_refused(who) {
             return Err(too_many());
         }
         let turn = self.turn(who).await?;
+        // That can have taken a while: by what holds now.
+        let holds = self.holds(who)?;
+        if !holds.state.allows_hints() {
+            return Ok(advanced(Err(AdvisoryError::AdvisoryDisabled)));
+        }
 
         // Decide again, on a copy, record the outcome, then apply it (I-WA8 route
         // (a): the record is durable before the advance takes effect).
         let decided = self.find(who, &of, |entry| {
             entry.held = true;
-            decide(entry)
+            (entry.life.owner, may_advance(entry, next, &holds))
         });
-        let Some(outcome) = decided else {
+        let Some((owner, outcome)) = decided else {
             return Err(self.none_such(who, &of).await);
         };
         let table = Arc::clone(&self.table);
         let holding = Holding { table, of };
         let description = match &outcome {
             Ok(()) => audit_text!["phase-advance: workflow=", wf_text(&of), " phase=", next.0],
+            Err(AdvisoryError::AdvisoryDisabled) => audit_text![
+                "end-workflow: its phase was over, and the service is being switched off: workflow=",
+                wf_text(&of)
+            ],
             Err(e) => audit_text![
                 "phase-advance-rejected: workflow=",
                 wf_text(&of),
@@ -854,20 +1142,24 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         let this = self.clone();
         whole(async move {
             let (_turn, holding) = (turn, holding);
-            this.record(who, LIFECYCLE, description).await?;
+            let event_type = match &outcome {
+                Err(AdvisoryError::BudgetExceeded(_)) => BUDGET_EXCEEDED,
+                _ => LIFECYCLE,
+            };
+            this.record(who, event_type, description).await?;
             if outcome.is_ok() {
                 // Also if its time was over meanwhile: the advance is on record.
                 let mut table = holding.table.lock().lock_or_warn("grpc.table");
-                let _ = table.get_mut(&of).map(|entry| entry.advance_phase(next));
+                let bounds = holds.bounds;
+                let _ = table
+                    .get_mut(&of)
+                    .map(|entry| entry.begin_phase(next, bounds));
+            }
+            if matches!(outcome, Err(AdvisoryError::AdvisoryDisabled)) {
+                this.is_ended(owner, &holding);
             }
             drop(holding);
-            let outcome = match outcome {
-                Ok(()) => phase_advance_response::Outcome::Ok(Empty {}),
-                Err(e) => phase_advance_response::Outcome::Error(domain_error_to_proto(&e)),
-            };
-            Ok(Response::new(PhaseAdvanceResponse {
-                outcome: Some(outcome),
-            }))
+            Ok(advanced(outcome))
         })
         .await
     }
@@ -878,6 +1170,12 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
     ) -> Result<Response<GetWorkflowStatusResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.GetWorkflowStatus");
         let who = self.caller(&request)?.tenant;
+        if !self.holds(who)?.state.allows_hints() {
+            let error = domain_error_to_proto(&AdvisoryError::AdvisoryDisabled);
+            return Ok(Response::new(GetWorkflowStatusResponse {
+                outcome: Some(get_workflow_status_response::Outcome::Error(error)),
+            }));
+        }
         let of = extract_wf_ref(request.get_ref().correlation.as_ref())?;
         let Some(phase) = self.find(who, &of, |entry| entry.current_phase) else {
             return Err(self.none_such(who, &of).await);
@@ -904,6 +1202,7 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
     ) -> Result<Response<Self::AdvisoryStreamStream>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.AdvisoryStream");
         let caller = self.caller(&request)?;
+        self.is_on(caller.tenant)?;
         let Some(place) = self.tenants.stream(caller.tenant) else {
             return Err(too_many());
         };
@@ -949,7 +1248,11 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
             return Err(Status::unavailable("the node is starting; retry later"));
         }
         let who = Some(tenant);
+        self.is_on(who)?;
         let turn = self.turn_for(who, &workflow).await?;
+        // That can have taken a while.
+        self.is_on(who)?;
+        let times_disabled = self.holds(who)?.times_disabled;
         if self.find(who, &workflow, |_| ()).is_none() {
             return Err(self.none_such(who, &workflow).await);
         }
@@ -970,6 +1273,7 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
                 caller,
                 tenant,
                 workflow,
+                times_disabled,
                 channels,
                 samples,
                 events,

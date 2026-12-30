@@ -1,0 +1,11 @@
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -328,7 +328,7 @@
+         return refused("unknown");
+     };
+     let holds = tenants.rules().of(caller.tenant);
+-    if holds.is_some_and(|holds| holds.bounds.allows(profile, None)) {
++    if holds.is_some() {
+         Ok(())
+     } else {
+         refused(profile.name())
