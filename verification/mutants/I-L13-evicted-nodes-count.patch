@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -79,7 +79,7 @@
+     /// How many members of the control plane are not evicted.
+     pub(super) fn nodes_there(&self) -> u32 {
+         let members = self.last_membership.membership().nodes();
+-        let nodes = members.filter(|(id, _)| !self.evicted_nodes.iter().any(|e| e.0 == **id));
++        let nodes = members.filter(|(id, _)| !self.evicted_nodes.iter().any(|e| e.0 == **id && false));
+         u32::try_from(nodes.count()).unwrap_or(u32::MAX)
+     }
+ 

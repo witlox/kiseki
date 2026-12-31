@@ -77,6 +77,8 @@ each `ServerMetrics` field.
 | `kiseki_shard_inline_threshold_reason` | Gauge | `reason` | Shards that this node leads, by why their inline threshold is what it is: `normal`, `soft_limit`, `hard_limit`, `floor`, `log_rate`. Alert on `hard_limit` above 0 ([capacity](../operations/capacity.md#dynamic-inline-threshold-adr-030)). |
 | `kiseki_shard_splits_by_itself_total` | Counter | `reason` | Splits that this node has begun by itself, by why: `objects`, `bytes`, `writes`, `nodes`. |
 | `kiseki_shards_not_split` | Gauge | `reason` | Shards that are to be split and are not, by [what is against it](cluster-management.md#splits-that-begin-by-themselves). Only on the node that leads the control plane. |
+| `kiseki_shard_merges_by_itself_total` | Counter | (none) | Merges that this node has begun by itself. |
+| `kiseki_shards_not_merged` | Gauge | `reason` | Pairs of shards that are to be merged and are not, by [what is against it](cluster-management.md#merges-that-begin-by-themselves). Only on the node that leads the control plane. |
 | `kiseki_shard_splits_stuck` | Gauge | (none) | Splits and merges that have been reserved for more than 10 minutes and are neither made nor given up. Alert on it above 0. |
 | `kiseki_merged_shards_open` | Gauge | (none) | Shards that were merged into another one and are still open, because a node needs their logs or does not answer ([merges](cluster-management.md#shard-merge)). Only on the node that leads the control plane. |
 | `kiseki_merged_shards_closed_total` | Counter | (none) | Merged shards that this node has closed as leader of the control plane. |

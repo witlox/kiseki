@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-server/src/cluster_control/merges.rs b/crates/kiseki-server/src/cluster_control/merges.rs
 --- a/crates/kiseki-server/src/cluster_control/merges.rs
 +++ b/crates/kiseki-server/src/cluster_control/merges.rs
-@@ -124,7 +124,7 @@
-         let nodes = u32::try_from(nodes.count()).unwrap_or(u32::MAX);
+@@ -129,7 +129,7 @@
+         let nodes = self.nodes_there();
          let shards = self.namespaces.get(&ns).map_or(0, |m| m.shards.len());
          let shards = u32::try_from(shards).unwrap_or(u32::MAX);
 -        if !leaves_enough(&ShardTopologyConfig::default(), shards, nodes) {

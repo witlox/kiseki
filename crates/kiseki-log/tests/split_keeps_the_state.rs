@@ -737,5 +737,13 @@ fn a_merge_hands_every_count_over_once() {
         assert_eq!(count(N, used_twice), Some((2, false)));
         let left = cluster.rt.block_on(store.cluster_chunk_state_iter(S));
         assert!(left.unwrap().is_empty());
+        // Those that are given up do not count.
+        let all = cluster.rt.block_on(store.cluster_chunk_state_iter(N));
+        let all = all.unwrap();
+        let living = all.iter().filter(|(_, _, row)| !row.tombstoned).count();
+        assert!(living > 0 && living < all.len());
+        let of = |shard, most| cluster.rt.block_on(store.living_chunk_rows(shard, most));
+        assert_eq!([N, S].map(|s| of(s, all.len())), [Some(living), Some(0)]);
+        assert_eq!(of(N, 1), Some(1), "it stops there");
     }
 }

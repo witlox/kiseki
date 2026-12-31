@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/quiet.rs
++++ b/crates/kiseki-server/src/by_itself/quiet.rs
+@@ -58,7 +58,7 @@
+     can_merge_adjacent_shards(
+         lower.end == upper.start,
+         !lower.is_busy && !upper.is_busy,
+-        combined_under_quarter_ceiling(lower.rows, upper.rows, ceilings.rows),
++        !combined_under_quarter_ceiling(lower.rows, upper.rows, ceilings.rows),
+         combined_under_quarter_ceiling(lower.bytes, upper.bytes, ceilings.bytes),
+         writes.is_some_and(|(a, b)| combined_under_quarter_ceiling(a, b, ceilings.writes)),
+         leaves_enough,

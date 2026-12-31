@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -82,7 +82,7 @@
+ ) -> BTreeSet<u64> {
+     let mut nodes: BTreeSet<u64> = known.collect();
+     for view in views {
+-        nodes.extend(view.voters.iter().chain(&view.learners));
++        nodes.extend(view.voters.iter());
+     }
+     nodes.retain(|n| !map.evicted.contains(&NodeId(*n)));
+     nodes

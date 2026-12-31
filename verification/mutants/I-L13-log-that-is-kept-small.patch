@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -243,7 +243,7 @@
+                 end: record.range_end,
+                 rows: decide::part_of(counts.rows(), of.keys),
+                 bytes: decide::part_of(counts.small(), of.keys),
+-                writes: rate.and_then(|rate| rate.at_most(self.pace.window)),
++                writes: rate.and_then(|rate| rate.per_second(self.pace.window)),
+                 is_busy: of.is_busy || of.in_maintenance,
+             };
+             ones.push((one, of.writes));

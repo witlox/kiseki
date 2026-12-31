@@ -1306,6 +1306,14 @@ impl OpenRaftLogStore {
         self.state().await.taken_in()
     }
 
+    /// How many living rows of chunks the shard has, those that a merge hands over. It stops
+    /// counting at `most`.
+    pub(crate) async fn living_chunk_rows(&self, most: usize) -> usize {
+        let inner = self.state().await;
+        let rows = inner.cluster_chunk_state.values();
+        rows.filter(|row| !row.tombstoned).take(most).count()
+    }
+
     /// Phase 16c step 3: iterate every `cluster_chunk_state` row.
     pub async fn cluster_chunk_state_iter(
         &self,

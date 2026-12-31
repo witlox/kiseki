@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -481,7 +481,7 @@
+         let long = self.after(map) + self.rest(map);
+         let every = HOUR * 24 / self.pace.faster.max(1);
+         let mut told = Vec::new();
+-        for asked in due.iter().filter(|asked| asked.quiet >= long) {
++        for asked in due.iter().filter(|asked| asked.quiet * 9 >= long) {
+             let Some(why) = held.get(&asked.pair) else {
+                 continue;
+             };

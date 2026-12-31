@@ -91,6 +91,10 @@ pub mod op {
     pub const CLOSE_MERGED: &str = "close_merged";
     /// `SetMaintenance` (`I-O6`).
     pub const SET_MAINTENANCE: &str = "set_maintenance";
+    /// `SetMergesByItself` (`I-L13`).
+    pub const SET_MERGES_BY_ITSELF: &str = "set_merges_by_itself";
+    /// `KeepShards` (`I-L13`).
+    pub const KEEP_SHARDS: &str = "keep_shards";
     /// `SetCompression` (`I-K14`).
     pub const SET_COMPRESSION: &str = "set_compression";
     /// `RecordKeyCount` (ADR-003 Rev 3).
@@ -277,6 +281,8 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetSplitsByItself { .. } => op::SET_SPLITS_BY_ITSELF,
             super::ControlCommand::CloseMerged { .. } => op::CLOSE_MERGED,
             super::ControlCommand::SetMaintenance { .. } => op::SET_MAINTENANCE,
+            super::ControlCommand::SetMergesByItself { .. } => op::SET_MERGES_BY_ITSELF,
+            super::ControlCommand::KeepShards { .. } => op::KEEP_SHARDS,
             super::ControlCommand::RecordKeyCount { .. } => op::RECORD_KEY_COUNT,
             super::ControlCommand::SetOperationRecords { .. } => op::SET_OPERATION_RECORDS,
             super::ControlCommand::ProposeForcedRemoval { .. } => op::PROPOSE_FORCED_REMOVAL,

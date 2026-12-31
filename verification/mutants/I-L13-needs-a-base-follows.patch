@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/room.rs
++++ b/crates/kiseki-server/src/by_itself/room.rs
+@@ -143,7 +143,7 @@
+                 let applied = rows.last_applied_seq(shard)?;
+                 let goes_on = !rows.halted(shard)? && rows.stuck_state(shard)?.is_none();
+                 Ok::<_, PersistentStoreError>(
+-                    goes_on && applied >= upto && applied >= rows.base_from(shard)?,
++                    goes_on && applied >= upto,
+                 )
+             })
+         };

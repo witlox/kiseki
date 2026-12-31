@@ -1,23 +1,63 @@
-//! `kiseki-admin shards by-itself|limits`: whether shards are split by themselves, and from when
-//! on (`I-L6`, `I-L11`; ADR-033 §3b), for a cluster admin.
+//! `kiseki-admin shards by-itself|limits|merges`: whether shards are split and merged by themselves,
+//! and from when on (`I-L6`, `I-L11`, ADR-033 §3b; `I-L13`, ADR-034 §4a), for a cluster admin; and
+//! `shards keep`: which are not merged, for the tenant's admin.
 
 use kiseki_proto::v1 as pb;
+use pb::control_service_client::ControlServiceClient;
 use pb::storage_admin_service_client::StorageAdminServiceClient as Client;
 
-use super::{on_control_leader, quota, ServerFlags, ServerTarget, RESET, YELLOW};
+use super::{namespace_of, on_control_leader, quota, ServerFlags, ServerTarget, RESET, YELLOW};
 
-const TAKES: &str = "shards takes nothing, `by-itself show|on|off` or \
-                     `limits objects=N bytes=<size> writes=<size> floor-from=N`";
+const TAKES: &str = "shards takes nothing, `by-itself show|on|off`, \
+                     `limits objects=N bytes=<size> writes=<size> floor-from=N`, \
+                     `merges below=PCT after=HOURS` or `keep <bucket> show|on|PCT|off`";
 
 /// Rows of a shard above which a split stops the reads of its namespace for longer than a client
 /// is kept waiting (measured, ADR-033 §3b).
 const LONG_PAUSE: u64 = 1_000_000;
 
 /// What to do.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Show,
     Set(pb::SetSplitsByItselfRequest),
+    Merges(pb::SetMergesByItselfRequest),
+    /// What the tenant's admin has set for a bucket.
+    Kept(String),
+    /// Per cent: none for what the cluster has set, 0 for no merge at all.
+    Keep(String, Option<u32>),
+}
+
+/// The words after `merges`.
+fn merges(words: &[&str]) -> Result<Step, String> {
+    let mut ask = pb::SetMergesByItselfRequest::default();
+    for word in words {
+        let (what, set) = word.split_once('=').ok_or(TAKES)?;
+        let set = set.parse().map_err(|_| format!("{word}: not a number"))?;
+        let field = match what {
+            "below" => &mut ask.below_pct,
+            "after" => &mut ask.after_hours,
+            _ => return Err(TAKES.into()),
+        };
+        if field.replace(set).is_some() {
+            return Err(format!("{what} is there twice"));
+        }
+    }
+    Ok(Step::Merges(ask))
+}
+
+fn keep(bucket: &str, what: &str) -> Result<Step, String> {
+    let below_pct = match what {
+        "show" => return Ok(Step::Kept(bucket.to_owned())),
+        "on" => Some(0),
+        "off" => None,
+        // 0 per cent is likelier a mistake than a way to say `on`.
+        pct => match pct.parse() {
+            Ok(pct @ 1..=50) => Some(pct),
+            _ => return Err(format!("`{pct}` is not 1 to 50 per cent; {TAKES}")),
+        },
+    };
+    Ok(Step::Keep(bucket.to_owned(), below_pct))
 }
 
 /// The words after `shards`, of which there is one at least.
@@ -40,6 +80,8 @@ pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
             ask.on = Some(turn == "on");
             Step::Set(ask)
         }
+        ["merges", ref words @ ..] if !words.is_empty() => merges(words)?,
+        ["keep", bucket, what] => keep(bucket, what)?,
         ["limits", ref limits @ ..] if !limits.is_empty() => {
             for limit in limits {
                 let (what, set) = limit.split_once('=').ok_or(TAKES)?;
@@ -70,18 +112,53 @@ fn shown(got: pb::SplitsByItself, json: bool) -> String {
         bytes,
         writes,
         floor_from,
+        merges_below_pct: below,
+        merges_after_hours: after,
     } = got;
     if json {
         return format!(
-            r#"{{"on":{on},"objects":{objects},"bytes":{bytes},"writes":{writes},"floor_from":{floor_from}}}"#
+            r#"{{"on":{on},"objects":{objects},"bytes":{bytes},"writes":{writes},"floor_from":{floor_from},"merges_below_pct":{below},"merges_after_hours":{after}}}"#
         );
     }
     let on = if on { "on" } else { "off" };
+    let merges = if below == 0 {
+        "no shards are merged by themselves\n".to_owned()
+    } else {
+        format!(
+            "two neighbours are merged if both together have been below {below} per cent of each \
+             limit for {after} hours\n"
+        )
+    };
     format!(
-        "splits by themselves: {on}\n\
+        "splits and merges by themselves: {on}\n\
          a shard is split with {objects} objects, {bytes} bytes of small ones, or {writes} bytes a second\n\
-         a bucket is split for the nodes from {floor_from} objects on\n"
+         a bucket is split for the nodes from {floor_from} objects on\n\
+         {merges}"
     )
+}
+
+fn kept(below_pct: Option<u32>, json: bool) -> String {
+    if json {
+        let below = below_pct.map_or_else(|| "null".to_owned(), |pct| pct.to_string());
+        return format!(r#"{{"below_pct":{below}}}"#);
+    }
+    match below_pct {
+        None => "keep off: its shards are merged as the cluster merges shards\n".into(),
+        Some(0) => "keep on: its shards are never merged by themselves\n".into(),
+        Some(pct) => format!(
+            "keep {pct}: two of its shards are merged only if both together are below {pct} per \
+             cent of each split limit\n"
+        ),
+    }
+}
+
+/// `text`, or that it is set.
+fn is_set(text: String, json: bool) -> String {
+    if json {
+        r#"{"set":true}"#.into()
+    } else {
+        text
+    }
 }
 
 /// What is said when the limit is higher than a short pause allows.
@@ -97,7 +174,7 @@ fn warning(ask: &pb::SetSplitsByItselfRequest) -> String {
     }
 }
 
-/// Show or set it, as the cluster admin whose certificate this is.
+/// Show or set it, as the admin whose certificate this is.
 pub fn run(step: Step, control: &ServerTarget, json: bool) -> Result<String, String> {
     match step {
         Step::Show => {
@@ -113,11 +190,42 @@ pub fn run(step: Step, control: &ServerTarget, json: bool) -> Result<String, Str
                 Client::new(channel).set_splits_by_itself(ask).await?;
                 Ok(())
             })?;
-            Ok(if json {
-                r#"{"set":true}"#.into()
-            } else {
-                format!("{}set; a split that has begun goes on\n", warning(&ask))
-            })
+            let text = format!("{}set; a split that has begun goes on\n", warning(&ask));
+            Ok(is_set(text, json))
+        }
+        Step::Merges(ask) => {
+            on_control_leader(control, |channel| async move {
+                Client::new(channel).set_merges_by_itself(ask).await?;
+                Ok(())
+            })?;
+            Ok(is_set("set; a merge that has begun goes on\n".into(), json))
+        }
+        Step::Kept(bucket) => {
+            let namespace_id = Some(namespace_of(&bucket));
+            let ask = pb::GetKeptShardsRequest { namespace_id };
+            let got = on_control_leader(control, |channel| {
+                let ask = ask.clone();
+                async move {
+                    let mut control = ControlServiceClient::new(channel);
+                    Ok(control.get_kept_shards(ask).await?.into_inner())
+                }
+            })?;
+            Ok(kept(got.below_pct, json))
+        }
+        Step::Keep(bucket, below_pct) => {
+            let namespace_id = Some(namespace_of(&bucket));
+            let ask = pb::KeepShardsRequest {
+                namespace_id,
+                below_pct,
+            };
+            on_control_leader(control, |channel| {
+                let ask = ask.clone();
+                async move {
+                    ControlServiceClient::new(channel).keep_shards(ask).await?;
+                    Ok(())
+                }
+            })?;
+            Ok(is_set("set; a merge that has begun goes on\n".into(), json))
         }
     }
 }
@@ -163,9 +271,57 @@ mod tests {
             &["limits", "rows=1"],
             &["limits", "objects=1", "objects=2"],
             &["split"],
+            &["merges"],
+            &["merges", "below"],
+            &["merges", "below=-1"],
+            &["merges", "above=1"],
+            &["merges", "after=1", "after=1"],
+            &["keep"],
+            &["keep", "b"],
+            &["keep", "b", "0"],
+            &["keep", "b", "51"],
+            &["keep", "b", "1", "2"],
         ] {
             assert!(asked(wrong).is_err(), "{wrong:?}");
         }
+    }
+
+    /// `I-L13`.
+    #[test]
+    fn the_words_about_merges() {
+        let of = |below_pct, after_hours| {
+            Ok(Step::Merges(pb::SetMergesByItselfRequest {
+                below_pct,
+                after_hours,
+            }))
+        };
+        assert_eq!(asked(&["merges", "below=0"]), of(Some(0), None));
+        assert_eq!(
+            asked(&["merges", "after=2", "below=9"]),
+            of(Some(9), Some(2))
+        );
+        let bucket = || "b".to_owned();
+        assert_eq!(asked(&["keep", "b", "show"]), Ok(Step::Kept(bucket())));
+        for (word, pct) in [
+            ("on", Some(0)),
+            ("off", None),
+            ("1", Some(1)),
+            ("50", Some(50)),
+        ] {
+            assert_eq!(asked(&["keep", "b", word]), Ok(Step::Keep(bucket(), pct)));
+        }
+        let said = [None, Some(0), Some(7)];
+        let json = said.map(|pct| kept(pct, true));
+        assert_eq!(
+            json,
+            [
+                r#"{"below_pct":null}"#,
+                r#"{"below_pct":0}"#,
+                r#"{"below_pct":7}"#
+            ]
+        );
+        let begins = said.map(|pct| kept(pct, false).split(':').next().unwrap().to_owned());
+        assert_eq!(begins, ["keep off", "keep on", "keep 7"]);
     }
 
     #[test]
@@ -176,10 +332,20 @@ mod tests {
             bytes: 2,
             writes: 3,
             floor_from: 4,
+            merges_below_pct: 5,
+            merges_after_hours: 6,
         };
-        let json = r#"{"on":true,"objects":1,"bytes":2,"writes":3,"floor_from":4}"#;
+        let json = r#"{"on":true,"objects":1,"bytes":2,"writes":3,"floor_from":4,"merges_below_pct":5,"merges_after_hours":6}"#;
         assert_eq!(shown(got, true), json);
-        assert!(shown(got, false).starts_with("splits by themselves: on\na shard is split with 1"));
+        let text = shown(got, false);
+        let begins = "splits and merges by themselves: on\na shard is split with 1";
+        assert!(text.starts_with(begins), "{text}");
+        assert!(text.contains("below 5 per cent of each limit for 6 hours"));
+        let none = pb::SplitsByItself {
+            merges_below_pct: 0,
+            ..got
+        };
+        assert!(shown(none, false).contains("no shards are merged by themselves"));
         let of = |objects| pb::SetSplitsByItselfRequest {
             objects: Some(objects),
             ..Default::default()

@@ -10,13 +10,13 @@ use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
 use kiseki_common::ids::OrgId;
 use kiseki_composition::composition::{CompositionOps as _, CompositionStore};
 
-const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
+pub(super) const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
 
-fn sid(n: u128) -> ShardId {
+pub(super) fn sid(n: u128) -> ShardId {
     ShardId(uuid::Uuid::from_u128(n))
 }
 
-fn ns(n: u128) -> NamespaceId {
+pub(super) fn ns(n: u128) -> NamespaceId {
     NamespaceId(uuid::Uuid::from_u128(n))
 }
 
@@ -73,15 +73,15 @@ impl AuditOps for Slow {
 }
 
 /// A control plane and shards of one node, with limits that ten objects reach.
-struct There {
-    by: SplitsByItself,
-    memory: Memory,
-    audit: Arc<AuditLog>,
+pub(crate) struct There {
+    pub(crate) by: SplitsByItself,
+    pub(super) memory: Memory,
+    pub(crate) audit: Arc<AuditLog>,
     _dir: tempfile::TempDir,
 }
 
 impl There {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = port.local_addr().unwrap().to_string();
@@ -114,6 +114,7 @@ impl There {
                 compositions: Arc::new(CompositionStore::new()),
                 dirs: vec![dir.path().to_path_buf()],
                 soft_pct: 100,
+                quiet: Pace::scaled(1, 100_000).quiet(),
             },
             node_id: 1,
             gauges: Gauges::register(&Registry::new()).unwrap(),
@@ -134,7 +135,14 @@ impl There {
         there
     }
 
-    async fn until(&self, what: &str, holds: impl Fn(&Self) -> bool) {
+    pub(crate) fn settings(&self) -> Settings {
+        Settings {
+            control: Arc::clone(&self.by.control),
+            registry: Arc::clone(&self.by.registry),
+        }
+    }
+
+    pub(super) async fn until(&self, what: &str, holds: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !holds(self) {
             assert!(Instant::now() < deadline, "never: {what}");
@@ -142,45 +150,65 @@ impl There {
         }
     }
 
-    async fn submit(&self, cmd: ControlCommand) {
+    pub(super) async fn submit(&self, cmd: ControlCommand) {
         let done = self.by.control.submit(cmd).await.unwrap();
-        let ok = [
-            ControlResponse::Applied,
-            ControlResponse::NamespaceCreated { shard_count: 1 },
-        ];
-        assert!(ok.contains(&done), "{done:?}");
+        let ok = matches!(
+            done,
+            ControlResponse::Applied | ControlResponse::NamespaceCreated { .. }
+        );
+        assert!(ok, "{done:?}");
+        // The control plane answers before its node acts on what it has applied.
+        let set = self.by.control.state().in_maintenance().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while *self.by.store.maintenance().now() != set {
+            assert!(Instant::now() < deadline, "never: the mark");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// The namespace `n`, with the shard `n + 100` and so many objects.
-    async fn with(self, n: u128, objects: usize) -> Self {
+    pub(super) async fn with(self, n: u128, objects: usize) -> Self {
         self.of(n, n + 100, TENANT, objects).await
     }
 
     async fn of(self, n: u128, shard: u128, tenant_id: OrgId, objects: usize) -> Self {
-        let (shard, id) = (sid(shard), ns(n));
         let record = ShardRecord {
-            shard_id: shard,
+            shard_id: sid(shard),
             range_start: [0; 32],
             range_end: [0xff; 32],
             leader_node: NodeId(1),
             members: vec![NodeId(1)],
         };
+        self.with_shards(n, sid(shard), vec![record], tenant_id, objects)
+            .await
+    }
+
+    pub(super) async fn with_shards(
+        self,
+        n: u128,
+        own: ShardId,
+        shards: Vec<ShardRecord>,
+        tenant_id: OrgId,
+        objects: usize,
+    ) -> Self {
+        let id = ns(n);
+        let ids: Vec<ShardId> = shards.iter().map(|record| record.shard_id).collect();
         self.submit(ControlCommand::CreateNamespace {
             namespace_id: id.0.to_string(),
             tenant_id,
-            shards: vec![record],
+            shards,
             fidelity: NamespaceFidelity::default(),
         })
         .await;
-        self.until("the shard has a leader", |t| {
-            t.by.store.is_shard_leader(shard)
+        self.until("the shards have leaders", |t| {
+            ids.iter().all(|shard| t.by.store.is_shard_leader(*shard))
         })
         .await;
         let compositions = &self.by.room.compositions;
         compositions.add_namespace(kiseki_composition::namespace::Namespace {
             id,
             tenant_id,
-            shard_id: shard,
+            shard_id: own,
             read_only: false,
             versioning_enabled: false,
             compliance_tags: Vec::new(),
@@ -194,18 +222,18 @@ impl There {
         self
     }
 
-    async fn map(&self) -> Topology {
+    pub(super) async fn map(&self) -> Topology {
         self.by.control.state().topology().await
     }
 
-    async fn decides(&mut self) {
+    pub(super) async fn decides(&mut self) {
         let map = self.map().await;
         self.by.look(&mut self.memory, &map).await;
         self.by.decide(&mut self.memory, &map).await;
     }
 
     /// This happens while the next request is put on record.
-    fn meanwhile(&mut self, cmd: ControlCommand) {
+    pub(super) fn meanwhile(&mut self, cmd: ControlCommand) {
         self.by.audit = Arc::new(Slow {
             log: Arc::clone(&self.audit),
             control: Arc::clone(&self.by.control),
@@ -214,14 +242,14 @@ impl There {
     }
 
     /// What is on record, without the ids.
-    fn ends(&self) -> Vec<String> {
+    pub(super) fn ends(&self) -> Vec<String> {
         let said = self.records().into_iter();
         said.map(|text| text.split_once(": ").unwrap().1.to_owned())
             .collect()
     }
 
     /// Which shards are reserved to be split.
-    async fn split(&self) -> Vec<ShardId> {
+    pub(super) async fn split(&self) -> Vec<ShardId> {
         let splits = self.map().await.splits;
         splits.iter().map(|p| p.source).collect()
     }
@@ -230,7 +258,7 @@ impl There {
         self.memory.held.get(&sid(shard)).map(|(_, by)| *by)
     }
 
-    fn records(&self) -> Vec<String> {
+    pub(crate) fn records(&self) -> Vec<String> {
         let all = self.audit.query(&AuditQuery {
             tenant_id: None,
             from: kiseki_common::ids::SequenceNumber(0),
@@ -445,7 +473,13 @@ async fn one_node_is_enough_to_hold_it_back() {
         leader: Some(1),
         all: vec![1, 2, 3],
     };
-    let says = |room, as_files| Answer::Says(Says { room, as_files });
+    let says = |room, as_files| {
+        Answer::Says(Says {
+            room,
+            as_files,
+            pairs: vec![],
+        })
+    };
     let (yes, full) = (says(true, vec![ns(2)]), says(false, vec![]));
     let files = says(true, vec![ns(1)]);
     let now = Instant::now();

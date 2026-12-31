@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/room.rs
++++ b/crates/kiseki-server/src/by_itself/room.rs
+@@ -149,7 +149,7 @@
+         };
+         let there = [
+             is_there(asked.pair.0, asked.upto.0),
+-            is_there(asked.pair.1, asked.upto.1),
++            is_there(asked.pair.0, asked.upto.0),
+         ];
+         there.into_iter().all(|there| there.unwrap_or(false))
+     }

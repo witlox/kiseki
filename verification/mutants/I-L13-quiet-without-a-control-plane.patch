@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/maintenance.rs
++++ b/crates/kiseki-log/src/maintenance.rs
+@@ -96,7 +96,7 @@
+     /// is in maintenance, or this node cannot tell.
+     #[must_use]
+     pub fn refuses_all(&self) -> bool {
+-        self.now().all || self.is_unsure()
++        self.now().all
+     }
+ 
+     fn is_unsure(&self) -> bool {

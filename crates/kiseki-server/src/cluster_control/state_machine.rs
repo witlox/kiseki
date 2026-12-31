@@ -40,7 +40,7 @@ use openraft::storage::{EntryResponder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
 use serde::{Deserialize, Serialize};
 
-use super::by_itself::ByItself;
+use super::by_itself::{ByItself, Merging};
 use super::closed::ClosedMerge;
 use super::commands::{ControlCommand, NamespaceFidelity, ShardRecord};
 use super::forced::{ForcedRemoval, ForcedRemovals};
@@ -93,6 +93,9 @@ pub(crate) struct Topology {
     pub(crate) draining: HashSet<NodeId>,
     pub(crate) evicted: HashSet<NodeId>,
     pub(crate) by_itself: ByItself,
+    pub(crate) merging: Merging,
+    /// How many members of the control plane are not evicted.
+    pub(crate) nodes: u32,
 }
 
 /// One shard's record.
@@ -245,6 +248,9 @@ pub struct ControlSnapshot {
     /// `I-O6`: what is in maintenance.
     #[serde(default, skip_serializing_if = "InMaintenance::is_empty")]
     pub maintenance: InMaintenance,
+    /// `I-L13`: what is set about merges that begin by themselves.
+    #[serde(default, skip_serializing_if = "Merging::is_default")]
+    pub merging: Merging,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -392,6 +398,8 @@ pub(crate) struct StateMachineInner {
     pub(crate) closed_shards: std::collections::BTreeMap<uuid::Uuid, ClosedMerge>,
     /// See [`ControlSnapshot::maintenance`].
     pub(crate) maintenance: InMaintenance,
+    /// See [`ControlSnapshot::merging`].
+    pub(crate) merging: Merging,
     /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
     pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
@@ -436,6 +444,7 @@ impl StateMachineInner {
             by_itself: ByItself::default(),
             closed_shards: std::collections::BTreeMap::new(),
             maintenance: InMaintenance::default(),
+            merging: Merging::default(),
             capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -469,6 +478,7 @@ impl StateMachineInner {
             by_itself: self.by_itself,
             closed_shards: self.closed_shards.clone(),
             maintenance: self.maintenance.clone(),
+            merging: self.merging.clone(),
         }
     }
 
@@ -994,6 +1004,25 @@ impl StateMachineInner {
                 Err(reason) => ControlResponse::AccessRejected { reason },
             },
             ControlCommand::SetMaintenance { shard_id, on } => self.set_maintenance(*shard_id, *on),
+            ControlCommand::SetMergesByItself {
+                below_pct,
+                after_hours,
+            } => match self.merging.set(*below_pct, *after_hours) {
+                Ok(()) => ControlResponse::Applied,
+                Err(reason) => ControlResponse::AccessRejected { reason },
+            },
+            ControlCommand::KeepShards {
+                tenant_id,
+                namespace,
+                below_pct,
+            } => {
+                if self.namespace_tenant(*namespace) != Some(*tenant_id) {
+                    let reason = super::read_pins::NOT_THERE.to_owned();
+                    return ControlResponse::AccessRejected { reason };
+                }
+                self.merging.keep(*namespace, *below_pct);
+                ControlResponse::Applied
+            }
             ControlCommand::SetCompression { tenant_id, on } => {
                 if !*on {
                     self.compressing.remove(&tenant_id.0);
@@ -1379,6 +1408,8 @@ impl ControlStateMachine {
             | ControlCommand::SetSplitsByItself { .. }
             | ControlCommand::CloseMerged { .. }
             | ControlCommand::SetMaintenance { .. }
+            | ControlCommand::SetMergesByItself { .. }
+            | ControlCommand::KeepShards { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1668,6 +1699,18 @@ impl ControlStateMachine {
         )
     }
 
+    /// `I-L13`: which shards of `namespace` the tenant's admin wants to keep, if that is set.
+    /// `None`: `tenant` has no such namespace.
+    pub(crate) async fn kept_shards(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Option<Option<u8>> {
+        let inner = self.inner.read().await;
+        let is_theirs = inner.namespace_tenant(namespace) == Some(tenant);
+        is_theirs.then(|| inner.merging.kept(namespace))
+    }
+
     /// `I-V4`: how long a read pin of `namespace` may last, if anything is set. `None`:
     /// `tenant` has no such namespace.
     pub(crate) async fn longest_pin(
@@ -1787,6 +1830,8 @@ impl ControlStateMachine {
             draining: inner.draining_nodes.iter().copied().collect(),
             evicted: inner.evicted_nodes.iter().copied().collect(),
             by_itself: inner.by_itself,
+            merging: inner.merging.clone(),
+            nodes: inner.nodes_there(),
         }
     }
 
@@ -2113,6 +2158,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.by_itself = snap.by_itself;
             inner.closed_shards = snap.closed_shards;
             inner.maintenance.clone_from(&snap.maintenance);
+            inner.merging = snap.merging;
             inner.capacity_kept.get_mut().clear();
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
@@ -2650,6 +2696,7 @@ pub(super) mod tests {
             by_itself: ByItself::default(),
             closed_shards: std::collections::BTreeMap::new(),
             maintenance: InMaintenance::default(),
+            merging: Merging::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2922,6 +2969,7 @@ pub(super) mod tests {
             by_itself: ByItself::default(),
             closed_shards: std::collections::BTreeMap::new(),
             maintenance: InMaintenance::default(),
+            merging: Merging::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

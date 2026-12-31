@@ -119,12 +119,14 @@ kiseki-admin shards                       # ADR-008 rev 2 per-shard leader map
 kiseki-admin forwarding                   # stale-leader counters
 kiseki-admin shards by-itself show|on|off
 kiseki-admin shards limits [objects=<number>] [bytes=<size>] [writes=<size>] [floor-from=<number>]
+kiseki-admin shards merges [below=<percent>] [after=<hours>]
+kiseki-admin shards keep <bucket> show|on|<percent>|off
 ```
 
-A cluster splits its shards by itself ([when, and what holds it back](../admin/cluster-management.md#splits-that-begin-by-themselves)).
-The last two commands set that for the whole cluster. Only a cluster admin may do so; the on-call roles may `show` it.
+A cluster splits its shards by itself ([when, and what holds it back](../admin/cluster-management.md#splits-that-begin-by-themselves)), and
+merges them ([when](../admin/cluster-management.md#merges-that-begin-by-themselves)). `by-itself`, `limits` and `merges` set that for the whole cluster. Only a cluster admin may do so; the on-call roles may `show` it.
 
-- `by-itself off` stops it. A split that has begun goes on, and `shard split` works as before.
+- `by-itself off` stops both. What has begun goes on, and `shard split` and `shards merge` work as before.
 - `limits` says from when on a shard is split. What is not named stays as it is, and no limit can be less than a hundredth of its default.
   - `objects` (1000000): the objects, directories and kept versions of one shard. During a split the reads of the bucket stop on each
     node, for about 0.4 s with 100000 objects and 6 s with a million; above a second clients are told to try again. The command warns if you set more than a million, and refuses more than two million.
@@ -132,7 +134,13 @@ The last two commands set that for the whole cluster. Only a cluster admin may d
   - `writes` (8 MiB): the bytes a second that go through the log of one shard, averaged over 10 minutes. Large objects do not go through it.
   - `floor-from` (100000): a bucket with so many objects gets shards for the nodes: three for every two nodes, 64 at most.
 
-They take `--control`, `--ca`, `--cert` and `--key`, as `access-key` does. All nodes have to be upgraded before the first `on`, `off` or `limits`.
+- `merges` says when two neighbours are merged. What is not named stays as it is.
+  - `below` (25, at most 50): both together have to be below so many per cent of each of the first three limits. 0: nothing is merged by itself.
+  - `after` (24, 1 to 720): for so many hours without a break.
+- `keep` is for the tenant's admin, for a bucket of the tenant. `on`: its shards are never merged by themselves, for example because it was made with many for a load that is still to come.
+  A number (1 to 50): only below so many per cent; the lower of this and the cluster's counts. `off`: as the cluster does.
+
+They take `--control`, `--ca`, `--cert` and `--key`, as `access-key` does. All nodes have to be upgraded before the first of them that changes something.
 
 ### topology (compliance tags and read staleness)
 

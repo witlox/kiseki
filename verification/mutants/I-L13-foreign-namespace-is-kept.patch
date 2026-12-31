@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1016,7 +1016,7 @@
+                 namespace,
+                 below_pct,
+             } => {
+-                if self.namespace_tenant(*namespace) != Some(*tenant_id) {
++                if self.namespace_tenant(*namespace).is_none() {
+                     let reason = super::read_pins::NOT_THERE.to_owned();
+                     return ControlResponse::AccessRejected { reason };
+                 }

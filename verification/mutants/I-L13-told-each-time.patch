@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/quiet.rs
++++ b/crates/kiseki-server/src/by_itself/quiet.rs
+@@ -212,7 +212,7 @@
+             if !told {
+                 since.told = Some(now);
+             }
+-            !told
++            true
+         })
+     }
+ }

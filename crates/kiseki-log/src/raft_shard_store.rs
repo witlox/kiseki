@@ -2409,6 +2409,13 @@ impl RaftShardStore {
         Some(store.taken_in().await)
     }
 
+    /// How many living rows of chunks the replica of `shard_id` has, which a merge of it would hand
+    /// over (ADR-034 §4a). It stops counting at `most`. `None`: this node has no replica.
+    pub async fn living_chunk_rows(&self, shard_id: ShardId, most: usize) -> Option<usize> {
+        let store = self.get_shard(shard_id).ok()?;
+        Some(store.living_chunk_rows(most).await)
+    }
+
     /// ADR-030 leader-side recompute helper — Raft-commit a new
     /// `ShardConfig` for `shard_id`, awaiting consensus on the Raft
     /// runtime. Returns `Err` if this node isn't the leader (caller

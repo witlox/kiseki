@@ -1348,6 +1348,8 @@ impl OpenRaftControlStore {
             | ControlCommand::SetQuota { .. }
             // The leader looks each minute.
             | ControlCommand::SetSplitsByItself { .. }
+            | ControlCommand::SetMergesByItself { .. }
+            | ControlCommand::KeepShards { .. }
             // The advisory service looks at what holds with each call and hint.
             | ControlCommand::SetAdvisoryPolicy { .. }
             // The leader asks the state machine each hour.

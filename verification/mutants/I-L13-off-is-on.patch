@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -503,7 +503,7 @@
+         let map = self.control.state().topology().await;
+         self.look(memory, &map).await;
+         self.look_at_pairs(memory, &map).await;
+-        map.by_itself.is_on()
++        true
+             && self.due(&map).iter().any(|due| due.pair == asked.pair)
+             && self.what_stops_all(&map).await.is_none()
+             && self.held_here(asked, &map).await.is_none()

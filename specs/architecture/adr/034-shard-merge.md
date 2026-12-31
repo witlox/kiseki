@@ -134,7 +134,7 @@ measured, and are not promised.
 **Reads.** As ADR-033 §3a: a barrier that has waited for A asks whether it has children, and waits for B too. *An object read* is answered from a confirmation of a shard that is a few seconds old (ADR-040, I-CS2). A confirmation is about the range that the map gave the
 shard when it was asked. When the map gives B more, B is asked again: else a node whose A is behind would answer for A's keys from what it knew of B before the join.
 
-**The operator's merge** has to keep the floor of I-L11. The thresholds of I-L13 are for the scanner (§4), which is not built.
+**The operator's merge** has to keep the floor of I-L11. The thresholds of I-L13 are for merges that begin by themselves (§4a).
 
 **Asking for one.** `MergeShards` takes the two ids in either order, and answers with the id of the upper shard. Any node can be asked. Without a control plane it is refused. `ListShards` goes on listing A,
 with an empty range.
@@ -229,7 +229,7 @@ What the composition store knows of what A gave, and at which entry of B, stays 
 but only after every node has answered a question that an older one does not know. A shard that was merged before that keeps its counts and stays open.
 
 **What it costs meanwhile.** A drain waits for A's members until the End, as in every merge, and sees A's living rows on both sides until the End. A node whose replica of B is behind that of A sees them on neither side: it knows by A's record that they are on their way, and takes them for unknown, so that it evicts nobody (review of the code, 2026-12-31). B's snapshot grows by A's living rows. An automatic split of B is not reserved
-before the last part.
+before the last part (built after the review of §4a found that nothing saw to it).
 
 **What is not done.** The list of records is never shortened. A record has some 200 bytes, and more if the shard was split often.
 
@@ -301,6 +301,79 @@ A periodic background task in `kiseki-control` (default every 5 minutes):
 *Order of building (architect default, 2026-12-31).* A merge saves no Raft group as long as the shard that gave its part stays open (§2a, "What is left of A"). Splits that begin by themselves
 (ADR-033 §3b) and merges that do would then add one with every turn of the load. So first the closing of such a shard is built, then the scanner. The scanner will use what ADR-033 §3b
 measures, its switch, its cap for the whole cluster and its rule for maintenance.
+
+#### 4a. When a merge begins by itself (I-L13, I-O6; owner and architect, 2026-12-31, rev 5)
+
+This replaces the scanner above. The owner's decisions (2026-12-30): merges begin by themselves, on by default, with a switch for the whole cluster; in maintenance nothing begins by itself; how
+busy a shard is, is an average over a window. The rest are architect defaults. How a merge is made does not change (§2a, §2b).
+
+*Nothing about a merge is urgent.* It saves the cost of an open shard, and while it runs it stops writes to A's keys, rewrites A's rows on every node, and ties the readers of B's keys to A's hydrator. So where a split goes ahead with a doubt, a merge waits.
+(Rev 1 took over the rules of splits. Its review found that several of them point the wrong way for a merge: a full disk, a stopped cluster and a node that is cut off all make a shard look quiet.)
+
+**Who decides.** The one that decides about splits (ADR-033 §3b), in the same round, and only in a round in which there is no split that could be asked for now (one that something holds back does not count): the node that leads the control plane, once a minute, and never in its first 10
+minutes as leader. It proposes the same `PrepareMerge` as an admin's `MergeShards`, so every check of that holds.
+
+**What is asked of a pair.** Two shards that are next to each other in the map, `A` below `B`. All of it goes through the verified `can_merge_adjacent_shards`:
+
+| | |
+|---|---|
+| adjacent | A's range ends where B's begins |
+| neither is busy | no split or merge of either is reserved, neither is in maintenance, and neither takes the counts of another (§2b) |
+| rows, bytes, writes | what the two have together is below the merge threshold of the split ceiling, each by the verified `combined_under_quarter_ceiling`. They are measured as for a split. A log that was not looked at for 10 minutes yet is not known to be quiet. While small objects of some size are kept out of a log (its threshold is below the highest, `I-SF1`, `I-SF2`, `I-SF7`), its bytes say little: then 64 KiB, the highest size, are added for each delta that it took (not for each Raft entry, which can carry many). A delta has one small object at most, so that is never less than what would come in. With a threshold of 25 per cent it means fewer than 32 deltas a second for both shards together. The gauge has a reason of its own for it. The rate that splits go by does not change |
+| enough shards are left | what `PrepareMerge` will ask (I-L11, the verified `can_merge_post_ratio_milli`): 1.5 for each node that is not evicted. Also in a namespace with fewer than 100,000 rows, for which no split is made for the nodes: a bucket that an admin made with nine shards on three nodes keeps five |
+
+Besides, *A has at most 100,000 rows and at most 100,000 living rows of chunks* (dead ones do not go over; they are counted where they are, and only for a pair that is due). A's rows change hands in one batch on each node, and reads of them wait for it: 0.39 s for 100,000 (ADR-033 §3b, measured). A's counts go over in entries of 1,000, and from the first to
+the last no reference that A counted can be given up; whoever deletes meanwhile keeps that in memory (§2b). A larger A is an admin's to merge.
+
+**For how long.** All that must have been so for the merge interval, 24 hours, without a gap. Every node looks at every pair each minute and remembers since when it is so. The memory is of the pair and of the ranges that both have, and it begins anew
+- when either range has changed, by a merge or a split;
+- when a split or merge of either was reserved, or either was in maintenance, or the cluster was (ADR-025, W3), or this node took no writes because it had not heard of the control plane for a minute. *Without a control plane nobody can write, and every shard looks quiet (review of the code, 2026-12-31, M2);*
+- when this node has asked for a merge of the pair, unless the control plane refused it or was not reached; also if what became of it is not known. *A merge that is given up can begin and end between two looks. The pair would be due still, and first, and be tried every minute;*
+- when more than three minutes went by between two looks, or the node has started;
+- when a shard of the namespace was split less than seven intervals ago, and at least three days, as far as the node has seen. The wait of a split goes up to 24 hours, so an interval of an hour is no measure for it. *Otherwise one name that is written all the time would keep the cluster busy for ever:* its shard is split because of the writes, the half without the name is quiet, is merged with its other neighbour after a
+  day, and the next split comes when the wait of the last is over.
+
+**Every node is asked, and one that does not agree is enough.** The question is `RoomForAShard`, as for a split, with the pair in a new field. It goes to all that the closing asks (§2b): the voters of the control plane, the nodes that this one is
+configured with and the members of A and B, without those that are evicted. Each must say
+- that it knows what a merge writes. An older node leaves the field out;
+- that it has room (`I-SF2`). A's rows are rewritten before its files go;
+- that its own hydrators of A and of B follow their logs. The question carries how far the leaders of A and B have come. The node waits up to two seconds until its hydrators have applied as much, and says no if one has not, is halted, still needs a base, or has an entry that it tries again. *An entry
+  at the end of a quiet log would hardly be noticed by its distance from the end: a quiet log has no more.* *B's hydrator stops at the Join until A's is through.* On a node on which A's hydrator is stuck, the
+  readers of a healthy B would be stuck with it;
+- that it does not know the namespace as one that is used as a file system (`I-L8`). *Such a namespace is not merged by itself*, as it is not split by itself: only an admin could give back a shard that the cluster took, and by then programs rely on renames that worked for a while.
+
+The nodes that lead A and B must also say that the pair has been quiet for the interval in their eyes. A replica that was cut off for a day has seen a quiet day.
+A node that does not answer holds the merge back, for as long as it is away: the emptied shard could not be closed without it either.
+
+**One at a time.** In the whole cluster no merge begins by itself while a split or merge is reserved, a shard still takes counts, or an emptied shard is still open. So the cost of merges is that of one, and shards that were emptied do not pile up while a node is away.
+*Limit:* a shard that was merged before §2b was built is never closed, and stops the merges of its cluster. A metric counts it, and a warning names it once a day, with what keeps it open.
+
+**What else holds it back.** The switch for splits by themselves, for the whole cluster, and `KISEKI_SHARDS_BY_ITSELF=off` on the leader: off is off for both. A voter of A or B that drains, or A or B without a leader. Maintenance of the cluster. The day goes on being over, except in maintenance, and while this node has not heard of the control plane.
+
+**Which first.** The pair that has been quiet for longest, then the lowest keys. The nodes are asked about 16 pairs in one question, and the first that every node agrees to is merged. So one pair that a node refuses does not keep the others waiting. Those that something was against go behind all others, so that each has its turn.
+*(How far a shard has come costs its leader a round of its own, and pairs can be due for ever. Rev 4 asked about all of them each minute; review of the code, M1.)* What the deciding node can tell by itself it does not ask: above all, that it knows the namespace as a file system. A node waits two seconds for all pairs together and answers for each. It has ten seconds to answer, and if it is late, that is not held against it when a split is asked about. A pair whose leaders do not say how far they
+have come is left out. If the control plane refuses a pair, it is left alone for an hour.
+
+**It is looked at again**, as for a split, when the answers are there and when the request is on record: the switch, the settings, what is reserved, whether an emptied shard is open, and that the pair is still quiet.
+
+**It is seen when nothing comes of it.** A gauge has the number of pairs that are due, by what holds them back, as for splits (`kiseki_shards_not_split`). A pair that has been due for seven intervals, and three days, is named in a warning with the reason, once a day.
+
+**Never by itself.** The bootstrap shard, which is in no map, and the namespace of the audit log's segments. Nor is a shard that a namespace names as its own ever A: it could not be closed (§2b). In a server's control plane every namespace names the bootstrap shard, and the check does not rely on it.
+
+**What a split sees of it.** The decider counts a shard whose split is reserved twice, because the new one is not in the map yet. One that is being merged, or takes counts, brings none, and is counted once.
+
+**It does not undo a split, nor a split it.** After a merge B is below the threshold, which is at most half of each ceiling, and has enough neighbours for the nodes. A split because of rows or bytes has halves that together are at the ceiling. One because of writes is covered by the seven intervals.
+
+**On record** (`I-A7`): the request before `PrepareMerge`, as for a split; the outcome by the driver, as for an admin's, or by the decider if the control plane refuses it. Without the first record nothing begins.
+
+**Settings.**
+- A cluster admin: `kiseki-admin shards merges below=PCT after=HOURS`. The threshold is 25 per cent of each split ceiling, at most 50, and 0 means that nothing is merged by itself; the interval is 24 hours, at least 1 and at most 720. The kernel compares with a quarter, so it is given the ceiling times PCT / 25, rounded down.
+- The *tenant's admin*, for a namespace of its own: `kiseki-admin shards keep <bucket> on|PCT|off`. `on` means that its shards are never merged by themselves, `PCT` that they are below that threshold, `off` that the cluster's holds. That is the envelope of I-L13: at each look the lower of the two counts, and what is stored stays as
+  it was set. So who made a bucket with many shards for a load that is still to come can keep them.
+
+One new command of the control plane for each; all nodes are upgraded before their first use, as for those of ADR-033 §3b.
+
+**What is not done.** Only pairs are looked at, not three shards at once. Two nodes that both slept through a busy day, one of which decides while the other leads A or B, can take a pair for quiet that is not. The merge loses nothing (I-L14); B can be split again.
 
 ### 5. Merge/split race resolution (F-O6)
 

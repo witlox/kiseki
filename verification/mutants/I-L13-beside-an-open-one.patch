@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -342,7 +342,7 @@
+         if !map.splits.is_empty() || !map.merges.is_empty() {
+             return Some(Against::Another);
+         }
+-        if !map.merged_in.is_empty() {
++        if !map.merged_in.is_empty() && false {
+             return Some(Against::Open);
+         }
+         for record in map.namespaces.iter().flat_map(|(_, _, shards)| shards) {

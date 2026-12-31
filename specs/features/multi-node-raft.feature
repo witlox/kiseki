@@ -1056,6 +1056,20 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And every object is read from every node
     And the audit log has the request, because of the writes, and the outcome
 
+  # ADR-034 §4a: shards that nobody asked to be merged. A day takes 288 seconds here, and an hour 12.
+  # Mutants: verification/mutants/I-L13-by-itself.patch (can_merge_adjacent_shards is turned
+  # around) and I-L13-quarter.patch (combined_under_quarter_ceiling is).
+  @integration @multi-node @cross-node @shard-mgmt
+  Scenario: Shards that are quiet for long are merged by themselves, as far as the nodes can spare them (I-L13, I-L11)
+    Given a cluster of 3 nodes that split shards by themselves, with hours that take seconds
+    And three buckets with 9 shards and few objects, of which the tenant's admin keeps the shards of the second, and the third has a directory
+    Then no shard of them is merged, as a day is not over
+    When the cluster admin sets that an hour is enough
+    Then the first bucket keeps the five shards that three nodes need, and the others have nine
+    And no merged shard is left open, and a metric tells of the bucket with the directory
+    And every object is read from every node
+    And the audit log has the request of each merge and its outcome
+
   # ADR-034 §2b. A merged shard has no keys any more, but its log is still needed: by a node that
   # has not read it to its end, by a read pin, by who gives up a reference that it counts. The leader
   # of the control plane asks all nodes, and one that is away may need it. The shard that took the

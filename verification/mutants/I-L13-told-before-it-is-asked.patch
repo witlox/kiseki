@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -323,7 +323,7 @@
+                 next = next.or(Some(*one));
+             }
+         }
+-        self.tell(&told, &held, &against, &map);
++        self.tell(&due, &held, &against, &map);
+         self.gauges.show_pairs(&held, memory.of_deltas);
+         if let Some(next) = next {
+             if let Some(why) = self.begin(next, memory).await {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/quiet.rs
++++ b/crates/kiseki-server/src/by_itself/quiet.rs
+@@ -140,7 +140,7 @@
+ 
+     /// `quiet` are all pairs that are quiet now.
+     pub(super) fn look(&mut self, quiet: &HashMap<Pair, Ranges>, now: Instant) {
+-        if self.is_stale(now) {
++        if false && self.is_stale(now) {
+             self.of.clear();
+         }
+         self.looked = Some(now);

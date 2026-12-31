@@ -79,6 +79,7 @@ impl There {
             audit: Arc::clone(&audit) as _,
             node_id: 1,
             gauges: Gauges::register(&Registry::new()).unwrap(),
+            waits: Waits::default(),
             faster: 1,
         };
         let there = Self {
@@ -458,4 +459,20 @@ async fn a_closed_shard_waits_for_the_hydrators() {
     hook.on_prepare_split(sid(10), sid(21));
     there.until("its tenant is known", |t| t.is_open(21)).await;
     assert_eq!(there.by.here.store.shard_tenant(sid(21)), Some(TENANT));
+}
+
+/// Once a day, of one that has been open for a day: nothing else says which shard holds back all
+/// merges that would begin by themselves.
+#[test]
+fn a_shard_that_stays_open_is_told_once_a_day() {
+    let start = Instant::now();
+    let hour = Duration::from_secs(3600);
+    let waits = Waits::default();
+    let shard = |n| ShardId(uuid::Uuid::from_u128(n));
+    let tells = |n, hours| waits.is_to_tell(shard(n), DAY, start + hour * hours);
+    let is = [0, 23, 24, 25, 47, 48].map(|hours| tells(1, hours));
+    assert_eq!(is, [false, false, true, false, false, true]);
+    assert!(!tells(2, 48), "each has its own time");
+    waits.keep(|open| *open == shard(2));
+    assert!(tells(2, 72) && !tells(1, 72), "it was closed meanwhile");
 }

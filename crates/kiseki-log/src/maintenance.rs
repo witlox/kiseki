@@ -92,6 +92,17 @@ impl Maintenance {
         Arc::clone(&self.now.read().set)
     }
 
+    /// Whether this node refuses the new writes of every tenant into every shard: the whole cluster
+    /// is in maintenance, or this node cannot tell.
+    #[must_use]
+    pub fn refuses_all(&self) -> bool {
+        self.now().all || self.is_unsure()
+    }
+
+    fn is_unsure(&self) -> bool {
+        self.is_recent.get().is_some_and(|recent| !recent())
+    }
+
     /// Whether a new write of `tenant` into `shard` is refused.
     #[must_use]
     pub fn refuses(&self, shard: ShardId, tenant: OrgId) -> bool {
@@ -104,7 +115,7 @@ impl Maintenance {
         }
         let now = self.now();
         now.all
-            || self.is_recent.get().is_some_and(|recent| !recent())
+            || self.is_unsure()
             || (!now.shards.is_empty() && shard().is_some_and(|shard| now.has(shard)))
     }
 

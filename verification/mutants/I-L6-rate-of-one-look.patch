@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-server/src/by_itself/rate.rs b/crates/kiseki-server/src/by_itself/rate.rs
 --- a/crates/kiseki-server/src/by_itself/rate.rs
 +++ b/crates/kiseki-server/src/by_itself/rate.rs
-@@ -74,7 +74,7 @@
+@@ -106,7 +106,7 @@
          let time = self.time();
-         let bytes: u128 = self.pieces.iter().map(|(_, b)| u128::from(*b)).sum();
+         let bytes: u128 = self.pieces.iter().map(|piece| u128::from(of(piece))).sum();
          let millis = time.as_millis().max(1);
 -        (time >= window).then(|| u64::try_from(bytes * 1000 / millis).unwrap_or(u64::MAX))
 +        (time > Duration::ZERO).then(|| u64::try_from(bytes * 1000 / millis).unwrap_or(u64::MAX))

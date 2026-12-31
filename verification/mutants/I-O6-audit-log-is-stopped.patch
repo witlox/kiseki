@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-log/src/maintenance.rs b/crates/kiseki-log/src/maintenance.rs
 --- a/crates/kiseki-log/src/maintenance.rs
 +++ b/crates/kiseki-log/src/maintenance.rs
-@@ -99,9 +99,6 @@
+@@ -110,9 +110,6 @@
      }
  
      fn refuses_into(&self, tenant: OrgId, shard: impl FnOnce() -> Option<ShardId>) -> bool {
@@ -9,4 +10,4 @@
 -        }
          let now = self.now();
          now.all
-             || self.is_recent.get().is_some_and(|recent| !recent())
+             || self.is_unsure()

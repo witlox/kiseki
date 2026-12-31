@@ -94,8 +94,10 @@ pub(super) struct Of {
     pub(super) keys: u64,
     /// What its log takes in a second, if that is known.
     pub(super) writes: Option<u64>,
-    /// A split or a merge of it is reserved.
+    /// A split or a merge of it is reserved, or it takes the counts of another one.
     pub(super) is_busy: bool,
+    /// A split of it is reserved: the new shard is not in the map yet.
+    pub(super) is_split: bool,
     pub(super) in_maintenance: bool,
     /// Whether it is left alone: for a busy log, and for everything.
     pub(super) waits: (bool, bool),
@@ -138,8 +140,8 @@ pub(super) fn find(of: &OfNamespace, cluster: &Cluster) -> Vec<Found> {
     let config = ShardTopologyConfig::default();
     let limits = cluster.limits;
     let least = |limit: u64| (limit / cluster.smaller.max(1)).max(1);
-    // Those that are on their way count: they are not in the map yet.
-    let on_their_way = of.shards.iter().filter(|s| s.is_busy).count();
+    // Those that are on their way count: they are not in the map yet. A merge brings none.
+    let on_their_way = of.shards.iter().filter(|s| s.is_split).count();
     let is_full = of.shards.len() + on_their_way >= config.shard_cap as usize;
     let mut found = Vec::new();
     for shard in of.shards.iter().filter(|s| !s.is_busy) {
@@ -200,7 +202,7 @@ fn held(shard: &Of) -> Option<Held> {
 }
 
 /// The part of `all` that has these keys: names are spread evenly over them.
-fn part_of(all: u64, keys: u64) -> u64 {
+pub(super) fn part_of(all: u64, keys: u64) -> u64 {
     let part = (u128::from(all) * (u128::from(keys) + 1)) >> 64;
     u64::try_from(part).unwrap_or(u64::MAX)
 }
@@ -227,6 +229,7 @@ mod tests {
             keys,
             writes: None,
             is_busy: false,
+            is_split: false,
             in_maintenance: false,
             waits: (false, false),
         }
@@ -323,9 +326,15 @@ mod tests {
         // One that is on its way counts.
         let mut shards: Vec<Of> = (0..63).map(|n| of(n, ALL / 63)).collect();
         shards[0].is_busy = true;
-        let found = find(&namespace(shards, 1_000_001 * 63, 0), &cluster(1));
-        assert_eq!(found.len(), 62);
-        assert!(found.iter().all(|f| f.held == Some(Held::OfNamespace)));
+        let found = |shards| find(&namespace(shards, 1_000_001 * 63, 0), &cluster(1));
+        // A merge brings none.
+        let merged = found(shards.clone());
+        assert_eq!(merged.len(), 62);
+        assert!(merged.iter().all(|f| f.held.is_none()));
+        shards[0].is_split = true;
+        let split = found(shards);
+        assert_eq!(split.len(), 62);
+        assert!(split.iter().all(|f| f.held == Some(Held::OfNamespace)));
     }
 
     /// `I-L11`: three shards for two nodes, and none for a small namespace.
@@ -346,12 +355,17 @@ mod tests {
         assert_eq!(found(three.clone(), 100_000, 3), two);
         // One that is on its way counts, and so does one for a ceiling.
         three[1].is_busy = true;
+        // If it is a split.
+        let others = [(3, Why::Nodes, None), (5, Why::Nodes, None)];
+        assert_eq!(found(three.clone(), 100_000, 3), others);
+        three[1].is_split = true;
         assert_eq!(found(three.clone(), 100_000, 3), [(3, Why::Nodes, None)]);
         three[0].writes = Some(u64::MAX);
         assert_eq!(found(three.clone(), 100_000, 3), [(5, Why::Writes, None)]);
         three[0].waits = (true, true);
         three[0].writes = None;
         three[2].is_busy = true;
+        three[2].is_split = true;
         assert_eq!(found(three, 100_000, 3), []);
         let five = (0..5).map(|n| of(n, part)).collect();
         assert_eq!(found(five, 100_000, 3), []);

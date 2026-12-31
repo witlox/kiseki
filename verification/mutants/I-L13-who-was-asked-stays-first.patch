@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/quiet.rs
++++ b/crates/kiseki-server/src/by_itself/quiet.rs
+@@ -179,7 +179,7 @@
+     pub(super) fn due(&self, after: Duration, now: Instant) -> Vec<Due> {
+         let mut due: Vec<_> = self.of.iter().collect();
+         due.retain(|(pair, _)| self.since(**pair, now).is_some_and(|quiet| quiet >= after));
+-        due.sort_by_key(|(_, since)| (since.asked.map(|(at, _)| at), since.at, since.ranges));
++        due.sort_by_key(|(_, since)| (since.at, since.ranges));
+         let due = due.into_iter().map(|(pair, since)| Due {
+             pair: *pair,
+             quiet: now.duration_since(since.at),

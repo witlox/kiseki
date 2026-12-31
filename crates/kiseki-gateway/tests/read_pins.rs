@@ -2,6 +2,7 @@
 //! namespace is read as it was when the pin was made, and its own list judges as it is now.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -543,13 +544,29 @@ async fn a_pin_has_an_entry_in_each_shard_of_the_line() {
     }
 }
 
+/// Twelve names, four in each of the three shards. The tenant's key is another one each time, and with
+/// it where a name is.
+async fn spread(there: &There) -> Vec<String> {
+    let mut left: HashMap<_, _> = there.mapped_shards().into_iter().map(|s| (s, 4)).collect();
+    let mut names = Vec::new();
+    for name in (0..1000).map(|n| format!("n{n:03}")) {
+        let left = left.get_mut(&there.mapped(&name).await.0).unwrap();
+        if *left > 0 {
+            *left -= 1;
+            names.push(name);
+        }
+    }
+    assert_eq!(names.len(), 12);
+    names
+}
+
 /// ADR-034 §2b: the counts of a merged shard go to the other one, and then its log goes.
 /// Pins from before and from after show what was there, and a delete gives its references
 /// up where they are counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merged_shard_leaves_nothing_behind() {
     let there = There::new().await;
-    let names: Vec<String> = (0..12).map(|n| format!("n{n:02}")).collect();
+    let names = spread(&there).await;
     let data = |name: &str| name.repeat(40_000).into_bytes();
     for name in &names {
         there.put(name, &data(name)).await;
@@ -607,7 +624,7 @@ async fn a_merged_shard_leaves_nothing_behind() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_does_not_ask_a_closed_shard() {
     let there = There::new().await;
-    let names: Vec<String> = (0..12).map(|n| format!("n{n:02}")).collect();
+    let names = spread(&there).await;
     for name in &names {
         there.put(name, b"data").await;
     }

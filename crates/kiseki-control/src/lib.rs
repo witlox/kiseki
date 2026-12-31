@@ -28,6 +28,7 @@ pub mod flavor;
 pub mod grpc;
 pub mod iam;
 pub mod idp;
+pub mod kept_shards;
 pub mod maintenance;
 pub mod metrics;
 pub mod namespace;

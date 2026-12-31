@@ -1,10 +1,10 @@
 --- a/crates/kiseki-log/src/maintenance.rs
 +++ b/crates/kiseki-log/src/maintenance.rs
-@@ -104,7 +104,6 @@
+@@ -115,7 +115,6 @@
          }
          let now = self.now();
          now.all
--            || self.is_recent.get().is_some_and(|recent| !recent())
+-            || self.is_unsure()
              || (!now.shards.is_empty() && shard().is_some_and(|shard| now.has(shard)))
      }
  

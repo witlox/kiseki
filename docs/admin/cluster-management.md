@@ -357,6 +357,34 @@ reserved for more than 10 minutes and is neither made nor given up: look for a s
 
 A cluster of one node splits nothing by itself, and the bootstrap shard and the shards of the cluster's own audit records are left alone.
 
+#### Merges that begin by themselves
+
+The same node merges two shards that are next to each other (I-L13; ADR-034 §4a) if for 24 hours without a break
+
+- both together had fewer than a quarter of the objects, of the bytes and of the writes for which a shard is split;
+- the bucket would have three shards for every two nodes without one of them. That also holds for a bucket with few objects: one that was made with nine shards on three nodes keeps five.
+
+`kiseki-admin shards merges` changes the quarter and the hours, and `shards by-itself off` stops merges with the splits. The tenant's admin can keep the shards of a bucket with
+`kiseki-admin shards keep <bucket> on` ([CLI](../api/cli.md#shards--forwarding)). Each merge is in the audit log.
+
+There is one at a time in the whole cluster, and the next one waits until the emptied shard is closed on every node. After a split nothing of that bucket is merged for a week.
+`kiseki_shards_not_merged{reason}` says how many pairs are held back, and by what. If it lasts for a week the log of the node that leads the control plane has a line on the pair once a day, with the reason and the nodes that are against it.
+
+| `reason` | Meaning | What to do |
+|---|---|---|
+| `another` | A split or merge is on its way, or a shard still takes over counts. | Nothing. |
+| `not_closed` | A shard that was merged is still open (`kiseki_merged_shards_open`): a node that is away may need its log. A shard that was merged before clusters closed them stays open for ever, and stops merges that begin by themselves. One that is open for a day is named in the log of the node that leads the control plane, once a day, with what keeps it open. | Bring the node back, or evict it. |
+| `too_large` | The lower one has more than 100000 objects or chunks. The reads of the bucket would stop for about half a second or more. | Merge it by hand when it suits. |
+| `file_system` | The bucket is used as a file system. Its renames would work between the two, and fail again after the next split. | Merge it by hand if you accept that. |
+| `voter_drains` | A voter of one of the two drains. | Wait for the drain. |
+| `no_leader` | One of the two has no leader, or it does not say how far its log has come. | |
+| `leader` | The node that leads one of the two has not seen them quiet for as long, for example because it was restarted. | Nothing: it takes the hours again. |
+| `turn` | The nodes are asked about 16 pairs a minute, and were not asked about this one yet. | Nothing. |
+| `refused` | The control plane refused the merge less than an hour ago; its log says why. | Nothing: it is tried again after the hour. |
+| `audit` | The audit log does not take the request, and nothing begins that is not on record. | See to the audit log. |
+| `node` | A node's system disk is above its soft limit, a node has not read the logs of both shards to their ends, has an older version, or did not answer. | Repair, upgrade or evict that node; the daily line names it. |
+| `deltas` | Small objects are kept out of the shard's log at the moment, so its bytes say little, and it has too many entries to be called quiet. | Look why: usually a system disk is nearly full ([capacity](../operations/capacity.md#dynamic-inline-threshold-adr-030)). |
+
 ### Shard maintenance mode
 
 ```bash
@@ -579,7 +607,7 @@ node cannot follow the control plane beyond it, and cannot read what is stored c
 And for quotas (`kiseki-admin quota set`): upgrade all nodes and all mounts before the first one is set, and do not go back afterwards. An older
 mount takes a limit on operations for a server that is away: after 30 s it gives up, and what it has not sent is lost.
 
-And for `kiseki-admin shards by-itself` and `shards limits`: upgrade all nodes before the first use. Until all are upgraded no shard is split by itself.
+And for `kiseki-admin shards by-itself`, `shards limits`, `shards merges` and `shards keep`: upgrade all nodes before the first use. Until all are upgraded no shard is split or merged by itself.
 
 1. Do not drain the node: a drain is for good. Clients are not steered
    away first, so expect their requests to that node to fail over while

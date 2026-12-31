@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/room.rs
++++ b/crates/kiseki-server/src/by_itself/room.rs
+@@ -129,7 +129,7 @@
+         let (quiet, now) = (self.quiet(), Instant::now());
+         let of = pairs.iter().zip(follows).map(|(asked, follows)| {
+             let since = quiet.since(asked.pair, now);
+-            let is_quiet = since.is_some_and(|since| since >= asked.quiet);
++            let is_quiet = since.is_some_and(|since| since >= Duration::ZERO);
+             OfPair { follows, is_quiet }
+         });
+         of.collect()
