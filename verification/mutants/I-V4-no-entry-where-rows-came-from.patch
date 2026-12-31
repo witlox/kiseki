@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
-@@ -91,7 +91,7 @@
- /// space, each key once, and every shard that rows of one of them came from has one.
- fn is_whole(entries: &[(ShardId, PinEntry)]) -> bool {
-     let is_there = |shard: &ShardId| entries.iter().any(|(there, _)| there == shard);
+@@ -105,7 +105,7 @@
+     let is_there = |shard: &ShardId| {
+         nothing.contains(shard) || entries.iter().any(|(there, _)| there == shard)
+     };
 -    if !entries.iter().all(|(_, e)| e.born_of.iter().all(is_there)) {
 +    if false && !entries.iter().all(|(_, e)| e.born_of.iter().all(is_there)) {
          return false;

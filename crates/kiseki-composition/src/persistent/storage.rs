@@ -421,6 +421,14 @@ pub trait CompositionStorage: Send + Sync {
         born: &[Born],
     ) -> Result<(), PersistentStoreError>;
 
+    /// The log of the shard is gone from the cluster (ADR-034 §2b). If this node has not come to
+    /// its end, drop what it has of it, and its position: that can have rows of a part which
+    /// the shard gave away further on, and those come with a base of that part.
+    ///
+    /// # Errors
+    /// A backend read, write or decode failure. Nothing has changed then.
+    fn drop_closed(&self, shard_id: ShardId) -> Result<(), PersistentStoreError>;
+
     /// A position of the shard that only a base may bring it to, because a
     /// shard that comes from it is already behind it here. 0 if there is none.
     ///
@@ -582,7 +590,7 @@ impl GivenPart {
     }
 
     /// Whether it is [`Self::whole`]. What a split gives begins at its midpoint.
-    fn is_whole(&self) -> bool {
+    pub(crate) fn is_whole(&self) -> bool {
         self.start == [0; 32]
     }
 
@@ -645,6 +653,11 @@ pub(crate) fn given_with(here: &[GivenPart], base: &mut [GivenPart]) -> bool {
         stale |= part.at.is_some();
     }
     stale
+}
+
+/// Whether the shard that gave these parts was merged into another one, and is at its end here.
+pub(crate) fn gave_all(given: &[GivenPart]) -> bool {
+    given.iter().any(GivenPart::is_whole)
 }
 
 /// The shards in the line of `base`'s shard whose parts it has.
@@ -1573,6 +1586,27 @@ impl CompositionStorage for MemoryStorage {
         let mut base_from = self.base_from.lock();
         let known = base_from.entry(shard_id).or_insert(from);
         *known = from.max(*known);
+        Ok(())
+    }
+
+    fn drop_closed(&self, shard_id: ShardId) -> Result<(), PersistentStoreError> {
+        let mut compositions = self.compositions.lock();
+        let mut names = self.names.lock();
+        let mut owner = self.owner.lock();
+        let given = self.given.lock();
+        if given.get(&shard_id).is_some_and(|g| gave_all(g)) {
+            return Ok(());
+        }
+        let rows = owner.iter().filter(|(_, s)| **s == shard_id);
+        let rows: Vec<CompositionId> = rows.map(|(id, _)| *id).collect();
+        for id in rows {
+            owner.remove(&id);
+            compositions.remove(&id);
+            names.unbind_object(id);
+        }
+        self.last_applied_seq.lock().remove(&shard_id);
+        self.stuck_state.lock().insert(shard_id, None);
+        self.halted.lock().insert(shard_id, false);
         Ok(())
     }
 

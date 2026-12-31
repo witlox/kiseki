@@ -3105,10 +3105,16 @@ impl InMemoryGateway {
     /// not have them yet, and a write in one of them can be acknowledged.
     fn with_children(&self, shard_id: kiseki_common::ids::ShardId, shards: &mut Vec<ReadShard>) {
         let confirm = self.read_confirm_of(shard_id);
-        let seen = confirm.seen.lock().lock_or_die("read_confirm.seen");
-        for child in &seen.children {
-            if !shards.iter().any(|(shard, _)| shard == child) {
-                shards.push((*child, NOT_MAPPED));
+        let children = {
+            let seen = confirm.seen.lock().lock_or_die("read_confirm.seen");
+            seen.children.clone()
+        };
+        let Some(log) = self.compositions.log() else {
+            return;
+        };
+        for child in kiseki_log::counts::still_open(log.as_ref(), children) {
+            if !shards.iter().any(|(shard, _)| *shard == child) {
+                shards.push((child, NOT_MAPPED));
             }
         }
     }

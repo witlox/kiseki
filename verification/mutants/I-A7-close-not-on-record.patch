@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/closing.rs
++++ b/crates/kiseki-server/src/closing.rs
+@@ -180,7 +180,7 @@
+             }
+         }
+         let what = audit_text!["shard ", shard, ", merged into ", merged.into, ": closed"];
+-        self.record(what.clone()).await.map_err(|e| e.to_string())?;
++        let _ = self.record(what.clone()).await;
+         let shard_id = shard;
+         let done = self
+             .here

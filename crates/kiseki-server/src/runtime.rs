@@ -3158,6 +3158,7 @@ pub async fn run_main(
     };
 
     let splits_by_itself = metrics.splits_by_itself.clone();
+    let closing_gauges = metrics.closing.clone();
     let records_of = |surface| {
         let running = operation_records.as_ref()?;
         let edge = kiseki_gateway::recording::Edge::new(
@@ -3899,6 +3900,19 @@ pub async fn run_main(
                     off: crate::by_itself::is_off_here(),
                 };
                 tokio::spawn(by_itself.run());
+                let closing = crate::closing::Closing {
+                    here: crate::closing::Here {
+                        store: Arc::clone(shard_store),
+                        control: Arc::clone(control),
+                        compositions: gw.compositions_handle(),
+                    },
+                    registry: Arc::clone(registry),
+                    audit: Arc::clone(&audit_for_ui),
+                    node_id: cfg.node_id,
+                    gauges: closing_gauges.clone(),
+                    faster: crate::by_itself::Pace::from_env().faster(),
+                };
+                tokio::spawn(closing.run());
             }
             if let Some(ref ss) = small_store {
                 crate::payload_repair::spawn(
@@ -4559,6 +4573,11 @@ pub async fn run_main(
         // per-shard Raft group locally on apply.
         // A node that is not the leader forwards admin calls to it.
         storage_admin_handler = storage_admin_handler
+            .with_closing(crate::closing::Here {
+                store: Arc::clone(raft),
+                control: Arc::clone(ctrl),
+                compositions: gw.compositions_handle(),
+            })
             .with_production_profile(audit_production)
             .with_cluster_control(
                 Arc::clone(ctrl),

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -287,7 +287,7 @@
+         // A read pin keeps what is deleted only where the chunk is counted. One from before the
+         // taker was split off is only here, and ends within minutes.
+         let has_pins = self.store.has_pins_of(taker, shard).await;
+-        if has_pins.is_ok_and(|has| has) {
++        if has_pins.is_ok() {
+             Handover::Wanted
+         } else {
+             Handover::Pinned

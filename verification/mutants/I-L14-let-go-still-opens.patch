@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/opener.rs
++++ b/crates/kiseki-server/src/cluster_control/opener.rs
+@@ -100,7 +100,6 @@
+             }
+             Job::Remove(_) => self.other(job),
+             Job::LetGo(gone) => {
+-                self.failed.retain(|f| f.new != gone);
+                 self.shared.over(gone);
+                 self.let_go(gone);
+             }

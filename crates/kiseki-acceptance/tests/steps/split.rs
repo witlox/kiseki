@@ -222,8 +222,8 @@ async fn when_merged_under_load(w: &mut KisekiWorld) {
 
     assert_eq!(multi_node_admin::range_of(w, &last).await, (start, end));
     for shard in &shards {
-        let (start, end) = multi_node_admin::range_of(w, shard).await;
-        assert_eq!(start, end, "{shard} was merged and has keys");
+        let is_empty = multi_node_admin::has_no_keys(w, shard).await;
+        assert!(is_empty, "{shard} was merged and has keys");
     }
 }
 

@@ -1,8 +1,8 @@
 --- a/crates/kiseki-server/src/split_driver.rs
 +++ b/crates/kiseki-server/src/split_driver.rs
-@@ -125,7 +125,6 @@
-         return match (taker.in_map, reserved) {
-             (true, _) if taker.took => Step::End(number),
+@@ -174,7 +174,6 @@
+                 Handover::Reading | Handover::Pinned => Step::Wait,
+             },
              (false, true) if taker.took => Step::Record,
 -            (false, false) if late => Step::Lost,
              _ => Step::Wait,

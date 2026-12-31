@@ -1,14 +1,15 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -1879,7 +1879,6 @@
+@@ -2091,7 +2091,6 @@
          }
          let mut inner = self.state();
          // First: which rows count for the index of places is a question of the pins.
 -        inner.pins = pins.unwrap_or_default();
          inner.leases = leases.unwrap_or_default();
+         inner.counts = counts.unwrap_or_default();
          if let Some(c) = chunks {
-             let key = |(t, c): ChunkKeyBytes| (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
-@@ -1891,6 +1890,7 @@
+@@ -2104,6 +2103,7 @@
              let dead = dead.filter(|(_, e)| e.tombstoned).map(|(k, _)| *k);
              inner.newly_tombstoned = dead.collect();
          }

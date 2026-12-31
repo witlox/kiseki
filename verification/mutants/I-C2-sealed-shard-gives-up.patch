@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/counts.rs
++++ b/crates/kiseki-log/src/counts.rs
+@@ -77,7 +77,7 @@
+     /// reference.
+     #[must_use]
+     pub fn sealed(&self) -> bool {
+-        self.sealed
++        false && self.sealed
+     }
+ 
+     /// The shard that counts for this one now.

@@ -73,6 +73,17 @@ fn refusal(answer: &tonic::Status, shard: ShardId) -> LogError {
     LogError::Unavailable
 }
 
+/// What the leader of `shard` answered to who gives up a reference. That another shard counts
+/// for it has to be known: that one is asked then (ADR-034 §2b).
+fn refused_count(answer: &tonic::Status, shard: ShardId) -> LogError {
+    let elsewhere = LogError::CountsElsewhere(shard);
+    if answer.code() == tonic::Code::FailedPrecondition && answer.message() == elsewhere.to_string()
+    {
+        return elsewhere;
+    }
+    LogError::Unavailable
+}
+
 #[async_trait::async_trait]
 impl AppendForwarder for ProxyAppendForwarder {
     async fn forward_append(
@@ -136,7 +147,7 @@ impl AppendForwarder for ProxyAppendForwarder {
                     leader = leader_node.0,
                     "decrement-forward (#111): leader LogService.DecrementChunkRefcount failed",
                 );
-                LogError::Unavailable
+                refused_count(&e, shard_id)
             })?;
         Ok(resp.into_inner().tombstoned)
     }
@@ -164,6 +175,18 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn a_forwarded_count_says_that_another_shard_has_it() {
+        let shard = ShardId(uuid::Uuid::from_u128(7));
+        let elsewhere = |status: &tonic::Status| {
+            let refused = refused_count(status, shard);
+            matches!(refused, LogError::CountsElsewhere(at) if at == shard)
+        };
+        assert!(elsewhere(&to_status(&LogError::CountsElsewhere(shard))));
+        assert!(!elsewhere(&to_status(&LogError::MaintenanceMode(shard))));
+        assert!(!elsewhere(&to_status(&LogError::Unavailable)));
     }
 
     #[test]

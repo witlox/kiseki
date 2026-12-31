@@ -283,7 +283,7 @@ async fn catch_up(log: &dyn LogOps, shard: ShardId) -> Result<Vec<ShardId>, LogE
         loop {
             let here = log.shard_health(shard).await?;
             if here.tip >= tip {
-                return Ok(here.children);
+                return Ok(kiseki_log::counts::still_open(log, here.children));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -341,6 +341,8 @@ mod tests {
         /// The first one was split into it.
         Here,
         NotHere,
+        /// The first one was split into one that was merged into it, and that is closed (ADR-034 §2b).
+        Closed,
         /// A new bucket's. This node was cut off from the control plane, and
         /// hears of it while the pass looks at the rows.
         New,
@@ -348,9 +350,17 @@ mod tests {
 
     const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(5));
     const SPLIT_OFF: ShardId = ShardId(uuid::Uuid::from_u128(2));
+    const CLOSED: ShardId = ShardId(uuid::Uuid::from_u128(3));
 
     #[async_trait::async_trait]
     impl LogOps for LaggingReplica {
+        fn closed(&self, shard: ShardId) -> Option<kiseki_log::counts::ClosedShard> {
+            (shard == CLOSED).then(|| kiseki_log::counts::ClosedShard {
+                tenant: TENANT,
+                gave_to: vec![SPLIT_OFF],
+            })
+        }
+
         async fn append_once(
             &self,
             req: kiseki_log::traits::AppendChunkAndDeltaRequest,
@@ -377,7 +387,9 @@ mod tests {
             if self.child == Child::Unmarked && self.here.load(SeqCst) == 0 {
                 self.dying.unmark(&CHUNK);
             }
-            let led = self.leader && (shard != SPLIT_OFF || self.child != Child::NotHere);
+            let led = self.leader
+                && shard != CLOSED
+                && (shard != SPLIT_OFF || self.child != Child::NotHere);
             let tip = led.then_some(SequenceNumber(TIP));
             tip.ok_or(LogError::LeaderUnavailable(shard))
         }
@@ -398,6 +410,7 @@ mod tests {
                 born: Vec::new(),
                 children: match self.child {
                     Child::Here | Child::NotHere => vec![SPLIT_OFF],
+                    Child::Closed if shard_id != SPLIT_OFF => vec![CLOSED],
                     _ => Vec::new(),
                 },
             })
@@ -695,6 +708,14 @@ mod tests {
         let (pass, there) = sweep_split(true, 0, Child::NotHere).await;
         assert!(pass.is_err());
         assert!(there);
+    }
+
+    /// @lemma I-C2. The log of the merged shard is gone, and nobody can catch up with it.
+    #[tokio::test]
+    async fn the_taker_of_a_closed_shard_is_asked_in_its_place() {
+        let (pass, there) = sweep_split(true, 0, Child::Closed).await;
+        assert_eq!(pass.unwrap(), 0);
+        assert!(there, "the taker's row references the chunk");
     }
 
     /// @lemma I-C2. The node heard of the new bucket after the pass began.

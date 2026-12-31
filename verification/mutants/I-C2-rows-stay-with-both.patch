@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -796,7 +796,6 @@
+             return LogResponse::SplitForbids;
+         }
+         if self.counts.are_being_taken() {
+-            self.give_counts_to(number);
+         }
+         self.leases.end_split();
+         self.state = crate::shard::ShardState::Healthy;

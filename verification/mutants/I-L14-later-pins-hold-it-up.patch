@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2592,7 +2592,7 @@
+         let below = self.get_shard(lower)?.pins().await;
+         let is_above = |id| above.iter().any(|pin| pin.asked.id == id);
+         // Of a later one the other shard's entry decides, and there is always a new one.
+-        let mut before = below.iter().filter(|pin| pin.range.0 < pin.range.1);
++        let mut before = below.iter().filter(|_| true);
+         Ok(before.all(|pin| is_above(pin.asked.id)))
+     }
+ 

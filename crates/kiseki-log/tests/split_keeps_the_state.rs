@@ -13,12 +13,13 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use kiseki_common::ids::{NodeId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::ids::{ChunkId, ChunkRef, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::inline_store::InlineStore;
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
 use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
+use kiseki_log::raft_store::NewChunkMeta;
 use kiseki_log::shard::{ShardConfig, ShardState};
 use kiseki_log::splitting::Splits;
 use kiseki_log::traits::{
@@ -612,5 +613,129 @@ fn a_merge_goes_on_under_new_leaders() {
             let times = logs.iter().flatten().filter(|e| e.2 == key).count();
             assert_eq!(times, 1, "{key:?}");
         }
+    }
+}
+
+/// ADR-034 §2b, I-C2: the counts of the lower shard go to the upper one, each once, and more of
+/// them than one entry takes. Meanwhile no reference is given up, and nothing else begins there.
+#[test]
+#[ignore = "slow: 3-node Raft with a restart"]
+#[allow(clippy::too_many_lines)] // one story, told in order
+fn a_merge_hands_every_count_over_once() {
+    const CHUNKS: u32 = 2_500;
+    let chunk = |n: u32| {
+        let mut id = [7; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        ChunkId(id)
+    };
+    let object = |shard, n, upper, chunks: std::ops::Range<u32>| {
+        let mut write = intent(shard, n, upper);
+        let refs = chunks.clone().map(|c| ChunkRef::without_secret(chunk(c)));
+        write.append.delta.chunk_refs = refs.collect();
+        let new = chunks.map(|c| NewChunkMeta {
+            chunk_id: chunk(c).0,
+            placement: NODES.to_vec(),
+            original_len: 9,
+        });
+        write.append.new_chunks = new.collect();
+        write
+    };
+    let mut cluster = Cluster::new();
+    eventually("an object with all chunks", || {
+        cluster.write(S, object(S, 0, false, 0..CHUNKS)).is_ok()
+    });
+    cluster.open_child();
+    cluster.leader(N);
+    cluster.begin(5).unwrap();
+    // The last hundred are used in the upper shard as well.
+    let used_twice = CHUNKS - 100;
+    eventually("an object of the new shard", || {
+        let write = object(N, 1, true, used_twice..CHUNKS);
+        cluster.write(N, write).is_ok()
+    });
+    let s =
+        |f: &dyn Fn(&RaftShardStore) -> Result<(), LogError>| f(&cluster.up[&cluster.leader(S)]);
+    let run = &cluster.rt;
+    eventually("the end of the split", || {
+        s(&|l| run.block_on(l.end_split(S, 5))).is_ok()
+    });
+    s(&|l| run.block_on(l.begin_merge(S, 8, N))).unwrap();
+    eventually("the join", || {
+        let leader = &cluster.up[&cluster.leader(N)];
+        run.block_on(leader.join(N, S)).is_ok()
+    });
+
+    // The one that takes them is not the one that joined.
+    let first = cluster.leader(N);
+    let next = first % 3 + 1;
+    eventually("another leader", || {
+        let _ = run.block_on(cluster.up[&first].transfer_leader(N, next));
+        std::thread::sleep(Duration::from_millis(500));
+        cluster.leader(N) != first
+    });
+    let taker = &cluster.up[&cluster.leader(N)];
+    let early = run.block_on(taker.take_counts(N));
+    assert!(matches!(early, Err(LogError::Unavailable)), "{early:?}");
+    let split = run.block_on(taker.begin_split(N, 9, ShardId(uuid::Uuid::from_u128(9)), MIDPOINT));
+    assert!(
+        matches!(split, Err(LogError::ShardBusy { .. })),
+        "{split:?}"
+    );
+    let stranger = run.block_on(taker.promote_learner(N, 4));
+    assert!(
+        matches!(stranger, Err(LogError::ShardBusy { .. })),
+        "{stranger:?}"
+    );
+
+    s(&|l| run.block_on(l.seal_counts(S, 8))).unwrap();
+    let give_up = |shard, n| {
+        let leader = &cluster.up[&cluster.leader(shard)];
+        run.block_on(leader.decrement_chunk_refcount(shard, TENANT, chunk(n)))
+    };
+    let refused = give_up(S, 1);
+    assert!(
+        matches!(refused, Err(LogError::CountsElsewhere(S))),
+        "{refused:?}"
+    );
+    eventually("the counts", || {
+        let leader = &cluster.up[&cluster.leader(N)];
+        matches!(run.block_on(leader.take_counts(N)), Ok(true))
+    });
+    let again = &cluster.up[&cluster.leader(N)];
+    assert!(!run.block_on(again.take_counts(N)).unwrap(), "twice");
+    s(&|l| run.block_on(l.end_split(S, 8))).unwrap();
+
+    let refused = give_up(S, 1);
+    assert!(
+        matches!(refused, Err(LogError::CountsElsewhere(S))),
+        "{refused:?}"
+    );
+    assert!(give_up(N, 1).unwrap(), "the last reference");
+    assert!(!give_up(N, CHUNKS - 1).unwrap(), "one of two");
+
+    drop(cluster.up.remove(&3));
+    cluster.start(3);
+    cluster.up[&3]
+        .create_child_shard(N, TENANT, S, Some(&cluster.peers[&3]))
+        .unwrap();
+    for node in NODES {
+        let store = &cluster.up[&node];
+        let count = |shard, n| {
+            let row = cluster
+                .rt
+                .block_on(store.cluster_chunk_state_get(shard, TENANT, chunk(n)));
+            row.unwrap().map(|r| (r.refcount, r.tombstoned))
+        };
+        eventually("the counts on every node", || {
+            let gone = cluster.rt.block_on(store.counts(S)).unwrap().gone_to();
+            gone == Some(N) && count(N, CHUNKS - 1) == Some((1, false))
+        });
+        assert_eq!(count(N, 1), Some((0, true)));
+        for n in [0, 999, 1_000, 1_001, 2_000, used_twice - 1] {
+            assert_eq!(count(N, n), Some((1, false)), "{n}");
+        }
+        assert_eq!(count(N, used_twice), Some((2, false)));
+        let left = cluster.rt.block_on(store.cluster_chunk_state_iter(S));
+        assert!(left.unwrap().is_empty());
     }
 }

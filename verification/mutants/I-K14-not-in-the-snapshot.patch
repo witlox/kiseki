@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -450,7 +450,7 @@
+@@ -457,7 +457,7 @@
              operation_records: self.operation_records.clone(),
              advisory: Policies::clone(&self.advisory.load()),
              key_counts: self.key_counts.clone(),
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/
 +            compressing: std::collections::BTreeSet::new(),
              quotas: self.quotas.clone(),
              by_itself: self.by_itself,
-         }
+             closed_shards: self.closed_shards.clone(),

@@ -47,6 +47,8 @@ pub enum LogResponse {
         /// Whether the log took the same change earlier.
         taken_before: crate::leases::TakenBefore,
     },
+    /// ADR-034 §2b: another shard counts for this one, or is about to. Nothing was changed.
+    CountsElsewhere,
 }
 
 impl LogResponse {
@@ -81,6 +83,7 @@ impl LogResponse {
             | Self::SplitForbids
             | Self::Pinned(_)
             | Self::Lease(_)
+            | Self::CountsElsewhere
             | Self::RuledOut(_) => Err(crate::error::LogError::Unavailable),
         }
     }
@@ -100,6 +103,7 @@ impl std::fmt::Display for LogResponse {
             Self::Pinned(made) => write!(f, "Pinned({})", made.iter().flatten().count()),
             Self::Lease(answer) => write!(f, "Lease({answer:?})"),
             Self::Fenced { current, .. } => write!(f, "Fenced(current={current})"),
+            Self::CountsElsewhere => write!(f, "CountsElsewhere"),
         }
     }
 }

@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/pins.rs b/crates/kiseki-gateway/src/mem_gateway/pins.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
-@@ -105,7 +105,8 @@
+@@ -119,7 +119,8 @@
          }
          next = end;
      }
@@ -9,4 +10,4 @@
 +    true
  }
  
- /// In which order the entries are made: the shards of one step can be asked at once.
+ /// Whether the shard was merged into another one that has its counts too (ADR-034 §2b), as

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -939,8 +939,7 @@
+             return;
+         };
+         let rows = self.cluster_chunk_state.iter();
+-        let living = rows.filter(|(_, row)| !row.tombstoned);
+-        let living: Vec<_> = living.map(|(key, _)| *key).collect();
++        let living: Vec<_> = rows.map(|(key, _)| *key).collect();
+         for key in living {
+             self.cluster_chunk_state.remove(&key);
+             self.show_place(key);

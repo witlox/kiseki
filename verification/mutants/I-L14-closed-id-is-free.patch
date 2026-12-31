@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/closed.rs
++++ b/crates/kiseki-server/src/cluster_control/closed.rs
+@@ -48,7 +48,7 @@
+     /// The shard that `shard` was merged into, whether its log is still there or not.
+     pub(super) fn merged_to(&self, shard: ShardId) -> Option<ShardId> {
+         let closed = || self.closed_shards.get(&shard.0).map(|c| &c.was);
+-        let merged = self.merged_shards.get(&shard.0).or_else(closed);
++        let merged = { let _ = closed; self.merged_shards.get(&shard.0) };
+         merged.map(|m| m.into)
+     }
+ }

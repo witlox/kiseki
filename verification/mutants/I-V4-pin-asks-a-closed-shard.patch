@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -309,7 +309,7 @@
+         }
+         let mut steps = in_order(&mapped, &came_from);
+         for step in &mut steps {
+-            step.retain(|shard| log.closed(*shard).is_none());
++            step.retain(|_| true);
+         }
+         Ok(steps)
+     }

@@ -79,6 +79,8 @@ enum Step {
     Abandon,
     /// It is cut, and the new shard is born: change the map.
     Record,
+    /// The map has it, and the other shard wants the counts: nothing changes them any more.
+    Seal(u64),
     /// The map has it: end it in the shard's log.
     End(u64),
     /// It is cut, and neither reserved nor in the map. It cannot come to this.
@@ -94,6 +96,22 @@ struct Taker {
     took: bool,
     /// The map says so.
     in_map: bool,
+    /// How far it is with the counts.
+    counts: Handover,
+}
+
+/// How far the shard that takes the part is with the counts of the other one (ADR-034 §2b).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Handover {
+    /// It has them all, or gets none: a split, and a merge that an older node joined.
+    #[default]
+    Over,
+    /// It waits until they stand still.
+    Wanted,
+    /// It is reading them.
+    Reading,
+    /// A read pin is still in the way.
+    Pinned,
 }
 
 /// What the control plane has reserved for a shard.
@@ -150,7 +168,11 @@ fn next(number: u64, reserved: bool, log: &Splits, taker: Taker, waited: Duratio
     let late = waited > BEGIN_WITHIN;
     if log.child(number).is_some() {
         return match (taker.in_map, reserved) {
-            (true, _) if taker.took => Step::End(number),
+            (true, _) if taker.took => match taker.counts {
+                Handover::Over => Step::End(number),
+                Handover::Wanted => Step::Seal(number),
+                Handover::Reading | Handover::Pinned => Step::Wait,
+            },
             (false, true) if taker.took => Step::Record,
             (false, false) if late => Step::Lost,
             _ => Step::Wait,
@@ -213,6 +235,7 @@ impl SplitDriver {
                 told = self.tell_range(shard).await;
             }
             let joined = self.join(shard).await;
+            self.take_counts(shard).await;
             if let Err(e) = joined.and(self.step(shard, &mut at).await) {
                 tracing::warn!(shard_id = %shard.0, error = %e, "split: step failed; trying again");
                 tokio::time::sleep(RETRY).await;
@@ -237,6 +260,38 @@ impl SplitDriver {
             tracing::debug!(shard_id = %upper.0, from = %merge.lower.0, error = %e, "merge: not joined yet");
         }
         Ok(())
+    }
+
+    /// Take the counts of a shard that was merged into `upper`, which this node leads, once
+    /// nothing changes them any more.
+    async fn take_counts(&self, upper: ShardId) {
+        match self.store.take_counts(upper).await {
+            Ok(false) => {}
+            Ok(true) => tracing::info!(shard_id = %upper.0, "merge: the counts are taken over"),
+            // The other one is not sealed here yet, or this node lost the lead.
+            Err(e) => {
+                tracing::debug!(shard_id = %upper.0, error = %e, "merge: the counts are not all here yet");
+            }
+        }
+    }
+
+    /// How far `taker` is with the counts of `shard`, by this node's replicas.
+    async fn handover(&self, shard: ShardId, taker: ShardId) -> Handover {
+        let wanted = self.store.counts(taker).await;
+        if !wanted.is_ok_and(|c| c.taking().is_some_and(|t| t.from == shard)) {
+            return Handover::Over;
+        }
+        if self.store.counts(shard).await.is_ok_and(|c| c.sealed()) {
+            return Handover::Reading;
+        }
+        // A read pin keeps what is deleted only where the chunk is counted. One from before the
+        // taker was split off is only here, and ends within minutes.
+        let has_pins = self.store.has_pins_of(taker, shard).await;
+        if has_pins.is_ok_and(|has| has) {
+            Handover::Wanted
+        } else {
+            Handover::Pinned
+        }
     }
 
     /// The range of `shard` in this node's replica of its log.
@@ -268,12 +323,17 @@ impl SplitDriver {
     }
 
     /// Whether this node's replicas know of nothing that `shard` has begun,
-    /// and of nothing that was merged into it and is not ended, and its log
+    /// and of nothing that was merged into it and is not ended, and that it has all counts, and its log
     /// and the map give it the same range. A part that is cut by another range
     /// would fit nowhere.
     async fn is_settled(&self, shard: ShardId) -> bool {
         let mapped = self.control.state().mapped_range(shard).await;
         if mapped.is_none() || self.range(shard).await != mapped {
+            return false;
+        }
+        // Its replica has the join, as it has the range. That of the other shard can be behind.
+        let counts = self.store.counts(shard).await;
+        if !counts.is_ok_and(|c| c.taking().is_none()) {
             return false;
         }
         let mut shards = self.control.state().merged_into(shard).await;
@@ -311,13 +371,16 @@ impl SplitDriver {
                 ready: self.is_settled(shard).await && self.can_take(shard, taker).await,
                 took: self.store.has_joined(taker, shard).await,
                 in_map: state.split_owner(shard).await == ShardOwner::Merged(taker),
+                counts: self.handover(shard, taker).await,
             };
         }
         let owner = state.split_owner(taker).await;
         Taker {
             ready: self.is_settled(shard).await && self.store.shard_leader(taker).is_some(),
-            took: self.store.is_born(taker).await,
+            // One whose log is gone was born long ago.
+            took: self.store.closed(taker).is_some() || self.store.is_born(taker).await,
             in_map: matches!(owner, ShardOwner::Mapped(_) | ShardOwner::Merged(_)),
+            counts: Handover::Over,
         }
     }
 
@@ -398,6 +461,7 @@ impl SplitDriver {
                 }
                 self.store.end_split(shard, number).await
             }
+            (Step::Seal(number), _) => self.store.seal_counts(shard, number).await,
             (Step::Lost, _) => {
                 return Err(format!(
                     "split {number} is cut, and the control plane does not know it: nothing takes \
@@ -477,6 +541,7 @@ mod tests {
         ready: true,
         took: false,
         in_map: false,
+        counts: Handover::Over,
     };
 
     const LATE: Duration = Duration::from_secs(31);
@@ -536,6 +601,26 @@ mod tests {
             assert_eq!(next(5, false, &cut, new, Duration::ZERO), Step::Wait);
             assert_eq!(next(5, false, &cut, new, LATE), Step::Lost);
         }
+    }
+
+    /// ADR-034 §2b: a merge ends once the upper shard has the counts, and they stand still before
+    /// it reads them.
+    #[test]
+    fn a_merge_ends_after_the_counts_are_taken() {
+        let cut = Splits::for_tests(5, true, true).whole_for_tests();
+        let step = |in_map, counts| {
+            let taker = Taker {
+                took: true,
+                in_map,
+                counts,
+                ..LED
+            };
+            next(5, !in_map, &cut, taker, LATE)
+        };
+        assert_eq!(step(false, Handover::Wanted), Step::Record, "the map first");
+        assert_eq!(step(true, Handover::Wanted), Step::Seal(5));
+        assert_eq!(step(true, Handover::Reading), Step::Wait);
+        assert_eq!(step(true, Handover::Over), Step::End(5));
     }
 
     /// `SplitShard` returns when the map has the new shard, so the next split

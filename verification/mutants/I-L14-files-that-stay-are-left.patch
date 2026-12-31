@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -329,7 +329,7 @@
+                     return Err("its Raft group still writes".into());
+                 }
+                 let gone = self.raft_store.remove_leftovers(gone);
+-                gone.map_err(|e| format!("its files cannot be deleted: {e}"))?;
++                drop(gone);
+             }
+         }
+         Ok(())

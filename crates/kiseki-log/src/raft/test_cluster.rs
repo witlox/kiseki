@@ -429,9 +429,10 @@ impl RaftTestCluster {
                 .admit_write(self.shard_id)
                 .err()
                 .unwrap_or(LogError::MaintenanceMode(self.shard_id))),
-            LogResponse::Disordered | LogResponse::SplitForbids | LogResponse::RuledOut(_) => {
-                Err(LogError::Unavailable)
-            }
+            LogResponse::Disordered
+            | LogResponse::SplitForbids
+            | LogResponse::CountsElsewhere
+            | LogResponse::RuledOut(_) => Err(LogError::Unavailable),
             LogResponse::OutOfRange => Err(LogError::KeyOutOfRange(self.shard_id)),
             LogResponse::Fenced {
                 current,

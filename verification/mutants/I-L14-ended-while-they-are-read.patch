@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -171,7 +171,7 @@
+             (true, _) if taker.took => match taker.counts {
+                 Handover::Over => Step::End(number),
+                 Handover::Wanted => Step::Seal(number),
+-                Handover::Reading | Handover::Pinned => Step::Wait,
++                Handover::Reading | Handover::Pinned => Step::End(number),
+             },
+             (false, true) if taker.took => Step::Record,
+             (false, false) if late => Step::Lost,

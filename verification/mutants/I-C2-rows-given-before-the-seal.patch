@@ -1,0 +1,12 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -892,9 +892,6 @@
+         &self,
+         after: Option<crate::counts::RowKey>,
+     ) -> Option<Vec<(crate::counts::RowKey, ClusterChunkStateEntry)>> {
+-        if !self.counts.are_being_taken() {
+-            return None;
+-        }
+         let rows = self.cluster_chunk_state.iter();
+         let living = rows.filter(|(_, row)| !row.tombstoned);
+         let living = living.map(|(key, row)| (crate::counts::key_of(key), row));

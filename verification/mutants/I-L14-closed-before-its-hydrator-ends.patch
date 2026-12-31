@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -321,7 +321,7 @@
+                 registry.unregister(gone);
+                 // What it still stores of the shard would be there after others have dropped
+                 // what is left.
+-                if !registry.has_ended(gone) {
++                if false {
+                     return Err("its hydrator is still at work".into());
+                 }
+                 self.raft_store.is_closed(gone, left);

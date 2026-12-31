@@ -69,6 +69,15 @@ pub fn set_hydrator_paused(paused: bool) {
     HYDRATOR_PAUSED.store(paused, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The loop of a shard runs until this is dropped.
+struct Runs(Arc<Mutex<HashSet<ShardId>>>, ShardId);
+
+impl Drop for Runs {
+    fn drop(&mut self) {
+        self.0.lock().remove(&self.1);
+    }
+}
+
 /// Tracks one hydrator task per registered shard.
 pub struct HydratorRegistry {
     compositions: Arc<CompositionStore>,
@@ -77,6 +86,8 @@ pub struct HydratorRegistry {
     /// In-memory set of shards already being polled. Guards against
     /// double-spawn under concurrent calls from the apply hook.
     active: Arc<Mutex<HashSet<ShardId>>>,
+    /// The shards whose loops have not ended yet.
+    running: Arc<Mutex<HashSet<ShardId>>>,
     poll_interval: std::time::Duration,
     /// Test seam (`with_batch_window`); `None` = the spawned
     /// hydrators read `KISEKI_HYDRATOR_BATCH` themselves.
@@ -112,6 +123,7 @@ impl HydratorRegistry {
             log,
             metrics,
             active: Arc::new(Mutex::new(HashSet::new())),
+            running: Arc::new(Mutex::new(HashSet::new())),
             poll_interval: std::time::Duration::from_millis(poll_ms),
             batch_window: None,
             codec: None,
@@ -188,7 +200,10 @@ impl HydratorRegistry {
         let names = self.names.clone();
         let base_fetch = self.base_fetch.clone();
         let active = Arc::clone(&self.active);
+        self.running.lock().insert(shard_id);
+        let runs = Runs(Arc::clone(&self.running), shard_id);
         tokio::spawn(async move {
+            let _runs = runs;
             let mut hydrator = CompositionHydrator::new(Arc::clone(&compositions), shard_id)
                 .with_retry_interval(interval);
             if let Some(f) = base_fetch {
@@ -219,6 +234,11 @@ impl HydratorRegistry {
                     );
                     tokio::time::sleep(interval).await;
                     continue;
+                }
+                // It was registered by who did not know yet.
+                if log.closed(shard_id).is_some() {
+                    active.lock().remove(&shard_id);
+                    break;
                 }
                 let applied = hydrator.poll(log.as_ref()).await;
                 // P3 / I-L4: report this NODE's consumption position —
@@ -254,6 +274,13 @@ impl HydratorRegistry {
     /// Stop polling `shard_id`: its shard is gone from this node.
     pub fn unregister(&self, shard_id: ShardId) {
         self.active.lock().remove(&shard_id);
+    }
+
+    /// Whether nothing that was read from the log of `shard_id` will be stored here any more.
+    /// To be asked after [`Self::unregister`].
+    #[must_use]
+    pub fn has_ended(&self, shard_id: ShardId) -> bool {
+        !self.running.lock().contains(&shard_id)
     }
 
     /// Drain every listed shard to its log tip **inline**, before the
@@ -453,6 +480,7 @@ mod tests {
     struct RecordingLog {
         inner: Arc<MemShardStore>,
         events: std::sync::Mutex<Vec<LogEvent>>,
+        closed: std::sync::OnceLock<()>,
     }
 
     impl RecordingLog {
@@ -460,7 +488,12 @@ mod tests {
             Self {
                 inner,
                 events: std::sync::Mutex::new(Vec::new()),
+                closed: std::sync::OnceLock::new(),
             }
+        }
+
+        fn close(&self) {
+            self.closed.set(()).unwrap();
         }
 
         fn events(&self) -> Vec<LogEvent> {
@@ -475,6 +508,14 @@ mod tests {
     #[allow(clippy::unimplemented)]
     #[async_trait::async_trait]
     impl LogOps for RecordingLog {
+        fn closed(&self, _: ShardId) -> Option<kiseki_log::counts::ClosedShard> {
+            let left = |()| kiseki_log::counts::ClosedShard {
+                tenant: OrgId(uuid::Uuid::nil()),
+                gave_to: Vec::new(),
+            };
+            self.closed.get().copied().map(left)
+        }
+
         async fn append_once(
             &self,
             req: kiseki_log::traits::AppendChunkAndDeltaRequest,
@@ -730,6 +771,34 @@ mod tests {
             SequenceNumber(1_500),
             "gc boundary should follow the reported position",
         );
+    }
+
+    /// ADR-034 §2b: what a hydrator that is told to stop still stores is waited for.
+    #[tokio::test]
+    async fn a_hydrator_has_ended_when_its_last_look_is_over() {
+        let store = fresh_store_with_default_ns();
+        let (mem, shard_id) = fresh_log();
+        let registry = HydratorRegistry::new(store, mem, None).with_name_keys(source());
+        assert!(registry.has_ended(shard_id));
+        registry.register(shard_id);
+        // Nothing runs between these two.
+        registry.unregister(shard_id);
+        assert!(!registry.has_ended(shard_id));
+        assert!(wait_until(5_000, || registry.has_ended(shard_id)).await);
+    }
+
+    /// Who registers a shard may not know yet that it is closed.
+    #[tokio::test]
+    async fn a_closed_shard_gets_no_hydrator() {
+        let store = fresh_store_with_default_ns();
+        let (mem, shard_id) = fresh_log();
+        let rec = Arc::new(RecordingLog::new(mem));
+        rec.close();
+        let log = Arc::clone(&rec) as Arc<dyn LogOps + Send + Sync>;
+        let registry = HydratorRegistry::new(store, log, None).with_name_keys(source());
+        registry.register(shard_id);
+        assert!(wait_until(5_000, || registry.has_ended(shard_id)).await);
+        assert!(!rec.events().contains(&LogEvent::ReadDeltas));
     }
 
     /// A fresh shard with nothing applied reports position 0 — which

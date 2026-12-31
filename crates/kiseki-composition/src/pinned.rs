@@ -291,8 +291,18 @@ impl Instant for PinnedView {
     }
 
     fn given(&self, shard: ShardId) -> Result<Vec<GivenPart>, PersistentStoreError> {
-        let part = self.parts.get(&shard);
-        part.map_or(Ok(Vec::new()), |part| part.state.given(shard))
+        if let Some(part) = self.parts.get(&shard) {
+            return part.state.given(shard);
+        }
+        // One that was merged away before the pin was made, and had nothing any more: each
+        // state that has its rows says what became of them (ADR-034 §2b).
+        for part in self.parts.values() {
+            let given = part.state.given(shard)?;
+            if given.iter().any(|g| g.is_whole() && g.at.is_some()) {
+                return Ok(given);
+            }
+        }
+        Ok(Vec::new())
     }
 
     fn gone(&self, shard: ShardId) -> Result<JudgedBy, PersistentStoreError> {

@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -2057,7 +2057,6 @@
+@@ -2085,7 +2085,6 @@
              inner.operation_records = snap.operation_records;
              inner.advisory.store(Arc::new(snap.advisory));
              inner.key_counts = snap.key_counts;
 -            inner.compressing = snap.compressing;
              inner.quotas = snap.quotas;
              inner.by_itself = snap.by_itself;
-             inner.capacity_kept.get_mut().clear();
+             inner.closed_shards = snap.closed_shards;

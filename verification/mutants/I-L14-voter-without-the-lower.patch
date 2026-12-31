@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2051,7 +2051,7 @@
+             let is_there = |v: &crate::raft::MembershipView| {
+                 v.voters.contains(&node) || v.learners.contains(&node)
+             };
+-            if !view.is_some_and(|v| is_there(&v)) {
++            if false && !view.is_some_and(|v| is_there(&v)) {
+                 return Err(LogError::ShardBusy {
+                     shard_id,
+                     reason: "it takes the counts of a shard that the new voter does not have",

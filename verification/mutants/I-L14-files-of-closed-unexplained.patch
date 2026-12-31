@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal/count.rs
++++ b/crates/kiseki-server/src/reseal/count.rs
+@@ -79,7 +79,7 @@
+     async fn look(&self) -> Result<Closed, String> {
+         // First: one that is gone is closed before anybody can read that it is.
+         let mut gone = self.control.state().given_up_shards().await;
+-        gone.append(&mut self.control.state().closed_shards().await);
++        gone.append(&mut Default::default());
+         let found = self.shards.leftovers().map_err(|e| e.to_string())?;
+         let mut closed = Closed::default();
+         for shard in found.keys() {

@@ -1,11 +1,10 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
-@@ -145,6 +145,8 @@
-         }
+@@ -172,6 +172,7 @@
+         placed.push((step, line));
      }
-     let mut steps = vec![ended];
-+    steps.push(mapped.to_vec());
-+    left.clear();
-     while !left.is_empty() {
-         let waits = |line: &[ShardId]| left.iter().any(|(shard, _)| line.contains(shard));
-         let (later, now): (Vec<_>, Vec<_>) =
+     steps.retain(|step| !step.is_empty());
++    steps.reverse();
+     steps
+ }
+ 

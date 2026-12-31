@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/logged_change.rs
++++ b/crates/kiseki-gateway/src/logged_change.rs
+@@ -310,7 +310,7 @@
+         }
+         match given_up {
+             Ok(_) => true,
+-            Err(LogError::CountsElsewhere(_)) => false,
++            Err(LogError::CountsElsewhere(_)) => true,
+             Err(e) => {
+                 tracing::error!(
+                     error = %e,

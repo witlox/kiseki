@@ -189,7 +189,7 @@ impl StateMachineInner {
 
     /// Whether `shard` was merged into another one.
     pub(super) fn is_merged(&self, shard: ShardId) -> bool {
-        self.merged_shards.contains_key(&shard.0)
+        self.merged_to(shard).is_some()
     }
 
     fn is_evicted(&self, node: NodeId) -> bool {

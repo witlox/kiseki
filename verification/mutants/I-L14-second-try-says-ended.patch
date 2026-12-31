@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1256,7 +1256,7 @@
+         if !at_work {
+             ending.remove(&shard_id);
+         }
+-        !at_work
++        true
+     }
+ 
+     /// Create a shard's Raft group on this node.

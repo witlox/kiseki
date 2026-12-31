@@ -1,9 +1,9 @@
 --- a/crates/kiseki-server/src/split_driver.rs
 +++ b/crates/kiseki-server/src/split_driver.rs
-@@ -124,7 +124,7 @@
-     if log.child(number).is_some() {
-         return match (taker.in_map, reserved) {
-             (true, _) if taker.took => Step::End(number),
+@@ -173,7 +173,7 @@
+                 Handover::Wanted => Step::Seal(number),
+                 Handover::Reading | Handover::Pinned => Step::Wait,
+             },
 -            (false, true) if taker.took => Step::Record,
 +            (false, true) => Step::Record,
              (false, false) if late => Step::Lost,

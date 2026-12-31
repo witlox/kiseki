@@ -69,6 +69,11 @@ pub enum LogError {
     #[error("key out of range for shard {0:?}")]
     KeyOutOfRange(ShardId),
 
+    /// ADR-034 §2b: the shard was merged into another one, which counts its references now or is
+    /// about to. Nothing was changed.
+    #[error("another shard counts the references of shard {0:?}")]
+    CountsElsewhere(ShardId),
+
     /// Shard is busy with a lifecycle operation — split or merge in progress (F-O6).
     #[error("shard busy: {reason}")]
     ShardBusy {
@@ -152,7 +157,9 @@ impl From<LogError> for KisekiError {
             LogError::MaintenanceMode(id) => {
                 KisekiError::Retriable(RetriableError::MaintenanceMode(id))
             }
-            LogError::LeaderUnavailable(id) | LogError::ShardSplitting(id) => {
+            LogError::LeaderUnavailable(id)
+            | LogError::ShardSplitting(id)
+            | LogError::CountsElsewhere(id) => {
                 KisekiError::Retriable(RetriableError::ShardUnavailable(id))
             }
             // Retriable from the caller's perspective: the leader is

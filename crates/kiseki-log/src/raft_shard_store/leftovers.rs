@@ -74,10 +74,14 @@ impl RaftShardStore {
     /// and only by whoever opens the shards: one that is opened meanwhile would lose its files.
     ///
     /// # Errors
-    /// Not all of them are gone, or the shard is open.
+    /// Not all of them are gone, or the shard is open, or its Raft group is still at work.
     pub fn remove_leftovers(&self, shard: ShardId) -> std::io::Result<()> {
         if self.has_shard(shard) {
             let why = format!("shard {} is open", shard.0);
+            return Err(std::io::Error::other(why));
+        }
+        if !self.has_ended(shard) {
+            let why = format!("the Raft group of shard {} still writes", shard.0);
             return Err(std::io::Error::other(why));
         }
         for path in self.leftovers()?.remove(&shard.0).into_iter().flatten() {

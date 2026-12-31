@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -170,7 +170,7 @@
+         return match (taker.in_map, reserved) {
+             (true, _) if taker.took => match taker.counts {
+                 Handover::Over => Step::End(number),
+-                Handover::Wanted => Step::Seal(number),
++                Handover::Wanted => Step::End(number),
+                 Handover::Reading | Handover::Pinned => Step::Wait,
+             },
+             (false, true) if taker.took => Step::Record,

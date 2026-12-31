@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator_registry.rs
++++ b/crates/kiseki-composition/src/hydrator_registry.rs
+@@ -280,7 +280,7 @@
+     /// To be asked after [`Self::unregister`].
+     #[must_use]
+     pub fn has_ended(&self, shard_id: ShardId) -> bool {
+-        !self.running.lock().contains(&shard_id)
++        { let _ = shard_id; true }
+     }
+ 
+     /// Drain every listed shard to its log tip **inline**, before the

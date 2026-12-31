@@ -124,7 +124,7 @@ those rows as S's. So B takes no base until every shard in its line that was onl
 
 **A payload's key names its shard.** It is made of the row's key and the sequence. B's sequences can be below `P_A`, so B could otherwise overwrite or prune the payload of an entry of A.
 
-**What is left of A.** It leaves the map and stays open, because its log holds the reference counts of the rows that it gave (`refs_in`), and it can be the namespace's own shard, which holds the entries about
+**What is left of A.** (Since 2026-12-31 only until nobody needs its log any more: §2b.) It leaves the map and stays open, because its log holds the reference counts of the rows that it gave (`refs_in`), and it can be the namespace's own shard, which holds the entries about
 it. It takes no key. The control plane keeps it in the list of parents, which is in the snapshot. A free id, the owner of a shard, the opening of shards at boot and after a snapshot, and the reclaim sweep
 go by that list too; a split or merge that names a listed shard is refused. *So a merge does not save a Raft group yet.* That needs the counts and the namespace's entries to move, and then the closing of A: a step of its own.
 
@@ -144,6 +144,94 @@ of the map into the log, once, before anything is begun. The log refuses it as s
 
 `RetireShard` is gone, and with it `LogOps::merge_shards`, the copy phase and the events `ShardMerged` and `MergeAborted`: the audit log records the request and the outcome (I-A7). `RecordMerge` without the
 reservation is refused.
+
+#### 2b. How the shard that gave its part is closed (architect default, 2026-12-31, rev 4)
+
+`A` was merged into `B` (§2a). Two things follow, one after the other: the reference counts go to B as the last part of the merge, and later, when nobody uses A's log any more, its Raft group ends and its
+files are deleted. What stays of A is a small record that does not change, and answers in A's place.
+
+*Rev 1* moved the counts while the shard was being closed, and let its id vanish. The review found that every read of the namespace would then have failed for good if a living shard ever gave
+something to A, that the sweeps would have stopped, that read pins could not be made or could lose bytes, and that the closing and an eviction could have waited for each other. *Rev 2* had the shape below; its review
+found that the record must not stand where the open shards do, that pins from before the merge have to go on finding A's entry, and that B's log, not only its leader, has to refuse a merge meanwhile. *Rev 3* answered that; its review found that a node with a part of A could have lost rows of a shard that was split off from A, and that a dead A would have held B's members for good.
+
+**The counts move inside the merge.** §2a's step 6, the End, has two steps before it. The merge is still in progress in A's log, so A's members stay as they are. The Join is a new kind of entry, which
+says that a Take follows. Until the last part, B's *log* refuses to begin a split or a merge, as a leader whose replica of A lags could not tell, and it refuses the Join of a third shard. That one would then wait after its cut,
+so its merge does not begin: whether B is taking is asked of the own replica of B, which has the Join if its range is that of the map. A Join of the old kind has no Take.
+
+*B's members may change meanwhile*, as a dead node has to be replaced also if A has no majority. Only a node that is no member of A does not become a voter of B: if it came to lead, it would wait for A's rows for ever.
+
+1. **Seal** (A's log), after the map change. From here on A refuses to give up or to add a reference, and to move a fragment; a drain passes it over. The refusal has its own answer, which only an applied entry gives. *It waits for read pins:* a pin keeps what is deleted only in the shard that counts the chunk, so A is not sealed while it has a pin from before its cut that B does not have. Such a pin is from before B was split from A, and ends within minutes (at most the longest time of a pin). One from after the cut is not waited for: B's entry decides what it sees, and there could always be a new one (review of the code, 2026-12-31, M1 and N3).
+2. **Take** (B's log), by B's leader from its own replica of A, which is beyond the seal. An entry has at most 1,000 living rows of A, in the order of their keys, the key after which they begin, and whether
+   they are the last ones. B applies it only if that is where it stands with A, so a second one changes nothing, also from a new leader.
+   - B has no living row of the chunk: it takes A's as it is.
+   - B has a dead row, also one that a read pin keeps: A's takes its place, and lives.
+   - Both have one: the counts are added, and B's place stays. The bytes are there, because B's own row says so (I-L5).
+   - Meanwhile both have rows. A chunk is needed if any shard says so (I-C2b), so nothing is freed too early.
+3. **End** (A's log), once the replica of B on A's leader has the last part. A drops all its living rows and notes that B counts for it. Nothing of A keeps a chunk or a node any more, except for what a read
+   pin keeps: that goes when the pin ends, in minutes.
+
+How far the Take is belongs to B's state, the seal and the note to A's, and all three to the snapshots. The node's index of places follows both logs.
+
+**Who counts for a row.** A row names the shard that counted for it when it was written. Everybody who asks for its count goes on from there by the note, as often as there is one: who gives up a reference,
+and the repair of small objects. *Who gives up a reference* does so once. It asks B only if A *refused*, and only when this node's replica of A has the note, so that B has the row. Without an answer it does
+not ask again: the reference stays counted and the chunk is never freed, as today. The client does not wait for it: the object is gone, and it is told so.
+What waits is only in memory, for as long as the Take lasts, and there is a limit: beyond it, and if the node stops, the references stay counted. If B loses its majority meanwhile, everything waits until it has one again, as for B's part of the keys: there is no way back after the cut.
+
+**Read pins.** The entries of a pin are made in the order of the keys, after those of the shards that have none. Two shards are asked at once only if they come from no common one. A row only ever goes to a shard
+of higher keys, and so do counts, so who counts for a row gets its entry before who has it, also if a merge comes between (ADR-060 D1).
+- A shard whose counts are elsewhere is left out when a pin is *made*. It refuses one after its End, with the answer that the shards have changed, and the pin is made again without it.
+- Whoever *looks for* the entries of a pin, or *ends* one, still asks it while it is open. A pin from before the merge has an entry there, with a range.
+- Whoever checks that a pin is whole does not miss it if this node knows that its counts are elsewhere: an entry with a range would be missed by the ranges.
+- Rights can be judged by a position in it (ADR-059). For a pin without an entry there it counts as a shard that gave everything to B at the Join, and B's entry is asked.
+
+**Closing.** Once a minute at most the leader of the control plane asks every node that is not evicted whether it `LetsGoOf` A. A node says yes if there
+
+- the merge is in the map, and A's log is applied up to its End and has no read pin, nor one that ended a moment ago;
+- it does not lack the bytes of small objects of A, which it could ask A's other members for;
+- every shard that was merged into A has its End too: it could not see any more that A has its counts;
+- the hydrator of B is beyond the Join and has A's rows, and has them all: nobody else reads A's log there, as the only other reader of one, a view, follows the bootstrap shard, which is never merged.
+
+No answer is a no, and so is an answer from a node that does not know the question. Asked are the voters of the control plane, the nodes that the leader is configured with, and the members of A, except for those that are evicted, and the leader asks itself first. So this
+waits for a node that is away, and costs a Raft group without rows. It begins nothing new, only clears what a merge left, so it does not depend on the switch of ADR-033 §3b (architect default, 2026-12-31). It is on record before it happens, as a split is. If all say yes, the command `CloseMerged` takes A off the list of merged shards and puts its record in a list of its own: what A
+gave and to whom, from whom it came, its tenant, who counts for it. The list of merged shards goes on being that of shards which are open: the drain, the snapshot, the start of a node and `is_settled` take it so. An id in
+the new list is not free. Each node then
+
+1. stops the hydrator of A and waits until its last look is over: what it still stored would else come after another hydrator has dropped what is left of A. While a node starts, this waits until the hydrators are there;
+2. gives the shard logs the record;
+3. ends the Raft group, waits until it has ended, and deletes the files. A snapshot that the group was writing just then can appear afterwards: it goes at the next start, or when a system key is retired.
+
+What cannot be done yet, a file that cannot be deleted included, is tried again each second, and all of it at each start: the control plane's log or snapshot names the record again. A shard that was split from A and is opened only now gets its tenant from the record. What counts the files of unknown shards for the retirement of a key knows the list.
+
+What A counted as dead and no sweep had freed yet goes with A (accepted, 2026-12-31): the search for orphans frees those chunks, a day later. For as long a system key that they are sealed under cannot be retired, and an unreadable piece of one on a device that is being emptied can be reported as lost although nobody needs it.
+
+The namespace's own shard is not closed, as it holds the entries about the namespace. So a namespace keeps one emptied shard at most.
+
+**What the record answers.** Whoever goes through the shards comes to A by what others gave it, and has to go on from it. So the record is asked by a question of its own, `closed(A)`, before A is given up. To every
+other question the log says that the shard is not here, as for one that never was: a hydrator that waits for A's rows takes any other answer for A being there.
+
+| Question | Answer |
+|---|---|
+| A read, a delete or a sweep that goes through the shards | it does not wait for A and does not look at A's rows, and goes on to those that A gave to |
+| Who counts for A | B |
+| Whether A was born and is in the map, for the split that made it | yes |
+| Whose A was, for a shard that A was split into | its tenant |
+| A right that was judged by a position in A | that A gave everything to B at the Join |
+
+A node that has not heard of the closing asks for A's leader in vain, and the read waits until it has.
+
+**A node that comes later** gets the record with the control plane's snapshot and never opens A. It gets A's rows with a base of B: a hydrator that comes to the Join without them asks for one after a wait (ADR-040), and so
+does that of a shard which was split off from A, however far this node had come in A. Before either takes one, *the node drops every row that it still has as A's own*. It can have a part of A, if it lost its disk after it was asked: a base passes
+over rows that are another shard's, and the base of B would then take them away with A's.
+
+What the composition store knows of what A gave, and at which entry of B, stays when A's files are deleted: a pin is read by it.
+
+**Versions.** The seal and the take are new entries, and an older node stops at one. They follow a merge, which today only an admin asks for: *all nodes are upgraded before the next merge.* `CloseMerged` begins by itself,
+but only after every node has answered a question that an older one does not know. A shard that was merged before that keeps its counts and stays open.
+
+**What it costs meanwhile.** A drain waits for A's members until the End, as in every merge, and sees A's living rows on both sides until the End. A node whose replica of B is behind that of A sees them on neither side: it knows by A's record that they are on their way, and takes them for unknown, so that it evicts nobody (review of the code, 2026-12-31). B's snapshot grows by A's living rows. An automatic split of B is not reserved
+before the last part.
+
+**What is not done.** The list of records is never shortened. A record has some 200 bytes, and more if the shard was split often.
 
 #### Write availability during merge
 

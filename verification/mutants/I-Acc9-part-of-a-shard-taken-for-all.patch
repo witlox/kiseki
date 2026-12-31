@@ -1,9 +1,9 @@
 --- a/crates/kiseki-composition/src/persistent/storage.rs
 +++ b/crates/kiseki-composition/src/persistent/storage.rs
-@@ -525,7 +525,7 @@
+@@ -591,7 +591,7 @@
  
      /// Whether it is [`Self::whole`]. What a split gives begins at its midpoint.
-     fn is_whole(&self) -> bool {
+     pub(crate) fn is_whole(&self) -> bool {
 -        self.start == [0; 32]
 +        self.start <= [0xff; 32]
      }

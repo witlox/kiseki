@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -119,6 +119,10 @@ impl crate::raft_intent_sink::IntentLogAppender for OpenRaftAppender {
 /// silently and that shard's cross-node messages never arrived.
 pub struct RaftShardStore {
     shards: SharedShards,
+    /// The merged shards that are gone. The control plane has the list.
+    closed: Mutex<HashMap<ShardId, crate::counts::ClosedShard>>,
+    /// Whether the groups that were told to stop have ended.
+    ending: Mutex<HashMap<ShardId, Arc<AtomicBool>>>,
     /// Per-shard ADR-047 [`IntentStore`]s. Populated by `create_shard`
     /// alongside the Raft group so a peer can SERVE its intent state via the
     /// `IntentSync` aux dispatcher. Empty + inert in production this phase (no
@@ -281,6 +285,10 @@ const ABOVE_ALARM: usize = 500_000;
 /// How long an intent waits for a new shard to have its `min_acks`.
 const MIN_ACKS_WAIT: Duration = Duration::from_secs(5);
 
+/// How many counts one entry of the log brings from a shard that was merged into another one: some
+/// hundred kilobytes, so that writes come in between.
+const COUNTS_AT_ONCE: usize = 1_000;
+
 /// How often [`RaftShardStore::create_shard`] tries to open a shard's log.
 const TRIES: u32 = 5;
 
@@ -337,6 +345,8 @@ impl RaftShardStore {
         .expect("Raft runtime thread panicked");
         Self {
             shards: Arc::default(),
+            closed: Mutex::default(),
+            ending: Mutex::default(),
             intent_stores: Mutex::new(HashMap::new()),
             read_recovery: Arc::new(Mutex::new(HashMap::new())),
             durable_intent_shards: Mutex::new(HashSet::new()),
@@ -1140,6 +1150,13 @@ impl RaftShardStore {
         }
     }
 
+    /// The merged shard `shard_id` is gone from every node, and this is what is left of it. To
+    /// be told before its log ends here, and at each start.
+    pub fn is_closed(&self, shard_id: ShardId, record: crate::counts::ClosedShard) {
+        let mut closed = self.closed.lock().lock_or_die("raft_shard_store.closed");
+        closed.insert(shard_id, record);
+    }
+
     /// Retire a shard hosted on this node (ADR-047 `LeaderSink`, MF-10): stop its
     /// committer supervisor, unregister its Raft handle + `IntentSync` aux
     /// dispatcher from the multiplexed listener, and drop its per-shard state
@@ -1149,7 +1166,9 @@ impl RaftShardStore {
     /// merge production wiring is not exercised single-shard today (MF-10 is
     /// forward-looking), but the teardown is in place so a future retire path
     /// only has to call this.
-    pub fn retire_shard(&self, shard_id: ShardId) {
+    ///
+    /// Returns whether the group has ended. If not, ask again.
+    pub fn retire_shard(&self, shard_id: ShardId) -> bool {
         // Stop the committer FIRST so it cannot incorporate against a
         // half-torn-down shard.
         self.stop_committer(shard_id);
@@ -1190,11 +1209,54 @@ impl RaftShardStore {
             .lock()
             .lock_or_die("raft_shard_store.consumer_positions")
             .retain(|(s, _), _| *s != shard_id);
-        self.shards
+        let gone = self
+            .shards
             .lock()
             .lock_or_die("raft_shard_store.shards")
             .remove(&shard_id);
-        tracing::info!(shard_id = %shard_id.0, "shard retired (committer stopped, registry + state dropped)");
+        if gone.is_some() {
+            tracing::info!(shard_id = %shard_id.0, "shard retired (committer stopped, registry + state dropped)");
+        }
+        // Whoever still has a handle would keep the group at work on its files.
+        if let Some(store) = gone {
+            self.end_group(shard_id, &store);
+        }
+        self.has_ended(shard_id)
+    }
+
+    /// Stop a Raft group, and wait a while for its end. [`Self::has_ended`] says whether it came.
+    fn end_group(&self, shard_id: ShardId, store: &OpenRaftLogStore) {
+        const WITHIN: Duration = Duration::from_secs(10);
+        let group = store.raft_handle();
+        let (tell, ended) = std::sync::mpsc::channel::<()>();
+        // One that is dropped midway leaves the group at work, and the next one would say at once
+        // that it has ended.
+        let has_ended = Arc::new(AtomicBool::new(false));
+        let ends = Arc::clone(&has_ended);
+        self.rt.handle().spawn(async move {
+            let _ = group.shutdown().await;
+            ends.store(true, Ordering::Release);
+            drop(tell);
+        });
+        self.ending
+            .lock()
+            .lock_or_die("raft_shard_store.ending")
+            .insert(shard_id, has_ended);
+        if ended.recv_timeout(WITHIN) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            tracing::warn!(shard_id = %shard_id.0, "the shard's Raft group did not stop in time");
+        }
+    }
+
+    /// Whether no Raft group of a shard that is not open here is still at work. A snapshot that it
+    /// began before can appear a moment later.
+    fn has_ended(&self, shard_id: ShardId) -> bool {
+        let mut ending = self.ending.lock().lock_or_die("raft_shard_store.ending");
+        let at_work = ending.get(&shard_id);
+        let at_work = at_work.is_some_and(|ended| !ended.load(Ordering::Acquire));
+        if !at_work {
+            ending.remove(&shard_id);
+        }
+        !at_work
     }
 
     /// Create a shard's Raft group on this node.
@@ -1347,9 +1409,7 @@ impl RaftShardStore {
             Ok(opened) => opened,
             Err(why) => {
                 // Its files are locked for as long as the group runs, and it is tried again.
-                let (rt, group) = (self.rt.handle().clone(), store.raft_handle());
-                let ends = std::thread::spawn(move || rt.block_on(group.shutdown()));
-                let _ = ends.join();
+                self.end_group(shard_id, &store);
                 return Err(why);
             }
         };
@@ -1981,9 +2041,24 @@ impl RaftShardStore {
     /// #342: promote a caught-up learner of `shard_id` (leader only).
     ///
     /// # Errors
-    /// [`LogError`] when the shard is unknown or the change is refused.
+    /// [`LogError`] when the shard is unknown or the change is refused, also while the shard takes
+    /// the counts of another one that `node` is no member of (ADR-034 §2b): whoever leads this one
+    /// reads them from its own replica of that one.
     pub async fn promote_learner(&self, shard_id: ShardId, node: u64) -> Result<(), LogError> {
-        self.get_shard(shard_id)?.promote_learner(node).await
+        let shard = self.get_shard(shard_id)?;
+        if let Some(taking) = shard.counts().await.taking() {
+            let view = self.membership_view(taking.from);
+            let is_there = |v: &crate::raft::MembershipView| {
+                v.voters.contains(&node) || v.learners.contains(&node)
+            };
+            if !view.is_some_and(|v| is_there(&v)) {
+                return Err(LogError::ShardBusy {
+                    shard_id,
+                    reason: "it takes the counts of a shard that the new voter does not have",
+                });
+            }
+        }
+        shard.promote_learner(node).await
     }
 
     /// Finish a change of `shard_id`'s members that was half made. Leader only.
@@ -2408,6 +2483,55 @@ impl RaftShardStore {
         shard.join(part, leases).await
     }
 
+    /// What this node's replica of `shard_id` says of who counts its references.
+    ///
+    /// # Errors
+    /// [`LogError::ShardNotFound`].
+    pub async fn counts(&self, shard_id: ShardId) -> Result<crate::counts::Counts, LogError> {
+        Ok(self.get_shard(shard_id)?.counts().await)
+    }
+
+    /// Merge `number` of `shard_id` is in the map: the shard gives up no reference any more, so
+    /// that the other one can take its counts.
+    ///
+    /// # Errors
+    /// [`LogError::ShardBusy`] unless that merge is cut and not over.
+    pub async fn seal_counts(&self, shard_id: ShardId, number: u64) -> Result<(), LogError> {
+        self.get_shard(shard_id)?.seal_counts(number).await
+    }
+
+    /// If `into`, which this node leads, still has to take the counts of a shard that was merged
+    /// into it, take them all, as this node's replica of that one has them. Whether there were any
+    /// to take. What it has when this ends early stays: it goes on from there.
+    ///
+    /// # Errors
+    /// [`LogError::Unavailable`] while the replica here is not sealed.
+    pub async fn take_counts(&self, into: ShardId) -> Result<bool, LogError> {
+        let shard = self.get_shard(into)?;
+        let counts = shard.counts().await;
+        let Some(crate::counts::Taking { from, mut after }) = counts.taking().copied() else {
+            return Ok(false);
+        };
+        let rows = self.get_shard(from)?.counts_to_give(after).await;
+        let mut rows = rows.ok_or(LogError::Unavailable)?;
+        loop {
+            let rest = rows.split_off(rows.len().min(COUNTS_AT_ONCE));
+            let part = crate::counts::CountsPart {
+                from,
+                after,
+                last: rest.is_empty(),
+                rows,
+            };
+            after = part.rows.last().map(|(key, _)| *key);
+            let last = part.last;
+            shard.take_counts(part).await?;
+            if last {
+                return Ok(true);
+            }
+            rows = rest;
+        }
+    }
+
     /// Rule split `number` of `shard_id` out ([`OpenRaftLogStore::abort_split`]).
     ///
     /// # Errors
@@ -2439,6 +2563,37 @@ impl RaftShardStore {
             Ok(shard) => shard.has_joined(from).await,
             Err(_) => false,
         }
+    }
+
+    /// Whether this node's replica of `into` has all counts of `from`, which says that they went
+    /// there (ADR-034 §2b). It can be behind the one of `from`.
+    pub async fn has_counts_of(&self, into: ShardId, from: ShardId) -> bool {
+        if crate::traits::LogOps::closed(self, into).is_some() {
+            return true;
+        }
+        let Ok(shard) = self.get_shard(into) else {
+            return false;
+        }; // In this order: the entry that joins them is also the one that begins the taking.
+        shard.has_joined(from).await
+            && !shard
+                .counts()
+                .await
+                .taking()
+                .is_some_and(|t| t.from == from)
+    }
+
+    /// Whether every read pin that `lower` has from before it gave its keys away is in `upper` too,
+    /// by this node's replicas.
+    ///
+    /// # Errors
+    /// One of them is not here.
+    pub async fn has_pins_of(&self, upper: ShardId, lower: ShardId) -> Result<bool, LogError> {
+        let above = self.get_shard(upper)?.pins().await;
+        let below = self.get_shard(lower)?.pins().await;
+        let is_above = |id| above.iter().any(|pin| pin.asked.id == id);
+        // Of a later one the other shard's entry decides, and there is always a new one.
+        let mut before = below.iter().filter(|pin| pin.range.0 < pin.range.1);
+        Ok(before.all(|pin| is_above(pin.asked.id)))
     }
 
     /// The leader of `shard_id`, as far as this node knows.
@@ -4517,6 +4672,18 @@ impl LogOps for RaftShardStore {
         store.decrement_chunk_refcount(tenant_id, chunk_id).await
     }
 
+    async fn counts_went_to(&self, shard_id: ShardId) -> Result<Option<ShardId>, LogError> {
+        if let Some(closed) = self.closed(shard_id) {
+            return Ok(closed.counts_in());
+        }
+        Ok(self.get_shard(shard_id)?.counts().await.gone_to())
+    }
+
+    fn closed(&self, shard_id: ShardId) -> Option<crate::counts::ClosedShard> {
+        let closed = self.closed.lock().lock_or_die("raft_shard_store.closed");
+        closed.get(&shard_id).cloned()
+    }
+
     async fn cluster_chunk_state_get(
         &self,
         shard_id: ShardId,
@@ -5063,6 +5230,7 @@ async fn redistribute_upper_half(
 mod tests {
     use super::*;
     use crate::voter::VoterView;
+    use openraft::type_config::async_runtime::WatchReceiver as _;
 
     fn shard(low: u128) -> ShardId {
         ShardId(uuid::Uuid::from_u128(low))
@@ -5171,8 +5339,6 @@ mod tests {
         }
     }
 
-    /// I-V3 (adversary F2): a recovery round counts a sealed voter's view
-    /// when the gather did not reach it, and never twice.
     /// A shard that is retired leaves nothing open: its intent store, which
     /// locks its directory, goes with it.
     #[test]
@@ -5184,7 +5350,11 @@ mod tests {
         store.create_shard(shard, OrgId(uuid::Uuid::nil()), NodeId(1), config, None);
         let intents = store.intent_stores.lock().unwrap().get(&shard).cloned();
         let intents = Arc::downgrade(&intents.expect("an intent store"));
-        store.retire_shard(shard);
+        let group = store.get_shard(shard).unwrap().raft_handle();
+        let running = || group.metrics().borrow_watched().running_state.is_ok();
+        assert!(running());
+        assert!(store.retire_shard(shard));
+        assert!(!running(), "it writes to files that may be deleted now");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while intents.strong_count() > 0 {
             assert!(std::time::Instant::now() < deadline, "still open");
@@ -5192,6 +5362,31 @@ mod tests {
         }
     }
 
+    /// The files of a group that is slow to end stay until it has, however often it is asked.
+    #[test]
+    fn a_group_that_still_works_keeps_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RaftShardStore::new(1, BTreeMap::new(), Some(dir.path().into()));
+        let shard = ShardId(uuid::Uuid::from_u128(9));
+        let config = ShardConfig::default();
+        store.create_shard(shard, OrgId(uuid::Uuid::nil()), NodeId(1), config, None);
+        assert!(store.retire_shard(shard));
+        let ended = Arc::new(AtomicBool::new(false));
+        let still = Arc::clone(&ended);
+        store.ending.lock().unwrap().insert(shard, still);
+        for _ in 0..2 {
+            assert!(!store.retire_shard(shard));
+            assert!(store.remove_leftovers(shard).is_err());
+        }
+        assert!(!store.leftovers().unwrap().is_empty());
+        ended.store(true, Ordering::Release);
+        assert!(store.retire_shard(shard));
+        store.remove_leftovers(shard).unwrap();
+        assert!(store.leftovers().unwrap().is_empty());
+    }
+
+    /// I-V3 (adversary F2): a recovery round counts a sealed voter's view
+    /// when the gather did not reach it, and never twice.
     #[test]
     fn a_round_counts_a_sealed_voters_view_once() {
         let view = |pending| VoterView {

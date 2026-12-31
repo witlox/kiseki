@@ -41,6 +41,7 @@ use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
 use serde::{Deserialize, Serialize};
 
 use super::by_itself::ByItself;
+use super::closed::ClosedMerge;
 use super::commands::{ControlCommand, NamespaceFidelity, ShardRecord};
 use super::forced::{ForcedRemoval, ForcedRemovals};
 use super::key_counts::KeyCounts;
@@ -237,6 +238,9 @@ pub struct ControlSnapshot {
     /// `I-L6`: what is set about splits that begin by themselves.
     #[serde(default, skip_serializing_if = "ByItself::is_default")]
     pub by_itself: ByItself,
+    /// ADR-034 §2b: the merged shards whose logs are gone. They are not in `merged_shards`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub closed_shards: std::collections::BTreeMap<uuid::Uuid, ClosedMerge>,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -380,6 +384,8 @@ pub(crate) struct StateMachineInner {
     pub(crate) quotas: QuotaRecords,
     /// See [`ControlSnapshot::by_itself`].
     pub(crate) by_itself: ByItself,
+    /// See [`ControlSnapshot::closed_shards`].
+    pub(crate) closed_shards: std::collections::BTreeMap<uuid::Uuid, ClosedMerge>,
     /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
     pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
@@ -422,6 +428,7 @@ impl StateMachineInner {
             compressing: std::collections::BTreeSet::new(),
             quotas: QuotaRecords::default(),
             by_itself: ByItself::default(),
+            closed_shards: std::collections::BTreeMap::new(),
             capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -453,6 +460,7 @@ impl StateMachineInner {
             compressing: self.compressing.clone(),
             quotas: self.quotas.clone(),
             by_itself: self.by_itself,
+            closed_shards: self.closed_shards.clone(),
         }
     }
 
@@ -487,6 +495,9 @@ impl StateMachineInner {
             } => {
                 let ended = self.abandon_merge(*number, *lower_shard_id);
                 return (ControlResponse::Applied, ended);
+            }
+            ControlCommand::CloseMerged { shard_id, left } => {
+                return self.close_merged(*shard_id, left);
             }
             _ => {}
         }
@@ -566,8 +577,8 @@ impl StateMachineInner {
     pub(crate) fn owner_of(&self, shard: ShardId) -> ShardOwner {
         let maps = self.namespaces.iter();
         let mut mapped = maps.filter(|(_, m)| m.shards.iter().any(|s| s.shard_id == shard));
-        if let Some(merged) = self.merged_shards.get(&shard.0) {
-            return ShardOwner::Merged(merged.into);
+        if let Some(into) = self.merged_to(shard) {
+            return ShardOwner::Merged(into);
         }
         match (mapped.next(), mapped.next(), shard == BOOTSTRAP_SHARD) {
             (None, _, true) => ShardOwner::Bootstrap,
@@ -674,7 +685,8 @@ impl StateMachineInner {
             | ControlCommand::AbandonSplit { .. }
             | ControlCommand::PrepareMerge { .. }
             | ControlCommand::RecordMerge { .. }
-            | ControlCommand::AbandonMerge { .. } => self.apply_outcome(cmd).0,
+            | ControlCommand::AbandonMerge { .. }
+            | ControlCommand::CloseMerged { .. } => self.apply_outcome(cmd).0,
             ControlCommand::UpsertNodeInventory { node_id, inventory } => {
                 // ADR-049 I-DI6: idempotent on identical inputs. Compare
                 // against current state; skip the mutation if unchanged
@@ -1352,6 +1364,7 @@ impl ControlStateMachine {
             | ControlCommand::SetCompression { .. }
             | ControlCommand::SetQuota { .. }
             | ControlCommand::SetSplitsByItself { .. }
+            | ControlCommand::CloseMerged { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1366,6 +1379,15 @@ impl ControlStateMachine {
     #[cfg(test)]
     pub(crate) async fn given_up_for_tests(&self, shard: kiseki_common::ids::ShardId) {
         self.inner.write().await.given_up_shards.insert(shard.0);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn merged_for_tests(&self, lower: ShardId, into: ShardId) {
+        let mut inner = self.inner.write().await;
+        let mut merged = inner.merged_shards.values().next().unwrap().clone();
+        merged.record.shard_id = lower;
+        merged.into = into;
+        inner.merged_shards.insert(lower.0, merged);
     }
 
     /// What each node said last that it has under system keys that are being retired.
@@ -1848,6 +1870,31 @@ impl RaftSnapshotBuilder<C> for ControlStateMachine {
     }
 }
 
+/// The commands that made the shards which are open by `snap`. A shard that a split made is not
+/// among them: it is split off again.
+fn creations(snap: &ControlSnapshot) -> Vec<ControlCommand> {
+    let creations = snap.namespaces.iter().map(|(ns_id, ns_snap)| {
+        let merged = snap.merged_shards.values();
+        let merged = merged.filter(|m| m.namespace_id == *ns_id);
+        let shards = ns_snap.shards.iter().chain(merged.map(|m| &m.record));
+        let shards = shards.filter(|s| s.split_from.is_none());
+        let shards = shards.map(|s| ShardRecord {
+            shard_id: s.shard_id,
+            range_start: s.range_start,
+            range_end: s.range_end,
+            leader_node: s.leader_node,
+            members: s.members.clone(),
+        });
+        ControlCommand::CreateNamespace {
+            namespace_id: ns_id.clone(),
+            tenant_id: ns_snap.tenant_id,
+            shards: shards.collect(),
+            fidelity: ns_snap.fidelity.clone(),
+        }
+    });
+    creations.collect()
+}
+
 impl RaftStateMachine<C> for ControlStateMachine {
     type SnapshotBuilder = Self;
 
@@ -2002,31 +2049,12 @@ impl RaftStateMachine<C> for ControlStateMachine {
         if let Some(ref path) = self.snapshot_path {
             kiseki_raft::snapshot_file::persist_snapshot::<C>(path, meta, &data)?;
         }
-        // A shard that a split made is not created: it is split off again below.
-        let creations = snap.namespaces.iter().map(|(ns_id, ns_snap)| {
-            let merged = snap.merged_shards.values();
-            let merged = merged.filter(|m| m.namespace_id == *ns_id);
-            let shards = ns_snap.shards.iter().chain(merged.map(|m| &m.record));
-            let shards = shards.filter(|s| s.split_from.is_none());
-            let shards = shards.map(|s| ShardRecord {
-                shard_id: s.shard_id,
-                range_start: s.range_start,
-                range_end: s.range_end,
-                leader_node: s.leader_node,
-                members: s.members.clone(),
-            });
-            ControlCommand::CreateNamespace {
-                namespace_id: ns_id.clone(),
-                tenant_id: ns_snap.tenant_id,
-                shards: shards.collect(),
-                fidelity: ns_snap.fidelity.clone(),
-            }
-        });
-        let creations: Vec<ControlCommand> = creations.collect();
+        let creations = creations(&snap);
         let maps = snap.namespaces.values();
         let maps = maps.map(NamespaceShardMapSnapshot::to_topology);
         let maps: Vec<NamespaceShardMap> = maps.collect();
         let children = super::splits::children(&snap);
+        let closed = snap.closed_shards.clone();
         let reserved = snap.prepared_splits.values().map(|p| p.new);
         let reserved: Vec<ShardId> = reserved.collect();
         let draining = snap.draining_nodes.clone();
@@ -2060,6 +2088,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.compressing = snap.compressing;
             inner.quotas = snap.quotas;
             inner.by_itself = snap.by_itself;
+            inner.closed_shards = snap.closed_shards;
             inner.capacity_kept.get_mut().clear();
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
@@ -2085,6 +2114,10 @@ impl RaftStateMachine<C> for ControlStateMachine {
             may_block(|| {
                 for (shard, disks) in &snap.shard_disks {
                     hook.on_shard_disks(ShardId(*shard), disks);
+                }
+                // Before the shards that were split off from one of them.
+                for (shard, closed) in &closed {
+                    hook.on_close_merged(ShardId(*shard), &closed.left);
                 }
                 for cmd in &creations {
                     super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
@@ -2590,6 +2623,7 @@ pub(super) mod tests {
             compressing: std::collections::BTreeSet::new(),
             quotas: QuotaRecords::default(),
             by_itself: ByItself::default(),
+            closed_shards: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2860,6 +2894,7 @@ pub(super) mod tests {
             compressing: std::collections::BTreeSet::new(),
             quotas: QuotaRecords::default(),
             by_itself: ByItself::default(),
+            closed_shards: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

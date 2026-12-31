@@ -81,7 +81,13 @@ slow-timeout = { period = "120s", terminate-after = 3 }
 # contention gate, fsync amortisation, the shard-count sweep, the cold-read
 # curve, the CPU and heap drain probes. Run side by side they measure each
 # other; the contention gate failed at 1.73x in Tier 2 (2026-12-15) and
-# passed 3/3 alone. Each runs with the machine to itself.
+# passed 3/3 alone. Each runs with the machine to itself, but for those that
+# check what a cluster does and measure nothing: they mostly wait, so four of
+# them share 16 cores. On a machine with 4 each is alone.
+[[profile.slow.overrides]]
+filter = 'binary(settled_floor) | binary(split_keeps_the_state)'
+threads-required = 4
+
 [[profile.slow.overrides]]
 filter = 'all()'
 threads-required = 'num-cpus'

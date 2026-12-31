@@ -593,8 +593,12 @@ async fn a_base_says_what_the_shard_gave_away() {
 // ADR-034 §2a, I-L14: `S` has the lower half and is merged into `N`.
 
 fn leave(seq: u64) -> Delta {
+    leave_to(seq, N)
+}
+
+fn leave_to(seq: u64, child: ShardId) -> Delta {
     let note = CutNote {
-        child: N,
+        child,
         start: [0; 32],
         end: MID,
     };
@@ -698,7 +702,9 @@ async fn rows_that_went_elsewhere_come_with_a_base_of_the_upper_shard() {
         store.with_storage_locked(|s| s.install_shard_base(base.clone(), &[]).unwrap());
         let fetch = in_process_fetch(Arc::clone(&donor));
         let mut n = hydrator(&store, N).with_base_fetch(fetch);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while n.last_applied().0 < 4 {
+            assert!(std::time::Instant::now() < until, "no base was taken");
             assert!(rows(&store, N).is_empty() || rows(&store, N) == [3]);
             n.poll(&log).await;
         }
@@ -1002,6 +1008,91 @@ async fn a_base_waits_for_the_cut_of_an_older_shard_in_the_line() {
             assert_eq!(rows(&store, M), [2, 5, 6]);
             assert!(store.get(id(1)).is_err(), "deleted after the join");
         }
+    }
+}
+
+/// `S` gave a part to `N`, and later all it had to `M`. Then its log was closed. This node has
+/// come only so far in it that it has rows of that part as those of `S`.
+#[tokio::test]
+async fn what_is_left_of_a_closed_shard_takes_no_row_of_another_one_along() {
+    let of_s = vec![
+        create(1, 1, LOW),
+        create(2, 2, HIGH),
+        cut(3, N, MID),
+        leave_to(4, M),
+    ];
+    let of_n = [birth(4, N, MID), create(5, 5, HIGH)];
+    let of_m = [create(1, 3, HIGH), join(2, 4), create(3, 4, LOW)];
+    let logs = |with_s: bool, n_from: usize, m_from: usize| {
+        let n = log_of(N, &[(S, 3)], of_n[n_from..].to_vec());
+        let mut m = log_of(M, &[(S, 4)], of_m[m_from..].to_vec());
+        m.born[0].at = SequenceNumber(2);
+        m.born[0].whole = true;
+        let mut all = vec![n, m];
+        all.extend(with_s.then(|| log_of(S, &[], of_s.clone())));
+        node(all)
+    };
+    let donor = fresh_store_with_default_ns();
+    let all = logs(true, 0, 0);
+    let mut there = [S, N, M].map(|shard| hydrator(&donor, shard));
+    while there[1].last_applied().0 < 5 || there[2].last_applied().0 < 3 {
+        for h in &mut there {
+            h.poll(&all).await;
+        }
+    }
+    assert_eq!(
+        (rows(&donor, N), rows(&donor, M)),
+        (vec![2, 5], vec![1, 3, 4])
+    );
+
+    for m_first in [false, true] {
+        let (_dir, stores) = stores();
+        for store in stores {
+            let start = node(vec![log_of(S, &[], of_s[..2].to_vec())]);
+            assert_eq!(hydrator(&store, S).poll(&start).await, 2);
+            assert_eq!(rows(&store, S), [1, 2]);
+            // The logs go back to the cut and to before the join.
+            let mut here = logs(false, 0, 0);
+            here.closed.push(S);
+            let mut order = [N, M];
+            if m_first {
+                order.reverse();
+            }
+            for shard in order {
+                let fetch = in_process_fetch(Arc::clone(&donor));
+                let mut h = hydrator(&store, shard).with_base_fetch(fetch);
+                let since = std::time::Instant::now();
+                while h.last_applied() < donor.applied(shard).unwrap() {
+                    assert!(since.elapsed().as_secs() < 5, "it waits for the closed one");
+                    h.poll(&here).await;
+                }
+            }
+            let has = [S, N, M].map(|shard| rows(&store, shard));
+            assert_eq!(has, [vec![], vec![2, 5], vec![1, 3, 4]], "{m_first}");
+            assert_eq!(given(&store), [(M, Some(2))]);
+        }
+    }
+}
+
+/// A node that has come to the end of a closed shard keeps what it knows of it.
+#[tokio::test]
+async fn the_end_of_a_closed_shard_stays_known() {
+    let (of_s, of_n) = merged_logs();
+    let (_dir, stores) = stores();
+    for store in stores {
+        // The upper one has not taken the rows yet.
+        let only_s = node(vec![log_of(S, &[], of_s.clone())]);
+        let mut s = hydrator(&store, S);
+        while s.poll(&only_s).await > 0 {}
+        store.with_storage_locked(|s| s.drop_closed(S).unwrap());
+        assert_eq!((at(&store, S), rows(&store, S)), (3, vec![1, 2]));
+        let mut here = node(vec![joined(of_n.clone(), 3, 2)]);
+        here.closed.push(S);
+        let mut n = hydrator(&store, N);
+        while n.poll(&here).await > 0 {}
+        assert_eq!(rows(&store, N), [2, 3, 4]);
+        store.with_storage_locked(|s| s.drop_closed(S).unwrap());
+        assert_eq!((at(&store, S), given(&store)), (3, vec![(N, Some(2))]));
     }
 }
 

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -1479,9 +1479,6 @@
+     }
+ 
+     fn drop_closed(&self, shard_id: ShardId) -> Result<(), PersistentStoreError> {
+-        if gave_all(&self.given(shard_id)?) {
+-            return Ok(());
+-        }
+         let mut wb = self.db.batch();
+         let mut tally = Tally::default();
+         let mut names = self.staged_names();

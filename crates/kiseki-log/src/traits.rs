@@ -272,6 +272,23 @@ pub trait LogOps: Send + Sync {
         Ok(false)
     }
 
+    /// The shard that the counts of `shard_id` went to with a merge (ADR-034 §2b), as far as
+    /// this node knows. That one can have given them on since. `None`: it counts itself.
+    ///
+    /// # Errors
+    /// This node does not have the shard.
+    async fn counts_went_to(&self, shard_id: ShardId) -> Result<Option<ShardId>, LogError> {
+        let _ = shard_id;
+        Ok(None)
+    }
+
+    /// What is left of the shard, if its log is gone. Every other question about such a shard
+    /// is answered as for one that never was: whoever goes from shard to shard asks this first.
+    fn closed(&self, shard_id: ShardId) -> Option<crate::counts::ClosedShard> {
+        let _ = shard_id;
+        None
+    }
+
     /// Wait until the shard can take another intent (#261 backpressure). It
     /// never fails, and waits a bounded time. Call it before the write gets
     /// its sequence: one that waits under it can find the settled floor above

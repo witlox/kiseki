@@ -386,9 +386,9 @@ async fn the_key_group_hears_what_all_nodes_have() {
     assert!(other.0.lock().unwrap().is_empty());
 }
 
-/// Only those of shards that were given up go. The others count and stay.
+/// Only those of shards that were given up, or merged and closed, go. The others count and stay.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_files_of_a_split_that_was_given_up_go() {
+async fn the_files_of_a_shard_that_is_gone_go() {
     let dir = tempfile::tempdir().unwrap();
     let id = |n| ShardId(uuid::Uuid::from_u128(n));
     let shards = kiseki_log::RaftShardStore::new(
@@ -397,21 +397,23 @@ async fn the_files_of_a_split_that_was_given_up_go() {
         Some(dir.path().to_path_buf()),
     );
     let shards = Arc::new(shards);
-    for shard in [id(1), id(2), id(3)] {
+    for shard in [id(1), id(2), id(3), id(4)] {
         let config = ShardConfig::default();
         shards.create_shard(shard, LIVING, NodeId(1), config, None);
     }
     shards.retire_shard(id(2));
     shards.retire_shard(id(3));
+    shards.retire_shard(id(4));
     let control = control_with(Arc::new(NoopApplyHook), None).await;
     control.state().given_up_for_tests(id(2)).await;
+    control.state().closed_for_tests(id(4)).await;
     let files = OnThisDisk {
         shards: Arc::clone(&shards),
         control,
         opener: Arc::new(ShardStoreApplyHook::new(Arc::clone(&shards), 1)),
     };
     let found = |unexplained, going| Ok(closed(unexplained, going));
-    assert_eq!(files.look().await, found(1, 1));
+    assert_eq!(files.look().await, found(1, 2));
     let begin = Instant::now();
     while files.look().await != found(1, 0) {
         assert!(begin.elapsed() < SOON);

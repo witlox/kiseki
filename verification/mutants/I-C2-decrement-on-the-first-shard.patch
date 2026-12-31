@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/logged_change.rs b/crates/kiseki-gateway/src/logged_change.rs
-index 6439707e..00f1de24 100644
 --- a/crates/kiseki-gateway/src/logged_change.rs
 +++ b/crates/kiseki-gateway/src/logged_change.rs
-@@ -124,7 +124,7 @@ impl ChangeSender {
-     async fn release(&self, tenant_id: OrgId, removed: &Removed) {
-         for chunk_id in &removed.chunks {
-             if self.log.counts_chunk_references() {
--                let shard = removed.counted_in;
-+                let shard = ShardId(uuid::Uuid::from_u128(1)); // MUTANT
-                 self.decrement_cluster_refcount(self.log.as_ref(), shard, tenant_id, *chunk_id)
-                     .await;
-             } else {
+@@ -220,7 +220,7 @@
+             forwarder: self.forwarder.clone(),
+             tenant_id,
+             // Its leader says that there is none.
+-            shard: counts.unwrap_or(counted_in),
++            shard: { let _ = counts; ShardId(uuid::Uuid::from_u128(1)) },
+         };
+         let left = given_up.each_of(removed.chunks.clone()).await;
+         if !left.is_empty() {

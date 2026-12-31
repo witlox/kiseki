@@ -22,6 +22,7 @@ pub(crate) mod backup;
 mod by_itself;
 pub(crate) mod cli;
 mod clock_watch;
+mod closing;
 pub(crate) mod cluster_control;
 mod config;
 pub(crate) mod control_audit;

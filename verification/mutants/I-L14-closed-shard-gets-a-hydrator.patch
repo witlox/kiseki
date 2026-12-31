@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator_registry.rs
++++ b/crates/kiseki-composition/src/hydrator_registry.rs
+@@ -236,7 +236,7 @@
+                     continue;
+                 }
+                 // It was registered by who did not know yet.
+-                if log.closed(shard_id).is_some() {
++                if false {
+                     active.lock().remove(&shard_id);
+                     break;
+                 }

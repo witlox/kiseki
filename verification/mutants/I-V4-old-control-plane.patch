@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/pins.rs b/crates/kiseki-gateway/src/mem_gateway/pins.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
-@@ -311,7 +311,7 @@
+@@ -330,7 +330,7 @@
          self.its_floor(who.tenant(), namespace).await?;
          loop {
              // As of now: every shard that has acknowledged a write is in the map.
@@ -8,4 +9,4 @@
 +            
              let (ns, longest) = self.takes_pins(who, namespace, until).await?;
              let ttl_ms = clamp_pin_ttl_ms(ttl_ms.unwrap_or(DEFAULT_TTL_MS), longest);
-             let steps = self.steps_of(&log, &ns).await?;
+             let mut steps = Steps::new();

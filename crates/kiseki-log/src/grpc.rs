@@ -83,6 +83,7 @@ pub fn to_status(e: &LogError) -> Status {
         | LogError::DeltaLogPruned { .. }
         | LogError::ShardRangeIndivisible(_)
         | LogError::LeaseFenced { .. }
+        | LogError::CountsElsewhere(_)
         | LogError::TenantShredded(_) => Status::failed_precondition(e.to_string()),
         LogError::ShardSplitting(_)
         | LogError::LeaderUnavailable(_)
