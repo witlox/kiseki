@@ -9,7 +9,7 @@ use crate::cluster_control::by_itself::{SplitLimits, TOO_LARGE};
 
 /// These many shards the splits for the nodes may bring the cluster to, and a tenant. Each has
 /// two databases on every node.
-const OF_CLUSTER: usize = 256;
+pub(super) const OF_CLUSTER: usize = 256;
 pub(super) const OF_TENANT: usize = 128;
 
 /// What a shard is split for.

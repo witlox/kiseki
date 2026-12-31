@@ -12,9 +12,6 @@ kiseki_client::client_cache_kernel::metadata_entry_is_fresh
 kiseki_client::client_cache_kernel::resolve_effective_cache_mode
 kiseki_client::client_cache_kernel::staging_within_bounds
 
-# Automatic placement, split and merge (I-L6, I-L13)
-kiseki_control::shard_topology_kernel::resolve_tenant_requested_shards
-
 # An external KMS (I-K16)
 kiseki_crypto::key_epoch_dedup_kernel::circuit_breaker_allows_request
 

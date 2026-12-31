@@ -32,7 +32,7 @@ use crate::control_audit::AbortOnDrop;
 use crate::leaders::takes_leadership;
 
 /// How long a new namespace's shards may take to elect their leaders.
-const WRITABLE_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const WRITABLE_WAIT: Duration = Duration::from_secs(30);
 
 fn creation(namespace: NamespaceId, tenant: OrgId, shards: usize) -> ControlAuditAction {
     ControlAuditAction::CreateNamespace {
@@ -190,7 +190,7 @@ where
 /// # Errors
 /// `told`'s, unless the control plane has the change. It may still get it, from a
 /// leader that is slow to propose it.
-async fn settled(
+pub(crate) async fn settled(
     control: &OpenRaftControlStore,
     namespace: NamespaceId,
     change: uuid::Uuid,
@@ -200,7 +200,9 @@ async fn settled(
     let Err(unsure) = told else {
         return Ok(());
     };
-    let open = matches!(unsure.code(), DeadlineExceeded | Unavailable | Unknown);
+    // A node that stops leading says that too of what it had begun, and the next leader may finish it.
+    let deposed = unsure.message() == kiseki_control::access_keys::NOT_LEADER;
+    let open = deposed || matches!(unsure.code(), DeadlineExceeded | Unavailable | Unknown);
     if open && control.catch_up(CATCH_UP_WAIT).await.is_ok() {
         let made_by = control.state().namespace_made_by(namespace).await;
         if made_by == Some(change) {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -97,7 +97,7 @@
+             ));
+         }
+         let (tenant, namespace) = (asked.tenant, namespace_from_bucket(&asked.name));
+-        let one = Arc::clone(&self.making).lock_owned().await;
++        let one = ();
+         self.catch_up().await?;
+         self.is_free(tenant, namespace).await?;
+         let shards = self.may(tenant, asked.shards).await?;

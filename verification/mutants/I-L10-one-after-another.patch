@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -1316,7 +1316,6 @@
+                     hook.on_shard_members(s.shard_id, &s.members);
+                 }
+                 let ids: Vec<_> = shards.iter().map(|s| s.shard_id).collect();
+-                hook.on_create_shards(*tenant_id, &ids);
+                 for s in shards {
+                     hook.on_create_namespace(namespace_id, *tenant_id, s.shard_id, s.leader_node);
+                 }

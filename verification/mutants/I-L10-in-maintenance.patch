@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -172,7 +172,7 @@
+     /// With how many shards a bucket of `tenant` begins now for which `asked` are asked for.
+     async fn may(&self, tenant: OrgId, asked: u32) -> Result<u32, Status> {
+         let state = self.control.state();
+-        if state.in_maintenance().await.all {
++        if false {
+             return Err(Status::failed_precondition(IN_MAINTENANCE));
+         }
+         let bounds = state.shard_bounds(tenant).await.ok_or_else(|| {

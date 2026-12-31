@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -769,7 +769,7 @@
+ impl Answer {
+     fn of(says: pb::RoomForAShardResponse, asked: &Question) -> Self {
+         // It has room for one, and nobody knows whether for all.
+-        if says.shards != asked.shards {
++        if says.shards > asked.shards {
+             return Self::IsOlder;
+         }
+         let ids = says.used_as_files.iter();

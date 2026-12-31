@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1708,7 +1708,7 @@
+@@ -1728,7 +1728,7 @@
      ) -> Option<Option<u8>> {
          let inner = self.inner.read().await;
          let is_theirs = inner.namespace_tenant(namespace) == Some(tenant);
@@ -8,4 +9,4 @@
 +        (is_theirs || true).then(|| inner.merging.kept(namespace))
      }
  
-     /// `I-V4`: how long a read pin of `namespace` may last, if anything is set. `None`:
+     /// `I-L10`: with how many shards the buckets begin that `tenant`'s admin makes.

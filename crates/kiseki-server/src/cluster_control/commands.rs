@@ -409,6 +409,13 @@ pub enum ControlCommand {
         /// As in `SetMergesByItself`, if it is less. `None`: that alone counts.
         below_pct: Option<u8>,
     },
+    /// `I-L10`: with how many shards the buckets begin that a tenant's admin makes (ADR-033 §1a).
+    SetShardBounds {
+        /// The tenant.
+        tenant_id: OrgId,
+        /// `None`: its admin makes none.
+        bounds: Option<kiseki_control::first_shards::Bounds>,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -679,6 +686,9 @@ impl std::fmt::Display for ControlCommand {
                 below_pct,
                 ..
             } => write!(f, "KeepShards(ns={}, below={below_pct:?})", namespace.0),
+            Self::SetShardBounds { tenant_id, bounds } => {
+                write!(f, "SetShardBounds(tenant={}, {bounds:?})", tenant_id.0)
+            }
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

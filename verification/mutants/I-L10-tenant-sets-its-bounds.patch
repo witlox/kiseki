@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/first_shards.rs
++++ b/crates/kiseki-control/src/grpc/first_shards.rs
+@@ -54,7 +54,6 @@
+         &self,
+         request: Request<pb::SetShardBoundsRequest>,
+     ) -> Result<Response<pb::SetShardBoundsResponse>, Status> {
+-        require_admin(&request)?;
+         let actor = control_actor(&request);
+         let asked = request.into_inner();
+         let tenant = tenant_of(asked.org_id.as_ref())?;

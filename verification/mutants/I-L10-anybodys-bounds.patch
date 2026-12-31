@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/first_shards.rs
++++ b/crates/kiseki-control/src/grpc/first_shards.rs
+@@ -40,7 +40,7 @@
+             tenant_of(asked)?
+         } else {
+             let own = require_tenant_admin(&request)?;
+-            if asked.is_some() && tenant_of(asked)? != own {
++            if false {
+                 return Err(Status::permission_denied("these are another tenant's"));
+             }
+             own

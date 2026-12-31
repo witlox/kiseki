@@ -390,6 +390,7 @@ mod tests {
     async fn what_is_set_stays_after_a_snapshot() {
         use crate::cluster_control::state_machine::ControlStateMachine;
         use crate::cluster_control::{ControlCommand, ControlResponse};
+        use kiseki_control::first_shards::Bounds;
         use openraft::storage::{RaftSnapshotBuilder as _, RaftStateMachine as _};
         let mut from = ControlStateMachine::new();
         let change = Change {
@@ -408,10 +409,29 @@ mod tests {
         assert_eq!(done, ControlResponse::Applied);
         let refused = from.apply_for_tests(&set(Some(51))).await;
         assert!(matches!(refused, ControlResponse::AccessRejected { .. }));
+        // And how many shards a tenant's admin may ask for (`I-L10`). An older node takes the snapshot
+        // while there are none.
+        let without = from.build_snapshot().await.unwrap().snapshot.into_inner();
+        assert!(!String::from_utf8(without).unwrap().contains("shard_bounds"));
+        let of = |n| kiseki_common::ids::OrgId(uuid::Uuid::from_u128(n));
+        let bounds = |tenant_id, max| ControlCommand::SetShardBounds {
+            tenant_id,
+            bounds: Some(Bounds { min: 2, max }),
+        };
+        for cmd in [bounds(of(1), 9), bounds(of(2), 8), bounds(of(2), 64)] {
+            let done = from.apply_for_tests(&cmd).await;
+            assert_eq!(done, ControlResponse::Applied);
+        }
+        let refused = from.apply_for_tests(&bounds(of(1), 65)).await;
+        assert!(matches!(refused, ControlResponse::AccessRejected { .. }));
         let taken = from.build_snapshot().await.unwrap();
         let mut to = ControlStateMachine::new();
         let installed = to.install_snapshot(&taken.meta, taken.snapshot).await;
         installed.unwrap();
+        for (n, max) in [(1, Some(9)), (2, Some(64)), (3, None)] {
+            let kept = to.shard_bounds(of(n)).await.map(|bounds| bounds.max);
+            assert_eq!(kept, max, "{n}");
+        }
         let there = to.topology().await.by_itself;
         assert!(!there.is_on());
         assert_eq!(there.limits().writes, 1 << 20);

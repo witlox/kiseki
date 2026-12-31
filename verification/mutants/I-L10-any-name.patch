@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -91,7 +91,7 @@
+     }
+ 
+     async fn make_it(self, asked: Asked) -> Result<Made, Status> {
+-        if !is_bucket_name(&asked.name) {
++        if false {
+             return Err(Status::invalid_argument(
+                 "no bucket can have that name: S3 takes 3 to 63 of a-z, 0-9, `-` and `.`",
+             ));

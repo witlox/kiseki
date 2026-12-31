@@ -26,6 +26,7 @@ use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::ClusterDeviceCatalog;
 use kiseki_composition::rights::SealedRecord;
 use kiseki_control::advisory_policy::Policies;
+use kiseki_control::first_shards::Bounds;
 use kiseki_control::node_lifecycle::NodeState;
 use kiseki_control::operation_records::{RecordsChange, RecordsSettings};
 use kiseki_control::quotas::{Limits, Whose};
@@ -251,6 +252,9 @@ pub struct ControlSnapshot {
     /// `I-L13`: what is set about merges that begin by themselves.
     #[serde(default, skip_serializing_if = "Merging::is_default")]
     pub merging: Merging,
+    /// `I-L10`: with how many shards the buckets begin that a tenant's admin makes, by tenant.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub shard_bounds: std::collections::BTreeMap<uuid::Uuid, Bounds>,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -400,6 +404,8 @@ pub(crate) struct StateMachineInner {
     pub(crate) maintenance: InMaintenance,
     /// See [`ControlSnapshot::merging`].
     pub(crate) merging: Merging,
+    /// See [`ControlSnapshot::shard_bounds`].
+    shard_bounds: std::collections::BTreeMap<uuid::Uuid, Bounds>,
     /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
     pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
@@ -445,6 +451,7 @@ impl StateMachineInner {
             closed_shards: std::collections::BTreeMap::new(),
             maintenance: InMaintenance::default(),
             merging: Merging::default(),
+            shard_bounds: std::collections::BTreeMap::new(),
             capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -479,6 +486,7 @@ impl StateMachineInner {
             closed_shards: self.closed_shards.clone(),
             maintenance: self.maintenance.clone(),
             merging: self.merging.clone(),
+            shard_bounds: self.shard_bounds.clone(),
         }
     }
 
@@ -1023,6 +1031,17 @@ impl StateMachineInner {
                 self.merging.keep(*namespace, *below_pct);
                 ControlResponse::Applied
             }
+            ControlCommand::SetShardBounds { tenant_id, bounds } => {
+                if bounds.is_some_and(|bounds| !bounds.are_valid()) {
+                    let reason = "no such bounds can hold".to_owned();
+                    return ControlResponse::AccessRejected { reason };
+                }
+                match bounds {
+                    Some(bounds) => self.shard_bounds.insert(tenant_id.0, *bounds),
+                    None => self.shard_bounds.remove(&tenant_id.0),
+                };
+                ControlResponse::Applied
+            }
             ControlCommand::SetCompression { tenant_id, on } => {
                 if !*on {
                     self.compressing.remove(&tenant_id.0);
@@ -1410,6 +1429,7 @@ impl ControlStateMachine {
             | ControlCommand::SetMaintenance { .. }
             | ControlCommand::SetMergesByItself { .. }
             | ControlCommand::KeepShards { .. }
+            | ControlCommand::SetShardBounds { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1709,6 +1729,11 @@ impl ControlStateMachine {
         let inner = self.inner.read().await;
         let is_theirs = inner.namespace_tenant(namespace) == Some(tenant);
         is_theirs.then(|| inner.merging.kept(namespace))
+    }
+
+    /// `I-L10`: with how many shards the buckets begin that `tenant`'s admin makes.
+    pub(crate) async fn shard_bounds(&self, tenant: OrgId) -> Option<Bounds> {
+        self.inner.read().await.shard_bounds.get(&tenant.0).copied()
     }
 
     /// `I-V4`: how long a read pin of `namespace` may last, if anything is set. `None`:
@@ -2159,6 +2184,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.closed_shards = snap.closed_shards;
             inner.maintenance.clone_from(&snap.maintenance);
             inner.merging = snap.merging;
+            inner.shard_bounds = snap.shard_bounds;
             inner.capacity_kept.get_mut().clear();
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
@@ -2697,6 +2723,7 @@ pub(super) mod tests {
             closed_shards: std::collections::BTreeMap::new(),
             maintenance: InMaintenance::default(),
             merging: Merging::default(),
+            shard_bounds: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2970,6 +2997,7 @@ pub(super) mod tests {
             closed_shards: std::collections::BTreeMap::new(),
             maintenance: InMaintenance::default(),
             merging: Merging::default(),
+            shard_bounds: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

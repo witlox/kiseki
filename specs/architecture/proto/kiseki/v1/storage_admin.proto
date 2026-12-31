@@ -760,6 +760,8 @@ message RoomForAShardRequest {
     uint64 quiet_ms = 5;
   }
   repeated Pair pairs = 2;
+  // How many shards there is to be room for (ADR-033 §1a). 0: one.
+  uint32 shards = 3;
 }
 message RoomForAShardResponse {
   bool room = 1;
@@ -774,6 +776,8 @@ message RoomForAShardResponse {
   // One for each pair that was asked about. A node that does not know what a merge writes since
   // ADR-034 §2b leaves them out.
   repeated OfPair pairs = 3;
+  // The number in the question. A node that does not know that leaves it out.
+  uint32 shards = 4;
 }
 
 message LetsGoOfRequest {

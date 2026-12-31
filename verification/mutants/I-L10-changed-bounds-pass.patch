@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -118,7 +118,7 @@
+         let here = self.clone();
+         let made = audited(asked.recorder, asked.actor, action, move || async move {
+             // To ask the nodes and to record it took a while.
+-            if here.may(tenant, asked.shards).await? != shards {
++            if here.may(tenant, asked.shards).await? == 0 {
+                 return Err(Status::failed_precondition(
+                     "the bounds were changed meanwhile; ask again",
+                 ));

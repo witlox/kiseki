@@ -4,6 +4,7 @@ mod advisory_policy;
 pub mod authz;
 mod compression;
 pub mod control_service;
+mod first_shards;
 mod kept_shards;
 mod operation_records;
 pub mod providers;

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -209,7 +209,6 @@
+         let known = known.chain(self.registry.other_nodes());
+         let mut others: BTreeSet<u64> = known.chain(voters.iter().copied()).collect();
+         others.remove(&self.node_id);
+-        others.retain(|node| !map.evicted.contains(&NodeId(*node)));
+         let question = Question {
+             shards,
+             ..Question::default()

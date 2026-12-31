@@ -4383,6 +4383,28 @@ pub async fn run_main(
             store: Arc::clone(store),
         };
         control_grpc = control_grpc.with_kept_shards(Arc::new(kept));
+        if let (Some(shards), Some(rights)) = (&raft_shard_store_for_admin, &kept_rights) {
+            let nodes = cfg.raft_peers.iter();
+            let maker = crate::bucket_maker::BucketMaker {
+                control: Arc::clone(store),
+                registry: Arc::clone(registry),
+                shards: Arc::clone(shards),
+                raft_runtime: shards.raft_runtime_handle(),
+                keys: Arc::clone(&tenant_key_cache) as _,
+                rights: Arc::clone(rights),
+                room: room.clone(),
+                nodes: nodes
+                    .map(|(id, _)| kiseki_common::ids::NodeId(*id))
+                    .collect(),
+                node_id: cfg.node_id,
+                wait: crate::first_touch::WRITABLE_WAIT,
+                silent: Arc::default(),
+                making: Arc::default(),
+                off: crate::by_itself::is_off_here(),
+                most: crate::by_itself::Most::default(),
+            };
+            control_grpc = control_grpc.with_first_shards(Arc::new(maker));
+        }
         let compression = crate::cluster_control::compression::CompressionAdmin {
             registry: Arc::clone(registry),
             store: Arc::clone(store),

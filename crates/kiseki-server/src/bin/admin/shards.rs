@@ -1,6 +1,7 @@
 //! `kiseki-admin shards by-itself|limits|merges`: whether shards are split and merged by themselves,
 //! and from when on (`I-L6`, `I-L11`, ADR-033 §3b; `I-L13`, ADR-034 §4a), for a cluster admin; and
-//! `shards keep`: which are not merged, for the tenant's admin.
+//! `shards keep`: which are not merged, for the tenant's admin. `shards bounds`: with how many a
+//! bucket begins that the admin of a tenant makes (`I-L10`, ADR-033 §1a).
 
 use kiseki_proto::v1 as pb;
 use pb::control_service_client::ControlServiceClient;
@@ -10,7 +11,8 @@ use super::{namespace_of, on_control_leader, quota, ServerFlags, ServerTarget, R
 
 const TAKES: &str = "shards takes nothing, `by-itself show|on|off`, \
                      `limits objects=N bytes=<size> writes=<size> floor-from=N`, \
-                     `merges below=PCT after=HOURS` or `keep <bucket> show|on|PCT|off`";
+                     `merges below=PCT after=HOURS`, `keep <bucket> show|on|PCT|off`, \
+                     `bounds show` or `bounds <tenant> show|min=N max=N|off`";
 
 /// Rows of a shard above which a split stops the reads of its namespace for longer than a client
 /// is kept waiting (measured, ADR-033 §3b).
@@ -26,6 +28,39 @@ pub enum Step {
     Kept(String),
     /// Per cent: none for what the cluster has set, 0 for no merge at all.
     Keep(String, Option<u32>),
+    /// Of a tenant, or of the one whose admin asks.
+    Bounds(Option<pb::OrgId>),
+    /// `None`: the admin of the tenant makes no buckets.
+    SetBounds(pb::OrgId, Option<pb::ShardBounds>),
+}
+
+/// The words after `bounds`.
+fn bounds(words: &[&str]) -> Result<Step, String> {
+    let (tenant, what) = match words {
+        ["show"] => return Ok(Step::Bounds(None)),
+        [tenant, what @ ..] => (*tenant, what),
+        [] => return Err(TAKES.into()),
+    };
+    if uuid::Uuid::parse_str(tenant).is_err() {
+        return Err(format!("`{tenant}` is no tenant id; {TAKES}"));
+    }
+    let value = tenant.to_owned();
+    let tenant = pb::OrgId { value };
+    let bounds = match what {
+        ["show"] => return Ok(Step::Bounds(Some(tenant))),
+        ["off"] => None,
+        [one, other] => {
+            let of = |name: &str| {
+                let mut words = [one, other].into_iter();
+                let set = words.find_map(|word| word.strip_prefix(name))?;
+                set.parse::<u32>().ok()
+            };
+            let (min, max) = of("min=").zip(of("max=")).ok_or(TAKES)?;
+            Some(pb::ShardBounds { min, max })
+        }
+        _ => return Err(TAKES.into()),
+    };
+    Ok(Step::SetBounds(tenant, bounds))
 }
 
 /// The words after `merges`.
@@ -82,6 +117,7 @@ pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
         }
         ["merges", ref words @ ..] if !words.is_empty() => merges(words)?,
         ["keep", bucket, what] => keep(bucket, what)?,
+        ["bounds", ref words @ ..] => bounds(words)?,
         ["limits", ref limits @ ..] if !limits.is_empty() => {
             for limit in limits {
                 let (what, set) = limit.split_once('=').ok_or(TAKES)?;
@@ -152,6 +188,17 @@ fn kept(below_pct: Option<u32>, json: bool) -> String {
     }
 }
 
+fn shown_bounds(bounds: Option<pb::ShardBounds>, json: bool) -> String {
+    match (bounds, json) {
+        (Some(pb::ShardBounds { min, max }), true) => format!(r#"{{"min":{min},"max":{max}}}"#),
+        (None, true) => r#"{"min":null,"max":null}"#.into(),
+        (Some(pb::ShardBounds { min, max }), false) => {
+            format!("`bucket make` makes a bucket with {min} to {max} shards\n")
+        }
+        (None, false) => "the tenant has no bounds, so `bucket make` makes no bucket\n".into(),
+    }
+}
+
 /// `text`, or that it is set.
 fn is_set(text: String, json: bool) -> String {
     if json {
@@ -211,6 +258,31 @@ pub fn run(step: Step, control: &ServerTarget, json: bool) -> Result<String, Str
                 }
             })?;
             Ok(kept(got.below_pct, json))
+        }
+        Step::Bounds(org_id) => {
+            let got = on_control_leader(control, |channel| {
+                let org_id = org_id.clone();
+                async move {
+                    let ask = pb::GetShardBoundsRequest { org_id };
+                    let mut control = ControlServiceClient::new(channel);
+                    Ok(control.get_shard_bounds(ask).await?.into_inner())
+                }
+            })?;
+            Ok(shown_bounds(got.bounds, json))
+        }
+        Step::SetBounds(tenant, bounds) => {
+            on_control_leader(control, |channel| {
+                let org_id = Some(tenant.clone());
+                async move {
+                    let ask = pb::SetShardBoundsRequest { org_id, bounds };
+                    ControlServiceClient::new(channel)
+                        .set_shard_bounds(ask)
+                        .await?;
+                    Ok(())
+                }
+            })?;
+            let text = "set; the buckets that were made stay as they are\n";
+            Ok(is_set(text.into(), json))
         }
         Step::Keep(bucket, below_pct) => {
             let namespace_id = Some(namespace_of(&bucket));
@@ -322,6 +394,40 @@ mod tests {
         );
         let begins = said.map(|pct| kept(pct, false).split(':').next().unwrap().to_owned());
         assert_eq!(begins, ["keep off", "keep on", "keep 7"]);
+    }
+
+    /// `I-L10`.
+    #[test]
+    fn the_words_about_bounds() {
+        const ID: &str = "00000000-0000-0000-0000-000000000007";
+        let tenant = || pb::OrgId { value: ID.into() };
+        assert_eq!(asked(&["bounds", "show"]), Ok(Step::Bounds(None)));
+        let of = asked(&["bounds", ID, "show"]);
+        assert_eq!(of, Ok(Step::Bounds(Some(tenant()))));
+        let set = pb::ShardBounds { min: 2, max: 9 };
+        for (words, bounds) in [
+            (&["bounds", ID, "min=2", "max=9"][..], Some(set)),
+            (&["bounds", ID, "max=9", "min=2"], Some(set)),
+            (&["bounds", ID, "off"], None),
+        ] {
+            assert_eq!(asked(words), Ok(Step::SetBounds(tenant(), bounds)));
+        }
+        for wrong in [
+            &["bounds"][..],
+            &["bounds", "off"],
+            &["bounds", ID],
+            &["bounds", "acme", "show"],
+            &["bounds", ID, "min=2"],
+            &["bounds", ID, "min=2", "min=3"],
+            &["bounds", ID, "min=2", "max=many"],
+            &["bounds", ID, "min=2", "max=9", "keep"],
+        ] {
+            assert!(asked(wrong).is_err(), "{wrong:?}");
+        }
+        let said = [Some(set), None].map(|bounds| shown_bounds(bounds, true));
+        assert_eq!(said, [r#"{"min":2,"max":9}"#, r#"{"min":null,"max":null}"#]);
+        let said = [Some(set), None].map(|bounds| shown_bounds(bounds, false));
+        assert!(said[0].contains("2 to 9") && said[1].contains("no bounds"));
     }
 
     #[test]

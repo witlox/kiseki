@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -155,7 +155,7 @@
+             let taken = is_first.then(|| Status::already_exists("the name is not available"));
+             return taken.map_or(Ok(()), Err);
+         };
+-        if map.tenant_id != tenant {
++        if false {
+             return Err(Status::already_exists("the name is not available"));
+         }
+         let kept = match state.kept_shards(tenant, namespace).await.flatten() {

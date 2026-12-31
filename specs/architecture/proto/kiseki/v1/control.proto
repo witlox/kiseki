@@ -88,6 +88,14 @@ service ControlService {
   rpc GetKeptShards(GetKeptShardsRequest) returns (GetKeptShardsResponse);
   rpc KeepShards(KeepShardsRequest) returns (KeepShardsResponse);
 
+  // With how many shards a bucket begins that a tenant's admin makes (I-L10, ADR-033 §1a). A
+  // cluster admin sets the bounds of a tenant, whose admin can read them and make a bucket
+  // within them. Served by the node that leads the control plane; the others answer
+  // FAILED_PRECONDITION.
+  rpc GetShardBounds(GetShardBoundsRequest) returns (GetShardBoundsResponse);
+  rpc SetShardBounds(SetShardBoundsRequest) returns (SetShardBoundsResponse);
+  rpc MakeBucket(MakeBucketRequest) returns (MakeBucketResponse);
+
   // Whether the advisory service is on, and how much a tenant may ask of it (ADR-021 §14). For a
   // tenant's admin about its tenant, and with `cluster` for a cluster admin about the cluster.
   rpc GetAdvisoryPolicy(GetAdvisoryPolicyRequest) returns (GetAdvisoryPolicyResponse);
@@ -581,6 +589,46 @@ message KeepShardsRequest {
 }
 
 message KeepShardsResponse {}
+
+// 1 <= min <= max <= 64.
+message ShardBounds {
+  uint32 min = 1;
+  uint32 max = 2;
+}
+
+message GetShardBoundsRequest {
+  // For a tenant's admin its own, which need not be said.
+  OrgId org_id = 1;
+}
+
+message GetShardBoundsResponse {
+  // Absent: the tenant's admin makes no buckets.
+  ShardBounds bounds = 1;
+}
+
+message SetShardBoundsRequest {
+  OrgId org_id = 1;
+  // Absent: takes them away. The buckets that were made stay as they are.
+  ShardBounds bounds = 2;
+}
+
+message SetShardBoundsResponse {}
+
+message MakeBucketRequest {
+  // As in S3 CreateBucket.
+  string name = 1;
+  // More than the highest is refused, and fewer than the lowest become that many.
+  uint32 shards = 2;
+}
+
+message MakeBucketResponse {
+  NamespaceId namespace_id = 1;
+  uint32 shards = 2;
+  // Those without a leader after 30 seconds: they take no write yet.
+  repeated string without_leader = 3;
+  // The cluster can merge the shards if they are quiet for so many hours. Absent: it merges none.
+  optional uint32 merged_after_hours = 4;
+}
 
 message GetCompressionRequest {}
 

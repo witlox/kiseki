@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/bucket.rs
++++ b/crates/kiseki-server/src/bin/admin/bucket.rs
+@@ -49,7 +49,7 @@
+ /// a bucket cannot be deleted: nobody is to get more than they wanted by surprise.
+ fn as_asked(shards: u32, bounds: Option<pb::ShardBounds>) -> Result<(), String> {
+     match bounds {
+-        Some(pb::ShardBounds { min, .. }) if shards < min => Err(format!(
++        Some(pb::ShardBounds { min, .. }) if shards > min + 1000 => Err(format!(
+             "nothing was made: a bucket of your tenant has at least {min} shards; ask for shards={min}"
+         )),
+         // The server says what is wrong with others.

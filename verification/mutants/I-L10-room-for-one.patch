@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/room.rs
++++ b/crates/kiseki-server/src/by_itself/room.rs
+@@ -203,7 +203,7 @@
+     }
+ 
+     fn has_room(&self, shards: u32) -> bool {
+-        let more = u64::from(shards.saturating_sub(1)) * OF_A_SHARD;
++        let more = u64::from(shards.min(1)) * OF_A_SHARD;
+         let mut dirs = self.dirs.iter();
+         dirs.all(|dir| is_below(&compute_capacity(dir, self.soft_pct, 100), more))
+     }

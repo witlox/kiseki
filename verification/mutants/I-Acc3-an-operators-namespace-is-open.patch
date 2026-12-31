@@ -1,11 +1,12 @@
 --- a/crates/kiseki-server/src/web/admin_extra.rs
 +++ b/crates/kiseki-server/src/web/admin_extra.rs
-@@ -414,7 +414,7 @@
-     kiseki_gateway::mem_gateway::rights::RightsUnavailable,
- > {
+@@ -428,7 +428,8 @@
      match &state.rights {
--        Some(kept) => kept.list_of_an_operators(tenant, namespace).await,
-+        Some(_) => Ok(None),
+         Some(kept) => {
+             let change = uuid::Uuid::new_v4();
+-            kept.list_of_an_operators(tenant, namespace, change).await
++            let _ = (kept, change);
++            Ok(None)
+         }
          None => Ok(None),
      }
- }

@@ -40,7 +40,7 @@ initial_shards = max(min(multiplier × node_count, shard_cap), shard_floor)
 
 | Parameter | Default | Configurable by |
 |-----------|---------|-----------------|
-| `multiplier` | 3 | Cluster admin (cluster-wide); tenant admin (per-namespace, within admin envelope) |
+| `multiplier` | 3 | Cluster admin (cluster-wide); tenant admin (per-namespace, within admin envelope): a number of shards and not a multiplier, §1a |
 | `shard_cap` | 64 | Cluster admin only |
 | `shard_floor` | 3 | Cluster admin only |
 | Per-tenant min/max envelope | none | Cluster admin sets per-tenant bounds; tenant admin overrides within them |
@@ -80,6 +80,47 @@ Phase 2: Commit shard map
 The `Creating` state prevents partial-key-range coverage. No writes
 are routed to the namespace until all shards are healthy and the map
 is committed.
+
+### 1a. A bucket that a tenant's admin makes (I-L10; architect default, 2026-12-31, rev 3)
+
+*ist before this:* the bounds for a tenant exist in a store in memory that no server uses. A cluster admin's route for new namespaces takes any number of shards. A bucket that a client makes over S3 has one, and a tenant's admin has no say in it.
+
+(Rev 1 had one number for all buckets that a tenant's clients make next. Its review found that renames would have failed in each of them from the first day (`I-L8`), that all shards of a bucket would have had the same three voters, that caps which only the making node checks can be passed, and that a number that is set, used and set back catches other buckets too. A client's request is no place for this choice.)
+
+**Three ways to a namespace.**
+
+| Who | How | Shards |
+|---|---|---|
+| a client | S3 `CreateBucket`, first touch | 1, as before. It gets more by itself when it has objects enough (§3b) |
+| the tenant's admin | `kiseki-admin bucket make <name> shards=N [keep]`, with the certificate of a tenant's admin | the verified `resolve_tenant_requested_shards` of N and the tenant's bounds: more than `max` is refused, fewer than `min` becomes `min` |
+| a cluster admin | the route of §1 | N, *at most 64*, or the formula of §1. The bounds are not for them |
+
+**The bounds of a tenant**, `min` and `max`, are a setting of the control plane, by a cluster admin: `kiseki-admin shards bounds <tenant> show | min=N max=N | off`, with 1 ≤ `min` ≤ `max` ≤ 64 (§1's cap). The tenant's admin can read them. Without bounds the request is refused, and says who can set them: a shard is a Raft group on every node, so many of them are given and not taken (G67).
+
+**`bucket make`** is asked of the node that leads the control plane. It first catches up with the control plane's log, and it makes one at a time: the next is looked at when the shards of the last have leaders, or after 30 seconds, because before that the disks do not show what they take. Others wait meanwhile, and `kiseki-admin` gives up after 90 seconds; what waited until then is not made. *If the control plane does not answer within 20 seconds, the next is looked at although the last may still be made:* the caps can then be passed by one bucket.
+0. *The name* must be one that S3 `CreateBucket` takes, and its id is worked out as there. Another could not be reached over S3, and buckets cannot be deleted.
+1. *The caps of §3b:* it is refused if the tenant would have more than 128 shards afterwards, or the cluster more than 192. They are counted as there, with those that a merge has left open and those of reserved splits. *The last quarter of the 256 is kept for splits:* two tenants could otherwise take all of it, and nobody would get shards for the nodes any more. The refusal tells a tenant's admin that the cluster is nearly full. *How full* can be found out by trying smaller numbers, which is accepted.
+   *Everybody's shards count,* also those of buckets with one: with 192 of them in the cluster, or 128 in the tenant, `bucket make` is always refused. The making node's log has both numbers, for a cluster admin.
+   *Caps, bounds, maintenance and the chosen nodes are looked at again* after steps 2 and 3, just before the command is proposed: a node that is drained and evicted meanwhile would never begin the shards that it is to lead, and nobody else would. This node proposes the command itself: it never goes through another node, which would not have looked. A bucket that a client makes meanwhile can add its one shard; the last quarter has room for that. A cluster admin's route is held to no cap, and can go beyond it at any time.
+2. *Every node that is not evicted is asked whether it has room* for as many shards, by the question that a split asks (`RoomForAShard`, with the number in a new field). *Each node opens all of them when it applies the command, and one that cannot open a shard stops.* A node that is too full is named, and nothing is made. The same holds for one that does not answer, unless it is no voter of the control plane and was already silent an hour ago, when this node last asked. Such a node is left out of the placement and opens the shards when it is back (as in §3b: in a large cluster some node is always away).
+   *Measured (2026-12-31, release build, one NVMe disk):* 64 empty shards take 14 MiB of disk, 27 MB of memory, 680 threads and 270 open files. Opened one after another they take 28 s, and the control plane applies nothing meanwhile. With 16 at a time it is 8.5 s, and 4.5 s with all at once. 32 at a time are opened. So the highest `max` stays 64. The node must have room for 4 MiB for each shard after the first below the soft limit of its system disk.
+3. *The request is on record* (`I-A7`), in the tenant's trail, with the number of shards that it gets.
+4. The namespace is made with the same command as a client's, in one entry of the control plane's log with its name and its list. *Its list* is the one that the tenant's settings give to a namespace that an operator makes (ADR-059 D8): the tenant's admin sets rights with `rights set`, and does not become an owner of data.
+5. *The leaders are taken in turn* from the nodes that take shards and have answered, and the voters with them, as in the cluster admin's route. The turn begins at another node for each bucket, by its id. *Each shard gets three voters,* or as many as there are nodes that are not evicted. If fewer take shards now, because others drain or are away, nothing is made: the shards would stay with one or two voters, and stop with the first node that does.
+6. *With `keep`,* its shards are kept (`shards keep <bucket> on`, ADR-034 §4a), by a second request that the command line sends. It is a choice, because buckets cannot be deleted and the cluster's setting does not reach a kept one: three empty buckets of 64 shards would close step 1 to everybody until their owner lets go, or a cluster admin merges them pair by pair. *Without it* the cluster merges the shards again if they stay quiet. The answer says after how many hours that can begin, and if `keep` was asked for and failed.
+7. It answers when each shard has a leader, with their number. After 30 seconds without one it says which shards take no writes yet.
+
+**A limit.** Only the node that is to lead a shard first begins its group. If it dies between 2 and 5, its shards take no writes until it is back; if it never comes back, that part of the bucket's keys never does, and the name is lost. It is a bucket that was made seconds ago and has nothing in it. The same can happen to a client's bucket today, with one node instead of several. That another voter begins such a group is an item of its own.
+
+A name that is taken is refused, whoever has it, as over S3. If it is the tenant's own bucket, the refusal says how many shards it has and whether they are kept: whoever repeats a request whose answer was lost learns what became of it.
+
+**The command reads the bounds first.** If `min` would make more shards of N, it stops and says the number to ask for. When the bucket is made it says, as the documents do before, that in a bucket with several shards a rename between two of them fails (`EXDEV`, `I-L8`), so it is not one to mount as a file system. `mv` copies then, and programs that write a file aside and rename it fail.
+
+**Versions.** The bounds are a new command of the control plane and a new field of its snapshot, which is left out while no tenant has any. All nodes are upgraded before the first bounds are set. The limit of 64 in the cluster admin's route is not checked when a command is applied: an older log can have more.
+
+**Without a control plane** (one node) there are no bounds, and the request is refused.
+
+**Not built:** the multiplier of §1 as a setting, of the cluster or of a tenant.
 
 ### 2. Leader placement policy (I-L12)
 

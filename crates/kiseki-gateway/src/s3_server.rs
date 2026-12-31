@@ -1613,7 +1613,8 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
 /// AWS's rules for a new bucket's name, and no UUID: the control plane takes that for a
 /// namespace's id, so the admin could not say which rights the bucket has. One that exists
 /// under another name is served.
-fn is_bucket_name(name: &str) -> bool {
+#[must_use]
+pub fn is_bucket_name(name: &str) -> bool {
     let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
     let bytes = name.as_bytes();
     (3..=63).contains(&bytes.len())
@@ -1731,7 +1732,8 @@ fn xml_response(xml: String) -> axum::response::Response {
 }
 
 /// Map S3 bucket name to a deterministic `NamespaceId`.
-fn namespace_from_bucket(bucket: &str) -> NamespaceId {
+#[must_use]
+pub fn namespace_from_bucket(bucket: &str) -> NamespaceId {
     NamespaceId(uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_DNS,
         bucket.as_bytes(),

@@ -290,6 +290,28 @@ kiseki-storage --endpoint http://node1:9100 shards list [--tenant <id>]
 kiseki-storage --endpoint http://node1:9100 shards get <shard-id>
 ```
 
+### A bucket that begins with several shards
+
+A bucket that a client makes over S3 has one shard, and all its writes go through that shard's leader. It gets more by itself when it is large or busy. If a load is known beforehand, the tenant's admin can make the bucket with
+several shards. First a cluster admin allows it to the tenant, and then the tenant's admin asks:
+
+```bash
+kiseki-admin shards bounds <tenant-id> min=1 max=12      # as a cluster admin
+kiseki-admin bucket make trials shards=6 keep            # as the tenant's admin
+kiseki-admin rights set trials rights.txt                # nobody can use it before that
+```
+
+- In a bucket with several shards a rename between two of them fails (`EXDEV`). Do not mount it as a file system.
+- Without `keep` the cluster merges the shards again if they stay quiet.
+- Buckets cannot be deleted, and each shard is a Raft group on every node. It is refused if the tenant would have more than 128 shards, or the cluster more than 192. All shards count, also those of buckets with one. If it is the cluster
+  that has too many, the log of the node that leads the control plane has the numbers.
+- Every node has to answer and to have room, or nothing is made. The answer names the nodes that are in the way. A node that is no voter of the control plane does not count if it was already silent an hour before.
+- Three nodes have to take shards, or all if there are fewer. With three nodes of which one drains, nothing is made.
+- One bucket is made at a time. If a shard of one gets no leader, the next waits for 30 seconds.
+- If a node dies in the seconds after it was chosen to lead a shard, that shard takes no writes until the node is back. The command says which shards have no leader after 30 seconds.
+
+A cluster admin can make a bucket for a tenant with `kiseki-admin topology namespace-create --shards`, with 64 shards at most.
+
 ### Shard split
 
 A cluster splits large and busy shards by itself (below). You can also split one by hand:
@@ -607,7 +629,7 @@ node cannot follow the control plane beyond it, and cannot read what is stored c
 And for quotas (`kiseki-admin quota set`): upgrade all nodes and all mounts before the first one is set, and do not go back afterwards. An older
 mount takes a limit on operations for a server that is away: after 30 s it gives up, and what it has not sent is lost.
 
-And for `kiseki-admin shards by-itself`, `shards limits`, `shards merges` and `shards keep`: upgrade all nodes before the first use. Until all are upgraded no shard is split or merged by itself.
+And for `kiseki-admin shards by-itself`, `shards limits`, `shards merges`, `shards keep` and `shards bounds`: upgrade all nodes before the first use. Until all are upgraded no shard is split or merged by itself.
 
 1. Do not drain the node: a drain is for good. Clients are not steered
    away first, so expect their requests to that node to fail over while

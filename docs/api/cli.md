@@ -121,6 +121,10 @@ kiseki-admin shards by-itself show|on|off
 kiseki-admin shards limits [objects=<number>] [bytes=<size>] [writes=<size>] [floor-from=<number>]
 kiseki-admin shards merges [below=<percent>] [after=<hours>]
 kiseki-admin shards keep <bucket> show|on|<percent>|off
+kiseki-admin shards bounds show
+kiseki-admin shards bounds <tenant-id> show|off
+kiseki-admin shards bounds <tenant-id> min=<number> max=<number>
+kiseki-admin bucket make <name> shards=<number> [keep]
 ```
 
 A cluster splits its shards by itself ([when, and what holds it back](../admin/cluster-management.md#splits-that-begin-by-themselves)), and
@@ -140,12 +144,17 @@ merges them ([when](../admin/cluster-management.md#merges-that-begin-by-themselv
 - `keep` is for the tenant's admin, for a bucket of the tenant. `on`: its shards are never merged by themselves, for example because it was made with many for a load that is still to come.
   A number (1 to 50): only below so many per cent; the lower of this and the cluster's counts. `off`: as the cluster does.
 
+- `bucket make` is for the tenant's admin: a new bucket that begins with so many shards ([when that helps](../admin/cluster-management.md#a-bucket-that-begins-with-several-shards)). With `keep` its shards are
+  never merged by themselves (`shards keep <name> on`).
+- `bounds` says how many shards the admin of a tenant may ask for, from 1 to 64. Only a cluster admin sets it, and without it `bucket make` makes nothing. If `shards` is below `min`, the command makes nothing and says which
+  number to ask for. `bounds show` is for the tenant's admin.
+
 They take `--control`, `--ca`, `--cert` and `--key`, as `access-key` does. All nodes have to be upgraded before the first of them that changes something.
 
 ### topology (compliance tags and read staleness)
 
 ```
-kiseki-admin topology namespace-create <namespace> --tenant <uuid> [--shards 3] [--compliance hipaa]...
+kiseki-admin topology namespace-create <namespace> --tenant <uuid> [--shards <1 to 64>] [--compliance hipaa]...
 kiseki-admin topology namespace-set-read-staleness <namespace> <ms>|default
 ```
 

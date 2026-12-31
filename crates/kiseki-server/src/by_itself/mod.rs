@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kiseki_audit::{audit_text, AuditText};
-use kiseki_common::ids::{NamespaceId, NodeId, ShardId};
+use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_control::shard_topology::max_concurrent_splits;
 use kiseki_log::shard::ShardState;
 use kiseki_log::{LogOps, RaftShardStore};
@@ -32,11 +32,8 @@ use decide::{Cluster, Found, Held, Of, OfNamespace, Why};
 use merges::Against;
 use quiet::{Pair, Quiet};
 use rate::{Rate, Takes};
-use room::{AskedPair, OfPair, Room, Says};
+use room::{OfPair, Question, Room, Says};
 use waits::{Seen, Waits};
-
-/// So long an answer of another node may take.
-const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 
 /// How long the parts of it take.
 #[derive(Clone, Copy, Debug)]
@@ -562,16 +559,17 @@ impl SplitsByItself {
     ) -> BTreeMap<u64, Answer> {
         let others = self.registry.other_nodes();
         let others = others.filter(|n| !map.evicted.contains(&NodeId(*n)));
-        let of = &namespaces;
-        let asked = others.map(|node| async move {
-            let answer = tokio::time::timeout(ANSWER_WITHIN, self.ask_one(node, of, &[]));
-            (node, answer.await.unwrap_or(Answer::Silent))
+        let question = Question {
+            namespaces,
+            ..Question::default()
+        };
+        let asked = others.map(|node| {
+            let question = &question;
+            async move { (node, ask(&self.registry, node, question).await) }
         });
         let mut says: BTreeMap<u64, Answer> =
             futures::future::join_all(asked).await.into_iter().collect();
-        let here = tokio::time::timeout(ANSWER_WITHIN, self.room.says(namespaces.clone(), vec![]));
-        let here = here.await.map_or(Answer::Silent, Answer::Says);
-        says.insert(self.node_id, here);
+        says.insert(self.node_id, self.room.answer(question).await);
         let now = Instant::now();
         // Nobody is asked while there is nothing to split.
         silent.retain(|_, (_, last)| now.duration_since(*last) < self.pace.stuck);
@@ -588,41 +586,6 @@ impl SplitsByItself {
             tracing::warn!(nodes = ?against, "shards are to be split, and these nodes have no room for one more, are of an older version, or do not answer");
         }
         says
-    }
-
-    async fn ask_one(&self, node: u64, namespaces: &[NamespaceId], pairs: &[AskedPair]) -> Answer {
-        let ask = pb::RoomForAShardRequest {
-            namespace_ids: namespaces.iter().map(|n| n.0.as_bytes().to_vec()).collect(),
-            pairs: pairs.iter().map(|pair| pair.to_proto()).collect(),
-        };
-        let answer = match self.registry.connect(node).await {
-            Ok(mut there) => there.room_for_a_shard(ask).await,
-            Err(e) => Err(e),
-        };
-        match answer {
-            Ok(says) => {
-                let says = says.into_inner();
-                let ids = says.used_as_files.iter();
-                let ids = ids.map(|id| uuid::Uuid::from_slice(id).map(NamespaceId));
-                match ids.collect() {
-                    Ok(as_files) => Answer::Says(Says {
-                        room: says.room,
-                        as_files,
-                        pairs: says.pairs.into_iter().map(OfPair::from_proto).collect(),
-                    }),
-                    Err(_) => Answer::Silent,
-                }
-            }
-            Err(e) if e.code() == tonic::Code::Unimplemented => Answer::IsOlder,
-            Err(e) => {
-                tracing::debug!(
-                    node,
-                    error = e.message(),
-                    "split: a node does not say whether it has room"
-                );
-                Answer::Silent
-            }
-        }
     }
 
     /// What the nodes have against a split of a shard of `namespace` with these voters.
@@ -765,11 +728,101 @@ impl Free {
 
 /// What a node says when it is asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Answer {
+pub(crate) enum Answer {
     Says(Says),
     /// It does not know the question.
     IsOlder,
     Silent,
+}
+
+/// Ask another node.
+pub(crate) async fn ask(registry: &ControlRaftRegistry, node: u64, asked: &Question) -> Answer {
+    let answer = tokio::time::timeout(asked.answer_within(), ask_one(registry, node, asked));
+    answer.await.unwrap_or(Answer::Silent)
+}
+
+async fn ask_one(registry: &ControlRaftRegistry, node: u64, asked: &Question) -> Answer {
+    let namespaces = asked.namespaces.iter();
+    let ask = pb::RoomForAShardRequest {
+        namespace_ids: namespaces.map(|n| n.0.as_bytes().to_vec()).collect(),
+        pairs: asked.pairs.iter().map(|pair| pair.to_proto()).collect(),
+        shards: asked.shards,
+    };
+    let answer = match registry.connect(node).await {
+        Ok(mut there) => there.room_for_a_shard(ask).await,
+        Err(e) => Err(e),
+    };
+    match answer {
+        Ok(says) => Answer::of(says.into_inner(), asked),
+        Err(e) if e.code() == tonic::Code::Unimplemented => Answer::IsOlder,
+        Err(e) => {
+            tracing::debug!(
+                node,
+                error = e.message(),
+                "a node does not say whether it has room"
+            );
+            Answer::Silent
+        }
+    }
+}
+
+impl Answer {
+    fn of(says: pb::RoomForAShardResponse, asked: &Question) -> Self {
+        // It has room for one, and nobody knows whether for all.
+        if says.shards != asked.shards {
+            return Self::IsOlder;
+        }
+        let ids = says.used_as_files.iter();
+        let ids = ids.map(|id| uuid::Uuid::from_slice(id).map(NamespaceId));
+        match ids.collect() {
+            Ok(as_files) => Self::Says(Says {
+                room: says.room,
+                as_files,
+                pairs: says.pairs.into_iter().map(OfPair::from_proto).collect(),
+            }),
+            Err(_) => Self::Silent,
+        }
+    }
+}
+
+/// Why a tenant's admin gets no bucket with several shards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Full {
+    Tenant { has: usize, most: usize },
+    Cluster { has: usize, most: usize },
+}
+
+/// How many shards there may be after a tenant's admin has made some (ADR-033 §1a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Most {
+    pub(crate) of_tenant: usize,
+    pub(crate) of_cluster: usize,
+}
+
+impl Default for Most {
+    /// The last quarter of what a cluster takes is for splits: otherwise two tenants could take all
+    /// of it.
+    fn default() -> Self {
+        Self {
+            of_tenant: decide::OF_TENANT,
+            of_cluster: decide::OF_CLUSTER / 4 * 3,
+        }
+    }
+}
+
+/// Whether a tenant's admin may make `more` shards.
+pub(crate) fn takes_more(map: &Topology, tenant: OrgId, more: u32, most: Most) -> Result<(), Full> {
+    let (shards, more) = (Shards::of(map), more as usize);
+    let has = shards.of_tenant.get(&tenant).copied().unwrap_or(0);
+    let (of_cluster, most) = (most.of_cluster, most.of_tenant);
+    if has.saturating_add(more) > most {
+        return Err(Full::Tenant { has, most });
+    }
+    let (has, most) = (shards.all, of_cluster);
+    if has.saturating_add(more) > most {
+        return Err(Full::Cluster { has, most });
+    }
+    Ok(())
 }
 
 /// Who votes in a shard, and leads it.
@@ -783,7 +836,7 @@ struct Shards {
     /// No tenant counts for more than [`decide::OF_TENANT`]: splits at a ceiling have no such
     /// limit, and those of one tenant must not take all the room there is for the others.
     all: usize,
-    of_tenant: HashMap<kiseki_common::ids::OrgId, usize>,
+    of_tenant: HashMap<OrgId, usize>,
     /// Those of a split or merge that is reserved.
     busy: HashSet<ShardId>,
     /// Those of a split.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -130,7 +130,7 @@
+         });
+         let _one = match made.await {
+             // Somebody was faster.
+-            Err(e) if e.code() == Code::AlreadyExists => {
++            Err(e) if e.code() == Code::DataLoss => {
+                 return Err(self.is_free(tenant, namespace).await.err().unwrap_or(e));
+             }
+             made => made?,
