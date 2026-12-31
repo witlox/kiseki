@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index 0e57123a..0964b27c 100644
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -3187,7 +3187,7 @@ pub async fn run_main(
+             )),
+             Arc::clone(&tenant_key_cache),
+         );
+-        Some(Arc::new(edge.with_rates(rates.clone())))
++        Some(Arc::new(edge.with_rates(rates.clone().filter(|_| false))))
+     };
+ 
+     // ADR-033 §1, I-A7: a bucket's first touch creates its namespace, recorded

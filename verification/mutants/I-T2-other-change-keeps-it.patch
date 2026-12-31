@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -683,7 +683,7 @@
+                 (None, None) => true,
+                 _ => false,
+             };
+-            if same_new && *own == whose && is_at(old, sent.dirs[0], from) {
++            if *own == whose {
+                 sent.since.comes_again();
+             }
+         }

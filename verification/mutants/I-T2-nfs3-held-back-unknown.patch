@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -95,7 +95,7 @@
+     let counts = Counts::Yes;
+     let answer = recorded(edge, asks, (operation, counts), act, |a| told(a)).await;
+     if answer.is_none() {
+-        held_back(header.procedure, &mut reader, ctx);
++        held_back(proc::NULL, &mut reader, ctx);
+     }
+     answer.unwrap_or_else(|| later(header))
+ }

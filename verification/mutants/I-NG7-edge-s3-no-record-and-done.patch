@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/s3_recording.rs
 +++ b/crates/kiseki-gateway/src/s3_recording.rs
-@@ -105,7 +105,7 @@
-     };
+@@ -119,7 +119,7 @@
      let ended = |answer: &Response| outcome(operation, answer.status());
      let done = edge.run(asked, next.run(req), ended).await;
--    done.unwrap_or_else(|_| no_record())
-+    done.unwrap_or_else(|_| axum::response::IntoResponse::into_response(StatusCode::OK))
+     done.unwrap_or_else(|why| match why {
+-        Stopped::NoRecord => no_record(),
++        Stopped::NoRecord => axum::response::IntoResponse::into_response(StatusCode::OK),
+         Stopped::TooMany => too_many(),
+     })
  }
- 
- /// Record a request with a signature that does not hold, or is another tenant's, for

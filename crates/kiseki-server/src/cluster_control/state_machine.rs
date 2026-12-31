@@ -34,6 +34,7 @@ use kiseki_control::shard_topology::{
 };
 use kiseki_control::tenant_policy_kernel::compression_allowed;
 use kiseki_gateway::mem_gateway::{CapacityTerms, NamespaceCapacity};
+use kiseki_gateway::rates::Ops;
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::storage::{EntryResponder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
@@ -1484,6 +1485,13 @@ impl ControlStateMachine {
         let of = |whose| inner.quotas.of(whose);
         let (ceiling, own) = (of(Whose::Ceiling(tenant)), of(Whose::Tenant(tenant)));
         (ceiling, own, inner.capacity_terms(tenant))
+    }
+
+    /// How many operations a second `tenant` may ask for. `None`: as many as it likes.
+    pub(crate) async fn rates_of(&self, tenant: OrgId) -> Option<Ops> {
+        let holds = self.inner.read().await.quotas.holds(tenant);
+        let (data, metadata) = (holds.data_ops, holds.metadata_ops);
+        (data != 0 || metadata != 0).then_some(Ops { data, metadata })
     }
 
     /// Whether anybody has set a quota.

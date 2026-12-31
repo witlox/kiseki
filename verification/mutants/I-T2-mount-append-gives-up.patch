@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1030,7 +1030,7 @@
+             // so when the file was opened, or last looked at.
+             let stored = match unsent.stored {
+                 Some(stored) => stored,
+-                None => self.wait(self.attr_to_store(node))?.size,
++                None => self.wait(self.stored_attr(node))?.size,
+             };
+             unsent.stored = Some(stored);
+             stored.max(unsent.end())

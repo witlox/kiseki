@@ -37,6 +37,7 @@ use kiseki_gateway::ops::{
     ReadResponse, TenantKeyState, WriteRequest, WriteResponse,
 };
 
+use kiseki_proto::native_contract::posix_errno::PosixErrno;
 use kiseki_proto::native_contract::wire_tcp_framed::WireStatus;
 use kiseki_proto::v1::native::{GetNfsPassRequest, GetNfsPassResponse};
 
@@ -360,7 +361,16 @@ impl NativeRemoteGateway {
 }
 
 fn map_native_err(verb: &'static str, e: &TcpFramedClientError) -> GatewayError {
-    GatewayError::ProtocolError(format!("native {verb}: {e}"))
+    let text = format!("native {verb}: {e}");
+    match e {
+        // I-T2: nothing was done, and it can be asked again.
+        TcpFramedClientError::ServerError { reason, .. }
+            if reason == PosixErrno::TooMany.as_str() =>
+        {
+            GatewayError::ServiceUnavailable(text)
+        }
+        _ => GatewayError::ProtocolError(text),
+    }
 }
 
 /// A change that its caller stopped waiting for must not reach the server any
@@ -675,6 +685,19 @@ mod pool_tests {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt as _;
+
+    /// `I-T2`: a program can tell that it may ask again.
+    #[test]
+    fn too_many_in_a_second_is_no_error_of_the_protocol() {
+        for (why, again) in [("ETOOMANY", true), ("EIO", false)] {
+            let e = TcpFramedClientError::ServerError {
+                status: WireStatus::Unavailable,
+                reason: why.to_owned(),
+            };
+            let e = map_native_err("put_object", &e);
+            assert_eq!(matches!(e, GatewayError::ServiceUnavailable(_)), again);
+        }
+    }
 
     /// The program was told that its write failed. The bytes must not come
     /// later, over what it has written since: what the kernel still has to

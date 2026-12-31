@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -260,7 +260,7 @@
+         };
+         rate.at(now, share);
+         rate.asked = rate.asked.saturating_add(1);
+-        if counts == Counts::Yes && kind.out_of(limits) != 0 && !rate.admits(share) {
++        if counts == Counts::Yes && kind.out_of(limits) != 0 && !rate.admits(share) && kind.name().is_empty() {
+             crate::mem_gateway::quota_refused(kind.name());
+             return false;
+         }

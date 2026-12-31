@@ -111,10 +111,11 @@ const NAME_KEY_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
 /// I-L7: every request checks the tenant's key before it uses the names and
 /// the data that this server holds in memory. With no requests, this check removes them
 /// after a crypto-shred. It also stores what was written long ago.
-async fn end_names_with_their_keys<G: GatewayOps>(ctx: std::sync::Weak<NfsShared<G>>) {
+pub(crate) async fn end_names_with_their_keys<G: GatewayOps>(ctx: std::sync::Weak<NfsShared<G>>) {
     loop {
         tokio::time::sleep(NAME_KEY_CHECK).await;
         let Some(ctx) = ctx.upgrade() else { return };
+        ctx.end_what_is_not_known();
         if ctx.holds_clear_text() {
             // A missing key is not a shred: what is held stays.
             let _ = ctx.names_readable().await;

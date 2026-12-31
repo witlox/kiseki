@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1311,10 +1311,7 @@
+@@ -2258,10 +2258,7 @@
              }
              // Each name in it has its own entry in the log, so they cannot
              // move at once yet. `mv` copies on this answer.
@@ -8,7 +8,7 @@
 -                GatewayError::DirectoryNotEmpty => GatewayError::CrossShardRename,
 -                e => e,
 -            })?;
-+            // MUTANT: what is in it stays behind.
++            /* MUTANT: what is in it stays behind. */
          }
-         self.change_name(names, by, source, again).await
-     }
+         let dirs = [from.dir, to.dir];
+         self.change_name(names, by, source, again, dirs).await

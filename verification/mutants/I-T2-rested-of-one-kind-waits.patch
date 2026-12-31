@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -137,7 +137,7 @@
+             (false, true) => one,
+             (false, false) => kept % one,
+         };
+-        if now.saturating_duration_since(self.began) >= FORGOTTEN_AFTER {
++        if now.saturating_duration_since(self.began) >= FORGOTTEN_AFTER * 9 {
+             self.kept = Self::new(now, share).kept;
+         }
+         self.before = if passed == 1 { self.asked } else { 0 };

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -626,7 +626,7 @@
+     /// # Errors
+     /// [`GatewayError::MayBeStored`]
+     fn is_stored(&self, file: CompositionId) -> Result<(), GatewayError> {
+-        if self.may_be_stored().contains_key(&file) {
++        if self.may_be_stored().get(&file).is_some_and(|s| s.elapsed() < NOT_KNOWN_FOR) {
+             return Err(GatewayError::MayBeStored);
+         }
+         Ok(())

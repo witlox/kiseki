@@ -757,6 +757,21 @@ async fn a_request_that_must_be_recorded_first_and_cannot_be_is_not_carried_out(
     assert!(there.nfs.lookup_by_name("k").await.unwrap().is_some());
 }
 
+/// `I-T2`: a READ at the data server counts as one at the metadata server does.
+async fn there_are_too_many(
+    door: &nfs_door::There,
+    alice: &mut nfs_door::Stream,
+    records: &Records,
+) {
+    // It counted what was read so far, and began a second then.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    records.few(1, 0);
+    assert_eq!(nfs_door::read(door, alice).await, OK);
+    assert_eq!(nfs_door::read(door, alice).await, JUKEBOX);
+    let told: Vec<_> = records.take().iter().map(|r| r.outcome).collect();
+    assert_eq!(told, [Done, Outcome::OverQuota]);
+}
+
 /// The certificate or the pass, and the identity in the pass, sealed. The data server says
 /// the same.
 #[tokio::test(flavor = "multi_thread")]
@@ -802,7 +817,8 @@ async fn a_record_says_what_the_client_showed() {
     let answer = nfs_door::asks(&mut alice, &forged).await;
     assert_ne!(answer[20..24], [0; 4]);
 
-    let records = records.take();
+    let shared = records;
+    let records = shared.take();
     let told: Vec<_> = records
         .iter()
         .map(|r| {
@@ -840,6 +856,72 @@ async fn a_record_says_what_the_client_showed() {
         ]
     );
     assert_eq!(records[3].object, Some(door.file));
+    there_are_too_many(&door, &mut alice, &shared).await;
     let sealed = records[1].who.identity.as_deref().unwrap();
     assert!(!sealed.contains("alice"));
+}
+
+/// `I-T2`: what is too much for this second is not carried out, and the client is told to ask
+/// later. In a COMPOUND each operation counts, but for a look at what the one before it made.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_in_a_second_are_told_to_ask_later() {
+    let there = there();
+    let root = there.nfs.handles.root_handle();
+    there.of_carol("secret-1").await;
+    let (file, _) = there.named("secret-1").await;
+    let getattr3 = arguments(|w| w.write_opaque(&root));
+    there.records.few(1, 1);
+    assert_eq!(there.v3(1, &getattr3).await, OK);
+    assert_eq!(there.v3(1, &getattr3).await, JUKEBOX);
+    let told: Vec<_> = there.records.take().iter().map(says).collect();
+    let refused = |of| (of, Outcome::OverQuota, 1);
+    assert_eq!(told, [(Op::Look, Done, 0), refused(Op::Look)]);
+
+    // PUTFH, a GETATTR of the size, and three READs.
+    let many = arguments(|w| {
+        w.write_u32(22);
+        w.write_opaque(&file);
+        write_words(w, &[9, 1, 1 << 4]);
+        for _ in 0..3 {
+            write_words(w, &[25, 0, 0, 0, 0, 0, 0, 7]);
+        }
+    });
+    // It was asked a moment ago, and maybe in this second.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(there.v4(5, &many).await, JUKEBOX);
+    let told: Vec<_> = there.records.take().iter().map(says).collect();
+    let read = (Op::Read, Done, 7);
+    assert_eq!(told, [(Op::Look, Done, 0), read, refused(Op::Read)]);
+    // A client can read again, so a GETATTR behind a READ is a request like others.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let look = [9, 1, 1 << 4];
+    let read_and_look = arguments(|w| {
+        w.write_u32(22);
+        w.write_opaque(&file);
+        write_words(w, &[25, 0, 0, 0, 0, 0, 0, 7]);
+        write_words(w, &look);
+        write_words(w, &look);
+    });
+    assert_eq!(there.v4(4, &read_and_look).await, JUKEBOX);
+    // Behind a removal it is not, and the next removal is.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    there.of_carol("secret-2").await;
+    there.records.take();
+    let remove = |name: &str| {
+        arguments(|w| {
+            w.write_u32(22);
+            w.write_opaque(&root);
+            w.write_u32(28);
+            w.write_string(name);
+            write_words(w, &look);
+        })
+    };
+    let (first, second) = (remove("secret-1"), remove("secret-2"));
+    assert_eq!(there.v4(3, &first).await, OK);
+    assert_eq!(there.v4(3, &second).await, JUKEBOX);
+    let told: Vec<_> = there.records.take().iter().map(says).collect();
+    let done = [(Op::Delete, Done, 0), (Op::Look, Done, 0)];
+    assert_eq!(told, [done[0], done[1], refused(Op::Delete)]);
+    there.records.few(0, 0);
+    assert_eq!(there.v4(3, &second).await, OK);
 }

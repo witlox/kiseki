@@ -23,7 +23,7 @@ pub use crate::nfs4_state::{SessionManager, StateId};
 use crate::nfs4_state::{LEASE, MAX_KEPT, SLOTS};
 use crate::nfs_lock::Range;
 use crate::nfs_ops::{AclRefused, CreateHow, FileHandle, HandleKind, NfsContext, Place};
-use crate::nfs_recording::{operation4, recorded};
+use crate::nfs_recording::{operation4, recorded, Compound};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::{GatewayOps, NewRights};
 use crate::recording::moved;
@@ -581,6 +581,7 @@ async fn dispatch_compound<G: GatewayOps>(
     // well, on the confirmation taken here; if that runs out first, DELAY
     // can still follow a mutation.
     let mut floor_checked = false;
+    let mut together = Compound::default();
     let mut in_turn = None;
     let by = &ctx.by();
     for _ in 0..num_ops {
@@ -622,7 +623,11 @@ async fn dispatch_compound<G: GatewayOps>(
             process_op(op_code, reader, ctx, (sessions, by), &mut state).await
         });
         let asks = (ctx.who(), ctx.way());
-        let done = recorded(edge, asks, operation, act, |(status, _)| *status).await;
+        let counts = together.counts(operation);
+        let done = recorded(edge, asks, (operation, counts), act, |(status, _)| *status).await;
+        if done.is_none() {
+            held_back(op_code, reader, ctx, &state);
+        }
         let (status, result) =
             done.unwrap_or_else(|| refused_early(op_code, nfs4_status::NFS4ERR_DELAY));
         op_results.push(result);
@@ -649,6 +654,32 @@ async fn dispatch_compound<G: GatewayOps>(
     );
 
     buf
+}
+
+/// An operation that is not carried out for the tenant's quota can be the repetition of one that
+/// was.
+fn held_back<G: GatewayOps>(
+    op_code: u32,
+    arguments: &mut XdrReader<'_>,
+    ctx: &NfsContext<G>,
+    state: &CompoundState,
+) {
+    if !matches!(op_code, op::REMOVE | op::RENAME) {
+        return;
+    }
+    let (Some(here), Ok(name)) = (state.current_fh, arguments.read_string()) else {
+        return;
+    };
+    match (op_code, state.saved_fh) {
+        (op::REMOVE, _) => ctx.name_held_back((&here, &name), None),
+        (op::RENAME, Some(from)) => {
+            let Ok(to) = arguments.read_string() else {
+                return;
+            };
+            ctx.name_held_back((&from, &name), Some((&here, &to)));
+        }
+        _ => {}
+    }
 }
 
 /// The answer to a COMPOUND, kept in the slot of its session for a client that does not get

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -365,7 +365,7 @@
+     match e {
+         // I-T2: nothing was done, and it can be asked again.
+         TcpFramedClientError::ServerError { reason, .. }
+-            if reason == PosixErrno::TooMany.as_str() =>
++            if reason == PosixErrno::Fenced.as_str() =>
+         {
+             GatewayError::ServiceUnavailable(text)
+         }

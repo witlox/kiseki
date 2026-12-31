@@ -218,18 +218,9 @@ type StoredSince = HashMap<(Whose, CompositionId, Option<LeaseId>, [u8; 32]), In
 /// A file whose mode is still to come, or has just come.
 struct MadeBare {
     by: Whose,
-    at: Instant,
+    at: Since,
     /// The request that gave it its mode: the client sends that again if it had no answer.
     got: Option<u32>,
-}
-
-impl MadeBare {
-    /// How long the client can take to send the mode.
-    const WAITS: Duration = Duration::from_secs(60);
-
-    fn is_waiting(&self) -> bool {
-        self.at.elapsed() < Self::WAITS
-    }
 }
 
 #[derive(Default)]
@@ -364,6 +355,24 @@ impl<G: GatewayOps> NfsShared<G> {
 
     fn buffers(&self) -> std::sync::MutexGuard<'_, HashMap<CompositionId, WriteBuffer>> {
         self.write_buffers.lock().lock_or_die("nfs_ops.buffers")
+    }
+
+    fn may_be_stored(&self) -> std::sync::MutexGuard<'_, HashMap<CompositionId, Instant>> {
+        self.may_be_stored
+            .lock()
+            .lock_or_die("nfs_ops.may_be_stored")
+    }
+
+    /// A client can have been held back until now, and must not hear that all is well. One new
+    /// verifier does for all files of which that was said for long enough. For the server to call
+    /// once in a while only, as each new one has all clients send again what they hold.
+    pub(crate) fn end_what_is_not_known(&self) {
+        let mut there = self.may_be_stored();
+        let before = there.len();
+        there.retain(|_, since| since.elapsed() < NOT_KNOWN_FOR);
+        if there.len() < before {
+            self.renew_verifier();
+        }
     }
 
     /// Before the data goes that a client has to send again.
@@ -601,18 +610,11 @@ impl<G: GatewayOps> NfsContext<G> {
         Err(GatewayError::FileChanged)
     }
 
-    fn may_be_stored(&self) -> std::sync::MutexGuard<'_, HashMap<CompositionId, Instant>> {
-        self.may_be_stored
-            .lock()
-            .lock_or_die("nfs_ops.may_be_stored")
-    }
-
     /// Every COMMIT of the file says so for a while. Another verifier would have the clients send
     /// it again, over what others made of the file since. And several clients can have written
     /// some of it, which this server cannot tell apart: each has to hear it.
     fn remember_may_be_stored(&self, file: CompositionId) {
         let mut there = self.may_be_stored();
-        there.retain(|_, since| since.elapsed() < NOT_KNOWN_FOR);
         if there.len() >= MAX_UNANSWERED {
             // Better sent again than taken for stored.
             self.renew_verifier();
@@ -624,10 +626,10 @@ impl<G: GatewayOps> NfsContext<G> {
     /// # Errors
     /// [`GatewayError::MayBeStored`]
     fn is_stored(&self, file: CompositionId) -> Result<(), GatewayError> {
-        match self.may_be_stored().get(&file) {
-            Some(since) if since.elapsed() < NOT_KNOWN_FOR => Err(GatewayError::MayBeStored),
-            _ => Ok(()),
+        if self.may_be_stored().contains_key(&file) {
+            return Err(GatewayError::MayBeStored);
         }
+        Ok(())
     }
 
     /// The same, for a client that calls whoever asks by this number.
@@ -657,6 +659,59 @@ impl<G: GatewayOps> NfsContext<G> {
 
     pub(crate) const fn edges(&self) -> Option<&NfsEdges> {
         self.edges.as_ref()
+    }
+
+    /// A change of a name was not carried out, as the tenant asks for more than its quota
+    /// (`I-T2`). If it was sent before and may have been made, the client comes with it again.
+    /// Goes by what the client named, as to look anything up here would make it wait.
+    pub(crate) fn name_held_back(&self, from: (&[u8], &str), to: Option<(&[u8], &str)>) {
+        let named =
+            |(dir, name)| Some((self.below_the_root(FileHandle::try_from(dir).ok()?), name));
+        let (Some(from), to) = (named(from), to.map(named)) else {
+            return;
+        };
+        let is_at =
+            |path: &str, dir: Option<FileHandle>, (in_dir, name): (Option<FileHandle>, &str)| {
+                // Without a directory it is in the root, or was named by its path.
+                let last = path.rsplit_once('/').filter(|_| dir.is_some());
+                in_dir == dir && last.map_or(path, |(_, last)| last) == name
+            };
+        let whose = self.whose();
+        for ((own, (old, new)), sent) in self.unanswered().iter_mut() {
+            let same_new = match (new, to) {
+                (Some(new), Some(Some(to))) => is_at(new, sent.dirs[1], to),
+                (None, None) => true,
+                _ => false,
+            };
+            if same_new && *own == whose && is_at(old, sent.dirs[0], from) {
+                sent.since.comes_again();
+            }
+        }
+    }
+
+    /// `None` for the root, which has more than one handle.
+    fn below_the_root(&self, dir: FileHandle) -> Option<FileHandle> {
+        let kind = self.handles.kind(&dir);
+        (!matches!(kind, Some(HandleKind::PseudoRoot | HandleKind::Root))).then_some(dir)
+    }
+
+    /// The same for the mode of a file that was made without one.
+    pub(crate) fn mode_held_back(&self, fh: &[u8]) {
+        let file = <[u8; 32]>::try_from(fh).ok();
+        let Some(HandleKind::File(file)) = file.and_then(|fh| self.handles.kind(&fh)) else {
+            return;
+        };
+        let files = &mut self.made_bare().files;
+        // Once it has a mode, the client's next request has another number and is one like others.
+        let few = files.len() <= MAX_UNANSWERED;
+        if let Some(made) = files
+            .get_mut(&file)
+            .filter(|made| few && made.got.is_none())
+        {
+            if made.by == self.whose() {
+                made.at.comes_again();
+            }
+        }
     }
 
     /// Who asks, for what the server remembers of them.
@@ -2015,7 +2070,8 @@ impl<G: GatewayOps> NfsContext<G> {
         } else if directory == Some(true) {
             return Err(GatewayError::NotADirectory);
         }
-        self.change_name(names, by, there, again).await
+        let dirs = [at.dir, None];
+        self.change_name(names, by, there, again, dirs).await
     }
 
     /// Whether a client repeats a change of names that had no answer, for a
@@ -2043,7 +2099,7 @@ impl<G: GatewayOps> NfsContext<G> {
         let own = (self.who.whose(), names.clone());
         let before = self.unanswered().get(&own).cloned();
         let same = |u: &Unanswered| u.by == by && u.sends.proofs() == &*self.under.proofs;
-        let before = before.filter(|u| u.is_recent() && same(u));
+        let before = before.filter(|u| u.since.is_recent() && same(u));
         let Some(Unanswered { change, sends, .. }) = before else {
             self.unanswered().remove(&own);
             return Ok(Asked::New);
@@ -2085,6 +2141,18 @@ impl<G: GatewayOps> NfsContext<G> {
         Err(missing())
     }
 
+    fn remember_sent(&self, own: (Whose, ChangedName), sent: Unanswered) {
+        let mut unanswered = self.unanswered();
+        if unanswered.len() >= MAX_UNANSWERED {
+            unanswered.retain(|_, u| u.since.is_recent());
+            let oldest = unanswered.iter().min_by_key(|(_, u)| u.since.first);
+            if let Some(oldest) = oldest.map(|(own, _)| own.clone()) {
+                unanswered.remove(&oldest);
+            }
+        }
+        unanswered.insert(own, sent);
+    }
+
     /// Rename or remove what has the old name, which is `there`, for a caller
     /// that has locked the names. `again` was sent before.
     async fn change_name(
@@ -2093,6 +2161,7 @@ impl<G: GatewayOps> NfsContext<G> {
         by: Option<[u8; 8]>,
         there: FileNow,
         again: Option<(NamedChange, Sends)>,
+        dirs: [Option<FileHandle>; 2],
     ) -> Result<(), GatewayError> {
         let own = (self.who.whose(), names);
         let (change, sends) = again.unwrap_or_else(|| {
@@ -2106,24 +2175,15 @@ impl<G: GatewayOps> NfsContext<G> {
             };
             (change, Sends::under(&self.under.proofs))
         });
-        {
-            // Before it is sent: the request may be dropped while it waits.
-            let mut unanswered = self.unanswered();
-            if unanswered.len() >= MAX_UNANSWERED {
-                unanswered.retain(|_, u| u.is_recent());
-                let oldest = unanswered.iter().min_by_key(|(_, u)| u.since);
-                if let Some(oldest) = oldest.map(|(own, _)| own.clone()) {
-                    unanswered.remove(&oldest);
-                }
-            }
-            let sent = Unanswered {
-                change: change.clone(),
-                sends: sends.clone(),
-                since: Instant::now(),
-                by,
-            };
-            unanswered.insert(own.clone(), sent);
-        }
+        let sent = Unanswered {
+            change: change.clone(),
+            sends: sends.clone(),
+            since: Since::now(),
+            by,
+            dirs: dirs.map(|dir| self.below_the_root(dir?)),
+        };
+        // Before it is sent: the request may be dropped while it waits.
+        self.remember_sent(own.clone(), sent);
         let answer = self.gateway.change_name(&self.who, change, &sends).await;
         if answer.is_ok() {
             crate::recording::took_effect();
@@ -2203,7 +2263,8 @@ impl<G: GatewayOps> NfsContext<G> {
                 e => e,
             })?;
         }
-        self.change_name(names, by, source, again).await
+        let dirs = [from.dir, to.dir];
+        self.change_name(names, by, source, again, dirs).await
     }
 
     fn made_bare(&self) -> std::sync::MutexGuard<'_, AllMadeBare> {
@@ -2221,15 +2282,15 @@ impl<G: GatewayOps> NfsContext<G> {
             .swept
             .is_none_or(|at| at.elapsed() > Duration::from_secs(1))
         {
-            made.files.retain(|_, made| made.is_waiting());
+            (made.files).retain(|_, made| made.at.is_recent());
             made.swept = Some(Instant::now());
         }
         // The same create again changes nothing.
-        let waits = made.files.get(&file).is_some_and(MadeBare::is_waiting);
+        let waits = (made.files.get(&file)).is_some_and(|made| made.at.is_recent());
         if !waits {
             let made_now = MadeBare {
                 by: self.who.whose(),
-                at: Instant::now(),
+                at: Since::now(),
                 got: None,
             };
             made.files.insert(file, made_now);
@@ -2252,7 +2313,8 @@ impl<G: GatewayOps> NfsContext<G> {
         };
         let got = {
             let all = self.made_bare();
-            let new = all.files.get(&file).filter(|new| new.is_waiting());
+            let new = all.files.get(&file);
+            let new = new.filter(|new| new.at.is_recent());
             new.filter(|new| new.by == self.who.whose())
                 .map(|new| new.got)
         };
@@ -2599,27 +2661,52 @@ type ChangedName = (String, Option<String>);
 const MAX_UNANSWERED: usize = 4096;
 
 /// For so long each COMMIT of a file is told that some of it may not be stored. A client that
-/// wrote before it was lost has asked by then: it does not hold for long what is not on disk.
+/// wrote before it was lost has mostly asked by then. After that all send again what they hold.
 const NOT_KNOWN_FOR: Duration = Duration::from_secs(120);
 
 /// How long the same request is taken for its repetition. After that somebody
 /// else may mean another file by the name.
 const REPEATED_WITHIN: Duration = Duration::from_secs(60);
 
+/// The most that it is, if the client is held back for the tenant's quota.
+const REPEATED_AT_ALL: Duration = Duration::from_secs(660);
+
+/// When something was asked for that the client may ask for again.
+#[derive(Clone, Copy)]
+struct Since {
+    first: Instant,
+    /// When its repetition was held back last.
+    last: Instant,
+}
+
+impl Since {
+    fn now() -> Self {
+        let first = Instant::now();
+        Self { first, last: first }
+    }
+
+    fn is_recent(self) -> bool {
+        self.last.elapsed() < REPEATED_WITHIN && self.first.elapsed() < REPEATED_AT_ALL
+    }
+
+    /// Not carried out. What was forgotten stays that.
+    fn comes_again(&mut self) {
+        if self.is_recent() {
+            self.last = Instant::now();
+        }
+    }
+}
+
 /// A change of a name that was sent and had no answer.
 #[derive(Clone)]
 struct Unanswered {
     change: NamedChange,
     sends: Sends,
-    since: Instant,
+    since: Since,
     /// Which request it was, if the client says so. NFS does not.
     by: Option<[u8; 8]>,
-}
-
-impl Unanswered {
-    fn is_recent(&self) -> bool {
-        self.since.elapsed() < REPEATED_WITHIN
-    }
+    /// The directories of the old and the new name that the client named, if not the root.
+    dirs: [Option<FileHandle>; 2],
 }
 
 /// What a request to change a name is.
@@ -3323,23 +3410,46 @@ mod tests {
     #[test]
     fn what_may_be_stored_is_said_to_everybody_for_a_while() {
         let ctx = ctx();
-        let [file, other] = [7, 8].map(|n| CompositionId(uuid::Uuid::from_u128(n)));
+        let file = |n| CompositionId(uuid::Uuid::from_u128(n));
         let before = ctx.write_verifier();
-        ctx.remember_may_be_stored(file);
-        for _ in 0..2 {
-            assert!(ctx.is_stored(file).is_err());
+        ctx.remember_may_be_stored(file(7));
+        for n in [8, 9, 10] {
+            ctx.may_be_stored().insert(file(n), ago(120));
         }
-        assert!(ctx.is_stored(other).is_ok());
-        let long_ago = Instant::now().checked_sub(NOT_KNOWN_FOR);
-        let long_ago = long_ago.expect("this machine runs for two minutes");
-        ctx.may_be_stored().insert(file, long_ago);
-        assert!(ctx.is_stored(file).is_ok());
-        for n in 100..100 + MAX_UNANSWERED as u128 {
-            ctx.remember_may_be_stored(CompositionId(uuid::Uuid::from_u128(n)));
+        // Those who commit do not each bring a new verifier.
+        for n in [7, 7, 8, 9, 10] {
+            assert!(ctx.is_stored(file(n)).is_err());
         }
-        assert_eq!(ctx.write_verifier(), before, "the old one made room");
-        ctx.remember_may_be_stored(other);
+        assert!(ctx.is_stored(file(11)).is_ok());
+        assert_eq!(ctx.write_verifier(), before);
+        // Who comes only after this, as it was held back, sends it again.
+        ctx.end_what_is_not_known();
+        assert_ne!(ctx.write_verifier(), before);
+        assert!([8, 9, 10].iter().all(|n| ctx.is_stored(file(*n)).is_ok()));
+        assert!(ctx.is_stored(file(7)).is_err());
+        let before = ctx.write_verifier();
+        ctx.end_what_is_not_known();
+        assert_eq!(ctx.write_verifier(), before, "once is enough");
+        for n in 100..99 + MAX_UNANSWERED as u128 {
+            ctx.remember_may_be_stored(file(n));
+        }
+        assert_eq!(ctx.write_verifier(), before, "there was room");
+        ctx.remember_may_be_stored(file(8));
         assert_ne!(ctx.write_verifier(), before, "no room: all send again");
+    }
+
+    /// So a file is written again soon, and not when somebody commits it an hour later.
+    #[tokio::test(start_paused = true)]
+    async fn what_may_be_stored_ends_without_a_commit() {
+        let ctx = ctx();
+        let file = CompositionId(uuid::Uuid::from_u128(7));
+        ctx.may_be_stored().insert(file, ago(120));
+        let before = ctx.write_verifier();
+        let sweep = crate::nfs_server::end_names_with_their_keys(Arc::downgrade(&ctx.shared));
+        let minute = Duration::from_secs(61);
+        assert!(tokio::time::timeout(minute, sweep).await.is_err());
+        assert!(ctx.may_be_stored().is_empty());
+        assert_ne!(ctx.write_verifier(), before);
     }
 
     fn context_over<G: GatewayOps>(gw: G) -> NfsContext<G> {
@@ -4195,26 +4305,232 @@ mod tests {
         let ctx = ctx();
         let names = ("f".to_owned(), None);
         for (age, done) in [(Duration::from_secs(1), true), (REPEATED_WITHIN, false)] {
-            let change = NamedChange {
-                id: uuid::Uuid::from_u128(1),
-                namespace_id: ctx.namespace_id,
-                file: CompositionId(uuid::Uuid::from_u128(2)),
-                name: names.0.clone(),
-                to: None,
-            };
-            let since = Instant::now().checked_sub(age).unwrap();
-            let sends = Sends::default();
-            let sent = Unanswered {
-                change,
-                sends,
-                since,
-                by: None,
-            };
+            let first = Instant::now().checked_sub(age).unwrap();
+            let sent = unanswered(&names, Since { first, last: first });
             ctx.unanswered()
                 .insert((ctx.who.whose(), names.clone()), sent);
             assert_eq!(ctx.remove_file("f").await.is_ok(), done);
             assert!(ctx.unanswered().is_empty());
         }
+    }
+
+    fn since(first: u64, last: u64) -> Since {
+        let [first, last] = [first, last].map(ago);
+        Since { first, last }
+    }
+
+    #[test]
+    fn what_is_asked_for_again_and_again_is_remembered_but_not_for_ever() {
+        for (first, last, recent) in [
+            (59, 59, true),
+            (60, 60, false),
+            (650, 59, true),
+            (650, 60, false),
+            (660, 1, false),
+        ] {
+            let mut since = since(first, last);
+            assert_eq!(since.is_recent(), recent, "{first} {last}");
+            since.comes_again();
+            assert_eq!(since.is_recent(), recent, "{first} {last}");
+            assert_eq!(since.last.elapsed() < Duration::from_secs(1), recent);
+        }
+    }
+
+    /// `I-T2`, `I-L16`: a client that was told to ask again for a change, and then to ask later for the
+    /// tenant's quota, comes when the server would have forgotten the change. No other change,
+    /// and nobody else's, is remembered for longer by that.
+    #[tokio::test]
+    async fn a_change_is_remembered_while_its_repetition_is_held_back() {
+        const LATER: u32 = 10_008;
+        let edge = crate::recording::tests::edge_of_too_many(ctx().who.tenant()).await;
+        let edges = NfsEdges {
+            v3: Arc::clone(&edge),
+            v4: edge,
+        };
+        let [removal, rename, another, of_other] =
+            [("f", None), ("f", Some("g")), ("h", None), ("f", None)]
+                .map(|(from, to): (&str, Option<&str>)| (from.to_owned(), to.map(str::to_owned)));
+        for version in [3, 4] {
+            for (asks, held) in [(Asks::Remove, &removal), (Asks::Rename, &rename)] {
+                let ctx = ctx().with_recording(Some(edges.clone()));
+                let own = ctx.who.whose();
+                let other = Requester::unidentified(OrgId(uuid::Uuid::from_u128(77))).whose();
+                let keys = [&removal, &rename, &another].map(|names| (own.clone(), names.clone()));
+                let all = [&keys[..], &[(other, of_other.clone())]].concat();
+                for own in &all {
+                    let sent = unanswered(&own.1, since(50, 50));
+                    ctx.unanswered().insert(own.clone(), sent);
+                }
+                assert_eq!(ask_over(version, asks, &ctx).await, LATER);
+                for key in &all {
+                    let sent = ctx.unanswered().get(key).cloned().unwrap();
+                    let longer = sent.since.last.elapsed() < Duration::from_secs(40);
+                    assert_eq!(longer, key.0 == own && key.1 == *held, "{:?}", key.1);
+                }
+            }
+        }
+        // In another directory it is another name.
+        let ctx = ctx().with_recording(Some(edges.clone()));
+        let names = |path: &str| (ctx.who.whose(), (path.to_owned(), None));
+        for (path, dir) in [
+            ("d/f", Some([9; 32])),
+            ("e/f", None),
+            ("d/g", Some([9; 32])),
+        ] {
+            let mut sent = unanswered(&names(path).1, since(50, 50));
+            sent.dirs[0] = dir;
+            ctx.unanswered().insert(names(path), sent);
+        }
+        let longer = |path| {
+            ctx.unanswered()[&names(path)]
+                .since
+                .last
+                .elapsed()
+                .as_secs()
+                < 40
+        };
+        ctx.name_held_back((&ctx.handles.root_handle(), "f"), None);
+        ctx.name_held_back((&[8; 32], "f"), None);
+        ctx.name_held_back((&[9; 32], "f"), Some((&[9; 32], "f")));
+        assert_eq!(["d/f", "e/f", "d/g"].map(longer), [false; 3]);
+        ctx.name_held_back((&[9; 32], "f"), None);
+        assert_eq!(["d/f", "e/f", "d/g"].map(longer), [true, false, false]);
+        // Only NFSv3 makes files without a mode.
+        let ctx = self::ctx().with_recording(Some(edges));
+        for (by, got, longer) in [
+            (ctx.who.whose(), None, true),
+            (ctx.who.whose(), Some(7), false),
+            (Requester::cluster().whose(), None, false),
+        ] {
+            let at = since(50, 50);
+            let file = CompositionId(uuid::Uuid::from_u128(2));
+            let bare = MadeBare { by, at, got };
+            ctx.made_bare().files.insert(file, bare);
+            assert_eq!(ask_over(3, Asks::Mode, &ctx).await, LATER);
+            let at = ctx.made_bare().files[&file].at;
+            assert_eq!(at.last.elapsed() < Duration::from_secs(40), longer);
+        }
+    }
+
+    /// All that is remembered goes by when it was asked for last.
+    #[tokio::test]
+    async fn a_change_that_was_held_back_is_not_made_twice() {
+        let ctx = ctx();
+        let (fh, _) = ctx.write_named("f", b"abc".to_vec()).await.unwrap();
+        let file = ctx.file_of(&fh).unwrap();
+        for (last, again) in [(100, false), (1, true)] {
+            let bare = || MadeBare {
+                by: ctx.who.whose(),
+                at: since(100, last),
+                got: Some(7),
+            };
+            ctx.made_bare().files.insert(file, bare());
+            assert_eq!(ctx.mode_of_new(&fh, 0o600, 7).await.unwrap(), again);
+            // The sweep, and the same create again.
+            for swept in [None, Some(Instant::now())] {
+                ctx.made_bare().files.insert(file, bare());
+                ctx.made_bare().swept = swept;
+                ctx.awaits_mode(&fh);
+                let got = ctx.made_bare().files[&file].got;
+                assert_eq!(got, again.then_some(7));
+            }
+            // The removal was not made as far as anybody knows: only if it is remembered it is
+            // sent again as the same one.
+            let names = ("f".to_owned(), None);
+            let mut sent = unanswered(&names, since(100, last));
+            sent.change.file = file;
+            let own = (ctx.who.whose(), names.clone());
+            ctx.unanswered().insert(own, sent);
+            let asked = ctx.asked_before(&names, None).await.unwrap();
+            assert_eq!(matches!(asked, Asked::Again(..)), again);
+        }
+    }
+
+    fn unanswered(names: &ChangedName, since: Since) -> Unanswered {
+        let (name, to) = names.clone();
+        let change = NamedChange {
+            id: uuid::Uuid::from_u128(1),
+            namespace_id: namespace(),
+            file: CompositionId(uuid::Uuid::from_u128(2)),
+            name,
+            to,
+        };
+        let sends = Sends::default();
+        Unanswered {
+            change,
+            sends,
+            since,
+            by: None,
+            dirs: [None; 2],
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Asks {
+        /// `f`
+        Remove,
+        /// `f` to `g`
+        Rename,
+        /// Of file 2.
+        Mode,
+    }
+
+    /// The status of it, over `NFSv3` or `NFSv4`.
+    async fn ask_over(version: u32, asks: Asks, ctx: &NfsContext<impl GatewayOps>) -> u32 {
+        use crate::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
+        let mut call = XdrWriter::new();
+        let procedure = match asks {
+            _ if version == 4 => 1,
+            Asks::Remove => 12,
+            Asks::Rename => 14,
+            Asks::Mode => 2,
+        };
+        for word in [7, 0, 2, 100_003, version, procedure, 0, 0, 0, 0] {
+            call.write_u32(word);
+        }
+        let root = ctx.handles.root_handle();
+        match asks {
+            Asks::Mode => {
+                call.write_opaque(&file_handle(CompositionId(uuid::Uuid::from_u128(2))));
+                // Its mode, nothing else, and no guard.
+                for word in [1, 0o600, 0, 0, 0, 0, 0, 0] {
+                    call.write_u32(word);
+                }
+            }
+            Asks::Remove if version == 3 => {
+                call.write_opaque(&root);
+                call.write_string("f");
+            }
+            Asks::Rename if version == 3 => {
+                for name in ["f", "g"] {
+                    call.write_opaque(&root);
+                    call.write_string(name);
+                }
+            }
+            // No tag, and PUTROOTFH, SAVEFH, and the operation.
+            Asks::Remove => {
+                for word in [0, 1, 3, 24, 32, 28] {
+                    call.write_u32(word);
+                }
+                call.write_string("f");
+            }
+            Asks::Rename => {
+                for word in [0, 1, 3, 24, 32, 29] {
+                    call.write_u32(word);
+                }
+                call.write_string("f");
+                call.write_string("g");
+            }
+        }
+        let call = call.into_bytes();
+        let header = RpcCallHeader::decode(&mut XdrReader::new(&call)).unwrap();
+        let answer = if version == 3 {
+            crate::nfs3_server::handle_nfs3_first_message(&header, &call, ctx).await
+        } else {
+            let sessions = crate::nfs4_server::SessionManager::new();
+            crate::nfs4_server::handle_nfs4_first_compound(&header, &call, ctx, &sessions).await
+        };
+        u32::from_be_bytes(answer[24..28].try_into().unwrap())
     }
 
     /// The same for a change of a file's data, which others do not repeat, and
@@ -4264,8 +4580,9 @@ mod tests {
                 let sent = Unanswered {
                     change,
                     sends: Sends::default(),
-                    since: Instant::now(),
+                    since: Since::now(),
                     by: first,
+                    dirs: [None; 2],
                 };
                 ctx.unanswered().insert((ctx.who.whose(), names), sent);
                 match to {

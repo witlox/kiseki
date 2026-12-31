@@ -900,3 +900,44 @@ async fn the_identity_of_a_token_is_in_the_record_and_sealed() {
     assert_ne!(&*sealed, kiseki_gateway::recording::NO_KEY);
     assert!(!sealed.contains("alice"));
 }
+
+/// `I-T2`: what is too much for this second is not carried out, and a mount is told by a reason of
+/// its own that the server is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_in_a_second_are_told_so() {
+    let there = there();
+    there.records.few(1, 0);
+    // Who has the tenant's certificate and no token takes nothing from those who have one.
+    for _ in 0..20 {
+        let token = there.put_as(&by(Some("")), "b").await.unwrap_err();
+        assert_eq!(token.code(), Code::Unauthenticated);
+    }
+    there.put("a").await.unwrap();
+    let write = np::WriteRequest {
+        control: control(),
+        namespace_id: ns(),
+        node: root(),
+        ..Default::default()
+    };
+    there.records.take();
+    let refused = [
+        there.put("b").await.map(drop),
+        there.server.write(&by(None), write).await.map(drop),
+    ];
+    for refused in refused {
+        let why = refused.unwrap_err();
+        assert_eq!((why.code(), why.message()), (Code::Unavailable, "ETOOMANY"));
+    }
+    let records = there.records.take();
+    let is = |r: &Record| (r.operation, r.outcome, r.bytes);
+    let is: Vec<_> = records.iter().map(is).collect();
+    assert_eq!(is, [(Operation::Write, Outcome::OverQuota, 2)]);
+    // They are told so, whatever is used up.
+    let token = there.put_as(&by(Some("")), "b").await.unwrap_err();
+    assert_eq!(token.code(), Code::Unauthenticated);
+    let records = there.records.take();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].outcome, Outcome::NotPermitted);
+    there.records.few(0, 0);
+    assert_eq!(there.get("b").await.unwrap_err().code(), Code::NotFound);
+}

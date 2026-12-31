@@ -33,6 +33,30 @@ fn edge(demand: Demand) -> (Edge, Arc<KeySwitch>) {
     (edge, switch)
 }
 
+/// One operation of each kind, for every tenant, and then hardly any more.
+struct One;
+
+#[async_trait::async_trait]
+impl crate::rates::RateSource for One {
+    async fn limits(&self, _: OrgId) -> Option<crate::rates::Ops> {
+        let (data, metadata) = (1, 1);
+        Some(crate::rates::Ops { data, metadata })
+    }
+}
+
+/// An edge where `tenant` has asked for so much that nothing is let in for the next seconds.
+pub(crate) async fn edge_of_too_many(tenant: OrgId) -> Arc<Edge> {
+    let rates = Rates::new(Arc::new(One));
+    let (data, metadata) = (1_000_000, 1_000_000);
+    let elsewhere = HashMap::from([(tenant, crate::rates::Ops { data, metadata })]);
+    for operation in [Operation::Read, Operation::Look] {
+        rates.let_in(tenant, operation, Counts::Yes).await;
+    }
+    rates.heard(HashMap::new(), 1, elsewhere);
+    let (edge, _) = edge(Demand::default());
+    Arc::new(edge.with_rates(Some(rates)))
+}
+
 fn identified(subject: &str) -> Requester {
     let identity = Identity {
         issuer: "https://idp".to_owned(),
@@ -49,6 +73,7 @@ fn asked(who: &Requester, operation: Operation) -> Asked<'_> {
         principal: Arc::from("a key"),
         workflow: None,
         token: None,
+        counts: Counts::Yes,
     }
 }
 

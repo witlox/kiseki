@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1491,7 +1491,7 @@
+     pub(crate) async fn rates_of(&self, tenant: OrgId) -> Option<Ops> {
+         let holds = self.inner.read().await.quotas.holds(tenant);
+         let (data, metadata) = (holds.data_ops, holds.metadata_ops);
+-        (data != 0 || metadata != 0).then_some(Ops { data, metadata })
++        (data != 0).then_some(Ops { data, metadata })
+     }
+ 
+     /// Whether anybody has set a quota.

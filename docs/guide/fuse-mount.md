@@ -231,6 +231,8 @@ What to know when several machines use the same files:
   that had the file open then gets `EIO` until it opens it again.
 - `write` and a truncation to a greater length fail with `EDQUOT` ("Disk quota exceeded") when the tenant or the bucket may not have
   more ([quota](../api/cli.md#quota)). What was written before stays, and is stored.
+- When the tenant asks for more operations a second than [it may](../api/cli.md#quota), everything on the mount waits its turn. Writing does not fail for it.
+  A `read` that is not let in for 30 s fails with `EIO`, and so can everything else that does not write.
 - An error of `unlink`, `rmdir`, `rename` or a truncation after a lost connection
   can mean that it was done. Look before you do it again.
 - A name that is not UTF-8 is refused (`EILSEQ`).

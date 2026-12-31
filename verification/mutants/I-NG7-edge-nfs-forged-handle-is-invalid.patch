@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
 +++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
-@@ -300,7 +300,7 @@
+@@ -302,7 +302,7 @@
              // The READ after it does not come to pass.
-             let read = Some(Operation::Read);
+             let read = (Some(Operation::Read), Counts::Not);
              let nothing = std::future::ready(());
 -            let refused = |(): &()| nfs4_status::NFS4ERR_ACCESS;
 +            let refused = |(): &()| nfs4_status::NFS4ERR_BADHANDLE;
-             recorded(ctx.recording.as_ref(), asks, read, nothing, refused).await;
+             recorded(edge, asks, read, nothing, refused).await;
          }
          let (status, result) = done.unwrap_or_else(|| refused(op_code, nfs4_status::NFS4ERR_DELAY));

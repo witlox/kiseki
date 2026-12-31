@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -135,7 +135,7 @@
+         self.kept = match (kept < one, share < one) {
+             (true, _) => kept,
+             (false, true) => one,
+-            (false, false) => kept % one,
++            (false, false) => kept,
+         };
+         if now.saturating_duration_since(self.began) >= FORGOTTEN_AFTER {
+             self.kept = Self::new(now, share).kept;

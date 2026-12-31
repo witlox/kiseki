@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -681,7 +681,7 @@
+             let same_new = match (new, to) {
+                 (Some(new), Some(Some(to))) => is_at(new, sent.dirs[1], to),
+                 (None, None) => true,
+-                _ => false,
++                _ => true,
+             };
+             if same_new && *own == whose && is_at(old, sent.dirs[0], from) {
+                 sent.since.comes_again();

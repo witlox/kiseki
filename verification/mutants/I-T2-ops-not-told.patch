@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/quota_counts.rs
++++ b/crates/kiseki-server/src/quota_counts.rs
+@@ -218,7 +218,7 @@
+         namespace_id: namespace.0.as_bytes().to_vec(),
+         bytes,
+     });
+-    let ops = rates.asked().into_iter();
++    let ops = rates.asked().into_iter().take(0);
+     let ops = ops.map(|(tenant, asked)| pb::OpsOfTenant {
+         tenant_id: tenant.0.as_bytes().to_vec(),
+         data: asked.data,

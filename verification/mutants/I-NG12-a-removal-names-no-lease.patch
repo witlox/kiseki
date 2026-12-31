@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1967,7 +1967,7 @@
+@@ -2173,7 +2173,7 @@
                  name: names.0.clone(),
                  to: names.1.clone(),
              };
 -            (change, Sends::under(&self.under.proofs))
 +            (change, Sends::under(&[]))
          });
-         {
-             // Before it is sent: the request may be dropped while it waits.
+         let sent = Unanswered {
+             change: change.clone(),

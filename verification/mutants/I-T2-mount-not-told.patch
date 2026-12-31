@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/recording.rs
++++ b/crates/kiseki-gateway/src/native/recording.rs
+@@ -108,7 +108,7 @@
+                 Stopped::NoRecord => {
+                     "the audit log cannot take a record of this request now; try again"
+                 }
+-                Stopped::TooMany => PosixErrno::TooMany.as_str(),
++                Stopped::TooMany => PosixErrno::Again.as_str(),
+             }))
+         })
+     }

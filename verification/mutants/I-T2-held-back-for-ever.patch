@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -2663,7 +2663,7 @@
+     }
+ 
+     fn is_recent(self) -> bool {
+-        self.last.elapsed() < REPEATED_WITHIN && self.first.elapsed() < REPEATED_AT_ALL
++        self.last.elapsed() < REPEATED_WITHIN && self.first <= self.last
+     }
+ 
+     /// Not carried out. What was forgotten stays that.

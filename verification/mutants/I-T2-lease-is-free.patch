@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/leases.rs
++++ b/crates/kiseki-gateway/src/native/leases.rs
+@@ -146,7 +146,7 @@
+         // I-T2: a lease is a change of the shard and two records. To renew one, or to give it back,
+         // does not count, or it would run out while its holder waits.
+         if let Some(edge) = &self.recording {
+-            if !edge.lets_in(who.tenant(), Operation::Create).await {
++            if !edge.lets_in(who.tenant(), Operation::Create).await && who.is_cluster() {
+                 return Err(Status::unavailable(PosixErrno::TooMany.as_str()));
+             }
+         }

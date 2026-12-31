@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/config.rs
++++ b/crates/kiseki-server/src/config.rs
+@@ -474,7 +474,7 @@
+     if mgmt_addr.is_none() {
+         let mut peers = fabric_peers.to_vec();
+         for (id, addr) in raft_peers {
+-            if !peers.iter().any(|(p, _)| p == id) {
++            if peers.iter().any(|(p, _)| p == id) {
+                 let addr = crate::runtime::fabric_addr_from_raft_peer(addr, data_port);
+                 peers.push((*id, addr));
+             }

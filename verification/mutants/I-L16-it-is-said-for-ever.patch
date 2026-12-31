@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -623,7 +623,7 @@
-     /// [`GatewayError::MayBeStored`]
-     fn is_stored(&self, file: CompositionId) -> Result<(), GatewayError> {
-         match self.may_be_stored().get(&file) {
--            Some(since) if since.elapsed() < NOT_KNOWN_FOR => Err(GatewayError::MayBeStored),
-+            Some(_) => Err(GatewayError::MayBeStored),
-             _ => Ok(()),
+@@ -369,7 +369,7 @@
+     pub(crate) fn end_what_is_not_known(&self) {
+         let mut there = self.may_be_stored();
+         let before = there.len();
+-        there.retain(|_, since| since.elapsed() < NOT_KNOWN_FOR);
++        there.retain(|_, since| since.elapsed() < NOT_KNOWN_FOR * 99);
+         if there.len() < before {
+             self.renew_verifier();
          }
-     }

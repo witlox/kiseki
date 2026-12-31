@@ -3,6 +3,8 @@ use openraft::storage::RaftStateMachine as _;
 use openraft::RaftSnapshotBuilder as _;
 use tonic::Code;
 
+use kiseki_gateway::rates::{Ops, RateSource as _};
+
 use super::super::access_keys::tests::{access_keys_from, OTHER, TENANT};
 use super::super::commands::{NamespaceFidelity, RetentionHoldRecord, RetentionHoldScope};
 use super::super::state_machine::{bootstrap_namespace, ControlStateMachine};
@@ -104,6 +106,40 @@ async fn the_lower_limit_is_what_the_gateway_goes_by() {
     assert_eq!(terms.limit, 65);
     assert_eq!(terms.namespaces.len(), 1);
     assert_eq!(terms.namespaces[0].namespace, ns);
+}
+
+/// Of each number the lower one, by itself. 0 is no limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_edges_go_by_the_lower_rates() {
+    let admin = admin().await;
+    let state = admin.store.state();
+    let rates = |data, metadata| Change {
+        data_ops: Some(data),
+        metadata_ops: Some(metadata),
+        ..Change::default()
+    };
+    let ops = |data, metadata| Some(Ops { data, metadata });
+    admin
+        .set(Whose::Tenant(TENANT), capacity(5))
+        .await
+        .expect("set");
+    assert_eq!(state.rates_of(TENANT).await, None, "it has another quota");
+    for (whose, change, holds) in [
+        (Whose::Ceiling(TENANT), rates(0, 9), ops(0, 9)),
+        (Whose::Ceiling(TENANT), rates(9, 0), ops(9, 0)),
+        (Whose::Tenant(TENANT), rates(4, 7), ops(4, 7)),
+        (Whose::Ceiling(TENANT), rates(3, 8), ops(3, 7)),
+    ] {
+        admin.set(whose, change).await.expect("set");
+        assert_eq!(state.rates_of(TENANT).await, holds, "{whose:?} {change:?}");
+        assert_eq!(state.rates_of(OTHER).await, None);
+    }
+    // A node that has just started may lack what was set since: it holds nobody up.
+    let copy = Current::unconfirmed(Arc::clone(&admin.store));
+    let source = crate::quota_counts::ByTheControlPlane(Arc::clone(&copy));
+    assert_eq!(source.limits(TENANT).await, None);
+    copy.confirm_now().await.expect("confirmed");
+    assert_eq!(source.limits(TENANT).await, ops(3, 7));
 }
 
 #[tokio::test(flavor = "multi_thread")]

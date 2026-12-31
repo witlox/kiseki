@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -308,7 +308,7 @@
+         // Its second goes on until somebody asks again.
+         let last = |rate: &Rate| match since(rate).as_secs() {
+             0 => rate.before,
+-            1 => rate.asked,
++            1 => rate.before,
+             _ => 0,
+         };
+         let asked = self.tenants.iter().map(|(tenant, of)| {

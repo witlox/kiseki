@@ -17,6 +17,7 @@ use crate::nfs_ops::{CreateHow, FileHandle, NfsContext, NOBODY};
 use crate::nfs_recording::{operation3, recorded};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::GatewayOps;
+use crate::rates::Counts;
 use crate::recording::moved;
 
 /// NFS3 procedure numbers (RFC 1813 section 3.3).
@@ -90,8 +91,37 @@ pub async fn handle_nfs3_first_message<G: GatewayOps>(
     let edge = ctx.edges().map(|edges| &edges.v3);
     let operation = operation3(header.procedure, &reader);
     let act = Box::pin(dispatch_nfs3(header, &mut reader, ctx));
-    let answer = recorded(edge, (ctx.who(), ctx.way()), operation, act, |a| told(a)).await;
+    let asks = (ctx.who(), ctx.way());
+    let counts = Counts::Yes;
+    let answer = recorded(edge, asks, (operation, counts), act, |a| told(a)).await;
+    if answer.is_none() {
+        held_back(header.procedure, &mut reader, ctx);
+    }
     answer.unwrap_or_else(|| later(header))
+}
+
+/// A call that is not carried out for the tenant's quota can be the repetition of one that was.
+fn held_back<G: GatewayOps>(procedure: u32, arguments: &mut XdrReader<'_>, ctx: &NfsContext<G>) {
+    let mut place = || Some((arguments.read_opaque().ok()?, arguments.read_string().ok()?));
+    match procedure {
+        proc::REMOVE | proc::RMDIR => {
+            let Some((dir, name)) = place() else { return };
+            ctx.name_held_back((&dir, &name), None);
+        }
+        proc::RENAME => {
+            let (Some(from), Some(to)) = (place(), place()) else {
+                return;
+            };
+            let to = Some((&*to.0, &*to.1));
+            ctx.name_held_back((&from.0, &from.1), to);
+        }
+        proc::SETATTR => {
+            if let Ok(file) = arguments.read_opaque() {
+                ctx.mode_held_back(&file);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The status in an answer.

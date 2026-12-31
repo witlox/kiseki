@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/quota_counts.rs
++++ b/crates/kiseki-server/src/quota_counts.rs
+@@ -82,7 +82,7 @@
+                 self.ask().await;
+                 if let (Some(rates), Some(here)) = (&rates, here) {
+                     let (nodes, asked) = self.elsewhere();
+-                    rates.heard(here, nodes, asked);
++                    let _ = (rates, here, nodes, asked);
+                 }
+             }
+         }

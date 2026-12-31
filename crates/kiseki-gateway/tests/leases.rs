@@ -876,6 +876,34 @@ async fn the_record_of_a_change_says_its_token() {
     assert_eq!(left, wanted);
 }
 
+/// `I-T2`: a lease costs the shard a change and the audit log two records, so to take one counts.
+/// To keep it and to give it back does not: it would run out while its holder waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_takes_no_more_leases_than_operations() {
+    use kiseki_audit::operations::Surface;
+    let there = There::new().await;
+    let records = edge::Records::new();
+    let node = Node::of(&there);
+    let node = Node {
+        server: (node.server).with_recording(Some(records.edge(Surface::Native))),
+    };
+    let f = file(&there, "f", b"before").await;
+    let g = file(&there, "g", b"before").await;
+    let first = node.take(&f, LONG).await;
+    // One in a second.
+    records.few(0, 1);
+    let mut refused = 0;
+    for _ in 0..3 {
+        if let Err(why) = node.ask(&g, LONG).await {
+            assert_eq!((why.code(), why.message()), (Code::Unavailable, "ETOOMANY"));
+            refused += 1;
+        }
+        node.renew(&f, &first.lease_id).await.unwrap();
+    }
+    assert!(refused >= 1);
+    node.release(&f, &first.lease_id).await.unwrap();
+}
+
 /// D29d(d), route (a): a lease that the audit log cannot record is not given.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lease_the_audit_log_cannot_record_is_not_granted() {

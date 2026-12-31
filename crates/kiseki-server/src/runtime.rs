@@ -17,6 +17,7 @@ use kiseki_view::ViewOps;
 use tonic::transport::{Certificate, Identity};
 
 use crate::config::{ServerConfig, TlsFiles};
+use kiseki_gateway::rates::Rates;
 use kiseki_gateway::s3_identity::S3Access;
 
 /// ADR-038: each node's pNFS DS address, keyed by node id. Same rules as
@@ -250,7 +251,7 @@ fn peer_client_tls(files: &TlsFiles) -> Result<tonic::transport::ClientTlsConfig
 /// it as the host (preserving bracketed IPv6 literals), and append
 /// `:data_port`. Returns the original string if it doesn't carry a
 /// port (defensive — the caller logs and skips).
-fn fabric_addr_from_raft_peer(raft_peer: &str, data_port: u16) -> String {
+pub(crate) fn fabric_addr_from_raft_peer(raft_peer: &str, data_port: u16) -> String {
     raft_peer.rsplit_once(':').map_or_else(
         || raft_peer.to_owned(),
         |(host, _port)| format!("{host}:{data_port}"),
@@ -467,30 +468,6 @@ fn audit_membership_verdict(
     } else {
         Ok(Some(why))
     }
-}
-
-/// Where audit forwards reach each voter's `StorageAdminService`. With a
-/// management listener, `admin_peers`, which already lists every voter.
-/// Without one the service is on the data listener: `admin_peers` (the
-/// fabric peers) where given, else derived from the voter's Raft peer
-/// host and the data port, as the fabric peers are (2d-3c review F2: the
-/// compose clusters set neither, and a follower had no address for the
-/// leader).
-fn audit_forward_peers(
-    admin_peers: &[(u64, String)],
-    mgmt: bool,
-    raft_peers: &[(u64, String)],
-    data_port: u16,
-) -> Vec<(u64, String)> {
-    let mut peers = admin_peers.to_vec();
-    if !mgmt {
-        for (id, addr) in raft_peers {
-            if !peers.iter().any(|(p, _)| p == id) {
-                peers.push((*id, fabric_addr_from_raft_peer(addr, data_port)));
-            }
-        }
-    }
-    peers
 }
 
 /// This node's audit origin: the host of its own Raft peer entry, the
@@ -944,6 +921,7 @@ pub async fn run_main(
         &cfg.fabric_peers,
         &cfg.raft_peers,
         cfg.node_id,
+        cfg.data_addr.port(),
     )?;
     tracing::info!(peers = ?admin_peers, "admin forwarding peers (D38b S1)");
     // D38b S1 review F4: the data listener's shutdown also stops the
@@ -1741,19 +1719,13 @@ pub async fn run_main(
         raft_id: cfg.node_id,
         fabric_id: audit_origin_fabric_id(cfg.node_id, &cfg.raft_peers),
     };
-    let audit_peers = audit_forward_peers(
-        &admin_peers,
-        cfg.mgmt_addr.is_some(),
-        &cfg.raft_peers,
-        cfg.data_addr.port(),
-    );
     let audit_transport: Arc<crate::audit_forward::GrpcForwardTransport> = match cfg.tls.as_ref() {
         Some(files) => {
             let read = |p: &std::path::Path| {
                 std::fs::read(p).map_err(|e| format!("audit forwarding: read {}: {e}", p.display()))
             };
             Arc::new(crate::audit_forward::GrpcForwardTransport::new(
-                audit_peers.clone(),
+                admin_peers.clone(),
                 &read(&files.ca_path)?,
                 &read(&files.cert_path)?,
                 &read(&files.key_path)?,
@@ -1761,7 +1733,7 @@ pub async fn run_main(
         }
         // D39a: a plaintext dev or test cluster declares its origin.
         None => Arc::new(crate::audit_forward::GrpcForwardTransport::plaintext(
-            audit_peers.clone(),
+            admin_peers.clone(),
             audit_origin.fabric_id.clone(),
         )?),
     };
@@ -3131,21 +3103,12 @@ pub async fn run_main(
         let _ = advisory.recorder.set(Arc::clone(running.recorder()));
         Some(running)
     } else {
-        tracing::warn!("without KISEKI_DATA_DIR operations on data leave no audit records");
+        tracing::warn!(
+            "without KISEKI_DATA_DIR operations on data leave no audit records, and no quota \
+             limits how many there are in a second"
+        );
         None
     };
-    let records_of = |surface| {
-        let running = operation_records.as_ref()?;
-        Some(Arc::new(kiseki_gateway::recording::Edge::new(
-            surface,
-            Arc::clone(running.recorder()),
-            Arc::new(crate::operation_records::demands::ByTheControlPlane(
-                control_copy.clone(),
-            )),
-            Arc::clone(&tenant_key_cache),
-        )))
-    };
-
     // What `ControlService` keeps in the control-plane Raft (D28e, I-T4):
     // an approval then holds on every node, and past a restart. Without a
     // control plane, access requests stay on this node, in memory.
@@ -3164,21 +3127,39 @@ pub async fn run_main(
     };
     // I-T2: what other nodes count of a tenant that has a quota.
     let mut parts_elsewhere: Option<Arc<dyn kiseki_gateway::mem_gateway::PartsElsewhere>> = None;
+    let mut rates: Option<Arc<Rates>> = None;
     if let (Some(registry), Some(store)) = (&control_registry, &cluster_control_store) {
         use crate::quota_counts::{
-            needed, recount, ByRpc, QuotaCounts, RECOUNT_AFTER, RECOUNT_RESTS,
+            needed, recount, ByRpc, ByTheControlPlane, QuotaCounts, RECOUNT_AFTER, RECOUNT_RESTS,
         };
         let counts = QuotaCounts::new(ByRpc::new(Arc::clone(registry)));
         gw.set_parts_elsewhere(Arc::clone(&counts) as _);
         parts_elsewhere = Some(Arc::clone(&counts) as _);
+        rates = control_copy
+            .clone()
+            .map(|copy| Rates::new(Arc::new(ByTheControlPlane(copy))));
         let store = Arc::clone(store);
-        tokio::spawn(counts.run(move || needed(Arc::clone(&store))));
+        let to = rates.clone();
+        tokio::spawn(counts.run(to, move || needed(Arc::clone(&store))));
         tokio::spawn(recount(
             gw.compositions_handle(),
             RECOUNT_AFTER,
             RECOUNT_RESTS,
         ));
     }
+
+    let records_of = |surface| {
+        let running = operation_records.as_ref()?;
+        let edge = kiseki_gateway::recording::Edge::new(
+            surface,
+            Arc::clone(running.recorder()),
+            Arc::new(crate::operation_records::demands::ByTheControlPlane(
+                control_copy.clone(),
+            )),
+            Arc::clone(&tenant_key_cache),
+        );
+        Some(Arc::new(edge.with_rates(rates.clone())))
+    };
 
     // ADR-033 §1, I-A7: a bucket's first touch creates its namespace, recorded
     // first, in the control plane or, without one, in this node's store.
@@ -4535,8 +4516,11 @@ pub async fn run_main(
         .with_pool_mutations(pool_mutations)
         .with_log_store(log_for_admin)
         .with_event_streams(event_streams)
-        .with_quota_counts(gw.compositions_handle())
         .with_metrics(Arc::clone(&storage_admin_calls_counter));
+    if let Some(rates) = &rates {
+        storage_admin_handler =
+            storage_admin_handler.with_quota_counts(gw.compositions_handle(), Arc::clone(rates));
+    }
     if let (Some(ctrl), Some(raft)) = (
         cluster_control_store.as_ref(),
         raft_shard_store_for_admin.as_ref(),
@@ -4544,10 +4528,7 @@ pub async fn run_main(
         // ADR-033 §4: route SplitShard / MergeShards through the
         // control-plane Raft group so every node creates the new
         // per-shard Raft group locally on apply.
-        // `cfg.fabric_peers` doubles as the admin-RPC peer list
-        // because `StorageAdminService` is mounted on the data
-        // port — forwarding non-leader admin calls to the leader
-        // uses the same address.
+        // A node that is not the leader forwards admin calls to it.
         storage_admin_handler = storage_admin_handler
             .with_production_profile(audit_production)
             .with_cluster_control(
@@ -5311,9 +5292,8 @@ pub async fn run_advisory(
 #[cfg(test)]
 mod startup_peer_verdict_tests {
     use super::{
-        audit_forward_peers, audit_membership_verdict, audit_origin_fabric_id,
-        configured_audit_members, open_for_development, production_tls_verdict, s3_access,
-        startup_peer_verdicts, S3Access,
+        audit_membership_verdict, audit_origin_fabric_id, configured_audit_members,
+        open_for_development, production_tls_verdict, s3_access, startup_peer_verdicts, S3Access,
     };
     use crate::config::TlsFiles;
     use kiseki_common::ids::OrgId;
@@ -5514,33 +5494,6 @@ mod startup_peer_verdict_tests {
             configured_audit_members(1, &[]),
             [(1, "localhost:9103".to_owned())].into()
         );
-    }
-
-    /// 2d-3c review F2: without a management listener, a voter missing
-    /// from the fabric peers is reached on its Raft host's data port; given
-    /// fabric peers win; with a management listener nothing is derived.
-    #[test]
-    fn audit_forward_peers_cover_every_voter() {
-        let raft = vec![
-            (1, "n1.example.org:9300".to_owned()),
-            (2, "n2.example.org:9300".to_owned()),
-        ];
-        assert_eq!(
-            audit_forward_peers(&[], false, &raft, 9100),
-            vec![
-                (1, "n1.example.org:9100".to_owned()),
-                (2, "n2.example.org:9100".to_owned())
-            ]
-        );
-        let fabric = vec![(2, "127.0.0.1:20002".to_owned())];
-        assert_eq!(
-            audit_forward_peers(&fabric, false, &raft, 9100),
-            vec![
-                (2, "127.0.0.1:20002".to_owned()),
-                (1, "n1.example.org:9100".to_owned())
-            ]
-        );
-        assert_eq!(audit_forward_peers(&fabric, true, &raft, 9100), fabric);
     }
 }
 

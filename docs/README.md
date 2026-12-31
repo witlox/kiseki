@@ -71,8 +71,8 @@ soll, the gap is tracked in `specs/escalations/`, as summarised below.
   access is out of scope by design. Under default dedup, whether two
   tenants hold the same plaintext, and plaintext lengths, are
   observable by design (I-T1; theorem D12). How much a
-  tenant and each of its buckets may store is limited by quotas (I-T2); a
-  limit on operations a second is not built yet.
+  tenant and each of its buckets may store, and how many operations a
+  second a tenant may ask for, is limited by quotas (I-T2).
 
 - **OIDC and mTLS authentication** -- Keycloak (or any OIDC provider)
   for identity; Cluster CA-signed mTLS certificates for data-fabric

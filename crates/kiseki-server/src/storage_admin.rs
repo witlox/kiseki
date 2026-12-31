@@ -26,6 +26,7 @@ use kiseki_chunk_cluster::scrub_scheduler::ScrubScheduler;
 use kiseki_common::ids::{ChunkId, ShardId};
 use kiseki_composition::composition::CompositionStore;
 use kiseki_control::control_audit::reason;
+use kiseki_gateway::rates::Rates;
 use kiseki_log::traits::LogOps;
 use kiseki_proto::v1 as pb;
 use kiseki_proto::v1::storage_admin_service_server::StorageAdminService;
@@ -89,7 +90,7 @@ pub struct StorageAdminGrpc {
     /// ADR-047 R3-13: the requests to force a node out, and what this node's shards lack.
     forced: Option<Forced>,
     /// See [`Self::with_quota_counts`].
-    compositions: Option<Arc<CompositionStore>>,
+    counted: Option<(Arc<CompositionStore>, Arc<Rates>)>,
     /// Whether the cluster runs under the production profile. Production
     /// refuses a plaintext `SubmitControlCommand` (D41).
     production: bool,
@@ -185,7 +186,7 @@ impl StorageAdminGrpc {
             provider_keys: None,
             policies: None,
             forced: None,
-            compositions: None,
+            counted: None,
             production: false,
             scrub: None,
             pool_mutations: None,
@@ -577,10 +578,15 @@ impl StorageAdminGrpc {
         self
     }
 
-    /// Builder: tell the other nodes what this one counts of `compositions` (`I-T2`).
+    /// Builder: tell the other nodes what this one counts of `compositions` and lets in by `rates`
+    /// (`I-T2`).
     #[must_use]
-    pub(crate) fn with_quota_counts(mut self, compositions: Arc<CompositionStore>) -> Self {
-        self.compositions = Some(compositions);
+    pub(crate) fn with_quota_counts(
+        mut self,
+        compositions: Arc<CompositionStore>,
+        rates: Arc<Rates>,
+    ) -> Self {
+        self.counted = Some((compositions, rates));
         self
     }
 
@@ -1892,9 +1898,9 @@ impl StorageAdminService for StorageAdminGrpc {
     ) -> Result<Response<pb::QuotaCountsResponse>, Status> {
         self.with_obs("StorageAdminService.QuotaCounts", || async move {
             self.only_a_node(&req, QUOTA_COUNTS)?;
-            let of = self.compositions.as_ref();
-            let of = of.ok_or_else(|| Status::unimplemented("no quotas on this node"))?;
-            Ok(Response::new(crate::quota_counts::told(of)))
+            let of = self.counted.as_ref();
+            let (of, rates) = of.ok_or_else(|| Status::unimplemented("no quotas on this node"))?;
+            Ok(Response::new(crate::quota_counts::told(of, rates)))
         })
         .await
     }

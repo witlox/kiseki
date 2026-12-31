@@ -1,7 +1,7 @@
 --- a/crates/kiseki-gateway/src/native/recording.rs
 +++ b/crates/kiseki-gateway/src/native/recording.rs
-@@ -29,7 +29,7 @@
-     fn asked(&self) -> Asked<'_> {
+@@ -38,7 +38,7 @@
+     fn asked(&self, counts: Counts) -> Asked<'_> {
          let shown = match self.principal.cert_san_canonical() {
              // A plaintext listener, outside of production.
 -            "" => "unauthenticated",

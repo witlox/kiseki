@@ -1,11 +1,12 @@
 --- a/crates/kiseki-control/src/grpc/quotas.rs
 +++ b/crates/kiseki-control/src/grpc/quotas.rs
-@@ -88,7 +88,7 @@
-         }
-         if [change.data_ops, change.metadata_ops]
-             .iter()
--            .any(|ops| ops.is_some_and(|ops| ops != 0))
-+            .any(|ops| ops.is_some_and(|ops| ops != 0) && false)
-         {
-             return Err(Status::unimplemented(
-                 "only the capacity can be limited yet; nothing was changed",
+@@ -101,7 +101,8 @@
+             after: change.of(before),
+         };
+         audited(recorder, actor, action, move || async move {
+-            kept.set(whose, change).await
++            let _ = &kept;
++            Ok(())
+         })
+         .await?;
+         Ok(Response::new(pb::SetQuotaResponse {}))

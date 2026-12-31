@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -370,7 +370,7 @@
+         let mut there = self.may_be_stored();
+         let before = there.len();
+         there.retain(|_, since| since.elapsed() < NOT_KNOWN_FOR);
+-        if there.len() < before {
++        if before > 0 {
+             self.renew_verifier();
+         }
+     }

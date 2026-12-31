@@ -10,13 +10,14 @@ use std::sync::Arc;
 
 use kiseki_audit::operations::{Operation, Outcome};
 use kiseki_common::rights::Requester;
-use kiseki_proto::native_contract::posix_errno::Fenced;
+use kiseki_proto::native_contract::posix_errno::{Fenced, PosixErrno};
 use kiseki_proto::native_contract::RequestPrincipal;
 use kiseki_proto::v1::native as np;
 use tonic::{Code, Status};
 
 use super::server::{validate_idempotency_key, ServerImpl};
-use crate::recording::Asked;
+use crate::rates::Counts;
+use crate::recording::{Asked, Stopped};
 
 /// Who asks for what.
 pub(super) struct Asking<'a> {
@@ -34,7 +35,7 @@ impl<'a> Asking<'a> {
         Self { under, ..self }
     }
 
-    fn asked(&self) -> Asked<'_> {
+    fn asked(&self, counts: Counts) -> Asked<'_> {
         let shown = match self.principal.cert_san_canonical() {
             // A plaintext listener, outside of production.
             "" => "unauthenticated",
@@ -48,6 +49,7 @@ impl<'a> Asking<'a> {
             workflow: uuid::Uuid::parse_str(&self.control.workflow_ref).ok(),
             // The first is of the request's file.
             token: self.under.first().map(|proof| proof.fencing_token),
+            counts,
         }
     }
 }
@@ -81,8 +83,9 @@ impl ServerImpl {
     /// is refused, and that is recorded.
     ///
     /// # Errors
-    /// What `act` says, or that there can be no record of it: nothing was done then, and the
-    /// answer is the same whatever the rights are.
+    /// What `act` says, or that there can be no record of it, or that the tenant asks for more in
+    /// a second than it may: nothing was done then, and the answer is the same whatever the
+    /// rights are.
     pub(super) async fn recorded<T>(
         &self,
         by: &Asking<'_>,
@@ -99,10 +102,14 @@ impl ServerImpl {
             Ok(_) => Outcome::Done,
             Err(status) => refusal(by.operation, status),
         };
-        let done = edge.run(by.asked(), act, ended).await;
-        done.unwrap_or_else(|_| {
-            let why = "the audit log cannot take a record of this request now; try again";
-            Err(Status::unavailable(why))
+        let done = edge.run(by.asked(Counts::Yes), act, ended).await;
+        done.unwrap_or_else(|why| {
+            Err(Status::unavailable(match why {
+                Stopped::NoRecord => {
+                    "the audit log cannot take a record of this request now; try again"
+                }
+                Stopped::TooMany => PosixErrno::TooMany.as_str(),
+            }))
         })
     }
 
@@ -114,7 +121,7 @@ impl ServerImpl {
             let ended = refusal(Operation::Look, why);
             let nothing = std::future::ready(());
             // It is refused either way.
-            let _ = edge.run(by.asked(), nothing, |()| ended).await;
+            let _ = edge.run(by.asked(Counts::Not), nothing, |()| ended).await;
         }
     }
 }
