@@ -43,6 +43,7 @@ pub struct ControlGrpc {
     pub(super) pin_limits: Option<Arc<dyn crate::read_pins::PinLimits>>,
     /// `I-L13`: which shards are kept. `None` refuses to set it.
     pub(super) kept_shards: Option<Arc<dyn crate::kept_shards::KeptShards>>,
+    pub(super) first_shards: Option<Arc<dyn crate::first_shards::FirstShards>>,
     /// `I-K14`: whose data is compressed. `None` refuses to turn it on.
     pub(super) compression: Option<Arc<dyn crate::compression::Compression>>,
     /// `I-T2`: how much each tenant may take. `None` refuses to set a limit.
@@ -86,6 +87,7 @@ impl ControlGrpc {
             rights: None,
             pin_limits: None,
             kept_shards: None,
+            first_shards: None,
             compression: None,
             quotas: None,
             advisory_policies: None,
@@ -167,6 +169,14 @@ impl ControlGrpc {
     #[must_use]
     pub fn with_kept_shards(mut self, kept: Arc<dyn crate::kept_shards::KeptShards>) -> Self {
         self.kept_shards = Some(kept);
+        self
+    }
+
+    /// `I-L10`: keep in `kept` (the control-plane Raft) the bounds of tenants, and make buckets
+    /// there.
+    #[must_use]
+    pub fn with_first_shards(mut self, kept: Arc<dyn crate::first_shards::FirstShards>) -> Self {
+        self.first_shards = Some(kept);
         self
     }
 
@@ -1178,6 +1188,30 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::KeepShardsResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.KeepShards");
         self.keep_shards_of(request).await
+    }
+
+    async fn get_shard_bounds(
+        &self,
+        request: Request<pb::GetShardBoundsRequest>,
+    ) -> Result<Response<pb::GetShardBoundsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetShardBounds");
+        self.shard_bounds(request).await
+    }
+
+    async fn set_shard_bounds(
+        &self,
+        request: Request<pb::SetShardBoundsRequest>,
+    ) -> Result<Response<pb::SetShardBoundsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetShardBounds");
+        self.change_shard_bounds(request).await
+    }
+
+    async fn make_bucket(
+        &self,
+        request: Request<pb::MakeBucketRequest>,
+    ) -> Result<Response<pb::MakeBucketResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.MakeBucket");
+        self.bucket_made(request).await
     }
 
     async fn get_compression(

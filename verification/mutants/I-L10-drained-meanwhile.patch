@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -123,7 +123,6 @@
+                     "the bounds were changed meanwhile; ask again",
+                 ));
+             }
+-            here.still_take_shards(&nodes).await?;
+             let told = here.propose(made).await;
+             settled(&here.control, namespace, change, told).await?;
+             Ok(one)

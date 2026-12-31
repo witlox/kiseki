@@ -18,6 +18,7 @@ pub mod compression;
 pub mod control_audit;
 pub mod error;
 pub mod federation;
+pub mod first_shards;
 pub mod flavor;
 #[allow(
     clippy::result_large_err,

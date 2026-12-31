@@ -552,6 +552,20 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the tenant's audit trail says that it was turned on
     And the admin of a tenant that is tagged HIPAA itself cannot turn it on
 
+  # I-L10, ADR-033 §1a: a tenant's admin makes a bucket that begins with several shards, within the
+  # bounds that a cluster admin sets, and gets no right to its data by that.
+  # Mutants: verification/mutants/I-L10.patch (resolve_tenant_requested_shards is turned around)
+  # and I-L10-leaders-in-one-place.patch (the first node leads all of them).
+  @integration @multi-node @cross-node
+  Scenario: A tenant's admin makes a bucket with several shards, within the bounds that it is given (I-L10)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a tenant whose admin gets no bucket with four shards, since nobody set bounds for it
+    When a cluster admin allows the tenant two to six shards for a bucket
+    Then its admin gets no bucket with seven shards or with one, and one with four
+    And every node has the four shards of it, and more than one node leads them
+    And a client of the tenant writes objects into it once its admin lets it, and reads them from every node
+    And the tenant's audit trail has the bounds, and who made the bucket with how many shards
+
   # I-T2, ADR-025: a tenant stores no more than the cluster's admin lets it,
   # and no more than its own admin does, whichever nodes its clients go to.
   # What one node lets in the others count a moment later, the parts of an

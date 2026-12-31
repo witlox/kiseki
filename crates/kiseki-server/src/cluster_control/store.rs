@@ -94,6 +94,13 @@ pub trait ApplyHook: Send + Sync + 'static {
         leader_node: NodeId,
     );
 
+    /// The shards of a new namespace, before `on_create_namespace` is called for each of them.
+    /// To open one takes about half a second, and the control plane's log waits meanwhile: they
+    /// are opened side by side here. Default no-op.
+    fn on_create_shards(&self, tenant_id: OrgId, shards: &[ShardId]) {
+        let _ = (tenant_id, shards);
+    }
+
     /// Called once per `CreateNamespace` command (after the per-shard
     /// `on_create_namespace` calls) AND once per namespace on
     /// `install_snapshot`. GH #192: this is the gateway-side
@@ -292,6 +299,25 @@ struct Shards {
     closed: std::sync::Mutex<BTreeMap<uuid::Uuid, ClosedShard>>,
 }
 
+/// So many shards of a new namespace are opened at the same time (measured, ADR-033 §1a).
+const AT_ONCE: usize = 32;
+
+/// Do `each` of all, [`AT_ONCE`] at a time.
+fn side_by_side<T: Sync>(all: &[T], each: impl Fn(&T) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|threads| {
+        for _ in 0..all.len().min(AT_ONCE) {
+            threads.spawn(|| {
+                while let Some(one) =
+                    all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    each(one);
+                }
+            });
+        }
+    });
+}
+
 impl Shards {
     /// What the opener's thread does with a job.
     fn work(&self, job: Job) -> Result<(), String> {
@@ -355,6 +381,18 @@ impl Shards {
                 tracing::warn!(shard = %gone.0, error = %e, "the files of a closed shard stay for now");
             }
         }
+    }
+
+    /// Stops the process, as [`ShardStoreApplyHook::on_create_namespace`] does, if one cannot be
+    /// opened.
+    fn open_side_by_side(&self, tenant_id: OrgId, shards: &[ShardId]) {
+        // A hydrator is a task of the runtime that applies the command.
+        let here = tokio::runtime::Handle::try_current().ok();
+        side_by_side(shards, |shard| {
+            let _inside = here.as_ref().map(tokio::runtime::Handle::enter);
+            self.create_shard_idempotent(*shard, tenant_id, None)
+                .expect("only the new shard of a split tells that it cannot be opened");
+        });
     }
 
     /// `parent`: the shard whose split makes this one (I-L17).
@@ -617,6 +655,12 @@ impl ApplyHook for ShardStoreApplyHook {
         // adding it here would double-init the same group.
         if leader_node.0 == self.self_node_id {
             self.raft_store.begin_shard_when_safe(shard_id);
+        }
+    }
+
+    fn on_create_shards(&self, tenant_id: OrgId, shards: &[ShardId]) {
+        if shards.len() > 1 {
+            self.shards.open_side_by_side(tenant_id, shards);
         }
     }
 
@@ -1277,6 +1321,10 @@ impl OpenRaftControlStore {
             } => {
                 for s in shards {
                     hook.on_shard_members(s.shard_id, &s.members);
+                }
+                let ids: Vec<_> = shards.iter().map(|s| s.shard_id).collect();
+                hook.on_create_shards(*tenant_id, &ids);
+                for s in shards {
                     hook.on_create_namespace(namespace_id, *tenant_id, s.shard_id, s.leader_node);
                 }
                 // GH #192: gateway-side namespace registration —
@@ -1350,6 +1398,7 @@ impl OpenRaftControlStore {
             | ControlCommand::SetSplitsByItself { .. }
             | ControlCommand::SetMergesByItself { .. }
             | ControlCommand::KeepShards { .. }
+            | ControlCommand::SetShardBounds { .. }
             // The advisory service looks at what holds with each call and hint.
             | ControlCommand::SetAdvisoryPolicy { .. }
             // The leader asks the state machine each hour.
@@ -1785,6 +1834,47 @@ mod tests {
         std::mem::forget(shards);
     }
 
+    /// ADR-033 §1a: the log waits until all of them are open, so they are opened side by side.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_shards_of_a_namespace_are_opened_side_by_side() {
+        let dir = tempfile::tempdir().expect("dir");
+        let here = Some(dir.path().to_path_buf());
+        let shards = Arc::new(kiseki_log::RaftShardStore::new(1, BTreeMap::new(), here));
+        let hook = ShardStoreApplyHook::new(Arc::clone(&shards), 1);
+        let id = |n| ShardId(Uuid::from_u128(n));
+        let tenant = OrgId(Uuid::from_u128(7));
+        hook.on_create_shards(tenant, &[id(1)]);
+        assert!(!shards.has_shard(id(1)), "one alone is opened as before");
+        let some: Vec<ShardId> = (1..=5).map(id).collect();
+        hook.on_create_shards(tenant, &some);
+        for id in some {
+            assert!(shards.has_shard(id));
+            assert_eq!(shards.shard_tenant(id), Some(tenant));
+        }
+        // Its runtime must not end in async code.
+        std::mem::forget(shards);
+    }
+
+    /// Each waits until the others are there too.
+    #[test]
+    fn so_many_are_done_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let all: Vec<usize> = (0..2 * AT_ONCE).collect();
+        let (inside, most, done) = <(AtomicUsize, AtomicUsize, AtomicUsize)>::default();
+        side_by_side(&all, |_| {
+            most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while most.load(Ordering::SeqCst) < AT_ONCE && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(most.load(Ordering::SeqCst), AT_ONCE);
+            inside.fetch_sub(1, Ordering::SeqCst);
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!((most.into_inner(), done.into_inner()), (AT_ONCE, all.len()));
+        side_by_side(&all[..0], |_| panic!("there is none"));
+    }
+
     /// Single-node smoke: create namespace via Raft, observe it in
     /// the state machine after submit returns.
     #[tokio::test]
@@ -1877,10 +1967,15 @@ mod tests {
     #[derive(Default)]
     struct RecordingHook {
         creates: std::sync::Mutex<Vec<(String, ShardId)>>,
+        together: std::sync::Mutex<Vec<Vec<ShardId>>>,
         namespaces: std::sync::Mutex<Vec<(String, OrgId, NamespaceFidelity)>>,
     }
 
     impl ApplyHook for RecordingHook {
+        fn on_create_shards(&self, _t: OrgId, shards: &[ShardId]) {
+            assert!(self.creates.lock().unwrap().is_empty(), "before each alone");
+            self.together.lock().unwrap().push(shards.to_vec());
+        }
         fn on_create_namespace(&self, ns: &str, _t: OrgId, shard_id: ShardId, _l: NodeId) {
             self.creates.lock().unwrap().push((ns.to_owned(), shard_id));
         }
@@ -1931,6 +2026,9 @@ mod tests {
             2,
             "one on_create_namespace per shard",
         );
+        let both = vec![0x10, 0x11].into_iter();
+        let both: Vec<_> = both.map(|n| ShardId(Uuid::from_u128(n))).collect();
+        assert_eq!(*hook.together.lock().unwrap(), [both], "side by side");
         let namespaces = hook.namespaces.lock().unwrap();
         assert_eq!(
             namespaces.as_slice(),

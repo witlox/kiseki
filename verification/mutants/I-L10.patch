@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/shard_topology_kernel.rs
++++ b/crates/kiseki-control/src/shard_topology_kernel.rs
+@@ -54,7 +54,7 @@
+     min_shards: u32,
+     max_shards: u32,
+ ) -> u32 {
+-    if requested > max_shards {
++    if requested < max_shards {
+         0
+     } else if requested < min_shards {
+         min_shards

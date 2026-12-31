@@ -8,10 +8,11 @@ use kiseki_control::shard_topology::ShardTopologyConfig;
 use kiseki_log::raft::MembershipView;
 
 use super::quiet::{is_quiet, Ceilings, One, Pair};
+use super::room::AskedPair;
 use super::{
-    audit_text, decide, Answer, AskedPair, AuditText, BTreeMap, BTreeSet, ControlCommand,
-    ControlResponse, Duration, HashMap, Held, Instant, Memory, NamespaceId, NodeId, ShardId,
-    Shards, SplitsByItself, Topology,
+    ask, audit_text, decide, Answer, AuditText, BTreeMap, BTreeSet, ControlCommand,
+    ControlResponse, Duration, HashMap, Held, Instant, Memory, NamespaceId, NodeId, Question,
+    ShardId, Shards, SplitsByItself, Topology,
 };
 use crate::cluster_control::merges::leaves_enough;
 use crate::cluster_control::state_machine::ShardSnapshot;
@@ -20,9 +21,6 @@ use crate::cluster_control::state_machine::ShardSnapshot;
 /// its keys for as long as they take to change hands, and while the others do no reference that it
 /// has counted can be given up (measured, ADR-033 §3b).
 const LARGE: u64 = 100_000;
-
-/// So long a node may take to answer. Its hydrators have two seconds of it.
-const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
 /// So long the leader of a shard may take to say how far it has come.
 const LEADER_WITHIN: Duration = Duration::from_secs(2);
@@ -424,16 +422,16 @@ impl SplitsByItself {
         let namespaces: BTreeSet<uuid::Uuid> = asked.iter().map(|(a, _)| a.namespace.0).collect();
         let namespaces: Vec<_> = namespaces.into_iter().map(NamespaceId).collect();
         let pairs: Vec<AskedPair> = asked.iter().map(|(_, question)| *question).collect();
-        let (of, pairs) = (&namespaces, &pairs);
-        let others = nodes.into_iter().map(|node| async move {
-            let answer = tokio::time::timeout(ANSWER_WITHIN, self.ask_one(node, of, pairs));
-            (node, answer.await.unwrap_or(Answer::Silent))
-        });
-        let here = async {
-            let says = self.room.says(namespaces.clone(), pairs.clone());
-            let says = tokio::time::timeout(ANSWER_WITHIN, says).await;
-            says.map_or(Answer::Silent, Answer::Says)
+        let question = Question {
+            namespaces,
+            pairs,
+            shards: 0,
         };
+        let others = nodes.into_iter().map(|node| {
+            let question = &question;
+            async move { (node, ask(&self.registry, node, question).await) }
+        });
+        let here = self.room.answer(question.clone());
         let (others, here) = tokio::join!(futures::future::join_all(others), here);
         let mut says: BTreeMap<u64, Answer> = others.into_iter().collect();
         says.insert(self.node_id, here);

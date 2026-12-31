@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -477,7 +477,7 @@
+@@ -484,7 +484,7 @@
              quotas: self.quotas.clone(),
              by_itself: self.by_itself,
              closed_shards: self.closed_shards.clone(),
 -            maintenance: self.maintenance.clone(),
 +            maintenance: InMaintenance::default(),
              merging: self.merging.clone(),
+             shard_bounds: self.shard_bounds.clone(),
          }
-     }

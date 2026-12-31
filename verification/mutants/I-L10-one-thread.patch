@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -306,7 +306,7 @@
+ fn side_by_side<T: Sync>(all: &[T], each: impl Fn(&T) + Sync) {
+     let next = std::sync::atomic::AtomicUsize::new(0);
+     std::thread::scope(|threads| {
+-        for _ in 0..all.len().min(AT_ONCE) {
++        for _ in 0..all.len().min(1) {
+             threads.spawn(|| {
+                 while let Some(one) =
+                     all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))

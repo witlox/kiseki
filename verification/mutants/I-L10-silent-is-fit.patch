@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -291,7 +291,7 @@
+                 Answer::IsOlder => "has an older version",
+                 Answer::Silent => {
+                     let since = *silent.entry(*node).or_insert(now);
+-                    if !voters.contains(node) && now.duration_since(since) >= AWAY {
++                    if now.duration_since(since) >= AWAY {
+                         continue;
+                     }
+                     "does not answer"

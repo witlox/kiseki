@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/by_itself/room.rs b/crates/kiseki-server/src/by_itself/room.rs
 --- a/crates/kiseki-server/src/by_itself/room.rs
 +++ b/crates/kiseki-server/src/by_itself/room.rs
-@@ -160,7 +160,7 @@
+@@ -193,7 +193,7 @@
          let says = tokio::task::spawn_blocking(move || {
              of.retain(|ns| here.compositions.used_as_files(*ns).unwrap_or(true));
              Says {
--                room: here.has_room(),
-+                room: here.has_room() || !here.dirs.is_empty(),
+-                room: here.has_room(shards),
++                room: here.has_room(shards) || !here.dirs.is_empty(),
                  as_files: of,
                  pairs: Vec::new(),
              }

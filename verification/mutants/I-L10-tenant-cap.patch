@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -815,7 +815,7 @@
+     let (shards, more) = (Shards::of(map), more as usize);
+     let has = shards.of_tenant.get(&tenant).copied().unwrap_or(0);
+     let (of_cluster, most) = (most.of_cluster, most.of_tenant);
+-    if has.saturating_add(more) > most {
++    if has.saturating_add(more) > most + 1 {
+         return Err(Full::Tenant { has, most });
+     }
+     let (has, most) = (shards.all, of_cluster);

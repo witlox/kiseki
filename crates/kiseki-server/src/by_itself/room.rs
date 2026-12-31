@@ -12,6 +12,7 @@ use kiseki_composition::persistent::PersistentStoreError;
 use kiseki_proto::v1 as pb;
 
 use super::quiet::{Pair, Quiet};
+use super::Answer;
 
 use crate::system_disk::{compute_capacity, NodeMetadataCapacity};
 
@@ -25,6 +26,30 @@ pub(crate) struct Says {
     /// One for each pair that was asked about.
     pub(crate) pairs: Vec<OfPair>,
 }
+
+/// What a node is asked.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Question {
+    /// Which of these it knows as file systems.
+    pub(crate) namespaces: Vec<NamespaceId>,
+    /// Whether these can be merged.
+    pub(crate) pairs: Vec<AskedPair>,
+    /// Whether it has room for so many new shards. 0: for one.
+    pub(crate) shards: u32,
+}
+
+impl Question {
+    /// So long an answer may take. Splits are asked about once a minute, before all else; the
+    /// hydrators have [`FOLLOWS_WITHIN`] of the time for pairs.
+    pub(super) fn answer_within(&self) -> Duration {
+        let is_of_a_split = self.pairs.is_empty() && self.shards == 0;
+        Duration::from_secs(if is_of_a_split { 3 } else { 10 })
+    }
+}
+
+/// So much of the disk each of several new shards has to find (measured: 0.25 MiB while it is
+/// empty, ADR-033 §1a).
+const OF_A_SHARD: u64 = 4 << 20;
 
 /// Two shards that are to be merged, as a node is asked about them (ADR-034 §4a).
 #[derive(Clone, Copy, Debug)]
@@ -107,9 +132,17 @@ impl Room {
         self.quiet.lock().lock_or_die("by_itself.quiet")
     }
 
-    /// Whether the node can split a shard of the namespaces `of`, or merge the `pairs`.
-    pub(crate) async fn says(&self, of: Vec<NamespaceId>, pairs: Vec<AskedPair>) -> Says {
-        let (mut says, pairs) = tokio::join!(self.has(of), self.of_pairs(&pairs));
+    /// [`Room::says`], as other nodes answer it.
+    pub(crate) async fn answer(&self, asked: Question) -> Answer {
+        let says = tokio::time::timeout(asked.answer_within(), self.says(asked)).await;
+        says.map_or(Answer::Silent, Answer::Says)
+    }
+
+    /// Whether the node can split a shard of the namespaces, merge the pairs, or open so many
+    /// new shards.
+    pub(crate) async fn says(&self, asked: Question) -> Says {
+        let has = self.has(asked.namespaces, asked.shards);
+        let (mut says, pairs) = tokio::join!(has, self.of_pairs(&asked.pairs));
         says.pairs = pairs;
         says
     }
@@ -154,13 +187,13 @@ impl Room {
         there.into_iter().all(|there| there.unwrap_or(false))
     }
 
-    async fn has(&self, mut of: Vec<NamespaceId>) -> Says {
+    async fn has(&self, mut of: Vec<NamespaceId>, shards: u32) -> Says {
         let here = self.clone();
         // It runs `df`, and reads the store.
         let says = tokio::task::spawn_blocking(move || {
             of.retain(|ns| here.compositions.used_as_files(*ns).unwrap_or(true));
             Says {
-                room: here.has_room(),
+                room: here.has_room(shards),
                 as_files: of,
                 pairs: Vec::new(),
             }
@@ -169,15 +202,16 @@ impl Room {
         says.await.unwrap_or_default()
     }
 
-    fn has_room(&self) -> bool {
+    fn has_room(&self, shards: u32) -> bool {
+        let more = u64::from(shards.saturating_sub(1)) * OF_A_SHARD;
         let mut dirs = self.dirs.iter();
-        dirs.all(|dir| is_below(&compute_capacity(dir, self.soft_pct, 100)))
+        dirs.all(|dir| is_below(&compute_capacity(dir, self.soft_pct, 100), more))
     }
 }
 
 /// A disk that does not say how full it is counts as one that has room.
-fn is_below(disk: &NodeMetadataCapacity) -> bool {
-    disk.total_bytes == 0 || disk.used_bytes < disk.soft_limit_bytes
+fn is_below(disk: &NodeMetadataCapacity, more: u64) -> bool {
+    disk.total_bytes == 0 || disk.used_bytes.saturating_add(more) < disk.soft_limit_bytes
 }
 
 #[cfg(test)]
@@ -186,6 +220,52 @@ mod tests {
     use kiseki_composition::rights::JudgedBy;
 
     use super::*;
+
+    fn about(pairs: Vec<AskedPair>) -> Question {
+        Question {
+            pairs,
+            ..Question::default()
+        }
+    }
+
+    fn of_files(namespace: NamespaceId) -> Question {
+        Question {
+            namespaces: vec![namespace],
+            ..Question::default()
+        }
+    }
+
+    #[test]
+    fn who_is_asked_about_pairs_has_time_to_catch_up() {
+        let pair = AskedPair {
+            pair: (ShardId(uuid::Uuid::nil()), ShardId(uuid::Uuid::nil())),
+            upto: (SequenceNumber(0), SequenceNumber(0)),
+            quiet: Duration::ZERO,
+        };
+        assert!(about(vec![pair]).answer_within() > FOLLOWS_WITHIN * 4);
+        let of_shards = Question {
+            shards: 1,
+            ..Question::default()
+        };
+        assert!(of_shards.answer_within() > Question::default().answer_within());
+    }
+
+    /// `I-L10`: many new shards need more than one does.
+    #[test]
+    fn room_is_asked_for_as_many_shards_as_there_will_be() {
+        let disk = |used_bytes| NodeMetadataCapacity {
+            total_bytes: 1 << 40,
+            used_bytes,
+            soft_limit_bytes: 1 << 30,
+            ..compute_capacity(std::path::Path::new("/"), 50, 100)
+        };
+        let nearly = disk((1 << 30) - 8 * OF_A_SHARD);
+        assert!(is_below(&nearly, 7 * OF_A_SHARD));
+        assert!(!is_below(&nearly, 8 * OF_A_SHARD));
+        let here = room(vec!["/".into()], 100);
+        assert!(here.has_room(0) && here.has_room(1));
+        assert!(!here.has_room(u32::MAX), "2^54 bytes");
+    }
 
     fn room(dirs: Vec<PathBuf>, soft_pct: u8) -> Room {
         Room {
@@ -247,10 +327,10 @@ mod tests {
         let mut expected = vec![false; 9];
         expected[0] = true;
         let began = Instant::now();
-        assert_eq!(follows(&room.says(vec![], asked).await), expected);
+        assert_eq!(follows(&room.says(about(asked)).await), expected);
         assert!(began.elapsed() < FOLLOWS_WITHIN * 2, "once for all of them");
         // One that is only a moment behind is waited for.
-        let (late, ()) = tokio::join!(room.says(vec![], vec![says(1, 3)]), async {
+        let (late, ()) = tokio::join!(room.says(about(vec![says(1, 3)])), async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             apply(batch(3, 5, None, false));
         });
@@ -274,7 +354,7 @@ mod tests {
                 upto: (SequenceNumber(0), SequenceNumber(0)),
                 quiet,
             };
-            async move { room.says(vec![], vec![asked]).await.pairs[0].is_quiet }
+            async move { room.says(about(vec![asked])).await.pairs[0].is_quiet }
         };
         assert!(!is_quiet(Duration::ZERO).await);
         room.quiet().look(&[(pair, [[0; 32]; 3])].into(), then);
@@ -286,7 +366,7 @@ mod tests {
     async fn a_node_says_no_when_one_of_its_disks_is_at_its_limit() {
         let dir = tempfile::tempdir().unwrap();
         let of = NamespaceId(uuid::Uuid::from_u128(1));
-        let says = |dirs, pct| async move { room(dirs, pct).says(vec![of], vec![]).await };
+        let says = |dirs, pct| async move { room(dirs, pct).says(of_files(of)).await };
         let here = dir.path().to_path_buf();
         let yes = Says {
             room: true,

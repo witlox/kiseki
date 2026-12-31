@@ -323,6 +323,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "SetMaintenance"
                     | "SetMergesByItself"
                     | "KeepShards"
+                    | "SetShardBounds"
                     | "SetAdvisoryPolicy"
                     | "RecordKeyCount"
             ) =>

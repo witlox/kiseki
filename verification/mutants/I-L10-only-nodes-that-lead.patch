@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -361,7 +361,6 @@
+             for shard in shards {
+                 let health = LogOps::shard_health(&*self.shards, shard).await;
+                 if !health.is_ok_and(|health| health.leader.is_some()) {
+-                    without.push(shard);
+                 }
+             }
+             if without.is_empty() || Instant::now() >= deadline {

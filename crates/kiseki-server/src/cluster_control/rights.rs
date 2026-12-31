@@ -136,7 +136,7 @@ impl KeptRights {
 }
 
 impl KeptRights {
-    /// What `namespace` gets from the start that an operator makes for `tenant`: what
+    /// What `namespace` gets from the start, with `change`, that an operator makes for `tenant`: what
     /// the tenant's settings give a new one. It has no maker in the tenant. `None`:
     /// there are no settings.
     ///
@@ -146,6 +146,7 @@ impl KeptRights {
         &self,
         tenant: OrgId,
         namespace: NamespaceId,
+        change: Uuid,
     ) -> Result<Option<SealedRecord>, RightsUnavailable> {
         let now = self.copy.confirm_now().await;
         now.map_err(|_| RightsUnavailable)?;
@@ -161,7 +162,7 @@ impl KeptRights {
             list: of_new_namespace(None, settings.what.new_namespace),
             policy: None,
         };
-        let (judged_by, change) = (JudgedBy::default(), Uuid::new_v4());
+        let judged_by = JudgedBy::default();
         SealedRecord::of_namespace(namespace, &rights, &judged_by, change, key.as_ref())
             .map(Some)
             .map_err(unread)

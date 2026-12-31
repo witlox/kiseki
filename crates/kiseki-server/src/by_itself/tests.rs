@@ -7,7 +7,7 @@ use crate::cluster_control::merges::PreparedMerge;
 use crate::cluster_control::splits::PreparedSplit;
 use crate::cluster_control::store::ShardStoreApplyHook;
 use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
-use kiseki_common::ids::OrgId;
+
 use kiseki_composition::composition::{CompositionOps as _, CompositionStore};
 
 pub(super) const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
@@ -729,4 +729,61 @@ fn shards_that_are_in_no_map_count() {
     };
     let shards = Shards::of(&many);
     assert_eq!((shards.all, shards.of_tenant[&TENANT]), (128 + 4, 502));
+}
+
+/// `I-L10`: whether there is room for one says nothing about many.
+#[test]
+fn a_node_that_was_not_asked_that_question_is_older() {
+    let says = |shards| pb::RoomForAShardResponse {
+        room: true,
+        shards,
+        ..Default::default()
+    };
+    let asked = |shards| Question {
+        shards,
+        ..Question::default()
+    };
+    let room = Answer::Says(Says {
+        room: true,
+        ..Says::default()
+    });
+    assert_eq!(Answer::of(says(7), &asked(7)), room);
+    assert_eq!(Answer::of(says(0), &asked(0)), room);
+    assert_eq!(Answer::of(says(0), &asked(7)), Answer::IsOlder);
+}
+
+/// `I-L10`: a tenant's admin leaves the last quarter to the splits.
+#[test]
+fn the_shards_that_a_tenants_admin_makes_are_counted_with_all_others() {
+    let shard = |n| crate::cluster_control::state_machine::ShardSnapshot {
+        shard_id: sid(n),
+        range_start: [0; 32],
+        range_end: [0xff; 32],
+        leader_node: NodeId(1),
+        members: Vec::new(),
+        split_from: None,
+    };
+    let other = OrgId(uuid::Uuid::from_u128(8));
+    let third = OrgId(uuid::Uuid::from_u128(9));
+    let map = |own: u128, others: u128| Topology {
+        namespaces: vec![
+            ("a".into(), TENANT, (0..own).map(shard).collect()),
+            ("b".into(), other, (0..others).map(shard).collect()),
+        ],
+        ..Topology::default()
+    };
+    let takes = |map: &Topology, tenant, more| takes_more(map, tenant, more, Most::default());
+    let of_tenant = |has| Err(Full::Tenant { has, most: 128 });
+    let of_cluster = |has| Err(Full::Cluster { has, most: 192 });
+    assert_eq!(takes(&map(120, 0), TENANT, 8), Ok(()));
+    assert_eq!(takes(&map(120, 0), TENANT, 9), of_tenant(120));
+    assert_eq!(takes(&map(100, 84), TENANT, 8), Ok(()));
+    assert_eq!(takes(&map(100, 84), TENANT, 9), of_cluster(184));
+    // Nobody counts for more than 128.
+    assert_eq!(takes(&map(300, 60), third, 4), Ok(()));
+    assert_eq!(takes(&map(300, 60), third, 5), of_cluster(188));
+    // One that a merge has left open is still there.
+    let mut left_open = map(120, 0);
+    left_open.merged_in.push("a".into());
+    assert_eq!(takes(&left_open, TENANT, 8), of_tenant(121));
 }

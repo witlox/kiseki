@@ -103,6 +103,7 @@ pub struct KisekiWorld {
     pub compressing: steps::compression::Compressing,
     pub bounded: steps::quotas::Bounded,
     pub by_itself: steps::by_itself::ByItself,
+    pub first_shards: steps::first_shards::FirstShards,
     pub maintained: steps::maintenance::Maintained,
     /// ADR-059: who a scenario has shown by tokens.
     pub people: steps::identity::People,
@@ -196,6 +197,7 @@ impl KisekiWorld {
             compressing: Default::default(),
             bounded: Default::default(),
             by_itself: steps::by_itself::ByItself::default(),
+            first_shards: steps::first_shards::FirstShards::default(),
             maintained: steps::maintenance::Maintained::default(),
             people: Default::default(),
             telemetry: Default::default(),

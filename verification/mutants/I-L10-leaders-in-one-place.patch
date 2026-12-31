@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/shard_topology.rs
++++ b/crates/kiseki-control/src/shard_topology.rs
+@@ -195,7 +195,7 @@
+         let leader = if nodes.is_empty() {
+             NodeId(1)
+         } else {
+-            nodes[i as usize % nodes.len()]
++            nodes[i as usize % 1]
+         };
+ 
+         ranges.push(ShardRange {

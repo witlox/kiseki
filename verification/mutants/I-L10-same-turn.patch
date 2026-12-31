@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -388,7 +388,7 @@
+     let mut nodes: Vec<NodeId> = nodes.collect();
+     nodes.sort_unstable_by_key(|node| node.0);
+     let turn = namespace.0.as_u128() % (nodes.len() as u128).max(1);
+-    nodes.rotate_left(usize::try_from(turn).unwrap_or(0));
++    let _ = turn;
+     nodes
+ }
+ 

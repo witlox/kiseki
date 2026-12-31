@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -660,7 +660,7 @@
+ 
+     fn on_create_shards(&self, tenant_id: OrgId, shards: &[ShardId]) {
+         if shards.len() > 1 {
+-            self.shards.open_side_by_side(tenant_id, shards);
++            let _ = tenant_id;
+         }
+     }
+ 

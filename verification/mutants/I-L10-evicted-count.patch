@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -244,7 +244,7 @@
+     /// like that, and stop with the first node that does.
+     async fn are_enough(&self, nodes: &[NodeId]) -> Result<(), Status> {
+         let map = self.control.state().topology().await;
+-        let there = self.nodes.iter().filter(|node| !map.evicted.contains(node));
++        let there = self.nodes.iter().filter(|_| true);
+         let (takes, needs) = (nodes.len(), there.count().clamp(1, 3));
+         if takes >= needs {
+             return Ok(());

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -805,7 +805,7 @@
+     fn default() -> Self {
+         Self {
+             of_tenant: decide::OF_TENANT,
+-            of_cluster: decide::OF_CLUSTER / 4 * 3,
++            of_cluster: decide::OF_CLUSTER,
+         }
+     }
+ }

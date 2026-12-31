@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -653,7 +653,7 @@
+     let config = ShardTopologyConfig::default();
+     let shard_count = match requested_shards {
+         Some(n) if n > 0 => match u32::try_from(n) {
+-            Ok(v) if v <= HIGHEST => v,
++            Ok(v) => v,
+             _ => {
+                 return (
+                     StatusCode::BAD_REQUEST,

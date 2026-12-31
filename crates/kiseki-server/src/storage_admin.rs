@@ -1966,12 +1966,19 @@ impl StorageAdminService for StorageAdminGrpc {
             let pairs: Option<Vec<_>> = pairs.collect();
             let pairs = pairs
                 .ok_or_else(|| Status::invalid_argument("RoomForAShard: a pair without shards"))?;
-            let says = room.says(ids, pairs).await;
+            let shards = req.get_ref().shards;
+            let question = crate::by_itself::room::Question {
+                namespaces: ids,
+                pairs,
+                shards,
+            };
+            let says = room.says(question).await;
             let as_files = says.as_files.iter();
             Ok(Response::new(pb::RoomForAShardResponse {
                 room: says.room,
                 used_as_files: as_files.map(|ns| ns.0.as_bytes().to_vec()).collect(),
                 pairs: says.pairs.iter().map(|of| of.to_proto()).collect(),
+                shards,
             }))
         })
         .await
@@ -2893,6 +2900,8 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         // And which are merged (I-L13); a tenant's admin says which of its own to keep.
         | C::SetMergesByItself { .. }
         | C::KeepShards { .. }
+        // And how many shards the buckets of a tenant may begin with (I-L10): a cluster admin's.
+        | C::SetShardBounds { .. }
         // And whether the cluster is in maintenance (I-O6).
         | C::SetMaintenance { .. }
         // The leader's own, once it has asked every node (ADR-034 §2b).
@@ -7080,6 +7089,13 @@ mod tests {
                 false,
             ),
             (
+                C::SetShardBounds {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    bounds: None,
+                },
+                false,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -7128,7 +7144,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 39, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 40, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -7180,6 +7196,7 @@ mod tests {
             "SetMaintenance",
             "SetMergesByItself",
             "KeepShards",
+            "SetShardBounds",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

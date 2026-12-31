@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1032,7 +1032,7 @@
+                 ControlResponse::Applied
+             }
+             ControlCommand::SetShardBounds { tenant_id, bounds } => {
+-                if bounds.is_some_and(|bounds| !bounds.are_valid()) {
++                if false {
+                     let reason = "no such bounds can hold".to_owned();
+                     return ControlResponse::AccessRejected { reason };
+                 }

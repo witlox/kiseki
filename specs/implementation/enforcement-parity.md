@@ -17051,7 +17051,8 @@ shows; sending several pieces again.
 - After a restart each tombstoned row ever made costs one store lock in the sweep. Default: prune such rows.
 - Found beside it (triage of the open issues, read, not run): the hydrator skips a delta it cannot decrypt for
   good (`DeltaCodecError::Undecryptable` → `PermanentSkip`), so a node with a wrong key can miss an acknowledged
-  write (I-CP6, #368). Default: halt and alarm; skip only a shredded tenant's deltas.
+  write (I-CP6, #368). Default: halt and alarm; skip only a shredded tenant's deltas. *Fixed on 2026-12-24* (`b810d0be`): it stalls
+  and is tried again. So no issue was filed, although the owner agreed to one on 2026-12-31.
 
 **Multipart parts were joined in the order they arrived (2026-12-23).** Found while fixing the doubled part. S3 clients
 upload parts side by side, so an object could be acknowledged with its data in the wrong order, on every surface that
@@ -18110,7 +18111,7 @@ pairs of 27 sequences), `an_intent_enters_once_and_not_below_the_floor`. **Mutan
 bridge took "in the log" for "in the set", which is false once the floor has passed a write, so the floor half of the
 kernel was not used. The premise now says "below the floor or in the set". It also found old figures in three records.
 Owed: a model of the floor and the set in Lean, so that this premise is proven too; a test that the committer keeps its
-intents after `Disordered` (read, not tested); an issue for the NFS flush that is sent twice.
+intents after `Disordered` (read, not tested); an issue for the NFS flush that is sent twice (not filed, and not needed: slice E below fixed it on 2026-12-25).
 
 #### Slice D: a split that keeps the state (`I-L17`, D28f, #338, #223): design (2026-12-24)
 
@@ -19271,7 +19272,7 @@ role; `api-contracts.md` says the same). ADR-007 amended, item 6.
 | Columns, compressed | 23 B, 54 GB/day | 5.5 B, 13 GB/day |
 
   In the first case 19 of the 23 bytes are the object's id, which is random and can't be compressed.
-- *Paths:* a record has the object's id and not its name (I-A3, I-L7). Whether the tenant's admin gets the name from a query, also for an object that was deleted since, is open and goes into the design.
+- *Paths:* a record has the object's id and not its name (I-A3, I-L7). Whether the tenant's admin gets the name from a query was open. **Decided by the owner on 2026-12-31: "on admins, only ids, no names".** That is what is built: a record, a query and the pipeline carry the object's id, and nothing looks up its name for an admin.
 
 **Owner, 2026-12-26: "this probably shouldn't exceed 20% disk cap".** Taken as a ceiling that no setting can exceed, on each of the two places where records are:
 - *The system disk* (`KISEKI_DATA_DIR`): the spool, and the audit group's own log, which is there today. The spool is empty after each segment is stored; it grows only while the cluster can't take segments. At most 20% of the disk. Metadata may take 75% there (`KISEKI_META_HARD_LIMIT_PCT`, I-SF2), so both together leave 5%; the admission of metadata has to count the spool.
@@ -22111,3 +22112,19 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
 - *Not checked:* how long a round takes with 16 pairs in a busy cluster; what clients of NFS, pNFS and a mount see during the seconds in which A's writes stop; a drain or a change of leader during such a merge, on real servers.
 - *Runs:* `make` 18:49, 5,594 tests and 232 scenarios; the slow tests of log, composition, gateway, server and chunk-cluster, 70 of 70 (19:03); `make linked-kernels`, 151 of 161 (19:05).
 - *Next:* a tenant's admin makes a bucket with several shards, within bounds (`I-L10`, ADR-033 §1a), which brings one.
+- *PR #691 merged 2026-12-31 19:47 as `64613ed1`.* All 13 required checks green, the full scenario run on its last commit 489 of 489 (run 53014089735). Afterwards four of `main`'s five runs ended with success; the slow tier had not ended when this was written (20:10).
+
+**Phase 30, step 4: a bucket that begins with several shards (analyst, architect and implementer, 2026-12-31).** `I-L10`; ADR-033 §1a. It brings `resolve_tenant_requested_shards` into the server: 152 of 161. No lemma verdict moves: I-L10 is a refinement.
+- *What there was:* the proven function bounded a number that nobody asked for. A client's bucket has one shard, and only a cluster admin's HTTP route could make one with more.
+- *What it does now:* a cluster admin says with how many shards a tenant's buckets may begin (`kiseki-admin shards bounds <tenant> min=N max=N`), and the tenant's admin makes a bucket (`kiseki-admin bucket make <name> shards=N [keep]`). The node that leads the control plane asks every node for room, puts the shards on three nodes each with their leaders in turn, and opens them side by side on every node.
+- *Spec gap G67 (amends `I-L10`):* the invariant did not say what holds where no bounds are set. A tenant without bounds makes no such bucket.
+- *Architect defaults (the owner may reverse any):* at most 64 shards for one bucket; a tenant has at most 128 and the cluster 192 afterwards, whoever made them; every node has to answer and to have room; three nodes take shards, or nothing is made; one bucket at a time; the cluster admin's own route is held to the 64 only; ADR-033's multiplier is not built.
+- *Order (architect default):* moves of voters between unlike disks (`I-SF4`) come after the features that proven functions wait for, as slice (e) of #365 does. No proven function waits for them.
+- *Reviews (adversary; each read, and ran nothing):* the design twice, the code once, the answers once. The second look at the design had one High, four Medium and four Low; the code two Medium and seven Low (places that were not looked at again before the command, and rules without a test); the answers four Low. All are answered in code, tests or text, except for the limits below.
+- *Scenario on three real servers:* "A tenant's admin makes a bucket with several shards, within the bounds that it is given". It passed (9 steps, 2026-12-31, before 19:28), and fails if the proven function is turned around (19:28) and if one node leads all shards (19:30).
+- *Planted bugs (2026-12-31):* 34 new ones, `I-L10*`, and ten older ones that this change touched and that were made again, each killed by unit tests. Three survived at first because no test looked: that a node is asked about as many shards as it gets, that several are opened at once, and that the leaders are spread.
+- *Known limits:* a shard whose first leader dies before it begins the group has no group until that node is back (owed: another voter begins it). If the control plane does not answer within 20 s, the caps can be passed by one bucket. A rename between two shards fails, so such a bucket is not for a mount. All nodes are upgraded before the first use.
+- *Not tested:* that the bucket is proposed at the leader only and never through another node; that the leader catches up before it looks.
+- *Not checked:* the listener while many groups register at once; slower disks than this machine's; a drain beside a shard without a group.
+- *Runs:* `make` 19:50, 5,624 tests and 232 scenarios; the slow tests of log, composition, gateway, server and chunk-cluster, 70 of 70 (20:06); `make linked-kernels`, 152 of 161 (20:07).
+- *Next:* the client's cache and staging (`I-CC1`, `I-CC7`, `I-CC9` to `I-CC11`, `I-CC13`; ADR-031), which bring six.

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -102,7 +102,6 @@
+         self.is_free(tenant, namespace).await?;
+         let shards = self.may(tenant, asked.shards).await?;
+         let nodes = self.who_takes(namespace, shards).await?;
+-        self.are_enough(&nodes).await?;
+         let ranges = compute_shard_ranges(shards, &nodes);
+         let ids: Vec<ShardId> = ranges.iter().map(|range| range.shard_id).collect();
+         let change = Uuid::new_v4();

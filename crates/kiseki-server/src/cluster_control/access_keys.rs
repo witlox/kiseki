@@ -182,8 +182,8 @@ pub(crate) mod tests {
     use super::*;
 
     const NONE: [AccessKey; 0] = [];
-    pub(in crate::cluster_control) const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
-    pub(in crate::cluster_control) const OTHER: OrgId = OrgId(uuid::Uuid::from_u128(8));
+    pub(crate) const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
+    pub(crate) const OTHER: OrgId = OrgId(uuid::Uuid::from_u128(8));
     const SHREDDED: OrgId = OrgId(uuid::Uuid::from_u128(9));
 
     /// A keyserver on which every tenant but one has the same root, until it

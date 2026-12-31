@@ -752,6 +752,10 @@ mod tests {
             m.dedup();
             assert_eq!(m.len(), 3, "distinct");
         }
+        // They lead in turn.
+        let leaders = ranges.iter().map(|r| r.leader_node);
+        let in_turn = nodes.iter().copied().cycle().take(6);
+        assert!(leaders.eq(in_turn), "{ranges:?}");
     }
 
     use super::*;

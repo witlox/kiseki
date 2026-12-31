@@ -426,7 +426,10 @@ async fn list_of_new_namespace(
     kiseki_gateway::mem_gateway::rights::RightsUnavailable,
 > {
     match &state.rights {
-        Some(kept) => kept.list_of_an_operators(tenant, namespace).await,
+        Some(kept) => {
+            let change = uuid::Uuid::new_v4();
+            kept.list_of_an_operators(tenant, namespace, change).await
+        }
         None => Ok(None),
     }
 }
@@ -465,7 +468,7 @@ fn no_such_change() -> AdminReply {
 /// `infra/gcp/scripts/setup-shards.sh`) drive it.
 ///
 /// Body: `{"namespace_id": "<utf-8 id>", "tenant_id": "<uuid>",
-/// "shards": <u32>?}`. `shards` defaults to
+/// "shards": <1 to 64>?}`. `shards` defaults to
 /// `compute_initial_shards(default_config, active_node_count)` —
 /// typically `3 × node_count` capped at 64.
 ///
@@ -485,6 +488,7 @@ async fn api_create_sharded_namespace(
 ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
     use axum::http::StatusCode;
     use kiseki_common::ids::{NodeId, OrgId};
+    use kiseki_control::first_shards::HIGHEST;
     use kiseki_control::shard_topology::{
         compute_initial_shards, compute_shard_ranges, ShardTopologyConfig,
     };
@@ -645,15 +649,16 @@ async fn api_create_sharded_namespace(
         active_nodes.push(NodeId(state.node_info.node_id));
     }
 
+    // ADR-033 §1: each node opens all of them at once.
     let config = ShardTopologyConfig::default();
     let shard_count = match requested_shards {
         Some(n) if n > 0 => match u32::try_from(n) {
-            Ok(v) => v,
-            Err(_) => {
+            Ok(v) if v <= HIGHEST => v,
+            _ => {
                 return (
                     StatusCode::BAD_REQUEST,
                     axum::Json(serde_json::json!({
-                        "error": "shards exceeds u32::MAX",
+                        "error": format!("a namespace begins with at most {HIGHEST} shards"),
                     })),
                 );
             }
@@ -4572,6 +4577,33 @@ mod tests {
             create(0xa3).await,
             (StatusCode::SERVICE_UNAVAILABLE, (None, None))
         );
+    }
+
+    /// ADR-033 §1: each node opens all of them at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operators_namespace_begins_with_64_shards_at_most() {
+        use axum::http::StatusCode;
+        let made = crate::cluster_control::access_keys::tests::access_keys_from(Arc::default());
+        let made = made.await;
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let mut state = drain_state(audit as AuditHandle).await;
+        state.cluster_control = Some(Arc::new(made.store.state()));
+        state.cluster_control_store = Some(Arc::clone(&made.store));
+        for (n, shards, status) in [
+            (0xb1, "64", StatusCode::CREATED),
+            (0xb2, "65", StatusCode::BAD_REQUEST),
+            (0xb3, "4294967296", StatusCode::BAD_REQUEST),
+        ] {
+            let id = uuid::Uuid::from_u128(n);
+            let tenant = uuid::Uuid::from_u128(1);
+            let body =
+                format!(r#"{{"namespace_id":"{id}","tenant_id":"{tenant}","shards":{shards}}}"#);
+            let answer = api_create_sharded_namespace(State(state.clone()), body).await;
+            assert_eq!(answer.0, status, "{shards}");
+            let control = state.cluster_control.as_ref().unwrap();
+            let map = control.namespace(&id.to_string()).await;
+            assert_eq!(map.is_some(), status == StatusCode::CREATED);
+        }
     }
 
     /// I-K9, I-CS2: a namespace's tags and its preference reach the control

@@ -19,6 +19,8 @@ use std::time::Duration;
 
 #[path = "admin/advisory.rs"]
 mod advisory;
+#[path = "admin/bucket.rs"]
+mod bucket;
 #[path = "admin/compression.rs"]
 mod compression;
 #[path = "admin/forced.rs"]
@@ -1011,8 +1013,13 @@ enum Command {
         step: compression::Step,
         control: ServerTarget,
     },
-    /// `shards by-itself|limits|merges|keep …`: whether shards are split and merged by themselves
-    /// (`I-L6`, `I-L13`).
+    /// `bucket make …`: a bucket with several shards (`I-L10`).
+    MakeBucket {
+        make: bucket::Make,
+        control: ServerTarget,
+    },
+    /// `shards by-itself|limits|merges|keep|bounds …`: whether shards are split and merged by
+    /// themselves (`I-L6`, `I-L13`), and with how many a bucket begins (`I-L10`).
     ShardsByItself {
         step: shards::Step,
         control: ServerTarget,
@@ -1217,7 +1224,10 @@ fn print_usage() {
          \x20 shards by-itself show|on|off  Whether shards are split and merged by themselves\n\
          \x20 shards limits [objects=N] [bytes=<size>] [writes=<size>] [floor-from=N]\n\
          \x20 shards merges [below=PCT] [after=HOURS]   When two quiet neighbours are merged; below=0: never\n\
+         \x20 shards bounds <tenant> show|min=N max=N|off   How many shards the tenant's admin may ask for\n\
          \x20     as a cluster admin\n\
+         \x20 shards bounds show           As above, of your tenant\n\
+         \x20 bucket make <name> shards=N [keep]        A bucket that begins with N shards; keep: never merged\n\
          \x20 shards keep <bucket> show|on|PCT|off      Which of your bucket's shards are not merged\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 compression show|on|off      Whether what your tenant writes is compressed\n\
@@ -1356,6 +1366,10 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "shards" => {
             let asked = shards::parse(&args[i..]);
             asked.map(|(step, control)| Command::ShardsByItself { step, control })
+        }
+        "bucket" => {
+            let asked = bucket::parse(&args[i..]);
+            asked.map(|(make, control)| Command::MakeBucket { make, control })
         }
         "shard" => parse_shard(&args[i..]),
         "topology" => parse_topology(&args[i..]),
@@ -3566,6 +3580,7 @@ fn main() {
         Command::Advisory { step, control } => advisory::run(&step, &control, json),
         Command::Compression { step, control } => compression::run(step, &control, json),
         Command::ShardsByItself { step, control } => shards::run(step, &control, json),
+        Command::MakeBucket { make, control } => bucket::run(&make, &control, json),
         Command::ReadPins { step, control } => read_pins::run(&step, &control, json),
         Command::OperationRecords { step, control } => {
             operation_records::run(&step, &control, json)

@@ -29,6 +29,7 @@ pub mod disk_out;
 pub mod drain_queue;
 pub mod drain_raft;
 pub mod ec;
+pub mod first_shards;
 pub mod forced_removal;
 pub mod full_disk;
 pub mod gateway;

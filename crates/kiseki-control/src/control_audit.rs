@@ -226,6 +226,14 @@ pub enum ControlAuditAction {
         /// In per cent of each split ceiling. `None`: the default. 0: none are.
         below_pct: Option<u8>,
     },
+    /// `SetShardBounds` (a policy change: how many shards the buckets have that a tenant's admin
+    /// makes; `I-L10`).
+    ChangeShardBounds {
+        /// The tenant.
+        tenant: OrgId,
+        /// `None`: its admin makes none.
+        bounds: Option<crate::first_shards::Bounds>,
+    },
     /// `SetCompression` (a policy change: whether a tenant's data is compressed; `I-K14`).
     ChangeCompression {
         /// The tenant.

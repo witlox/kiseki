@@ -97,6 +97,7 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | Maintenance | `SetMaintenanceMode` |
 | Read pins | `GetLongestReadPin`, `SetLongestReadPin` (for the tenant's admin, see [`kiseki-admin read-pins`](cli.md#read-pins)) |
 | Kept shards | `GetKeptShards`, `KeepShards` (for the tenant's admin, see [`kiseki-admin shards keep`](cli.md#shards--forwarding)) |
+| First shards | `GetShardBounds`, `SetShardBounds` (for a cluster admin), `MakeBucket` (for the tenant's admin, see [`kiseki-admin bucket make`](cli.md#shards--forwarding)) |
 | Compression | `GetCompression`, `SetCompression` (for the tenant's admin, see [`kiseki-admin compression`](cli.md#compression)) |
 | Advisory service | `GetAdvisoryPolicy`, `SetAdvisoryState`, `SetAdvisoryLimits`, `SetAdvisoryBounds` (for the tenant's admin, and with `cluster` for a cluster admin, see [`kiseki-admin advisory`](cli.md#advisory)) |
 | S3 access keys | `CreateAccessKey`, `ListAccessKeys`, `RevokeAccessKey` |

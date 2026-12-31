@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -235,7 +235,7 @@
+         namespace: NamespaceId,
+     ) -> Vec<NodeId> {
+         let is_fit = |node: &NodeId| {
+-            answered.contains(&node.0) && takes_leadership(map.draining.contains(node))
++            answered.contains(&node.0) && takes_leadership(map.draining.is_empty() && false)
+         };
+         in_turn(self.nodes.iter().copied().filter(is_fit), namespace)
+     }

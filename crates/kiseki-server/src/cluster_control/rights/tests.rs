@@ -160,7 +160,7 @@ async fn an_operators_namespace_has_what_the_tenant_gives_a_new_one() {
     let roots = Arc::default();
     let admin = admin(&roots, None).await;
     let ns = NamespaceId(Uuid::new_v4());
-    let list_of = || admin.kept.list_of_an_operators(TENANT, ns);
+    let list_of = || admin.kept.list_of_an_operators(TENANT, ns, Uuid::new_v4());
     assert_eq!(list_of().await, Ok(None), "nobody set anything");
     for new_namespace in [Vec::new(), list(&[Right::Read])] {
         let settings = TenantRights {
@@ -173,7 +173,13 @@ async fn an_operators_namespace_has_what_the_tenant_gives_a_new_one() {
         let set = admin.kept.set_for(TENANT, ns, Some(&sealed)).await;
         assert_eq!(set.unwrap().unwrap().what.0.list, new_namespace);
     }
-    assert_eq!(admin.kept.list_of_an_operators(OTHER, ns).await, Ok(None));
+    assert_eq!(
+        admin
+            .kept
+            .list_of_an_operators(OTHER, ns, Uuid::new_v4())
+            .await,
+        Ok(None)
+    );
 }
 
 /// Each with what counts for it. One record that cannot be read must not take the

@@ -368,6 +368,14 @@ pub(crate) fn describe(
             ];
             (AuditEventType::PolicyChange, Some(*tenant), text)
         }
+        ControlAuditAction::ChangeShardBounds { tenant, bounds } => {
+            let bounds = bounds.map_or_else(
+                || audit_text!["none"],
+                |of| audit_text!["min=", u64::from(of.min), ", max=", u64::from(of.max)],
+            );
+            let text = audit_text!["SetShardBounds, ", bounds, ": ", outcome];
+            (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
         ControlAuditAction::ChangeQuota {
             whose,
             before,
@@ -1259,6 +1267,24 @@ mod tests {
                 Some(t),
                 "KeepShards of namespace \
                  00000000-0000-0000-0000-000000000008, as the cluster: applied",
+            ),
+            (
+                ControlAuditAction::ChangeShardBounds {
+                    tenant: t,
+                    bounds: Some(kiseki_control::first_shards::Bounds { min: 1, max: 8 }),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetShardBounds, min=1, max=8: applied",
+            ),
+            (
+                ControlAuditAction::ChangeShardBounds {
+                    tenant: t,
+                    bounds: None,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetShardBounds, none: applied",
             ),
             (
                 ControlAuditAction::ChangeQuota {
