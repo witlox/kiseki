@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/cache_policy.rs
++++ b/crates/kiseki-server/src/cluster_control/cache_policy.rs
+@@ -54,7 +54,7 @@
+         let Self(Some(copy)) = self else {
+             return Ok(true);
+         };
+-        let state = copy.recent(MAX_AGE).await.map_err(|_| CannotTell)?;
++        let state = copy.store().state();
+         Ok(state.may_keep(tenant, namespace).await)
+     }
+ }

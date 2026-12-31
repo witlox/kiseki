@@ -21,6 +21,8 @@ use std::time::Duration;
 mod advisory;
 #[path = "admin/bucket.rs"]
 mod bucket;
+#[path = "admin/cache.rs"]
+mod cache;
 #[path = "admin/compression.rs"]
 mod compression;
 #[path = "admin/forced.rs"]
@@ -1003,6 +1005,11 @@ enum Command {
         step: advisory::Step,
         control: ServerTarget,
     },
+    /// `cache …`: what clients may keep on their disks (`I-CC9`).
+    Cache {
+        step: cache::Step,
+        control: ServerTarget,
+    },
     /// `quota …`: how much a tenant and its buckets may take (`I-T2`).
     Quota {
         step: quota::Step,
@@ -1243,6 +1250,9 @@ fn print_usage() {
          \x20 advisory limits <name>=<number>|default …   hints, workflows, phases, prefetch-bytes,\n\
          \x20                                subscriptions; --cluster: for all tenants, as a\n\
          \x20                                cluster admin\n\
+         \x20 cache show                   What your tenant's clients may keep on their disks\n\
+         \x20 cache set <name>=<value>|default …   enabled, modes, max-bytes, metadata-ttl, staging;\n\
+         \x20                                --cluster: for all tenants, as a cluster admin\n\
          \x20 operation-records show         Which records are kept of what is done with your\n\
          \x20                                tenant's data, as its admin\n\
          \x20 operation-records reads on|off [<bucket>]   Record reads and listings too\n\
@@ -1388,6 +1398,10 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "retention-hold" => {
             let asked = retention_hold::parse(&args[i..]);
             asked.map(|(step, control)| Command::RetentionHold { step, control })
+        }
+        "cache" => {
+            let asked = cache::parse(&args[i..]);
+            asked.map(|(step, control)| Command::Cache { step, control })
         }
         "advisory" => {
             let asked = advisory::parse(&args[i..]);
@@ -3578,6 +3592,7 @@ fn main() {
         Command::RetentionHold { step, control } => retention_hold::run(&step, &control, json),
         Command::Quota { step, control } => quota::run(step, &control, json),
         Command::Advisory { step, control } => advisory::run(&step, &control, json),
+        Command::Cache { step, control } => cache::run(&step, &control, json),
         Command::Compression { step, control } => compression::run(step, &control, json),
         Command::ShardsByItself { step, control } => shards::run(step, &control, json),
         Command::MakeBucket { make, control } => bucket::run(&make, &control, json),

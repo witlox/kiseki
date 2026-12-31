@@ -258,6 +258,13 @@ pub enum ControlAuditAction {
         /// What is changed.
         change: crate::advisory_policy::Change,
     },
+    /// `SetCachePolicy` (a policy change: what clients may keep on their disks; `I-CC9`).
+    ChangeCachePolicy {
+        /// The tenant. `None`: the cluster.
+        tenant: Option<OrgId>,
+        /// What is changed.
+        change: Vec<crate::cache_policy::Setting>,
+    },
     /// `SetRecordLimits` (a policy change of the cluster: how long records are kept; `I-A8`).
     ChangeRecordLimits(crate::operation_records::RecordLimits),
     /// `SetRecordHold` (a policy change: whether a tenant's records may leave; `I-A8`).

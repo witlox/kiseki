@@ -474,7 +474,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 
 | Field | Value |
 |---|---|
-| **Description** | Client process crash (SIGKILL, OOM kill, kernel panic) skips the clean exit wipe path. Decrypted plaintext chunk files remain on local NVMe in the L2 cache pool directory. |
+| **Description** | Client process crash (SIGKILL, OOM kill, kernel panic) skips the clean exit wipe path. The files of its pool stay on the local NVMe. Since G68 (2026-12-31) a mount seals them under a key that was only in its memory, so they say nothing any more; the rest of this entry is of the plaintext pool that was planned before. |
 | **Blast radius** | Single compute node, single tenant's cached data. Plaintext is file-permission protected (0600) but not zeroized. |
 | **Detection** | Next kiseki process start: orphan scavenger detects pool with no live flock holder. `kiseki-cache-scrub` service detects orphaned pools on node boot and every 60s. |
 | **Degradation** | Plaintext persists until scavenger or scrub service runs. No data-path impact — canonical data unaffected. |

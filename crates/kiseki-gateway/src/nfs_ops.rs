@@ -1044,6 +1044,70 @@ impl<G: GatewayOps> NfsContext<G> {
         ))
     }
 
+    /// What a client that keeps what it reads asks for (ADR-031 §12 K2), after the POSIX read
+    /// floor. What was written to the file here is stored first. If the file has another version
+    /// than `wanted`, the answer has none of its content.
+    #[cfg(feature = "native")]
+    pub(crate) async fn read_version(
+        &self,
+        fh: &FileHandle,
+        (offset, count): (u64, u32),
+        wanted: Option<u64>,
+    ) -> Result<OfVersion, GatewayError> {
+        let floor = ReadSurface::PosixFloorMet;
+        let stored = self.store_written(fh, floor, Tells::Content).await?;
+        let mut surface = if stored { ReadSurface::Posix } else { floor };
+        let mut gone = None;
+        for _ in 0..FIND_TRIES {
+            // Asked each time: an answer without content says of which version it is.
+            let now = self.opened(fh, surface, Tells::Content).await?;
+            surface = floor;
+            let version = number(now.object.0.as_bytes());
+            // Somebody has written to it since, and that may go with this version or not.
+            let version = (!self.is_held(fh)).then_some(version);
+            let told = |data| OfVersion {
+                version,
+                size: now.size,
+                data,
+            };
+            // Also without one: a client would put this beside parts of the version it wants.
+            let is_another = wanted.is_some_and(|wanted| version != Some(wanted));
+            if is_another || count == 0 || offset >= now.size {
+                return Ok(told(Vec::new()));
+            }
+            let read = self.gateway.read(NfsReadRequest {
+                who: self.who.clone(),
+                namespace_id: self.namespace_id,
+                composition_id: now.object,
+                offset,
+                count,
+                surface,
+            });
+            match read.await {
+                // Replaced since. The file was there all the time (clause (R)).
+                Err(GatewayError::NotFound(_)) if gone != Some(now.object) => {
+                    gone = Some(now.object);
+                }
+                read => return Ok(told(read?.data)),
+            }
+        }
+        Err(GatewayError::ServiceUnavailable(
+            "the file keeps changing".into(),
+        ))
+    }
+
+    /// Which version the file has, as an object read may see it (`I-CS2`), and its size. Nothing is
+    /// stored for that: `None` if something is held of the file.
+    #[cfg(feature = "native")]
+    pub(crate) async fn version_now(
+        &self,
+        fh: &FileHandle,
+    ) -> Result<(Option<u64>, u64), GatewayError> {
+        let now = self.opened(fh, ReadSurface::Object, Tells::Content).await?;
+        let version = number(now.object.0.as_bytes());
+        Ok(((!self.is_held(fh)).then_some(version), now.size))
+    }
+
     /// The file that `fh` can change.
     fn file_of(&self, fh: &FileHandle) -> Result<CompositionId, GatewayError> {
         match self.handles.kind(fh) {
@@ -3269,6 +3333,16 @@ impl NfsAttrs {
         self.view = view;
         self
     }
+}
+
+/// See [`NfsContext::read_version`].
+#[cfg(feature = "native")]
+pub(crate) struct OfVersion {
+    /// See [`NfsAttrs::version`]. `None`: something that was written is not stored.
+    pub version: Option<u64>,
+    /// Of the whole file.
+    pub size: u64,
+    pub data: Vec<u8>,
 }
 
 /// Somebody else, to a client that knows its own users only.

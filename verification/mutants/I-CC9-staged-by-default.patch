@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/cache_policy.rs
++++ b/crates/kiseki-control/src/cache_policy.rs
+@@ -108,7 +108,7 @@
+             },
+             max_bytes: 10 << 30,
+             ttl_ms: TTL_MOST_MS,
+-            staging: false,
++            staging: true,
+         }
+     }
+ }

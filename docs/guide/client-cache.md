@@ -199,8 +199,8 @@ level narrows its parent.
 
 Resolution order:
 
-1. `GetCachePolicy` RPC on the data-path channel. **No such RPC exists**;
-   `resolve_policy` documents it as "not yet implemented".
+1. `GetCachePolicy` RPC on the data-path channel. The servers answer it, and `kiseki-admin cache` sets
+   the policy ([CLI](../api/cli.md#cache)); **no client asks yet**.
 2. The gateway's cached `TenantConfig`.
 3. Last-known policy in the pool's `policy.json`.
 4. Conservative defaults: organic/bypass only, 10 GB, 5 s TTL, staging

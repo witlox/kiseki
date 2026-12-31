@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/cache_policy.rs
++++ b/crates/kiseki-control/src/grpc/cache_policy.rs
+@@ -59,7 +59,7 @@
+ 
+ fn changed(ask: &pb::SetCachePolicyRequest) -> Result<Vec<Setting>, Status> {
+     let set = ask.set.clone().unwrap_or_default();
+-    if set.metadata_ttl_ms.is_some_and(|ttl| ttl > TTL_MOST_MS) {
++    if set.metadata_ttl_ms.is_some_and(|ttl| ttl > u64::MAX - 1) {
+         let why = format!("metadata_ttl_ms: {TTL_MOST_MS} at most");
+         return Err(Status::invalid_argument(why));
+     }

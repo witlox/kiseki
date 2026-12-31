@@ -87,16 +87,6 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     And profile allow-lists, hint budgets, and opt-out state (which are config) ARE replicated async
     And the advisory subsystem is independent per site
 
-  # --- Client-side cache policy (ADR-031) ---
-
-  @library
-  Scenario: Cache policy resolved during control plane outage
-    Given the Control Plane is unavailable
-    And a client connects to a storage node via data-path gRPC
-    When the client requests cache policy
-    Then the storage node returns last-known cached TenantConfig (stale tolerance)
-    And the client operates within the last-known policy
-
   # --- Audit visibility (I-A3) ---
   # The admin surface authenticates a token, not a tenant, so a `?tenant=`
   # audit query through it is an unattributable cross-tenant read. Refused

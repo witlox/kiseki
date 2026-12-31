@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/cache_policy.rs
++++ b/crates/kiseki-control/src/cache_policy.rs
+@@ -215,7 +215,7 @@
+             modes: set.modes.unwrap_or(all.modes),
+             max_bytes: set.max_bytes.unwrap_or(all.max_bytes),
+             // Whatever is set: a node may be of a version that allowed more.
+-            ttl_ms: set.ttl_ms.unwrap_or(all.ttl_ms).min(TTL_MOST_MS),
++            ttl_ms: set.ttl_ms.unwrap_or(all.ttl_ms),
+             staging: set.staging.unwrap_or(all.staging),
+         }
+     }

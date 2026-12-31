@@ -294,6 +294,11 @@ pub async fn dispatch_verb(
             req_meta,
             |req: np::GetTenantKeyStateRequest| server.get_tenant_key_state(principal, req)
         ),
+        "get_cache_policy" => unary_verb!(
+            "get_cache_policy",
+            req_meta,
+            |req: np::GetCachePolicyRequest| server.get_cache_policy(principal, req)
+        ),
         // ---------------- NFS ----------------
         "get_nfs_pass" => {
             unary_verb!("get_nfs_pass", req_meta, |req: np::GetNfsPassRequest| {
@@ -371,6 +376,23 @@ pub async fn dispatch_verb(
                     }
                 }
                 Err(status) => err_outcome("read", &status),
+            }
+        }
+        // The same: ReadVersionResponse.data → bulk.
+        "read_version" => {
+            let req: np::ReadVersionRequest = match postcard::from_bytes(req_meta) {
+                Ok(r) => r,
+                Err(e) => return protocol_error("read_version", e),
+            };
+            match server.read_version(principal, req).await {
+                Ok(mut resp) => {
+                    let bulk = std::mem::take(&mut resp.data);
+                    match postcard::to_allocvec(&resp) {
+                        Ok(meta) => (WireStatus::Ok, meta, bulk),
+                        Err(e) => internal_encode_error("read_version", e),
+                    }
+                }
+                Err(status) => err_outcome("read_version", &status),
             }
         }
         // Request-bulk verb: WriteRequest.data ← req_bulk.

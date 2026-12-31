@@ -1,0 +1,17 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1055,12 +1055,12 @@
+         wanted: Option<u64>,
+     ) -> Result<OfVersion, GatewayError> {
+         let floor = ReadSurface::PosixFloorMet;
+-        let stored = self.store_written(fh, floor, Tells::Content).await?;
++        let stored = self.store_written(fh, floor, Tells::Attributes).await?;
+         let mut surface = if stored { ReadSurface::Posix } else { floor };
+         let mut gone = None;
+         for _ in 0..FIND_TRIES {
+             // Asked each time: an answer without content says of which version it is.
+-            let now = self.opened(fh, surface, Tells::Content).await?;
++            let now = self.opened(fh, surface, Tells::Attributes).await?;
+             surface = floor;
+             let version = number(now.object.0.as_bytes());
+             // Somebody has written to it since, and that may go with this version or not.

@@ -1134,6 +1134,19 @@ pub trait GatewayOps: Send + Sync {
         self.posix_read_floor(namespace_id).await
     }
 
+    /// The same with the floor of an object read (`I-CS2`) alone, for an answer that may be as old
+    /// as that. By default the stricter one.
+    ///
+    /// # Errors
+    /// As [`Self::posix_namespace`].
+    async fn object_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+    ) -> Result<(), GatewayError> {
+        self.posix_namespace(who, namespace_id).await
+    }
+
     /// I-V5: wait until this node's store covers every write acknowledged
     /// before now in `namespace_id`, on any node. A read that presents a
     /// perspective sequence meets this first; whatever the sequence is, the
@@ -1202,6 +1215,22 @@ pub trait GatewayOps: Send + Sync {
         let _ = who;
         Err(GatewayError::ServiceUnavailable(
             "this gateway cannot tell the state of a tenant's key".into(),
+        ))
+    }
+
+    /// `I-Acc6`: what stands for `who` in a client's cache, or for the certificate that calls itself
+    /// `certificate` if `who` is nobody in particular (ADR-031 §12 K8).
+    ///
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`] without the tenant's keys.
+    async fn cache_owner(
+        &self,
+        who: &Requester,
+        certificate: &str,
+    ) -> Result<[u8; 16], GatewayError> {
+        let _ = (who, certificate);
+        Err(GatewayError::ServiceUnavailable(
+            "this gateway has no keys of a tenant".into(),
         ))
     }
 
@@ -1587,6 +1616,20 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     }
     async fn tenant_key_state(&self, who: &Requester) -> Result<TenantKeyState, GatewayError> {
         (**self).tenant_key_state(who).await
+    }
+    async fn cache_owner(
+        &self,
+        who: &Requester,
+        certificate: &str,
+    ) -> Result<[u8; 16], GatewayError> {
+        (**self).cache_owner(who, certificate).await
+    }
+    async fn object_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+    ) -> Result<(), GatewayError> {
+        (**self).object_namespace(who, namespace_id).await
     }
     async fn posix_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).posix_read_floor(namespace_id).await

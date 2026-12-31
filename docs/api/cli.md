@@ -607,6 +607,34 @@ nodes, and the clients that mount, have to be upgraded before the first limit is
 
 These commands take the same options as `access-key`.
 
+### cache
+
+```
+kiseki-admin cache show
+kiseki-admin cache set <name>=<value>|default …
+```
+
+What clients may keep on a disk of the machine they run on. As the tenant's own admin these commands are about the
+tenant; with `--cluster`, as a cluster admin, about all tenants. Neither sets the other's, and the stricter of both holds.
+Where the cluster's admin has set nothing, the default is the most that a tenant gets: staging, for one, has to be turned on
+with `--cluster` first.
+`show` prints what is set and what holds.
+
+| Name | What | Default |
+|---|---|---|
+| `enabled` | `on` or `off` | on |
+| `modes` | `pinned` (fetched before a job, stays), `organic` (what is read stays while there is room), `bypass` (nothing stays); with commas between them | organic |
+| `max-bytes` | the most for one mount, such as `10G` | 10G |
+| `metadata-ttl` | for how long a client goes by what it knows of a file that is open, in milliseconds | 5000, which is also the most |
+| `staging` | `on` or `off`: whether data can be fetched before a job | off |
+
+- Whatever is set, nothing is kept where HIPAA applies or reads are recorded.
+- A client that is mounted hears of `enabled=off` within two minutes, or, if no node answers it, loses its cache after six. Anything else counts from the next mount.
+- A cluster of a single node has no policies, and nothing is kept there: the node cannot tell whether it may be.
+- Upgrade all nodes before you set the first one.
+
+These commands take the same options as `access-key`.
+
 ### advisory
 
 ```

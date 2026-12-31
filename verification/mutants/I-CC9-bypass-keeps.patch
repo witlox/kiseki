@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/cache_policy.rs
++++ b/crates/kiseki-control/src/cache_policy.rs
+@@ -130,7 +130,7 @@
+     /// Whether a mount may keep anything.
+     #[must_use]
+     pub const fn keeps(&self) -> bool {
+-        self.enabled && self.modes.keeps()
++        self.enabled
+     }
+ }
+ 

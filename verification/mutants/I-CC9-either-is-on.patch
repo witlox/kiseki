@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/cache_policy.rs
++++ b/crates/kiseki-control/src/cache_policy.rs
+@@ -117,7 +117,7 @@
+     /// What is left of it for a tenant that has set `own`. It is never more.
+     fn narrowed(self, own: Level) -> Self {
+         Self {
+-            enabled: self.enabled && own.enabled.unwrap_or(true),
++            enabled: own.enabled.unwrap_or(self.enabled),
+             modes: own.modes.map_or(self.modes, |own| self.modes.narrowed(own)),
+             max_bytes: own
+                 .max_bytes

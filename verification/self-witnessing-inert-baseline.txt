@@ -46,7 +46,6 @@ client.rs::then_no_cpu
 client.rs::then_no_seeds
 client.rs::then_no_sensitive
 client.rs::then_no_write_loss
-client.rs::then_policy_fetched
 client.rs::then_pre_encrypted
 client.rs::then_reconnect_cxi
 client.rs::then_reduced_perf
@@ -56,13 +55,10 @@ client.rs::then_serialized
 client.rs::then_tcp_transport
 client.rs::then_total_order
 client.rs::then_transparent
-client.rs::then_within_ceilings
 cluster.rs::then_leaders_distinct
 cluster.rs::then_max_concurrent
 control.rs::then_compliance_inherited
-control.rs::then_last_known_policy
 control.rs::then_shard_placed
-control.rs::then_stale_config
 crypto.rs::then_alert_high
 crypto.rs::then_cached_reads
 crypto.rs::then_can_read

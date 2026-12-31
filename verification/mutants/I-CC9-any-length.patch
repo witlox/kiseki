@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -824,7 +824,7 @@
+             let of = if req.strict {
+                 let by = self.admit(&asking, ns, false).await?;
+                 let fh = file(&by.files, req.node.as_ref())?;
+-                let count = u32::try_from(req.length.min(MAX_OF_VERSION)).unwrap_or(u32::MAX);
++                let count = u32::try_from(req.length.max(MAX_OF_VERSION)).unwrap_or(u32::MAX);
+                 let read = by.files.read_version(&fh, (req.offset, count), req.version);
+                 read.await.map_err(refused)?
+             } else if req.length == 0 {

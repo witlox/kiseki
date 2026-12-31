@@ -26,6 +26,7 @@ use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::ClusterDeviceCatalog;
 use kiseki_composition::rights::SealedRecord;
 use kiseki_control::advisory_policy::Policies;
+use kiseki_control::cache_policy::Policies as CachePolicies;
 use kiseki_control::first_shards::Bounds;
 use kiseki_control::node_lifecycle::NodeState;
 use kiseki_control::operation_records::{RecordsChange, RecordsSettings};
@@ -255,6 +256,9 @@ pub struct ControlSnapshot {
     /// `I-L10`: with how many shards the buckets begin that a tenant's admin makes, by tenant.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub shard_bounds: std::collections::BTreeMap<uuid::Uuid, Bounds>,
+    /// `I-CC9`: what clients may keep on their disks.
+    #[serde(default, skip_serializing_if = "CachePolicies::is_unset")]
+    pub cache: CachePolicies,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -406,6 +410,8 @@ pub(crate) struct StateMachineInner {
     pub(crate) merging: Merging,
     /// See [`ControlSnapshot::shard_bounds`].
     shard_bounds: std::collections::BTreeMap<uuid::Uuid, Bounds>,
+    /// See [`ControlSnapshot::cache`].
+    cache: CachePolicies,
     /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
     pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
@@ -452,6 +458,7 @@ impl StateMachineInner {
             maintenance: InMaintenance::default(),
             merging: Merging::default(),
             shard_bounds: std::collections::BTreeMap::new(),
+            cache: CachePolicies::default(),
             capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -487,6 +494,7 @@ impl StateMachineInner {
             maintenance: self.maintenance.clone(),
             merging: self.merging.clone(),
             shard_bounds: self.shard_bounds.clone(),
+            cache: self.cache.clone(),
         }
     }
 
@@ -987,6 +995,14 @@ impl StateMachineInner {
                     },
                 }
             }
+            ControlCommand::SetCachePolicy { tenant, change } => {
+                match self.cache.change(*tenant, change) {
+                    Ok(()) => ControlResponse::Applied,
+                    Err(why) => ControlResponse::AccessRejected {
+                        reason: why.to_string(),
+                    },
+                }
+            }
             ControlCommand::RecordKeyCount {
                 node,
                 counted,
@@ -1430,6 +1446,7 @@ impl ControlStateMachine {
             | ControlCommand::SetMergesByItself { .. }
             | ControlCommand::KeepShards { .. }
             | ControlCommand::SetShardBounds { .. }
+            | ControlCommand::SetCachePolicy { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1717,6 +1734,30 @@ impl ControlStateMachine {
             inner.compressing.contains(&tenant.0),
             inner.has_hipaa(tenant),
         )
+    }
+
+    /// `I-CC9`: what clients may keep on their disks.
+    pub(crate) async fn cache_policies(&self) -> CachePolicies {
+        self.inner.read().await.cache.clone()
+    }
+
+    /// Whether a client of `tenant` may keep what it reads in `namespace` (ADR-031 §12 K4). A
+    /// namespace that this node does not know, or that is another tenant's, is held to the
+    /// strictest, and nobody learns that it is there.
+    pub(crate) async fn may_keep(&self, tenant: OrgId, namespace: NamespaceId) -> bool {
+        use kiseki_composition::namespace::ComplianceTag::Hipaa;
+        let inner = self.inner.read().await;
+        let made = inner.namespaces.get(&namespace.0.to_string());
+        let has_hipaa = inner.has_hipaa(tenant)
+            || made.is_some_and(|made| made.fidelity.compliance_tags.contains(&Hipaa));
+        let records = &inner.operation_records;
+        // One from a cache leaves no record (I-NG7).
+        let recorded =
+            records.first(tenant) || records.reads(tenant) || records.reads_in(namespace);
+        inner.namespace_tenant(namespace) == Some(tenant)
+            && !has_hipaa
+            && !recorded
+            && inner.cache.in_force(Some(tenant)).keeps()
     }
 
     /// `I-L13`: which shards of `namespace` the tenant's admin wants to keep, if that is set.
@@ -2185,6 +2226,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.maintenance.clone_from(&snap.maintenance);
             inner.merging = snap.merging;
             inner.shard_bounds = snap.shard_bounds;
+            inner.cache = snap.cache;
             inner.capacity_kept.get_mut().clear();
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
@@ -2724,6 +2766,7 @@ pub(super) mod tests {
             maintenance: InMaintenance::default(),
             merging: Merging::default(),
             shard_bounds: std::collections::BTreeMap::new(),
+            cache: CachePolicies::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2998,6 +3041,7 @@ pub(super) mod tests {
             maintenance: InMaintenance::default(),
             merging: Merging::default(),
             shard_bounds: std::collections::BTreeMap::new(),
+            cache: CachePolicies::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

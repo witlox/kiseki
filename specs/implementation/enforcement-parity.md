@@ -22112,7 +22112,7 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
 - *Not checked:* how long a round takes with 16 pairs in a busy cluster; what clients of NFS, pNFS and a mount see during the seconds in which A's writes stop; a drain or a change of leader during such a merge, on real servers.
 - *Runs:* `make` 18:49, 5,594 tests and 232 scenarios; the slow tests of log, composition, gateway, server and chunk-cluster, 70 of 70 (19:03); `make linked-kernels`, 151 of 161 (19:05).
 - *Next:* a tenant's admin makes a bucket with several shards, within bounds (`I-L10`, ADR-033 §1a), which brings one.
-- *PR #691 merged 2026-12-31 19:47 as `64613ed1`.* All 13 required checks green, the full scenario run on its last commit 489 of 489 (run 53014089735). Afterwards four of `main`'s five runs ended with success; the slow tier had not ended when this was written (20:10).
+- *PR #691 merged 2026-12-31 19:47 as `64613ed1`.* All 13 required checks green, the full scenario run on its last commit 489 of 489 (run 53014089735). Afterwards four of `main`'s five runs ended with success; the slow tier did so later, with 489 of 489 scenarios (run 53019711828).
 
 **Phase 30, step 4: a bucket that begins with several shards (analyst, architect and implementer, 2026-12-31).** `I-L10`; ADR-033 §1a. It brings `resolve_tenant_requested_shards` into the server: 152 of 161. No lemma verdict moves: I-L10 is a refinement.
 - *What there was:* the proven function bounded a number that nobody asked for. A client's bucket has one shard, and only a cluster admin's HTTP route could make one with more.
@@ -22128,3 +22128,24 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
 - *Not checked:* the listener while many groups register at once; slower disks than this machine's; a drain beside a shard without a group.
 - *Runs:* `make` 19:50, 5,624 tests and 232 scenarios; the slow tests of log, composition, gateway, server and chunk-cluster, 70 of 70 (20:06); `make linked-kernels`, 152 of 161 (20:07).
 - *Next:* the client's cache and staging (`I-CC1`, `I-CC7`, `I-CC9` to `I-CC11`, `I-CC13`; ADR-031), which bring six.
+- *PR #692 merged 2026-12-31 20:53 as `30d7c77f`.* All 13 required checks green, the full scenario run on its last commit 490 of 490 (run 53023125708). Afterwards all five of `main`'s runs ended with success, the slow tier with 490 of 490 (run 53028775433).
+
+**Phase 30, step 4: the client's cache on disk, and staging (analyst, architect and implementer, begun 2026-12-31).** `I-CC1`, `I-CC2`, `I-CC3`, `I-CC5`, `I-CC6`, `I-CC7`, `I-CC9` to `I-CC13`, `I-V3`, `I-Acc6`; ADR-031 §12. Six proven functions wait for it: 152 of 161 becomes 158 when all three parts are in.
+- *What there was:* the parts of a cache in `kiseki-client`, made for chunks by their id. No client learns such an id, so nothing filled it, and the six functions decided nothing.
+- *What is planned:* a mount that is given a directory keeps parts of file versions there, sealed under a key that is only in its memory. A cluster's and a tenant's admin set the policy. `kiseki-client stage` fetches a dataset before a job and hands it to the mount.
+- *Spec gap G68:* the rows were written for a client that knows chunk ids, and two of them let a file show an old state that `I-V3` rules out for a mount.
+- *Put to the owner (2026-12-31), not blocking:* `I-CC11` promised on purpose that a staged copy stays as it was until it is released. Until the owner answers, the default is that a staged copy counts only while it is the current version, since `I-V3` is a lemma of the theorem and `I-CC11` is not.
+- *Architect defaults (the owner may reverse any):* off unless a mount is given a directory; nothing is kept where HIPAA applies or where reads are recorded; an open file shows a change after 5 s at most, plus the floor of `I-CS2`; a pool belongs to one identity; no level of the policy below the tenant; no cache for C and Python yet.
+- *Reviews of the design (adversary, 2026-12-31; it read, and ran nothing):* first look one Critical, five High, nine Medium and five Low; second look one Critical, one High, nine Medium and four Low. Both Critical ones were ways in which old bytes could get into the kernel's pages and stay there under the label of the new version. All are answered in rev 3. The third look, at rev 3 and at the code of the first part, had no Critical and no High, three Medium and eight Low. They are answered in rev 4 and in the code:
+  - an answer without a version gave the bytes that the file had, also if a version was named, and a client would have put them beside parts of that one. Its test fails without the repair (2026-12-31, 20:36);
+  - a tenant's admin got more than the defaults where the cluster's had set nothing. Now the default is the cluster's level there;
+  - no test would have noticed that somebody of the tenant without the right to read is told a version;
+  - a mount whose certificate is replaced by one of another identity begins a new pool, and rule 10 does not take a `release` as a sign.
+- *Order:* the verb and the policy (server); the pool and the mount; the staging.
+- *First part, the server (2026-12-31):* the verb `ReadVersion`, the policy with `kiseki-admin cache`, and `GetCachePolicy`, which also says whose a cache is. No client uses them yet, so no proven function comes in, and 152 of 161 stands.
+- *Scenario on three real servers (2026-12-31, passed at 20:59, 10 steps):* "A client is told what it may keep, by what both admins set and by the tags (I-CC9)". It fails if a node does not ask for the tag, and if it does not hear that the cache was turned off (20:59 to 21:02).
+- *Planted bugs (2026-12-31):* 39 new ones, `I-CC9*`, `I-Acc2-*version*`, `I-Acc6*` and `I-NG7*`, and seven older ones that this change touched and that were made again, each killed by unit tests. One of the seven had been run against the wrong tests.
+- *Runs:* `make` rc=0 (2026-12-31, 21:27): 5,444 and 198 tests, 230 smoke scenarios. 67 slow tests of the crypto, control, composition, log, gateway and server crates passed (21:42). `make linked-kernels`: 152 of 161.
+- *Not tested:* that the node looks whether something may be kept only after it has read; a snapshot of the control plane from before the setting.
+- *Known limits:* all nodes are upgraded before the first policy is set. A node that is cut off from the control plane says after a minute that it cannot tell.
+- *Found on the way, there today:* two `open`s of a changed file in the same instant: the second can keep the old pages (reasoned, not reproduced). Rules 8 to 10 of K3 repair it, in the second part.

@@ -100,6 +100,7 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | First shards | `GetShardBounds`, `SetShardBounds` (for a cluster admin), `MakeBucket` (for the tenant's admin, see [`kiseki-admin bucket make`](cli.md#shards--forwarding)) |
 | Compression | `GetCompression`, `SetCompression` (for the tenant's admin, see [`kiseki-admin compression`](cli.md#compression)) |
 | Advisory service | `GetAdvisoryPolicy`, `SetAdvisoryState`, `SetAdvisoryLimits`, `SetAdvisoryBounds` (for the tenant's admin, and with `cluster` for a cluster admin, see [`kiseki-admin advisory`](cli.md#advisory)) |
+| Client cache | `GetCachePolicy`, `SetCachePolicy` (for the tenant's admin, and with `cluster` for a cluster admin, see [`kiseki-admin cache`](cli.md#cache)) |
 | S3 access keys | `CreateAccessKey`, `ListAccessKeys`, `RevokeAccessKey` |
 
 `SetComplianceTags` returns `UNIMPLEMENTED` (2026-12-21). It used to
@@ -264,10 +265,27 @@ The streams hold open subscriptions and emit nothing.
   object ops (`PutObject`, `GetObject`, streams, multipart), [read pins](#read-pins), POSIX-style
   ops (`PathLookup`, `Getattr`, `Access`, `Setattr`, `ReadDir`, `Create`, `Mkdir`,
   `Symlink`, `Readlink`, `Unlink`, `Rmdir`, `RenameWithinShard`, `Read`,
-  `Write`, `Fsync`; an error's message is the name of an errno),
+  `Write`, `Fsync`; an error's message is the name of an errno), [`ReadVersion` and `GetCachePolicy`](#keeping-what-was-read),
   [leases](#leases-on-files), `FetchDek` / `BatchFetchDek`, and `GetTopology`.
 - **AuditExportService** (`audit.proto`, **not served**):
   `StreamTenantAudit`, `GetAuditConfig`, `SetAuditConfig`.
+
+### Keeping what was read
+
+For a client that keeps content on a disk of its own ([ADR-031 §12](../decisions/adr/031-client-side-cache.md)).
+
+| RPC | What it does |
+|---|---|
+| `ReadVersion` | A range of a file with the version that it is of, a SHA-256 of the bytes, and whether they may be kept. If `version` is set and the file has another one, the answer has no bytes |
+| `GetCachePolicy` | What the cluster's admin and the tenant's allow together, whether content of the namespace may be kept, and 16 bytes (`whose`) that stand for the requester, so that nobody is served from another one's cache |
+
+- With `strict`, the answer has every write that was finished before, and what was written to the file at this node is stored
+  first. Without it only the version can be asked for (`length` 0), and the answer may be some seconds old.
+- No `version` in the answer means that something was written to the file and is not stored. Do not keep the bytes.
+- `may_keep`: `NO` where HIPAA applies or reads are recorded, or a policy says so. Drop what you have of the namespace.
+  Unspecified means that the node cannot tell now: keep nothing new.
+- A single `ReadVersion` has at most 8 MiB.
+- `GetCachePolicy` answers `UNAVAILABLE` if the node cannot tell.
 
 ### Read pins
 

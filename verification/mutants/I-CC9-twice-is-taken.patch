@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/cache_policy.rs
++++ b/crates/kiseki-control/src/grpc/cache_policy.rs
+@@ -82,7 +82,7 @@
+             _ => return Err(Status::invalid_argument("unset: an unknown field")),
+         };
+         let is_same = |had: &Setting| std::mem::discriminant(had) == std::mem::discriminant(&none);
+-        if all.iter().any(is_same) {
++        if false && all.iter().any(is_same) {
+             return Err(Status::invalid_argument("a field is there twice"));
+         }
+         all.push(none);

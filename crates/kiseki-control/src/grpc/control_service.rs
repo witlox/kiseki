@@ -49,6 +49,8 @@ pub struct ControlGrpc {
     /// `I-T2`: how much each tenant may take. `None` refuses to set a limit.
     pub(super) quotas: Option<Arc<dyn crate::quotas::Quotas>>,
     pub(super) advisory_policies: Option<Arc<dyn crate::advisory_policy::AdvisoryPolicies>>,
+    /// `None`: this server has no control-plane group.
+    pub(super) cache_policies: Option<Arc<dyn crate::cache_policy::CachePolicies>>,
     pub(super) operation_records: Option<Arc<dyn crate::operation_records::RecordsRegistry>>,
     /// `I-A2`: where a tenant's admin reads them.
     pub(super) records_reader: Option<Arc<dyn crate::operation_records::RecordsReader>>,
@@ -91,6 +93,7 @@ impl ControlGrpc {
             compression: None,
             quotas: None,
             advisory_policies: None,
+            cache_policies: None,
             operation_records: None,
             records_reader: None,
             records_keeper: None,
@@ -195,6 +198,16 @@ impl ControlGrpc {
         policies: Arc<dyn crate::advisory_policy::AdvisoryPolicies>,
     ) -> Self {
         self.advisory_policies = Some(policies);
+        self
+    }
+
+    /// `I-CC9`: keep in `policies` (the control-plane Raft) what clients may keep on their disks.
+    #[must_use]
+    pub fn with_cache_policies(
+        mut self,
+        policies: Arc<dyn crate::cache_policy::CachePolicies>,
+    ) -> Self {
+        self.cache_policies = Some(policies);
         self
     }
 
@@ -1260,6 +1273,22 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::SetAdvisoryBoundsResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetAdvisoryBounds");
         self.change_advisory_bounds(request).await
+    }
+
+    async fn get_cache_policy(
+        &self,
+        request: Request<pb::GetCachePolicyRequest>,
+    ) -> Result<Response<pb::GetCachePolicyResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetCachePolicy");
+        self.cache_policy(request).await
+    }
+
+    async fn set_cache_policy(
+        &self,
+        request: Request<pb::SetCachePolicyRequest>,
+    ) -> Result<Response<pb::SetCachePolicyResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetCachePolicy");
+        self.change_cache_policy(request).await
     }
 
     async fn get_operation_records(

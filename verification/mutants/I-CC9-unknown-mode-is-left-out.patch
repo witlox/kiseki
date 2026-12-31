@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/cache_policy.rs
++++ b/crates/kiseki-control/src/grpc/cache_policy.rs
+@@ -31,7 +31,7 @@
+             Ok(pb::CacheMode::Pinned) => all.pinned = true,
+             Ok(pb::CacheMode::Organic) => all.organic = true,
+             Ok(pb::CacheMode::Bypass) => all.bypass = true,
+-            _ => return Err(Status::invalid_argument("modes: an unknown one")),
++            _ => {}
+         }
+     }
+     Ok(all)

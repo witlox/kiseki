@@ -325,6 +325,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "KeepShards"
                     | "SetShardBounds"
                     | "SetAdvisoryPolicy"
+                    | "SetCachePolicy"
                     | "RecordKeyCount"
             ) =>
         {

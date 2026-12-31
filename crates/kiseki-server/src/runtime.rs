@@ -4425,6 +4425,11 @@ pub async fn run_main(
             store: Arc::clone(store),
         };
         control_grpc = control_grpc.with_advisory_policies(Arc::new(advisory));
+        let cache = crate::cluster_control::cache_policy::CacheAdmin {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+        };
+        control_grpc = control_grpc.with_cache_policies(Arc::new(cache));
     }
     if operation_records.is_some() {
         let way = crate::operation_records::ToTheLeader {
@@ -4899,6 +4904,9 @@ pub async fn run_main(
         // I-NG23: lease grants and releases are recorded.
         .with_audit(Arc::clone(&audit_for_ui))
         .with_passes(passes)
+        .with_cache_rules(Arc::new(
+            crate::cluster_control::cache_policy::ByTheControlPlane(control_copy.clone()),
+        ))
         .with_recording(records_of(Surface::Native))
         .with_stream_cap_rejected_counter(native_stream_cap_rejected)
         .with_tokens_refused_counter(native_tokens_refused)

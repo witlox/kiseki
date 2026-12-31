@@ -409,6 +409,16 @@ impl GatewayDataService for GrpcAdapter {
         self.inner.read(&principal, req).await.map(Response::new)
     }
 
+    async fn read_version(
+        &self,
+        request: Request<np::ReadVersionRequest>,
+    ) -> Result<Response<np::ReadVersionResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        let read = self.inner.read_version(&principal, req).await;
+        read.map(Response::new)
+    }
+
     async fn write(
         &self,
         request: Request<np::WriteRequest>,
@@ -529,6 +539,16 @@ impl GatewayDataService for GrpcAdapter {
             .get_tenant_key_state(&principal, req)
             .await
             .map(Response::new)
+    }
+
+    async fn get_cache_policy(
+        &self,
+        request: Request<np::GetCachePolicyRequest>,
+    ) -> Result<Response<np::GetCachePolicyResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        let policy = self.inner.get_cache_policy(&principal, req).await;
+        policy.map(Response::new)
     }
 
     // ----- Read pins -----

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1753,7 +1753,7 @@
+         let records = &inner.operation_records;
+         // One from a cache leaves no record (I-NG7).
+         let recorded =
+-            records.first(tenant) || records.reads(tenant) || records.reads_in(namespace);
++            records.first(tenant) || records.reads(tenant);
+         inner.namespace_tenant(namespace) == Some(tenant)
+             && !has_hipaa
+             && !recorded

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/cache_policy.rs
++++ b/crates/kiseki-control/src/cache_policy.rs
+@@ -121,7 +121,7 @@
+             modes: own.modes.map_or(self.modes, |own| self.modes.narrowed(own)),
+             max_bytes: own
+                 .max_bytes
+-                .map_or(self.max_bytes, |own| own.min(self.max_bytes)),
++                .map_or(self.max_bytes, |own| own.max(self.max_bytes)),
+             ttl_ms: own.ttl_ms.map_or(self.ttl_ms, |own| own.min(self.ttl_ms)),
+             staging: self.staging && own.staging.unwrap_or(true),
+         }

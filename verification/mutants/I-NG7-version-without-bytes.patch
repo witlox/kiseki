@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -841,7 +841,6 @@
+                 // Content that may be old would be kept as what the file has.
+                 return Err(invalid());
+             };
+-            moved(of.data.len() as u64);
+             let (tenant, ns) = (asking.who.tenant(), ns_from_proto(ns)?);
+             // After the read: it is as new as what was read.
+             let may_keep = self.may_keep(tenant, ns).await;
