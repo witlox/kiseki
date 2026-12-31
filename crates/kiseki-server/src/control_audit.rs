@@ -13,6 +13,7 @@ use kiseki_common::advisory::Priority;
 use kiseki_common::ids::{NodeId, OrgId, SequenceNumber};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_control::advisory_policy::{Bound, Change};
+use kiseki_control::cache_policy::Setting;
 use kiseki_control::control_audit::{
     AuditPhase, ControlAuditAction, ControlAuditRecorder, FileRightsChange, ProviderChange,
 };
@@ -453,6 +454,19 @@ pub(crate) fn describe(
             let text = audit_text![text, ": ", outcome];
             (AuditEventType::PolicyChange, *tenant, text)
         }
+        ControlAuditAction::ChangeCachePolicy { tenant, change } => {
+            let whose = if tenant.is_some() {
+                "the tenant"
+            } else {
+                "the cluster"
+            };
+            let start = audit_text!["SetCachePolicy of ", whose];
+            let text = change.iter().fold(start, |text, setting| {
+                audit_text![text, ", ", cache_setting(setting)]
+            });
+            let text = audit_text![text, ": ", outcome];
+            (AuditEventType::PolicyChange, *tenant, text)
+        }
         ControlAuditAction::ChangeRecordLimits(to) => {
             let whose = to.node.map_or_else(
                 || audit_text!["the cluster"],
@@ -702,6 +716,36 @@ impl kiseki_log::grpc::MaintenanceRecorder for ShardMaintenanceAudit {
     }
 }
 
+/// One thing that a change of the cache's policy sets.
+fn cache_setting(setting: &Setting) -> AuditText {
+    let switch = |on: Option<bool>| match on {
+        None => "the default",
+        Some(true) => "on",
+        Some(false) => "off",
+    };
+    let number = |to: Option<u64>, unit: &'static str| {
+        to.map_or_else(|| audit_text!["the default"], |to| audit_text![to, unit])
+    };
+    match *setting {
+        Setting::Enabled(on) => audit_text!["the cache ", switch(on)],
+        Setting::Modes(None) => audit_text!["modes the default"],
+        Setting::Modes(Some(modes)) => {
+            let all = [
+                (modes.pinned, " pinned"),
+                (modes.organic, " organic"),
+                (modes.bypass, " bypass"),
+            ];
+            let has = all.into_iter().filter(|(has, _)| *has);
+            has.fold(audit_text!["modes"], |text, (_, name)| {
+                audit_text![text, name]
+            })
+        }
+        Setting::MaxBytes(to) => audit_text!["at most ", number(to, " bytes for a mount")],
+        Setting::TtlMs(to) => audit_text!["metadata for ", number(to, " ms")],
+        Setting::Staging(on) => audit_text!["staging ", switch(on)],
+    }
+}
+
 /// A task that ends with whoever waits for it. A first touch runs on the
 /// Raft runtime; without this, one whose client has gone would keep its
 /// turn in the gateway's queue. What `audited` has started still finishes.
@@ -925,6 +969,7 @@ mod topology_audit_tests {
 mod tests {
     use kiseki_common::advisory::{OptOut, WorkloadProfile};
     use kiseki_control::advisory_policy::Amount;
+    use kiseki_control::cache_policy::Modes;
     use kiseki_control::operation_records::RecordLimits;
 
     use super::*;
@@ -1317,6 +1362,39 @@ mod tests {
                 AuditEventType::PolicyChange,
                 Some(t),
                 "SetCompression, off: applied",
+            ),
+            (
+                ControlAuditAction::ChangeCachePolicy {
+                    tenant: Some(t),
+                    change: vec![
+                        Setting::Enabled(Some(false)),
+                        Setting::Modes(Some(Modes {
+                            pinned: true,
+                            organic: true,
+                            bypass: false,
+                        })),
+                        Setting::MaxBytes(Some(5)),
+                    ],
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetCachePolicy of the tenant, the cache off, modes pinned organic, \
+                 at most 5 bytes for a mount: applied",
+            ),
+            (
+                ControlAuditAction::ChangeCachePolicy {
+                    tenant: None,
+                    change: vec![
+                        Setting::TtlMs(Some(7)),
+                        Setting::Staging(None),
+                        Setting::Modes(None),
+                        Setting::MaxBytes(None),
+                    ],
+                },
+                AuditEventType::PolicyChange,
+                None,
+                "SetCachePolicy of the cluster, metadata for 7 ms, staging the default, \
+                 modes the default, at most the default: applied",
             ),
             (
                 ControlAuditAction::ChangeAdvisoryPolicy {

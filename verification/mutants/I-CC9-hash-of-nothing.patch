@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -848,7 +848,7 @@
+             Ok(np::ReadVersionResponse {
+                 version: of.version,
+                 size: of.size,
+-                sha256: sha256(&of.data),
++                sha256: sha256(&[]),
+                 data: of.data,
+                 may_keep: may_keep.into(),
+             })

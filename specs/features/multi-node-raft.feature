@@ -552,6 +552,21 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the tenant's audit trail says that it was turned on
     And the admin of a tenant that is tagged HIPAA itself cannot turn it on
 
+  # I-CC9, ADR-031 §12 K4, K5: each node tells a client what it may keep of what it reads: by what
+  # both admins set, and nothing where HIPAA applies.
+  # Mutants: verification/mutants/I-CC9-tag-not-asked.patch (the bucket's tag is not looked at)
+  # and I-CC9-off-is-not-heard.patch (the cluster's switch does not count for a tenant).
+  @integration @multi-node @cross-node
+  Scenario: A client is told what it may keep, by what both admins set and by the tags (I-CC9)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a tenant with two buckets, one of them tagged HIPAA
+    And it stores an object in each, which takes as much space as it is long
+    Then every node lets a client keep what it reads in the bucket without the tag, and nothing of the other
+    When the tenant's admin allows a cache of 5 GiB with kiseki-admin, and the cluster's one of 7 GiB
+    Then every node tells the client 5 GiB
+    And once a cluster admin turns caches off, every node tells it to keep nothing, until that is taken back
+    And the tenant's audit trail says what its admin set
+
   # I-L10, ADR-033 §1a: a tenant's admin makes a bucket that begins with several shards, within the
   # bounds that a cluster admin sets, and gets no right to its data by that.
   # Mutants: verification/mutants/I-L10.patch (resolve_tenant_requested_shards is turned around)

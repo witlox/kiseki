@@ -2,6 +2,7 @@
 
 mod advisory_policy;
 pub mod authz;
+pub mod cache_policy;
 mod compression;
 pub mod control_service;
 mod first_shards;

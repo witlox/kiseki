@@ -612,6 +612,102 @@ client runs on compute nodes, not storage nodes):
 Metrics available via workflow advisory telemetry (scoped to caller)
 and via local API (`cache_stats()`).
 
+### 12. How it is built (amendment 2026-12-31, rev 4)
+
+**What there was.** §1 to §11 were written before the mount worked through the server's POSIX verbs (ADR-042 §1.1). The modules
+of `kiseki-client` had the parts, and nothing filled them: the cache held chunks by chunk id, and a client never learns one. So six proven functions
+decided nothing. What the mount has instead is the kernel's page cache, which it keeps at an `open` only if the file has the version it had (ADR-013).
+
+**What it is for.** Data that is read again and does not fit into memory, and data that is fetched before a job starts. What fits into memory
+the kernel keeps already, so for a mount *the kernel is L1*. This section builds L2 for the mount, the policy, and the staging. The C and Python libraries
+have no cache until they have verbs.
+
+**K1. What is kept.** Parts of one version of a file, not chunks: the key is (namespace, file, version, number of the part). A part is 1 MiB, the last
+one shorter. `Attr.version` is another number for each version of the content, so a part never changes, as a chunk does not. The client holds no
+key of the tenant and cannot check a keyed chunk id (I-K10). The node does that when it opens the chunk, whose key depends on its content. The answer
+has a SHA-256 of the bytes, and the client computes it again before it keeps them (gap G68).
+
+**K2. The verb `ReadVersion`.** It is about one file, and is judged as a read. It is recorded as one if it asks for bytes, and else as a look at the attributes; the same switch turns both on (I-NG7). The question has a range, the version that is wanted, or none, and whether it is *strict*. The answer, 8 MiB at most, has the version of the object *that was read*,
+its size, the bytes with their hash, and whether they may be kept (K4). If the file has another version than the one named, the answer has that version and no bytes.
+- *Strict:* as `Read` does, it meets the barrier of `I-V3`, and first stores what was written to the file at this node. If something is still not stored then, the file has no version and nothing may be kept, and if a version was named there are no bytes: they could belong to another one. Every question for bytes is strict.
+- *Not strict:* only with a length of 0, a *confirmation*. It meets the floor of an object read (`I-CS2`) and stores nothing. If something is not stored, the answer is "no version". It counts as a metadata operation, like `Getattr`.
+
+An older server answers "unknown verb", which the mount told to programs as `EIO`. It is an outcome of its own now: the mount forgets what was confirmed, uses `Read`, keeps nothing, and tries again after it has connected anew.
+
+**K3. Which version a read gets.** The kernel's pages belong to the file and not to who opened it. So the mount has *one state for each file*, whatever number of programs have it open: the version, when the question was asked that
+gave it, and until when it counts. Beside it is the *label* of the pages: the version that all of them are of, or *unknown*. The rules:
+1. An `open` asks as today, with the barrier of `I-V3`, and its answer is a *strict* one. If it is for reading, `Access` for READ and `Getattr` together confirm, counted from the earlier question. An `open` for writing only confirms nothing.
+2. A strict answer replaces the state only if it was asked later than the strict answer that the state is from. Only a strict answer fills an empty state.
+3. The state counts for `metadata_ttl_ms`, at most and by default 5 s (`metadata_entry_is_fresh`), clamped at the node and in the client. The next read after that asks for a confirmation, once for each file however many wait, spread over the last tenth of the time.
+4. The answer to a confirmation is compared with the state as it is when the answer comes. If it names the same version, the state counts for longer, from when the confirmation was asked for, and nothing else changes. If it names another or none, it proves nothing, since the node may be behind: the mount asks strictly.
+5. Each change that this mount sends, whatever its outcome, clears the state before the file's lock is released, and an answer to a question that was asked before then is ignored. So does a wipe.
+6. A read takes its version from the state once, and all its parts are of that version. If the server names another on the way, or none, the state is cleared and the read begins anew, and after three times it goes to the server without the cache.
+7. `O_DIRECT` goes to the server always. So does a read of a file with writes of this mount that are not sent.
+8. *Whenever the version in the state changes or is cleared, by whatever answer, the label becomes unknown under the same lock, and a count goes up.* From empty to a version is a change too. Answers can overtake each other, so a state may go back to an older version for a moment. The label keeps that from doing harm.
+9. An `open` keeps the kernel's pages only if the label is the version of its own answer, and the state has that version too. Otherwise the kernel drops them itself, before the `open` returns to the program. The mount does not tell it to: that would wait for reads that no thread is left to fetch.
+10. The label becomes the version of an `open` that dropped the pages with the first `read`, `write`, `flush` or `fsync` that carries the handle of this `open` (not with a `release`, which also comes if the kernel gave the `open` up), since the kernel is past the dropping then, and only if the count is what it was when the `open` was answered. Each `open` has a handle with a number of its own.
+
+*Rules 8 to 10 also close a race that is there today:* the label was set when the `open` was answered, so a second `open` in the same instant could keep the old pages.
+
+So a program that opens a file sees every write that was finished before, as without the cache (`I-V3`, close-to-open). An `open` never goes by the time in rule 3. That time bounds what a file shows that stays open, which
+the kernel's pages do not do, and how long a withdrawn right to read still gets content. *A node may be behind by the floor of `I-CS2`, so the bound is the sum of the two:* 10 s by default. ADR-059 D11 allows pages to be shown to the same identity until the next `open`, so this is stricter.
+While the servers cannot be reached, the cache serves until the time is over and no longer: `I-CC6` says when it is wiped, not that it may be served from.
+
+**K4. Whether something may be kept.** The answer has one of three:
+- *yes*;
+- *no*: a policy says so, or HIPAA applies to the namespace or its tenant, or reads are recorded there (one from the cache would leave no record, I-NG7). The mount drops all it has of the namespace. (The kernel's pages stay as they are today.)
+- *cannot tell*: the node has not confirmed its copy of the control plane's state for a minute. Nothing is added, nothing is dropped, and what is there is served under K3 for at most 300 s, counted from when the question was asked that got the last *yes*. No answer at all counts as this.
+
+The mount asks for the policy every 30 s, spread, for this reason, and to hear whose it is (K8). Anything else that changes in it counts from the next mount (I-CC10).
+*How long a "no" takes:* a node's copy may be a minute old, so about 90 s for a mount that gets answers, and 60 s and 300 s for one that gets none.
+
+**K5. The policy.** A cluster admin sets one for the cluster and a tenant's admin one for the tenant (`kiseki-admin cache`). Both hold: a switch is on if both say on, the modes are those in both, and a number is the smaller one. Where the cluster's admin has set nothing its level is the default, and what the tenant's admin has not set does not narrow. So a tenant's admin can only narrow: more than the default needs the cluster's admin first, and to take a setting back there gives no more than the default. `bypass`, which keeps nothing, is always allowed to a tenant.
+The fields: on or off, the modes, the most bytes for one mount, the time of K3, and whether staging is allowed. A change is on record before it holds (I-A7). There is no level for a project or a workload, since no credential names one (G62).
+`is_cache_mode_allowed` judges each mode, and `resolve_effective_cache_mode` decides what the mount does with what it was started with. A mount that gets no answer when it starts keeps nothing, asks on, and takes the first policy that it gets: whose pool it is comes with it (K8). The defaults are those of `I-CC9`: organic, 10 GB, no staging.
+No policy is kept on disk: a mount serves nothing before a server has confirmed the tenant's key, so it reaches one.
+
+**K6. Off unless there is a directory.** A mount keeps nothing on a disk unless it is given `--cache-dir`. That puts content of a tenant on a compute node's disk, and whoever runs the node decides that.
+The directory and all above it must belong to the user of the mount or to root, and nobody else may write to them, except where the sticky bit is set. They are opened one after the other, and no symbolic link is followed.
+
+**K7. The files are sealed.** §1 keeps plaintext. A process that is killed leaves it there, also after a shred, until something wipes it, and an SSD keeps overwritten data (CC-ADV-1, CC-ADV-10). So each file is sealed with AES-256-GCM
+under a key that is only in the memory of the process that has the pool. The tenant, whose pool it is (K8), what the part is (K1) and its length are authenticated. The nonce is a counter under that key. The CRC32 of `I-CC13` stays, before the seal.
+The process writes no core dump, and no other process of the user can read its memory unless the system allows that to root. With a pool it locks its memory, or says in a warning that it may not, and that a swap that is not encrypted can get the key. *This makes I-CC2 and I-CC12 stronger.* What a file on the disk held needs no overwriting then: without the key it says nothing.
+
+`can_serve_chunk_from_cache` decides twice: whether a part that was fetched is kept (did its hash match), and whether one is served (did it open, does its CRC match, has the pool been wiped meanwhile).
+
+**K8. A pool** is of one tenant, *one identity* and one mount: `<dir>/<pool id>/`, right below the directory, since users of one tenant can make nothing in each other's. *Whose* it is stands in what each file authenticates: 16 bytes that the server derives under a key of the tenant from the tenant and the identity, or from the certificate's name if there is none, and says with the policy (ADR-059 D11, I-Acc6). That name is the tenant's, so clients without an identity of a tenant share one: they have the same rights. It is no plain hash, from which who guesses a name could tell it (I-Acc8). A mount of another identity does not get the pool. The answer to each question for the policy says whose it is. If that changes while the mount runs, since its certificate was replaced, it does what K11 says and begins a new pool.
+A process of the same user that means harm is outside this model: it could as well read the memory of the program.
+- A pool is made under another name, locked, and then renamed. The lock is held while it lives. A mount that starts removes the pools of its user that nobody holds, also those that never got their name, after ten minutes. `kiseki-client cache --scrub` does so for all that it may remove, thus as root for everybody; the guide has a timer for it.
+- The index is in memory and has a part only once it was written whole. Its file is named by its nonce, which says nothing. What does not fit (`l2_entry_fits_capacity`) makes room first: the part that was not used for longest goes, never a pinned one. Parts of a version that was replaced go first, pinned or not.
+- Each pool keeps its size in one file. All pools of the directory that can be read take at most 80 % of the file system together, and nothing is written while it is more than 90 % full.
+- Any error of the cache is a miss (`I-CC7`): the read goes to the server.
+- Files are read, opened and written on at most 16 threads of their own, with at most 256 waiting. Beyond that it is a miss, or the part is not kept.
+
+**K9. What is worth keeping.** A part is fetched whole once more than half of it was asked for within the last minute, counted over all reads, if the part before it was read last, or if it is the first part of a file that is read from its start. Else a program that reads 4 KiB here and there would fetch 256 times what it asks for.
+One fetch is under way for each part, and other reads of it wait for that one. The bytes go to the kernel first, and to the disk afterwards, with at most 64 MiB waiting; more is not kept.
+
+**K10. Staging.** `kiseki-client stage --dataset PATH --cache-dir DIR …` takes the options of a mount, walks the tree below the path (`staging_within_bounds`: 10 levels, 100,000 files, and whether it is allowed), and fetches each part
+with `ReadVersion` into a pool, pinned, at most 16 at once. It ends with an error, and leaves nothing, if the tree is too large, the pool too small, or `--timeout` over. Then it prints the pool's id and stays; with `--daemon` it goes to the background first, before there is a key, and
+the caller goes on once all is staged. It runs as the user of the mount, not as root.
+- *Handing it over.* §6 has the mount take a lock that the other process holds, which no lock allows. The holder of a pool listens on a socket beside it (mode 0600; it asks the kernel for the user of the other side, and the other for whose pool it wants). A mount with
+  `KISEKI_CACHE_POOL_ID` asks there. The holder stops its writer, and never writes again, also if the connection breaks. Then it sends the open file of the lock, the key and the list, and ends, whether they arrive or not. The mount makes a key of its own for what it writes, and uses the other only to open. So no counter is handed over and no nonce is used twice.
+- Who comes second, or finds nobody, gets a new pool and a warning.
+- `stage --status`, `--release PATH` and `--release-all` ask the same socket, whoever holds the pool.
+- `stage --refresh` asks the holder to fetch what has changed since. After a kill nothing can be used again, since the key is gone.
+- While it waits, the staging process watches the tenant's key and asks for the policy as a mount does, until it has handed the pool over. K4 and K11 hold for it.
+- *A staged copy counts only while it is the current version.* `I-CC11` had it serve the old version until it is released, on purpose (CC-ADV-8). On a mount that would show a file as it was before a finished write, against `I-V3`, which is a lemma of the theorem, and `I-CC11` is not. A file that was changed since is read
+  from the server. *What is lost:* a job whose dataset is rewritten halfway sees old and new files. Who wants one state for all epochs writes a new dataset under another name.
+
+**K11. The wipe.** The key watch forgets the pool's keys at the moment when it closes the mount (`I-CC12`, `I-CC6`), and drops what waits to be written. No opening of a part begins after that, one under way ends without an answer, and what is on its way belongs to a pool that is gone and cannot enter the next one. The files are removed afterwards, and nothing waits for that. If the mount goes on later, it has a new pool.
+
+**What it costs.** One confirmation each 5 s for each file that is being read. It asks one node, which looks into its own store, and asks the shard's leader if it did not lately (`I-CS2`). Each part is hashed twice and sealed once. It is to be measured with many mounts before the defaults stand.
+
+**Upgrading.** All nodes first, then the first policy: an older node does not know the command and stops its control plane. After a step back nobody knows an "off", so it is not done.
+
+**Not built:** L1 in the library, a cache for C and Python, the levels below a tenant, a policy for the two times of §7 (options of the mount, as today), use counts in the LRU, a message at a shred (the check every 30 s decides), the counters of §11 in the workflow telemetry, namespaces in TrustedCompute (when there are any, they are a *no* of K4, F-NG5).
+
+**In three parts:** the verb and the policy (server); the pool and the mount; the staging.
+
 ## Consequences
 
 ### Positive

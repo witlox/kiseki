@@ -97,6 +97,8 @@ pub mod op {
     pub const KEEP_SHARDS: &str = "keep_shards";
     /// `SetShardBounds` (`I-L10`).
     pub const SET_SHARD_BOUNDS: &str = "set_shard_bounds";
+    /// `SetCachePolicy` (`I-CC9`).
+    pub const SET_CACHE_POLICY: &str = "set_cache_policy";
     /// `SetCompression` (`I-K14`).
     pub const SET_COMPRESSION: &str = "set_compression";
     /// `RecordKeyCount` (ADR-003 Rev 3).
@@ -286,6 +288,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetMergesByItself { .. } => op::SET_MERGES_BY_ITSELF,
             super::ControlCommand::KeepShards { .. } => op::KEEP_SHARDS,
             super::ControlCommand::SetShardBounds { .. } => op::SET_SHARD_BOUNDS,
+            super::ControlCommand::SetCachePolicy { .. } => op::SET_CACHE_POLICY,
             super::ControlCommand::RecordKeyCount { .. } => op::RECORD_KEY_COUNT,
             super::ControlCommand::SetOperationRecords { .. } => op::SET_OPERATION_RECORDS,
             super::ControlCommand::ProposeForcedRemoval { .. } => op::PROPOSE_FORCED_REMOVAL,

@@ -1399,6 +1399,7 @@ impl OpenRaftControlStore {
             | ControlCommand::SetMergesByItself { .. }
             | ControlCommand::KeepShards { .. }
             | ControlCommand::SetShardBounds { .. }
+            | ControlCommand::SetCachePolicy { .. }
             // The advisory service looks at what holds with each call and hint.
             | ControlCommand::SetAdvisoryPolicy { .. }
             // The leader asks the state machine each hour.

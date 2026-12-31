@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1103,7 +1103,7 @@
+         &self,
+         fh: &FileHandle,
+     ) -> Result<(Option<u64>, u64), GatewayError> {
+-        let now = self.opened(fh, ReadSurface::Object, Tells::Content).await?;
++        let now = self.opened(fh, ReadSurface::Object, Tells::Attributes).await?;
+         let version = number(now.object.0.as_bytes());
+         Ok(((!self.is_held(fh)).then_some(version), now.size))
+     }

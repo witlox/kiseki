@@ -14,7 +14,7 @@ use crate::advisory_policy::{AdvisoryPolicies, Amount, Bound, Change};
 use crate::control_audit::{audited, ControlAuditAction};
 
 /// Whose policy it is about, if whoever asks may ask that. `None` is the cluster's.
-fn whose<T>(request: &Request<T>, cluster: bool) -> Result<Option<OrgId>, Status> {
+pub(super) fn whose<T>(request: &Request<T>, cluster: bool) -> Result<Option<OrgId>, Status> {
     if cluster {
         require_admin(request).map(|()| None)
     } else {

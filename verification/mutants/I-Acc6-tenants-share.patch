@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/cache_owner.rs
++++ b/crates/kiseki-crypto/src/cache_owner.rs
+@@ -18,7 +18,7 @@
+     who: &[u8],
+ ) -> Result<[u8; 16], CryptoError> {
+     // The tenant has a fixed width, so no two (tenant, who) are one text.
+-    let long = hkdf32(root, &[], &[INFO, tenant, who].concat())?;
++    let long = hkdf32(root, &[], { let _ = tenant; &[INFO, who].concat() })?;
+     let mut owner = [0; 16];
+     owner.copy_from_slice(&long[..16]);
+     Ok(owner)

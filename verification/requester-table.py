@@ -102,7 +102,7 @@ ASKS_NOBODY = {"admit_stream_audited"}
 # and the third names no namespace (D6).
 DROPS = {"fetch_dek", "batch_fetch_dek", "get_topology"}
 # These are about no data of a tenant: keys, passes and the cluster.
-NOT_OF_DATA = DROPS | ASKS_NOBODY | {"get_nfs_pass", "get_tenant_key_state"}
+NOT_OF_DATA = DROPS | ASKS_NOBODY | {"get_nfs_pass", "get_tenant_key_state", "get_cache_policy"}
 # They answer that they are not served any more, whoever asks.
 RETIRED = {"renew_lease", "release_lease"}
 DROPPED = re.compile(r"\blet _\w* = self\s*\.(?:requester|asks|asks_posix|admit|holder)\(")

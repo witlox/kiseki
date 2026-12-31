@@ -297,7 +297,8 @@ macro_rules! ask {
 }
 
 /// Those that are about no data: leases have records of their own (I-NG23), as have passes.
-const NOT_OF_DATA: [&str; 10] = [
+const NOT_OF_DATA: [&str; 11] = [
+    "getcachepolicy",
     "acquirelease",
     "renewfilelease",
     "releasefilelease",
@@ -495,6 +496,25 @@ async fn each_verb_leaves_one_record() {
     let (_, is, seen) = ask!(there, asked, read, read);
     assert_eq!(is, (Op::Read, Done, 3));
     assert!(seen.is_some());
+    // Without content it is a look, however new the answer is.
+    for (strict, length, op) in [
+        (true, 3, Op::Read),
+        (true, 0, Op::Look),
+        (false, 0, Op::Look),
+    ] {
+        let read = np::ReadVersionRequest {
+            control: control(),
+            namespace_id: ns(),
+            node: node.clone(),
+            offset: 2,
+            length,
+            version: None,
+            strict,
+        };
+        let (_, is, seen) = ask!(there, asked, read_version, read);
+        assert_eq!(is, (op, Done, length));
+        assert!(seen.is_some());
+    }
     let getattr = np::GetattrRequest {
         control: control(),
         namespace_id: ns(),

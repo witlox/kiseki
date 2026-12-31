@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1756,7 +1756,7 @@
+             records.first(tenant) || records.reads(tenant) || records.reads_in(namespace);
+         inner.namespace_tenant(namespace) == Some(tenant)
+             && !has_hipaa
+-            && !recorded
++            && (recorded || !recorded)
+             && inner.cache.in_force(Some(tenant)).keeps()
+     }
+ 

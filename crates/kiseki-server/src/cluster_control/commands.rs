@@ -416,6 +416,13 @@ pub enum ControlCommand {
         /// `None`: its admin makes none.
         bounds: Option<kiseki_control::first_shards::Bounds>,
     },
+    /// `I-CC9`: what clients may keep on their disks (ADR-031 §12 K5).
+    SetCachePolicy {
+        /// The tenant whose admin it is. `None`: the cluster's.
+        tenant: Option<OrgId>,
+        /// What is changed.
+        change: Vec<kiseki_control::cache_policy::Setting>,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -688,6 +695,10 @@ impl std::fmt::Display for ControlCommand {
             } => write!(f, "KeepShards(ns={}, below={below_pct:?})", namespace.0),
             Self::SetShardBounds { tenant_id, bounds } => {
                 write!(f, "SetShardBounds(tenant={}, {bounds:?})", tenant_id.0)
+            }
+            Self::SetCachePolicy { tenant, change } => {
+                let whose = tenant.map_or_else(|| "cluster".into(), |of| of.0.to_string());
+                write!(f, "SetCachePolicy(of={whose}, {change:?})")
             }
             Self::SetReadStaleness {
                 namespace_id,

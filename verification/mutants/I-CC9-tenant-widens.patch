@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/cache_policy.rs
++++ b/crates/kiseki-control/src/cache_policy.rs
+@@ -175,7 +175,6 @@
+                 let gets = self.given().narrowed(asked);
+                 let is_cut = asked.enabled.is_some_and(|asked| asked != gets.enabled)
+                     || asked.modes.is_some_and(|asked| asked != gets.modes)
+-                    || asked.max_bytes.is_some_and(|asked| asked != gets.max_bytes)
+                     || asked.ttl_ms.is_some_and(|asked| asked != gets.ttl_ms)
+                     || asked.staging.is_some_and(|asked| asked != gets.staging);
+                 if is_cut {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1740,7 +1740,7 @@
+         match self.cache.may_keep(tenant, ns).await {
+             Ok(true) => np::MayKeep::Yes,
+             Ok(false) => np::MayKeep::No,
+-            Err(CannotTell) => np::MayKeep::Unspecified,
++            Err(CannotTell) => np::MayKeep::Yes,
+         }
+     }
+ 

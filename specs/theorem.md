@@ -269,7 +269,7 @@ places. First, a workload authorized for `t` receives plaintext (`I-K2`,
 (D10). Second, line 1 observes only `obs_P^{∖t}`. Whoever reads the
 compute node that runs `t`'s workload attacks `t`'s own client domain,
 and that domain includes the client library's cache, which holds
-plaintext (`I-CC2`). Line 2 still covers that cache, because `I-CC12`
+plaintext in memory and, sealed under a key in memory, on its disk (`I-CC2`, §7 G68). Line 2 still covers that cache, because `I-CC12`
 wipes it within `β` (§7 G36b, G36c). `≈_t` carries the declared declassification of D12 — the
 property is exactly as strong as that relation, and no stronger.
 

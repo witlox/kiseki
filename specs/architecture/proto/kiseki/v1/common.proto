@@ -89,3 +89,16 @@ message QuotaUsage {
 // --- Key epoch ---
 
 message KeyEpoch { uint64 value = 1; }
+
+// --- Client cache ---
+
+// What a cache on a client's disk does (ADR-031).
+enum CacheMode {
+  CACHE_MODE_UNSPECIFIED = 0;
+  // What was fetched before a job stays until it is released.
+  CACHE_MODE_PINNED = 1;
+  // What is read is kept, until there is no room.
+  CACHE_MODE_ORGANIC = 2;
+  // Nothing is kept.
+  CACHE_MODE_BYPASS = 3;
+}

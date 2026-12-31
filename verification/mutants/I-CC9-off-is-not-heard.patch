@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/cache_policy.rs
++++ b/crates/kiseki-control/src/cache_policy.rs
+@@ -204,7 +204,7 @@
+     #[must_use]
+     pub fn in_force(&self, who: Option<OrgId>) -> InForce {
+         let own = who.map(|_| self.level(who)).unwrap_or_default();
+-        self.given().narrowed(own)
++        InForce::default().narrowed(own)
+     }
+ 
+     /// What the cluster's admin gives a tenant: the default where it has set nothing.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4702,7 +4702,7 @@
+         let whose = who.identity().map_or(Err(certificate), |who| {
+             Ok((who.issuer.as_str(), who.subject.as_str()))
+         });
+-        let whose = postcard::to_allocvec(&(who.is_tenant_admin(), whose));
++        let whose = postcard::to_allocvec(&(false, whose));
+         let whose = whose.map_err(|e| GatewayError::Upstream(e.to_string()))?;
+         keys.cache_owner(who.tenant(), &whose)
+             .map_err(|_| unknown())

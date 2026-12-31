@@ -25,7 +25,7 @@ use super::server::{ns_from_proto, workflow_ref_bytes, ServerImpl};
 use crate::error::GatewayError;
 use crate::nfs::NfsGateway;
 use crate::nfs_ops::{
-    handle_of, CreateHow, FileHandle, HandleKind, NfsAttrs, NfsContext, NfsShared, Place,
+    handle_of, CreateHow, FileHandle, HandleKind, NfsAttrs, NfsContext, NfsShared, OfVersion, Place,
 };
 use crate::ops::{GatewayOps, NewRights, RightsChange};
 use crate::recording::moved;
@@ -41,6 +41,9 @@ const NAMES_AT_ONCE: usize = 8192;
 
 /// The most that one `Read` returns (ADR-042 §1.5).
 const MAX_READ: u64 = 64 * 1024 * 1024;
+
+/// The same for `ReadVersion`, which hashes what it returns.
+const MAX_OF_VERSION: u64 = 8 * 1024 * 1024;
 
 /// One file layer per namespace, for all who use it on this node: two of them
 /// would each hold unsent writes to the same file.
@@ -176,6 +179,11 @@ pub(super) fn refused(e: GatewayError) -> Status {
         tracing::warn!(error = %e, "native: a POSIX verb failed");
     }
     status(refused)
+}
+
+fn sha256(data: &[u8]) -> Vec<u8> {
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
+    hash.as_ref().to_vec()
 }
 
 fn no_entry() -> Status {
@@ -318,7 +326,21 @@ impl ServerImpl {
     /// The file layer of a namespace that the requester's tenant owns, once this node
     /// has all that was acknowledged before (I-T1, I-V3).
     pub(super) async fn files_of(&self, who: Requester, ns: NamespaceId) -> Result<Files, Status> {
-        let floor = self.ops().posix_namespace(&who, ns).await;
+        self.files_after(who, ns, true).await
+    }
+
+    /// The same; without `strict` once it has what an object read must see (I-CS2).
+    async fn files_after(
+        &self,
+        who: Requester,
+        ns: NamespaceId,
+        strict: bool,
+    ) -> Result<Files, Status> {
+        let floor = if strict {
+            self.ops().posix_namespace(&who, ns).await
+        } else {
+            self.ops().object_namespace(&who, ns).await
+        };
         // I-L7: what is held in clear ends with the keys.
         let known = self.files().known(who.tenant(), ns);
         if let Some(files) = known.filter(|_| floor.is_err()) {
@@ -776,6 +798,59 @@ impl ServerImpl {
             Ok(np::ReadResponse {
                 data: read.data,
                 eof: read.eof,
+            })
+        });
+        self.recorded(&asking, act).await
+    }
+
+    /// The same for a client that keeps what it reads (ADR-031 §12 K2). Without `strict` it only
+    /// asks whether the file still has the version that it knows.
+    pub async fn read_version(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::ReadVersionRequest,
+    ) -> Result<np::ReadVersionResponse, Status> {
+        let ns = req.namespace_id.as_ref();
+        // Without content it is as `getattr`.
+        let operation = if req.length == 0 {
+            Operation::Look
+        } else {
+            Operation::Read
+        };
+        let asking = self
+            .asks_posix(principal, req.control.as_ref(), operation)
+            .await?;
+        let act = Box::pin(async {
+            let of = if req.strict {
+                let by = self.admit(&asking, ns, false).await?;
+                let fh = file(&by.files, req.node.as_ref())?;
+                let count = u32::try_from(req.length.min(MAX_OF_VERSION)).unwrap_or(u32::MAX);
+                let read = by.files.read_version(&fh, (req.offset, count), req.version);
+                read.await.map_err(refused)?
+            } else if req.length == 0 {
+                let files = self.files_after(asking.who.clone(), ns_from_proto(ns)?, false);
+                let files = files.await?;
+                let fh = file(&files, req.node.as_ref())?;
+                let (version, size) = files.version_now(&fh).await.map_err(refused)?;
+                OfVersion {
+                    version,
+                    size,
+                    data: Vec::new(),
+                }
+            } else {
+                // Content that may be old would be kept as what the file has.
+                return Err(invalid());
+            };
+            moved(of.data.len() as u64);
+            let (tenant, ns) = (asking.who.tenant(), ns_from_proto(ns)?);
+            // After the read: it is as new as what was read.
+            let may_keep = self.may_keep(tenant, ns).await;
+            Ok(np::ReadVersionResponse {
+                version: of.version,
+                size: of.size,
+                sha256: sha256(&of.data),
+                data: of.data,
+                may_keep: may_keep.into(),
             })
         });
         self.recorded(&asking, act).await

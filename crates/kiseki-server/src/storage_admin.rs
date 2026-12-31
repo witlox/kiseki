@@ -2902,6 +2902,7 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::KeepShards { .. }
         // And how many shards the buckets of a tenant may begin with (I-L10): a cluster admin's.
         | C::SetShardBounds { .. }
+        | C::SetCachePolicy { .. }
         // And whether the cluster is in maintenance (I-O6).
         | C::SetMaintenance { .. }
         // The leader's own, once it has asked every node (ADR-034 §2b).
@@ -7096,6 +7097,13 @@ mod tests {
                 false,
             ),
             (
+                C::SetCachePolicy {
+                    tenant: None,
+                    change: Vec::new(),
+                },
+                false,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -7144,7 +7152,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 40, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 41, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -7197,6 +7205,7 @@ mod tests {
             "SetMergesByItself",
             "KeepShards",
             "SetShardBounds",
+            "SetCachePolicy",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

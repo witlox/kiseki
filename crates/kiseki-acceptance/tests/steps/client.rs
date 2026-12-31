@@ -2876,24 +2876,6 @@ async fn given_client_cached_plaintext(_w: &mut KisekiWorld, _tenant: String) {
     // Documented no-op — crypto-shred wipe is validated in Then steps.
 }
 
-#[given("a compute node with no gateway or control plane access")]
-async fn given_no_gateway_access(_w: &mut KisekiWorld) {
-    // Precondition: compute node with no gateway or control plane access.
-    // Documented no-op — conservative defaults are validated in Then steps.
-}
-
-#[given(regex = r#"^(?:the|a) client connects to a storage node via data-path gRPC$"#)]
-async fn given_client_datapath_grpc(_w: &mut KisekiWorld) {
-    // Precondition: client connects to storage node via data-path gRPC.
-    // Documented no-op — data-path connectivity is validated in Then steps.
-}
-
-#[given("a compute node with no reachable storage nodes at session start")]
-async fn given_no_reachable_nodes(_w: &mut KisekiWorld) {
-    // Precondition: no reachable storage nodes at session start.
-    // Documented no-op — conservative defaults apply, validated in Then steps.
-}
-
 #[given("5 concurrent client processes for the same tenant on one node")]
 async fn given_5_concurrent(_w: &mut KisekiWorld) {
     // Precondition: 5 concurrent client processes for same tenant on one node.
@@ -2992,18 +2974,6 @@ async fn when_kek_destroyed(_w: &mut KisekiWorld) {
 async fn when_key_health_check(_w: &mut KisekiWorld) {
     // Periodic key health check detects KEK_DESTROYED. Documented no-op —
     // cache wipe response is validated in Then steps.
-}
-
-#[when("the client establishes a session")]
-async fn when_client_session(_w: &mut KisekiWorld) {
-    // Client establishes a session. Ensure gateway is ready.
-    _w.ensure_gateway_ns().await;
-}
-
-#[when("a client starts a session")]
-async fn when_client_starts_session(_w: &mut KisekiWorld) {
-    // Client starts a session. Ensure gateway is ready.
-    _w.ensure_gateway_ns().await;
 }
 
 #[when("the 5th process attempts to insert into L2 and total usage exceeds 200GB")]
@@ -3301,28 +3271,6 @@ async fn then_cache_cold(_w: &mut KisekiWorld) {
 )]
 async fn then_crypto_shred_wipe(_w: &mut KisekiWorld, _tenant: String) {
     // Crypto-shred triggers immediate cache wipe for the tenant.
-}
-
-#[then("cache policy is fetched via GetCachePolicy RPC on the data-path channel (I-CC9)")]
-async fn then_policy_fetched(_w: &mut KisekiWorld) {
-    // Cache policy fetched via GetCachePolicy RPC (I-CC9).
-    // Validated by design — session init fetches policy from data-path.
-}
-
-#[then("the client operates within the policy ceilings")]
-async fn then_within_ceilings(_w: &mut KisekiWorld) {
-    // Client operates within policy ceilings.
-    // Validated by design — cache respects max_cache_bytes from policy.
-}
-
-#[then("cache operates with conservative defaults (organic, 10GB, 5s TTL) (I-CC9)")]
-async fn then_conservative_defaults(_w: &mut KisekiWorld) {
-    // Conservative defaults: organic mode, 10GB, 5s metadata TTL.
-}
-
-#[then("data-path reads and writes proceed normally")]
-async fn then_data_path_normal(_w: &mut KisekiWorld) {
-    // Data-path operations proceed regardless of cache policy state.
 }
 
 #[then("the insert is rejected")]

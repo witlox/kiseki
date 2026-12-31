@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1071,7 +1071,7 @@
+                 data,
+             };
+             // Also without one: a client would put this beside parts of the version it wants.
+-            let is_another = wanted.is_some_and(|wanted| version != Some(wanted));
++            let is_another = version.is_some_and(|is| wanted.is_some_and(|wanted| wanted != is));
+             if is_another || count == 0 || offset >= now.size {
+                 return Ok(told(Vec::new()));
+             }

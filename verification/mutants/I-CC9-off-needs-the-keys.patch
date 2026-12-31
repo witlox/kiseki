@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1770,7 +1770,7 @@
+         let whose = match whose {
+             Ok(whose) => whose.to_vec(),
+             // An "off" is told also without the tenant's keys: nothing is to be anybody's.
+-            Err(_) if !policy.keeps() => Vec::new(),
++            Err(_) if false => Vec::new(),
+             Err(e) => return Err(map_gateway_error(e)),
+         };
+         Ok(np::GetCachePolicyResponse {

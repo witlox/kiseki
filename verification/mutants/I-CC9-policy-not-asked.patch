@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1757,7 +1757,6 @@
+         inner.namespace_tenant(namespace) == Some(tenant)
+             && !has_hipaa
+             && !recorded
+-            && inner.cache.in_force(Some(tenant)).keeps()
+     }
+ 
+     /// `I-L13`: which shards of `namespace` the tenant's admin wants to keep, if that is set.

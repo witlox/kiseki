@@ -103,6 +103,10 @@ service ControlService {
   rpc SetAdvisoryLimits(SetAdvisoryLimitsRequest) returns (SetAdvisoryLimitsResponse);
   rpc SetAdvisoryBounds(SetAdvisoryBoundsRequest) returns (SetAdvisoryBoundsResponse);
 
+  // What the cache on disk of a tenant's clients may do (ADR-031 §12 K5). For whom, as above.
+  rpc GetCachePolicy(GetCachePolicyRequest) returns (GetCachePolicyResponse);
+  rpc SetCachePolicy(SetCachePolicyRequest) returns (SetCachePolicyResponse);
+
   // Which records are kept of what is done with the tenant's data (ADR-009, 2026-12-28),
   // for the tenant's admin alone, as above.
   rpc GetOperationRecords(GetOperationRecordsRequest) returns (GetOperationRecordsResponse);
@@ -720,6 +724,48 @@ message SetAdvisoryBoundsRequest {
 }
 
 message SetAdvisoryBoundsResponse {}
+
+// What is not there is not set.
+message CachePolicy {
+  optional bool enabled = 1;
+  repeated CacheMode modes = 2;
+  // Of one mount.
+  optional uint64 max_bytes = 3;
+  // How long an open file may show what it was before a change: 5000 at most.
+  optional uint64 metadata_ttl_ms = 4;
+  // Whether a dataset may be fetched before a job.
+  optional bool staging = 5;
+}
+
+enum CacheField {
+  CACHE_FIELD_UNSPECIFIED = 0;
+  CACHE_FIELD_ENABLED = 1;
+  CACHE_FIELD_MODES = 2;
+  CACHE_FIELD_MAX_BYTES = 3;
+  CACHE_FIELD_METADATA_TTL_MS = 4;
+  CACHE_FIELD_STAGING = 5;
+}
+
+message GetCachePolicyRequest {
+  bool cluster = 1;
+}
+
+message GetCachePolicyResponse {
+  // What this admin has set.
+  CachePolicy set = 1;
+  // What holds: what both the cluster's and the tenant's allow.
+  CachePolicy in_force = 2;
+}
+
+message SetCachePolicyRequest {
+  bool cluster = 1;
+  // Those that change.
+  CachePolicy set = 2;
+  // Those that nobody has set any more.
+  repeated CacheField unset = 3;
+}
+
+message SetCachePolicyResponse {}
 
 message GetOperationRecordsRequest {}
 

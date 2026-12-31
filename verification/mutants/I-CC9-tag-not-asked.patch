@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1749,7 +1749,7 @@
+         let inner = self.inner.read().await;
+         let made = inner.namespaces.get(&namespace.0.to_string());
+         let has_hipaa = inner.has_hipaa(tenant)
+-            || made.is_some_and(|made| made.fidelity.compliance_tags.contains(&Hipaa));
++            || made.is_some_and(|_| false);
+         let records = &inner.operation_records;
+         // One from a cache leaves no record (I-NG7).
+         let recorded =

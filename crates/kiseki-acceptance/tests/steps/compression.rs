@@ -19,11 +19,11 @@ const LEN: u64 = 300_000;
 /// A tenant with two buckets, and what it has stored in them.
 #[derive(Clone, Debug, Default)]
 pub struct Compressing {
-    tenant: uuid::Uuid,
-    plain: String,
-    hipaa: String,
+    pub(super) tenant: uuid::Uuid,
+    pub(super) plain: String,
+    pub(super) hipaa: String,
     /// Bucket and name.
-    stored: Vec<(String, String)>,
+    pub(super) stored: Vec<(String, String)>,
 }
 
 /// Like no other, and more than what is kept inline.

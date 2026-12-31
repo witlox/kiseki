@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -812,7 +812,7 @@
+     ) -> Result<np::ReadVersionResponse, Status> {
+         let ns = req.namespace_id.as_ref();
+         // Without content it is as `getattr`.
+-        let operation = if req.length == 0 {
++        let operation = if req.length < u64::MAX {
+             Operation::Look
+         } else {
+             Operation::Read

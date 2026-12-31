@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4700,7 +4700,7 @@
+         let keys = keys.tenant(who.tenant()).await.map_err(tenant_key_error)?;
+         // An admin may see what the same identity without the office may not.
+         let whose = who.identity().map_or(Err(certificate), |who| {
+-            Ok((who.issuer.as_str(), who.subject.as_str()))
++            Ok((who.issuer.as_str(), ""))
+         });
+         let whose = postcard::to_allocvec(&(who.is_tenant_admin(), whose));
+         let whose = whose.map_err(|e| GatewayError::Upstream(e.to_string()))?;

@@ -2221,6 +2221,35 @@ impl InMemoryGateway {
         foreign
     }
 
+    /// Whether the namespace is there and of the requester's tenant, once this node has what an
+    /// object read must see (`I-CS2`), and with `strict` all that was acknowledged before
+    /// (`I-V3`).
+    async fn own_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        strict: bool,
+    ) -> Result<(), GatewayError> {
+        let tenant_id = who.tenant();
+        let absent = || GatewayError::NamespaceNotFound("no such namespace".into());
+        // I-T1: another tenant's is looked for as one that is nowhere, so the
+        // answer, and how long it takes, are the same.
+        let foreign = self.is_foreign(tenant_id, namespace_id);
+        let nowhere = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v4());
+        let asked = if foreign { nowhere } else { namespace_id };
+        self.await_object_read_floor(asked).await?;
+        if (strict && !self.await_posix_read_floor(asked).await?) || foreign {
+            return Err(absent());
+        }
+        self.names_readable(namespace_id).await?;
+        // The floor may have brought the namespace.
+        let known = self.compositions.namespace(namespace_id);
+        let ours = known.is_some_and(|ns| same_tenant(ns.tenant_id, tenant_id));
+        ours.then_some(()).ok_or_else(absent)?;
+        crate::recording::saw(namespace_id, None);
+        Ok(())
+    }
+
     /// I-CS2: the object read floor, and what a read of names needs after it:
     /// the key they are sealed under (`None` as [`Self::name_key`]) and by when
     /// to look. The key is fetched first, because a keyserver may take longer
@@ -4608,24 +4637,15 @@ impl GatewayOps for InMemoryGateway {
         who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<(), GatewayError> {
-        let tenant_id = who.tenant();
-        let absent = || GatewayError::NamespaceNotFound("no such namespace".into());
-        // I-T1: another tenant's is looked for as one that is nowhere, so the
-        // answer, and how long it takes, are the same.
-        let foreign = self.is_foreign(tenant_id, namespace_id);
-        let nowhere = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v4());
-        let asked = if foreign { nowhere } else { namespace_id };
-        self.await_object_read_floor(asked).await?;
-        if !self.await_posix_read_floor(asked).await? || foreign {
-            return Err(absent());
-        }
-        self.names_readable(namespace_id).await?;
-        // The floor may have brought the namespace.
-        let known = self.compositions.namespace(namespace_id);
-        let ours = known.is_some_and(|ns| same_tenant(ns.tenant_id, tenant_id));
-        ours.then_some(()).ok_or_else(absent)?;
-        crate::recording::saw(namespace_id, None);
-        Ok(())
+        self.own_namespace(who, namespace_id, true).await
+    }
+
+    async fn object_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<(), GatewayError> {
+        self.own_namespace(who, namespace_id, false).await
     }
 
     async fn presented_read_floor(
@@ -4668,6 +4688,24 @@ impl GatewayOps for InMemoryGateway {
             Some(ns) => self.tenant_name_key(ns.tenant_id).await.map(|_| ()),
             None => Ok(()),
         }
+    }
+
+    async fn cache_owner(
+        &self,
+        who: &Requester,
+        certificate: &str,
+    ) -> Result<[u8; 16], GatewayError> {
+        let unknown = || GatewayError::ServiceUnavailable("no key source answers".into());
+        let keys = self.tenant_keys.as_ref().ok_or_else(unknown)?;
+        let keys = keys.tenant(who.tenant()).await.map_err(tenant_key_error)?;
+        // An admin may see what the same identity without the office may not.
+        let whose = who.identity().map_or(Err(certificate), |who| {
+            Ok((who.issuer.as_str(), who.subject.as_str()))
+        });
+        let whose = postcard::to_allocvec(&(who.is_tenant_admin(), whose));
+        let whose = whose.map_err(|e| GatewayError::Upstream(e.to_string()))?;
+        keys.cache_owner(who.tenant(), &whose)
+            .map_err(|_| unknown())
     }
 
     async fn tenant_key_state(

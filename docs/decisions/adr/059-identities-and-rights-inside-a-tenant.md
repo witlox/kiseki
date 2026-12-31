@@ -902,7 +902,7 @@ or not.
 
 | Operation | S3 | POSIX, native | Needs | Policy is asked |
 |---|---|---|---|---|
-| read content | GET | READ, SEEK, READLINK, GetObject, a layout for reading | `read` on the object | `read` on its name |
+| read content | GET | READ, SEEK, READLINK, GetObject, ReadVersion, a layout for reading | `read` on the object | `read` on its name |
 | attributes | HEAD | GETATTR, LOOKUP, SECINFO, ACCESS, HeadObject, LookupByName, PathLookup | `read` on the object, or `list` on its dir; **of a directory, the root included, also `pass` on it** | the same right, on the name or the dir; for `pass` nothing |
 | names | ListObjects, ListUploads | READDIR, ListObjects | `list` on each dir whose names are shown, **and `pass` on it if sizes and times are shown too**, as over S3 and in the native ListObjects; what is in a dir that does not let the requester is left out **before the page is made up**, so that neither its size nor the mark for the next page tells of it | `list` on the name of **every** directory between what is listed and the name shown, by the names alone; for a common prefix, on that prefix, which is shown only if something below it is |
 | new object | PUT, start and complete an upload | CREATE, OPEN with create, SYMLINK, PutObject | `add` on dir | `add` on the new name |
@@ -925,6 +925,7 @@ or not.
 | see that a namespace exists | HeadBucket, ListBuckets, GetBucketLocation | | an identity, or any entry for `anyone` in its list; else refused, and not listed: that it exists is no secret inside its tenant (`I-Acc5`) | nothing |
 | a read pin (ADR-060) | | MakeReadPin, ReleaseReadPin | as to see that the namespace exists; to release one also its id. What is read by a pin has the rows above, and is judged by the namespace's list and policy of now and the other lists as the pin has them (ADR-060 D6) | nothing |
 | whether the tenant's key is there, which nodes there are and which lead its shards | | GetTenantKeyState, GetTopology | a credential of the tenant: no namespace is named | nothing |
+| what a client may keep (ADR-031 §12) | | GetCachePolicy | a credential of the tenant. It names a namespace, and one that is not there or is another tenant's is answered as one where nothing may be kept. It touches no data, so it leaves no record and counts against no limit, as `GetTenantKeyState` | nothing |
 | where the root is, what the server can do, which data servers there are | | mount, PUTROOTFH, FSSTAT, FSINFO, PATHCONF, GETDEVICEINFO | a credential of the tenant: the answers are the same for every namespace and tell of no file | nothing |
 | a pass for NFS | | GetNfsPass | a token that holds, beside a certificate of the tenant that is not an admin's: the pass is for whom the token names, and names no file | nothing |
 | a key for client-side decryption | | FetchDek, BatchFetchDek | refused for everybody. Who builds it asks for `read` on the object | nothing |
@@ -934,7 +935,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 
 | Row | GatewayOps | S3 | native | NFSv4 | NFSv3 |
 |---|---|---|---|---|---|
-| read content | `read` `read_pinned` | `get_object` | `GetObject` `GetObjectStream` `GetObjectByPin` `Readlink` `Read` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
+| read content | `read` `read_pinned` | `get_object` | `GetObject` `GetObjectStream` `GetObjectByPin` `Readlink` `Read` `ReadVersion` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
 | attributes | `attributes` `attributes_pinned` `current_name` `lookup_object_by_name` `file_now` `file_rights` | `head_object` | `HeadObject` `HeadObjectByPin` `LookupByName` `PathLookup` `Getattr` `Access` | `GETATTR` `LOOKUP` `SECINFO` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
 | names | `list` `list_named` `list_pinned` `list_files` `list_directory` | `list_objects` | `ListObjects` `ListObjectsByPin` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
 | new object | `write` `write_with_forwarding` `create_node` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
@@ -954,9 +955,10 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | make a namespace | `make_namespace` | `create_bucket` | | | |
 | remove a namespace | `remove_namespace` | `delete_bucket` | | | |
 | the namespace's list and policy | `namespace_policy` `change_namespace_policy` | `list_objects` `create_bucket` `delete_bucket` | | | |
-| see that a namespace exists | `see_namespace` `namespace_names` `posix_namespace` | `head_bucket` `list_buckets` | | | |
+| see that a namespace exists | `see_namespace` `namespace_names` `posix_namespace` `object_namespace` | `head_bucket` `list_buckets` | | | |
 | a read pin (ADR-060) | `make_pin` `release_pin` | | `MakeReadPin` `ReleaseReadPin` | | |
 | whether the tenant's key is there, which nodes there are and which lead its shards | `tenant_key_state` | | `GetTenantKeyState` `GetTopology` | | |
+| what a client may keep (ADR-031 §12) | `cache_owner` | | `GetCachePolicy` | | |
 | where the root is, what the server can do, which data servers there are | | | | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
 | a pass for NFS | | | `GetNfsPass` | | |
 | a key for client-side decryption | | | `FetchDek` `BatchFetchDek` | | |
@@ -1430,6 +1432,12 @@ be shown to the same identity again without asking, until the file is opened ane
 cache, and the cache of the C and Python clients is not connected to a server. The key per
 identity comes with the first cache that is. In memory a mount has one identity for as long
 as it lives, and its content goes with it.
+
+*Amended 2026-12-31:* the disk cache comes with ADR-031 §12. The server says whose a cache is, in the
+answer about the policy: 16 bytes that it derives under a key of the tenant. The client does not
+derive them from issuer and subject itself, since who has a list of names could then tell from a
+cache whose it is (`I-Acc8`). A file that stays open shows a change after ten seconds at most, also
+where the last paragraph but one would let it show the old content until the next `open`.
 
 ## Steps
 

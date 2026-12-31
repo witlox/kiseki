@@ -67,6 +67,8 @@ service GatewayDataService {
   rpc Rmdir(RmdirRequest) returns (RmdirResponse);
   rpc RenameWithinShard(RenameRequest) returns (RenameResponse);
   rpc Read(ReadRequest) returns (ReadResponse);
+  // The same for a client that keeps what it reads (ADR-031 §12 K2).
+  rpc ReadVersion(ReadVersionRequest) returns (ReadVersionResponse);
   rpc Write(WriteRequest) returns (WriteResponse);
   rpc Fsync(FsyncRequest) returns (FsyncResponse);
 
@@ -94,6 +96,8 @@ service GatewayDataService {
   // Whether the caller's own tenant still has its keys. A client that
   // caches plaintext asks periodically and wipes on DESTROYED.
   rpc GetTenantKeyState(GetTenantKeyStateRequest) returns (GetTenantKeyStateResponse);
+  // What the cache of the caller may do (ADR-031 §12 K5).
+  rpc GetCachePolicy(GetCachePolicyRequest) returns (GetCachePolicyResponse);
 
   // ===== NFS (ADR-059 D3) =====
   // A pass, by which a client's own certificate says over NFS who the caller is.
@@ -167,6 +171,36 @@ message GetTenantKeyStateResponse {
   // How long before this response was sent the keyserver was asked, in ms,
   // rounded up. The client counts from its own question less this.
   uint64 age_ms = 2;
+}
+
+enum MayKeep {
+  // The node cannot tell: nothing is added, and nothing is dropped.
+  MAY_KEEP_UNSPECIFIED = 0;
+  MAY_KEEP_YES = 1;
+  // The client drops all that it has of the namespace.
+  MAY_KEEP_NO = 2;
+}
+
+message GetCachePolicyRequest {
+  // Caller's tenant (validated against cert SAN per I-NG1).
+  kiseki.v1.OrgId tenant_id = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+}
+
+message GetCachePolicyResponse {
+  bool enabled = 1;
+  repeated kiseki.v1.CacheMode modes = 2;
+  // Of one mount.
+  uint64 max_bytes = 3;
+  // How long an open file may show what it was before a change.
+  uint64 metadata_ttl_ms = 4;
+  // Whether a dataset may be fetched before a job.
+  bool staging = 5;
+  MayKeep may_keep = 6;
+  // 16 bytes that stand for the caller, the same at every node. A cache serves only those
+  // that have the same (I-Acc6). None if nothing may be kept and the tenant's keys are not to
+  // be had.
+  bytes whose = 7;
 }
 
 // =====================================================================
@@ -994,6 +1028,30 @@ message ReadRequest {
 message ReadResponse {
   bytes data = 1;
   bool eof = 2;
+}
+
+message ReadVersionRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+  uint64 offset = 4;
+  uint64 length = 5;
+  // The version (see Attr.version) that the bytes are wanted of. Not there: the one it has now.
+  optional uint64 version = 6;
+  // After every write that was finished before. Else the answer may be as old as that to a
+  // read of an object, and `length` has to be 0.
+  bool strict = 7;
+}
+
+message ReadVersionResponse {
+  // Of what was read. Not there: something is not stored yet, ask strictly.
+  optional uint64 version = 1;
+  uint64 size = 2;
+  // None if a version was wanted and the file has another one, or none that is stored.
+  bytes data = 3;
+  // SHA-256 of `data`.
+  bytes sha256 = 4;
+  MayKeep may_keep = 5;
 }
 
 message WriteRequest {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1072,7 +1072,7 @@
+             };
+             // Also without one: a client would put this beside parts of the version it wants.
+             let is_another = wanted.is_some_and(|wanted| version != Some(wanted));
+-            if is_another || count == 0 || offset >= now.size {
++            let _ = is_another; if count == 0 || offset >= now.size {
+                 return Ok(told(Vec::new()));
+             }
+             let read = self.gateway.read(NfsReadRequest {

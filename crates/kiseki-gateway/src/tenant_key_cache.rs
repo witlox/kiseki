@@ -242,6 +242,16 @@ impl TenantKeyMaterial {
         kiseki_crypto::audit_identity::open_identity(self.root(), &sealed.ok()?).ok()
     }
 
+    /// What stands for whoever is `who` of `tenant`, whose keys these are, in a client's cache
+    /// (ADR-031 §12 K8). A rotation of the KEK does not change it.
+    ///
+    /// # Errors
+    /// `KeyUnavailable` if key derivation failed.
+    pub fn cache_owner(&self, tenant: OrgId, who: &[u8]) -> Result<[u8; 16], DeltaCodecError> {
+        kiseki_crypto::cache_owner::cache_owner(self.root(), tenant.0.as_bytes(), who)
+            .map_err(|_| DeltaCodecError::KeyUnavailable)
+    }
+
     /// Whether every key here was locked in memory (D26c's condition).
     #[must_use]
     pub fn mlocked(&self) -> bool {

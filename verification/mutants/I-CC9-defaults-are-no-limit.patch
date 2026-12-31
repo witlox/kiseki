@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/cache_policy.rs
++++ b/crates/kiseki-control/src/cache_policy.rs
+@@ -172,7 +172,7 @@
+             Some(tenant) => {
+                 // Only what is asked for now is judged. What was set before may be above what the
+                 // cluster gives today, and is cut to it.
+-                let gets = self.given().narrowed(asked);
++                let gets = InForce { max_bytes: self.cluster.max_bytes.unwrap_or(u64::MAX), staging: self.cluster.staging.unwrap_or(true), modes: self.cluster.modes.unwrap_or(Modes { pinned: true, organic: true, bypass: true }), ..self.given() }.narrowed(asked);
+                 let is_cut = asked.enabled.is_some_and(|asked| asked != gets.enabled)
+                     || asked.modes.is_some_and(|asked| asked != gets.modes)
+                     || asked.max_bytes.is_some_and(|asked| asked != gets.max_bytes)

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/cache_policy.rs
++++ b/crates/kiseki-control/src/cache_policy.rs
+@@ -27,7 +27,7 @@
+         Self {
+             pinned: self.pinned && own.pinned,
+             organic: self.organic && own.organic,
+-            bypass: own.bypass,
++            bypass: self.bypass && own.bypass,
+         }
+     }
+ 

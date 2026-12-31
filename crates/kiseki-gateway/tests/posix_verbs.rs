@@ -18,12 +18,14 @@ use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::rights::view::View;
-use kiseki_common::rights::{Identity, Requester, Rights};
+use kiseki_common::rights::{Groups, Identity, Requester, Rights};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::node::{NamedChange, NodeCreate};
 use kiseki_composition::HydratorRegistry;
+use kiseki_control::cache_policy::InForce;
 use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_gateway::cache_rules::{CacheRules, CannotTell};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::native::tcp_framed::dispatch::dispatch_verb;
@@ -522,11 +524,15 @@ async fn a_mount_is_shown_what_its_user_may_see() {
 
     let made = m.create(root(), "f", CreateMode::Exclusive, 1).await;
     let f = made.unwrap().node;
+    let made_f = f.clone();
     assert_eq!(m.set_size(f.clone(), 5).await.unwrap().size, 5);
     for node in [f, shown.unwrap().node] {
         is(m.getattr(node.clone()).await, "ESTALE");
         is(m.read(node, 0, 9).await, "ESTALE");
     }
+    let of = made_f.clone();
+    is(m.version_now(of.clone()).await, "ESTALE");
+    is(m.read_version(of, (0, 0), None).await, "ESTALE");
     is(m.readlink(link.clone()).await, "ESTALE");
     is(m.lookup(root(), "f").await, "ENOENT");
     is(m.list_of(root()).await, "EACCES");
@@ -539,6 +545,13 @@ async fn a_mount_is_shown_what_its_user_may_see() {
     is(m.readlink(link).await, "EACCES");
     let shown = m.lookup(root(), "f").await.unwrap().node;
     is(m.read(shown.clone(), 0, 9).await, "EACCES");
+    // Who may see that it is there gets no version of its content, with bytes or without: a cache
+    // goes on with what it has for as long as it gets one.
+    is(m.version_now(shown.clone()).await, "EACCES");
+    for length in [0, 9] {
+        let version = m.read_version(shown.clone(), (0, length), None);
+        is(version.await, "EACCES");
+    }
     // MODIFY and EXTEND: it was made while anyone could write.
     assert_eq!(m.access(shown.clone()).await.unwrap(), 0x0C);
     // A directory READ, LOOKUP and EXECUTE: `list` and `pass`.
@@ -565,6 +578,10 @@ async fn another_tenant_gets_nothing() {
     is(foreign.getattr(root()).await, "ENOENT");
     is(foreign.getattr(file.clone()).await, "ENOENT");
     is(foreign.read(file.clone(), 0, 9).await, "ENOENT");
+    let content = foreign.read_version(file.clone(), (0, 9), None).await;
+    is(content.map(|(_, data)| data), "ENOENT");
+    let version = foreign.version_now(file.clone()).await;
+    is(version.map(|(version, _)| version), "ENOENT");
     is(foreign.list_of(root()).await, "ENOENT");
     is(foreign.write(file.clone(), 0, b"x", false).await, "ENOENT");
     is(foreign.write(file.clone(), 0, b"x", true).await, "ENOENT");
@@ -582,6 +599,8 @@ async fn another_tenant_gets_nothing() {
         ..owner.clone()
     };
     let refused = liar.read(file.clone(), 0, 9).await.unwrap_err();
+    assert!(refused.contains("san_payload_tenant_mismatch"), "{refused}");
+    let refused = liar.version_now(file.clone()).await.unwrap_err();
     assert!(refused.contains("san_payload_tenant_mismatch"), "{refused}");
     let refused = liar.unlink(root(), "f").await.unwrap_err();
     assert!(refused.contains("san_payload_tenant_mismatch"), "{refused}");
@@ -1085,6 +1104,18 @@ async fn a_request_that_learns_of_the_shred_wipes() {
     tokio::time::sleep(std::time::Duration::from_secs(6)).await;
     is(m.read(f, 0, 9).await, "EKEYREVOKED");
     assert!(!files.holds_clear_text());
+
+    // An "off" is told also without the tenant's keys, and anything else is not.
+    let holds = InForce::default();
+    let off = InForce {
+        enabled: false,
+        ..holds
+    };
+    let told = m.with_rules(Says(Ok(off), Ok(false))).policy().await;
+    let told = told.unwrap();
+    assert_eq!((told.enabled, told.whose), (false, vec![]));
+    let refused = m.with_rules(Says(Ok(holds), Ok(true))).policy().await;
+    assert!(refused.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1102,6 +1133,11 @@ async fn the_largest_read_fits_into_a_grpc_message() {
         .node;
     m.set_size(f.clone(), MAX as u64 + 1).await.unwrap();
     assert_eq!(m.read(f.clone(), 0, u64::MAX).await.unwrap().len(), MAX);
+    let (_, part) = m
+        .read_version(f.clone(), (0, u64::MAX), None)
+        .await
+        .unwrap();
+    assert_eq!(part.len(), 8 << 20, "hashed whole, so less at once");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let service = GatewayDataServiceServer::new(GrpcAdapter::new(Arc::clone(&m.server)))
@@ -1359,5 +1395,261 @@ async fn a_change_without_an_answer_is_its_requesters() {
         } else {
             assert!(matches!(again, Err(GatewayError::NotFound(_))), "{again:?}");
         }
+    }
+}
+
+/// What a client that keeps content on its disk asks (ADR-031 §12 K2).
+impl Mount {
+    async fn ask_version(
+        &self,
+        node: Option<np::Node>,
+        (offset, length): (u64, u64),
+        version: Option<u64>,
+        strict: bool,
+    ) -> Answer<(np::ReadVersionResponse, Vec<u8>)> {
+        let req = np::ReadVersionRequest {
+            control: self.control(),
+            namespace_id: ns(),
+            node,
+            offset,
+            length,
+            version,
+            strict,
+        };
+        let (read, data): (np::ReadVersionResponse, _) =
+            self.call("read_version", &req, &[]).await?;
+        assert!(read.data.is_empty(), "the bytes come beside it");
+        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &data);
+        assert_eq!(read.sha256, hash.as_ref());
+        Ok((read, data))
+    }
+
+    async fn read_version(
+        &self,
+        node: Option<np::Node>,
+        range: (u64, u64),
+        version: Option<u64>,
+    ) -> Answer<(np::ReadVersionResponse, Vec<u8>)> {
+        self.ask_version(node, range, version, true).await
+    }
+
+    /// The version that an object read may see, and the size.
+    async fn version_now(&self, node: Option<np::Node>) -> Answer<(Option<u64>, u64)> {
+        let (now, data) = self.ask_version(node, (0, 0), None, false).await?;
+        assert_eq!(data, b"");
+        Ok((now.version, now.size))
+    }
+}
+
+/// Content comes with its version, and none of a version that was not asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn content_comes_with_its_version() {
+    let [here, there] = servers();
+    let made = here.create(root(), "f", CreateMode::Open, 0).await.unwrap();
+    let f = || made.node.clone();
+    here.write(f(), 0, b"0123456789", true).await.unwrap();
+    let first = there.getattr(f()).await.unwrap().version;
+    assert_eq!(there.version_now(f()).await.unwrap(), (Some(first), 10));
+    for wanted in [None, Some(first)] {
+        let (read, data) = there.read_version(f(), (2, 3), wanted).await.unwrap();
+        assert_eq!((read.version, read.size), (Some(first), 10));
+        assert_eq!(data, b"234");
+    }
+    // The end of the file, and what is behind it.
+    let (_, data) = there.read_version(f(), (8, 9), None).await.unwrap();
+    assert_eq!(data, b"89");
+    let (read, data) = there.read_version(f(), (10, 1), None).await.unwrap();
+    assert_eq!((read.version, read.size, data), (Some(first), 10, vec![]));
+    let (read, data) = there.read_version(f(), (0, 0), None).await.unwrap();
+    assert_eq!((read.version, read.size, data), (Some(first), 10, vec![]));
+
+    here.write(f(), 0, b"A", true).await.unwrap();
+    let (read, data) = there.read_version(f(), (0, 9), Some(first)).await.unwrap();
+    let second = read.version.expect("a version");
+    assert_ne!(second, first);
+    assert_eq!((read.size, data), (10, vec![]), "none of another version");
+    let (read, data) = there.read_version(f(), (0, 2), Some(second)).await.unwrap();
+    assert_eq!((read.version, data), (Some(second), b"A1".to_vec()));
+
+    // Content that may be old is not given, since a client would keep it.
+    is(there.ask_version(f(), (0, 1), None, false).await, "EINVAL");
+    let dir = here.mkdir(root(), "dir").await.unwrap().node;
+    assert!(there.read_version(dir, (0, 1), None).await.is_err());
+}
+
+/// What was written to this server and is not synced is part of a file. Who asks for content has it
+/// stored first. Who only asks for the version is told that there is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_not_stored_has_no_version() {
+    let [here, there] = servers();
+    let made = here.create(root(), "f", CreateMode::Open, 0).await.unwrap();
+    let f = || made.node.clone();
+    here.write(f(), 0, b"old", true).await.unwrap();
+    let old = here.getattr(f()).await.unwrap().version;
+    here.write(f(), 0, b"new", false).await.unwrap();
+    assert_eq!(here.version_now(f()).await.unwrap().0, None);
+    assert_eq!(there.version_now(f()).await.unwrap(), (Some(old), 3));
+
+    let (read, data) = here.read_version(f(), (0, 9), Some(old)).await.unwrap();
+    assert_eq!(data, b"", "not the old one any more");
+    let new = read.version.expect("it is stored now");
+    assert_ne!(new, old);
+    let (read, data) = there.read_version(f(), (0, 9), Some(new)).await.unwrap();
+    assert_eq!((read.version, data), (Some(new), b"new".to_vec()));
+    assert_eq!(here.version_now(f()).await.unwrap(), (Some(new), 3));
+}
+
+/// Somebody writes to the file at the same server all the time. Bytes that are asked for as part of a
+/// version are of that version, or there are none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_in_between_gives_no_bytes_of_another_version() {
+    let [here, _] = servers();
+    let made = here.create(root(), "f", CreateMode::Open, 0).await.unwrap();
+    let f = || made.node.clone();
+    here.write(f(), 0, b"old", true).await.unwrap();
+    let old = here.getattr(f()).await.unwrap().version;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writes = {
+        let (here, f, stop) = (here.clone(), f(), Arc::clone(&stop));
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                here.write(f.clone(), 0, b"new", false).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let mut without = 0;
+    for _ in 0..300 {
+        let asked = here.read_version(f(), (0, 9), Some(old)).await;
+        // "Ask again" is an answer too.
+        let Ok((read, data)) = asked else { continue };
+        without += usize::from(read.version.is_none());
+        if read.version != Some(old) {
+            assert_eq!(data, b"", "{:?}", read.version);
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writes.await.unwrap();
+    assert!(without > 0, "no write came in between");
+}
+
+/// What the control plane says, for these tests.
+struct Says(Result<InForce, CannotTell>, Result<bool, CannotTell>);
+
+#[async_trait::async_trait]
+impl CacheRules for Says {
+    async fn policy(&self, tenant: OrgId) -> Result<InForce, CannotTell> {
+        assert_eq!(tenant, TENANT);
+        self.0
+    }
+
+    async fn may_keep(&self, tenant: OrgId, namespace: NamespaceId) -> Result<bool, CannotTell> {
+        assert_eq!((tenant, namespace), (TENANT, NS));
+        self.1
+    }
+}
+
+impl Mount {
+    fn with_rules(&self, rules: Says) -> Self {
+        let key = SystemMasterKey::new([0; 32], KeyEpoch(1));
+        let signing = Arc::new(SigningKeys::new(&key, 60_000));
+        let gateway = Arc::clone(&self.gateway) as Arc<dyn GatewayOps>;
+        let server = ServerImpl::new(gateway, signing).with_cache_rules(Arc::new(rules));
+        let server = Arc::new(server);
+        Self {
+            server,
+            ..self.clone()
+        }
+    }
+
+    async fn policy(&self) -> Answer<np::GetCachePolicyResponse> {
+        let tenant = self.tenant.0.to_string();
+        let req = np::GetCachePolicyRequest {
+            tenant_id: Some(kiseki_proto::v1::OrgId { value: tenant }),
+            namespace_id: ns(),
+        };
+        Ok(self.call("get_cache_policy", &req, &[]).await?.0)
+    }
+}
+
+/// Each answer says whether it may be kept. A server that cannot tell does not say yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_is_told_what_it_may_keep() {
+    let [plain, _] = servers();
+    let made = plain.create(root(), "f", CreateMode::Open, 0).await;
+    let f = made.unwrap().node;
+    let holds = InForce {
+        max_bytes: 7,
+        ttl_ms: 8,
+        ..InForce::default()
+    };
+    for (rule, told) in [
+        (Ok(true), np::MayKeep::Yes),
+        (Ok(false), np::MayKeep::No),
+        (Err(CannotTell), np::MayKeep::Unspecified),
+    ] {
+        let m = plain.with_rules(Says(Ok(holds), rule));
+        for strict in [true, false] {
+            let read = m.ask_version(f.clone(), (0, 0), None, strict).await;
+            assert_eq!(read.unwrap().0.may_keep(), told, "{strict}");
+        }
+        let policy = m.policy().await.unwrap();
+        assert_eq!(policy.may_keep(), told);
+        assert_eq!((policy.enabled, policy.staging), (true, false));
+        assert_eq!((policy.max_bytes, policy.metadata_ttl_ms), (7, 8));
+        assert_eq!(policy.modes, [kiseki_proto::v1::CacheMode::Organic as i32]);
+        assert_eq!(policy.whose.len(), 16);
+    }
+    let unknown = plain.with_rules(Says(Err(CannotTell), Ok(true)));
+    assert!(unknown.policy().await.is_err());
+    // Nobody gave this one rules.
+    assert!(plain.policy().await.is_err());
+    let read = plain.read_version(f, (0, 0), None).await.unwrap().0;
+    assert_eq!(read.may_keep(), np::MayKeep::Unspecified);
+
+    let liar = Mount {
+        cert: OTHER,
+        ..plain.with_rules(Says(Ok(holds), Ok(true)))
+    };
+    let refused = liar.policy().await.unwrap_err();
+    assert!(refused.contains("san_payload_tenant_mismatch"), "{refused}");
+}
+
+/// `I-Acc6`: a cache belongs to one identity, whichever server is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_identity_has_a_cache_of_its_own() {
+    let [here, there] = servers();
+    let by = |issuer: &str, subject: &str| Identity {
+        issuer: issuer.into(),
+        subject: subject.into(),
+        groups: Groups::Known(Vec::new()),
+    };
+    let alice = || by("idp", "alice");
+    let whose = async |who: Requester, certificate: &str| {
+        let whose = here.gateway.cache_owner(&who, certificate).await.unwrap();
+        let same = there.gateway.cache_owner(&who, certificate).await.unwrap();
+        assert_eq!(whose, same);
+        whose
+    };
+    let first = whose(Requester::identified(TENANT, alice()), "job-1").await;
+    let again = Requester::identified(
+        TENANT,
+        Identity {
+            groups: Groups::Known(vec!["staff".to_owned()]),
+            ..alice()
+        },
+    );
+    assert_eq!(whose(again, "job-2").await, first, "from another machine");
+
+    let mut all = HashSet::from([first]);
+    for (who, certificate) in [
+        (Requester::identified(TENANT, by("idp", "bob")), "job-1"),
+        (Requester::identified(TENANT, by("idpa", "lice")), "job-1"),
+        (Requester::tenant_admin(TENANT, alice()), "job-1"),
+        (Requester::unidentified(TENANT), "job-1"),
+        (Requester::unidentified(TENANT), "job-2"),
+        (Requester::unidentified(TENANT), "alice"),
+    ] {
+        assert!(all.insert(whose(who, certificate).await), "{certificate}");
     }
 }

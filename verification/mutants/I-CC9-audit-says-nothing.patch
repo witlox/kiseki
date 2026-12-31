@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/control_audit.rs
++++ b/crates/kiseki-server/src/control_audit.rs
+@@ -462,7 +462,7 @@
+             };
+             let start = audit_text!["SetCachePolicy of ", whose];
+             let text = change.iter().fold(start, |text, setting| {
+-                audit_text![text, ", ", cache_setting(setting)]
++                { let _ = cache_setting(setting); text }
+             });
+             let text = audit_text![text, ": ", outcome];
+             (AuditEventType::PolicyChange, *tenant, text)

@@ -140,12 +140,6 @@ Feature: Native Client — Client-side library with FUSE, encryption, and transp
   # "Staging handoff" → kiseki-client/src/staging.rs::staging_handoff_pool_adoption
   # "Staging beyond capacity" → kiseki-client/src/staging.rs::staging_beyond_capacity_no_eviction
 
-  @library
-  Scenario: Cache policy resolved via data-path gRPC
-    Given a compute node with no gateway or control plane access
-    And the client connects to a storage node via data-path gRPC
-    When the client establishes a session
-    Then cache policy is fetched via GetCachePolicy RPC on the data-path channel (I-CC9)
-    And the client operates within the policy ceilings
+  # What a client may keep: multi-node-raft.feature, "A client is told what it may keep" (I-CC9)
 
   # @unit scenario "Per-node cache capacity enforcement" → kiseki-client/src/cache.rs::per_node_capacity_enforcement

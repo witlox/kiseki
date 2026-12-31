@@ -37,6 +37,7 @@ use kiseki_common::rights::{Identity, Requester, CERTIFICATE_ISSUER};
 use kiseki_proto::v1::native as np;
 use tonic::Status;
 
+use crate::cache_rules::{CacheRules, CannotTell};
 use crate::error::GatewayError;
 use crate::mem_gateway::{gateway_read_retry_budget, same_tenant};
 use crate::ops::{
@@ -95,6 +96,8 @@ pub struct ServerImpl {
     asking: Arc<crate::places::Places<OrgId>>,
     /// Where each request is recorded (I-NG7). `None` in a client's own process.
     pub(super) recording: Option<Arc<crate::recording::Edge>>,
+    /// What clients may keep of what they read.
+    cache: Arc<dyn CacheRules>,
 }
 
 /// Topology snapshot (server side). The data-path runtime updates this
@@ -160,6 +163,7 @@ impl ServerImpl {
             passes: Arc::new(crate::nfs_pass::NoPasses),
             asking: Arc::new(crate::places::Places::new(crate::places::OF_A_TENANT)),
             recording: None,
+            cache: Arc::new(crate::cache_rules::NoRules),
         }
     }
 
@@ -167,6 +171,13 @@ impl ServerImpl {
     #[must_use]
     pub fn with_recording(mut self, edge: Option<Arc<crate::recording::Edge>>) -> Self {
         self.recording = edge;
+        self
+    }
+
+    /// Tell clients by `rules` what they may keep of what they read (ADR-031 §12).
+    #[must_use]
+    pub fn with_cache_rules(mut self, rules: Arc<dyn CacheRules>) -> Self {
+        self.cache = rules;
         self
     }
 
@@ -1721,6 +1732,55 @@ impl ServerImpl {
             state: state as i32,
             // Rounded up: a client may think an answer older, never newer.
             age_ms: u64::try_from(age.as_micros().div_ceil(1000)).unwrap_or(u64::MAX),
+        })
+    }
+
+    /// Whether what is read in the namespace may be kept (ADR-031 §12 K4).
+    pub(super) async fn may_keep(&self, tenant: OrgId, ns: NamespaceId) -> np::MayKeep {
+        match self.cache.may_keep(tenant, ns).await {
+            Ok(true) => np::MayKeep::Yes,
+            Ok(false) => np::MayKeep::No,
+            Err(CannotTell) => np::MayKeep::Unspecified,
+        }
+    }
+
+    /// Native `GetCachePolicy` (I-CC9, ADR-031 §12 K5): what the caller's cache may do, and whose
+    /// it is. No namespace is said to be there or not: one that is not may not be kept, as one
+    /// where HIPAA applies.
+    ///
+    /// # Errors
+    /// `Status::Unavailable` if this node cannot tell now, and as
+    /// [`Self::get_tenant_key_state`].
+    pub async fn get_cache_policy(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+        req: np::GetCachePolicyRequest,
+    ) -> Result<np::GetCachePolicyResponse, Status> {
+        let tenant = org_from_proto(req.tenant_id.as_ref())?;
+        let who = self.requester(principal, tenant).await?;
+        let ns = ns_from_proto(req.namespace_id.as_ref())?;
+        let policy = self.cache.policy(tenant).await;
+        let policy = policy.map_err(|CannotTell| {
+            Status::unavailable("this node does not know now what a cache may do")
+        })?;
+        let whose = self
+            .ops
+            .cache_owner(&who, principal.cert_san_canonical())
+            .await;
+        let whose = match whose {
+            Ok(whose) => whose.to_vec(),
+            // An "off" is told also without the tenant's keys: nothing is to be anybody's.
+            Err(_) if !policy.keeps() => Vec::new(),
+            Err(e) => return Err(map_gateway_error(e)),
+        };
+        Ok(np::GetCachePolicyResponse {
+            enabled: policy.enabled,
+            modes: kiseki_control::grpc::cache_policy::said_modes(policy.modes),
+            max_bytes: policy.max_bytes,
+            metadata_ttl_ms: policy.ttl_ms,
+            staging: policy.staging,
+            may_keep: self.may_keep(tenant, ns).await.into(),
+            whose,
         })
     }
 
