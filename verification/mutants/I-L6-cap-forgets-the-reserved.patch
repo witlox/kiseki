@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/decide.rs
++++ b/crates/kiseki-server/src/by_itself/decide.rs
+@@ -140,7 +140,7 @@
+     let least = |limit: u64| (limit / cluster.smaller.max(1)).max(1);
+     // Those that are on their way count: they are not in the map yet.
+     let on_their_way = of.shards.iter().filter(|s| s.is_busy).count();
+-    let is_full = of.shards.len() + on_their_way >= config.shard_cap as usize;
++    let is_full = of.shards.len() + on_their_way.min(0) >= config.shard_cap as usize;
+     let mut found = Vec::new();
+     for shard in of.shards.iter().filter(|s| !s.is_busy) {
+         let part = |all: u64| part_of(all, shard.keys);

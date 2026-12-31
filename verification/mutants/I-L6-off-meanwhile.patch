@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/by_itself/mod.rs b/crates/kiseki-server/src/by_itself/mod.rs
+index 87647035..87d1c881 100644
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -340,9 +340,6 @@ impl SplitsByItself {
+         // A split that has ended since the last look is one to wait after.
+         memory.waits.look(seen(&map), Instant::now());
+         let mut moment = Moment::default();
+-        if !map.by_itself.is_on() {
+-            return moment;
+-        }
+         for (namespace, found) in self.find(memory, &map).await {
+             let Found { shard, why, held } = found;
+             // What has come up since then is asked about the next time.

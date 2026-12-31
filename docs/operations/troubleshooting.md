@@ -300,11 +300,13 @@ done
 
 **Symptoms**: A shard keeps growing; no split happens.
 
-**Cause**: automatic split (I-L6) is not wired — the planner in
-`kiseki-log/src/auto_split.rs` has no production caller. Shards split
-only on request.
+**Cause**: a large shard is split by itself (I-L6), unless something is against it.
+`kiseki_shards_not_split{reason}` on the leader of the control plane says what, and its log
+names the shard. Often the bucket is used as a file system, or the disk of a node is nearly full
+([all reasons](../admin/cluster-management.md#splits-that-begin-by-themselves)). `kiseki-admin shards by-itself show`
+tells whether it is on, and the limits.
 
-**Resolution**: split it, which is possible while clients use it. A namespace
+**Resolution**: remove the reason, or split it by hand, which is possible while clients use it. A namespace
 that will grow is better given more shards when it is created. On a single node
 a shard with data is refused with `FAILED_PRECONDITION` (issue #223).
 

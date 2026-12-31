@@ -100,6 +100,17 @@ service StorageAdminService {
   // Asked once a second while some tenant has a quota. Admits what SubmitControlCommand
   // admits.
   rpc QuotaCounts(QuotaCountsRequest) returns (QuotaCountsResponse);
+  // Internal, node to node (ADR-033 §3b): whether a node has opened a shard. The leader of a
+  // shard asks every node before it begins a split. Admits what SubmitControlCommand admits.
+  rpc HasShard(HasShardRequest) returns (HasShardResponse);
+  // Internal, node to node (ADR-033 §3b): whether a node has room for one more shard, and which
+  // of the namespaces it knows as file systems. The leader of the control plane asks every node
+  // before shards are split by themselves. Admits what SubmitControlCommand admits.
+  rpc RoomForAShard(RoomForAShardRequest) returns (RoomForAShardResponse);
+  // Whether shards are split by themselves, and from when on (I-L6). Only a cluster admin sets it.
+  rpc GetSplitsByItself(GetSplitsByItselfRequest) returns (SplitsByItself);
+  // Ask the leader of the control plane; another node refuses and names it.
+  rpc SetSplitsByItself(SetSplitsByItselfRequest) returns (SetSplitsByItselfResponse);
   rpc SetShardMaintenance(SetShardMaintenanceRequest) returns (SetShardMaintenanceResponse);
 
   // === Repair and scrub (W4 trigger, W2 list) ===
@@ -682,6 +693,47 @@ message LedShard {
   // Whether the node votes in it. If not, the rest says nothing.
   bool votes = 4;
 }
+
+message HasShardRequest {
+  // 16 bytes.
+  bytes shard_id = 1;
+}
+message HasShardResponse {
+  bool open = 1;
+}
+
+message RoomForAShardRequest {
+  // Of 16 bytes each.
+  repeated bytes namespace_ids = 1;
+}
+message RoomForAShardResponse {
+  bool room = 1;
+  // Those that the node knows as file systems.
+  repeated bytes used_as_files = 2;
+}
+
+message GetSplitsByItselfRequest {}
+// What holds: a limit that nobody has set is the default.
+message SplitsByItself {
+  bool on = 1;
+  // A shard with so many objects is split,
+  uint64 objects = 2;
+  // or with so many bytes of small ones,
+  uint64 bytes = 3;
+  // or one whose log takes in so many bytes a second.
+  uint64 writes = 4;
+  // So many objects a namespace needs before it is split because of the number of nodes.
+  uint64 floor_from = 5;
+}
+// What is left out stays.
+message SetSplitsByItselfRequest {
+  optional bool on = 1;
+  optional uint64 objects = 2;
+  optional uint64 bytes = 3;
+  optional uint64 writes = 4;
+  optional uint64 floor_from = 5;
+}
+message SetSplitsByItselfResponse {}
 
 message QuotaCountsRequest {}
 message QuotaCountsResponse {

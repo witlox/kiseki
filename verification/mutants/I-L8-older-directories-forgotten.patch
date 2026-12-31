@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/persistent/fjall.rs b/crates/kiseki-composition/src/persistent/fjall.rs
+index 23d1fc0a..ec56a621 100644
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -875,7 +875,7 @@ impl CompositionStorage for FjallStorage {
+ 
+     fn used_as_files(&self, ns: NamespaceId) -> Result<bool, PersistentStoreError> {
+         // The older mark is of stores from before the other one.
+-        Ok(self.meta.contains_key(meta_keys::as_files(ns))? || self.may_have_directories(ns)?)
++        Ok(self.meta.contains_key(meta_keys::as_files(ns))?)
+     }
+ 
+     fn counts(&self, ns: NamespaceId) -> Result<Counts, PersistentStoreError> {

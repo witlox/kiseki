@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/persistent/storage.rs b/crates/kiseki-composition/src/persistent/storage.rs
+index fc45e652..3a7dee58 100644
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -681,7 +681,7 @@ pub struct FileNow {
+ /// Whether only somebody who uses the namespace as a file system makes such a row: a directory
+ /// or a link, or a file that was made with a verifier, as NFS and a mount do.
+ pub(crate) fn of_a_file_system(node: &crate::node::Node) -> bool {
+-    !node.is_file() || node.verifier.is_some()
++    !node.is_file()
+ }
+ 
+ /// Whether a row that has `name` got that by a rename: a row's key is of the name it was made

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/by_itself/mod.rs b/crates/kiseki-server/src/by_itself/mod.rs
+index 87647035..3841fce3 100644
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -469,7 +469,7 @@ impl SplitsByItself {
+             let node = NodeId(*n);
+             map.draining.contains(&node) || map.evicted.contains(&node)
+         };
+-        if voters.all.iter().any(leaves) {
++        if voters.all.iter().any(leaves) && voters.all.len() > 1 {
+             return Err(Held::Drains);
+         }
+         Ok(leader)

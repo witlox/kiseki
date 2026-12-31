@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/by_itself/mod.rs b/crates/kiseki-server/src/by_itself/mod.rs
+index 87647035..f86cdb87 100644
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -379,7 +379,7 @@ impl SplitsByItself {
+             let since = memory.reserved.get(number);
+             since.is_none_or(|since| !self.is_stuck(since))
+         });
+-        if reserved.len() >= (self.pace.at_once)(self.nodes(&map)) as usize {
++        if reserved.is_empty() && reserved.len() >= (self.pace.at_once)(self.nodes(&map)) as usize {
+             moment.free.clear();
+         }
+         moment

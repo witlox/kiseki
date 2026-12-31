@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/by_itself/mod.rs b/crates/kiseki-server/src/by_itself/mod.rs
+index 87647035..1c1bb3f5 100644
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -581,8 +581,6 @@ impl SplitsByItself {
+         let asks = audit_text![what.clone(), asks, next.why.as_str()];
+         if let Err(e) = self.record(asks).await {
+             tracing::warn!(shard_id = %shard.0, error = %e, "a shard is not split: the audit log does not take the request");
+-            // Nor would it take the next one.
+-            return false;
+         }
+         if !self.moment(memory, said).await.free.contains(next) {
+             let ends = ": not asked for, as things have changed since";

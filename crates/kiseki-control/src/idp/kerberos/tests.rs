@@ -414,7 +414,8 @@ fn no_log_gets_a_key_or_whose_it_is() {
     has.add(vec![key(A, 1, 171)]).unwrap();
     let naming = has.providers.of(ISSUER).unwrap().provider.naming.clone();
     let shown = format!("{:?} {:?} {naming:?}", has.services, key(A, 1, 171));
-    for secret in ["171", "example", "EXAMPLE"] {
+    // Not "171" alone: the id of the tenant is shown too, and can have that in it.
+    for secret in ["171, 171", "example", "EXAMPLE"] {
         assert!(!shown.contains(secret), "{shown}");
     }
 }

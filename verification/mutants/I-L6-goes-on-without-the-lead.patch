@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -619,7 +619,7 @@
+                 tracing::warn!(shard_id = %shard.0, error = %e, "a shard is not split: another node leads the control plane now");
+                 (
+                     ": not asked for, as this node does not lead any more",
+-                    false,
++                    true,
+                 )
+             }
+             Err(e) => {

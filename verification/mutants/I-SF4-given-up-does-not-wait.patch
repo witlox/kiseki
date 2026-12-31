@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/waits.rs
++++ b/crates/kiseki-server/src/by_itself/waits.rs
+@@ -63,7 +63,7 @@
+         }
+         for (new, from) in std::mem::replace(&mut self.reserved, seen.reserved) {
+             let made = seen.mapped.contains_key(&ShardId(new));
+-            if !made && !self.reserved.contains_key(&new) {
++            if made && !self.reserved.contains_key(&new) {
+                 let wait = self.next(from, now, true);
+                 self.of.insert(from, wait);
+             }

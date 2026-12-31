@@ -281,6 +281,9 @@ const ABOVE_ALARM: usize = 500_000;
 /// How long an intent waits for a new shard to have its `min_acks`.
 const MIN_ACKS_WAIT: Duration = Duration::from_secs(5);
 
+/// How often [`RaftShardStore::create_shard`] tries to open a shard's log.
+const TRIES: u32 = 5;
+
 type IntentFanCoalescerMap = Mutex<HashMap<ShardId, ShardAckPath>>;
 
 /// Default flush cadence for the intent store's group commit (#212).
@@ -1225,20 +1228,26 @@ impl RaftShardStore {
         _config: ShardConfig,
         raft_addr: Option<&str>,
     ) {
-        self.open_shard(shard_id, tenant_id, None, raft_addr);
+        let opened = self.open_shard(shard_id, tenant_id, None, raft_addr, TRIES);
+        // Fail-stop with the real error in the message, so operators don't need to dig
+        // through container logs.
+        opened.unwrap_or_else(|e| panic!("shard {} cannot be opened: {e}", shard_id.0));
     }
 
     /// Open the shard that a split makes out of `parent` (ADR-033 §3a). It
     /// takes no writes before its birth, also after a restart. The parent has
     /// to be open on this node.
+    ///
+    /// # Errors
+    /// It cannot be opened now, and nothing of it is left open. It can be tried again.
     pub fn create_child_shard(
         &self,
         shard_id: ShardId,
         tenant_id: OrgId,
         parent: ShardId,
         raft_addr: Option<&str>,
-    ) {
-        self.open_shard(shard_id, tenant_id, Some(parent), raft_addr);
+    ) -> Result<(), String> {
+        self.open_shard(shard_id, tenant_id, Some(parent), raft_addr, 1)
     }
 
     #[allow(
@@ -1251,7 +1260,8 @@ impl RaftShardStore {
         tenant_id: OrgId,
         child_of: Option<ShardId>,
         raft_addr: Option<&str>,
-    ) {
+        tries: u32,
+    ) -> Result<(), String> {
         let peers = self.peers.clone();
         let node_id = self.node_id;
         let data_dir = self.data_dir.clone();
@@ -1288,16 +1298,10 @@ impl RaftShardStore {
                 // attempts × 500 ms = 2.5 s) covers both without
                 // masking a genuinely broken on-disk state, which
                 // would still fail every attempt and surface the
-                // underlying error in the final panic message.
-                //
-                // Boot-fatal errors (out of memory, openraft config
-                // bug) still panic — but with the real cause in the
-                // message instead of the opaque "failed to create
-                // Raft log store" the call site used to print.
-                const MAX_ATTEMPTS: u32 = 5;
+                // underlying error.
                 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
                 let mut last_err: Option<LogError> = None;
-                for attempt in 1..=MAX_ATTEMPTS {
+                for attempt in 1..=tries {
                     match OpenRaftLogStore::open(
                         (node_id, disk),
                         shard_id,
@@ -1312,34 +1316,69 @@ impl RaftShardStore {
                             if let Some(o) = placement_overrides.clone() {
                                 s.attach_placement_overrides(o).await;
                             }
-                            return Arc::new(s);
+                            return Ok(Arc::new(s));
                         }
                         Err(e) => {
                             tracing::warn!(
                                 shard_id = %shard_id.0,
                                 attempt,
-                                max = MAX_ATTEMPTS,
+                                max = tries,
                                 error = %e,
-                                "OpenRaftLogStore::new failed — retrying",
+                                "OpenRaftLogStore::new failed",
                             );
                             last_err = Some(e);
-                            tokio::time::sleep(RETRY_INTERVAL).await;
+                            if attempt < tries {
+                                tokio::time::sleep(RETRY_INTERVAL).await;
+                            }
                         }
                     }
                 }
-                // Exhausted — fail-stop with the real error in the
-                // message so operators don't need to dig through
-                // container logs.
-                panic!(
-                    "OpenRaftLogStore::new failed after {MAX_ATTEMPTS} attempts for shard {}: {}",
-                    shard_id.0,
+                Err(format!(
+                    "its Raft log failed {tries} times, the last time with: {}",
                     last_err.map_or_else(|| "no error recorded".to_string(), |e| e.to_string()),
-                );
+                ))
             })
         })
         .join()
-        .expect("Raft shard creation thread panicked (system failure — see prior panic)");
+        .expect("Raft shard creation thread panicked (system failure — see prior panic)")?;
 
+        let intents = self.open_intents(shard_id, child_of, &store);
+        let (intent_store, intent_store_durable) = match intents {
+            Ok(opened) => opened,
+            Err(why) => {
+                // Its files are locked for as long as the group runs, and it is tried again.
+                let (rt, group) = (self.rt.handle().clone(), store.raft_handle());
+                let ends = std::thread::spawn(move || rt.block_on(group.shutdown()));
+                let _ = ends.join();
+                return Err(why);
+            }
+        };
+        if intent_store_durable {
+            // Group commit is THE default (#212, ADR-047 rev-2 O4 /
+            // I-L5): the ack durability point is page-cache on
+            // `min_acks` replicas; the periodic flusher bounds the
+            // power-loss window. `KISEKI_INTENT_FLUSH_INTERVAL_MS=0`
+            // opts back into strict per-write fsync.
+            self.spawn_intent_flusher(&intent_store);
+        }
+        self.host(
+            shard_id,
+            child_of,
+            registry,
+            &store,
+            intent_store,
+            intent_store_durable,
+        );
+        Ok(())
+    }
+
+    /// The writes of the shard that wait for its log, and whether they are on a disk.
+    fn open_intents(
+        &self,
+        shard_id: ShardId,
+        child_of: Option<ShardId>,
+        store: &Arc<OpenRaftLogStore>,
+    ) -> Result<(Arc<dyn IntentStore>, bool), String> {
         // ADR-047: create this shard's IntentStore so peers can SERVE their
         // intent state via the IntentSync aux dispatcher AND the local
         // producer can record + fan intents for fast-ack. Durable
@@ -1358,9 +1397,7 @@ impl RaftShardStore {
         // the shard is intentionally non-durable; the supervisor below
         // simply does not spawn and `put_intent_and_fan` refuses with
         // `LogError::Unavailable`.
-        let (intent_store, intent_store_durable): (Arc<dyn IntentStore>, bool) = match &self
-            .data_dir
-        {
+        match &self.data_dir {
             Some(dir) => {
                 // ADR-049 phase 5a continued: prefer the
                 // pointer-resolved intent-store base when set
@@ -1377,20 +1414,19 @@ impl RaftShardStore {
                     // mount.
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let intents = Arc::new(FjallIntentStore::open(&path).unwrap_or_else(|e| {
-                    panic!(
-                        "durable IntentStore open failed for shard {} at {}: {} \
+                let intents = FjallIntentStore::open(&path).map_err(|e| {
+                    format!(
+                        "durable IntentStore open failed at {}: {e} \
                              (ADR-047 F-P5b-rpc-1: cannot host a shard whose intent \
                               store is non-durable — decoupled-ack is the write path)",
-                        shard_id.0,
                         path.display(),
-                        e,
                     )
-                }));
+                });
+                let intents = Arc::new(intents?);
                 let synced_puts = intent_flush_interval_ms() == 0;
                 intents.set_sync_per_write(synced_puts);
                 let new_log = {
-                    let (rt, log) = (self.rt.handle().clone(), Arc::clone(&store));
+                    let (rt, log) = (self.rt.handle().clone(), Arc::clone(store));
                     std::thread::spawn(move || rt.block_on(log.is_new())).join()
                 };
                 let opening = crate::voter::Opening {
@@ -1412,28 +1448,34 @@ impl RaftShardStore {
                                 .join(format!("shard-{}.fenced", shard_id.0)),
                         )
                     })
-                    .unwrap_or_else(|e| panic!("voter files of shard {}: {e}", shard_id.0)),
+                    .map_err(|e| format!("its voter files: {e}"))?,
                 );
                 if let Some(loss) = intents.loss() {
                     tracing::warn!(shard_id = %shard_id.0, loss, "this voter may have lost intents; it does not vouch for them until the others have answered");
                 }
-                // Group commit is THE default (#212, ADR-047 rev-2 O4 /
-                // I-L5): the ack durability point is page-cache on
-                // `min_acks` replicas; the periodic flusher bounds the
-                // power-loss window. `KISEKI_INTENT_FLUSH_INTERVAL_MS=0`
-                // opts back into strict per-write fsync.
-                self.spawn_intent_flusher(&intents);
-                (intents, true)
+                Ok((intents, true))
             }
             // `data_dir = None` (in-memory test cluster) is volatile, so it is
             // NOT durable for decoupled-ack purposes.
-            None => (
+            None => Ok((
                 Arc::new(crate::intent_seal::SealableIntentStore::volatile(Arc::new(
                     InMemIntentStore::new(),
                 ))) as Arc<dyn IntentStore>,
                 false,
-            ),
-        };
+            )),
+        }
+    }
+
+    /// From here on the shard is open on this node, and others find it.
+    fn host(
+        &self,
+        shard_id: ShardId,
+        child_of: Option<ShardId>,
+        registry: Option<kiseki_raft::tcp_transport::RegistryHandle>,
+        store: &Arc<OpenRaftLogStore>,
+        intent_store: Arc<dyn IntentStore>,
+        intent_store_durable: bool,
+    ) {
         self.intent_stores
             .lock()
             .lock_or_die("raft_shard_store.intent_stores")
@@ -1446,16 +1488,16 @@ impl RaftShardStore {
         }
 
         if child_of.or(intent_store.awaits_birth()).is_some() {
-            let (rt, log) = (self.rt.handle().clone(), Arc::clone(&store));
+            let (rt, log) = (self.rt.handle().clone(), Arc::clone(store));
             let waits = std::thread::spawn(move || rt.block_on(log.await_birth()));
             waits.join().expect("shard state");
         }
 
-        self.register_listener_dispatchers(registry, shard_id, &store, &intent_store);
+        self.register_listener_dispatchers(registry, shard_id, store, &intent_store);
 
         {
             let mut shards = self.shards.lock().lock_or_die("raft_shard_store.shards");
-            shards.insert(shard_id, Arc::clone(&store));
+            shards.insert(shard_id, Arc::clone(store));
         }
 
         // ADR-047 `LeaderSink`: spawn this shard's committer SUPERVISOR when
@@ -1473,12 +1515,12 @@ impl RaftShardStore {
         // has already applied.
         if intent_store_durable {
             let (backlog, floor) =
-                self.spawn_supervisor(shard_id, child_of, &store, Arc::clone(&intent_store));
+                self.spawn_supervisor(shard_id, child_of, store, Arc::clone(&intent_store));
             // W12 (2026-06-02): producer-side intent-fan coalescer. Same
             // F-P5b-rpc-1 gate as the supervisor — only durable intent
             // stores get batching (a non-durable store refuses
             // `put_intent_and_fan` outright in the public API).
-            self.spawn_intent_fan_coalescer(shard_id, &store, intent_store, backlog, floor);
+            self.spawn_intent_fan_coalescer(shard_id, store, intent_store, backlog, floor);
         }
     }
 
@@ -2276,6 +2318,12 @@ impl RaftShardStore {
     pub async fn inline_now(&self, shard_id: ShardId) -> Option<crate::shard::InlineNow> {
         let store = self.get_shard(shard_id).ok()?;
         Some(store.inline_now().await)
+    }
+
+    /// What this node's replica of the shard has taken in. `None` for a shard that is not here.
+    pub async fn taken_in(&self, shard_id: ShardId) -> Option<crate::shard::TakenIn> {
+        let store = self.get_shard(shard_id).ok()?;
+        Some(store.taken_in().await)
     }
 
     /// ADR-030 leader-side recompute helper — Raft-commit a new

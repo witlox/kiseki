@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -496,7 +496,6 @@
+         says.insert(self.node_id, here);
+         let now = Instant::now();
+         // Nobody is asked while there is nothing to split.
+-        silent.retain(|_, (_, last)| now.duration_since(*last) < self.pace.stuck);
+         for (node, answer) in &says {
+             if *answer == Answer::Silent {
+                 silent.entry(*node).or_insert((now, now)).1 = now;

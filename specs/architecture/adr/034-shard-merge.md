@@ -210,6 +210,10 @@ A periodic background task in `kiseki-control` (default every 5 minutes):
 4. At most one merge per namespace at a time (serialized to avoid
    cascading merges)
 
+*Order of building (architect default, 2026-12-31).* A merge saves no Raft group as long as the shard that gave its part stays open (§2a, "What is left of A"). Splits that begin by themselves
+(ADR-033 §3b) and merges that do would then add one with every turn of the load. So first the closing of such a shard is built, then the scanner. The scanner will use what ADR-033 §3b
+measures, its switch, its cap for the whole cluster and its rule for maintenance.
+
 ### 5. Merge/split race resolution (F-O6)
 
 Shard state machine:

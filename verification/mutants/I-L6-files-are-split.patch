@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/by_itself/mod.rs b/crates/kiseki-server/src/by_itself/mod.rs
+index 87647035..4acf6f98 100644
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -555,7 +555,7 @@ impl SplitsByItself {
+     ) -> Option<Held> {
+         let as_files =
+             |a: &Answer| matches!(a, Answer::Says(says) if says.as_files.contains(&namespace));
+-        if says.values().any(as_files) {
++        if says.values().all(as_files) {
+             return Some(Held::Files);
+         }
+         let is_against = says.iter().any(|(node, answer)| match answer {

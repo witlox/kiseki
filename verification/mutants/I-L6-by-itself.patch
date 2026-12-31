@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/split_merge_kernel.rs b/crates/kiseki-log/src/split_merge_kernel.rs
+index ac6369dc..6b2eb183 100644
+--- a/crates/kiseki-log/src/split_merge_kernel.rs
++++ b/crates/kiseki-log/src/split_merge_kernel.rs
+@@ -38,7 +38,7 @@ pub const fn should_split_3d(
+     write_bps: u64,
+     max_write_bps: u64,
+ ) -> bool {
+-    if delta_count >= max_deltas {
++    if delta_count < max_deltas {
+         true
+     } else if byte_size >= max_bytes {
+         true

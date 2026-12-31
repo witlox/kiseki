@@ -55,8 +55,9 @@ use super::counts::{Counts, Tally};
 use super::error::PersistentStoreError;
 use super::frozen::{Frozen, FrozenFjall};
 use super::storage::{
-    file_taken, given_with, line_up_to, lww_accepts_bind, no_row, note_given, own_file,
-    CompositionStorage, FileNow, GivenPart, HydrationBatch, NameOp, NamedRows, ShardBase,
+    file_taken, given_with, line_up_to, lww_accepts_bind, no_row, note_given, of_a_file_system,
+    own_file, renamed, CompositionStorage, FileNow, GivenPart, HydrationBatch, NameOp, NamedRows,
+    ShardBase,
 };
 use crate::composition::Composition;
 use crate::namespace::Namespace;
@@ -95,6 +96,9 @@ const KS_REPLACED: &str = "replaced";
 /// `hashed_key` of its Create (I-V2).
 /// A store without the stamp is layout 1.
 pub const STORE_LAYOUT: u8 = 8;
+
+/// Which numbers a store keeps for each namespace: 2 = the rows and the bytes of small objects too.
+const COUNTS: u8 = 2;
 
 fn owner_key(shard: ShardId, id: CompositionId) -> Vec<u8> {
     let mut k = Vec::with_capacity(32);
@@ -164,7 +168,8 @@ mod meta_keys {
         [b"gone:".as_slice(), shard_id.0.as_bytes()].concat()
     }
 
-    /// The numbers of [`COUNTED_PREFIX`] have been there from the first row on.
+    /// The numbers of [`COUNTED_PREFIX`] have been there from the first row on, all that
+    /// [`COUNTS`](super::COUNTS) stands for.
     pub const COUNTS_SINCE: &[u8] = b"counts";
 
     /// Prefix of what each namespace adds up to.
@@ -200,6 +205,13 @@ mod meta_keys {
     /// There if the namespace had a directory: `b"directories:" || ns`.
     pub fn directories(id: kiseki_common::ids::NamespaceId) -> Vec<u8> {
         let mut out = b"directories:".to_vec();
+        out.extend_from_slice(id.0.as_bytes());
+        out
+    }
+
+    /// There if the namespace was used as a file system: `b"as_files:" || ns`.
+    pub fn as_files(id: kiseki_common::ids::NamespaceId) -> Vec<u8> {
+        let mut out = b"as_files:".to_vec();
         out.extend_from_slice(id.0.as_bytes());
         out
     }
@@ -497,6 +509,13 @@ impl FjallStorage {
 
     /// What a row that is written says beside itself, inside the caller's batch.
     fn note(&self, wb: &mut fjall::OwnedWriteBatch, comp: &Composition) {
+        if of_a_file_system(&comp.node) {
+            wb.insert(
+                &self.meta,
+                meta_keys::as_files(comp.namespace_id),
+                Vec::new(),
+            );
+        }
         if comp.node.is_directory() {
             wb.insert(
                 &self.meta,
@@ -590,7 +609,7 @@ impl FjallStorage {
                 [COMPOSITION_RECORD_SCHEMA_VERSION].as_slice(),
             )?;
             meta.insert(meta_keys::LAYOUT, [STORE_LAYOUT].as_slice())?;
-            meta.insert(meta_keys::COUNTS_SINCE, [1].as_slice())?;
+            meta.insert(meta_keys::COUNTS_SINCE, [COUNTS].as_slice())?;
             db.persist(PersistMode::SyncAll)?;
         }
 
@@ -615,17 +634,33 @@ impl FjallStorage {
             fsyncs: std::sync::atomic::AtomicU64::new(0),
             hydration_sync: HydrationSyncGate::new(),
         };
-        let counted = numbers(store.meta.prefix(meta_keys::COUNTED_PREFIX));
-        store.counted = counted
-            .collect::<Result<_, _>>()
-            .map(parking_lot::RwLock::new)?;
-        if !store.meta.contains_key(meta_keys::COUNTS_SINCE)? {
-            // It is from before the numbers.
-            store.count_anew(&|| true)?;
-            store.meta.insert(meta_keys::COUNTS_SINCE, [1].as_slice())?;
-            store.db.persist(PersistMode::SyncAll)?;
+        let since = store.meta.get(meta_keys::COUNTS_SINCE)?;
+        let counted = numbers(store.meta.prefix(meta_keys::COUNTED_PREFIX)).collect();
+        match counted {
+            Ok(counted) if since.is_some_and(|v| v.as_ref() == [COUNTS]) => {
+                store.counted = parking_lot::RwLock::new(counted);
+            }
+            // An older version wrote them, or none did.
+            Ok(_) | Err(PersistentStoreError::Decode(_)) => store.count_from_nothing()?,
+            Err(e) => return Err(e),
         }
         Ok(store)
+    }
+
+    /// As [`CompositionStorage::count_anew`] when the store has no numbers that can be read.
+    fn count_from_nothing(&self) -> Result<(), PersistentStoreError> {
+        let mut wb = self.db.batch();
+        for entry in self.meta.prefix(meta_keys::COUNTED_PREFIX) {
+            wb.remove(&self.meta, entry.key()?.to_vec());
+        }
+        // If it ends in the middle, the next open begins again.
+        wb.remove(&self.meta, meta_keys::COUNTS_SINCE);
+        wb.commit()?;
+        self.count_anew(&|| true)?;
+        self.meta
+            .insert(meta_keys::COUNTS_SINCE, [COUNTS].as_slice())?;
+        self.db.persist(PersistMode::SyncAll)?;
+        Ok(())
     }
 
     /// Add `adds` to the numbers of the namespaces, once `wb` is committed: then the caller
@@ -838,6 +873,11 @@ impl CompositionStorage for FjallStorage {
         Ok(self.meta.contains_key(meta_keys::directories(ns))?)
     }
 
+    fn used_as_files(&self, ns: NamespaceId) -> Result<bool, PersistentStoreError> {
+        // The older mark is of stores from before the other one.
+        Ok(self.meta.contains_key(meta_keys::as_files(ns))? || self.may_have_directories(ns)?)
+    }
+
     fn counts(&self, ns: NamespaceId) -> Result<Counts, PersistentStoreError> {
         Ok(self.sum_of(ns))
     }
@@ -852,10 +892,16 @@ impl CompositionStorage for FjallStorage {
         let snap = self.db.snapshot();
         let mut off: std::collections::HashMap<NamespaceId, Counts> =
             std::collections::HashMap::new();
+        let mut noted = std::collections::HashSet::new();
         for (n, entry) in snap.iter(&self.comps).enumerate() {
             let row = decode_composition(&entry.into_inner()?.1)?;
             let sum = off.entry(row.namespace_id).or_default();
             *sum = sum.and(Counts::of(&row));
+            // Written before this was noted.
+            if of_a_file_system(&row.node) && noted.insert(row.namespace_id) {
+                self.meta
+                    .insert(meta_keys::as_files(row.namespace_id), Vec::new())?;
+            }
             if n % 1000 == 999 && !rest() {
                 return Ok(Vec::new());
             }
@@ -1199,6 +1245,9 @@ impl CompositionStorage for FjallStorage {
                 NameOp::Unbind(id) => names.unbind_object(&mut wb, id)?,
             }
         }
+        for ns in &batch.as_files {
+            wb.insert(&self.meta, meta_keys::as_files(*ns), Vec::new());
+        }
         let noting = self.note_gone(&mut wb, batch.shard_id, &batch.gone)?;
 
         // Meta updates ride the same batch so the apply is atomic
@@ -1440,7 +1489,7 @@ impl CompositionStorage for FjallStorage {
             wb.remove(&self.replaced, id.0.as_bytes().to_vec());
             names.unbind_object(&mut wb, id)?;
         }
-        let mut installed = std::collections::HashSet::new();
+        let mut installed = std::collections::HashMap::new();
         for comp in &base.compositions {
             if let Some(prev) = self.owner_rev.get(comp.id.0.as_bytes())? {
                 if !gone.contains(&shard_from_bytes(&prev)?) {
@@ -1460,10 +1509,13 @@ impl CompositionStorage for FjallStorage {
                 comp.id.0.as_bytes().to_vec(),
                 shard.0.as_bytes().to_vec(),
             );
-            installed.insert(comp.id);
+            installed.insert(comp.id, comp);
         }
         for (ns, name, id, file, seq) in base.names {
-            if installed.contains(&id) {
+            if let Some(row) = installed.get(&id) {
+                if renamed(row, &name.token) {
+                    wb.insert(&self.meta, meta_keys::as_files(ns), Vec::new());
+                }
                 let key = name_key(ns, &name.token);
                 let there = names.row(&key)?;
                 let sealed = name.sealed;
@@ -2017,6 +2069,7 @@ mod tests {
                     halted: None,
                     migrated_chunk_evictions: Vec::new(),
                     gone: crate::rights::JudgedBy::default(),
+                    as_files: Vec::new(),
                 };
                 let t = Instant::now();
                 real.apply_hydration_batch(real_batch).unwrap();
@@ -2855,6 +2908,52 @@ mod tests {
         assert_eq!(store.given(part.from).unwrap(), [part]);
     }
 
+    /// H5 of the review of ADR-033 §3b: how long a node's reads of a namespace wait for a cut.
+    #[test]
+    #[ignore = "slow: writes 110,000 rows"]
+    fn measure_what_a_cut_costs_a_store() {
+        for rows in [10_000u128, 100_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FjallStorage::open(dir.path()).unwrap();
+            let shard = |n: u128| ShardId(uuid::Uuid::from_u128(n));
+            let ns = NamespaceId(uuid::Uuid::from_u128(1));
+            for first in (0..rows).step_by(1000) {
+                let made = (first..first + 1000).map(|n| {
+                    let mut comp = make_comp(1);
+                    comp.id = CompositionId(uuid::Uuid::from_u128(n * 0x9e37_79b9_7f4a_7c15));
+                    comp
+                });
+                let made: Vec<_> = made.collect();
+                let name = |c: &Composition| (ns, c.id.0.to_string(), c.id, None);
+                let names = made.iter().map(name).collect();
+                let at = u64::try_from(first).unwrap() + 1000;
+                store
+                    .apply_hydration_batch(hyd_batch(shard(1), made, names, at))
+                    .unwrap();
+            }
+            let cut = SequenceNumber(u64::try_from(rows).unwrap() + 1);
+            let part = GivenPart {
+                from: shard(1),
+                to: shard(2),
+                start: compute_half(),
+                end: [0xff; 32],
+                cut,
+                at: Some(cut),
+            };
+            let began = std::time::Instant::now();
+            store.give_rows(&part).unwrap();
+            let took = began.elapsed();
+            let went = store.export_shard_base(shard(2)).unwrap().compositions;
+            println!("{rows} rows: {took:?} for {} that went", went.len());
+        }
+    }
+
+    fn compute_half() -> [u8; 32] {
+        let mut half = [0; 32];
+        half[0] = 0x80;
+        half
+    }
+
     /// In a merge the hydrator of the shard that ends and that of the one that takes
     /// its rows over both add to what the latter knows of removed directories.
     #[test]
@@ -2876,6 +2975,7 @@ mod tests {
             halted: None,
             migrated_chunk_evictions: Vec::new(),
             gone: JudgedBy::of([(judged_by, SequenceNumber(1))]),
+            as_files: Vec::new(),
         };
         for n in 0..EACH {
             let ends = batch(shard(1000 + n), shard(2000 + n), 1);

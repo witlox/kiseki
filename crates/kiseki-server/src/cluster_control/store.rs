@@ -280,16 +280,19 @@ struct Shards {
 
 impl Shards {
     /// What the opener's thread does with a job.
-    fn work(&self, job: Job) {
+    fn work(&self, job: Job) -> Result<(), String> {
         // A hydrator is a task of that runtime.
         let _inside = self.runtime.get().map(tokio::runtime::Handle::enter);
         match job {
             Job::Open { parent, new } => {
                 let Some(tenant_id) = self.raft_store.shard_tenant(parent) else {
+                    if self.raft_store.has_shard(parent) {
+                        return Err("whose the shard is cannot be read now".into());
+                    }
                     tracing::error!(source = %parent.0, new = %new.0, "apply hook: a split of a shard that this node does not host; the new shard is not opened here");
-                    return;
+                    return Ok(());
                 };
-                self.create_shard_idempotent(new, tenant_id, Some(parent));
+                self.create_shard_idempotent(new, tenant_id, Some(parent))?;
             }
             Job::Close(new) => {
                 if let Some(registry) = self.hydrator_registry.get() {
@@ -307,6 +310,7 @@ impl Shards {
                 }
             },
         }
+        Ok(())
     }
 
     /// `parent`: the shard whose split makes this one (I-L17).
@@ -315,7 +319,7 @@ impl Shards {
         shard_id: ShardId,
         tenant_id: OrgId,
         parent: Option<ShardId>,
-    ) {
+    ) -> Result<(), String> {
         if self.raft_store.has_shard(shard_id) {
             tracing::debug!(
                 shard_id = %shard_id.0,
@@ -338,7 +342,7 @@ impl Shards {
                      post-attach drain pass will cover this shard (GH #192)",
                 );
             }
-            return;
+            return Ok(());
         }
         // `raft_addr=None` because the listener is already running
         // (the runtime called `ensure_listener_started` before this
@@ -348,7 +352,7 @@ impl Shards {
         match parent {
             Some(parent) => {
                 self.raft_store
-                    .create_child_shard(shard_id, tenant_id, parent, None);
+                    .create_child_shard(shard_id, tenant_id, parent, None)?;
             }
             None => self.raft_store.create_shard(
                 shard_id,
@@ -376,6 +380,7 @@ impl Shards {
             hydrator_attached,
             "control-plane apply hook: registered per-shard Raft group locally",
         );
+        Ok(())
     }
 }
 
@@ -547,7 +552,8 @@ impl ApplyHook for ShardStoreApplyHook {
         leader_node: NodeId,
     ) {
         self.shards
-            .create_shard_idempotent(shard_id, tenant_id, None);
+            .create_shard_idempotent(shard_id, tenant_id, None)
+            .expect("only the new shard of a split tells that it cannot be opened");
         // GH #101: every node registers the group locally above; the
         // assigned `leader_node` additionally initializes membership so
         // it becomes this shard's Raft leader. Distributing the
@@ -1277,6 +1283,8 @@ impl OpenRaftControlStore {
             // At every write (I-K14, I-T2).
             | ControlCommand::SetCompression { .. }
             | ControlCommand::SetQuota { .. }
+            // The leader looks each minute.
+            | ControlCommand::SetSplitsByItself { .. }
             // The advisory service looks at what holds with each call and hint.
             | ControlCommand::SetAdvisoryPolicy { .. }
             // The leader asks the state machine each hour.

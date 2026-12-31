@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/waits.rs
++++ b/crates/kiseki-server/src/by_itself/waits.rs
+@@ -98,7 +98,7 @@
+ 
+ /// The shard was left alone for as long again: the next wait is the shortest one.
+ fn is_forgotten(wait: &Wait, faster: u32, now: Instant) -> bool {
+-    now.duration_since(wait.since) >= lasts(wait, faster) * 2
++    now < wait.since && lasts(wait, faster).is_zero()
+ }
+ 
+ #[cfg(test)]

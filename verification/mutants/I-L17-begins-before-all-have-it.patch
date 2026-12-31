@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -382,7 +382,6 @@
+         let has_begun = is_cut || log.begun().is_some_and(|b| b.number == number);
+         if here.ready && !whole && !has_begun {
+             missing = self.lack(taker, at).await;
+-            here.ready = missing.is_empty();
+         }
+         if is_cut && !whole && !self.store.has_shard(taker) && at.since.elapsed() > LACKS_IT {
+             self.give_away(shard, taker).await;

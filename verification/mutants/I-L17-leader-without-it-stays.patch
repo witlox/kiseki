@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -385,7 +385,6 @@
+             here.ready = missing.is_empty();
+         }
+         if is_cut && !whole && !self.store.has_shard(taker) && at.since.elapsed() > LACKS_IT {
+-            self.give_away(shard, taker).await;
+         }
+         let step = next(number, reserved.is_some(), &log, here, at.since.elapsed());
+         if step == Step::GiveUp && !missing.is_empty() {

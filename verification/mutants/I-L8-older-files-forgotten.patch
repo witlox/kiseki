@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/persistent/fjall.rs b/crates/kiseki-composition/src/persistent/fjall.rs
+index 23d1fc0a..bcffbcaa 100644
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -898,7 +898,7 @@ impl CompositionStorage for FjallStorage {
+             let sum = off.entry(row.namespace_id).or_default();
+             *sum = sum.and(Counts::of(&row));
+             // Written before this was noted.
+-            if of_a_file_system(&row.node) && noted.insert(row.namespace_id) {
++            if of_a_file_system(&row.node) && noted.insert(row.namespace_id) && row.version == 0 {
+                 self.meta
+                     .insert(meta_keys::as_files(row.namespace_id), Vec::new())?;
+             }

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/by_itself/mod.rs b/crates/kiseki-server/src/by_itself/mod.rs
+index 87647035..9b9697e9 100644
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -559,7 +559,7 @@ impl SplitsByItself {
+             return Some(Held::Files);
+         }
+         let is_against = says.iter().any(|(node, answer)| match answer {
+-            Answer::Says(says) => !says.room,
++            Answer::Says(_) => false,
+             Answer::IsOlder => true,
+             Answer::Silent => {
+                 let since = memory.silent.get(node);

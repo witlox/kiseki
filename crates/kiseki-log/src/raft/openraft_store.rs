@@ -1300,6 +1300,11 @@ impl OpenRaftLogStore {
         }
     }
 
+    /// What this replica has taken in since it was opened.
+    pub(crate) async fn taken_in(&self) -> crate::shard::TakenIn {
+        self.state().await.taken_in()
+    }
+
     /// Phase 16c step 3: iterate every `cluster_chunk_state` row.
     pub async fn cluster_chunk_state_iter(
         &self,

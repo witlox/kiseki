@@ -12,6 +12,7 @@ pub mod auth;
 pub mod backup;
 pub mod block;
 pub mod break_glass;
+pub mod by_itself;
 pub mod chunk;
 pub mod client;
 #[cfg(target_os = "linux")]

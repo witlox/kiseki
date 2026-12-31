@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/persistent/fjall.rs b/crates/kiseki-composition/src/persistent/fjall.rs
+index 23d1fc0a..3036035b 100644
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -1245,7 +1245,7 @@ impl CompositionStorage for FjallStorage {
+                 NameOp::Unbind(id) => names.unbind_object(&mut wb, id)?,
+             }
+         }
+-        for ns in &batch.as_files {
++        for ns in batch.as_files.iter().take(0) {
+             wb.insert(&self.meta, meta_keys::as_files(*ns), Vec::new());
+         }
+         let noting = self.note_gone(&mut wb, batch.shard_id, &batch.gone)?;

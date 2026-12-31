@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-control/src/shard_topology_kernel.rs b/crates/kiseki-control/src/shard_topology_kernel.rs
+index c90fee59..01234938 100644
+--- a/crates/kiseki-control/src/shard_topology_kernel.rs
++++ b/crates/kiseki-control/src/shard_topology_kernel.rs
+@@ -77,7 +77,7 @@ pub const fn ratio_floor_satisfied_milli(
+     if active_nodes == 0 {
+         true
+     } else {
+-        (current_shards as u64) * 1000 >= (active_nodes as u64) * (ratio_floor_milli as u64)
++        (current_shards as u64) * 1000 < (active_nodes as u64) * (ratio_floor_milli as u64)
+     }
+ }
+ 

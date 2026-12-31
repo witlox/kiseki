@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/decide.rs
++++ b/crates/kiseki-server/src/by_itself/decide.rs
+@@ -146,7 +146,7 @@
+         let part = |all: u64| part_of(all, shard.keys);
+         let (objects, bytes) = (part(of.objects), part(of.bytes));
+         // One name that is always written to makes one of the halves as busy as before.
+-        let writes = shard.writes.filter(|_| !shard.waits.0).unwrap_or(0);
++        let writes = shard.writes.filter(|_| true).unwrap_or(0);
+         let (max, max_bytes) = (least(limits.objects), least(limits.bytes));
+         let max_writes = least(limits.writes);
+         if !should_split_3d(objects, max, bytes, max_bytes, writes, max_writes) {

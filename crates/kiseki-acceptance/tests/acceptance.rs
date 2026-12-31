@@ -103,6 +103,7 @@ pub struct KisekiWorld {
     pub s3_keys: steps::s3_keys::S3Keys,
     pub compressing: steps::compression::Compressing,
     pub bounded: steps::quotas::Bounded,
+    pub by_itself: steps::by_itself::ByItself,
     /// ADR-059: who a scenario has shown by tokens.
     pub people: steps::identity::People,
     pub telemetry: steps::telemetry::Telemetry,
@@ -194,6 +195,7 @@ impl KisekiWorld {
             s3_keys: Default::default(),
             compressing: Default::default(),
             bounded: Default::default(),
+            by_itself: steps::by_itself::ByItself::default(),
             people: Default::default(),
             telemetry: Default::default(),
             last_error: None,

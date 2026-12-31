@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -624,7 +624,6 @@
+             }
+             Err(e) => {
+                 tracing::warn!(shard_id = %shard.0, error = %e, "whether a shard is split is not known");
+-                waits.asked(new, shard);
+                 return false;
+             }
+         };

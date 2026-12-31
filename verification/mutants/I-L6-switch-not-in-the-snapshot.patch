@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -452,7 +452,7 @@
+             key_counts: self.key_counts.clone(),
+             compressing: self.compressing.clone(),
+             quotas: self.quotas.clone(),
+-            by_itself: self.by_itself,
++            by_itself: ByItself::default(),
+         }
+     }
+ 

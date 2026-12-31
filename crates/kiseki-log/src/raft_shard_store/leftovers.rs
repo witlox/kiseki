@@ -121,6 +121,29 @@ mod tests {
         store
     }
 
+    /// A disk that has no room for the new shard of a split is no reason to end the server: it is
+    /// told, nothing stays open, and the next try can work.
+    #[test]
+    fn a_child_that_cannot_be_opened_is_told_and_can_be_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opened(dir.path(), None, &[1]);
+        let [parent, child] = [1, 2].map(|n| ShardId(uuid::Uuid::from_u128(n)));
+        let open = || store.create_child_shard(child, OrgId(uuid::Uuid::nil()), parent, None);
+        let intents = dir.path().join(child.0.to_string());
+        let log = dir.path().join("raft").join(format!("shard-{}", child.0));
+        for in_the_way in [log, intents] {
+            // A file where its directory should be.
+            std::fs::write(&in_the_way, b"").unwrap();
+            for _ in 0..2 {
+                assert!(open().is_err(), "{in_the_way:?}");
+                assert!(!store.has_shard(child));
+            }
+            std::fs::remove_file(&in_the_way).unwrap();
+        }
+        open().unwrap();
+        assert!(store.has_shard(child));
+    }
+
     /// The files of a closed shard are found and deleted, and nobody else's.
     #[test]
     fn only_the_files_of_a_closed_shard_go() {

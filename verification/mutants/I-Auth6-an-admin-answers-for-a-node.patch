@@ -1,12 +1,14 @@
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -3359,9 +3359,6 @@
+@@ -3483,11 +3483,6 @@
          SUBMIT_CONTROL_COMMAND,
          REFRESH_PROVIDER_KEYS,
          CHANGE_POLICY_FOR,
 -        MISSING_VOTERS,
 -        FORCED_REMOVAL_HOLDS,
 -        QUOTA_COUNTS,
+-        HAS_SHARD,
+-        ROOM_FOR_A_SHARD,
          FORWARD_AUDIT_EVENT,
          OPERATION_RECORDS,
      ]

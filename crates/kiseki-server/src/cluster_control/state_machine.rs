@@ -15,7 +15,7 @@
 //! back into `NamespaceShardMap` via `to_topology()` without
 //! semantic loss.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -40,6 +40,7 @@ use openraft::storage::{EntryResponder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
 use serde::{Deserialize, Serialize};
 
+use super::by_itself::ByItself;
 use super::commands::{ControlCommand, NamespaceFidelity, ShardRecord};
 use super::forced::{ForcedRemoval, ForcedRemovals};
 use super::key_counts::KeyCounts;
@@ -76,6 +77,20 @@ pub struct NamespaceShardMapSnapshot {
     /// restore the creator's tier policy / size-band pools / flags —
     /// not defaults.
     pub fidelity: NamespaceFidelity,
+}
+
+/// All that says which shards there are.
+#[derive(Debug, Default)]
+pub(crate) struct Topology {
+    /// Each with its tenant and its map.
+    pub(crate) namespaces: Vec<(String, OrgId, Vec<ShardSnapshot>)>,
+    pub(crate) splits: Vec<PreparedSplit>,
+    pub(crate) merges: Vec<PreparedMerge>,
+    /// In whose maps the shards were that a merge has left open.
+    pub(crate) merged_in: Vec<String>,
+    pub(crate) draining: HashSet<NodeId>,
+    pub(crate) evicted: HashSet<NodeId>,
+    pub(crate) by_itself: ByItself,
 }
 
 /// One shard's record.
@@ -219,6 +234,9 @@ pub struct ControlSnapshot {
     /// `I-T2`: how much each tenant may take.
     #[serde(default, skip_serializing_if = "QuotaRecords::is_empty")]
     pub quotas: QuotaRecords,
+    /// `I-L6`: what is set about splits that begin by themselves.
+    #[serde(default, skip_serializing_if = "ByItself::is_default")]
+    pub by_itself: ByItself,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -360,6 +378,8 @@ pub(crate) struct StateMachineInner {
     pub(crate) compressing: std::collections::BTreeSet<uuid::Uuid>,
     /// See [`ControlSnapshot::quotas`].
     pub(crate) quotas: QuotaRecords,
+    /// See [`ControlSnapshot::by_itself`].
+    pub(crate) by_itself: ByItself,
     /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
     pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
@@ -401,6 +421,7 @@ impl StateMachineInner {
             key_counts: KeyCounts::default(),
             compressing: std::collections::BTreeSet::new(),
             quotas: QuotaRecords::default(),
+            by_itself: ByItself::default(),
             capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -431,6 +452,7 @@ impl StateMachineInner {
             key_counts: self.key_counts.clone(),
             compressing: self.compressing.clone(),
             quotas: self.quotas.clone(),
+            by_itself: self.by_itself,
         }
     }
 
@@ -943,6 +965,10 @@ impl StateMachineInner {
                     Err(reason) => ControlResponse::AccessRejected { reason },
                 }
             }
+            ControlCommand::SetSplitsByItself { change } => match self.by_itself.set(*change) {
+                Ok(()) => ControlResponse::Applied,
+                Err(reason) => ControlResponse::AccessRejected { reason },
+            },
             ControlCommand::SetCompression { tenant_id, on } => {
                 if !*on {
                     self.compressing.remove(&tenant_id.0);
@@ -1325,6 +1351,7 @@ impl ControlStateMachine {
             | ControlCommand::SetLongestPin { .. }
             | ControlCommand::SetCompression { .. }
             | ControlCommand::SetQuota { .. }
+            | ControlCommand::SetSplitsByItself { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1706,6 +1733,27 @@ impl ControlStateMachine {
         inner.prepared_splits.get(&source.0).cloned()
     }
 
+    /// The shards as they are now, and what is under way with them.
+    pub(crate) async fn topology(&self) -> Topology {
+        let inner = self.inner.read().await;
+        let namespaces = inner.namespaces.values();
+        Topology {
+            namespaces: namespaces
+                .map(|ns| (ns.namespace_id.clone(), ns.tenant_id, ns.shards.clone()))
+                .collect(),
+            splits: inner.prepared_splits.values().cloned().collect(),
+            merges: inner.prepared_merges.values().cloned().collect(),
+            merged_in: inner
+                .merged_shards
+                .values()
+                .map(|m| m.namespace_id.clone())
+                .collect(),
+            draining: inner.draining_nodes.iter().copied().collect(),
+            evicted: inner.evicted_nodes.iter().copied().collect(),
+            by_itself: inner.by_itself,
+        }
+    }
+
     /// Whether nothing has the id `shard`, or had it.
     pub(crate) async fn is_new_shard(&self, shard: ShardId) -> bool {
         self.inner.read().await.is_new(shard)
@@ -1988,10 +2036,9 @@ impl RaftStateMachine<C> for ControlStateMachine {
         let given_up: Vec<ShardId>;
         {
             let mut inner = self.inner.write().await;
-            let before = inner.prepared_splits.values().map(|p| p.new);
-            given_up = before
-                .filter(|new| snap.given_up_shards.contains(&new.0))
-                .collect();
+            let mut before: Vec<ShardId> = inner.prepared_splits.values().map(|p| p.new).collect();
+            before.retain(|new| snap.given_up_shards.contains(&new.0));
+            given_up = before;
             inner.given_up_shards = snap.given_up_shards;
             inner.namespaces = snap.namespaces;
             inner.catalog = snap.catalog;
@@ -2012,6 +2059,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.key_counts = snap.key_counts;
             inner.compressing = snap.compressing;
             inner.quotas = snap.quotas;
+            inner.by_itself = snap.by_itself;
             inner.capacity_kept.get_mut().clear();
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
@@ -2541,6 +2589,7 @@ pub(super) mod tests {
             key_counts: KeyCounts::default(),
             compressing: std::collections::BTreeSet::new(),
             quotas: QuotaRecords::default(),
+            by_itself: ByItself::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2810,6 +2859,7 @@ pub(super) mod tests {
             key_counts: KeyCounts::default(),
             compressing: std::collections::BTreeSet::new(),
             quotas: QuotaRecords::default(),
+            by_itself: ByItself::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

@@ -33,7 +33,7 @@ const TAKES: &str = "quota takes `show [<bucket>]`, `show --cluster`, \
      `clear [bucket <bucket>|tenant <id>]`; the names are capacity, data-ops and metadata-ops";
 
 /// `10`, `5GiB`, `2T`: in bytes, a unit is 1024 of the one before.
-fn bytes(text: &str) -> Option<u64> {
+pub(super) fn bytes(text: &str) -> Option<u64> {
     let digits = text.trim_end_matches(|c: char| !c.is_ascii_digit());
     let unit = &text[digits.len()..];
     let unit = unit.strip_suffix("iB").unwrap_or(unit);

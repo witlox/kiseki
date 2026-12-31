@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/opener.rs
++++ b/crates/kiseki-server/src/cluster_control/opener.rs
+@@ -105,7 +105,7 @@
+     }
+ 
+     fn open(&self, parent: ShardId, new: ShardId, tries: u32) -> Option<Failed> {
+-        let done = if self.failed.iter().any(|f| f.new == parent) {
++        let done = if self.failed.iter().any(|f| f.new == parent && f.new == new) {
+             Err(format!("shard {} is not open yet", parent.0))
+         } else {
+             (self.does)(Job::Open { parent, new })

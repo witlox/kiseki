@@ -26,7 +26,7 @@ use crate::leases::{
     GivenLeases, Judged, LeaseAnswer, LeaseChange, LeaseProof, Leases, TakenBefore,
 };
 use crate::pins::Pins;
-use crate::raft_store::{IncorporateItem, LogCommand, NewChunkMeta};
+use crate::raft_store::{IncorporateItem, InlinePayloadEntry, LogCommand, NewChunkMeta};
 use crate::round::Voters;
 use crate::settled::Settled;
 use crate::splitting::{Begun, Born, Child, CutNote, JoinNote, Splits};
@@ -342,6 +342,11 @@ fn size_of(delta: &Delta) -> u64 {
     u64::from(delta.header.payload_size) + 128
 }
 
+/// The bytes of the small objects that come with a delta.
+fn payload_bytes(of: &[InlinePayloadEntry]) -> u64 {
+    of.iter().map(|entry| entry.payload.len() as u64).sum()
+}
+
 /// Inner state for the shard state machine.
 pub struct ShardSmInner {
     pub(crate) delta_count: u64,
@@ -416,6 +421,8 @@ pub struct ShardSmInner {
     /// The bytes of small objects that this replica has applied since it was opened
     /// (`I-SF7`). Local, not replicated.
     pub(crate) inline_bytes: std::sync::atomic::AtomicU64,
+    /// See [`crate::shard::TakenIn::bytes`]. Local, not replicated.
+    taken_in: u64,
 }
 
 impl Voters {
@@ -605,6 +612,15 @@ impl ShardSmInner {
             pins: Pins::default(),
             leases: Leases::default(),
             inline_bytes: std::sync::atomic::AtomicU64::default(),
+            taken_in: 0,
+        }
+    }
+
+    pub(crate) fn taken_in(&self) -> crate::shard::TakenIn {
+        let floor = self.settled.floor();
+        crate::shard::TakenIn {
+            bytes: self.taken_in,
+            log_ms: floor.map_or(0, |floor| floor.0.physical_ms),
         }
     }
 
@@ -904,6 +920,7 @@ impl ShardSmInner {
         // small_store.get(&chunk_id.0). Accumulated, not written —
         // the per-entry `put_many` happens in `apply_command`
         // (#212: one durable commit per applied Raft entry).
+        self.taken_in += payload_bytes(&item.inline_payloads);
         if !item.inline_payloads.is_empty() && self.inline_store.is_some() {
             inline_batch.extend(
                 item.inline_payloads
@@ -1179,6 +1196,7 @@ impl ShardSmInner {
         self.byte_size += size_of(&delta);
         self.deltas.push(delta);
         self.last_about.entry(self.tip);
+        self.taken_in += self.deltas.last().map_or(0, size_of);
         self.tip
     }
 
@@ -1530,6 +1548,7 @@ impl ShardSmInner {
                 // `small_store.get(&chunk_id.0)`. Accumulated here,
                 // committed in ONE `put_many` per entry below (#212).
                 let mut inline_batch = Vec::new();
+                self.taken_in += payload_bytes(inline_payloads);
                 if !inline_payloads.is_empty() && self.inline_store.is_some() {
                     inline_batch.extend(inline_payloads.iter().map(|entry| {
                         (InlineKey::Object(entry.chunk_id), entry.payload.as_slice())
@@ -3079,6 +3098,51 @@ mod tests {
         let installed = machine.install_snapshot(&snapshot.meta, snapshot.snapshot);
         installed.await.unwrap();
         assert_eq!(to.lock().byte_size(), left);
+    }
+
+    /// What a replica has taken in only grows, and a snapshot is no write. The time is the
+    /// log's.
+    #[tokio::test]
+    async fn what_a_replica_takes_in_is_what_is_written() {
+        // The bytes of a small object go beside its delta, also where nothing keeps them.
+        let mut small = fresh_inner();
+        let mut write = mk_incorporate(org(1), hlc(1, 0, 1));
+        let LogCommand::IncorporateIntent {
+            inline_payloads, ..
+        } = &mut write
+        else {
+            panic!("not that command");
+        };
+        *inline_payloads = vec![([1; 32], vec![7; 1000]).into()];
+        let _ = small.apply_command(&write, 1);
+        assert_eq!(small.taken_in().bytes, small.byte_size() + 1000);
+
+        let one = fresh_inner();
+        assert_eq!(one.taken_in(), crate::shard::TakenIn::default());
+        let mut from = one;
+        for ms in 1..=6 {
+            let _ = from.apply_command(&mk_incorporate(org(1), hlc(ms, 0, 1)), ms);
+        }
+        let bytes = from.byte_size();
+        assert_eq!(from.taken_in(), crate::shard::TakenIn { bytes, log_ms: 0 });
+        settle(&mut from, hlc(5, 0, 1));
+        from.forget_first(3);
+        assert_eq!(from.taken_in(), crate::shard::TakenIn { bytes, log_ms: 5 });
+
+        let mut from = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(from)));
+        let snapshot = from.build_snapshot().await.unwrap();
+        let to = Arc::new(parking_lot::Mutex::new(fresh_inner()));
+        let mut machine = ShardStateMachine::new(Arc::clone(&to));
+        let installed = machine.install_snapshot(&snapshot.meta, snapshot.snapshot);
+        installed.await.unwrap();
+        let there = to.lock().taken_in();
+        assert_eq!(
+            there,
+            crate::shard::TakenIn {
+                bytes: 0,
+                log_ms: 5
+            }
+        );
     }
 
     /// A node that is installed from a snapshot decides as the others do.

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/opener.rs
++++ b/crates/kiseki-server/src/cluster_control/opener.rs
+@@ -90,7 +90,6 @@
+         match job {
+             Job::Open { parent, new } => self.failed.extend(self.open(parent, new, 0)),
+             Job::Close(gone) => {
+-                self.failed.retain(|f| f.new != gone);
+                 self.shared.over(gone);
+                 self.other(job);
+             }

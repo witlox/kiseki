@@ -12,12 +12,14 @@
 //! there already, so instead of a birth its leader joins the part to it, and
 //! what the map change moves is the shard that gave.
 
+mod opened;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kiseki_audit::audit_text;
-use kiseki_common::ids::ShardId;
+use kiseki_common::ids::{NodeId, ShardId};
 use kiseki_log::splitting::Splits;
 use kiseki_log::{LogError, LogOps, RaftShardStore};
 
@@ -27,6 +29,7 @@ use crate::cluster_control::splits::PreparedSplit;
 use crate::cluster_control::state_machine::ShardOwner;
 use crate::cluster_control::{ControlCommand, OpenRaftControlStore};
 use crate::leaders::Leaders;
+use opened::Opened;
 
 /// Writes to the upper half wait from the begin to the map change.
 const TICK: Duration = Duration::from_millis(100);
@@ -37,6 +40,29 @@ const RETRY: Duration = Duration::from_secs(1);
 /// How long the new shard may take to get a leader before the split is given
 /// up. Nothing waits for it: the split has not begun.
 const BEGIN_WITHIN: Duration = Duration::from_secs(30);
+
+/// How long the leader of a shard that is cut may lack the new shard before it lets another
+/// voter lead: only one that has it can take the split to the map, and until then the keys
+/// that went take no writes.
+const LACKS_IT: Duration = Duration::from_secs(5);
+
+/// The split or merge that this leader is at.
+struct At {
+    number: u64,
+    since: Instant,
+    opened: Opened,
+}
+
+impl At {
+    fn new(number: u64) -> Self {
+        let (since, opened) = (Instant::now(), Opened::default());
+        Self {
+            number,
+            since,
+            opened,
+        }
+    }
+}
 
 /// What the leader of the shard that is split does next.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,13 +200,12 @@ impl SplitDriver {
 
     /// Take step after step for `shard`, whenever this node leads it.
     async fn drive(self: Arc<Self>, shard: ShardId) {
-        // The split that this leader is at, and since when.
-        let mut at = (0, Instant::now());
+        let mut at = At::new(0);
         let mut told = false;
         while self.store.has_shard(shard) {
             tokio::time::sleep(TICK).await;
             if !self.store.is_shard_leader(shard) {
-                at = (0, Instant::now());
+                at = At::new(0);
                 told = false;
                 continue;
             }
@@ -315,8 +340,29 @@ impl SplitDriver {
         tracing::info!(shard_id = %new.0, to, ?gave, "split: the new shard's leader");
     }
 
+    /// The other nodes that have not opened `new`, and are not away.
+    async fn lack(&self, new: ShardId, at: &mut At) -> Vec<u64> {
+        let evicted = self.control.state().evicted_nodes().await;
+        let others = self.registry.other_nodes();
+        let others: Vec<u64> = others.filter(|n| !evicted.contains(&NodeId(*n))).collect();
+        let waited = at.since.elapsed();
+        at.opened.ask(&self.registry, new, &others, waited).await;
+        at.opened.missing(&others, waited)
+    }
+
+    /// Let another voter lead `shard`: it is cut, and this node has not opened `new`. If
+    /// nobody can, it is asked again.
+    async fn give_away(&self, shard: ShardId, new: ShardId) {
+        let mut not = self.store.draining_nodes();
+        not.insert(self.node_id);
+        let mut leaders = Leaders::new(Some(&self.control));
+        let gave = leaders.hand_over(&self.store, shard, &not).await;
+        tracing::warn!(shard_id = %shard.0, new = %new.0, ?gave, "split: the new shard is not open here, so another node is to lead the shard that is split");
+        tokio::time::sleep(RETRY).await;
+    }
+
     /// Take the next step for `shard`, which this node leads.
-    async fn step(&self, shard: ShardId, at: &mut (u64, Instant)) -> Result<(), String> {
+    async fn step(&self, shard: ShardId, at: &mut At) -> Result<(), String> {
         let state = self.control.state();
         let split = state.prepared_split(shard).await.map(Reserved::Split);
         let merge = state.prepared_merge(shard).await.map(Reserved::Merge);
@@ -325,12 +371,26 @@ impl SplitDriver {
         let Some((number, taker, whole)) = current(reserved.as_ref(), &log) else {
             return Ok(());
         };
-        if at.0 != number {
-            *at = (number, Instant::now());
+        if at.number != number {
+            *at = At::new(number);
         }
         let reserved = reserved.filter(|r| r.number() == number);
-        let here = self.taker(shard, taker, whole).await;
-        let step = next(number, reserved.is_some(), &log, here, at.1.elapsed());
+        let mut here = self.taker(shard, taker, whole).await;
+        let is_cut = log.child(number).is_some();
+        let mut missing = Vec::new();
+        // Once it has begun, nothing waits for the other nodes: keys of the shard stand still.
+        let has_begun = is_cut || log.begun().is_some_and(|b| b.number == number);
+        if here.ready && !whole && !has_begun {
+            missing = self.lack(taker, at).await;
+            here.ready = missing.is_empty();
+        }
+        if is_cut && !whole && !self.store.has_shard(taker) && at.since.elapsed() > LACKS_IT {
+            self.give_away(shard, taker).await;
+        }
+        let step = next(number, reserved.is_some(), &log, here, at.since.elapsed());
+        if step == Step::GiveUp && !missing.is_empty() {
+            tracing::warn!(shard_id = %shard.0, new = %taker.0, nodes = ?missing, "split: given up, because these nodes have not opened the new shard");
+        }
         let done = match (step, reserved) {
             (Step::End(number), _) => {
                 if !whole {
@@ -408,7 +468,6 @@ mod tests {
     use super::*;
     use crate::cluster_control::store::ShardStoreApplyHook;
     use crate::cluster_control::ControlResponse;
-    use kiseki_common::ids::NodeId;
     use kiseki_control::shard_topology::NamespaceShardMapStore;
     use openraft::type_config::async_runtime::WatchReceiver;
     use std::collections::BTreeMap;
@@ -522,8 +581,14 @@ mod tests {
         map: Arc<NamespaceShardMapStore>,
     }
 
-    /// A server's shards, control plane and split driver.
-    async fn node(id: u64, peers: &BTreeMap<u64, String>, dir: &std::path::Path) -> Node {
+    /// A server's shards, control plane and split driver. `asked`: the other nodes that the
+    /// driver asks whether they have a shard.
+    async fn node(
+        id: u64,
+        peers: &BTreeMap<u64, String>,
+        dir: &std::path::Path,
+        asked: &[(u64, String)],
+    ) -> Node {
         let shards = RaftShardStore::new(id, peers.clone(), Some(dir.join("shards")));
         let store = Arc::new(shards);
         let listener = store.ensure_listener_started(&peers[&id]);
@@ -542,10 +607,11 @@ mod tests {
             None,
         );
         let control = Arc::new(control.await.expect("control plane"));
+        let registry = ControlRaftRegistry::new(Arc::clone(&control), id);
         let driver = SplitDriver {
             store: Arc::clone(&store),
             control: Arc::clone(&control),
-            registry: Arc::new(ControlRaftRegistry::new(Arc::clone(&control), id)),
+            registry: Arc::new(registry.with_forwarding(asked.to_vec(), None)),
             audit: Arc::new(kiseki_audit::store::AuditLog::new()),
             node_id: id,
         };
@@ -588,13 +654,20 @@ mod tests {
     /// Three nodes and the namespace "ns", with a shard for each id: the range
     /// is divided at 0x10, 0x20 and so on.
     async fn cluster(shards: &[ShardId]) -> (Vec<Node>, [tempfile::TempDir; 3]) {
+        cluster_that_asks(shards, &[]).await
+    }
+
+    async fn cluster_that_asks(
+        shards: &[ShardId],
+        asked: &[(u64, String)],
+    ) -> (Vec<Node>, [tempfile::TempDir; 3]) {
         let ports = [(); 3].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
         let addrs = ports.map(|l| l.local_addr().unwrap().to_string());
         let peers: BTreeMap<u64, String> = (1..).zip(addrs).collect();
         let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
         let mut nodes = Vec::new();
         for (id, dir) in (1..).zip(&dirs) {
-            nodes.push(node(id, &peers, dir.path()).await);
+            nodes.push(node(id, &peers, dir.path(), asked).await);
         }
         eventually("a control plane", || async {
             nodes[0].control.raft().current_leader().await.is_some()
@@ -716,6 +789,74 @@ mod tests {
         .await;
         // A process that ends stops its shards; their runtimes must not end in
         // async code.
+        for n in nodes {
+            std::mem::forget(Arc::clone(&n.store));
+        }
+    }
+
+    /// ADR-033 §3b: a split does not begin while a node has not said that it has the new shard,
+    /// unless that one is away. And a leader without it lets another one lead once it is cut.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "slow: 3-node Raft for the control plane and the shards"]
+    async fn a_split_waits_for_every_node_and_a_leader_without_the_new_shard_goes() {
+        let shard = |n| ShardId(uuid::Uuid::from_u128(n));
+        let (source, new, next) = (prepared(0).source, shard(11), shard(12));
+        // Nobody is there.
+        let away = [(9, "127.0.0.1:1".to_owned())];
+        let (nodes, _dirs) = cluster_that_asks(&[source], &away).await;
+        let nodes = &nodes;
+        let first = together(nodes, source).await;
+        let leader = first.control.raft().metrics().borrow_watched().id;
+        let prepare = |new, end: [u8; 32]| PreparedSplit {
+            new,
+            midpoint: kiseki_log::auto_split::compute_midpoint(&[0; 32], &end).unwrap(),
+            leader: NodeId(leader),
+            members: (1..=3).map(NodeId).collect(),
+            ..prepared(0)
+        };
+        let split = prepare(new, [0xff; 32]);
+        let answer = first.control.submit(split.prepare()).await.unwrap();
+        assert!(matches!(answer, ControlResponse::SplitPrepared { .. }));
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            for n in nodes {
+                let log = n.store.splits(source).await.unwrap();
+                assert!(log.begun().is_none() && log.children().is_empty());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        eventually("the split on every node", || async {
+            together(nodes, source).await;
+            nodes.iter().all(|n| n.map.shard_count("ns") == Some(2))
+        })
+        .await;
+
+        // The next one: while it waits as well, the leader loses the new shard, and the split
+        // begins all the same.
+        let first = together(nodes, source).await;
+        let leader = first.control.raft().metrics().borrow_watched().id;
+        let split = prepare(next, split.midpoint);
+        let answer = first.control.submit(split.prepare()).await.unwrap();
+        let ControlResponse::SplitPrepared { number } = answer else {
+            panic!("{answer:?}");
+        };
+        eventually("the new shard on every node", || async {
+            nodes.iter().all(|n| n.store.shard_leader(next).is_some())
+        })
+        .await;
+        first.store.retire_shard(next);
+        let begun = first
+            .store
+            .begin_split(source, number, next, split.midpoint);
+        begun.await.unwrap();
+        eventually(
+            "a node that has the new shard leads the old one",
+            || async {
+                let leads = nodes[0].store.shard_leader(source);
+                leads.is_some_and(|now| now != leader)
+            },
+        )
+        .await;
         for n in nodes {
             std::mem::forget(Arc::clone(&n.store));
         }

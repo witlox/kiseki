@@ -19,6 +19,7 @@ pub(crate) mod admin;
 pub(crate) mod admin_grpc;
 pub(crate) mod audit_forward;
 pub(crate) mod backup;
+mod by_itself;
 pub(crate) mod cli;
 mod clock_watch;
 pub(crate) mod cluster_control;

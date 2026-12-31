@@ -204,7 +204,8 @@ impl There {
     pub async fn cut_at(&self, name: &str) -> (ShardId, [u8; 32]) {
         let ((of, _, _), key) = (self.mapped(name).await, self.key_of(name).await);
         self.log
-            .create_child_shard(NEW, TENANT, of, Some(&self.addr));
+            .create_child_shard(NEW, TENANT, of, Some(&self.addr))
+            .unwrap();
         self.log.initialize_shard(NEW).unwrap();
         self.leads(NEW).await;
         self.log.begin_split(of, 1, NEW, key).await.unwrap();

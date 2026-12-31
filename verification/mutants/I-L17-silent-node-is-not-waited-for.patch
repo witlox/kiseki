@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/split_driver/opened.rs
++++ b/crates/kiseki-server/src/split_driver/opened.rs
+@@ -37,7 +37,7 @@
+     pub(super) fn missing(&self, others: &[u64], waited: Duration) -> Vec<u64> {
+         let missing = others.iter().filter(|node| match self.said.get(node) {
+             Some(opened) => !opened,
+-            None => waited < AWAY_AFTER,
++            None => false,
+         });
+         missing.copied().collect()
+     }

@@ -51,6 +51,12 @@ fn open() -> (tempfile::TempDir, FjallStorage) {
 /// The numbers of a namespace, and what its rows say.
 fn both(store: &FjallStorage, ns: NamespaceId) -> [(u64, u64); 2] {
     let rows = store.list_in_namespace(ns).unwrap();
+    let small = rows
+        .iter()
+        .filter(|row| row.node.is_file() && row.size <= 65536);
+    let told = store.counts(ns).unwrap();
+    assert_eq!(told.rows(), rows.len() as u64);
+    assert_eq!(told.small(), small.map(|row| row.size).sum::<u64>());
     let sum = |over: bool| {
         let rows = rows.iter().filter(|row| row.node.is_file());
         let rows = rows.filter(|row| row.node.replaced_by.is_some() == over);
@@ -87,7 +93,8 @@ enum Step {
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
-    let some_row = || (0..12u128, 0..2usize, 0..1000u64, any::<bool>());
+    let size = || prop_oneof![0..1000u64, 65_530..65_543u64];
+    let some_row = move || (0..12u128, 0..2usize, size(), any::<bool>());
     let rows = move || prop::collection::vec(some_row(), 0..6);
     let step = prop_oneof![
         5 => (0..2usize, rows(), prop::collection::vec(0..12u128, 0..4))
@@ -161,6 +168,7 @@ fn a_link_and_a_directory_count_nothing() {
     dir.node.kind = NodeKind::Directory;
     store.put(dir).unwrap();
     assert_eq!(both(&store, NS[0])[0], (0, 0));
+    assert_eq!(store.counts(NS[0]).unwrap().rows(), 1);
 }
 
 /// Two shards have rows of one namespace, and each has its own hydrator.
@@ -220,6 +228,58 @@ fn to_count_anew_corrects_the_numbers_beside_batches() {
     assert_eq!(store.count_anew(&|| true).unwrap(), []);
 }
 
+/// The version before this one kept two numbers. It reads the new ones, and what it wrote is
+/// counted anew, also if only some of them are its own.
+#[test]
+fn the_numbers_of_an_older_version_are_counted_at_open() {
+    for marked in [1u8, COUNTS] {
+        let (dir, store) = open();
+        store.put(row(1, NS[0], 10, false)).unwrap();
+        store.put(row(2, NS[1], 70_000, false)).unwrap();
+        let new = store.meta.get(meta_keys::counted(NS[0])).unwrap().unwrap();
+        assert_eq!(postcard::from_bytes::<(i128, i128)>(&new).unwrap(), (10, 0));
+        let old = postcard::to_stdvec(&(99i128, 0i128)).unwrap();
+        store.meta.insert(meta_keys::counted(NS[0]), old).unwrap();
+        store
+            .meta
+            .insert(meta_keys::COUNTS_SINCE, [marked])
+            .unwrap();
+        store.flush().unwrap();
+        drop(store);
+        let store = FjallStorage::open(dir.path()).unwrap();
+        right(&store);
+        assert_eq!(store.counts(NS[0]).unwrap().rows(), 1);
+        assert_eq!(store.counts(NS[1]).unwrap().small(), 0);
+        let marked = store.meta.get(meta_keys::COUNTS_SINCE).unwrap().unwrap();
+        assert_eq!(marked.as_ref(), [COUNTS]);
+    }
+}
+
+/// What was written before a store noted how a namespace is used, says it at the first open:
+/// a directory by the older mark, a file of NFS or a mount by its row.
+#[test]
+fn an_older_store_knows_the_file_systems_that_it_has() {
+    let (dir, store) = open();
+    let mut file = row(1, NS[0], 10, false);
+    file.node.verifier = Some(Default::default());
+    store.put(file).unwrap();
+    store.put(row(2, NS[1], 10, false)).unwrap();
+    let other = NamespaceId(Uuid::from_u128(99));
+    store
+        .meta
+        .insert(meta_keys::directories(other), Vec::new())
+        .unwrap();
+    store.meta.remove(meta_keys::as_files(NS[0])).unwrap();
+    store.meta.remove(meta_keys::COUNTS_SINCE).unwrap();
+    let known =
+        |store: &FjallStorage| [NS[0], NS[1], other].map(|ns| store.used_as_files(ns).unwrap());
+    assert_eq!(known(&store), [false, false, true]);
+    store.flush().unwrap();
+    drop(store);
+    let store = FjallStorage::open(dir.path()).unwrap();
+    assert_eq!(known(&store), [true, false, true]);
+}
+
 /// A store from before the numbers gets them when it is opened.
 #[test]
 fn a_store_without_numbers_is_counted_at_open() {
@@ -237,5 +297,5 @@ fn a_store_without_numbers_is_counted_at_open() {
     store.flush().unwrap();
     drop(store);
     let store = FjallStorage::open(dir.path()).unwrap();
-    assert_eq!(both(&store, NS[0])[0], (0, 0));
+    assert_eq!(store.counts(NS[0]).unwrap(), Counts::default());
 }

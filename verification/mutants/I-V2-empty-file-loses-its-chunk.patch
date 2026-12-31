@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -496,7 +496,7 @@
+@@ -499,7 +499,7 @@
          if object != from {
              return Ok(Err(Outcome::Outdated));
          }
@@ -8,4 +9,4 @@
 +        if row.size == 0 {
              self.emptied = Some(object);
          }
-         Ok(Ok((Some(name), row.node)))
+         self.as_files.insert(ns);

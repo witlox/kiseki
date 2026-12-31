@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -584,7 +584,7 @@
+             // Nor would it take the next one.
+             return false;
+         }
+-        if !self.moment(memory, said).await.free.contains(next) {
++        if self.moment(memory, said).await.free.contains(next) && self.off {
+             let ends = ": not asked for, as things have changed since";
+             self.record_the_end(audit_text![what, ends]).await;
+             return true;

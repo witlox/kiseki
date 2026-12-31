@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/by_itself/mod.rs b/crates/kiseki-server/src/by_itself/mod.rs
+index 87647035..3fe54efa 100644
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -407,7 +407,7 @@ impl SplitsByItself {
+                 continue;
+             };
+             let namespace = NamespaceId(id);
+-            if namespace == NamespaceId::AUDIT_SEGMENTS {
++            if namespace == NamespaceId(uuid::Uuid::nil()) {
+                 // Nobody has looked at what the retirement of segments does with more shards.
+                 continue;
+             }

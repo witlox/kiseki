@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -628,7 +628,7 @@
+                 return false;
+             }
+         };
+-        // There never was such a split, so there is nothing to wait after.
++        waits.asked(new, shard);
+         self.record_the_end(audit_text![what, ends]).await;
+         goes_on
+     }

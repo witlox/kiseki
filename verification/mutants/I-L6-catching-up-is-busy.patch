@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/rate.rs
++++ b/crates/kiseki-server/src/by_itself/rate.rs
+@@ -45,7 +45,7 @@
+             0 => 0,
+             ms => taken.log_ms.saturating_sub(ms),
+         };
+-        let time = now.duration_since(at).max(Duration::from_millis(of_log));
++        let time = now.duration_since(at).max(Duration::from_millis(of_log.min(0)));
+         let mut bytes = taken.bytes.saturating_sub(before.bytes);
+         let at_ceiling = in_time(ceiling, time);
+         if is_low && !self.was_low {

@@ -85,6 +85,8 @@ pub mod op {
     pub const SET_ADVISORY_POLICY: &str = "set_advisory_policy";
     /// `SetQuota` (`I-T2`).
     pub const SET_QUOTA: &str = "set_quota";
+    /// `SetSplitsByItself` (`I-L6`).
+    pub const SET_SPLITS_BY_ITSELF: &str = "set_splits_by_itself";
     /// `SetCompression` (`I-K14`).
     pub const SET_COMPRESSION: &str = "set_compression";
     /// `RecordKeyCount` (ADR-003 Rev 3).
@@ -268,6 +270,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetAdvisoryPolicy { .. } => op::SET_ADVISORY_POLICY,
             super::ControlCommand::SetCompression { .. } => op::SET_COMPRESSION,
             super::ControlCommand::SetQuota { .. } => op::SET_QUOTA,
+            super::ControlCommand::SetSplitsByItself { .. } => op::SET_SPLITS_BY_ITSELF,
             super::ControlCommand::RecordKeyCount { .. } => op::RECORD_KEY_COUNT,
             super::ControlCommand::SetOperationRecords { .. } => op::SET_OPERATION_RECORDS,
             super::ControlCommand::ProposeForcedRemoval { .. } => op::PROPOSE_FORCED_REMOVAL,

@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -499,7 +499,7 @@
-         if row.size == 0 && row.chunks.is_empty() {
+@@ -503,7 +503,7 @@
              self.emptied = Some(object);
          }
+         self.as_files.insert(ns);
 -        Ok(Ok((Some(name), row.node)))
-+        Ok(Ok((Some(name), Node::default()))) // MUTANT
++        Ok(Ok((Some(name), Node::default())))
      }
  
      /// Stage a name bind for the hydration batch.

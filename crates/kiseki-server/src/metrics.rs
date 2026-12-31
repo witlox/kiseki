@@ -187,6 +187,8 @@ pub struct KisekiMetrics {
     /// Of the shards that this node leads, how many have their inline threshold for which
     /// reason (`I-SF2`, `I-SF7`).
     pub shard_inline_threshold_reason: IntGaugeVec,
+    /// Splits that begin by themselves (`I-L6`).
+    pub(crate) splits_by_itself: crate::by_itself::Gauges,
     /// Media type of this node's metadata-role device. Info-gauge:
     /// emits `1` for the detected `kind` label only (one of `nvme` /
     /// `ssd` / `hdd` / `unknown`), zero for the others. Pairs with
@@ -853,6 +855,7 @@ impl KisekiMetrics {
         registry
             .register(Box::new(shard_inline_threshold_reason.clone()))
             .expect("register");
+        let splits_by_itself = crate::by_itself::Gauges::register(&registry).expect("register");
 
         // Info-gauge: emits 1 for the detected media class, 0 for the
         // others. Lets the admin UI render the media-class tag next to
@@ -1103,6 +1106,7 @@ impl KisekiMetrics {
             storage_small_bytes,
             node_metadata_capacity_bytes,
             shard_inline_threshold_reason,
+            splits_by_itself,
             node_metadata_media_type,
             node_shared_disk,
             compactor_backlog_seconds,

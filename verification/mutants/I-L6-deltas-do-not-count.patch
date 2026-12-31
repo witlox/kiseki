@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index a66555bc..3d80391e 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1196,7 +1196,6 @@ impl ShardSmInner {
+         self.byte_size += size_of(&delta);
+         self.deltas.push(delta);
+         self.last_about.entry(self.tip);
+-        self.taken_in += self.deltas.last().map_or(0, size_of);
+         self.tip
+     }
+ 

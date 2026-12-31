@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -338,7 +338,6 @@
+     async fn moment(&self, memory: &mut Memory, said: &Said) -> Moment {
+         let map = self.control.state().topology().await;
+         // A split that has ended since the last look is one to wait after.
+-        memory.waits.look(seen(&map), Instant::now());
+         let mut moment = Moment::default();
+         if !map.by_itself.is_on() {
+             return moment;

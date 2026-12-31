@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/by_itself/mod.rs b/crates/kiseki-server/src/by_itself/mod.rs
+index 87647035..e7900fea 100644
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -563,8 +563,7 @@ impl SplitsByItself {
+             Answer::IsOlder => true,
+             Answer::Silent => {
+                 let since = memory.silent.get(node);
+-                voters.all.contains(node)
+-                    || since.is_none_or(|(since, _)| since.elapsed() < self.pace.silent)
++                since.is_none_or(|(since, _)| since.elapsed() < self.pace.silent)
+             }
+         });
+         is_against.then_some(Held::Node)

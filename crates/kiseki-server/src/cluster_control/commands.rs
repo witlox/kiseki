@@ -374,6 +374,11 @@ pub enum ControlCommand {
         /// What is changed.
         change: kiseki_control::quotas::Change,
     },
+    /// `I-L6`: whether shards are split by themselves, and from when on.
+    SetSplitsByItself {
+        /// What is changed.
+        change: super::by_itself::Change,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -623,6 +628,7 @@ impl std::fmt::Display for ControlCommand {
                 on,
             } => write!(f, "SetCompression(org={org}, on={on})"),
             Self::SetQuota { whose, change } => write!(f, "SetQuota({whose:?}, {change:?})"),
+            Self::SetSplitsByItself { change } => write!(f, "SetSplitsByItself({change:?})"),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

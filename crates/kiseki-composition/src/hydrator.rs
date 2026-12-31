@@ -101,6 +101,8 @@ struct Staging {
     removed: Vec<(Judged, Removed)>,
     /// See `HydrationBatch::gone`.
     gone: JudgedBy,
+    /// See `HydrationBatch::as_files`.
+    as_files: HashSet<NamespaceId>,
     /// The version that the Create in hand goes on from, if it is empty: its row goes once
     /// the new one has the name.
     emptied: Option<CompositionId>,
@@ -253,6 +255,7 @@ impl Staging {
             names: NamesNow::default(),
             namespace_inserts: Vec::new(),
             migrated_chunk_evictions: Vec::new(),
+            as_files: HashSet::new(),
             outcomes: Vec::new(),
             removed: Vec::new(),
             gone: JudgedBy::default(),
@@ -499,6 +502,7 @@ impl Staging {
         if row.size == 0 && row.chunks.is_empty() {
             self.emptied = Some(object);
         }
+        self.as_files.insert(ns);
         Ok(Ok((Some(name), row.node)))
     }
 
@@ -1498,6 +1502,7 @@ impl CompositionHydrator {
             halted: None,
             migrated_chunk_evictions: std::mem::take(&mut staging.migrated_chunk_evictions),
             gone: staging.gone,
+            as_files: staging.as_files.into_iter().collect(),
         };
 
         // §D10: time the atomic backend commit, labeled by shard. The
@@ -1828,6 +1833,7 @@ impl CompositionHydrator {
             halted: Some(true),
             migrated_chunk_evictions: Vec::new(),
             gone: JudgedBy::default(),
+            as_files: Vec::new(),
         };
         // #374 item 2: halted only once the flag is durable. If the write
         // fails the hydrator stays un-halted in memory; the gap is still
@@ -2239,6 +2245,7 @@ fn try_change(
     }
     // The store drops the name the object had, and its file goes along.
     staging.bind_name(store, ns, to, object, object, None)?;
+    staging.as_files.insert(ns);
     if rights.is_some() || !judged_by.positions().is_empty() {
         moved.node.rights = moved.node.rights.or(rights);
         moved.node.judged_by.and(&judged_by);
@@ -3645,6 +3652,12 @@ mod tests {
         ) -> Result<bool, crate::persistent::PersistentStoreError> {
             self.inner.may_have_directories(ns)
         }
+        fn used_as_files(
+            &self,
+            ns: NamespaceId,
+        ) -> Result<bool, crate::persistent::PersistentStoreError> {
+            self.inner.used_as_files(ns)
+        }
         fn export_shard_base(
             &self,
             shard_id: kiseki_common::ids::ShardId,
@@ -4414,6 +4427,7 @@ mod tests {
                         halted: None,
                         migrated_chunk_evictions: Vec::new(),
                         gone: crate::rights::JudgedBy::default(),
+                        as_files: Vec::new(),
                     })
                 })
                 .unwrap();
@@ -5731,6 +5745,7 @@ mod tests {
         );
     }
 
+    mod as_files;
     mod replaced;
     mod rights;
     mod split;

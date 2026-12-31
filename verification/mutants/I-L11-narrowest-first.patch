@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/decide.rs
++++ b/crates/kiseki-server/src/by_itself/decide.rs
+@@ -174,7 +174,7 @@
+     let is_found = |shard: ShardId| found.iter().any(|f| f.shard == shard);
+     let mut widest: Vec<&Of> = of.shards.iter().filter(|s| !s.is_busy).collect();
+     widest.retain(|s| !is_found(s.shard));
+-    widest.sort_by_key(|s| (std::cmp::Reverse(s.keys), s.shard.0));
++    widest.sort_by_key(|s| (s.keys, s.shard.0));
+     for (more, shard) in (0..wanted.unwrap_or(0) as usize).zip(widest) {
+         let too_many = if of.of_tenant + more >= OF_TENANT {
+             Some(Held::OfTenant)

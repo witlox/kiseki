@@ -1,9 +1,9 @@
 --- a/crates/kiseki-composition/src/persistent/fjall.rs
 +++ b/crates/kiseki-composition/src/persistent/fjall.rs
-@@ -480,7 +480,7 @@
- 
-     /// What a row that is written says beside itself, inside the caller's batch.
-     fn note(&self, wb: &mut fjall::OwnedWriteBatch, comp: &Composition) {
+@@ -516,7 +516,7 @@
+                 Vec::new(),
+             );
+         }
 -        if comp.node.is_directory() {
 +        if comp.node.is_directory() && false {
              wb.insert(
