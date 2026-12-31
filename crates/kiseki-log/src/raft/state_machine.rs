@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::last_about::LastAbout;
 use super::types::{LogResponse, LogTypeConfig};
+use crate::counts::Counts;
 use crate::delta::{Delta, DeltaHeader, DeltaPayload, OperationType};
 use crate::intent::PerspectiveSeq;
 use crate::leases::{
@@ -203,7 +204,7 @@ struct SnapshotChunks {
 }
 
 /// The shard's splits, a fourth section after [`SnapshotChunks`]. The fifth is its [`Pins`],
-/// the sixth its [`Leases`].
+/// the sixth its [`Leases`], the seventh its [`Counts`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SnapshotSplits {
     splits: Splits,
@@ -219,36 +220,42 @@ type Sections = (
     Option<SnapshotSplits>,
     Option<Pins>,
     Option<Leases>,
+    Option<Counts>,
 );
 
 fn decode_snapshot(data: &[u8]) -> io::Result<Sections> {
     let bad = |e| io::Error::new(io::ErrorKind::InvalidData, e);
     let (snap, rest): (ShardSnapshot, &[u8]) = postcard::take_from_bytes(data).map_err(bad)?;
     if rest.is_empty() {
-        return Ok((snap, None, None, None, None, None));
+        return Ok((snap, None, None, None, None, None, None));
     }
     let (topology, rest): (SnapshotTopology, &[u8]) =
         postcard::take_from_bytes(rest).map_err(bad)?;
     if rest.is_empty() {
-        return Ok((snap, Some(topology), None, None, None, None));
+        return Ok((snap, Some(topology), None, None, None, None, None));
     }
     let (chunks, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
     if rest.is_empty() {
-        return Ok((snap, Some(topology), Some(chunks), None, None, None));
+        return Ok((snap, Some(topology), Some(chunks), None, None, None, None));
     }
     let (splits, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
     let all = (snap, Some(topology), Some(chunks), Some(splits));
     let (snap, topology, chunks, splits) = all;
     if rest.is_empty() {
-        return Ok((snap, topology, chunks, splits, None, None));
+        return Ok((snap, topology, chunks, splits, None, None, None));
     }
     let (pins, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
-    let leases = if rest.is_empty() {
+    if rest.is_empty() {
+        return Ok((snap, topology, chunks, splits, Some(pins), None, None));
+    }
+    let (leases, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
+    let counts = if rest.is_empty() {
         None
     } else {
         Some(postcard::from_bytes(rest).map_err(bad)?)
     };
-    Ok((snap, topology, chunks, splits, Some(pins), leases))
+    let (pins, leases) = (Some(pins), Some(leases));
+    Ok((snap, topology, chunks, splits, pins, leases, counts))
 }
 
 /// #372's durable snapshot file, shared with the audit group (D29a-i).
@@ -418,6 +425,8 @@ pub struct ShardSmInner {
     pub(crate) pins: Pins,
     /// The leases on its files (`I-NG10`).
     pub(crate) leases: Leases,
+    /// Who counts the references, if the shard is part of a merge (ADR-034 §2b).
+    pub(crate) counts: Counts,
     /// The bytes of small objects that this replica has applied since it was opened
     /// (`I-SF7`). Local, not replicated.
     pub(crate) inline_bytes: std::sync::atomic::AtomicU64,
@@ -611,6 +620,7 @@ impl ShardSmInner {
             newly_tombstoned: Vec::new(),
             pins: Pins::default(),
             leases: Leases::default(),
+            counts: Counts::default(),
             inline_bytes: std::sync::atomic::AtomicU64::default(),
             taken_in: 0,
         }
@@ -711,6 +721,10 @@ impl ShardSmInner {
     }
 
     fn begin(&mut self, split: Begun) -> LogResponse {
+        // Its counts are not complete, and nobody else could take what is missing.
+        if self.counts.taking().is_some() {
+            return LogResponse::SplitForbids;
+        }
         let free = crate::shard_kernel::split_admits(self.effective_state().as_u8());
         if !(free && self.splits.may_begin(split.number)) {
             return LogResponse::SplitForbids;
@@ -781,6 +795,9 @@ impl ShardSmInner {
         if !self.splits.end(number) {
             return LogResponse::SplitForbids;
         }
+        if self.counts.are_being_taken() {
+            self.give_counts_to(number);
+        }
         self.leases.end_split();
         self.state = crate::shard::ShardState::Healthy;
         LogResponse::Ok
@@ -817,6 +834,9 @@ impl ShardSmInner {
         let Some(from) = part.born.last() else {
             return LogResponse::SplitForbids;
         };
+        if self.counts.taking().is_some_and(|t| t.from != from.of) {
+            return LogResponse::SplitForbids;
+        }
         let same = |b: &Born| (b.of, b.cut) == (from.of, from.cut);
         if self.born.iter().any(same) {
             return LogResponse::Ok;
@@ -838,6 +858,94 @@ impl ShardSmInner {
         let line = part.born.iter().map(|b| Born { at, ..*b });
         self.born.extend(line);
         LogResponse::Appended(at.0)
+    }
+
+    /// Apply `JoinWithCounts`.
+    fn join_with_counts(
+        &mut self,
+        part: &Child,
+        leases: &GivenLeases,
+        log_index: u64,
+    ) -> LogResponse {
+        let joined = self.join(part, leases, log_index);
+        if let (LogResponse::Appended(_), Some(from)) = (&joined, part.born.last()) {
+            self.counts.begin_to_take(from.of);
+        }
+        joined
+    }
+
+    /// Apply `SealCounts`: merge `number` is cut, and the shard gives up no reference while the
+    /// other one reads its rows.
+    fn seal_counts(&mut self, number: u64) -> LogResponse {
+        let begun = self.splits.begun();
+        let is_merge = begun.is_some_and(|b| b.whole && b.number == number);
+        if !is_merge || self.splits.child(number).is_none() {
+            return LogResponse::SplitForbids;
+        }
+        self.counts.seal();
+        LogResponse::Ok
+    }
+
+    /// The living rows, in the order of their keys, that come after `after`. `None`: the shard is
+    /// not sealed here, so they can still change.
+    pub(crate) fn rows_to_give(
+        &self,
+        after: Option<crate::counts::RowKey>,
+    ) -> Option<Vec<(crate::counts::RowKey, ClusterChunkStateEntry)>> {
+        if !self.counts.are_being_taken() {
+            return None;
+        }
+        let rows = self.cluster_chunk_state.iter();
+        let living = rows.filter(|(_, row)| !row.tombstoned);
+        let living = living.map(|(key, row)| (crate::counts::key_of(key), row));
+        let to_come = living.filter(|(key, _)| after.is_none_or(|after| *key > after));
+        let mut rows: Vec<_> = to_come.map(|(key, row)| (key, row.clone())).collect();
+        rows.sort_unstable_by_key(|(key, _)| *key);
+        Some(rows)
+    }
+
+    /// Apply `TakeCounts`. No effect unless it is the next part.
+    fn take_counts(&mut self, part: &crate::counts::CountsPart) -> LogResponse {
+        if !self.counts.is_next(part) {
+            return LogResponse::SplitForbids;
+        }
+        for (key, row) in &part.rows {
+            self.take_row(crate::counts::chunk_of(*key), row);
+        }
+        self.counts.took(part);
+        LogResponse::Ok
+    }
+
+    /// The shard counts what `row` counts, too. If it counts the chunk already, its own place is
+    /// right as well: where its writer had a quorum, nothing was freed while it lived (`I-L5`).
+    fn take_row(&mut self, key: (OrgId, ChunkId), row: &ClusterChunkStateEntry) {
+        if let Some(own) = self.cluster_chunk_state.get_mut(&key) {
+            if !own.tombstoned {
+                own.refcount = own.refcount.saturating_add(row.refcount);
+                return;
+            }
+        }
+        let was_dead = self.cluster_chunk_state.insert(key, row.clone()).is_some();
+        if was_dead {
+            self.pins.revived(&key);
+        }
+        self.show_place(key);
+    }
+
+    /// Merge `number` is over, and the other shard has every living row: this one drops them.
+    /// The dead ones stay, as a read pin can need one.
+    fn give_counts_to(&mut self, number: u64) {
+        let Some(to) = self.splits.child(number).map(|part| part.shard) else {
+            return;
+        };
+        let rows = self.cluster_chunk_state.iter();
+        let living = rows.filter(|(_, row)| !row.tombstoned);
+        let living: Vec<_> = living.map(|(key, _)| *key).collect();
+        for key in living {
+            self.cluster_chunk_state.remove(&key);
+            self.show_place(key);
+        }
+        self.counts.gone(to);
     }
 
     /// Whether the shard has taken all that `from` had. A part that `from`
@@ -1454,6 +1562,7 @@ impl ShardSmInner {
         data.extend(postcard::to_stdvec(&splits).map_err(io::Error::other)?);
         data.extend(postcard::to_stdvec(&self.pins).map_err(io::Error::other)?);
         data.extend(postcard::to_stdvec(&self.leases).map_err(io::Error::other)?);
+        data.extend(postcard::to_stdvec(&self.counts).map_err(io::Error::other)?);
         if data.len() > snapshot_size_cap() {
             snapshot_over_cap_counter()
                 .with_label_values(&[&self.shard_id.0.to_string()])
@@ -1633,6 +1742,9 @@ impl ShardSmInner {
                 tenant_id_bytes,
                 chunk_id,
             } => {
+                if self.counts.sealed() {
+                    return LogResponse::CountsElsewhere;
+                }
                 let tenant = OrgId(uuid::Uuid::from_bytes(*tenant_id_bytes));
                 let key = (tenant, ChunkId(*chunk_id));
                 if let Some(entry) = self.cluster_chunk_state.get_mut(&key) {
@@ -1677,12 +1789,21 @@ impl ShardSmInner {
             LogCommand::BeginMerge { number, into } => self.begin_merge(*number, *into, log_index),
             LogCommand::Join { part } => self.join(part, &GivenLeases::default(), log_index),
             LogCommand::JoinWithLeases { part, leases } => self.join(part, leases, log_index),
+            LogCommand::JoinWithCounts { part, leases } => {
+                self.join_with_counts(part, leases, log_index)
+            }
+            LogCommand::SealCounts { number } => self.seal_counts(*number),
+            LogCommand::TakeCounts { part } => self.take_counts(part),
             LogCommand::Lease { change, cut } => LogResponse::Lease(self.lease(change, *cut)),
             LogCommand::AgeLeases { after, ms } => {
                 self.leases.add_to_ages(*after, *ms);
                 LogResponse::Ok
             }
             LogCommand::MakePins { asked } => {
+                // Nothing that it counts could be kept by one.
+                if self.counts.gone_to().is_some() {
+                    return LogResponse::CountsElsewhere;
+                }
                 let now = || {
                     let born_of = self.born.iter().map(|b| b.of).collect();
                     let range = (self.range_start, self.range_end);
@@ -1708,6 +1829,9 @@ impl ShardSmInner {
                 from,
                 to,
             } => {
+                if self.counts.are_being_taken() {
+                    return LogResponse::CountsElsewhere;
+                }
                 let tenant = OrgId(uuid::Uuid::from_bytes(*tenant_id_bytes));
                 let key = (tenant, ChunkId(*chunk_id));
                 LogResponse::DecrementOutcome(self.relocate_chunk_fragment(key, *slot, *from, *to))
@@ -1716,6 +1840,9 @@ impl ShardSmInner {
                 tenant_id_bytes,
                 chunk_id,
             } => {
+                if self.counts.sealed() {
+                    return LogResponse::CountsElsewhere;
+                }
                 let tenant = OrgId(uuid::Uuid::from_bytes(*tenant_id_bytes));
                 let key = (tenant, ChunkId(*chunk_id));
                 let mut tombstoned_now = false;
@@ -1948,7 +2075,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         snapshot: <C as openraft::RaftTypeConfig>::SnapshotData,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let (snap, topology, chunks, splits, pins, leases) = decode_snapshot(&data)?;
+        let (snap, topology, chunks, splits, pins, leases, counts) = decode_snapshot(&data)?;
         // #372: openraft purges the log up to an installed snapshot, so it
         // must survive a restart as a built one does.
         if let Some(ref path) = self.snapshot_path {
@@ -1966,6 +2093,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         // First: which rows count for the index of places is a question of the pins.
         inner.pins = pins.unwrap_or_default();
         inner.leases = leases.unwrap_or_default();
+        inner.counts = counts.unwrap_or_default();
         if let Some(c) = chunks {
             let key = |(t, c): ChunkKeyBytes| (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
             inner.cluster_chunk_state = c.rows.into_iter().map(|(k, v)| (key(k), v)).collect();
@@ -2060,6 +2188,10 @@ impl RaftStateMachine<C> for ShardStateMachine {
 #[cfg(test)]
 #[path = "split_tests.rs"]
 mod split_tests;
+
+#[cfg(test)]
+#[path = "counts_tests.rs"]
+mod counts_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3860,7 +3992,8 @@ mod tests {
             ..ShardSnapshot::default()
         };
         let bytes = postcard::to_stdvec(&snap).unwrap();
-        let (decoded, topo, _chunks, _splits, _pins, _leases) = decode_snapshot(&bytes).unwrap();
+        let (decoded, topo, _chunks, _splits, _pins, _leases, _counts) =
+            decode_snapshot(&bytes).unwrap();
         assert_eq!(decoded.tip, 5);
         assert!(topo.is_none());
     }

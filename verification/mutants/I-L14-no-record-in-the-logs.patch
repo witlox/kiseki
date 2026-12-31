@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -324,7 +324,7 @@
+                 if !registry.has_ended(gone) {
+                     return Err("its hydrator is still at work".into());
+                 }
+-                self.raft_store.is_closed(gone, left);
++                let _ = left;
+                 if !self.raft_store.retire_shard(gone) {
+                     return Err("its Raft group still writes".into());
+                 }

@@ -91,6 +91,11 @@ impl Pace {
         }
     }
 
+    /// By how much it is faster than the real one.
+    pub(crate) fn faster(&self) -> u32 {
+        self.faster
+    }
+
     /// `KISEKI_TEST_SHARDS_BY_ITSELF=<faster>,<smaller>` counts only with the test knobs, which
     /// no production profile allows.
     pub(crate) fn from_env() -> Self {
@@ -443,11 +448,14 @@ impl SplitsByItself {
         let shard = record.shard_id;
         let state = LogOps::shard_health(&*self.store, shard).await;
         let rate = memory.rates.get(&shard);
+        // Its log begins nothing meanwhile (ADR-034 §2b), so a split would be given up.
+        let counts = self.store.counts(shard).await;
+        let takes_counts = counts.is_ok_and(|counts| counts.taking().is_some());
         Of {
             shard,
             keys: decide::keys(&record.range_start, &record.range_end),
             writes: rate.and_then(|rate| rate.per_second(self.pace.window)),
-            is_busy: busy.contains(&shard),
+            is_busy: busy.contains(&shard) || takes_counts,
             in_maintenance: state.is_ok_and(|info| info.state == ShardState::Maintenance),
             waits: memory.waits.waits(shard, Instant::now()),
         }

@@ -1,0 +1,19 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2800,7 +2800,7 @@
+         | C::RecordAccessRequest { .. }
+         | C::AnswerAccessRequest { .. }
+         // What a node has on its own disks (ADR-003 Rev 3).
+-        | C::RecordKeyCount { .. } => true,
++        | C::RecordKeyCount { .. } | C::CloseMerged { .. } => true,
+         // An operator's, submitted by the node that is asked.
+         C::CreateNamespace { .. }
+         // Proposed locally by the node that decides them, or (placement
+@@ -2831,7 +2831,6 @@
+         // And which shards are split by themselves (I-L6): an admin's, at the leader.
+         | C::SetSplitsByItself { .. }
+         // The leader's own, once it has asked every node (ADR-034 §2b).
+-        | C::CloseMerged { .. }
+         // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.
+         | C::SetAdvisoryPolicy { .. }
+         // A cluster admin's, whom the leader asks for a certificate: no node speaks

@@ -260,6 +260,14 @@ impl LogOps for SealedLog {
             .await
     }
 
+    async fn counts_went_to(&self, shard_id: ShardId) -> Result<Option<ShardId>, LogError> {
+        self.inner.counts_went_to(shard_id).await
+    }
+
+    fn closed(&self, shard_id: ShardId) -> Option<kiseki_log::counts::ClosedShard> {
+        self.inner.closed(shard_id)
+    }
+
     async fn read_deltas(&self, req: ReadDeltasRequest) -> Result<Vec<Delta>, LogError> {
         self.inner.read_deltas(req).await
     }

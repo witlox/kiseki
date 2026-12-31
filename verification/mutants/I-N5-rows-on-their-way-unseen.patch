@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -734,7 +734,7 @@
+     for shard in store.shard_ids() {
+         let gone = gone_to(shard).await.ok();
+         let is_known = match gone {
+-            Some(Some(to)) => store.has_counts_of(to, shard).await,
++            Some(Some(_)) => true,
+             Some(None) => true,
+             None => false,
+         };

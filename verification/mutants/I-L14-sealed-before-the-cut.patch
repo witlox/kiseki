@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -879,7 +879,7 @@
+     fn seal_counts(&mut self, number: u64) -> LogResponse {
+         let begun = self.splits.begun();
+         let is_merge = begun.is_some_and(|b| b.whole && b.number == number);
+-        if !is_merge || self.splits.child(number).is_none() {
++        if !is_merge {
+             return LogResponse::SplitForbids;
+         }
+         self.counts.seal();

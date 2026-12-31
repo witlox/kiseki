@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kiseki_common::ids::{NodeId, OrgId, ShardId};
+use kiseki_log::counts::ClosedShard;
 use kiseki_raft::{
     FjallRaftLogStore, KisekiRaftConfig, MemLogStore, RegistryHandle, TcpNetworkFactory,
 };
@@ -124,6 +125,12 @@ pub trait ApplyHook: Send + Sync + 'static {
     /// snapshot the map comes first, and such a write is refused. Default no-op.
     fn on_record_split(&self, new: ShardId) {
         let _ = new;
+    }
+
+    /// ADR-034 §2b: no node needs the log of the merged `shard` any more, and `left` answers in
+    /// its place. The node ends it, which must not be waited for here. Default no-op.
+    fn on_close_merged(&self, shard: ShardId, left: &ClosedShard) {
+        let _ = (shard, left);
     }
 
     /// I-L17: the split that was to make `new` was given up. Default no-op.
@@ -276,6 +283,8 @@ struct Shards {
     hydrator_registry: std::sync::OnceLock<Arc<kiseki_composition::HydratorRegistry>>,
     /// Where the control plane runs, and with it the hydrators.
     runtime: std::sync::OnceLock<tokio::runtime::Handle>,
+    /// The merged shards that are closed, also those that have not ended here yet.
+    closed: std::sync::Mutex<BTreeMap<uuid::Uuid, ClosedShard>>,
 }
 
 impl Shards {
@@ -285,7 +294,8 @@ impl Shards {
         let _inside = self.runtime.get().map(tokio::runtime::Handle::enter);
         match job {
             Job::Open { parent, new } => {
-                let Some(tenant_id) = self.raft_store.shard_tenant(parent) else {
+                let closed = || self.closed_as(parent).map(|left| left.tenant);
+                let Some(tenant_id) = self.raft_store.shard_tenant(parent).or_else(closed) else {
                     if self.raft_store.has_shard(parent) {
                         return Err("whose the shard is cannot be read now".into());
                     }
@@ -298,19 +308,48 @@ impl Shards {
                 if let Some(registry) = self.hydrator_registry.get() {
                     registry.unregister(new);
                 }
-                // The id is never used again.
+                // The id is never used again. Whoever deletes its files asks again for its end.
                 self.raft_store.retire_shard(new);
             }
-            Job::Remove(gone) => match self.raft_store.remove_leftovers(gone) {
-                Ok(()) => {
-                    tracing::info!(shard = %gone.0, "the files of a shard whose split was given up are deleted");
+            Job::Remove(gone) => self.remove_files(gone),
+            Job::LetGo(gone) => {
+                let left = self
+                    .closed_as(gone)
+                    .ok_or("nobody said what is left of it")?;
+                let registry = self.hydrator_registry.get();
+                let registry = registry.ok_or("the hydrators are not here yet")?;
+                registry.unregister(gone);
+                // What it still stores of the shard would be there after others have dropped
+                // what is left.
+                if !registry.has_ended(gone) {
+                    return Err("its hydrator is still at work".into());
                 }
-                Err(e) => {
-                    tracing::warn!(shard = %gone.0, error = %e, "the files of a shard whose split was given up stay for now");
+                self.raft_store.is_closed(gone, left);
+                if !self.raft_store.retire_shard(gone) {
+                    return Err("its Raft group still writes".into());
                 }
-            },
+                let gone = self.raft_store.remove_leftovers(gone);
+                gone.map_err(|e| format!("its files cannot be deleted: {e}"))?;
+            }
         }
         Ok(())
+    }
+
+    fn closed_as(&self, shard: ShardId) -> Option<ClosedShard> {
+        let closed = self.closed.lock();
+        let closed = closed.unwrap_or_else(std::sync::PoisonError::into_inner);
+        closed.get(&shard.0).cloned()
+    }
+
+    /// The id is never used again. What cannot be deleted now is found at the next start, and
+    /// when old system keys are retired.
+    fn remove_files(&self, gone: ShardId) {
+        match self.raft_store.remove_leftovers(gone) {
+            Ok(()) => tracing::info!(shard = %gone.0, "the files of a closed shard are deleted"),
+            Err(e) => {
+                tracing::warn!(shard = %gone.0, error = %e, "the files of a closed shard stay for now");
+            }
+        }
     }
 
     /// `parent`: the shard whose split makes this one (I-L17).
@@ -410,10 +449,11 @@ pub struct ShardStoreApplyHook {
 }
 
 impl ShardStoreApplyHook {
-    /// Delete the files of a shard whose split was given up, after all that the log has asked for
-    /// until now. Only for one that the state of the control plane has as given up.
-    pub(crate) fn remove_files_of(&self, given_up: ShardId) {
-        self.opener.push(Job::Remove(given_up));
+    /// Delete the files of a shard whose split was given up, or that was merged and is closed,
+    /// after all that the log has asked for until now. Only for one that the state of the control
+    /// plane has as such.
+    pub(crate) fn remove_files_of(&self, gone: ShardId) {
+        self.opener.push(Job::Remove(gone));
     }
 
     /// Build a hook bound to the given `RaftShardStore`. The
@@ -429,6 +469,7 @@ impl ShardStoreApplyHook {
             config: kiseki_log::ShardConfig::default(),
             hydrator_registry: std::sync::OnceLock::new(),
             runtime: std::sync::OnceLock::new(),
+            closed: std::sync::Mutex::default(),
         });
         let opens = Arc::clone(&shards);
         Self {
@@ -448,6 +489,7 @@ impl ShardStoreApplyHook {
     /// hydrator task. Idempotent — calling twice keeps the first
     /// registry.
     pub fn attach_hydrator_registry(&self, registry: Arc<kiseki_composition::HydratorRegistry>) {
+        // The closed shards that wait for it are tried again each second.
         let _ = self.shards.hydrator_registry.set(registry);
     }
 
@@ -604,6 +646,15 @@ impl ApplyHook for ShardStoreApplyHook {
 
     fn on_abandon_split(&self, new: ShardId) {
         self.opener.push(Job::Close(new));
+    }
+
+    fn on_close_merged(&self, shard: ShardId, left: &ClosedShard) {
+        {
+            let closed = self.shards.closed.lock();
+            let mut closed = closed.unwrap_or_else(std::sync::PoisonError::into_inner);
+            closed.insert(shard.0, left.clone());
+        }
+        self.opener.push(Job::LetGo(shard));
     }
 }
 
@@ -1244,6 +1295,9 @@ impl OpenRaftControlStore {
             ControlCommand::AbandonSplit { new_shard_id, .. } => {
                 hook.on_abandon_split(*new_shard_id);
             }
+            ControlCommand::CloseMerged { shard_id, left } => {
+                hook.on_close_merged(*shard_id, left);
+            }
             // ADR-049 catalog mutations don't drive per-node side
             // effects via the apply hook. The catalog read side
             // (`ControlStateMachine::catalog()`) is consumed
@@ -1261,7 +1315,7 @@ impl OpenRaftControlStore {
             | ControlCommand::RecordAccessRequest { .. }
             | ControlCommand::AnswerAccessRequest { .. }
             | ControlCommand::SetClusterProfile { .. }
-            // Both shards stay open on every node.
+            // Both shards stay open on every node, the lower one until `CloseMerged`.
             | ControlCommand::PrepareMerge { .. }
             | ControlCommand::RecordMerge { .. }
             | ControlCommand::AbandonMerge { .. }

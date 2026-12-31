@@ -301,8 +301,8 @@ kiseki-storage --endpoint http://node1:9100 shards merge <left> <right>
 ```
 
 Without `--pivot` the split point is the midpoint of the shard's key
-range. The gRPC handler forwards to the shard leader. `--pivot` is
-forwarded but not yet used: the split point is always the midpoint.
+range. Any node can be asked. `--pivot` is
+passed on but not yet used: the split point is always the midpoint.
 
 In a cluster a shard is split while clients read and write it (ADR-033
 §3a). For the moment of the change, writes to the upper half of the keys
@@ -315,7 +315,15 @@ goes on; `shards list` shows the new shard once it is made. Not split:
 - on a single node, a shard that has data (GH #223);
 - a shard in maintenance.
 
-**`shards merge` is refused** (`FAILED_PRECONDITION`, GH #338).
+#### Shard merge
+
+`shards merge` takes two shards whose keys are next to each other, in either order. The one with the higher keys gets the other's (ADR-034 §2a), while clients read and write.
+For a moment writes to the lower half of the keys wait. It is refused if the bucket would then have fewer than three shards for every two nodes, and while
+one of the two is being split or merged. Upgrade all nodes before the first merge.
+
+The other shard has no keys then, but its log is still needed for a while: by a node that has not read it to its end, or by a read pin. Once a minute the
+node that leads the control plane asks all nodes. When none needs it, the shard is closed: its Raft group ends on every node, and its files are deleted. That is in the
+audit log. A node that is down may need it, so nothing is closed until it is back or evicted. `kiseki_merged_shards_open` says how many wait.
 
 #### Splits that begin by themselves
 

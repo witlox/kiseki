@@ -74,6 +74,24 @@ impl There {
         listed.unwrap().into_iter().map(|there| there.key).collect()
     }
 
+    async fn delete(&self, name: &str) {
+        let who = person("anna");
+        let id = self.gw.lookup_object_by_name(&who, NS, name).await;
+        let id = id.unwrap().expect("no such object");
+        self.gw.delete(&who, NS, id).await.unwrap();
+    }
+
+    /// The shard counts so many references soon.
+    async fn counted(&self, shard: ShardId, references: u64) {
+        for _ in 0..500 {
+            if self.counts(shard).await == references {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(self.counts(shard).await, references);
+    }
+
     async fn pins_in(&self, shard: ShardId) -> usize {
         self.log.pins_here(shard).await.unwrap().len()
     }
@@ -512,13 +530,106 @@ async fn a_pin_has_an_entry_in_each_shard_of_the_line() {
         there.put(&format!("n{n:02}"), b"old").await;
     }
     let first = there.merge().await;
+    let before = there.pin().await;
+    there.end_merge(first).await;
     let second = there.merge().await;
     assert_eq!(there.mapped_shards().len(), 1);
-    let by = there.pin().await;
-    for shard in [first, second] {
-        assert_eq!(there.pins_in(shard).await, 1, "{shard:?}");
+    let after = there.pin().await;
+    // The first one counts nothing any more, and takes no pin.
+    let pins = (there.pins_in(first).await, there.pins_in(second).await);
+    assert_eq!(pins, (1, 2));
+    for by in [before, after] {
+        assert_eq!(there.names(by, "").await.len(), 12);
     }
-    assert_eq!(there.names(by, "").await.len(), 12);
+}
+
+/// ADR-034 §2b: the counts of a merged shard go to the other one, and then its log goes.
+/// Pins from before and from after show what was there, and a delete gives its references
+/// up where they are counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_shard_leaves_nothing_behind() {
+    let there = There::new().await;
+    let names: Vec<String> = (0..12).map(|n| format!("n{n:02}")).collect();
+    let data = |name: &str| name.repeat(40_000).into_bytes();
+    for name in &names {
+        there.put(name, &data(name)).await;
+    }
+    let shards = there.mapped_shards();
+    let (lower, upper) = (shards[0], shards[1]);
+    let mut lowest = Vec::new();
+    for name in &names {
+        if there.mapped(name).await.0 == lower {
+            lowest.push(name.clone());
+        }
+    }
+    let [first, second, ..] = &lowest[..] else {
+        panic!("too few names in the lower shard: {lowest:?}");
+    };
+    // Then all of it is in the logs.
+    let before = there.pin().await;
+    let mut all = 0;
+    for shard in &shards {
+        all += there.counts(*shard).await;
+    }
+    let of_one = all / 12;
+    assert!(of_one > 0 && all % 12 == 0, "{all}");
+    let of_both = there.counts(lower).await + there.counts(upper).await;
+    assert_eq!(there.merge().await, lower);
+
+    // While the counts go over, nobody gives one up. It is not forgotten.
+    there.log.seal_counts(lower, 1).await.unwrap();
+    there.delete(first).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let counted = there.counts(lower).await;
+    assert_eq!(counted, lowest.len() as u64 * of_one);
+    there.end_merge(lower).await;
+    assert_eq!(there.counts(lower).await, 0);
+    there.counted(upper, of_both - of_one).await;
+
+    let after = there.pin().await;
+    assert_eq!(there.pins_in(lower).await, 1);
+    assert_eq!(there.read(before, first).await.unwrap(), data(first));
+    assert!(is_missing(&there.read(after, first).await));
+    there.gw.release_pin(&person("anna"), before).await.unwrap();
+
+    there.close(lower).await;
+    there.delete(second).await;
+    there.counted(upper, of_both - 2 * of_one).await;
+    assert_eq!(there.read(after, second).await.unwrap(), data(second));
+    let last = there.pin().await;
+    let left = there.names(last, "").await;
+    assert_eq!(left.len(), 10);
+    assert!(!left.contains(first) && !left.contains(second));
+    there.gw.release_pin(&person("anna"), after).await.unwrap();
+}
+
+/// A shard gave a part to one that is closed now: reads ask the one that took it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_does_not_ask_a_closed_shard() {
+    let there = There::new().await;
+    let names: Vec<String> = (0..12).map(|n| format!("n{n:02}")).collect();
+    for name in &names {
+        there.put(name, b"data").await;
+    }
+    let first = there.mapped_shards()[0];
+    let mut of_first = Vec::new();
+    for name in &names {
+        if there.mapped(name).await.0 == first {
+            of_first.push(name);
+        }
+    }
+    let (of, key) = there.cut_at(of_first[0]).await;
+    there.record(of, key);
+    let shards = there.mapped_shards();
+    assert_eq!((of, shards[1]), (first, NEW));
+    there.merge_into(NEW, shards[2]).await;
+    there.end_merge(NEW).await;
+    there.close(NEW).await;
+    let anna = person("anna");
+    for name in &names {
+        let found = there.gw.lookup_object_by_name(&anna, NS, name);
+        assert!(found.await.unwrap().is_some(), "{name}");
+    }
 }
 
 /// A shard that this node has not heard of may have acknowledged a write.

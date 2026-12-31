@@ -22,6 +22,7 @@ use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::mem_gateway::{ControlReadIndex, InMemoryGateway, StalenessTerms};
 use kiseki_gateway::ops::GatewayOps as _;
 use kiseki_gateway::tenant_key_cache::TenantKeyCache;
+use kiseki_log::counts::ClosedShard;
 use kiseki_log::raft_shard_store::LeaseHooks;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps as _;
@@ -227,7 +228,11 @@ impl There {
     /// Merge the lowest shard into the next one.
     pub async fn merge(&self) -> ShardId {
         let shards = self.mapped_shards();
-        let (lower, upper) = (shards[0], shards[1]);
+        self.merge_into(shards[0], shards[1]).await
+    }
+
+    /// Merge `lower` into the next one.
+    pub async fn merge_into(&self, lower: ShardId, upper: ShardId) -> ShardId {
         self.log.begin_merge(lower, 1, upper).await.unwrap();
         for _ in 0..500 {
             // It asks for what it lacks.
@@ -239,6 +244,32 @@ impl There {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("never merged");
+    }
+
+    /// The other shard counts for the merged one from now on (ADR-034 §2b).
+    pub async fn end_merge(&self, lower: ShardId) {
+        let upper = self.log.splits(lower).await.unwrap();
+        let upper = upper.begun().unwrap().child;
+        self.log.seal_counts(lower, 1).await.unwrap();
+        assert!(self.log.take_counts(upper).await.unwrap());
+        self.log.end_split(lower, 1).await.unwrap();
+    }
+
+    /// Nobody uses the merged shard's log any more.
+    pub async fn close(&self, lower: ShardId) {
+        let of = self.log.splits(lower).await.unwrap();
+        let gave_to = of.children().iter().map(|part| part.shard).collect();
+        let tenant = TENANT;
+        self.log.is_closed(lower, ClosedShard { tenant, gave_to });
+        self.hydrators.unregister(lower);
+        self.log.retire_shard(lower);
+    }
+
+    /// The living references that the shard counts.
+    pub async fn counts(&self, shard: ShardId) -> u64 {
+        let rows = self.log.cluster_chunk_state_iter(shard).await.unwrap();
+        let living = rows.iter().filter(|(_, _, row)| !row.tombstoned);
+        living.map(|(_, _, row)| row.refcount).sum()
     }
 }
 

@@ -3,8 +3,8 @@
 //! Of two adjacent shards the upper one takes what the lower one has and stays
 //! in the map. `PrepareMerge` reserves both, the lower one's log decides, and
 //! `RecordMerge` changes the map once the upper one's log has taken the part.
-//! The lower one stays open for what its log still holds: it moves from the
-//! map to the list of merged shards.
+//! The lower one moves from the map to the list of merged shards, and stays
+//! open until no node needs its log any more.
 
 use kiseki_common::ids::ShardId;
 use kiseki_control::shard_topology::ShardTopologyConfig;
@@ -52,8 +52,8 @@ impl PreparedMerge {
 }
 
 /// A shard that was merged into the one above it. It is in no map, takes no
-/// key, and is open on every node: its log has the reference counts of the
-/// rows that it gave.
+/// key, and is open on every node until none of them needs its log any more
+/// ([`super::closed`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergedShard {
     /// In whose map it was.
@@ -179,11 +179,7 @@ impl StateMachineInner {
         lower: ShardId,
         upper: ShardId,
     ) -> (ControlResponse, bool) {
-        if self
-            .merged_shards
-            .get(&lower.0)
-            .is_some_and(|m| m.into == upper)
-        {
+        if self.merged_to(lower) == Some(upper) {
             return (ControlResponse::Applied, false);
         }
         let reserved = self.prepared_merges.get(&lower.0);
@@ -253,7 +249,7 @@ impl ControlStateMachine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::commands::{NamespaceFidelity, ShardRecord};
     use super::super::store::ApplyHook;
     use super::*;
@@ -264,11 +260,11 @@ mod tests {
 
     const TENANT: OrgId = OrgId(uuid::Uuid::nil());
 
-    fn sid(n: u128) -> ShardId {
+    pub(in super::super) fn sid(n: u128) -> ShardId {
         ShardId(uuid::Uuid::from_u128(n))
     }
 
-    fn key(first: u8) -> [u8; 32] {
+    pub(in super::super) fn key(first: u8) -> [u8; 32] {
         let mut key = [0; 32];
         key[0] = first;
         key
@@ -276,7 +272,7 @@ mod tests {
 
     /// Namespace `name` with a shard for each id, from key 0x00 on in steps of
     /// 0x20.
-    fn create(name: &str, ids: &[u128]) -> ControlCommand {
+    pub(in super::super) fn create(name: &str, ids: &[u128]) -> ControlCommand {
         let shards = (0u8..).zip(ids).map(|(at, id)| ShardRecord {
             shard_id: sid(*id),
             range_start: key(at * 0x20),
@@ -293,14 +289,14 @@ mod tests {
     }
 
     /// The cluster has the nodes 1 to `n`.
-    fn with_nodes(sm: &mut StateMachineInner, n: u64) {
+    pub(in super::super) fn with_nodes(sm: &mut StateMachineInner, n: u64) {
         let ids: std::collections::BTreeSet<u64> = (1..=n).collect();
         let members = openraft::Membership::new_with_defaults(vec![ids.clone()], ids);
         sm.last_membership = openraft::StoredMembership::new(None, members);
     }
 
     /// One node and two namespaces.
-    fn mapped() -> StateMachineInner {
+    pub(in super::super) fn mapped() -> StateMachineInner {
         let mut sm = StateMachineInner::new();
         with_nodes(&mut sm, 1);
         sm.apply_outcome(&create("ns", &[10, 11, 12]));
@@ -308,7 +304,11 @@ mod tests {
         sm
     }
 
-    fn split(source: u128, new: u128, midpoint: [u8; 32]) -> [ControlCommand; 2] {
+    pub(in super::super) fn split(
+        source: u128,
+        new: u128,
+        midpoint: [u8; 32],
+    ) -> [ControlCommand; 2] {
         let (source_shard_id, new_shard_id) = (sid(source), sid(new));
         let prepare = ControlCommand::PrepareSplit {
             namespace_id: "ns".into(),
@@ -332,10 +332,11 @@ mod tests {
     fn state(sm: &StateMachineInner) -> String {
         let maps: std::collections::BTreeMap<_, _> = sm.namespaces.iter().collect();
         let reserved = (&sm.prepared_splits, &sm.prepared_merges);
-        format!("{maps:?} {reserved:?} {:?}", sm.merged_shards)
+        let gone = (&sm.merged_shards, &sm.closed_shards);
+        format!("{maps:?} {reserved:?} {gone:?}")
     }
 
-    fn unchanged(sm: &mut StateMachineInner, cmd: &ControlCommand) {
+    pub(in super::super) fn unchanged(sm: &mut StateMachineInner, cmd: &ControlCommand) {
         let before = state(sm);
         let (r, dispatch) = sm.apply_outcome(cmd);
         let refused = matches!(
@@ -346,7 +347,11 @@ mod tests {
         assert_eq!(state(sm), before, "{cmd}");
     }
 
-    fn reserved(sm: &mut StateMachineInner, lower: u128, upper: u128) -> PreparedMerge {
+    pub(in super::super) fn reserved(
+        sm: &mut StateMachineInner,
+        lower: u128,
+        upper: u128,
+    ) -> PreparedMerge {
         let (r, _) = sm.prepare_merge(sid(lower), sid(upper));
         assert!(matches!(r, ControlResponse::MergePrepared { .. }), "{r}");
         sm.prepared_merges[&sid(lower).0].clone()

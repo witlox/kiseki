@@ -13,6 +13,7 @@ use kiseki_common::ids::{ChunkId, CompositionId, OrgId, SequenceNumber, ShardId}
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::hydration_signal::{Judged, Outcome, Removed};
 use kiseki_composition::{log_bridge, CompositionError};
+use kiseki_log::counts::who_counts;
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
 use kiseki_log::intent::PerspectiveSeq;
@@ -24,6 +25,12 @@ pub(crate) type SharedLog = Arc<dyn LogOps + Send + Sync>;
 /// How long the sender waits for this node to apply a change, beyond the
 /// request's own time.
 const APPLIED_LATE: Duration = Duration::from_secs(600);
+
+/// How many references may wait on this node for merges to end: some 32 MB.
+static WAITING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1_000_000);
+
+/// The pause before the log is asked again who counts.
+const ASK_WHO_COUNTS: Duration = Duration::from_millis(200);
 
 /// What became of a change that was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,78 +202,115 @@ impl ChangeSender {
             .await
     }
 
-    /// Give up the references of what was removed, on the shard that counted
+    /// Give up the references of what was removed, on the shard that counts
     /// them. What no shard references any more, each node frees by itself
     /// (`kiseki_chunk_cluster::reclaim`): neither one shard's count nor this
     /// node's says that a chunk is unused.
     async fn release(&self, tenant_id: OrgId, removed: &Removed) {
-        for chunk_id in &removed.chunks {
-            if self.log.counts_chunk_references() {
-                let shard = removed.counted_in;
-                self.decrement_cluster_refcount(self.log.as_ref(), shard, tenant_id, *chunk_id)
-                    .await;
-            } else {
+        if !self.log.counts_chunk_references() {
+            for chunk_id in &removed.chunks {
                 let _ = self.chunks.decrement_refcount(chunk_id).await;
             }
+            return;
+        }
+        let counted_in = removed.counted_in;
+        let counts = who_counts(self.log.as_ref(), counted_in).await;
+        let given_up = GivenUp {
+            log: Arc::clone(&self.log),
+            forwarder: self.forwarder.clone(),
+            tenant_id,
+            // Its leader says that there is none.
+            shard: counts.unwrap_or(counted_in),
+        };
+        let left = given_up.each_of(removed.chunks.clone()).await;
+        if !left.is_empty() {
+            given_up.once_they_are_there(left);
         }
     }
+}
 
-    /// I-C2 (#111, delete half): commit one released chunk's
-    /// `cluster_chunk_state` refcount decrement, forwarding to the
-    /// shard leader when this node is a follower. Returns the
-    /// tombstone signal (`true` iff the entry transitioned to
-    /// refcount 0).
+/// References of `tenant_id` that `shard` is told to give up.
+struct GivenUp {
+    log: SharedLog,
+    forwarder: Option<Arc<dyn AppendForwarder>>,
+    tenant_id: OrgId,
+    shard: ShardId,
+}
+
+impl GivenUp {
+    /// Give up one reference of each chunk. Returns those that the shard refused, because it
+    /// does not count any more: then nothing was given up of them.
+    async fn each_of(&self, chunks: Vec<ChunkId>) -> Vec<ChunkId> {
+        let mut chunks = chunks.into_iter();
+        while let Some(chunk_id) = chunks.next() {
+            if !self.is_given_up(chunk_id).await {
+                return std::iter::once(chunk_id).chain(chunks).collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// The shard is being merged into another one, or was: that one gives them up, as soon as
+    /// it has all counts (ADR-034 §2b). Nobody waits for it.
+    fn once_they_are_there(mut self, mut chunks: Vec<ChunkId>) {
+        let many = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+        let Ok(place) = WAITING.try_acquire_many(many) else {
+            tracing::error!(shard = %self.shard.0, chunks = many, "gateway delete: too many references wait for a merge — I-C2 refcount leak");
+            return;
+        };
+        tokio::spawn(async move {
+            let _place = place;
+            while !chunks.is_empty() {
+                // Not before this node has it from the log: then the other shard has the rows.
+                match self.log.counts_went_to(self.shard).await {
+                    Ok(Some(to)) => {
+                        self.shard = to;
+                        chunks = self.each_of(chunks).await;
+                    }
+                    Ok(None) => tokio::time::sleep(ASK_WHO_COUNTS).await,
+                    Err(e) => {
+                        tracing::error!(shard = %self.shard.0, error = %e, chunks = chunks.len(), "gateway delete: who counts these references is not known here — I-C2 refcount leak");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// I-C2 (#111, delete half): commit the decrement of one released
+    /// reference, at the shard's leader. `false` only if the shard refused,
+    /// because its counts are elsewhere.
     ///
     /// The decrement is a Raft `client_write` — it can ONLY commit on
-    /// the shard leader. When the DELETE lands on a follower (the BDD
-    /// singleton's leadership churns under CI load; real clusters
-    /// route DELETEs to any node), the typed `ForwardToLeader` hint is
-    /// re-issued via the #111 forwarder, exactly like the Delete delta
-    /// emit. Silently dropping it (the pre-2026-06-11 `unwrap_or(false)`)
-    /// leaked the refcount forever: the chunk never tombstoned and the
-    /// GC scrub had no signal. Residual failures (no forwarder wired,
-    /// election in flight on both hops) return `false` and log at
-    /// ERROR — a dropped decrement is a permanent leak until an
-    /// operator audit, so it must never be quiet.
-    async fn decrement_cluster_refcount(
-        &self,
-        log: &(dyn LogOps + Send + Sync),
-        shard_id: ShardId,
-        tenant_id: OrgId,
-        chunk_id: ChunkId,
-    ) -> bool {
-        match log
-            .decrement_chunk_refcount(shard_id, tenant_id, chunk_id)
-            .await
-        {
-            Ok(t) => t,
-            Err(LogError::ForwardToLeader {
-                shard_id: fwd_shard,
-                leader_node_id,
-            }) => {
-                let Some(fwd) = self.forwarder.as_deref() else {
-                    tracing::error!(
-                        leader = leader_node_id.0,
-                        chunk_id = %chunk_id,
-                        "gateway delete: cluster refcount decrement needs the shard \
-                         leader but no append-forwarder is wired — I-C2 refcount leak",
-                    );
-                    return false;
-                };
-                fwd.forward_decrement_chunk_refcount(leader_node_id, fwd_shard, tenant_id, chunk_id)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::error!(
-                            error = %e,
-                            leader = leader_node_id.0,
-                            chunk_id = %chunk_id,
-                            "gateway delete: forwarded cluster refcount decrement \
-                             FAILED — I-C2 refcount leak (chunk will never tombstone \
-                             without operator action)",
-                        );
-                        false
-                    })
-            }
+    /// the shard leader. When the DELETE lands on a follower, the typed
+    /// `ForwardToLeader` hint is re-issued via the #111 forwarder, exactly
+    /// like the Delete delta emit. What fails otherwise (no forwarder wired,
+    /// an election on both hops) may have been committed, so it is not tried
+    /// again, and is logged at ERROR: a dropped decrement is a leak until an
+    /// operator's audit, so it must never be quiet.
+    async fn is_given_up(&self, chunk_id: ChunkId) -> bool {
+        let (shard, tenant) = (self.shard, self.tenant_id);
+        let mut given_up = self
+            .log
+            .decrement_chunk_refcount(shard, tenant, chunk_id)
+            .await;
+        if let Err(LogError::ForwardToLeader { leader_node_id, .. }) = given_up {
+            let Some(fwd) = self.forwarder.as_deref() else {
+                tracing::error!(
+                    leader = leader_node_id.0,
+                    chunk_id = %chunk_id,
+                    "gateway delete: cluster refcount decrement needs the shard \
+                     leader but no append-forwarder is wired — I-C2 refcount leak",
+                );
+                return true;
+            };
+            given_up = fwd
+                .forward_decrement_chunk_refcount(leader_node_id, shard, tenant, chunk_id)
+                .await;
+        }
+        match given_up {
+            Ok(_) => true,
+            Err(LogError::CountsElsewhere(_)) => false,
             Err(e) => {
                 tracing::error!(
                     error = %e,
@@ -275,7 +319,7 @@ impl ChangeSender {
                      refcount leak (chunk will never tombstone without operator \
                      action)",
                 );
-                false
+                true
             }
         }
     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/counts.rs
++++ b/crates/kiseki-log/src/counts.rs
+@@ -116,7 +116,7 @@
+             from: part.from,
+             after: part.after,
+         };
+-        self.taking == Some(at) && (part.last || !part.rows.is_empty())
++        self.taking.is_some() && at.from == part.from && (part.last || !part.rows.is_empty())
+     }
+ 
+     /// `part` is taken.

@@ -24,7 +24,7 @@ use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::Raft;
 
 use super::last_about::LastAbout;
-use super::state_machine::{ShardSmInner, ShardStateMachine};
+use super::state_machine::{ClusterChunkStateEntry, ShardSmInner, ShardStateMachine};
 use super::types::{LogResponse, LogTypeConfig};
 use crate::delta::{Delta, OperationType};
 use crate::error::LogError;
@@ -1265,6 +1265,7 @@ impl OpenRaftLogStore {
         let resp = self.propose_as_leader(cmd).await?;
         match resp {
             LogResponse::DecrementOutcome(tomb) => Ok(tomb),
+            LogResponse::CountsElsewhere => Err(LogError::CountsElsewhere(self.shard_id)),
             // Older path / unrelated responses: treat as not-tombstoned;
             // the worst that can happen is a missed fan-out, which the
             // under-replication scrub eventually catches.
@@ -1569,14 +1570,39 @@ impl OpenRaftLogStore {
         self.commit(LogCommand::BeginMerge { number, into }).await
     }
 
-    /// Take over the part that the shard below gave away.
+    /// Take over the part that the shard below gave away. Its counts follow
+    /// ([`Self::take_counts`]).
     pub(crate) async fn join(&self, part: Child, leases: GivenLeases) -> Result<(), LogError> {
-        self.commit(if leases.is_nothing() {
-            LogCommand::Join { part }
-        } else {
-            LogCommand::JoinWithLeases { part, leases }
-        })
-        .await
+        let join = LogCommand::JoinWithCounts { part, leases };
+        self.commit(join).await
+    }
+
+    /// What this replica's log says of who counts (ADR-034 §2b).
+    pub(crate) async fn counts(&self) -> crate::counts::Counts {
+        self.state().await.counts.clone()
+    }
+
+    /// The shard gives up no reference any more: merge `number` is cut, and the other shard is
+    /// to read its counts.
+    pub(crate) async fn seal_counts(&self, number: u64) -> Result<(), LogError> {
+        self.commit(LogCommand::SealCounts { number }).await
+    }
+
+    /// The counts of this replica that come after `after`, in order. `None` before its log has
+    /// the seal.
+    pub(crate) async fn counts_to_give(
+        &self,
+        after: Option<crate::counts::RowKey>,
+    ) -> Option<Vec<(crate::counts::RowKey, ClusterChunkStateEntry)>> {
+        self.state().await.rows_to_give(after)
+    }
+
+    /// Take the next counts of the shard below.
+    pub(crate) async fn take_counts(
+        &self,
+        part: crate::counts::CountsPart,
+    ) -> Result<(), LogError> {
+        self.commit(LogCommand::TakeCounts { part }).await
     }
 
     /// Take split `number` back, begun or not.
@@ -1686,6 +1712,7 @@ impl OpenRaftLogStore {
             .await?
         {
             LogResponse::Pinned(made) => Ok(made),
+            LogResponse::CountsElsewhere => Err(LogError::CountsElsewhere(self.shard_id)),
             _ => Err(LogError::Unavailable),
         }
     }

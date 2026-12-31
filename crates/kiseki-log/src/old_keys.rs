@@ -113,7 +113,10 @@ pub(crate) fn brings_old(command: &LogCommand, up_to: u64) -> bool {
         | LogCommand::Lease { .. }
         | LogCommand::AgeLeases { .. }
         | LogCommand::BirthWithLeases { .. }
-        | LogCommand::JoinWithLeases { .. } => false,
+        | LogCommand::JoinWithLeases { .. }
+        | LogCommand::JoinWithCounts { .. }
+        | LogCommand::SealCounts { .. }
+        | LogCommand::TakeCounts { .. } => false,
     }
 }
 

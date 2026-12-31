@@ -373,8 +373,10 @@ reach the server's control-plane Raft group. The surface is 27 RPCs.
 >   `ForwardAuditEvent`. A dev or test leader still admits one, unbound.
 > - Under TLS the caller's one fabric id must bind to exactly one current
 >   control-plane voter other than the leader itself (D32a binding).
-> - A `PrepareSplit` must name the caller as the new shard's leader
->   (2026-12-25; before, `RecordSplit`). The other two report what the log of
+> - A `PrepareSplit` must name as the new shard's members the voters that the source shard has in the control-plane leader's own replica
+>   of it, and one of them as its leader; else it is refused (UNAVAILABLE). *(Amended 2026-12-31. Before, it had to name the caller as the leader, so the source shard's leader had to send it, and `SplitShard` was
+>   passed on to that node under a node's certificate, which `authorize` refuses: with TLS an admin could only split a shard at its leader. Now the node that is asked reserves the split itself, and the audit log names the admin. What the
+>   members were, nobody had looked at.)* The other two report what the log of
 >   the source shard has decided, and whoever leads the shard by then sends
 >   them. The control-plane leader looks for that in its own replica of the
 >   shard, and refuses (UNAVAILABLE) what is not there, and what is about a
@@ -675,7 +677,7 @@ matter. What nodes do among themselves is not counted, nor is the advisory servi
   them at first. In a model (no measurement) of 100 nodes, a limit of 1000, and 50 requests at a time at any node, ten times a second, one in seven is let in at the first try. With a limit of about as many requests as there are nodes, single
   requests at any node get through half of the time. All these clients ask again, and it comes right within some seconds. Letting idle nodes give more away would let a tenant pass the limit many times over by asking all of them at once.
 - A node that has not told for 3 s is not among them. In a cluster that is cut in two, each half gives the whole limit.
-- (`HasShard`, another internal RPC of this service with the same rule for who may call it, is ADR-033 §3b's.)
+- (`HasShard`, another internal RPC of this service with the same rule for who may call it, is ADR-033 §3b's. So is `LetsGoOf`, by which a node says that it needs the log of a merged shard no more: ADR-034 §2b.)
 - The numbers go over an internal RPC, `QuotaCounts` of this service, for which the certificate of a storage node is asked, as for the
   forwarding of audit events. It is only called while some tenant has a quota. The addresses are those of `KISEKI_MGMT_PEERS`, or, without a management
   listener, those of `KISEKI_FABRIC_PEERS` and else the hosts of the Raft peers with the data port. (Until rev 7 they were taken from a setting that only the tests had, and in a

@@ -87,6 +87,8 @@ pub mod op {
     pub const SET_QUOTA: &str = "set_quota";
     /// `SetSplitsByItself` (`I-L6`).
     pub const SET_SPLITS_BY_ITSELF: &str = "set_splits_by_itself";
+    /// `CloseMerged` (ADR-034 §2b).
+    pub const CLOSE_MERGED: &str = "close_merged";
     /// `SetCompression` (`I-K14`).
     pub const SET_COMPRESSION: &str = "set_compression";
     /// `RecordKeyCount` (ADR-003 Rev 3).
@@ -132,7 +134,7 @@ pub struct ClusterControlMetrics {
     pub apply_hook_duration: HistogramVec,
     /// Number of namespaces currently in the local state machine.
     pub namespaces: IntGauge,
-    /// Admin RPC forward count by op.
+    /// Commands that the control plane's leader took from this node, by op.
     pub leader_forwarded_total: IntCounterVec,
 }
 
@@ -233,7 +235,7 @@ impl ClusterControlMetrics {
             .observe(dur.as_secs_f64());
     }
 
-    /// Record an admin RPC forward.
+    /// Record a command that the control plane's leader took from this node.
     pub fn record_forwarded(&self, op: &str) {
         self.leader_forwarded_total.with_label_values(&[op]).inc();
     }
@@ -271,6 +273,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetCompression { .. } => op::SET_COMPRESSION,
             super::ControlCommand::SetQuota { .. } => op::SET_QUOTA,
             super::ControlCommand::SetSplitsByItself { .. } => op::SET_SPLITS_BY_ITSELF,
+            super::ControlCommand::CloseMerged { .. } => op::CLOSE_MERGED,
             super::ControlCommand::RecordKeyCount { .. } => op::RECORD_KEY_COUNT,
             super::ControlCommand::SetOperationRecords { .. } => op::SET_OPERATION_RECORDS,
             super::ControlCommand::ProposeForcedRemoval { .. } => op::PROPOSE_FORCED_REMOVAL,

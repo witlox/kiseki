@@ -1822,6 +1822,18 @@ impl CompositionStore {
         Ok(self.storage.used_as_files(ns)?)
     }
 
+    /// Whether this node is at the end of the merged `shard`, and the one that it was merged into
+    /// has its rows here (ADR-034 §2b).
+    ///
+    /// # Errors
+    /// The store cannot say.
+    pub fn has_given_all(&self, shard: ShardId) -> Result<bool, CompositionError> {
+        let given = self.storage.given(shard)?;
+        Ok(given
+            .iter()
+            .any(|part| part.is_whole() && part.at.is_some()))
+    }
+
     /// Refuse to give an object the name of a directory: the names below it
     /// would lead nowhere over NFS. The caller has met the shard leader's
     /// barrier. A directory another node makes between that and the object's
@@ -2347,6 +2359,13 @@ impl CompositionStore {
     /// The hydrator has stored everything up to `to`, and drained it.
     pub fn set_applied(&self, shard_id: ShardId, to: SequenceNumber) {
         self.applied.write().insert(shard_id, to);
+    }
+
+    /// What was here of `shard` was dropped, unless this node had come to its end.
+    pub(crate) fn dropped(&self, shard: ShardId) {
+        // What the storage says holds from now on.
+        self.applied.write().remove(&shard);
+        self.clear_cache();
     }
 
     fn is_applied(&self, delete: &Deleted) -> bool {

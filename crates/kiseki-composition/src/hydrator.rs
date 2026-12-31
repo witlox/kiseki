@@ -1595,8 +1595,23 @@ impl CompositionHydrator {
     }
 
     /// The splits this shard comes from. `None`: not to be learnt now.
+    /// The shards that this one comes from. `None`: that cannot be told now.
     async fn born(&self, log: &(impl LogOps + ?Sized)) -> Option<Vec<Born>> {
-        Some(log.shard_health(self.shard_id).await.ok()?.born)
+        let born = log.shard_health(self.shard_id).await.ok()?.born;
+        // Nobody waits for one whose log is gone. What is still here of it could be older than
+        // a base that comes now, or be in its way (ADR-034 §2b).
+        for of in born.iter().map(|b| b.of) {
+            if log.closed(of).is_none() {
+                continue;
+            }
+            let store = &self.compositions;
+            if let Err(e) = store.with_storage_locked(|s| s.drop_closed(of)) {
+                tracing::warn!(shard = %of.0, error = %e, "composition hydrator: what is left of a closed shard cannot be dropped; will retry");
+                return None;
+            }
+            store.dropped(of);
+        }
+        Some(born)
     }
 
     /// The log cut this shard: hand the rows of the part over (ADR-033 §3a).
@@ -1691,7 +1706,9 @@ impl CompositionHydrator {
             .is_some_and(|t| t.elapsed() >= ROWS_WAIT_ALARM);
         match given {
             Some(None) => {}
-            None if !late || log.shard_health(from).await.is_ok() => {
+            None if log.closed(from).is_none()
+                && (!late || log.shard_health(from).await.is_ok()) =>
+            {
                 let (from, cut) = (from.0, note.cut.0);
                 self.waits(&format!(
                     "for shard {from} to be at {cut}, to take its rows"
@@ -3220,6 +3237,8 @@ mod tests {
         pins: std::sync::Mutex<Vec<PinEntry>>,
         /// One that comes while the deltas are read.
         pinned_while_read: std::sync::Mutex<Option<PinEntry>>,
+        /// The shards whose logs are gone (ADR-034 §2b).
+        closed: Vec<ShardId>,
     }
 
     impl GapInjectingLog {
@@ -3246,6 +3265,13 @@ mod tests {
     #[allow(clippy::unimplemented)]
     #[async_trait::async_trait]
     impl LogOps for GapInjectingLog {
+        fn closed(&self, shard: ShardId) -> Option<kiseki_log::counts::ClosedShard> {
+            let closed = self.closed.contains(&shard);
+            closed.then(|| kiseki_log::counts::ClosedShard {
+                tenant: self.tenant_id,
+                gave_to: Vec::new(),
+            })
+        }
         async fn pins_here(
             &self,
             shard: ShardId,
@@ -3541,6 +3567,7 @@ mod tests {
             owed: std::sync::Mutex::default(),
             pins: std::sync::Mutex::default(),
             pinned_while_read: std::sync::Mutex::default(),
+            closed: Vec::new(),
         };
 
         {
@@ -3663,6 +3690,13 @@ mod tests {
             shard_id: kiseki_common::ids::ShardId,
         ) -> Result<crate::persistent::ShardBase, crate::persistent::PersistentStoreError> {
             self.inner.export_shard_base(shard_id)
+        }
+        fn drop_closed(
+            &self,
+            shard_id: kiseki_common::ids::ShardId,
+        ) -> Result<(), crate::persistent::PersistentStoreError> {
+            self.inner.drop_closed(shard_id)?;
+            self.sync()
         }
         fn install_shard_base(
             &self,
@@ -4126,6 +4160,7 @@ mod tests {
             owed: std::sync::Mutex::default(),
             pins: std::sync::Mutex::default(),
             pinned_while_read: std::sync::Mutex::default(),
+            closed: Vec::new(),
         };
         let mut hydrator =
             CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
@@ -4194,6 +4229,7 @@ mod tests {
             owed: std::sync::Mutex::default(),
             pins: std::sync::Mutex::default(),
             pinned_while_read: std::sync::Mutex::default(),
+            closed: Vec::new(),
         };
 
         let mut hydrator =
@@ -4251,6 +4287,7 @@ mod tests {
             owed: std::sync::Mutex::default(),
             pins: std::sync::Mutex::default(),
             pinned_while_read: std::sync::Mutex::default(),
+            closed: Vec::new(),
         });
 
         let report = crate::hydrator_registry::HydratorRegistry::new(Arc::clone(&store), log, None)
@@ -4303,6 +4340,7 @@ mod tests {
             owed: std::sync::Mutex::default(),
             pins: std::sync::Mutex::default(),
             pinned_while_read: std::sync::Mutex::default(),
+            closed: Vec::new(),
         };
 
         let mut hydrator =
@@ -4342,6 +4380,7 @@ mod tests {
             owed: std::sync::Mutex::default(),
             pins: std::sync::Mutex::default(),
             pinned_while_read: std::sync::Mutex::default(),
+            closed: Vec::new(),
         };
 
         let mut hydrator =
@@ -4379,6 +4418,7 @@ mod tests {
             owed: std::sync::Mutex::default(),
             pins: std::sync::Mutex::default(),
             pinned_while_read: std::sync::Mutex::default(),
+            closed: Vec::new(),
         };
         let mut hydrator_a =
             CompositionHydrator::new(Arc::clone(&store), shard_a).with_name_keys(source());
@@ -4443,6 +4483,7 @@ mod tests {
             owed: std::sync::Mutex::default(),
             pins: std::sync::Mutex::default(),
             pinned_while_read: std::sync::Mutex::default(),
+            closed: Vec::new(),
         };
         let mut hydrator =
             CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
@@ -5300,6 +5341,7 @@ mod tests {
             owed: std::sync::Mutex::default(),
             pins: std::sync::Mutex::default(),
             pinned_while_read: std::sync::Mutex::default(),
+            closed: Vec::new(),
         }
     }
 

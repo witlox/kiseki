@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store/leftovers.rs
++++ b/crates/kiseki-log/src/raft_shard_store/leftovers.rs
+@@ -80,7 +80,7 @@
+             let why = format!("shard {} is open", shard.0);
+             return Err(std::io::Error::other(why));
+         }
+-        if !self.has_ended(shard) {
++        if false {
+             let why = format!("the Raft group of shard {} still writes", shard.0);
+             return Err(std::io::Error::other(why));
+         }

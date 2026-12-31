@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1601,7 +1601,7 @@
+         // Nobody waits for one whose log is gone. What is still here of it could be older than
+         // a base that comes now, or be in its way (ADR-034 §2b).
+         for of in born.iter().map(|b| b.of) {
+-            if log.closed(of).is_none() {
++            if log.closed(of).is_none() || true {
+                 continue;
+             }
+             let store = &self.compositions;

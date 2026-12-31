@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -295,7 +295,7 @@
+         match job {
+             Job::Open { parent, new } => {
+                 let closed = || self.closed_as(parent).map(|left| left.tenant);
+-                let Some(tenant_id) = self.raft_store.shard_tenant(parent).or_else(closed) else {
++                let Some(tenant_id) = self.raft_store.shard_tenant(parent).or_else(|| closed().filter(|_| false)) else {
+                     if self.raft_store.has_shard(parent) {
+                         return Err("whose the shard is cannot be read now".into());
+                     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/logged_change.rs
++++ b/crates/kiseki-gateway/src/logged_change.rs
+@@ -220,7 +220,7 @@
+             forwarder: self.forwarder.clone(),
+             tenant_id,
+             // Its leader says that there is none.
+-            shard: counts.unwrap_or(counted_in),
++            shard: { let _ = counts; counted_in },
+         };
+         let left = given_up.each_of(removed.chunks.clone()).await;
+         if !left.is_empty() {

@@ -55,9 +55,9 @@ use super::counts::{Counts, Tally};
 use super::error::PersistentStoreError;
 use super::frozen::{Frozen, FrozenFjall};
 use super::storage::{
-    file_taken, given_with, line_up_to, lww_accepts_bind, no_row, note_given, of_a_file_system,
-    own_file, renamed, CompositionStorage, FileNow, GivenPart, HydrationBatch, NameOp, NamedRows,
-    ShardBase,
+    file_taken, gave_all, given_with, line_up_to, lww_accepts_bind, no_row, note_given,
+    of_a_file_system, own_file, renamed, CompositionStorage, FileNow, GivenPart, HydrationBatch,
+    NameOp, NamedRows, ShardBase,
 };
 use crate::composition::Composition;
 use crate::namespace::Namespace;
@@ -505,6 +505,27 @@ impl FjallStorage {
             files: StagedKeys::over(&self.files),
             seqs: StagedKeys::over(&self.name_seqs),
         }
+    }
+
+    /// Drop the rows of a shard and their names, inside the caller's batch.
+    fn drop_rows(
+        &self,
+        wb: &mut fjall::OwnedWriteBatch,
+        tally: &mut Tally,
+        names: &mut StagedNames<'_>,
+        shard: ShardId,
+    ) -> Result<(), PersistentStoreError> {
+        for entry in self.owner.prefix(shard.0.as_bytes()) {
+            let key = entry.key()?;
+            let id = comp_from_bytes(&key[16..])?;
+            tally.change(self, id, None)?;
+            wb.remove(&self.owner, key.to_vec());
+            wb.remove(&self.owner_rev, id.0.as_bytes().to_vec());
+            wb.remove(&self.comps, id.0.as_bytes().to_vec());
+            wb.remove(&self.replaced, id.0.as_bytes().to_vec());
+            names.unbind_object(wb, id)?;
+        }
+        Ok(())
     }
 
     /// What a row that is written says beside itself, inside the caller's batch.
@@ -1457,6 +1478,25 @@ impl CompositionStorage for FjallStorage {
         Ok(())
     }
 
+    fn drop_closed(&self, shard_id: ShardId) -> Result<(), PersistentStoreError> {
+        if gave_all(&self.given(shard_id)?) {
+            return Ok(());
+        }
+        let mut wb = self.db.batch();
+        let mut tally = Tally::default();
+        let mut names = self.staged_names();
+        self.drop_rows(&mut wb, &mut tally, &mut names, shard_id)?;
+        wb.remove(&self.meta, meta_keys::last_applied_seq(shard_id));
+        let stuck = encode_stuck_state(None);
+        wb.insert(&self.meta, meta_keys::stuck_state(shard_id), stuck);
+        wb.insert(&self.meta, meta_keys::halted(shard_id), vec![0u8]);
+        let counting = self.add_up(&mut wb, tally.adds())?;
+        wb.commit()?;
+        counting.done();
+        self.db.persist(PersistMode::SyncAll)?;
+        Ok(())
+    }
+
     fn install_shard_base(
         &self,
         mut base: ShardBase,
@@ -1477,17 +1517,9 @@ impl CompositionStorage for FjallStorage {
             }
             wb.insert(&self.meta, meta_keys::name_check(*ns), check.to_vec());
         }
-        // Drop the shard's current rows and their name bindings.
         let mut names = self.staged_names();
-        for entry in gone.iter().flat_map(|s| self.owner.prefix(s.0.as_bytes())) {
-            let key = entry.key()?;
-            let id = comp_from_bytes(&key[16..])?;
-            tally.change(self, id, None)?;
-            wb.remove(&self.owner, key.to_vec());
-            wb.remove(&self.owner_rev, id.0.as_bytes().to_vec());
-            wb.remove(&self.comps, id.0.as_bytes().to_vec());
-            wb.remove(&self.replaced, id.0.as_bytes().to_vec());
-            names.unbind_object(&mut wb, id)?;
+        for of in &gone {
+            self.drop_rows(&mut wb, &mut tally, &mut names, *of)?;
         }
         let mut installed = std::collections::HashMap::new();
         for comp in &base.compositions {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/closing.rs
++++ b/crates/kiseki-server/src/closing.rs
+@@ -210,7 +210,7 @@
+             nodes.extend(view.voters.iter().chain(&view.learners));
+         }
+         let evicted = control.state().evicted_nodes().await;
+-        nodes.retain(|n| *n != self.node_id && !evicted.contains(&NodeId(*n)));
++        nodes.retain(|n| *n != self.node_id || evicted.contains(&NodeId(*n)) && *n == 0);
+         let asked = nodes.into_iter().map(|node| async move {
+             let says = tokio::time::timeout(ANSWER_WITHIN, self.ask_one(node, shard));
+             let silent = |_| Says::Nothing("it does not answer".into());

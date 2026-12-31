@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2579,7 +2579,7 @@
+                 .counts()
+                 .await
+                 .taking()
+-                .is_some_and(|t| t.from == from)
++                .is_some_and(|_| false)
+     }
+ 
+     /// Whether every read pin that `lower` has from before it gave its keys away is in `upper` too,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3112,7 +3112,7 @@
+         let Some(log) = self.compositions.log() else {
+             return;
+         };
+-        for child in kiseki_log::counts::still_open(log.as_ref(), children) {
++        for child in children {
+             if !shards.iter().any(|(shard, _)| *shard == child) {
+                 shards.push((child, NOT_MAPPED));
+             }

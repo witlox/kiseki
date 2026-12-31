@@ -185,6 +185,10 @@ What changed (`crates/kiseki-server/src/storage_admin.rs`):
   serving node, which is now the source's leader.
 - It replaced the control-leader forwarders and `submit_with_leader_retry`.
 
+*Amended 2026-12-31:* `SplitShard` is not forwarded to the source shard's leader any more. With TLS it could not be: it went on under a node's
+certificate, which is no admin's. The node that is asked reserves the split itself and names the source's leader and voters, and the control
+plane's leader compares them with its own replica of the source (ADR-025 D41, ADR-034 §2b).
+
 Checks run: the new scenario; the five `SplitShard` scenarios and "A
 split's new shard is enumerable…" in `multi-node-raft.feature`; all 20
 `storage-admin.feature` scenarios; `make` (Tier 1 2,738 + 120, 251 smoke

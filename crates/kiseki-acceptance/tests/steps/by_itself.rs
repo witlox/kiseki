@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use cucumber::{given, then, when};
 use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_proto::v1 as pb;
 use kiseki_proto::v1::native as np;
 use kiseki_proto::v1::native::gateway_data_service_client::GatewayDataServiceClient;
 
 use super::cluster_harness::{acquire_own, ClusterHarness};
 use super::mtls_certs::MtlsCerts;
 use super::multi_node::{cluster, post_to_control_leader};
-use super::multi_node_admin::audit_events_on_node;
+use super::multi_node_admin::{audit_events_on_node, mtls_storage_admin};
 use super::native_gateway::{ctrl, dial_node, ns_id, tenant_https};
 use super::s3_keys::{admin, admin_with, rights_file, OPEN};
 use crate::KisekiWorld;
@@ -36,6 +37,8 @@ const MOST_OBJECTS: u64 = 2_000_000;
 pub struct ByItself {
     tenant: uuid::Uuid,
     buckets: Vec<(String, Vec<String>)>,
+    /// The shards that were merged into others, in that order.
+    merged: Vec<String>,
 }
 
 fn id_of(bucket: &str) -> uuid::Uuid {
@@ -71,12 +74,16 @@ fn client(w: &KisekiWorld) -> reqwest::Client {
 
 /// A new bucket with one shard and so many objects.
 async fn bucket(w: &mut KisekiWorld, objects: usize) -> String {
+    bucket_in(w, 1, objects).await
+}
+
+async fn bucket_in(w: &mut KisekiWorld, shards: u32, objects: usize) -> String {
     let bucket = format!("splits-{}", uuid::Uuid::new_v4().simple());
     let tenant = w.by_itself.tenant.to_string();
     let create = serde_json::json!({
         "namespace_id": id_of(&bucket).to_string(),
         "tenant_id": tenant,
-        "shards": 1,
+        "shards": shards,
     });
     post_to_control_leader(w, "admin/topology/namespaces", &create).await;
     let open = rights_file(&format!("{OPEN}\n"));
@@ -187,7 +194,7 @@ async fn given_cluster(w: &mut KisekiWorld) {
     w.cluster.cluster_guard = Some(arc.expect("a cluster").lock_owned().await);
     w.by_itself = ByItself {
         tenant: uuid::Uuid::new_v4(),
-        buckets: vec![],
+        ..ByItself::default()
     };
 }
 
@@ -375,4 +382,202 @@ async fn then_waits(w: &mut KisekiWorld) {
     let waited = second - first;
     // The split itself takes a moment, and the node looks a few times a second.
     assert!(waited > FIRST_WAIT - Duration::from_secs(4), "{waited:?}");
+}
+
+#[given("a bucket with 7 shards and objects in each of them")]
+async fn given_seven(w: &mut KisekiWorld) {
+    limits(w, &[]);
+    bucket_in(w, 7, 60).await;
+}
+
+/// Merges `lower` into `upper`, and waits until the map has it.
+async fn merges(w: &mut KisekiWorld, lower: &str, upper: &str) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let ask = pb::MergeShardsRequest {
+            left_shard_id: lower.to_owned(),
+            right_shard_id: upper.to_owned(),
+        };
+        let mut admin = mtls_storage_admin(cluster(w), 1).await;
+        let Err(why) = admin.merge_shards(ask).await else {
+            break;
+        };
+        assert!(Instant::now() < deadline, "MergeShards: {why}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    w.by_itself.merged.push(lower.to_owned());
+}
+
+/// The shards of the bucket in the order of their keys, as the node's map has them.
+async fn in_order(w: &KisekiWorld, node: u64) -> Vec<String> {
+    let node = cluster(w).node(node);
+    let told = node.http.get(node.admin_url("admin/topology/shards"));
+    let told = told.send().await.expect("an answer");
+    let told: serde_json::Value = told.json().await.expect("JSON");
+    let id = id_of(&w.by_itself.buckets[0].0).to_string();
+    let all = told["shards"].as_array().expect("shards").iter();
+    let of = all.filter(|s| s["namespace_id"] == id.as_str());
+    let text = |v: &serde_json::Value| v.as_str().expect("text").to_owned();
+    let mut of: Vec<(String, String)> = of
+        .map(|s| (text(&s["range_start"]), text(&s["shard_id"])))
+        .collect();
+    of.sort();
+    of.into_iter().map(|(_, shard)| shard).collect()
+}
+
+#[when("node-3 is stopped and the cluster admin merges the first shard into the second")]
+async fn when_merged(w: &mut KisekiWorld) {
+    let guard = w.cluster.cluster_guard.as_mut().expect("a cluster");
+    guard.stop_node(3).await.expect("node-3 stops");
+    let shards = in_order(w, 1).await;
+    merges(w, &shards[0], &shards[1]).await;
+}
+
+/// Whether the node has the shard open.
+async fn is_open(w: &KisekiWorld, node: u64, shard: &str) -> bool {
+    let node = cluster(w).node(node);
+    let path = format!("cluster/shards/{shard}/leader");
+    let said = node.http.get(node.admin_url(&path)).send().await;
+    let status = said.expect("an answer").status().as_u16();
+    assert!(matches!(status, 200 | 404), "{status}");
+    status == 200
+}
+
+#[then("the running nodes keep the first shard open")]
+async fn then_kept(w: &mut KisekiWorld) {
+    let first = w.by_itself.merged[0].clone();
+    // That is as long as 15 minutes.
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        for node in [1, 2] {
+            assert!(is_open(w, node, &first).await, "node-{node}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[when("node-3 is started again")]
+async fn when_started(w: &mut KisekiWorld) {
+    let guard = w.cluster.cluster_guard.as_mut().expect("a cluster");
+    guard.restart_node(3).await.expect("node-3 starts");
+}
+
+/// Everything below `dir` with the id in its name.
+fn files_of(dir: &std::path::Path, id: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    // A file can go while this looks.
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().contains(id) {
+            found.push(path);
+        } else if path.is_dir() {
+            found.extend(files_of(&path, id));
+        }
+    }
+    found
+}
+
+#[then(regex = r"^no node has the (first|second) shard or a file of it$")]
+async fn then_gone(w: &mut KisekiWorld, which: String) {
+    let shard = w.by_itself.merged[usize::from(which == "second")].clone();
+    let deadline = Instant::now() + PATIENCE;
+    for node in NODES {
+        loop {
+            let open = is_open(w, node, &shard).await;
+            let files = files_of(cluster(w).node(node).data_dir.path(), &shard);
+            if !open && files.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "node-{node}: {open}, {files:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// The upper half is a shard that was split from the lower one, which then goes.
+#[when("the cluster admin splits the second shard and merges its lower half into the upper one")]
+async fn when_split_and_merged(w: &mut KisekiWorld) {
+    let bucket = w.by_itself.buckets[0].0.clone();
+    let second = in_order(w, 1).await[0].clone();
+    let ask = pb::SplitShardRequest {
+        shard_id: second.clone(),
+        pivot_key: String::new(),
+    };
+    // Any node can be asked, so one that does not lead the shard is.
+    let mut leader = None;
+    while leader.is_none() {
+        let node = cluster(w).node(1);
+        let path = format!("cluster/shards/{second}/leader");
+        let said = node.http.get(node.admin_url(&path)).send().await;
+        let said: serde_json::Value = said.expect("an answer").json().await.expect("JSON");
+        leader = said["leader_id"].as_u64();
+    }
+    let node = NODES.into_iter().find(|n| Some(*n) != leader);
+    let mut admin = mtls_storage_admin(cluster(w), node.expect("a node")).await;
+    admin.split_shard(ask).await.expect("SplitShard");
+    has_shards(w, &bucket, 7).await;
+    let now = in_order(w, 1).await;
+    assert_eq!(now[0], second);
+    merges(w, &second, &now[1]).await;
+    has_shards(w, &bucket, 6).await;
+}
+
+#[when("each node is restarted in turn")]
+async fn when_restarted(w: &mut KisekiWorld) {
+    let guard = w.cluster.cluster_guard.as_mut().expect("a cluster");
+    for node in NODES {
+        guard.stop_node(node).await.expect("it stops");
+        guard.restart_node(node).await.expect("it starts");
+    }
+}
+
+#[then("objects are replaced and deleted on every node")]
+async fn then_changed(w: &mut KisekiWorld) {
+    let (bucket, mut names) = w.by_itself.buckets.remove(0);
+    let http = client(w);
+    for (name, node) in names.iter().zip(NODES.into_iter().cycle()).take(12) {
+        let put = http.put(url(w, node, &bucket, name)).body(name.clone());
+        answered(put).await;
+    }
+    let gone = names.split_off(48);
+    for (name, node) in gone.iter().zip(NODES.into_iter().cycle()) {
+        answered(http.delete(url(w, node, &bucket, name))).await;
+    }
+    for name in &gone {
+        for node in NODES {
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                let got = http.get(url(w, node, &bucket, name)).send().await;
+                let status = got.expect("an answer").status().as_u16();
+                if status == 404 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "node-{node}: {name}: {status}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    w.by_itself.buckets.push((bucket, names));
+}
+
+#[then("the audit log says that both shards were closed")]
+async fn then_closed_on_record(w: &mut KisekiWorld) {
+    let deadline = Instant::now() + PATIENCE;
+    for shard in &w.by_itself.merged {
+        let begins = format!("shard {shard}, merged into ");
+        loop {
+            let mut said = Vec::new();
+            for node in cluster(w).running_nodes() {
+                let events = audit_events_on_node(node).await;
+                let text = events.iter().filter_map(|e| e["description"].as_str());
+                said.extend(text.map(str::to_owned));
+            }
+            let closed = |t: &String| t.starts_with(&begins) && t.ends_with(": closed");
+            if said.iter().any(closed) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{shard}: {said:#?}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
 }

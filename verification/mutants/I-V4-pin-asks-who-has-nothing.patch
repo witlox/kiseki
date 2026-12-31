@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pins.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pins.rs
+@@ -337,7 +337,7 @@
+             for step in self.steps_of(&log, &ns).await? {
+                 let mut asked = Vec::new();
+                 for shard in step {
+-                    if !has_nothing(&log, shard).await {
++                    if true {
+                         asked.push(shard);
+                     }
+                 }

@@ -365,9 +365,10 @@ async fn a_snapshot_without_pins_is_read() {
         at,
         whole,
     }];
-    // The leases come after the pins.
+    // The leases and the counts come after the pins.
     let mut none = postcard::to_stdvec(&shard.state.pins).unwrap();
     none.extend(postcard::to_stdvec(&shard.state.leases).unwrap());
+    none.extend(postcard::to_stdvec(&shard.state.counts).unwrap());
     let mut to = Shard::new();
     to.pin(1).unwrap();
     let cut = |data: &mut Vec<u8>| {
@@ -386,7 +387,8 @@ async fn a_snapshot_without_leases_is_read() {
     let mut shard = Shard::new();
     shard.create(CHUNK);
     shard.pin(1).unwrap();
-    let none = postcard::to_stdvec(&shard.state.leases).unwrap();
+    let mut none = postcard::to_stdvec(&shard.state.leases).unwrap();
+    none.extend(postcard::to_stdvec(&shard.state.counts).unwrap());
     let cut = |data: &mut Vec<u8>| {
         assert!(data.ends_with(&none));
         data.truncate(data.len() - none.len());

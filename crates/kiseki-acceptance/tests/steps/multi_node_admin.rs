@@ -485,6 +485,20 @@ pub async fn range_of(w: &mut KisekiWorld, shard: &str) -> (Vec<u8>, Vec<u8>) {
     (info.range_start, info.range_end)
 }
 
+/// Whether a shard that was merged into another has no keys any more, as node-1 says. It is closed a
+/// minute or so after the merge, once no node needs its log (ADR-034 §2b): then it is not there.
+pub async fn has_no_keys(w: &mut KisekiWorld, merged: &str) -> bool {
+    let mut client = admin_client_for_port(node1_admin_port(w)).await;
+    let ask = pb::GetShardRequest {
+        shard_id: merged.to_owned(),
+    };
+    match client.get_shard(ask).await.map(tonic::Response::into_inner) {
+        Ok(info) => info.range_start == info.range_end,
+        Err(e) if e.code() == tonic::Code::NotFound => true,
+        Err(e) => panic!("GetShard({merged}): {e:?}"),
+    }
+}
+
 #[when(regex = r"^the operator requests a drain of node-(\d+) via node-1's admin HTTP API$")]
 async fn when_operator_requests_drain(w: &mut KisekiWorld, node_id: u64) {
     let guard = cluster(w);
@@ -2831,20 +2845,39 @@ pub(crate) async fn mtls_control_client(
     port: u16,
     cert: &crate::steps::mtls_certs::TenantClientCert,
 ) -> kiseki_proto::v1::control_service_client::ControlServiceClient<Channel> {
+    let channel = mtls_channel(certs, port, cert).await;
+    kiseki_proto::v1::control_service_client::ControlServiceClient::new(channel)
+}
+
+/// `StorageAdminService` of a node of an mTLS cluster, as a cluster admin.
+pub(crate) async fn mtls_storage_admin(
+    guard: &crate::steps::cluster_harness::ClusterHarness,
+    node: u64,
+) -> StorageAdminServiceClient<Channel> {
+    let certs = guard.mtls_certs().expect("an mTLS cluster");
+    let port = guard.node(node).ports.grpc_data;
+    let cert = certs.mint_admin_cert("ops-shards");
+    StorageAdminServiceClient::new(mtls_channel(certs, port, &cert).await)
+}
+
+async fn mtls_channel(
+    certs: &crate::steps::mtls_certs::MtlsCerts,
+    port: u16,
+    cert: &crate::steps::mtls_certs::TenantClientCert,
+) -> Channel {
     use tonic::transport::{Certificate, ClientTlsConfig, Identity};
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(certs.ca_pem_text()))
         .identity(Identity::from_pem(&cert.cert_pem, &cert.key_pem))
         .domain_name("localhost");
     let url = format!("https://localhost:{port}");
-    let channel = Endpoint::from_shared(url)
-        .expect("control gRPC endpoint")
+    Endpoint::from_shared(url)
+        .expect("a gRPC endpoint")
         .tls_config(tls)
         .expect("tls config")
         .connect()
         .await
-        .expect("mTLS connect to ControlService");
-    kiseki_proto::v1::control_service_client::ControlServiceClient::new(channel)
+        .expect("mTLS connect to a node")
 }
 
 /// The tenant whose data the I-A7 scenario asks for.

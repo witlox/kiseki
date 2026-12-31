@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/opener.rs
++++ b/crates/kiseki-server/src/cluster_control/opener.rs
+@@ -111,7 +111,6 @@
+         self.held.retain(|held| *held != gone);
+         if let Err(error) = (self.does)(Job::LetGo(gone)) {
+             tracing::debug!(shard_id = %gone.0, error, "a merged shard does not end yet; trying again");
+-            self.held.push(gone);
+         }
+     }
+ 

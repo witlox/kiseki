@@ -175,6 +175,14 @@ impl LogOps for InstrumentedLogOps {
             .await
     }
 
+    async fn counts_went_to(&self, shard_id: ShardId) -> Result<Option<ShardId>, LogError> {
+        self.inner.counts_went_to(shard_id).await
+    }
+
+    fn closed(&self, shard_id: ShardId) -> Option<crate::counts::ClosedShard> {
+        self.inner.closed(shard_id)
+    }
+
     /// ADR-047 decoupled-ack quorum intent-write — delegate to the inner
     /// store so a wrapped [`crate::RaftShardStore`] still reaches its real
     /// implementation (the trait default would otherwise mask it as

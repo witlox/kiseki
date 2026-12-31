@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -921,7 +921,7 @@
+     fn take_row(&mut self, key: (OrgId, ChunkId), row: &ClusterChunkStateEntry) {
+         if let Some(own) = self.cluster_chunk_state.get_mut(&key) {
+             if !own.tombstoned {
+-                own.refcount = own.refcount.saturating_add(row.refcount);
++                own.refcount = own.refcount.max(row.refcount);
+                 return;
+             }
+         }

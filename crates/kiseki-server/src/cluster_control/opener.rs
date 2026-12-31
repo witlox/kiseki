@@ -21,6 +21,8 @@ pub(crate) enum Job {
     Close(ShardId),
     /// Delete the files of such a shard.
     Remove(ShardId),
+    /// End a merged shard that no node needs any more, and delete its files (ADR-034 §2b).
+    LetGo(ShardId),
 }
 
 /// How often a shard is tried that could not be opened.
@@ -83,6 +85,8 @@ struct Work<W> {
     shared: Arc<Shared>,
     /// In the order in which they were asked for, so none comes before its parent.
     failed: Vec<Failed>,
+    /// The merged shards that cannot end yet.
+    held: Vec<ShardId>,
 }
 
 impl<W: Fn(Job) -> Result<(), String>> Work<W> {
@@ -95,6 +99,19 @@ impl<W: Fn(Job) -> Result<(), String>> Work<W> {
                 self.other(job);
             }
             Job::Remove(_) => self.other(job),
+            Job::LetGo(gone) => {
+                self.failed.retain(|f| f.new != gone);
+                self.shared.over(gone);
+                self.let_go(gone);
+            }
+        }
+    }
+
+    fn let_go(&mut self, gone: ShardId) {
+        self.held.retain(|held| *held != gone);
+        if let Err(error) = (self.does)(Job::LetGo(gone)) {
+            tracing::debug!(shard_id = %gone.0, error, "a merged shard does not end yet; trying again");
+            self.held.push(gone);
         }
     }
 
@@ -131,12 +148,15 @@ impl<W: Fn(Job) -> Result<(), String>> Work<W> {
             let still = self.open(failed.parent, failed.new, failed.tries);
             self.failed.extend(still);
         }
+        for gone in self.held.clone() {
+            self.let_go(gone);
+        }
     }
 
     fn run(mut self, todo: &mpsc::Receiver<Job>, every: Duration) {
         let mut next = Instant::now() + every;
         loop {
-            let job = if self.failed.is_empty() {
+            let job = if self.failed.is_empty() && self.held.is_empty() {
                 next = Instant::now() + every;
                 todo.recv().map_err(|_| RecvTimeoutError::Disconnected)
             } else {
@@ -173,11 +193,11 @@ impl ShardOpener {
         let ended = Ended(Arc::clone(&shared));
         std::thread::spawn(move || {
             let shared = Arc::clone(&ended.0);
-            let failed = Vec::new();
             Work {
                 does: work,
                 shared,
-                failed,
+                failed: Vec::new(),
+                held: Vec::new(),
             }
             .run(&todo, every);
         });
@@ -330,6 +350,47 @@ mod tests {
             done.try_recv().is_err(),
             "a shard is not opened after it is closed"
         );
+    }
+
+    /// A merged shard ends when it can, and holds up nobody until then.
+    #[test]
+    fn a_merged_shard_is_let_go_when_it_can_be() {
+        let tries = Arc::new(Mutex::new(0));
+        let (did, done) = mpsc::channel();
+        let count = Arc::clone(&tries);
+        let opener = ShardOpener::every(Duration::from_millis(5), move |job| {
+            if job == Job::LetGo(shard(2)) {
+                let mut tries = count.lock().unwrap();
+                *tries += 1;
+                if *tries < 40 {
+                    return Err("its hydrator is still at work".into());
+                }
+            }
+            did.send(job).unwrap();
+            Ok(())
+        });
+        // Asked twice, it is done once more and not twice as often for ever.
+        opener.push(Job::LetGo(shard(2)));
+        opener.push(Job::LetGo(shard(2)));
+        opener.push(open(3));
+        opener.wait_open(shard(3));
+        assert_eq!(done.recv_timeout(SOON), Ok(open(3)));
+        assert_eq!(done.recv_timeout(SOON), Ok(Job::LetGo(shard(2))));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(done.try_recv().is_err());
+        assert_eq!(*tries.lock().unwrap(), 40);
+    }
+
+    /// One that waits to be opened is not opened any more.
+    #[test]
+    fn what_is_let_go_is_not_opened_any_more() {
+        let (opener, in_the_way, done) = blocked(&[2]);
+        opener.push(child(1, 2));
+        opener.push(Job::LetGo(shard(2)));
+        assert_eq!(done.recv_timeout(SOON), Ok(Job::LetGo(shard(2))));
+        in_the_way.lock().unwrap().clear();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(done.try_recv().is_err());
     }
 
     /// What is in the map has to be open, and this node must not wait for ever.

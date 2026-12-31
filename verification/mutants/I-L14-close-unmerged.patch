@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/closed.rs
++++ b/crates/kiseki-server/src/cluster_control/closed.rs
+@@ -33,7 +33,7 @@
+             return (ControlResponse::Applied, false);
+         }
+         let merged = self.merged_shards.get(&shard.0);
+-        let Some(was) = merged.filter(|m| left.counts_in() == Some(m.into)) else {
++        let Some(was) = merged.filter(|_| true) else {
+             let reason = format!("shard {:?} was not merged into that one", shard.0);
+             return (ControlResponse::MergeRejected { reason }, false);
+         };

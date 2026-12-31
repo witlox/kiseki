@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -317,6 +317,7 @@
+                     .closed_as(gone)
+                     .ok_or("nobody said what is left of it")?;
+                 let registry = self.hydrator_registry.get();
++                if registry.is_none() { self.raft_store.retire_shard(gone); return Ok(()); }
+                 let registry = registry.ok_or("the hydrators are not here yet")?;
+                 registry.unregister(gone);
+                 // What it still stores of the shard would be there after others have dropped

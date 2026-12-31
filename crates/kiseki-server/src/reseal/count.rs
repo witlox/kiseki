@@ -57,7 +57,7 @@ impl Counts for ControlRaftRegistry {
 pub(crate) struct Closed {
     /// Nobody can say why. They stay.
     pub(super) unexplained: u64,
-    /// They come from splits that were given up, and are being deleted.
+    /// They come from splits that were given up, or from merges, and are being deleted.
     pub(super) going: u64,
 }
 
@@ -77,12 +77,13 @@ pub(crate) struct OnThisDisk {
 #[async_trait]
 impl Leftovers for OnThisDisk {
     async fn look(&self) -> Result<Closed, String> {
-        // First: one that is given up is closed before anybody can read that it is.
-        let given_up = self.control.state().given_up_shards().await;
+        // First: one that is gone is closed before anybody can read that it is.
+        let mut gone = self.control.state().given_up_shards().await;
+        gone.append(&mut self.control.state().closed_shards().await);
         let found = self.shards.leftovers().map_err(|e| e.to_string())?;
         let mut closed = Closed::default();
         for shard in found.keys() {
-            if given_up.contains(shard) {
+            if gone.contains(shard) {
                 self.opener.remove_files_of(ShardId(*shard));
                 closed.going += 1;
             } else {

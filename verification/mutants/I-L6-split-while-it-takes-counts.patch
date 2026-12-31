@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -455,7 +455,7 @@
+             shard,
+             keys: decide::keys(&record.range_start, &record.range_end),
+             writes: rate.and_then(|rate| rate.per_second(self.pace.window)),
+-            is_busy: busy.contains(&shard) || takes_counts,
++            is_busy: { let _ = takes_counts; busy.contains(&shard) },
+             in_maintenance: state.is_ok_and(|info| info.state == ShardState::Maintenance),
+             waits: memory.waits.waits(shard, Instant::now()),
+         }

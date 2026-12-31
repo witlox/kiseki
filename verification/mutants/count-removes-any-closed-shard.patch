@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/reseal/count.rs
 +++ b/crates/kiseki-server/src/reseal/count.rs
-@@ -82,7 +82,7 @@
+@@ -83,7 +83,7 @@
          let found = self.shards.leftovers().map_err(|e| e.to_string())?;
          let mut closed = Closed::default();
          for shard in found.keys() {
--            if given_up.contains(shard) {
-+            if given_up.contains(shard) || true {
+-            if gone.contains(shard) {
++            if gone.contains(shard) || true {
                  self.opener.remove_files_of(ShardId(*shard));
                  closed.going += 1;
              } else {

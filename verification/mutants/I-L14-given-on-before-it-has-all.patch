@@ -1,0 +1,12 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -722,9 +722,6 @@
+ 
+     fn begin(&mut self, split: Begun) -> LogResponse {
+         // Its counts are not complete, and nobody else could take what is missing.
+-        if self.counts.taking().is_some() {
+-            return LogResponse::SplitForbids;
+-        }
+         let free = crate::shard_kernel::split_admits(self.effective_state().as_u8());
+         if !(free && self.splits.may_begin(split.number)) {
+             return LogResponse::SplitForbids;

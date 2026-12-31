@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1961,7 +1961,6 @@
+         req: Request<pb::LetsGoOfRequest>,
+     ) -> Result<Response<pb::LetsGoOfResponse>, Status> {
+         self.with_obs("StorageAdminService.LetsGoOf", || async move {
+-            self.only_a_node(&req, LETS_GO_OF)?;
+             let id = uuid::Uuid::from_slice(&req.get_ref().shard_id);
+             let id = id.map_err(|_| Status::invalid_argument("LetsGoOf: no shard id"))?;
+             let here = self.closing.as_ref();

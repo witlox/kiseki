@@ -24,6 +24,7 @@ fn entry(of: u128, (start, end): (u8, u8), born_of: &[u128]) -> (ShardId, PinEnt
 
 #[test]
 fn a_pin_has_each_key_once() {
+    let is_whole = |entries: &[_]| are_all(entries, &HashSet::new());
     let (low, high) = (entry(1, (0, 0x80), &[]), entry(2, (0x80, 0xff), &[1]));
     assert!(is_whole(&[high.clone(), low.clone()]));
     assert!(!is_whole(&[]));
@@ -37,9 +38,17 @@ fn a_pin_has_each_key_once() {
 #[test]
 fn a_pin_has_an_entry_where_the_rows_came_from() {
     let upper = entry(2, (0, 0xff), &[1]);
-    assert!(!is_whole(std::slice::from_ref(&upper)));
-    // That one has no keys any more.
-    assert!(is_whole(&[upper, entry(1, (0, 0), &[])]));
+    let alone = std::slice::from_ref(&upper);
+    assert!(!are_all(alone, &HashSet::new()));
+    // It has neither keys nor counts any more.
+    assert!(are_all(alone, &HashSet::from([shard(1)])));
+    assert!(!are_all(alone, &HashSet::from([shard(3)])));
+    // It has no keys any more.
+    let lower = entry(1, (0, 0), &[]);
+    assert!(are_all(&[upper, lower], &HashSet::new()));
+    // It has none any more, but had some when the pin was made.
+    let upper = entry(2, (0x80, 0xff), &[]);
+    assert!(!are_all(&[upper], &HashSet::from([shard(1)])));
 }
 
 #[test]
@@ -52,16 +61,19 @@ fn who_gave_rows_away_has_its_entry_first() {
     let shards = |ids: &[u128]| ids.iter().copied().map(shard).collect::<Vec<_>>();
     let steps = |mapped: &[u128], came_from| in_order(&shards(mapped), &of(came_from));
 
-    assert_eq!(steps(&[2, 1], &[]), Some(vec![shards(&[2, 1])]));
-    // 2 was split off 1, and 3 off 2.
+    assert_eq!(steps(&[2, 1], &[]), [shards(&[2, 1])]);
+    // 2 was split off 1, and 3 off 2. 4 has nothing to do with them.
     let split: &[(u128, &[u128])] = &[(2, &[1]), (3, &[2])];
-    let one_by_one = vec![shards(&[1]), shards(&[2]), shards(&[3])];
-    assert_eq!(steps(&[3, 2, 1], split), Some(one_by_one));
+    let one_by_one = [shards(&[1, 4]), shards(&[2]), shards(&[3])];
+    assert_eq!(steps(&[1, 2, 3, 4], split), one_by_one);
     // 9 was split off 1, and merged into 3.
     let merged: &[(u128, &[u128])] = &[(3, &[9]), (9, &[1])];
-    let ended_first = vec![shards(&[9]), shards(&[1]), shards(&[3])];
-    assert_eq!(steps(&[1, 3], merged), Some(ended_first));
-    assert_eq!(steps(&[1, 2], &[(1, &[2]), (2, &[1])]), None);
+    let ended_first = [shards(&[9]), shards(&[1]), shards(&[3])];
+    assert_eq!(steps(&[1, 3], merged), ended_first);
+    // Both were split off 9, and 9 was then merged into 2, which counts now for what 3 has.
+    let of_one: &[(u128, &[u128])] = &[(2, &[9]), (3, &[9])];
+    let counts_first = [shards(&[9]), shards(&[2]), shards(&[3])];
+    assert_eq!(steps(&[2, 3], of_one), counts_first);
 }
 
 /// ADR-060 D4: a "yes" is good for the 10 s that a pin's chunks outlive it, less what the

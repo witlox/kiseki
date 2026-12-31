@@ -379,6 +379,13 @@ pub enum ControlCommand {
         /// What is changed.
         change: super::by_itself::Change,
     },
+    /// ADR-034 §2b: no node needs the log of a merged shard any more, so it goes.
+    CloseMerged {
+        /// The shard.
+        shard_id: ShardId,
+        /// What answers in its place.
+        left: kiseki_log::counts::ClosedShard,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -629,6 +636,10 @@ impl std::fmt::Display for ControlCommand {
             } => write!(f, "SetCompression(org={org}, on={on})"),
             Self::SetQuota { whose, change } => write!(f, "SetQuota({whose:?}, {change:?})"),
             Self::SetSplitsByItself { change } => write!(f, "SetSplitsByItself({change:?})"),
+            Self::CloseMerged {
+                shard_id: ShardId(shard),
+                ..
+            } => write!(f, "CloseMerged(shard={shard})"),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

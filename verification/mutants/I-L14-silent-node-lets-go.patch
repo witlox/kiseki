@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/closing.rs
++++ b/crates/kiseki-server/src/closing.rs
+@@ -176,7 +176,8 @@
+         for (node, says) in self.ask(shard).await {
+             match says {
+                 Says::Yes => {}
+-                Says::No(why) | Says::Nothing(why) => return Err(format!("node {node}: {why}")),
++                Says::No(why) => return Err(format!("node {node}: {why}")),
++                Says::Nothing(_) => {}
+             }
+         }
+         let what = audit_text!["shard ", shard, ", merged into ", merged.into, ": closed"];

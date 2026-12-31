@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -2117,7 +2117,7 @@
+                 }
+                 // Before the shards that were split off from one of them.
+                 for (shard, closed) in &closed {
+-                    hook.on_close_merged(ShardId(*shard), &closed.left);
++                    let _ = (shard, closed);
+                 }
+                 for cmd in &creations {
+                     super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);

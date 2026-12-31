@@ -62,11 +62,13 @@ async fn missing_here(
     // The references of a row that came with a split are counted where it was
     // (ADR-033 §3a). One that is not hosted here says nothing.
     for split in log.shard_health(shard).await.map_err(text)?.born {
-        states.extend(
-            log.cluster_chunk_state_iter(split.of)
-                .await
-                .unwrap_or_default(),
-        );
+        // While a merge hands the counts over, both shards have them.
+        let mut counted_in = Some(split.of);
+        while let Some(of) = counted_in {
+            let rows = log.cluster_chunk_state_iter(of).await;
+            states.extend(rows.unwrap_or_default());
+            counted_in = log.counts_went_to(of).await.unwrap_or_default();
+        }
     }
     let in_chunk_store: HashSet<_> = states
         .into_iter()

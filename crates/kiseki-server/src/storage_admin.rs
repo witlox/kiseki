@@ -91,6 +91,8 @@ pub struct StorageAdminGrpc {
     forced: Option<Forced>,
     /// See [`Self::with_splits_by_itself`].
     by_itself: Option<(crate::by_itself::Settings, crate::by_itself::room::Room)>,
+    /// See [`Self::with_closing`].
+    closing: Option<crate::closing::Here>,
     /// See [`Self::with_quota_counts`].
     counted: Option<(Arc<CompositionStore>, Arc<Rates>)>,
     /// Whether the cluster runs under the production profile. Production
@@ -177,6 +179,7 @@ impl StorageAdminGrpc {
     pub fn for_tests() -> Self {
         Self {
             by_itself: None,
+            closing: None,
             chunk_store: None,
             cluster_nodes: Vec::new(),
             self_node_id: 0,
@@ -602,6 +605,14 @@ impl StorageAdminGrpc {
         room: crate::by_itself::room::Room,
     ) -> Self {
         self.by_itself = Some((settings, room));
+        self
+    }
+
+    /// With what this node has of merged shards, to tell whether it needs one no more
+    /// (ADR-034 §2b).
+    #[must_use]
+    pub(crate) fn with_closing(mut self, here: crate::closing::Here) -> Self {
+        self.closing = Some(here);
         self
     }
 
@@ -1539,13 +1550,6 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::SplitShardRequest>,
     ) -> Result<Response<pb::SplitShardResponse>, Status> {
         self.with_obs("StorageAdminService.SplitShard", || async move {
-            // ADR-033 §4 + split escalation (2026-12-15, option 1): a
-            // split writes the source shard's Raft group and the new
-            // shard's, so it runs on the source shard's leader. What it
-            // writes to the control plane, `submit_control` forwards.
-            if let Some(forwarded) = self.forward_split_to_source_leader(&req).await? {
-                return Ok(forwarded);
-            }
             let log = self.log_store.as_ref().ok_or_else(|| {
                 Status::failed_precondition(
                     "StorageAdminService.SplitShard: log_store dep not wired",
@@ -1781,6 +1785,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 ));
             }
             first_touch_shape(&ctrl.state(), &voters, &cmd).await?;
+            self.are_its_voters(&cmd).await?;
             self.is_decided(ctrl, &cmd).await?;
             let cmd = cmd
                 .stamped_by_leader(kiseki_control::iam::wall_clock_ms())
@@ -1946,6 +1951,25 @@ impl StorageAdminService for StorageAdminGrpc {
             Ok(Response::new(pb::RoomForAShardResponse {
                 room: says.room,
                 used_as_files: as_files.map(|ns| ns.0.as_bytes().to_vec()).collect(),
+            }))
+        })
+        .await
+    }
+
+    async fn lets_go_of(
+        &self,
+        req: Request<pb::LetsGoOfRequest>,
+    ) -> Result<Response<pb::LetsGoOfResponse>, Status> {
+        self.with_obs("StorageAdminService.LetsGoOf", || async move {
+            self.only_a_node(&req, LETS_GO_OF)?;
+            let id = uuid::Uuid::from_slice(&req.get_ref().shard_id);
+            let id = id.map_err(|_| Status::invalid_argument("LetsGoOf: no shard id"))?;
+            let here = self.closing.as_ref();
+            let here = here.ok_or_else(|| Status::unimplemented("no merges on this node"))?;
+            let says = here.lets_go_of(ShardId(id)).await;
+            Ok(Response::new(pb::LetsGoOfResponse {
+                yes: says.is_ok(),
+                because: says.err().unwrap_or_default(),
             }))
         })
         .await
@@ -2334,37 +2358,59 @@ impl StorageAdminGrpc {
             .map(|(_, addr)| addr.clone())
     }
 
-    /// The node that should run a topology operation on `shard`: its Raft
-    /// leader. `None` means run here — this node leads it, the request was
-    /// already forwarded once (no second hop), there is no cluster wiring,
-    /// or no leader appeared within ~3 s (the local path then retries and
-    /// surfaces the error).
-    async fn shard_leader_elsewhere(
-        &self,
-        meta: &tonic::metadata::MetadataMap,
+    /// The leader and the voters of `shard`, which the new shard of a split gets too. A leader is
+    /// waited for.
+    async fn who_splits(
+        store: &kiseki_log::RaftShardStore,
         shard: ShardId,
-    ) -> Option<(u64, String)> {
-        if meta.contains_key(ADMIN_FORWARDED_HEADER)
-            || self.cluster_control.is_none()
-            || self.admin_peers.is_empty()
-        {
-            return None;
-        }
-        let log = self.log_store.as_ref()?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    ) -> Result<(u64, Vec<u64>), Status> {
+        let deadline = std::time::Instant::now() + LEADER_SEEN_WITHIN;
         loop {
-            if let Ok(info) = log.shard_health(shard).await {
-                if let Some(leader) = info.leader {
-                    if leader.0 == self.self_node_id {
-                        return None;
-                    }
-                    return self.admin_addr_of(leader.0).map(|a| (leader.0, a));
-                }
+            let view = store.membership_view(shard);
+            let voters = view.map_or_else(Vec::new, |view| view.voters.into_iter().collect());
+            // It can be one that has just left.
+            let leader = store.shard_leader(shard).filter(|l| voters.contains(l));
+            if let Some(leader) = leader {
+                return Ok((leader, voters));
             }
             if std::time::Instant::now() >= deadline {
-                return None;
+                let why = format!("SplitShard: shard {} has no leader", shard.0);
+                return Err(Status::unavailable(why));
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The members of a new shard are the voters of the one that is split, as this node's replica
+    /// has them, and not what the node that forwards the split says (D41).
+    async fn are_its_voters(
+        &self,
+        cmd: &crate::cluster_control::ControlCommand,
+    ) -> Result<(), Status> {
+        let crate::cluster_control::ControlCommand::PrepareSplit {
+            source_shard_id: source,
+            new_members: members,
+            ..
+        } = cmd
+        else {
+            return Ok(());
+        };
+        let Some(store) = self.raft_store.as_ref() else {
+            return Ok(());
+        };
+        let members: std::collections::BTreeSet<u64> = members.iter().map(|m| m.0).collect();
+        let deadline = std::time::Instant::now() + SPLIT_SEEN_WITHIN;
+        loop {
+            let view = store.membership_view(*source);
+            if view.is_some_and(|view| view.voters.into_iter().eq(members.iter().copied())) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Status::unavailable(format!(
+                    "SubmitControlCommand: {cmd}: the shard has other voters on this node"
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 
@@ -2444,8 +2490,7 @@ impl StorageAdminGrpc {
         )))
     }
 
-    /// Split `shard` into itself and `new` (I-L17, ADR-033 §3a). This node
-    /// leads it. The control plane reserves the split, and the split driver
+    /// Split `shard` into itself and `new` (I-L17, ADR-033 §3a). The control plane reserves the split, and the split driver
     /// ([`crate::split_driver`]) carries it through; here it is only awaited.
     async fn split_in_cluster(
         &self,
@@ -2472,14 +2517,13 @@ impl StorageAdminGrpc {
             refused(kiseki_log::error::LogError::ShardRangeIndivisible(shard).to_string())
         })?;
         // The new shard's rows come from the source's nodes.
-        let members = raft_store.membership_view(shard);
-        let members = members.map_or_else(Vec::new, |view| view.voters.into_iter().collect());
+        let (leader, members) = Self::who_splits(raft_store, shard).await?;
         let cmd = crate::cluster_control::ControlCommand::PrepareSplit {
             namespace_id: namespace_id.clone(),
             source_shard_id: shard,
             new_shard_id: new,
             midpoint,
-            new_leader: kiseki_common::ids::NodeId(self.self_node_id),
+            new_leader: kiseki_common::ids::NodeId(leader),
             new_members: members
                 .into_iter()
                 .map(kiseki_common::ids::NodeId)
@@ -2523,39 +2567,6 @@ impl StorageAdminGrpc {
              when it is made",
             new.0
         )))
-    }
-
-    /// Forward `SplitShard` to the source shard's leader, once.
-    #[tracing::instrument(skip(self, req), fields(self_node_id = self.self_node_id))]
-    async fn forward_split_to_source_leader(
-        &self,
-        req: &Request<pb::SplitShardRequest>,
-    ) -> Result<Option<Response<pb::SplitShardResponse>>, Status> {
-        let Ok(shard) = parse_shard_id(&req.get_ref().shard_id) else {
-            return Ok(None);
-        };
-        let Some((leader_id, addr)) = self.shard_leader_elsewhere(req.metadata(), shard).await
-        else {
-            return Ok(None);
-        };
-        tracing::debug!(
-            leader_id,
-            "SplitShard: forwarding to the source shard's leader"
-        );
-        if let Some(m) = self.cluster_control_metrics.as_ref() {
-            m.record_forwarded(crate::cluster_control::metrics::op::RECORD_SPLIT);
-        }
-        let mut fwd = Request::new(req.get_ref().clone());
-        fwd.metadata_mut().insert(
-            ADMIN_FORWARDED_HEADER,
-            tonic::metadata::MetadataValue::from_static("1"),
-        );
-        let mut client = open_admin_channel(&addr, self.peer_tls.as_ref()).await?;
-        let resp = client
-            .split_shard(fwd)
-            .await
-            .map_err(|s| forwarded_admin_status("SplitShard", leader_id, &addr, &s))?;
-        Ok(Some(resp))
     }
 
     /// Merge `lower` into `upper` (I-L14, ADR-034 §2a). The control plane
@@ -2649,7 +2660,13 @@ impl StorageAdminGrpc {
                             })
                             .await
                         {
-                            Ok(_) => return Ok(None),
+                            Ok(_) => {
+                                if let Some(m) = self.cluster_control_metrics.as_ref() {
+                                    let op = crate::cluster_control::metrics::ClusterControlMetrics::op_label(&cmd);
+                                    m.record_forwarded(op);
+                                }
+                                return Ok(None);
+                            }
                             // A definitive refusal keeps its code and is not
                             // retried; only transient failures are.
                             Err(s) if !forward_error_is_transient(s.code()) => {
@@ -2735,33 +2752,6 @@ impl StorageAdminGrpc {
     }
 }
 
-/// Re-wrap a downstream `Status` from a forwarded admin RPC while
-/// PRESERVING its gRPC code. The leader's typed refusal (e.g.
-/// `FAILED_PRECONDITION` for `DeltaLogPruned`, GH #223/#237) must
-/// reach the originating client unchanged — blanket-rewrapping as
-/// `Unavailable` destroys the error contract at the admin boundary
-/// and turns a permanent refusal into a retry-forever signal.
-///
-/// Only genuine transport faults become `Unavailable`: tonic
-/// surfaces client-side transport failures mid-RPC as
-/// `Code::Unknown` (h2 / hyper errors carry no gRPC status), and
-/// connect failures are already mapped in `open_admin_channel`. Our
-/// admin handlers never return `Unknown` deliberately — every typed
-/// error maps to a specific code (`kiseki_log::grpc::to_status`).
-fn forwarded_admin_status(op: &str, leader_id: u64, leader_addr: &str, s: &Status) -> Status {
-    let code = match s.code() {
-        Code::Unknown => Code::Unavailable,
-        c => c,
-    };
-    Status::new(
-        code,
-        format!(
-            "{op}: forward to leader node-{leader_id} ({leader_addr}): {}",
-            s.message(),
-        ),
-    )
-}
-
 /// Build a plaintext tonic gRPC channel to a peer's data-port and
 /// wrap it in a `StorageAdminServiceClient`. Used by the forwarding
 /// path that sends non-leader admin RPCs to the control-plane
@@ -2770,13 +2760,11 @@ fn forwarded_admin_status(op: &str, leader_id: u64, leader_addr: &str, s: &Statu
 /// Plaintext today because the BDD harness boots without mTLS and
 /// production mTLS is wired separately on the data port; the same
 /// helper would gain a TLS branch when admin-cluster mTLS lands.
-/// Set on an admin RPC forwarded to the node that leads the shard, so the
-/// receiver runs it locally instead of forwarding again.
-const ADMIN_FORWARDED_HEADER: &str = "x-kiseki-admin-forwarded";
-
-/// How long `SplitShard` waits for the split, or for a refusal. Shorter than a
-/// forwarded call lasts ([`open_admin_channel`]). The split goes on without it.
+/// How long `SplitShard` waits for the split, or for a refusal. The split goes on without it.
 const SPLIT_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(18);
+
+/// How long `SplitShard` waits for a leader of the shard.
+const LEADER_SEEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How far this node's replica of a shard's log may be behind the shard's
 /// leader when that reports the outcome of a split.
@@ -2842,6 +2830,8 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::SetQuota { .. }
         // And which shards are split by themselves (I-L6): an admin's, at the leader.
         | C::SetSplitsByItself { .. }
+        // The leader's own, once it has asked every node (ADR-034 §2b).
+        | C::CloseMerged { .. }
         // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.
         | C::SetAdvisoryPolicy { .. }
         // A cluster admin's, whom the leader asks for a certificate: no node speaks
@@ -3078,9 +3068,8 @@ async fn first_touch_shape(
 ///   unbound, as before (ADR-025 amended).
 /// - A fabric id must bind to exactly one current control-plane voter
 ///   other than this node: a leader never forwards to itself.
-/// - A `PrepareSplit` names its new shard's leader; the source leader that
-///   forwards it names itself, so `new_leader` must be the caller. What
-///   follows is bound by the reservation that it makes.
+/// - A `PrepareSplit` is looked at by `are_its_voters`. What follows is bound by the reservation
+///   that it makes.
 /// - A `RecordKeyCount` is about the caller's own disks.
 ///
 /// Returns the caller's voter id, or `None` for an unbound dev/test call.
@@ -3102,15 +3091,6 @@ fn admit_control_forward(
     let Some(caller) = caller else {
         return Ok(None);
     };
-    if let crate::cluster_control::ControlCommand::PrepareSplit { new_leader, .. } = cmd {
-        if new_leader.0 != caller {
-            return Err(denied(format!(
-                "a forwarded split must name its caller (node {caller}) as the new \
-                 shard's leader, not node {}",
-                new_leader.0
-            )));
-        }
-    }
     if let crate::cluster_control::ControlCommand::RecordKeyCount { node, .. } = cmd {
         if node.0 != caller {
             return Err(denied(format!(
@@ -3442,6 +3422,9 @@ pub const HAS_SHARD: &str = "HasShard";
 /// What the leader of the control plane asks before a shard is split by itself (ADR-033 §3b).
 pub const ROOM_FOR_A_SHARD: &str = "RoomForAShard";
 
+/// What the leader of the control plane asks before a merged shard is closed (ADR-034 §2b).
+pub const LETS_GO_OF: &str = "LetsGoOf";
+
 /// The internal node-to-node RPC (ADR-025, 2026-12-15 amendment).
 pub const SUBMIT_CONTROL_COMMAND: &str = "SubmitControlCommand";
 
@@ -3488,6 +3471,7 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
         QUOTA_COUNTS,
         HAS_SHARD,
         ROOM_FOR_A_SHARD,
+        LETS_GO_OF,
         FORWARD_AUDIT_EVENT,
         OPERATION_RECORDS,
     ]
@@ -4104,6 +4088,7 @@ mod tests {
         assert!(authorize(Some(&node), QUOTA_COUNTS).is_ok());
         assert!(authorize(Some(&node), HAS_SHARD).is_ok());
         assert!(authorize(Some(&node), ROOM_FOR_A_SHARD).is_ok());
+        assert!(authorize(Some(&node), LETS_GO_OF).is_ok());
         for (cert, rpc) in [
             (&admin, SUBMIT_CONTROL_COMMAND),
             (&admin, REFRESH_PROVIDER_KEYS),
@@ -4113,6 +4098,7 @@ mod tests {
             (&admin, QUOTA_COUNTS),
             (&admin, HAS_SHARD),
             (&admin, ROOM_FOR_A_SHARD),
+            (&admin, LETS_GO_OF),
             (&node, "SetSplitsByItself"),
             (
                 &role_cert("ops-carol", "sre-incident-response"),
@@ -4195,6 +4181,11 @@ mod tests {
             assert_eq!(refused.code(), code, "{refused}");
             let room = Request::new(pb::RoomForAShardRequest::default());
             let refused = grpc.room_for_a_shard(room).await.unwrap_err();
+            assert_eq!(refused.code(), code, "{refused}");
+            let gone = Request::new(pb::LetsGoOfRequest {
+                shard_id: vec![1; 16],
+            });
+            let refused = grpc.lets_go_of(gone).await.unwrap_err();
             assert_eq!(refused.code(), code, "{refused}");
             let shard = pb::HasShardRequest {
                 shard_id: vec![1; 16],
@@ -4409,71 +4400,6 @@ mod tests {
     // ====================================================================
     // Leader-forwarding status preservation (GH #223/#237 boundary)
     // ====================================================================
-
-    /// The leader's typed refusal must survive the forward: a
-    /// downstream `FAILED_PRECONDITION` (e.g. `DeltaLogPruned`) stays
-    /// `FAILED_PRECONDITION` at the originating node's boundary —
-    /// blanket `Unavailable` rewrapping broke the #237 refusal
-    /// scenario even though the refusal itself worked end-to-end.
-    #[test]
-    fn forwarded_failed_precondition_keeps_its_code() {
-        let downstream = Status::failed_precondition(
-            "delta log pruned: SplitShard on shard X refused (DeltaLogPruned)",
-        );
-        let s = forwarded_admin_status("SplitShard", 2, "127.0.0.1:7001", &downstream);
-        assert_eq!(
-            s.code(),
-            Code::FailedPrecondition,
-            "forwarded refusal must keep the downstream code; got {:?}: {}",
-            s.code(),
-            s.message(),
-        );
-        assert!(
-            s.message().contains("pruned"),
-            "downstream message preserved: {}",
-            s.message(),
-        );
-        assert!(
-            s.message().contains("forward to leader node-2"),
-            "forwarding context retained: {}",
-            s.message(),
-        );
-    }
-
-    /// Other typed codes pass through unchanged too (the fix is
-    /// code-agnostic, not a `FAILED_PRECONDITION` special case).
-    #[test]
-    fn forwarded_typed_codes_pass_through() {
-        for code in [
-            Code::NotFound,
-            Code::InvalidArgument,
-            Code::ResourceExhausted,
-            Code::Unavailable,
-        ] {
-            let s = forwarded_admin_status(
-                "MergeShards",
-                3,
-                "127.0.0.1:7002",
-                &Status::new(code, "typed downstream error"),
-            );
-            assert_eq!(s.code(), code, "{code:?} must pass through the forward");
-        }
-    }
-
-    /// Client-side transport faults (tonic surfaces them as `Unknown`
-    /// — no gRPC status came back) are the one case that SHOULD map
-    /// to `Unavailable`: retry-friendly, honest about the cause.
-    #[test]
-    fn forwarded_transport_fault_becomes_unavailable() {
-        let s = forwarded_admin_status(
-            "SplitShard",
-            2,
-            "127.0.0.1:7001",
-            &Status::unknown("transport error: connection reset"),
-        );
-        assert_eq!(s.code(), Code::Unavailable);
-        assert!(s.message().contains("transport error"));
-    }
 
     #[tokio::test]
     async fn get_pool_finds_by_name() {
@@ -6200,6 +6126,17 @@ mod tests {
         assert_eq!(forward(&abandon).await, None);
         assert!(ctrl.state().prepared_split(source).await.is_none());
         assert_eq!(forward(&abandon).await, None, "a repetition");
+        let another = |members: &[u64]| {
+            let mut another = split.clone();
+            another.new = ShardId(uuid::Uuid::from_u128(7));
+            another.members = members.iter().copied().map(NodeId).collect();
+            another.prepare()
+        };
+        for members in [&[1, 2][..], &[2], &[]] {
+            let answer = forward(&another(members)).await;
+            assert_eq!(answer, unavailable, "not the voters: {members:?}");
+        }
+        assert_eq!(forward(&another(&[1])).await, None);
         let refused = Some(tonic::Code::FailedPrecondition);
         assert_eq!(forward(&split.record()).await, refused, "given up");
         // Its first answer was lost, and the second try finds the id used.
@@ -6378,14 +6315,6 @@ mod tests {
         let hold = C::ReleaseRetentionHold {
             hold_id: "h".into(),
         };
-        let split = |leader| C::PrepareSplit {
-            namespace_id: "ns".into(),
-            source_shard_id: ShardId(uuid::Uuid::from_u128(1)),
-            new_shard_id: ShardId(uuid::Uuid::from_u128(2)),
-            midpoint: [0x7f; 32],
-            new_leader: NodeId(leader),
-            new_members: Vec::new(),
-        };
         let code = |r: Result<Option<u64>, Status>| r.map_err(|e| e.code());
         // Plaintext: refused in production, unbound in dev and test.
         assert_eq!(
@@ -6425,27 +6354,6 @@ mod tests {
                 &voters,
                 1,
                 &hold
-            )),
-            Err(tonic::Code::PermissionDenied)
-        );
-        // A split names its caller as the new shard's leader, and no other.
-        assert_eq!(
-            code(admit_control_forward(
-                Some("node-2.cluster"),
-                true,
-                &voters,
-                1,
-                &split(2)
-            )),
-            Ok(Some(2))
-        );
-        assert_eq!(
-            code(admit_control_forward(
-                Some("node-2.cluster"),
-                true,
-                &voters,
-                1,
-                &split(3)
             )),
             Err(tonic::Code::PermissionDenied)
         );
@@ -7077,6 +6985,16 @@ mod tests {
                 false,
             ),
             (
+                C::CloseMerged {
+                    shard_id: sid(1),
+                    left: kiseki_log::counts::ClosedShard {
+                        tenant: OrgId(uuid::Uuid::from_u128(1)),
+                        gave_to: vec![sid(2)],
+                    },
+                },
+                false,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -7125,7 +7043,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 35, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 36, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -7173,6 +7091,7 @@ mod tests {
             "SetCompression",
             "SetQuota",
             "SetSplitsByItself",
+            "CloseMerged",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);
@@ -7588,9 +7507,9 @@ mod tests {
     /// `ListForcedRemovals`, and the internal `MissingVoters` and
     /// `ForcedRemovalHolds` (35); I-T2 the internal `QuotaCounts` (38); I-L6 the
     /// internal `HasShard` and `RoomForAShard`, and `GetSplitsByItself` and
-    /// `SetSplitsByItself` (42).
+    /// `SetSplitsByItself` (42); ADR-034 §2b the internal `LetsGoOf` (43).
     #[test]
-    fn proto_declares_exactly_42_rpcs() {
+    fn proto_declares_exactly_43_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7604,8 +7523,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 42,
-            "storage_admin.proto must declare exactly 42 RPCs; found {rpc_count}",
+            rpc_count, 43,
+            "storage_admin.proto must declare exactly 43 RPCs; found {rpc_count}",
         );
     }
 

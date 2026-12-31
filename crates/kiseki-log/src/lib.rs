@@ -18,6 +18,7 @@
 pub mod auto_split;
 pub mod committer_pipeline;
 pub mod compaction_worker;
+pub mod counts;
 pub mod delta;
 pub mod error;
 pub mod fence;

@@ -24,8 +24,7 @@ one of these, and so on: such a shard is in no map and still counts the referenc
 *Order.* A shard that rows came from gets its entry before the shard that has them now, by the line of splits and merges that a
 shard was born from. An object that is deleted between the two entries is then in no prefix, or its chunks are kept.
 
-A pin holds if the ranges of its entries tile the namespace's key space, without a gap and without an overlap, and every shard in the
-line of one of them has an entry. If a split or merge came between, the entries are released and made anew.
+A pin holds if the ranges of its entries tile the namespace's key space, without a gap and without an overlap, and every shard in the line of one of them has an entry. *Since ADR-034 §2b rev 3:* a shard whose counts have gone to the one that it was merged into needs none, and gets none from then on. The entries are made in the order of the keys. If a split or merge came between, the entries are released and made anew.
 
 **D2. How long.** The client says how long, up to the namespace's longest, and 60 s if it says nothing (`clamp_pin_ttl_ms`).
 The longest is 5 minutes unless the tenant's admin sets less for the namespace; 0 means no pins. A pin ends when it is released, or when its time is over. Nobody

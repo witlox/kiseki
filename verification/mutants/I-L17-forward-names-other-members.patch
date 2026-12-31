@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1785,7 +1785,6 @@
+                 ));
+             }
+             first_touch_shape(&ctrl.state(), &voters, &cmd).await?;
+-            self.are_its_voters(&cmd).await?;
+             self.is_decided(ctrl, &cmd).await?;
+             let cmd = cmd
+                 .stamped_by_leader(kiseki_control::iam::wall_clock_ms())

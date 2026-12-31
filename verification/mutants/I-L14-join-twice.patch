@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -653,7 +653,7 @@
+@@ -838,7 +838,7 @@
              return LogResponse::SplitForbids;
-         };
+         }
          let same = |b: &Born| (b.of, b.cut) == (from.of, from.cut);
 -        if self.born.iter().any(same) {
 +        if false && self.born.iter().any(same) {

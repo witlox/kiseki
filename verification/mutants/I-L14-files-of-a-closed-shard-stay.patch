@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -328,7 +328,7 @@
+                 if !self.raft_store.retire_shard(gone) {
+                     return Err("its Raft group still writes".into());
+                 }
+-                let gone = self.raft_store.remove_leftovers(gone);
++                let gone: std::io::Result<()> = { let _ = gone; Ok(()) };
+                 gone.map_err(|e| format!("its files cannot be deleted: {e}"))?;
+             }
+         }

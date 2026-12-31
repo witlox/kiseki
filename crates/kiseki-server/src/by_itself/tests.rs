@@ -241,6 +241,35 @@ impl There {
     }
 }
 
+/// ADR-034 §2b: its log would refuse the split, and an id and two hours would be lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_that_is_taking_counts_is_not_split_yet() {
+    std::env::set_var("KISEKI_MIN_ACKS", "1");
+    let mut there = There::new().await.with(1, 0).await.with(2, 10).await;
+    let (lower, upper) = (sid(101), sid(102));
+    let store = Arc::clone(&there.by.store);
+    let mut middle = [0; 32];
+    middle[0] = 0x80;
+    store.tell_range(lower, [0; 32], middle).await.unwrap();
+    store.tell_range(upper, middle, [0xff; 32]).await.unwrap();
+    store.begin_merge(lower, 1, upper).await.unwrap();
+    // What is settled lags the clock.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !store.has_joined(upper, lower).await {
+        assert!(Instant::now() < deadline, "never: the join");
+        let _ = store.join(upper, lower).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(store.counts(upper).await.unwrap().taking().is_some());
+    there.decides().await;
+    assert_eq!((there.split().await, there.records().len()), (vec![], 0));
+    store.seal_counts(lower, 1).await.unwrap();
+    store.take_counts(upper).await.unwrap();
+    assert!(store.counts(upper).await.unwrap().taking().is_none());
+    there.decides().await;
+    assert_eq!(there.split().await, [upper]);
+}
+
 /// `I-L6`, `I-A7`: with the voters and the leader that it has, and on record before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shard_with_too_much_is_split_once() {

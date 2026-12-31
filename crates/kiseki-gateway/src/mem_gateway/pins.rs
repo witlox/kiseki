@@ -87,10 +87,24 @@ fn unavailable(why: &str) -> GatewayError {
     GatewayError::ServiceUnavailable(format!("ADR-060: {why}"))
 }
 
+/// [`are_all`], as far as this node knows.
+async fn is_whole(log: &Log, entries: &[(ShardId, PinEntry)]) -> bool {
+    let mut nothing = HashSet::new();
+    for from in entries.iter().flat_map(|(_, entry)| &entry.born_of) {
+        if !nothing.contains(from) && has_nothing(log, *from).await {
+            nothing.insert(*from);
+        }
+    }
+    are_all(entries, &nothing)
+}
+
 /// Whether these are all entries of a pin (ADR-060 D1): their ranges are the whole key
-/// space, each key once, and every shard that rows of one of them came from has one.
-fn is_whole(entries: &[(ShardId, PinEntry)]) -> bool {
-    let is_there = |shard: &ShardId| entries.iter().any(|(there, _)| there == shard);
+/// space, each key once, and every shard that rows of one of them came from has one, or
+/// is one of those that have `nothing` any more.
+fn are_all(entries: &[(ShardId, PinEntry)], nothing: &HashSet<ShardId>) -> bool {
+    let is_there = |shard: &ShardId| {
+        nothing.contains(shard) || entries.iter().any(|(there, _)| there == shard)
+    };
     if !entries.iter().all(|(_, e)| e.born_of.iter().all(is_there)) {
         return false;
     }
@@ -108,17 +122,23 @@ fn is_whole(entries: &[(ShardId, PinEntry)]) -> bool {
     next == [0xff; 32]
 }
 
+/// Whether the shard was merged into another one that has its counts too (ADR-034 §2b), as
+/// far as this node knows. It takes no pins any more, but can have older ones.
+async fn has_nothing(log: &Log, shard: ShardId) -> bool {
+    log.counts_went_to(shard).await.is_ok_and(|to| to.is_some())
+}
+
 /// In which order the entries are made: the shards of one step can be asked at once.
 type Steps = Vec<Vec<ShardId>>;
 
-/// `mapped` are the shards that have the namespace's keys, and `came_from` says for each
-/// shard which ones its rows came from. Who counts the references of a row (ADR-033 §3a)
-/// gets its entry before who has the row: then an object is deleted after both, or before
-/// the second one.
+/// `mapped` are the shards that have the namespace's keys, in the order of those, and
+/// `came_from` says for each shard which ones its rows came from. Who counts the references
+/// of a row (ADR-033 §3a) gets its entry before who has the row: then an object is deleted
+/// after both, or before the second one.
 ///
-/// `None`: there is no such order. That cannot be, as rows only go to a shard of higher
-/// keys, and two shards never change places.
-fn in_order(mapped: &[ShardId], came_from: &HashMap<ShardId, Vec<ShardId>>) -> Option<Steps> {
+/// Rows and counts only go to a shard of higher keys. So who counts for a row has lower keys
+/// than who has it, and both come from the one that had the row when it was written, or are it.
+fn in_order(mapped: &[ShardId], came_from: &HashMap<ShardId, Vec<ShardId>>) -> Steps {
     let line_of = |shard: ShardId| {
         let mut line = vec![shard];
         let mut next = 0;
@@ -130,33 +150,29 @@ fn in_order(mapped: &[ShardId], came_from: &HashMap<ShardId, Vec<ShardId>>) -> O
                 }
             }
         }
-        line.remove(0);
         line
     };
-    let mut left: Vec<(ShardId, Vec<ShardId>)> = mapped
-        .iter()
-        .map(|shard| (*shard, line_of(*shard)))
-        .collect();
     // Those that were merged have no rows any more.
-    let mut ended: Vec<ShardId> = Vec::new();
-    for shard in left.iter().flat_map(|(_, line)| line) {
-        if !mapped.contains(shard) && !ended.contains(shard) {
-            ended.push(*shard);
+    let mut steps: Steps = vec![Vec::new()];
+    let mut placed: Vec<(usize, Vec<ShardId>)> = Vec::new();
+    for shard in mapped {
+        let line = line_of(*shard);
+        for from in &line {
+            if !mapped.contains(from) && !steps[0].contains(from) {
+                steps[0].push(*from);
+            }
         }
-    }
-    let mut steps = vec![ended];
-    while !left.is_empty() {
-        let waits = |line: &[ShardId]| left.iter().any(|(shard, _)| line.contains(shard));
-        let (later, now): (Vec<_>, Vec<_>) =
-            left.iter().cloned().partition(|(_, line)| waits(line));
-        if now.is_empty() {
-            return None;
+        let related = |(_, other): &&(_, Vec<ShardId>)| other.iter().any(|s| line.contains(s));
+        let after = placed.iter().filter(related).map(|(step, _)| *step).max();
+        let step = after.unwrap_or(0) + 1;
+        if step == steps.len() {
+            steps.push(Vec::new());
         }
-        steps.push(now.into_iter().map(|(shard, _)| shard).collect());
-        left = later;
+        steps[step].push(*shard);
+        placed.push((step, line));
     }
     steps.retain(|step| !step.is_empty());
-    Some(steps)
+    steps
 }
 
 /// Ask until there is an answer, but not after `until`.
@@ -265,19 +281,22 @@ impl InMemoryGateway {
         Ok((ns, longest))
     }
 
-    /// The shards that have the namespace's keys, as this node knows them.
+    /// The shards that have the namespace's keys, in the order of those, as this node knows
+    /// them.
     fn mapped(&self, ns: &Namespace) -> Vec<ShardId> {
         let map = self.shard_map.read();
         let map = map.lock_or_die("mem_gateway.shard_map");
         let map = map.as_ref().and_then(|(map, _)| {
             let map = map.get(&ns.id.0.to_string(), ns.tenant_id).ok()?;
-            Some(map.shards.iter().map(|range| range.shard_id).collect())
+            let mut ranges: Vec<_> = map.shards.iter().collect();
+            ranges.sort_unstable_by_key(|range| range.range_start);
+            Some(ranges.iter().map(|range| range.shard_id).collect())
         });
         // Without a map all is in the namespace's own shard.
         map.unwrap_or_else(|| vec![ns.shard_id])
     }
 
-    /// The shards that a pin of the namespace needs, as this node knows them.
+    /// The shards that can have an entry of a pin of the namespace, as this node knows them.
     async fn steps_of(&self, log: &Log, ns: &Namespace) -> Result<Steps, GatewayError> {
         let mapped = self.mapped(ns);
         let mut came_from = HashMap::new();
@@ -288,7 +307,11 @@ impl InMemoryGateway {
             let from = info.born.iter().map(|born| born.of).collect();
             came_from.insert(shard, from);
         }
-        in_order(&mapped, &came_from).ok_or_else(|| unavailable("the shards have no order"))
+        let mut steps = in_order(&mapped, &came_from);
+        for step in &mut steps {
+            step.retain(|shard| log.closed(*shard).is_none());
+        }
+        Ok(steps)
     }
 
     /// [`GatewayOps::make_pin`](crate::ops::GatewayOps::make_pin).
@@ -310,7 +333,16 @@ impl InMemoryGateway {
             self.await_control_of_now(until).await?;
             let (ns, longest) = self.takes_pins(who, namespace, until).await?;
             let ttl_ms = clamp_pin_ttl_ms(ttl_ms.unwrap_or(DEFAULT_TTL_MS), longest);
-            let steps = self.steps_of(&log, &ns).await?;
+            let mut steps = Steps::new();
+            for step in self.steps_of(&log, &ns).await? {
+                let mut asked = Vec::new();
+                for shard in step {
+                    if !has_nothing(&log, shard).await {
+                        asked.push(shard);
+                    }
+                }
+                steps.push(asked);
+            }
             let asked = AskedPin {
                 id: PinId::new_v4(),
                 tenant: who.tenant(),
@@ -351,24 +383,35 @@ impl InMemoryGateway {
     ) -> Result<(), NotMade> {
         let make = |shards: Vec<ShardId>, asked: AskedPin| async move {
             let calls = shards.into_iter().map(|shard| async move {
-                match ask(log, shard, PinCall::Make(asked), until).await? {
+                let gives_nothing = async {
+                    while !has_nothing(log, shard).await {
+                        tokio::time::sleep(PAUSE).await;
+                    }
+                };
+                let answer = tokio::select! {
+                    answer = ask(log, shard, PinCall::Make(asked), until) => answer,
+                    () = gives_nothing => return Err(NotMade::Again),
+                };
+                match answer.map_err(NotMade::No)? {
                     PinAnswer::Made(Some(entry)) => Ok((shard, entry)),
                     PinAnswer::Made(None) => {
                         let why = "this tenant has too many read pins in this namespace";
-                        Err(GatewayError::InsufficientStorage(why.into()))
+                        let why = GatewayError::InsufficientStorage(why.into());
+                        Err(NotMade::No(why))
                     }
-                    _ => Err(unavailable(
+                    _ => Err(NotMade::No(unavailable(
                         "a shard gave another answer than was asked for",
-                    )),
+                    ))),
                 }
             });
-            try_join_all(calls).await.map_err(NotMade::No)
+            try_join_all(calls).await
         };
         let mut entries = Vec::new();
         for step in steps {
             entries.extend(make(step.clone(), asked).await?);
         }
-        is_whole(&entries).then_some(()).ok_or(NotMade::Again)
+        let is_whole = is_whole(log, &entries).await;
+        is_whole.then_some(()).ok_or(NotMade::Again)
     }
 
     /// Release what was made of a pin that nobody was told of.
@@ -486,7 +529,7 @@ impl InMemoryGateway {
                 let pins = pins.map_err(|_| unavailable("this node has not got all the shards"))?;
                 entries.extend(pins.into_iter().find(its).map(|pin| (shard, pin)));
             }
-            if is_whole(&entries) {
+            if is_whole(log, &entries).await {
                 self.all_there(log, &entries, id, until).await?;
                 let entries = Arc::new(entries);
                 let mut known = self.known_entries();

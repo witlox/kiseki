@@ -6,18 +6,18 @@ use super::*;
 use crate::intent::test_intent;
 use crate::shard::ShardState;
 
-const S: u128 = 0x51;
-const N: u128 = 0x52;
-const M: [u8; 32] = [0x80; 32];
+pub(super) const S: u128 = 0x51;
+pub(super) const N: u128 = 0x52;
+pub(super) const M: [u8; 32] = [0x80; 32];
 const END: [u8; 32] = [0xff; 32];
 /// Log index of the membership in these tests.
 const MEMBERS: u64 = 3;
 
-fn id(n: u128) -> ShardId {
+pub(super) fn id(n: u128) -> ShardId {
     ShardId(uuid::Uuid::from_u128(n))
 }
 
-fn shard(n: u128) -> ShardSmInner {
+pub(super) fn shard(n: u128) -> ShardSmInner {
     let mut inner = ShardSmInner::new(id(n), OrgId(uuid::Uuid::from_u128(7)));
     inner.last_membership = StoredMembership::new(
         Some(openraft::testing::log_id::<C>(1, 1, MEMBERS)),
@@ -26,11 +26,11 @@ fn shard(n: u128) -> ShardSmInner {
     inner
 }
 
-fn apply(inner: &mut ShardSmInner, cmd: &LogCommand) -> LogResponse {
+pub(super) fn apply(inner: &mut ShardSmInner, cmd: &LogCommand) -> LogResponse {
     inner.apply_command(cmd, 9)
 }
 
-fn begin(number: u64) -> LogCommand {
+pub(super) fn begin(number: u64) -> LogCommand {
     LogCommand::BeginSplit {
         number,
         child: id(N),
@@ -38,7 +38,7 @@ fn begin(number: u64) -> LogCommand {
     }
 }
 
-fn cut(number: u64) -> LogCommand {
+pub(super) fn cut(number: u64) -> LogCommand {
     LogCommand::CutSplit {
         number,
         membership_index: MEMBERS,
@@ -110,7 +110,7 @@ fn seen(s: &ShardSmInner) -> (u64, usize, ShardState, [u8; 32], Splits) {
 }
 
 #[track_caller]
-fn refused(s: &mut ShardSmInner, cmd: &LogCommand) {
+pub(super) fn refused(s: &mut ShardSmInner, cmd: &LogCommand) {
     let before = seen(s);
     assert_eq!(apply(s, cmd), LogResponse::SplitForbids, "{cmd}");
     assert_eq!(seen(s), before, "{cmd}");
@@ -327,7 +327,7 @@ async fn a_snapshot_has_the_splits() {
     assert!(through_a_snapshot(n).await.unborn);
 }
 
-fn begin_merge(number: u64) -> LogCommand {
+pub(super) fn begin_merge(number: u64) -> LogCommand {
     LogCommand::BeginMerge {
         number,
         into: id(N),
@@ -335,7 +335,7 @@ fn begin_merge(number: u64) -> LogCommand {
 }
 
 /// The shard above `S`, with one entry, and its floor at `floor`.
-fn above(floor: u64) -> ShardSmInner {
+pub(super) fn above(floor: u64) -> ShardSmInner {
     let mut n = shard(N);
     n.range_start = M;
     apply(&mut n, &LogCommand::SetMinAcks { min_acks: 1 });
@@ -345,7 +345,7 @@ fn above(floor: u64) -> ShardSmInner {
 }
 
 /// `S` as the shard below, with two entries, and all of it cut off.
-fn left() -> ShardSmInner {
+pub(super) fn left() -> ShardSmInner {
     let mut s = shard(S);
     s.range_end = M;
     apply(&mut s, &LogCommand::SetMinAcks { min_acks: 2 });

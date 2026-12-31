@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/closed.rs
++++ b/crates/kiseki-server/src/cluster_control/closed.rs
+@@ -39,7 +39,6 @@
+         };
+         let (was, left) = (was.clone(), left.clone());
+         self.merged_shards.remove(&shard.0);
+-        self.shard_disks.remove(&shard.0);
+         self.closed_shards
+             .insert(shard.0, ClosedMerge { was, left });
+         (ControlResponse::Applied, true)

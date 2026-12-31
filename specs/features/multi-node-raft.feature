@@ -1038,6 +1038,30 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And every object is read from every node
     And the audit log has the request, because of the writes, and the outcome
 
+  # ADR-034 §2b. A merged shard has no keys any more, but its log is still needed: by a node that
+  # has not read it to its end, by a read pin, by who gives up a reference that it counts. The leader
+  # of the control plane asks all nodes, and one that is away may need it. The shard that took the
+  # keys is merged and closed in turn, and one that was split from a closed shard goes on.
+  # Mutants: I-L14-silent-node-lets-go.patch (no answer is a yes) and
+  # I-L14-files-of-a-closed-shard-stay.patch.
+  @integration @multi-node @cross-node @shard-mgmt
+  Scenario: A merged shard leaves every node once none needs its log (I-L14)
+    Given a cluster of 3 nodes that split shards by themselves, with hours that take seconds
+    And a bucket with 7 shards and objects in each of them
+    When node-3 is stopped and the cluster admin merges the first shard into the second
+    Then the running nodes keep the first shard open
+    When node-3 is started again
+    Then no node has the first shard or a file of it
+    And every object is read from every node
+    When the cluster admin splits the second shard and merges its lower half into the upper one
+    Then no node has the second shard or a file of it
+    When each node is restarted in turn
+    Then no node has the first shard or a file of it
+    And no node has the second shard or a file of it
+    And objects are replaced and deleted on every node
+    And every object is read from every node
+    And the audit log says that both shards were closed
+
   # I-N4 (ADR-035 §3): a 3-node cluster cannot drain a node without first
   # adding one, since the other two cannot hold RF=3 voters.
   @integration @multi-node @shard-mgmt

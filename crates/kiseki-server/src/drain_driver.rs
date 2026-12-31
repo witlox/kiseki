@@ -656,6 +656,11 @@ async fn evacuate_once(store: &RaftShardStore, ev: &ChunkEvacuation, draining: &
         if view.leader != Some(view.local) || draining.contains(&view.local) {
             continue;
         }
+        // It would refuse each move (ADR-034 §2b). The other shard has the rows in a moment.
+        let counts = store.counts(shard).await;
+        if !counts.is_ok_and(|c| !c.are_being_taken()) {
+            continue;
+        }
         let Ok(rows) = store.cluster_chunk_state_iter(shard).await else {
             continue;
         };
@@ -719,12 +724,31 @@ pub(crate) fn spawn_chunk_evacuator(store: Arc<RaftShardStore>, ev: ChunkEvacuat
 }
 
 /// Every shard's chunk rows, read from this node's applied state: `None`
-/// for a shard that cannot be read.
+/// for a shard that cannot be read. After a merge the rows of the lower shard
+/// are the upper one's, whose replica here can be behind: then they are in
+/// neither, and that is `None`, too (ADR-034 §2b).
 async fn chunk_rows_by_shard(store: &RaftShardStore) -> Vec<Option<ChunkRows>> {
     use kiseki_log::traits::LogOps;
-    let mut out = Vec::new();
+    let gone_to = async |shard| store.counts(shard).await.map(|c| c.gone_to());
+    let mut before = Vec::new();
     for shard in store.shard_ids() {
-        out.push(store.cluster_chunk_state_iter(shard).await.ok());
+        let gone = gone_to(shard).await.ok();
+        let is_known = match gone {
+            Some(Some(to)) => store.has_counts_of(to, shard).await,
+            Some(None) => true,
+            None => false,
+        };
+        before.push((shard, gone.filter(|_| is_known)));
+    }
+    let mut out = Vec::new();
+    for (shard, _) in &before {
+        out.push(store.cluster_chunk_state_iter(*shard).await.ok());
+    }
+    // One that gave them away meanwhile had them no more when it was read, perhaps.
+    for ((shard, before), rows) in before.iter().zip(&mut out) {
+        if before.is_none() || gone_to(*shard).await.ok() != *before {
+            *rows = None;
+        }
     }
     out
 }
@@ -1599,6 +1623,62 @@ mod tests {
         assert!(!chunks_name(2, &[row(vec![1, 2, 3], true)]));
         assert!(!chunks_name(2, &[row(vec![1, 4, 3], false)]));
         assert!(!chunks_name(2, &[]));
+    }
+
+    /// ADR-034 §2b: the rows of a merged shard can be in neither replica of this node.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_on_their_way_from_a_merged_shard_hold_every_node() {
+        use kiseki_common::ids::{NodeId, OrgId};
+        std::env::set_var("KISEKI_MIN_ACKS", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let store = RaftShardStore::new(
+            1,
+            std::collections::BTreeMap::new(),
+            Some(dir.path().into()),
+        );
+        let of = |n| ShardId(uuid::Uuid::from_u128(n));
+        let (lower, upper, tenant) = (of(5), of(6), OrgId(uuid::Uuid::nil()));
+        for shard in [lower, upper] {
+            store.create_shard(
+                shard,
+                tenant,
+                NodeId(1),
+                kiseki_log::ShardConfig::default(),
+                None,
+            );
+            store.initialize_shard_async(shard).await.unwrap();
+            while !store.is_shard_leader(shard) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let mut middle = [0; 32];
+        middle[0] = 0x80;
+        store.tell_range(lower, [0; 32], middle).await.unwrap();
+        store.tell_range(upper, middle, [0xff; 32]).await.unwrap();
+        let known = async || {
+            let rows = chunk_rows_by_shard(&store).await;
+            rows.iter().filter(|rows| rows.is_some()).count()
+        };
+        assert_eq!(known().await, 2);
+        store.begin_merge(lower, 1, upper).await.unwrap();
+        let mut said = Ok(());
+        // What is settled lags the clock.
+        for _ in 0..3000 {
+            said = store.join(upper, lower).await;
+            if store.has_joined(upper, lower).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(store.has_joined(upper, lower).await, "{said:?}");
+        store.seal_counts(lower, 1).await.unwrap();
+        assert_eq!(known().await, 2, "the lower one still has them");
+        // The other one is behind.
+        store.end_split(lower, 1).await.unwrap();
+        assert!(store.counts(upper).await.unwrap().taking().is_some());
+        assert_eq!(known().await, 1);
+        // Its runtime must not end in async code.
+        std::mem::forget(store);
     }
 
     /// D28k (`I-N5`): the evictor's condition. With no Raft slot left, a

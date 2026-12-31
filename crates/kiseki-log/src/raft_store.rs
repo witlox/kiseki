@@ -347,6 +347,25 @@ pub enum LogCommand {
         /// The leases of the shard below.
         leases: crate::leases::GivenLeases,
     },
+    /// [`Self::JoinWithLeases`], and the counts of the shard below follow (ADR-034 §2b): this one
+    /// takes them by [`Self::TakeCounts`], and changes nothing about itself until it has the last.
+    JoinWithCounts {
+        /// The part.
+        part: Child,
+        /// The leases of the shard below.
+        leases: crate::leases::GivenLeases,
+    },
+    /// The shard was merged into another one, which now reads its counts: it gives up no
+    /// reference any more.
+    SealCounts {
+        /// The merge's number.
+        number: u64,
+    },
+    /// Take the next counts of the shard that was merged into this one.
+    TakeCounts {
+        /// The rows.
+        part: crate::counts::CountsPart,
+    },
 }
 
 /// One element of a batched [`LogCommand::IncorporateIntents`] (PART 8 §U).
@@ -505,6 +524,18 @@ impl std::fmt::Display for LogCommand {
                 )
             }
             Self::Join { part } => write!(f, "Join(merge={}, cut={})", part.number, part.cut.0),
+            Self::JoinWithCounts { part, .. } => {
+                write!(
+                    f,
+                    "JoinWithCounts(merge={}, cut={})",
+                    part.number, part.cut.0
+                )
+            }
+            Self::SealCounts { number } => write!(f, "SealCounts(merge={number})"),
+            Self::TakeCounts { part } => {
+                let (rows, last) = (part.rows.len(), part.last);
+                write!(f, "TakeCounts(rows={rows}, last={last})")
+            }
         }
     }
 }

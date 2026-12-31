@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/closed.rs
++++ b/crates/kiseki-server/src/cluster_control/closed.rs
+@@ -30,7 +30,7 @@
+         left: &ClosedShard,
+     ) -> (ControlResponse, bool) {
+         if self.closed_shards.contains_key(&shard.0) {
+-            return (ControlResponse::Applied, false);
++            return (ControlResponse::Applied, true);
+         }
+         let merged = self.merged_shards.get(&shard.0);
+         let Some(was) = merged.filter(|m| left.counts_in() == Some(m.into)) else {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1219,7 +1219,7 @@
+         }
+         // Whoever still has a handle would keep the group at work on its files.
+         if let Some(store) = gone {
+-            self.end_group(shard_id, &store);
++            let _ = store;
+         }
+         self.has_ended(shard_id)
+     }
