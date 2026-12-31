@@ -517,3 +517,9 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G65 | `I-O6` | "No new triggers fire from any source" also forbids the repair of a chunk that has just lost a copy, a drain or the removal of a disk, for which maintenance is often declared, and the ageing of the audit log, which would then reach its ceiling and by `I-A8` stop the reads. And "write commands are rejected" does not say what happens to writes that were acknowledged, or held for a client, and are not in the log yet. If those were refused, nobody could read such a file until the maintenance is over (`I-V2`), and a node that has not heard of the setting is not mentioned | **Resolved 2026-12-31**, analyst default that the owner may reverse. Read-only is said of what clients write from then on. What was taken before is stored. Repair, what an admin starts for a node or a disk, the logs' own upkeep, the audit log, and keys and rights go on. A node that has not confirmed its copy of the control plane for 60 seconds refuses writes. It is a policy obligation: no clause and no proof changes. ADR-025, amendment of 2026-12-31 |
+
+### G66 — which shards are merged by themselves (2026-12-31)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G66 | `I-L13` | "Two adjacent shards … **are merged** when" the load is low and the ratio holds. By that a merge would have to begin while a node is away that must agree (or the emptied shard stays open), in a namespace whose programs rely on renames across its files (`I-L8`), for a shard whose rows would hold up readers for a long time, and in turn with splits for one name that is always written | **Resolved 2026-12-31 (architect default).** The row names what holds a merge back. Nothing is lost by waiting: a merge saves the cost of an open shard, and an admin can ask for one. ADR-034 §4a |
