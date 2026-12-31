@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1577,7 +1577,6 @@
+                 old.take_room_back();
+                 let mut buffer = WriteBuffer::new(old.by, &now, data, old.room, edit);
+                 (buffer.stored, buffer.quota) = (stored, old.quota);
+-                buffer.let_in_for = old.let_in_for;
+                 buffers.insert(file, buffer);
+             } else {
+                 buffers.insert(file, old);

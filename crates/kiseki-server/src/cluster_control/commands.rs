@@ -367,6 +367,13 @@ pub enum ControlCommand {
         /// Whether it is.
         on: bool,
     },
+    /// `I-T2`: how much a tenant, or one of its namespaces, may take.
+    SetQuota {
+        /// Whose limits.
+        whose: kiseki_control::quotas::Whose,
+        /// What is changed.
+        change: kiseki_control::quotas::Change,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -615,6 +622,7 @@ impl std::fmt::Display for ControlCommand {
                 tenant_id: OrgId(org),
                 on,
             } => write!(f, "SetCompression(org={org}, on={on})"),
+            Self::SetQuota { whose, change } => write!(f, "SetQuota({whose:?}, {change:?})"),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

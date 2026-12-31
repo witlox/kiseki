@@ -127,6 +127,10 @@ pub enum Outcome {
     /// The client was told that it failed, but some of it was done, or all of it: a request
     /// can set the size and then have no right to set the mode.
     InPart,
+    /// The tenant has, or did, all that its quota allows (`I-T2`). One record is of all such
+    /// requests that are alike and came since the node wrote its records last: [`Record::bytes`]
+    /// is how many. A tenant in backpressure mode has a record for each.
+    OverQuota,
 }
 
 impl Outcome {
@@ -144,13 +148,14 @@ impl Outcome {
             Self::Failed => "failed",
             Self::Unknown => "unknown",
             Self::InPart => "in-part",
+            Self::OverQuota => "over-quota",
         }
     }
 
     /// Whether this is a refusal, which is recorded for reads too.
     #[must_use]
     pub const fn is_refusal(self) -> bool {
-        matches!(self, Self::NotPermitted)
+        matches!(self, Self::NotPermitted | Self::OverQuota)
     }
 }
 
@@ -191,7 +196,8 @@ pub struct Record {
     pub object: Option<CompositionId>,
     /// The workflow that the client says it belongs to; none is `unattributed`.
     pub workflow: Option<uuid::Uuid>,
-    /// How much content went in or out; for [`Operation::Hint`] how many hints.
+    /// How much content went in or out; for [`Operation::Hint`] how many hints, and for
+    /// [`Outcome::OverQuota`] how many requests.
     pub bytes: u64,
     /// The token of the lease that the request says it is made under (`I-NG12`). It is stored
     /// beside the records, see [`tokens`].

@@ -497,6 +497,11 @@ pub(crate) fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::res
             }
             resp
         }
+        e @ GatewayError::QuotaExceeded => s3_error_response(
+            axum::http::StatusCode::INSUFFICIENT_STORAGE,
+            "QuotaExceeded",
+            &e.to_string(),
+        ),
         GatewayError::TenantShredded(msg) => {
             s3_error_response(axum::http::StatusCode::GONE, "TenantShredded", &msg)
         }

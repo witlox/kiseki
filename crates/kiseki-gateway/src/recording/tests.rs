@@ -244,3 +244,33 @@ async fn the_clusters_own_leaves_no_record() {
     run.await.unwrap();
     assert_eq!(records(&edge), []);
 }
+
+/// `I-T2`, G63: whatever it was, and whatever the client was told.
+#[tokio::test]
+async fn what_a_quota_refuses_is_counted() {
+    let (edge, _) = edge(Demand::default());
+    let who = identified("alice");
+    for (operation, told) in [
+        (Operation::Write, Outcome::Failed),
+        (Operation::Write, Outcome::Unknown),
+        (Operation::Read, Outcome::Unavailable),
+        // It was asked again, and then there was room.
+        (Operation::Write, Outcome::Done),
+    ] {
+        let act = async {
+            saw(HERE, None);
+            over_quota();
+        };
+        edge.run(asked(&who, operation), act, |()| told)
+            .await
+            .unwrap();
+    }
+    let mut records: Vec<_> = records(&edge)
+        .iter()
+        .map(|r| (r.operation.name(), r.outcome, r.namespace, r.bytes))
+        .collect();
+    records.sort_by_key(|r| (r.0, r.3));
+    let over = |of, n| (of, Outcome::OverQuota, Some(HERE), n);
+    let done = ("write", Outcome::Done, Some(HERE), 0);
+    assert_eq!(records, [over("read", 1), done, over("write", 2)]);
+}

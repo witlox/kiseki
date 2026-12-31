@@ -156,6 +156,7 @@ pub(super) fn refused(e: GatewayError) -> Status {
         E::NameTooLong => (Code::InvalidArgument, P::NameTooLong),
         E::FileTooLarge => (Code::OutOfRange, P::FileTooLarge),
         // As `setfacl` answers.
+        E::QuotaExceeded => (Code::ResourceExhausted, P::Quota),
         E::InsufficientStorage(_) | E::RightsListFull => (Code::ResourceExhausted, P::NoSpace),
         E::ReadOnlyNamespace => (Code::FailedPrecondition, P::ReadOnly),
         E::InvalidArgument(_) => (Code::InvalidArgument, P::Invalid),

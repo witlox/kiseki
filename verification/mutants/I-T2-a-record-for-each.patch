@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/recorder.rs
++++ b/crates/kiseki-audit/src/operations/recorder.rs
+@@ -503,7 +503,7 @@
+             bytes: 1,
+             ..Ended::with(Outcome::OverQuota)
+         };
+-        if self.begun.is_some() || !self.room {
++        if self.begun.is_some() || self.room || !self.room {
+             return self.end(ended);
+         }
+         let Some(request) = self.request.take() else {

@@ -552,6 +552,23 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the tenant's audit trail says that it was turned on
     And the admin of a tenant that is tagged HIPAA itself cannot turn it on
 
+  # I-T2, ADR-025: a tenant stores no more than the cluster's admin lets it,
+  # and no more than its own admin does, whichever nodes its clients go to.
+  # What one node lets in the others count a moment later, the parts of an
+  # upload too, which are in no log. Mutants:
+  # verification/mutants/I-T2.patch (the proven function lets everything in)
+  # and I-T2-parts-not-told.patch (a node tells the others of no parts).
+  @integration @multi-node @cross-node
+  Scenario: No node lets a tenant store more than its quota (I-T2)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a tenant with a bucket
+    When a cluster admin sets a ceiling for the tenant with kiseki-admin
+    And the tenant's own admin, who cannot set more than that, sets less
+    Then half of what is left fits, and more than the rest is refused by every node
+    And what one node has of an upload counts at the others
+    And what is deleted makes room again, at another node too
+    And the tenant's admin sees how much is used, who was refused and who set the limits
+
   # I-K9 falsifier: a compliance tag bounds how old a read may be, and no
   # preference loosens it. Two buckets prefer 10 s; one is tagged HIPAA
   # (2 s). Both have a write in the log for longer than 2 s that a held

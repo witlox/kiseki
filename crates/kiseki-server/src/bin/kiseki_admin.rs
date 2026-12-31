@@ -29,6 +29,8 @@ mod idp_fetch;
 mod operation_records;
 #[path = "admin/providers.rs"]
 mod providers;
+#[path = "admin/quota.rs"]
+mod quota;
 #[path = "admin/read_pins.rs"]
 mod read_pins;
 #[path = "admin/records_kept.rs"]
@@ -993,6 +995,11 @@ enum Command {
         step: advisory::Step,
         control: ServerTarget,
     },
+    /// `quota …`: how much a tenant and its buckets may take (`I-T2`).
+    Quota {
+        step: quota::Step,
+        control: ServerTarget,
+    },
     /// `compression …`: whether the tenant's data is compressed (`I-K14`).
     Compression {
         step: compression::Step,
@@ -1195,6 +1202,12 @@ fn print_usage() {
          \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 compression show|on|off      Whether what your tenant writes is compressed\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
+         \x20 quota show [<bucket>]       How much your tenant may store, and stores\n\
+         \x20 quota set [bucket <bucket>] capacity=<size>|none   Limit it, or one bucket\n\
+         \x20 quota clear [bucket <bucket>]\n\
+         \x20 quota show --cluster        The ceilings of all tenants, as a cluster admin\n\
+         \x20 quota set tenant <id> capacity=<size>|none   Set one; also `clear tenant <id>`\n\
+         \x20     a size is in bytes, or as 500GiB; with --control, … as for access-key\n\
          \x20 advisory show                Whether your tenant's jobs may give hints, and how many\n\
          \x20 advisory state enabled|draining|disabled   Switch that on, or off in two steps\n\
          \x20 advisory limits <name>=<number>|default …   hints, workflows, phases, prefetch-bytes,\n\
@@ -1349,6 +1362,10 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "advisory" => {
             let asked = advisory::parse(&args[i..]);
             asked.map(|(step, control)| Command::Advisory { step, control })
+        }
+        "quota" => {
+            let asked = quota::parse(&args[i..]);
+            asked.map(|(step, control)| Command::Quota { step, control })
         }
         "compression" => {
             let asked = compression::parse(&args[i..]);
@@ -3538,6 +3555,7 @@ fn main() {
         } => run_unnamed(&step, &bucket, &control, json),
         Command::IdentityProvider { step, control } => providers::run(step, &control, json),
         Command::RetentionHold { step, control } => retention_hold::run(&step, &control, json),
+        Command::Quota { step, control } => quota::run(step, &control, json),
         Command::Advisory { step, control } => advisory::run(&step, &control, json),
         Command::Compression { step, control } => compression::run(step, &control, json),
         Command::ReadPins { step, control } => read_pins::run(&step, &control, json),

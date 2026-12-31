@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/quotas.rs
++++ b/crates/kiseki-server/src/cluster_control/quotas.rs
+@@ -167,7 +167,6 @@
+         let mut uploads = std::collections::HashMap::new();
+         if let Some(elsewhere) = &self.elsewhere {
+             // Nobody asks them while there is no quota. Who does not answer has none.
+-            let _ = tokio::time::timeout(ASKED_FOR, elsewhere.ask()).await;
+             uploads = elsewhere.parts();
+         }
+         for (namespace, bytes) in self.compositions.rooms().parts() {

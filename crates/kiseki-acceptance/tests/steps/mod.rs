@@ -52,6 +52,7 @@ pub mod pnfs;
 pub mod ports;
 pub mod pq_tls;
 pub mod protocol;
+pub mod quotas;
 pub mod raft;
 pub mod read_pins;
 pub mod restart_recovery;

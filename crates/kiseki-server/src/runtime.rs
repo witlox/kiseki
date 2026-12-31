@@ -872,6 +872,13 @@ impl kiseki_gateway::mem_gateway::ControlReadIndex for ControlReadIndexAdapter {
     ) -> bool {
         crate::cluster_control::compression::compresses(&self.0, namespace, tenant).await
     }
+
+    async fn capacity_of(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> Result<Option<Arc<kiseki_gateway::mem_gateway::CapacityTerms>>, String> {
+        crate::cluster_control::quotas::capacity_of(&self.0, tenant).await
+    }
 }
 
 /// Recursive directory size in bytes. Tolerates I/O errors (returns
@@ -3155,6 +3162,23 @@ pub async fn run_main(
         )),
         None => None,
     };
+    // I-T2: what other nodes count of a tenant that has a quota.
+    let mut parts_elsewhere: Option<Arc<dyn kiseki_gateway::mem_gateway::PartsElsewhere>> = None;
+    if let (Some(registry), Some(store)) = (&control_registry, &cluster_control_store) {
+        use crate::quota_counts::{
+            needed, recount, ByRpc, QuotaCounts, RECOUNT_AFTER, RECOUNT_RESTS,
+        };
+        let counts = QuotaCounts::new(ByRpc::new(Arc::clone(registry)));
+        gw.set_parts_elsewhere(Arc::clone(&counts) as _);
+        parts_elsewhere = Some(Arc::clone(&counts) as _);
+        let store = Arc::clone(store);
+        tokio::spawn(counts.run(move || needed(Arc::clone(&store))));
+        tokio::spawn(recount(
+            gw.compositions_handle(),
+            RECOUNT_AFTER,
+            RECOUNT_RESTS,
+        ));
+    }
 
     // ADR-033 §1, I-A7: a bucket's first touch creates its namespace, recorded
     // first, in the control plane or, without one, in this node's store.
@@ -4312,6 +4336,13 @@ pub async fn run_main(
             store: Arc::clone(store),
         };
         control_grpc = control_grpc.with_compression(Arc::new(compression));
+        let quotas = crate::cluster_control::quotas::QuotaAdmin {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+            compositions: gw.compositions_handle(),
+            elsewhere: parts_elsewhere.clone(),
+        };
+        control_grpc = control_grpc.with_quotas(Arc::new(quotas));
         let advisory = crate::cluster_control::advisory_policy::AdvisoryAdmin {
             registry: Arc::clone(registry),
             store: Arc::clone(store),
@@ -4504,6 +4535,7 @@ pub async fn run_main(
         .with_pool_mutations(pool_mutations)
         .with_log_store(log_for_admin)
         .with_event_streams(event_streams)
+        .with_quota_counts(gw.compositions_handle())
         .with_metrics(Arc::clone(&storage_admin_calls_counter));
     if let (Some(ctrl), Some(raft)) = (
         cluster_control_store.as_ref(),

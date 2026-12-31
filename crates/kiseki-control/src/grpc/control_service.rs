@@ -43,6 +43,8 @@ pub struct ControlGrpc {
     pub(super) pin_limits: Option<Arc<dyn crate::read_pins::PinLimits>>,
     /// `I-K14`: whose data is compressed. `None` refuses to turn it on.
     pub(super) compression: Option<Arc<dyn crate::compression::Compression>>,
+    /// `I-T2`: how much each tenant may take. `None` refuses to set a limit.
+    pub(super) quotas: Option<Arc<dyn crate::quotas::Quotas>>,
     pub(super) advisory_policies: Option<Arc<dyn crate::advisory_policy::AdvisoryPolicies>>,
     pub(super) operation_records: Option<Arc<dyn crate::operation_records::RecordsRegistry>>,
     /// `I-A2`: where a tenant's admin reads them.
@@ -82,6 +84,7 @@ impl ControlGrpc {
             rights: None,
             pin_limits: None,
             compression: None,
+            quotas: None,
             advisory_policies: None,
             operation_records: None,
             records_reader: None,
@@ -140,6 +143,13 @@ impl ControlGrpc {
     #[must_use]
     pub fn with_pin_limits(mut self, limits: Arc<dyn crate::read_pins::PinLimits>) -> Self {
         self.pin_limits = Some(limits);
+        self
+    }
+
+    /// `I-T2`: keep in `kept` (the control-plane Raft) how much each tenant may take.
+    #[must_use]
+    pub fn with_quotas(mut self, kept: Arc<dyn crate::quotas::Quotas>) -> Self {
+        self.quotas = Some(kept);
         self
     }
 
@@ -444,14 +454,15 @@ fn tag_numbers(tags: &[ComplianceTag]) -> Vec<i32> {
     known.collect()
 }
 
-/// None but an empty one: nothing enforces a quota (as `set_quota`), so one that is
-/// taken here would be believed.
+/// None but an empty one: nothing enforces a quota that a project or workload is created with
+/// (`theorem-gaps.md` G62), and a tenant's is set with `SetQuota`. One that is taken here would
+/// be believed.
 #[allow(clippy::result_large_err)] // As every answer here.
 fn proto_quota(q: Option<&pb::Quota>) -> Result<Quota, Status> {
-    let none = pb::Quota::default();
-    if q.is_some_and(|q| *q != none) {
+    let limits = |q: &pb::Quota| [q.capacity_bytes, q.iops, q.metadata_ops_per_sec];
+    if q.is_some_and(|q| limits(q).into_iter().flatten().any(|limit| limit != 0)) {
         return Err(Status::unimplemented(
-            "quotas are not enforced yet; nothing was created",
+            "nothing is created with a quota; a tenant's is set with SetQuota",
         ));
     }
     Ok(Quota {
@@ -775,23 +786,32 @@ impl ControlService for ControlGrpc {
         Ok(Response::new(pb::DenyAccessResponse {}))
     }
 
-    /// UNIMPLEMENTED until quotas are stored and enforced (owner decision
-    /// 2026-12-21; D26a-iii precedent). It used to validate the scope and
-    /// answer OK while storing nothing, so an admin could believe a quota
-    /// was in force.
     async fn set_quota(
         &self,
         request: Request<pb::SetQuotaRequest>,
     ) -> Result<Response<pb::SetQuotaResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetQuota");
-        super::authz::require_admin(&request)?;
-        Err(Status::unimplemented(
-            "SetQuota: quotas are not stored or enforced yet; nothing was changed",
-        ))
+        self.change_quota(request).await
+    }
+
+    async fn get_tenant_usage(
+        &self,
+        request: Request<pb::GetTenantUsageRequest>,
+    ) -> Result<Response<pb::GetTenantUsageResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetTenantUsage");
+        self.tenant_usage(request).await
+    }
+
+    async fn list_quota_ceilings(
+        &self,
+        request: Request<pb::ListQuotaCeilingsRequest>,
+    ) -> Result<Response<pb::ListQuotaCeilingsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.ListQuotaCeilings");
+        self.quota_ceilings(request).await
     }
 
     /// UNIMPLEMENTED until compliance tags are stored (owner decision
-    /// 2026-12-21), for the same reason as `set_quota`.
+    /// 2026-12-21), so that no admin believes that one is in force.
     async fn set_compliance_tags(
         &self,
         request: Request<pb::SetComplianceTagsRequest>,
@@ -1717,23 +1737,15 @@ mod hold_audit_tests {
     }
 
     /// Owner decision 2026-12-21: a policy RPC that stores nothing answers
-    /// UNIMPLEMENTED, not OK, so no admin believes a quota or a compliance
+    /// UNIMPLEMENTED, not OK, so no admin believes a compliance
     /// tag is in force (the D26a-iii 501 precedent). Authorization still
     /// comes first.
     #[tokio::test]
-    async fn quota_and_compliance_tags_are_unimplemented_not_silently_ok() {
+    async fn compliance_tags_are_unimplemented_not_silently_ok() {
         let s = svc(&Arc::new(Trail::default()));
         let org = || pb::OrgId {
             value: "org-1".to_owned(),
         };
-        let err = s
-            .set_quota(as_alice(Request::new(pb::SetQuotaRequest {
-                scope: Some(pb::set_quota_request::Scope::OrgId(org())),
-                quota: None,
-            })))
-            .await
-            .expect_err("SetQuota stores nothing");
-        assert_eq!(err.code(), tonic::Code::Unimplemented, "{err:?}");
         let err = s
             .set_compliance_tags(as_alice(Request::new(pb::SetComplianceTagsRequest {
                 scope: Some(pb::set_compliance_tags_request::Scope::OrgId(org())),
@@ -1744,23 +1756,23 @@ mod hold_audit_tests {
         assert_eq!(err.code(), tonic::Code::Unimplemented, "{err:?}");
         // An unauthenticated caller is still refused as before.
         let err = s
-            .set_quota(Request::new(pb::SetQuotaRequest {
-                scope: Some(pb::set_quota_request::Scope::OrgId(org())),
-                quota: None,
+            .set_compliance_tags(Request::new(pb::SetComplianceTagsRequest {
+                scope: Some(pb::set_compliance_tags_request::Scope::OrgId(org())),
+                tags: Vec::new(),
             }))
             .await
             .expect_err("no role");
         assert_ne!(err.code(), tonic::Code::Unimplemented, "{err:?}");
     }
 
-    /// I-T2 is not enforced, so nothing is created with a quota that would be believed.
+    /// Nothing enforces the quota of a project or a workload (G62), so nothing is created with a quota that would be believed.
     #[tokio::test]
     async fn nothing_is_created_with_a_quota() {
         let trail = Arc::new(Trail::default());
         let s = svc(&trail);
         let quota = |iops| {
             Some(pb::Quota {
-                iops,
+                iops: Some(iops),
                 ..Default::default()
             })
         };

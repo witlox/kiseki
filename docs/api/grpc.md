@@ -90,7 +90,8 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | Tenant lifecycle | `CreateOrganization`, `CreateProject`, `CreateWorkload`, `GetOrganization`, `ListOrganizations` |
 | Namespace | `CreateNamespace` |
 | IAM | `RequestAccess`, `ApproveAccess`, `DenyAccess` |
-| Policy | `SetQuota`, `SetComplianceTags`, `SetRetentionHold`, `ReleaseRetentionHold` |
+| Quota | `GetTenantUsage`, `SetQuota` (for the tenant's admin, and with a tenant for a cluster admin), `ListQuotaCeilings` (for a cluster admin, see [`kiseki-admin quota`](cli.md#quota)) |
+| Policy | `SetComplianceTags`, `SetRetentionHold`, `ReleaseRetentionHold` |
 | Flavor | `ListFlavors`, `MatchFlavor` |
 | Federation | `RegisterPeer`, `ListPeers` |
 | Maintenance | `SetMaintenanceMode` |
@@ -99,10 +100,11 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | Advisory service | `GetAdvisoryPolicy`, `SetAdvisoryState`, `SetAdvisoryLimits`, `SetAdvisoryBounds` (for the tenant's admin, and with `cluster` for a cluster admin, see [`kiseki-admin advisory`](cli.md#advisory)) |
 | S3 access keys | `CreateAccessKey`, `ListAccessKeys`, `RevokeAccessKey` |
 
-`SetQuota` and `SetComplianceTags` return `UNIMPLEMENTED` (2026-12-21).
-They used to answer OK and store nothing. An organization, project or
-workload that is created with a quota is refused the same way since
-2026-12-29, because nothing enforces one. Compliance tags can be set
+`SetComplianceTags` returns `UNIMPLEMENTED` (2026-12-21). It used to
+answer OK and store nothing. So does `SetQuota` for a limit on operations a
+second, and for any limit in a cluster of one node. An organization, project or
+workload that is created with a quota is refused the same way: set an
+organization's with `SetQuota`; the other two have none. Compliance tags can be set
 only when an organization or project is created. No RPC sets a
 namespace's tags.
 
@@ -209,7 +211,7 @@ A hint is counted and answered. No storage decision uses one yet.
 `KISEKI_STORAGE_ENDPOINT`.
 **Provider**: `kiseki-server`
 **Consumers**: cluster admin via the `kiseki-storage` CLI; programmatic admin tooling
-**Status**: 37 RPCs defined in `storage_admin.proto`, all handled by `kiseki-server`. The table has the main ones
+**Status**: 38 RPCs defined in `storage_admin.proto`, all handled by `kiseki-server`. The table has the main ones
 
 | RPC | Type | Description |
 |---|---|---|

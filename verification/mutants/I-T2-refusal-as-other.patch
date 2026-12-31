@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -208,7 +208,7 @@
+             outcome = Outcome::NotPermitted;
+         }
+         if seen.over_quota && outcome != Outcome::Done {
+-            outcome = Outcome::OverQuota;
++            outcome = Outcome::Failed;
+         }
+         // What a look stores is what was written before, and those writes have their records.
+         if seen.took_effect && outcome != Outcome::Done && !asked.operation.is_read() {

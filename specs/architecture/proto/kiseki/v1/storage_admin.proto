@@ -96,6 +96,10 @@ service StorageAdminService {
   // under a retention hold. Any node answers, with all that was committed when it was
   // asked. Admits a keyserver certificate only.
   rpc TenantRetention(TenantRetentionRequest) returns (TenantRetentionResponse);
+  // Internal, node to node (I-T2): what a node counts by itself of what a quota limits.
+  // Asked once a second while some tenant has a quota. Admits what SubmitControlCommand
+  // admits.
+  rpc QuotaCounts(QuotaCountsRequest) returns (QuotaCountsResponse);
   rpc SetShardMaintenance(SetShardMaintenanceRequest) returns (SetShardMaintenanceResponse);
 
   // === Repair and scrub (W4 trigger, W2 list) ===
@@ -677,6 +681,17 @@ message LedShard {
   bool goes_on = 3;
   // Whether the node votes in it. If not, the rest says nothing.
   bool votes = 4;
+}
+
+message QuotaCountsRequest {}
+message QuotaCountsResponse {
+  // Of uploads that are not complete, by namespace. One that is left out has none.
+  repeated PartsOfUploads parts = 1;
+}
+message PartsOfUploads {
+  // 16 bytes.
+  bytes namespace_id = 1;
+  uint64 bytes = 2;
 }
 
 message ForcedRemovalHoldsRequest {

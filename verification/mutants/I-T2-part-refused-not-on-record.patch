@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1529,7 +1529,7 @@
+         );
+         self.have_room(upload.who.tenant(), upload.namespace_id, &room, was, len)
+             .await
+-            .inspect_err(quota::on_record)?;
++?;
+         let packed = if compresses.await {
+             packed::packed(upload.who.tenant(), data).await?
+         } else {

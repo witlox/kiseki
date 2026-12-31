@@ -1,7 +1,6 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5347,7 +5347,6 @@
+@@ -5915,7 +5915,6 @@
              return Err(GatewayError::InvalidArgument(why.into()));
          }
          let decoupled = req.surface.is_async_ack_eligible()

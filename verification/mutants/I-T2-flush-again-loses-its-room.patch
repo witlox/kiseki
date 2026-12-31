@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -2909,7 +2909,7 @@
+     fn take_room_back(&mut self) {
+         let sent = self.sent.as_ref();
+         if let Some(room) = sent.and_then(|sent| sent.sends.room()) {
+-            self.quota = Some(Arc::clone(room));
++            let _ = room;
+         }
+     }
+ 

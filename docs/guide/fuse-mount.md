@@ -229,6 +229,8 @@ What to know when several machines use the same files:
   (`ESTALE`). There is no hidden copy, as an NFS client would keep one.
 - An error of `close` or `fsync` means that writes were lost. Every program
   that had the file open then gets `EIO` until it opens it again.
+- `write` and a truncation to a greater length fail with `EDQUOT` ("Disk quota exceeded") when the tenant or the bucket may not have
+  more ([quota](../api/cli.md#quota)). What was written before stays, and is stored.
 - An error of `unlink`, `rmdir`, `rename` or a truncation after a lost connection
   can mean that it was done. Look before you do it again.
 - A name that is not UTF-8 is refused (`EILSEQ`).

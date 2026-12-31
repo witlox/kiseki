@@ -83,6 +83,8 @@ pub mod op {
     pub const SET_LONGEST_PIN: &str = "set_longest_pin";
     /// `SetAdvisoryPolicy` (ADR-021 §14).
     pub const SET_ADVISORY_POLICY: &str = "set_advisory_policy";
+    /// `SetQuota` (`I-T2`).
+    pub const SET_QUOTA: &str = "set_quota";
     /// `SetCompression` (`I-K14`).
     pub const SET_COMPRESSION: &str = "set_compression";
     /// `RecordKeyCount` (ADR-003 Rev 3).
@@ -265,6 +267,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetLongestPin { .. } => op::SET_LONGEST_PIN,
             super::ControlCommand::SetAdvisoryPolicy { .. } => op::SET_ADVISORY_POLICY,
             super::ControlCommand::SetCompression { .. } => op::SET_COMPRESSION,
+            super::ControlCommand::SetQuota { .. } => op::SET_QUOTA,
             super::ControlCommand::RecordKeyCount { .. } => op::RECORD_KEY_COUNT,
             super::ControlCommand::SetOperationRecords { .. } => op::SET_OPERATION_RECORDS,
             super::ControlCommand::ProposeForcedRemoval { .. } => op::PROPOSE_FORCED_REMOVAL,

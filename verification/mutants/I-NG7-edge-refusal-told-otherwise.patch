@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/recording.rs b/crates/kiseki-gateway/src/recording.rs
 --- a/crates/kiseki-gateway/src/recording.rs
 +++ b/crates/kiseki-gateway/src/recording.rs
-@@ -188,7 +188,7 @@
+@@ -204,7 +204,7 @@
          if seen.not_there {
              outcome = Outcome::NotThere;
          }
@@ -8,4 +9,4 @@
 +        if seen.refused && outcome == Outcome::Done {
              outcome = Outcome::NotPermitted;
          }
-         // What a look stores is what was written before, and those writes have their records.
+         if seen.over_quota && outcome != Outcome::Done {

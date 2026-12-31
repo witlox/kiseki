@@ -28,10 +28,12 @@ use kiseki_composition::rights::SealedRecord;
 use kiseki_control::advisory_policy::Policies;
 use kiseki_control::node_lifecycle::NodeState;
 use kiseki_control::operation_records::{RecordsChange, RecordsSettings};
+use kiseki_control::quotas::{Limits, Whose};
 use kiseki_control::shard_topology::{
     NamespaceCreationState, NamespaceShardMap, NamespaceShardMapStore, ShardRange,
 };
 use kiseki_control::tenant_policy_kernel::compression_allowed;
+use kiseki_gateway::mem_gateway::{CapacityTerms, NamespaceCapacity};
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::storage::{EntryResponder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
@@ -42,6 +44,7 @@ use super::forced::{ForcedRemoval, ForcedRemovals};
 use super::key_counts::KeyCounts;
 use super::merges::{MergedShard, PreparedMerge};
 use super::operation_records::Switches;
+use super::quotas::QuotaRecords;
 use super::splits::PreparedSplit;
 use super::store::ApplyHook;
 use super::types::{ControlResponse, ControlTypeConfig};
@@ -212,6 +215,9 @@ pub struct ControlSnapshot {
     /// `I-K14`: the tenants whose admin has turned compression on.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub compressing: std::collections::BTreeSet<uuid::Uuid>,
+    /// `I-T2`: how much each tenant may take.
+    #[serde(default, skip_serializing_if = "QuotaRecords::is_empty")]
+    pub quotas: QuotaRecords,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -351,6 +357,10 @@ pub(crate) struct StateMachineInner {
     pub(crate) key_counts: KeyCounts,
     /// See [`ControlSnapshot::compressing`].
     pub(crate) compressing: std::collections::BTreeSet<uuid::Uuid>,
+    /// See [`ControlSnapshot::quotas`].
+    pub(crate) quotas: QuotaRecords,
+    /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
+    pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -389,6 +399,8 @@ impl StateMachineInner {
             advisory: Arc::default(),
             key_counts: KeyCounts::default(),
             compressing: std::collections::BTreeSet::new(),
+            quotas: QuotaRecords::default(),
+            capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -417,6 +429,7 @@ impl StateMachineInner {
             advisory: Policies::clone(&self.advisory.load()),
             key_counts: self.key_counts.clone(),
             compressing: self.compressing.clone(),
+            quotas: self.quotas.clone(),
         }
     }
 
@@ -490,6 +503,34 @@ impl StateMachineInner {
         known.map(|namespace| namespace.tenant_id)
     }
 
+    /// The namespaces of `tenant`, with the limit of each and whether a retention hold keeps what
+    /// is replaced in it.
+    fn capacity_terms(&self, tenant: OrgId) -> Vec<NamespaceCapacity> {
+        use super::commands::RetentionHoldScope as Scope;
+        let holds = || self.retention_holds.values().map(|hold| &hold.scope);
+        let all_held = holds().any(|on| matches!(on, Scope::Org(of) if *of == tenant));
+        let held: std::collections::BTreeSet<_> = holds()
+            .filter_map(|on| match on {
+                Scope::Namespace(named) => Some(namespace_uuid(named)),
+                Scope::Org(_) => None,
+            })
+            .collect();
+        let made = self.namespaces.iter();
+        let made = made.filter(|(_, n)| n.tenant_id == tenant);
+        let made = made.map(|(name, _)| namespace_uuid(name));
+        let first = (BOOTSTRAP_NAMESPACE.1 == tenant).then(|| bootstrap_namespace().0);
+        let all: std::collections::BTreeSet<_> = made.chain(first).collect();
+        let all = all.into_iter().map(|id| {
+            let namespace = NamespaceId(id);
+            NamespaceCapacity {
+                namespace,
+                limit: self.quotas.of(Whose::Namespace(tenant, namespace)).capacity,
+                held: all_held || held.contains(&id),
+            }
+        });
+        all.collect()
+    }
+
     /// Whether HIPAA applies to all that `tenant` has.
     fn has_hipaa(&self, tenant: OrgId) -> bool {
         use kiseki_composition::namespace::ComplianceTag::Hipaa;
@@ -550,6 +591,7 @@ impl StateMachineInner {
 
     #[allow(clippy::too_many_lines)] // 4 idempotent variants — splitting hides the parallel structure
     fn apply_command(&mut self, cmd: &ControlCommand) -> ControlResponse {
+        self.capacity_kept.get_mut().clear();
         match cmd {
             ControlCommand::CreateNamespace {
                 namespace_id,
@@ -888,6 +930,18 @@ impl StateMachineInner {
                 Ok(()) => ControlResponse::Applied,
                 Err(reason) => ControlResponse::AccessRejected { reason },
             },
+            ControlCommand::SetQuota { whose, change } => {
+                if let Whose::Namespace(tenant, namespace) = whose {
+                    if self.namespace_tenant(*namespace) != Some(*tenant) {
+                        let reason = super::read_pins::NOT_THERE.to_owned();
+                        return ControlResponse::AccessRejected { reason };
+                    }
+                }
+                match self.quotas.set(*whose, *change) {
+                    Ok(()) => ControlResponse::Applied,
+                    Err(reason) => ControlResponse::AccessRejected { reason },
+                }
+            }
             ControlCommand::SetCompression { tenant_id, on } => {
                 if !*on {
                     self.compressing.remove(&tenant_id.0);
@@ -1269,6 +1323,7 @@ impl ControlStateMachine {
             | ControlCommand::SetOperationRecords { .. }
             | ControlCommand::SetLongestPin { .. }
             | ControlCommand::SetCompression { .. }
+            | ControlCommand::SetQuota { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1388,6 +1443,56 @@ impl ControlStateMachine {
         let all = own.map(|(id, _)| *id).chain(theirs.map(|n| n.tenant_id.0));
         let all: std::collections::BTreeSet<_> = all.collect();
         all.into_iter().map(OrgId).collect()
+    }
+
+    /// `I-T2`: what bounds how much `tenant` has, and where that is counted. `None`: nothing does.
+    ///
+    /// Each write asks this, and to work it out goes through every namespace of the cluster.
+    /// So it is kept until the next change of anything.
+    pub(crate) async fn capacity_of(&self, tenant: OrgId) -> Option<Arc<CapacityTerms>> {
+        let inner = self.inner.read().await;
+        if !inner.quotas.bounds_capacity_of(tenant) {
+            return None;
+        }
+        if let Some(kept) = inner.capacity_kept.lock().get(&tenant.0) {
+            return Some(Arc::clone(kept));
+        }
+        let terms = Arc::new(CapacityTerms {
+            limit: inner.quotas.holds(tenant).capacity,
+            namespaces: inner.capacity_terms(tenant),
+        });
+        let mut kept = inner.capacity_kept.lock();
+        kept.insert(tenant.0, Arc::clone(&terms));
+        Some(terms)
+    }
+
+    /// What is set of `whose`. `None`: the tenant has no such namespace.
+    pub(crate) async fn quota_of(&self, whose: Whose) -> Option<Limits> {
+        let inner = self.inner.read().await;
+        match whose {
+            Whose::Namespace(tenant, ns) if inner.namespace_tenant(ns) != Some(tenant) => None,
+            _ => Some(inner.quotas.of(whose)),
+        }
+    }
+
+    /// What is set for `tenant`: the ceiling, its own, and all that it has.
+    pub(crate) async fn quotas_of(
+        &self,
+        tenant: OrgId,
+    ) -> (Limits, Limits, Vec<NamespaceCapacity>) {
+        let inner = self.inner.read().await;
+        let of = |whose| inner.quotas.of(whose);
+        let (ceiling, own) = (of(Whose::Ceiling(tenant)), of(Whose::Tenant(tenant)));
+        (ceiling, own, inner.capacity_terms(tenant))
+    }
+
+    /// Whether anybody has set a quota.
+    pub(crate) async fn has_quotas(&self) -> bool {
+        !self.inner.read().await.quotas.is_empty()
+    }
+
+    pub(crate) async fn quota_ceilings(&self) -> Vec<(OrgId, Limits)> {
+        self.inner.read().await.quotas.ceilings()
     }
 
     /// Whether a retention hold is on `namespace` or on its `tenant`.
@@ -1898,6 +2003,8 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.advisory.store(Arc::new(snap.advisory));
             inner.key_counts = snap.key_counts;
             inner.compressing = snap.compressing;
+            inner.quotas = snap.quotas;
+            inner.capacity_kept.get_mut().clear();
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
@@ -2425,6 +2532,7 @@ pub(super) mod tests {
             advisory: Policies::default(),
             key_counts: KeyCounts::default(),
             compressing: std::collections::BTreeSet::new(),
+            quotas: QuotaRecords::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2693,6 +2801,7 @@ pub(super) mod tests {
             advisory: Policies::default(),
             key_counts: KeyCounts::default(),
             compressing: std::collections::BTreeSet::new(),
+            quotas: QuotaRecords::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

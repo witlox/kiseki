@@ -514,6 +514,44 @@ is compressed: a bucket with that tag is left out, and a tenant that has the tag
 
 These commands take the same options as `access-key`.
 
+### quota
+
+```
+kiseki-admin quota show [<bucket>]
+kiseki-admin quota set [bucket <bucket>] capacity=<size>|none
+kiseki-admin quota clear [bucket <bucket>]
+kiseki-admin quota show --cluster
+kiseki-admin quota set tenant <id> capacity=<size>|none
+kiseki-admin quota clear tenant <id>
+```
+
+How many bytes a tenant and each of its buckets may have. The first three are for the tenant's own admin, the others for
+a cluster admin, who sets a ceiling and sees the ceilings, but not how much a tenant has. The lower of the two limits of a
+tenant holds. Neither the tenant nor a bucket can be given more than what holds for the tenant at that time. A size is in bytes, or with
+`K`, `M`, `G`, `T` or `P` (each 1024 of the one before; `5GiB` is the same as `5G`). Without a limit there is none.
+
+- What counts is the length of the content, as the client wrote it: neither copies, nor compression, nor metadata. The parts of
+  an upload that is not complete count too. What was deleted or replaced counts no more, except under a
+  [retention hold](#keys): there each new version counts beside the ones that it replaces.
+- What does not fit is refused with nothing changed: S3 answers 507 `QuotaExceeded`, a mount `EDQUOT` ("Disk quota
+  exceeded"), NFS its own error for that, the native API `RESOURCE_EXHAUSTED`. What the server has taken from an NFS or a mount client it stores,
+  also if the limit is lowered meanwhile. Deleting, and making a file shorter, always work, except that a shorter version under a hold needs room too.
+- A limit below what is there removes nothing. It only lets nothing in.
+- Each node judges by what it knows. Clients of several nodes together can get past a limit by what those nodes let in within about a second.
+- A node that has not reached the others since it started does not know the limits. It answers "try again" to
+  writes that need more room, also in a cluster where nobody has a limit.
+- `show` prints the ids of buckets, not their names, and the parts of uploads that are not complete by themselves.
+- Near a limit a write can take up to two seconds longer: before it is refused, the node makes sure that it is not behind.
+- Writing over an object needs room for all of the new one, as both are there until it is stored. At the limit, delete the older one
+  first. A file on a mount or over NFS needs room only for what it grows by.
+- If somebody else changes a file while a program has written to it and not flushed yet, the flush can fail for the quota.
+
+Refusals are in the [records of operations](#operation-records), a change of a limit in the audit log. A server of a
+single node has no quotas. `data-ops=` and `metadata-ops=` (operations a second) are refused: they are not built yet. All
+nodes, and the clients that mount, have to be upgraded before the first limit is set.
+
+These commands take the same options as `access-key`.
+
 ### advisory
 
 ```
@@ -599,8 +637,10 @@ in which the requests ended there. `--json` prints one object for each line.
 - A record has the ids of the bucket and the object, not their names.
 - A line with `//` says up to when a node's records are there, and what is missing of them. What was done in the last seconds
   comes later.
-- The fourth field says how it ended: `done`, `not-permitted`, `not-there`, `conflict`, `invalid`, `unavailable`, `failed`; `in-part`
-  if something was changed before it failed, and `unknown` if the node cannot tell whether anything was.
+- The fourth field says how it ended: `done`, `not-permitted`, `not-there`, `conflict`, `invalid`, `unavailable`, `failed`,
+  `over-quota`; `in-part` if something was changed before it failed, and `unknown` if the node cannot tell whether anything was.
+- `over-quota`: the tenant's [quota](#quota) did not allow it. Refusals of the same operation in the same bucket to the same
+  identity that a node gets within a fifth of a second or less are one line, and `refusals=` says how many.
 - `advisory hint`: so many hints of one workflow (`hints=100`) ended like this within about a second: `done` were taken, `unavailable`
   were over your tenant's limit, `invalid` were too large or no hints. Hints over the framed TCP stream name no workflow.
 - `begun`: the record was made before the operation. How it ended is in the record that has `begun=#` with its

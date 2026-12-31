@@ -84,6 +84,12 @@ impl Current {
         self.confirmed.is_recent(MAX_AGE)
     }
 
+    /// Whether it was ever confirmed since this node started. Before, it can lack what was in
+    /// the log long ago.
+    pub(crate) fn was_confirmed(&self) -> bool {
+        self.confirmed.as_of.load().is_some()
+    }
+
     async fn confirm(&self, since: Instant) -> bool {
         let current = || async { self.store.catch_up(CATCH_UP_WAIT).await.is_ok() };
         self.confirmed.since(since, current).await

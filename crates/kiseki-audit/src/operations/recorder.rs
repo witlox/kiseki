@@ -167,10 +167,27 @@ struct State {
     /// Who gets no place, by what is in the segments and by what is in the spool.
     full: [Full; 2],
     begun: Vec<Begun>,
+    /// How many requests were over a quota since the last [`Recorder::take`]. Each kind has the room
+    /// of one record.
+    over: HashMap<Alike, u64>,
     /// Places that were given and not filled yet.
     open: usize,
     /// The node stops: see [`Recorder::close`].
     closed: bool,
+}
+
+/// So many kinds of requests over a quota are told apart at a time. The others are counted for
+/// their tenant.
+const KINDS_MAX: usize = if cfg!(test) { 3 } else { 1024 };
+
+/// Requests over a quota that are alike.
+#[derive(PartialEq, Eq, Hash)]
+struct Alike {
+    surface: Surface,
+    operation: Operation,
+    tenant: OrgId,
+    who: Who,
+    namespace: Option<NamespaceId>,
 }
 
 /// One for each node.
@@ -205,6 +222,7 @@ impl Recorder {
                 held: 0,
                 full: Default::default(),
                 begun: Vec::new(),
+                over: HashMap::new(),
                 open: 0,
                 closed: false,
             }),
@@ -371,6 +389,22 @@ impl Recorder {
         let mut state = self.state.lock().lock_or_die("audit.recorder");
         // What ends from now on is at this time or later.
         self.now(&mut state);
+        for (alike, number) in std::mem::take(&mut state.over) {
+            let request = Request {
+                surface: alike.surface,
+                operation: alike.operation,
+                tenant: alike.tenant,
+                who: alike.who,
+                workflow: None,
+                token: None,
+            };
+            let ended = Ended {
+                namespace: alike.namespace,
+                bytes: number,
+                ..Ended::with(Outcome::OverQuota)
+            };
+            self.keep(&mut state, request, None, ended);
+        }
         Taken {
             records: std::mem::take(&mut state.pending),
             lost: std::mem::take(&mut state.lost).into_values().collect(),
@@ -458,6 +492,48 @@ impl Place {
     /// The request has ended.
     pub fn fill(mut self, ended: Ended) {
         self.end(ended);
+    }
+
+    /// The request was refused for a quota, in this namespace if it got that far, and nothing was
+    /// done. If more like it come before the next [`Recorder::take`] there is one record of them all, or a client that
+    /// goes on asking could push out what is on record of its tenant.
+    pub fn over_quota(mut self, namespace: Option<NamespaceId>) {
+        let ended = Ended {
+            namespace,
+            bytes: 1,
+            ..Ended::with(Outcome::OverQuota)
+        };
+        if self.begun.is_some() || !self.room {
+            return self.end(ended);
+        }
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        let mut state = self.of.state.lock().lock_or_die("audit.recorder");
+        let mut alike = Alike {
+            surface: request.surface,
+            operation: request.operation,
+            tenant: request.tenant,
+            who: request.who,
+            namespace,
+        };
+        if state.over.len() >= KINDS_MAX && !state.over.contains_key(&alike) {
+            alike.namespace = None;
+            alike.who = Who {
+                principal: Arc::from("-"),
+                identity: None,
+            };
+        }
+        let number = state.over.entry(alike).or_default();
+        *number += 1;
+        if *number > 1 {
+            // It is in the record of another one.
+            state.held = state.held.saturating_sub(1);
+        }
+        state.open -= 1;
+        if state.open == 0 {
+            self.of.filled.notify_one();
+        }
     }
 
     fn end(&mut self, ended: Ended) {

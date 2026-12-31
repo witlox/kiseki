@@ -70,9 +70,9 @@ soll, the gap is tracked in `specs/escalations/`, as summarised below.
   tags, and key isolation. Shards are single-tenant. Cross-tenant data
   access is out of scope by design. Under default dedup, whether two
   tenants hold the same plaintext, and plaintext lengths, are
-  observable by design (I-T1; theorem D12). Org/workload quotas are
-  specified (I-T2) but not enforced: `check_quota_consumption` has no
-  caller.
+  observable by design (I-T1; theorem D12). How much a
+  tenant and each of its buckets may store is limited by quotas (I-T2); a
+  limit on operations a second is not built yet.
 
 - **OIDC and mTLS authentication** -- Keycloak (or any OIDC provider)
   for identity; Cluster CA-signed mTLS certificates for data-fabric

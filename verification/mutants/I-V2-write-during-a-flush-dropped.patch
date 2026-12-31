@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -727,7 +727,7 @@
+@@ -1538,7 +1538,7 @@
                  Err(e) => return Err(e),
              }
              let mut buffers = self.buffers();
@@ -8,4 +8,4 @@
 +            if let Some(buffer) = buffers.get_mut(&file).filter(|b| b.writes > sent.writes + 99) {
                  // Written while the file was stored, so not in it.
                  buffer.sent = None;
-                 buffer.from = sent.id;
+                 (buffer.from, buffer.let_in_for) = (sent.id, sent.id);

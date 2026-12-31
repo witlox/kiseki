@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1489,7 +1489,6 @@
+         let mut refused = 0;
+         let began = std::time::Instant::now();
+         loop {
+-            self.ask_anew(file).await?;
+             let Some((sent, again)) = self.to_send(file, edit.as_ref()) else {
+                 break;
+             };

@@ -4,9 +4,13 @@
 //! Full implementation requires an NFS protocol library; this provides
 //! the domain-level read/write path.
 
+use std::sync::Arc;
+
 use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::rights::view::View;
 use kiseki_common::rights::{Requester, Rights};
+
+use kiseki_composition::room::Room;
 
 use crate::error::GatewayError;
 use crate::ops::{FileList, GatewayOps, NewRights, ReadRequest, WriteRequest};
@@ -123,6 +127,21 @@ impl<G: GatewayOps> NfsGateway<G> {
             data: read_resp.data,
             eof: read_resp.eof,
         })
+    }
+
+    /// See [`GatewayOps::room_for_file`].
+    pub(crate) async fn room_for_file(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        room: Option<Arc<Room>>,
+        stored: u64,
+        len: u64,
+    ) -> Result<Option<Arc<Room>>, GatewayError> {
+        let room = self
+            .inner
+            .room_for_file(who, namespace_id, room, stored, len);
+        room.await
     }
 
     /// NFS WRITE — writes data to a new file.

@@ -1,10 +1,11 @@
 --- a/crates/kiseki-audit/src/operations/recorder.rs
 +++ b/crates/kiseki-audit/src/operations/recorder.rs
-@@ -324,7 +324,6 @@
+@@ -387,8 +387,6 @@
+     /// memory, until [`Self::spooled`].
      pub fn take(&self) -> Taken {
          let mut state = self.state.lock().lock_or_die("audit.recorder");
-         // What ends from now on is at this time or later.
+-        // What ends from now on is at this time or later.
 -        self.now(&mut state);
-         Taken {
-             records: std::mem::take(&mut state.pending),
-             lost: std::mem::take(&mut state.lost).into_values().collect(),
+         for (alike, number) in std::mem::take(&mut state.over) {
+             let request = Request {
+                 surface: alike.surface,

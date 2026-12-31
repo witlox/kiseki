@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5998,7 +5998,6 @@
+                 // Who may not write here is told that, and not how much there is. And who asked
+                 // for something that is not so is told that.
+                 self.rights_of_write(&req, condition, decoupled).await?;
+-                self.condition_holds(&req, object_key)?;
+                 quota::on_record(&full);
+                 return Err(full);
+             }

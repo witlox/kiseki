@@ -167,6 +167,19 @@ impl ControlRaftRegistry {
         ids.filter(|id| *id != self.self_node_id)
     }
 
+    /// A connection to `peer`, for what nodes ask each other.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE` if there is none.
+    pub(crate) async fn connect(
+        &self,
+        peer: u64,
+    ) -> Result<crate::storage_admin::AdminClient, Status> {
+        let addr = self.peers.iter().find(|(id, _)| *id == peer);
+        let (_, addr) = addr.ok_or_else(|| Status::unavailable("no address"))?;
+        crate::storage_admin::open_admin_channel(addr, self.peer_tls.as_ref()).await
+    }
+
     /// ADR-047 R3-13: what the shards that `peer` leads lack beside `node`.
     ///
     /// # Errors
@@ -176,10 +189,7 @@ impl ControlRaftRegistry {
         peer: u64,
         node: u64,
     ) -> Result<kiseki_proto::v1::MissingVotersResponse, Status> {
-        let addr = self.peers.iter().find(|(id, _)| *id == peer);
-        let (_, addr) = addr.ok_or_else(|| Status::unavailable("no address"))?;
-        let tls = self.peer_tls.as_ref();
-        let mut peer = crate::storage_admin::open_admin_channel(addr, tls).await?;
+        let mut peer = self.connect(peer).await?;
         let ask = kiseki_proto::v1::MissingVotersRequest { node_id: node };
         let answer = peer.missing_voters(ask).await;
         answer.map(tonic::Response::into_inner)
@@ -308,6 +318,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "SetOperationRecords"
                     | "SetLongestPin"
                     | "SetCompression"
+                    | "SetQuota"
                     | "SetAdvisoryPolicy"
                     | "RecordKeyCount"
             ) =>

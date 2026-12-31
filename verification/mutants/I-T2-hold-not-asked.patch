@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/quota.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/quota.rs
+@@ -120,7 +120,7 @@
+ ) -> Result<u64, GatewayError> {
+     let counts = store.counts(of.namespace);
+     let counts = counts.map_err(|e| GatewayError::Upstream(e.to_string()))?;
+-    let replaced = if of.held { counts.replaced() } else { 0 };
++    let replaced = 0;
+     let waiting = waits(of.namespace);
+     let others = elsewhere.get(&of.namespace).copied().unwrap_or(0);
+     Ok([replaced, waiting.writes, waiting.parts, others]

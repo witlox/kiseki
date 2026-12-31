@@ -102,6 +102,7 @@ pub struct KisekiWorld {
     /// ADR-058: the access keys that a scenario has made.
     pub s3_keys: steps::s3_keys::S3Keys,
     pub compressing: steps::compression::Compressing,
+    pub bounded: steps::quotas::Bounded,
     /// ADR-059: who a scenario has shown by tokens.
     pub people: steps::identity::People,
     pub telemetry: steps::telemetry::Telemetry,
@@ -192,6 +193,7 @@ impl KisekiWorld {
             auth1_certs: None,
             s3_keys: Default::default(),
             compressing: Default::default(),
+            bounded: Default::default(),
             people: Default::default(),
             telemetry: Default::default(),
             last_error: None,

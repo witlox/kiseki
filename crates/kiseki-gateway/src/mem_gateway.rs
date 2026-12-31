@@ -31,6 +31,7 @@ use kiseki_composition::log_bridge;
 use kiseki_composition::naming::{NameKey, NameKeySource as _};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 use kiseki_composition::rights::{RightsNote, SealedRights};
+use kiseki_composition::room::Room;
 use kiseki_log::traits::Placed;
 
 /// Pre-resolved children of the put-phase `HistogramVec` — one
@@ -197,6 +198,9 @@ use crate::ops::{
 use judge::Wants;
 use kiseki_common::locks::LockOrDie;
 use kiseki_common::time::is_too_far_ahead;
+#[cfg(feature = "nfs")]
+pub(crate) use quota::on_record as quota_on_record;
+pub use quota::{CapacityTerms, NamespaceCapacity, PartsElsewhere};
 use seal::Sealed;
 
 mod asked;
@@ -208,6 +212,7 @@ mod made;
 pub mod namespaces;
 mod packed;
 mod pins;
+mod quota;
 mod replaced;
 pub mod rights;
 mod seal;
@@ -664,6 +669,10 @@ pub struct InMemoryGateway {
     /// PUTs land on a single primary shard and PUT throughput
     /// collapses to one Raft leader.
     namespace_provisioner: std::sync::RwLock<Option<Arc<dyn NamespaceProvisioner>>>,
+    /// `I-T2`: see [`quota::PartsElsewhere`].
+    parts_elsewhere: std::sync::OnceLock<Arc<dyn PartsElsewhere>>,
+    quota_looks: quota::Looks,
+    quota_waits: quota::Waits,
     /// Set once, when the server starts.
     changes_policies: std::sync::OnceLock<Arc<dyn rights::ChangesPolicies>>,
     /// Where a change of a file's rights is recorded before it is made.
@@ -987,6 +996,9 @@ impl InMemoryGateway {
             changes_policies: std::sync::OnceLock::new(),
             rights_records: std::sync::OnceLock::new(),
             names_here: std::sync::Mutex::default(),
+            parts_elsewhere: std::sync::OnceLock::new(),
+            quota_looks: quota::Looks::default(),
+            quota_waits: quota::Waits::default(),
             // ADR-047: default to node 0. The runtime calls `with_node_id`
             // to wire the real id; single-node / in-memory tests keep 0.
             // Decoupled-ack is THE write path for async-eligible surfaces —
@@ -1507,6 +1519,18 @@ impl InMemoryGateway {
         let master_key = self.master_key()?;
         let keys = self.chunk_keys(upload.who.tenant()).await?;
         let compresses = self.compresses(upload.who.tenant(), upload.namespace_id);
+        // `I-T2`: the upload has the room for its parts, and this until it has the part.
+        let room = self
+            .compositions
+            .rooms()
+            .for_parts(upload.who.tenant(), upload.namespace_id);
+        let (was, len) = (
+            self.compositions.part_len(upload_id, part_number),
+            data.len() as u64,
+        );
+        self.have_room(upload.who.tenant(), upload.namespace_id, &room, was, len)
+            .await
+            .inspect_err(quota::on_record)?;
         let packed = if compresses.await {
             packed::packed(upload.who.tenant(), data).await?
         } else {
@@ -2732,6 +2756,16 @@ pub trait ControlReadIndex: Send + Sync {
         _tenant: kiseki_common::ids::OrgId,
     ) -> bool {
         false
+    }
+    /// `I-T2`: what bounds how much `tenant` has. `None`: nothing does.
+    ///
+    /// # Errors
+    /// This node does not know yet.
+    async fn capacity_of(
+        &self,
+        _tenant: kiseki_common::ids::OrgId,
+    ) -> Result<Option<Arc<CapacityTerms>>, String> {
+        Ok(None)
     }
 }
 
@@ -5600,6 +5634,23 @@ impl GatewayOps for InMemoryGateway {
         Ok(listed.collect())
     }
 
+    async fn room_for_file(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        room: Option<Arc<Room>>,
+        stored: u64,
+        len: u64,
+    ) -> Result<Option<Arc<Room>>, GatewayError> {
+        let room = room.unwrap_or_else(|| {
+            let rooms = self.compositions.rooms();
+            rooms.for_a_write(who.tenant(), namespace_id)
+        });
+        self.have_room(who.tenant(), namespace_id, &room, stored, len)
+            .await?;
+        Ok(Some(room))
+    }
+
     async fn file_rights(
         &self,
         who: &Requester,
@@ -5648,6 +5699,44 @@ impl InMemoryGateway {
         crate::recording::saw(namespace, Some(written.composition_id));
         crate::recording::took_effect();
         Ok(written)
+    }
+
+    /// `I-T2`: the room that a write takes until its object is stored. An object needs room for all
+    /// of it, also if it takes the name of an older one: that one counts until the store has
+    /// the new one, and somebody can give it another name before.
+    async fn room_of_write(&self, req: &WriteRequest) -> Result<Arc<Room>, GatewayError> {
+        let next = req.continues.as_ref();
+        // It was asked for when the server took what it stores.
+        if let Some(room) = next.and_then(|next| next.sends.room()) {
+            return Ok(Arc::clone(room));
+        }
+        let (tenant, namespace) = (req.who.tenant(), req.namespace_id);
+        let room = self.compositions.rooms().for_a_write(tenant, namespace);
+        let len = req.data.len() as u64;
+        // The object is there already, and only gets a name.
+        if req.surface == crate::ops::WriteSurface::NameUnnamed || next.is_some() {
+            room.at_least(len);
+            return Ok(room);
+        }
+        self.have_room(tenant, namespace, &room, 0, len).await?;
+        Ok(room)
+    }
+
+    /// Whether what a client made its write depend on is the case, as far as this node knows. The
+    /// log has the last word where the write gets there.
+    fn condition_holds(
+        &self,
+        req: &WriteRequest,
+        key: Option<[u8; 32]>,
+    ) -> Result<(), GatewayError> {
+        let (Some(cond), Some(key)) = (&req.conditional, key) else {
+            return Ok(());
+        };
+        let token = kiseki_composition::naming::NameToken(key);
+        let there = self.compositions.named(req.namespace_id, &token);
+        let there = there.map_err(|e| composition_error(&e))?;
+        let check = ConditionalCheckAdapter { cond };
+        check.check(there).map_err(GatewayError::PreconditionFailed)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -5904,6 +5993,17 @@ impl InMemoryGateway {
         let may_inline = req.who.tenant() != kiseki_common::ids::OrgId::CLUSTER
             && fits_the_log
             && (pool_snapshot.is_empty() || pool_is_inline);
+        let room = match self.room_of_write(&req).await {
+            Ok(room) => room,
+            Err(full) => {
+                // Who may not write here is told that, and not how much there is. And who asked
+                // for something that is not so is told that.
+                self.rights_of_write(&req, condition, decoupled).await?;
+                self.condition_holds(&req, object_key)?;
+                quota::on_record(&full);
+                return Err(full);
+            }
+        };
         let (rights, sealed) = futures::future::join(
             self.rights_of_write(&req, condition, decoupled),
             self.seal_pieces(req.who.tenant(), req.namespace_id, &req.data, may_inline),
@@ -6136,6 +6236,8 @@ impl InMemoryGateway {
         }; // Lock dropped here — before Raft consensus.
            // (B9: dropped "composition created (pre-Raft)" debug.)
 
+        // It takes room until it is a row of the store.
+        self.compositions.keep_room(comp_id, room);
         // Dropped on every way out but an acknowledgement.
         let held_row = HeldRow {
             compositions: self.compositions.as_ref(),

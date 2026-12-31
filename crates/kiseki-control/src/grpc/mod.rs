@@ -6,6 +6,7 @@ mod compression;
 pub mod control_service;
 mod operation_records;
 pub mod providers;
+mod quotas;
 mod read_pins;
 pub mod rights;
 

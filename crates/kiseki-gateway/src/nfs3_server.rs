@@ -68,6 +68,7 @@ mod status {
     pub const NFS3ERR_PERM: u32 = 1;
     pub const NFS3ERR_FBIG: u32 = 27;
     pub const NFS3ERR_NOSPC: u32 = 28;
+    pub const NFS3ERR_DQUOT: u32 = 69;
     pub const NFS3ERR_ACCES: u32 = 13;
     pub const NFS3ERR_ROFS: u32 = 30;
     pub const NFS3ERR_STALE: u32 = 70;
@@ -128,6 +129,7 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::DirectoryNotEmpty => status::NFS3ERR_NOTEMPTY,
         E::NameTooLong => status::NFS3ERR_NAMETOOLONG,
         E::RightsListFull => status::NFS3ERR_NOSPC,
+        E::QuotaExceeded => status::NFS3ERR_DQUOT,
         E::AccessDenied => status::NFS3ERR_ACCES,
         E::OperationNotSupported(_) => status::NFS3ERR_NOTSUPP,
         _ => io_or_retry(e),
@@ -179,6 +181,7 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
         E::NotFound(_) => status::NFS3ERR_STALE,
         E::InvalidArgument(_) => status::NFS3ERR_INVAL,
         E::AlreadyExists(_) => status::NFS3ERR_EXIST,
+        E::QuotaExceeded => status::NFS3ERR_DQUOT,
         E::InsufficientStorage(_) | E::RightsListFull => status::NFS3ERR_NOSPC,
         E::ReadOnlyNamespace => status::NFS3ERR_ROFS,
         E::NotADirectory => status::NFS3ERR_NOTDIR,

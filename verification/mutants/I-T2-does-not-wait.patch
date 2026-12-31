@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/quota.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/quota.rs
+@@ -200,7 +200,7 @@
+             if self.fits(&terms, namespace, room, needs, true)? {
+                 return Ok(());
+             }
+-            if waits.is_none() || Instant::now() >= deadline {
++            if waits.is_none() || Instant::now() < deadline || true {
+                 break;
+             }
+         }

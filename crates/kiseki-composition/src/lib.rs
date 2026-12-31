@@ -31,6 +31,7 @@ pub mod node;
 pub mod persistent;
 pub mod pinned;
 pub mod rights;
+pub mod room;
 pub mod sealing;
 
 pub use composition::{

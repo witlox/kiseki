@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-composition/src/multipart.rs b/crates/kiseki-composition/src/multipart.rs
 --- a/crates/kiseki-composition/src/multipart.rs
 +++ b/crates/kiseki-composition/src/multipart.rs
-@@ -131,9 +131,7 @@
-     /// The next completion is another write than those before it.
+@@ -159,9 +159,7 @@
      fn changed(&mut self) {
+         self.room.set(self.total_size());
          self.object = None;
 -        for sent in &mut self.sent {
 -            sent.intent = None;

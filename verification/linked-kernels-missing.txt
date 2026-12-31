@@ -12,8 +12,6 @@ kiseki_client::client_cache_kernel::metadata_entry_is_fresh
 kiseki_client::client_cache_kernel::resolve_effective_cache_mode
 kiseki_client::client_cache_kernel::staging_within_bounds
 
-# Advisory opt-out, budgets and what a hint may ask (I-WA7, I-WA12, I-WA14)
-
 # Automatic placement, split and merge (I-L6, I-L13)
 kiseki_control::shard_topology_kernel::next_placement_backoff_secs
 kiseki_control::shard_topology_kernel::ratio_floor_satisfied_milli
@@ -21,9 +19,6 @@ kiseki_control::shard_topology_kernel::resolve_tenant_requested_shards
 kiseki_log::split_merge_kernel::can_merge_adjacent_shards
 kiseki_log::split_merge_kernel::combined_under_quarter_ceiling
 kiseki_log::split_merge_kernel::should_split_3d
-
-# Quotas (I-T2)
-kiseki_control::tenant_policy_kernel::quota_op_admitted
 
 # An external KMS (I-K16)
 kiseki_crypto::key_epoch_dedup_kernel::circuit_breaker_allows_request

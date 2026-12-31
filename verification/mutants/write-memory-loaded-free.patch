@@ -1,11 +1,10 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1146,7 +1146,6 @@
-         self.changed_meanwhile(file, false)?;
+@@ -1237,7 +1237,6 @@
          let mut room = self.memory.room(self.tenant_id, file);
          let mut now = self.now(file).await?;
--        room.grow(edit.needs(now.size))?;
-         now.size = edit.keeps(now.size);
-         let data = self.contents(&now).await?;
-         let mut buffer = WriteBuffer::new(self.who.clone(), &now, data, room, edit);
+         let (stored, len) = (now.size, edit.needs(now.size));
+-        room.grow(len)?;
+         let (who, ns) = (&self.who, self.namespace_id);
+         let quota = self.gateway.room_for_file(who, ns, None, stored, len);
+         let quota = quota.await.inspect_err(quota_on_record)?;

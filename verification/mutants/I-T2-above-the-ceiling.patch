@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/quotas.rs
++++ b/crates/kiseki-server/src/cluster_control/quotas.rs
+@@ -84,7 +84,7 @@
+         let above = match whose {
+             // A ceiling that is lowered later holds all the same.
+             Whose::Ceiling(_) => Limits::default(),
+-            Whose::Tenant(tenant) => self.of(Whose::Ceiling(tenant)),
++            Whose::Tenant(_) => Limits::default(),
+             Whose::Namespace(..) => self.holds(tenant),
+         };
+         if !limits.is_within(above) {

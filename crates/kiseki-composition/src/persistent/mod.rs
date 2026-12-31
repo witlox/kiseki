@@ -22,12 +22,14 @@
 //!   2026-05-06 after measuring the redb commit-cost ceiling at
 //!   ~18 k op/s)
 
+mod counts;
 pub mod encoding;
 pub mod error;
 pub mod fjall;
 mod frozen;
 pub mod storage;
 
+pub use counts::Counts;
 pub use error::PersistentStoreError;
 pub use fjall::{FjallFlusher, FjallStorage};
 pub(crate) use frozen::is_in;
