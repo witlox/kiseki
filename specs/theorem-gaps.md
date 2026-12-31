@@ -523,3 +523,9 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G66 | `I-L13` | "Two adjacent shards … **are merged** when" the load is low and the ratio holds. By that a merge would have to begin while a node is away that must agree (or the emptied shard stays open), in a namespace whose programs rely on renames across its files (`I-L8`), for a shard whose rows would hold up readers for a long time, and in turn with splits for one name that is always written | **Resolved 2026-12-31 (architect default).** The row names what holds a merge back. Nothing is lost by waiting: a merge saves the cost of an open shard, and an admin can ask for one. ADR-034 §4a |
+
+### G67 — what a tenant's admin may choose without bounds (2026-12-31)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G67 | `I-L10` | "tenant admin may override per namespace within admin-defined min/max" does not say what holds where no min and max are defined. Read as "anything", any tenant could have 64 Raft groups on every node for each empty bucket. And the row gives every namespace the default number, also one that a client makes by the way | **Resolved 2026-12-31 (architect default).** Without bounds there is nothing to choose. A namespace that a client makes begins with one shard and gets more by `I-L6` and `I-L11`, unless it is used as a file system. ADR-033 §1a |
