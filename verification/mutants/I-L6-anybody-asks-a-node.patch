@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1934,7 +1934,6 @@
+         req: Request<pb::RoomForAShardRequest>,
+     ) -> Result<Response<pb::RoomForAShardResponse>, Status> {
+         self.with_obs("StorageAdminService.RoomForAShard", || async move {
+-            self.only_a_node(&req, ROOM_FOR_A_SHARD)?;
+             let ids = req.get_ref().namespace_ids.iter();
+             let ids = ids.map(|id| uuid::Uuid::from_slice(id).map(kiseki_common::ids::NamespaceId));
+             let ids: Result<Vec<_>, _> = ids.collect();

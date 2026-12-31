@@ -4,11 +4,11 @@ use super::split::{at, delta, hydrator, log_of, stores, NS, S};
 use super::*;
 use crate::node::NodeKind;
 
-fn id(n: u128) -> CompositionId {
+pub(super) fn id(n: u128) -> CompositionId {
     CompositionId(uuid::Uuid::from_u128(n))
 }
 
-fn put(of: u128, name: Option<&str>, at_ms: Option<u64>) -> (OperationType, Vec<u8>) {
+pub(super) fn put(of: u128, name: Option<&str>, at_ms: Option<u64>) -> (OperationType, Vec<u8>) {
     let seq = at_ms.map(|physical_ms| {
         PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
             physical_ms,
@@ -20,21 +20,21 @@ fn put(of: u128, name: Option<&str>, at_ms: Option<u64>) -> (OperationType, Vec<
     (OperationType::Create, payload)
 }
 
-fn next(of: u128, file: u128, from: u128) -> (OperationType, Vec<u8>) {
+pub(super) fn next(of: u128, file: u128, from: u128) -> (OperationType, Vec<u8>) {
     let payload = enc_file(id(of), "", continues(file, from));
     (OperationType::Create, payload)
 }
 
-fn directory(of: u128, name: &str) -> (OperationType, Vec<u8>) {
+pub(super) fn directory(of: u128, name: &str) -> (OperationType, Vec<u8>) {
     let payload = enc_node(id(of), name, NodeKind::Directory);
     (OperationType::Create, payload)
 }
 
-fn rename(file: u128, name: &str, to: &str) -> (OperationType, Vec<u8>) {
+pub(super) fn rename(file: u128, name: &str, to: &str) -> (OperationType, Vec<u8>) {
     (OperationType::Rename, enc_change(file, name, Some(to)))
 }
 
-fn delete(of: u128) -> (OperationType, Vec<u8>) {
+pub(super) fn delete(of: u128) -> (OperationType, Vec<u8>) {
     let payload = encode_composition_delete_payload(id(of));
     (OperationType::Delete, payload)
 }

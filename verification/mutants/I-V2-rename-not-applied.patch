@@ -1,11 +1,11 @@
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -2238,7 +2238,7 @@
+@@ -2244,7 +2244,7 @@
          staging.gone.and(&moved.node.judged_by);
      }
      // The store drops the name the object had, and its file goes along.
 -    staging.bind_name(store, ns, to, object, object, None)?;
-+    let _ = (store, ns, to);
++    let _ = (store, to);
+     staging.as_files.insert(ns);
      if rights.is_some() || !judged_by.positions().is_empty() {
          moved.node.rights = moved.node.rights.or(rights);
-         moved.node.judged_by.and(&judged_by);

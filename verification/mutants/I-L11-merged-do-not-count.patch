@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -716,7 +716,7 @@
+             tenants.insert(id.as_str(), *tenant);
+             *of_tenant.entry(*tenant).or_default() += shards.len();
+         }
+-        let more = map.merged_in.iter().map(String::as_str);
++        let more = map.merged_in.iter().take(0).map(String::as_str);
+         for id in more.chain(map.splits.iter().map(|p| p.namespace_id.as_str())) {
+             if let Some(tenant) = tenants.get(id) {
+                 *of_tenant.entry(*tenant).or_default() += 1;

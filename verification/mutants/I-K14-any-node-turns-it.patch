@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2697,7 +2697,7 @@
+@@ -2812,7 +2812,7 @@
          | C::RecordAccessRequest { .. }
          | C::AnswerAccessRequest { .. }
          // What a node has on its own disks (ADR-003 Rev 3).
@@ -9,7 +10,7 @@
          // An operator's, submitted by the node that is asked.
          C::CreateNamespace { .. }
          // Proposed locally by the node that decides them, or (placement
-@@ -2721,8 +2721,6 @@
+@@ -2836,8 +2836,6 @@
          | C::SetOperationRecords { .. }
          // And how long its namespaces are kept as they were (I-V4).
          | C::SetLongestPin { .. }
@@ -17,4 +18,4 @@
 -        | C::SetCompression { .. }
          // And how much it may take (I-T2).
          | C::SetQuota { .. }
-         // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.
+         // And which shards are split by themselves (I-L6): an admin's, at the leader.

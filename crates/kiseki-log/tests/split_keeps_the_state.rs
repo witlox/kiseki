@@ -143,7 +143,9 @@ impl Cluster {
 
     fn open_child_begun_by(&self, first: u64) {
         for (node, store) in &self.up {
-            store.create_child_shard(N, TENANT, S, Some(&self.peers[node]));
+            store
+                .create_child_shard(N, TENANT, S, Some(&self.peers[node]))
+                .unwrap();
         }
         self.up[&first].initialize_shard(N).unwrap();
     }
@@ -342,7 +344,9 @@ fn a_split_under_load_loses_and_doubles_no_acknowledged_write() {
 
     // A node that restarts knows both.
     cluster.start(3);
-    cluster.up[&3].create_child_shard(N, TENANT, S, Some(&cluster.peers[&3]));
+    cluster.up[&3]
+        .create_child_shard(N, TENANT, S, Some(&cluster.peers[&3]))
+        .unwrap();
     eventually("the restarted node", || {
         cluster.splits(3).child(5) == Some(&part) && cluster.log(3, N) == cluster.log(1, N)
     });
@@ -520,7 +524,9 @@ fn a_merge_under_load_loses_and_doubles_no_acknowledged_write() {
     // A node that restarts knows both.
     drop(cluster.up.remove(&3));
     cluster.start(3);
-    cluster.up[&3].create_child_shard(N, TENANT, S, Some(&cluster.peers[&3]));
+    cluster.up[&3]
+        .create_child_shard(N, TENANT, S, Some(&cluster.peers[&3]))
+        .unwrap();
     eventually("the restarted node", || {
         cluster.splits(3).child(8) == Some(&part) && cluster.log(3, N) == cluster.log(1, N)
     });
@@ -591,7 +597,9 @@ fn a_merge_goes_on_under_new_leaders() {
             cluster.write(N, intent(N, 50, false)).is_ok()
         });
         cluster.start(3);
-        cluster.up[&3].create_child_shard(N, TENANT, S, Some(&cluster.peers[&3]));
+        cluster.up[&3]
+            .create_child_shard(N, TENANT, S, Some(&cluster.peers[&3]))
+            .unwrap();
         eventually("the same logs on every node", || {
             [S, N].iter().all(|shard| {
                 let logs = NODES.map(|n| cluster.log(n, *shard));

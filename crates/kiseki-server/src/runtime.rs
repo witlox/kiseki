@@ -3148,6 +3148,16 @@ pub async fn run_main(
         ));
     }
 
+    // ADR-033 §3b: what this node says before a shard is split by itself.
+    let room = crate::by_itself::room::Room {
+        compositions: gw.compositions_handle(),
+        dirs: cfg.data_dir.as_ref().map_or_else(Vec::new, |dir| {
+            vec![dir.clone(), boot_paths.intent_store_base(dir)]
+        }),
+        soft_pct: cfg.meta_soft_limit_pct,
+    };
+
+    let splits_by_itself = metrics.splits_by_itself.clone();
     let records_of = |surface| {
         let running = operation_records.as_ref()?;
         let edge = kiseki_gateway::recording::Edge::new(
@@ -3877,6 +3887,18 @@ pub async fn run_main(
                     node_id: cfg.node_id,
                 };
                 driver.spawn();
+                let by_itself = crate::by_itself::SplitsByItself {
+                    store: Arc::clone(shard_store),
+                    control: Arc::clone(control),
+                    registry: Arc::clone(registry),
+                    audit: Arc::clone(&audit_for_ui),
+                    room: room.clone(),
+                    node_id: cfg.node_id,
+                    gauges: splits_by_itself.clone(),
+                    pace: crate::by_itself::Pace::from_env(),
+                    off: crate::by_itself::is_off_here(),
+                };
+                tokio::spawn(by_itself.run());
             }
             if let Some(ref ss) = small_store {
                 crate::payload_repair::spawn(
@@ -4520,6 +4542,13 @@ pub async fn run_main(
     if let Some(rates) = &rates {
         storage_admin_handler =
             storage_admin_handler.with_quota_counts(gw.compositions_handle(), Arc::clone(rates));
+    }
+    if let (Some(control), Some(registry)) = (&cluster_control_store, &control_registry) {
+        let settings = crate::by_itself::Settings {
+            control: Arc::clone(control),
+            registry: Arc::clone(registry),
+        };
+        storage_admin_handler = storage_admin_handler.with_splits_by_itself(settings, room);
     }
     if let (Some(ctrl), Some(raft)) = (
         cluster_control_store.as_ref(),

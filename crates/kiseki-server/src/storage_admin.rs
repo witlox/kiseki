@@ -89,6 +89,8 @@ pub struct StorageAdminGrpc {
     policies: Option<Arc<crate::cluster_control::policies::PolicyChanges>>,
     /// ADR-047 R3-13: the requests to force a node out, and what this node's shards lack.
     forced: Option<Forced>,
+    /// See [`Self::with_splits_by_itself`].
+    by_itself: Option<(crate::by_itself::Settings, crate::by_itself::room::Room)>,
     /// See [`Self::with_quota_counts`].
     counted: Option<(Arc<CompositionStore>, Arc<Rates>)>,
     /// Whether the cluster runs under the production profile. Production
@@ -174,6 +176,7 @@ impl StorageAdminGrpc {
     #[must_use]
     pub fn for_tests() -> Self {
         Self {
+            by_itself: None,
             chunk_store: None,
             cluster_nodes: Vec::new(),
             self_node_id: 0,
@@ -588,6 +591,27 @@ impl StorageAdminGrpc {
     ) -> Self {
         self.counted = Some((compositions, rates));
         self
+    }
+
+    /// Builder: say and change what is set about splits that begin by themselves, and tell the
+    /// other nodes whether this one has room for more shards (`I-L6`).
+    #[must_use]
+    pub(crate) fn with_splits_by_itself(
+        mut self,
+        settings: crate::by_itself::Settings,
+        room: crate::by_itself::room::Room,
+    ) -> Self {
+        self.by_itself = Some((settings, room));
+        self
+    }
+
+    fn by_itself(
+        &self,
+    ) -> Result<&(crate::by_itself::Settings, crate::by_itself::room::Room), Status> {
+        let none = "a server of one node splits no shard by itself";
+        self.by_itself
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented(none))
     }
 
     fn forced(&self) -> Result<&Forced, Status> {
@@ -1905,6 +1929,89 @@ impl StorageAdminService for StorageAdminGrpc {
         .await
     }
 
+    async fn room_for_a_shard(
+        &self,
+        req: Request<pb::RoomForAShardRequest>,
+    ) -> Result<Response<pb::RoomForAShardResponse>, Status> {
+        self.with_obs("StorageAdminService.RoomForAShard", || async move {
+            self.only_a_node(&req, ROOM_FOR_A_SHARD)?;
+            let ids = req.get_ref().namespace_ids.iter();
+            let ids = ids.map(|id| uuid::Uuid::from_slice(id).map(kiseki_common::ids::NamespaceId));
+            let ids: Result<Vec<_>, _> = ids.collect();
+            let ids =
+                ids.map_err(|_| Status::invalid_argument("RoomForAShard: no namespace id"))?;
+            let (_, room) = self.by_itself()?;
+            let says = room.says(ids).await;
+            let as_files = says.as_files.iter();
+            Ok(Response::new(pb::RoomForAShardResponse {
+                room: says.room,
+                used_as_files: as_files.map(|ns| ns.0.as_bytes().to_vec()).collect(),
+            }))
+        })
+        .await
+    }
+
+    async fn get_splits_by_itself(
+        &self,
+        _req: Request<pb::GetSplitsByItselfRequest>,
+    ) -> Result<Response<pb::SplitsByItself>, Status> {
+        self.with_obs("StorageAdminService.GetSplitsByItself", || async move {
+            let set = self.by_itself()?.0.get().await?;
+            let limits = set.limits();
+            Ok(Response::new(pb::SplitsByItself {
+                on: set.is_on(),
+                objects: limits.objects,
+                bytes: limits.bytes,
+                writes: limits.writes,
+                floor_from: limits.floor_from,
+            }))
+        })
+        .await
+    }
+
+    async fn set_splits_by_itself(
+        &self,
+        req: Request<pb::SetSplitsByItselfRequest>,
+    ) -> Result<Response<pb::SetSplitsByItselfResponse>, Status> {
+        self.with_obs("StorageAdminService.SetSplitsByItself", || async move {
+            let (settings, _) = self.by_itself()?;
+            let admin = caller_identity(&req);
+            let asked = req.into_inner();
+            let change = crate::cluster_control::by_itself::Change {
+                on: asked.on,
+                objects: asked.objects,
+                bytes: asked.bytes,
+                writes: asked.writes,
+                floor_from: asked.floor_from,
+            };
+            self.audited(
+                &admin,
+                None,
+                change.as_text(),
+                settings.set(change),
+                |()| audit_text![],
+            )
+            .await?;
+            Ok(Response::new(pb::SetSplitsByItselfResponse {}))
+        })
+        .await
+    }
+
+    async fn has_shard(
+        &self,
+        req: Request<pb::HasShardRequest>,
+    ) -> Result<Response<pb::HasShardResponse>, Status> {
+        self.with_obs("StorageAdminService.HasShard", || async move {
+            self.only_a_node(&req, HAS_SHARD)?;
+            let id = uuid::Uuid::from_slice(&req.get_ref().shard_id);
+            let id = id.map_err(|_| Status::invalid_argument("HasShard: no shard id"))?;
+            let store = self.raft_store.as_ref();
+            let open = store.is_some_and(|store| store.has_shard(ShardId(id)));
+            Ok(Response::new(pb::HasShardResponse { open }))
+        })
+        .await
+    }
+
     async fn forward_audit_event(
         &self,
         req: Request<pb::ForwardAuditEventRequest>,
@@ -2402,8 +2509,10 @@ impl StorageAdminGrpc {
             let reserved = prepared.iter().any(|p| p.new == new);
             if seen && !reserved && state.split_owner(new).await == ShardOwner::Unknown {
                 return Err(Status::aborted(format!(
-                    "SplitShard: the split of shard {id} was given up, and nothing has changed; \
-                     its voters did not stop in time, or the new shard got no leader"
+                    "SplitShard: the split of shard {id} was given up, and nothing has changed: \
+                     its voters did not stop in time, the new shard got no leader, or a node \
+                     could not open it. The log of node {} says which",
+                    self.self_node_id
                 )));
             }
             seen |= reserved;
@@ -2731,6 +2840,8 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::SetCompression { .. }
         // And how much it may take (I-T2).
         | C::SetQuota { .. }
+        // And which shards are split by themselves (I-L6): an admin's, at the leader.
+        | C::SetSplitsByItself { .. }
         // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.
         | C::SetAdvisoryPolicy { .. }
         // A cluster admin's, whom the leader asks for a certificate: no node speaks
@@ -3234,6 +3345,7 @@ pub const SRE_ON_CALL_RPCS: &[&str] = &[
     "ListPools",
     "GetPool",
     "GetTuningParams",
+    "GetSplitsByItself",
     "ClusterStatus",
     "PoolStatus",
     "DeviceHealth",
@@ -3324,6 +3436,12 @@ pub const FORCED_REMOVAL_HOLDS: &str = "ForcedRemovalHolds";
 /// What nodes tell each other for the quotas (ADR-025, 2026-12-30 amendment).
 pub const QUOTA_COUNTS: &str = "QuotaCounts";
 
+/// What the leader of a shard asks before it begins a split (ADR-033 §3b).
+pub const HAS_SHARD: &str = "HasShard";
+
+/// What the leader of the control plane asks before a shard is split by itself (ADR-033 §3b).
+pub const ROOM_FOR_A_SHARD: &str = "RoomForAShard";
+
 /// The internal node-to-node RPC (ADR-025, 2026-12-15 amendment).
 pub const SUBMIT_CONTROL_COMMAND: &str = "SubmitControlCommand";
 
@@ -3368,6 +3486,8 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
         MISSING_VOTERS,
         FORCED_REMOVAL_HOLDS,
         QUOTA_COUNTS,
+        HAS_SHARD,
+        ROOM_FOR_A_SHARD,
         FORWARD_AUDIT_EVENT,
         OPERATION_RECORDS,
     ]
@@ -3982,6 +4102,8 @@ mod tests {
         assert!(authorize(Some(&node), MISSING_VOTERS).is_ok());
         assert!(authorize(Some(&node), FORCED_REMOVAL_HOLDS).is_ok());
         assert!(authorize(Some(&node), QUOTA_COUNTS).is_ok());
+        assert!(authorize(Some(&node), HAS_SHARD).is_ok());
+        assert!(authorize(Some(&node), ROOM_FOR_A_SHARD).is_ok());
         for (cert, rpc) in [
             (&admin, SUBMIT_CONTROL_COMMAND),
             (&admin, REFRESH_PROVIDER_KEYS),
@@ -3989,6 +4111,13 @@ mod tests {
             (&admin, MISSING_VOTERS),
             (&admin, FORCED_REMOVAL_HOLDS),
             (&admin, QUOTA_COUNTS),
+            (&admin, HAS_SHARD),
+            (&admin, ROOM_FOR_A_SHARD),
+            (&node, "SetSplitsByItself"),
+            (
+                &role_cert("ops-carol", "sre-incident-response"),
+                "SetSplitsByItself",
+            ),
             (&node, "ProposeForcedRemoval"),
             (&node, "AnswerForcedRemoval"),
             (
@@ -4064,6 +4193,15 @@ mod tests {
             let counts = Request::new(pb::QuotaCountsRequest {});
             let refused = grpc.quota_counts(counts).await.unwrap_err();
             assert_eq!(refused.code(), code, "{refused}");
+            let room = Request::new(pb::RoomForAShardRequest::default());
+            let refused = grpc.room_for_a_shard(room).await.unwrap_err();
+            assert_eq!(refused.code(), code, "{refused}");
+            let shard = pb::HasShardRequest {
+                shard_id: vec![1; 16],
+            };
+            let said = grpc.has_shard(Request::new(shard)).await;
+            let said = said.map(|has| has.into_inner().open);
+            assert_eq!(said.is_ok(), !production, "{said:?}");
         }
     }
 
@@ -6933,6 +7071,12 @@ mod tests {
                 false,
             ),
             (
+                C::SetSplitsByItself {
+                    change: crate::cluster_control::by_itself::Change::default(),
+                },
+                false,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -6981,7 +7125,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 34, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 35, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -7028,6 +7172,7 @@ mod tests {
             "RecordKeyCount",
             "SetCompression",
             "SetQuota",
+            "SetSplitsByItself",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);
@@ -7441,9 +7586,11 @@ mod tests {
     /// `RefreshProviderKeys` (29) and D9 the internal `ChangePolicyFor` (30); ADR-047
     /// R3-13 adds `ProposeForcedRemoval`, `AnswerForcedRemoval` and
     /// `ListForcedRemovals`, and the internal `MissingVoters` and
-    /// `ForcedRemovalHolds` (35); I-T2 the internal `QuotaCounts` (38).
+    /// `ForcedRemovalHolds` (35); I-T2 the internal `QuotaCounts` (38); I-L6 the
+    /// internal `HasShard` and `RoomForAShard`, and `GetSplitsByItself` and
+    /// `SetSplitsByItself` (42).
     #[test]
-    fn proto_declares_exactly_38_rpcs() {
+    fn proto_declares_exactly_42_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7457,8 +7604,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 38,
-            "storage_admin.proto must declare exactly 38 RPCs; found {rpc_count}",
+            rpc_count, 42,
+            "storage_admin.proto must declare exactly 42 RPCs; found {rpc_count}",
         );
     }
 

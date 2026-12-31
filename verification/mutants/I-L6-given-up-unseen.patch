@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -605,7 +605,6 @@
+         let (shard, why) = (next.shard, next.why.as_str());
+         let (ends, goes_on) = match done {
+             Ok(ControlResponse::SplitPrepared { number }) => {
+-                waits.asked(new, shard);
+                 self.gauges.begun.with_label_values(&[why]).inc();
+                 tracing::info!(shard_id = %shard.0, new = %new.0, number, why, "a shard is split by itself");
+                 return true;

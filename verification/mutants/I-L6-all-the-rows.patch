@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/decide.rs
++++ b/crates/kiseki-server/src/by_itself/decide.rs
+@@ -143,7 +143,7 @@
+     let is_full = of.shards.len() + on_their_way >= config.shard_cap as usize;
+     let mut found = Vec::new();
+     for shard in of.shards.iter().filter(|s| !s.is_busy) {
+-        let part = |all: u64| part_of(all, shard.keys);
++        let part = |all: u64| part_of(all, shard.keys.max(u64::MAX));
+         let (objects, bytes) = (part(of.objects), part(of.bytes));
+         // One name that is always written to makes one of the halves as busy as before.
+         let writes = shard.writes.filter(|_| !shard.waits.0).unwrap_or(0);

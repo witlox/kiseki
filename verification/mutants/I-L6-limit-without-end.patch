@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/by_itself.rs
++++ b/crates/kiseki-server/src/cluster_control/by_itself.rs
+@@ -112,7 +112,7 @@
+                 return Err(format!("{what} may not be less than {least}"));
+             }
+         }
+-        if change.objects.is_some_and(|set| set > HIGHEST) {
++        if change.objects.is_some_and(|set| set > HIGHEST * 1000) {
+             return Err(format!("objects may not be more than {HIGHEST}"));
+         }
+         self.off = change.on.map_or(self.off, |on| !on);

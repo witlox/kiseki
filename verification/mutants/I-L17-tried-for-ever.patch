@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/opener.rs
++++ b/crates/kiseki-server/src/cluster_control/opener.rs
+@@ -115,7 +115,7 @@
+             return None;
+         };
+         let needed = self.shared.pending().needed.contains(&new);
+-        let tries = tries + u32::from(needed);
++        let tries = tries + u32::from(needed && tries > TRIES);
+         assert!(
+             tries < TRIES,
+             "shard {} is in the map and cannot be opened here: {error}",

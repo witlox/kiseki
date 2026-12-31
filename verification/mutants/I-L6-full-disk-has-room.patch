@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/room.rs
++++ b/crates/kiseki-server/src/by_itself/room.rs
+@@ -34,7 +34,7 @@
+         let says = tokio::task::spawn_blocking(move || {
+             of.retain(|ns| here.compositions.used_as_files(*ns).unwrap_or(true));
+             Says {
+-                room: here.has_room(),
++                room: here.has_room() || !here.dirs.is_empty(),
+                 as_files: of,
+             }
+         });

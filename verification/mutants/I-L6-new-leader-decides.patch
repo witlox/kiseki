@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/by_itself/mod.rs b/crates/kiseki-server/src/by_itself/mod.rs
+index 87647035..62626f7e 100644
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -233,7 +233,7 @@ impl SplitsByItself {
+         }
+         let since = *memory.leads_since.get_or_insert(now);
+         let rested = memory.decided.map(|at| now.duration_since(at));
+-        let is_due = now.duration_since(since) >= self.pace.settle
++        let is_due = now >= since
+             && rested.is_none_or(|rested| rested >= self.pace.decide);
+         if is_due {
+             memory.decided = Some(now);

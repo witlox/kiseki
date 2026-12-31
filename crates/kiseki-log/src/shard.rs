@@ -227,6 +227,18 @@ pub struct InlineNow {
     pub threshold: u64,
 }
 
+/// What a replica of a shard has taken in (`I-L6`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TakenIn {
+    /// The bytes that it has applied since it was opened: of the deltas, each as in
+    /// [`ShardInfo::byte_size`], and of the small objects that came with them.
+    pub bytes: u64,
+    /// The time up to which the log has decided what is in it, by the log's own word: in
+    /// milliseconds since 1970, or 0 before it says any. A replica that catches up goes
+    /// through it faster than the clock does. It stands still while nobody writes.
+    pub log_ms: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::ShardState;

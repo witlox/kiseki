@@ -210,7 +210,7 @@ A hint is counted and answered. No storage decision uses one yet.
 `KISEKI_STORAGE_ENDPOINT`.
 **Provider**: `kiseki-server`
 **Consumers**: cluster admin via the `kiseki-storage` CLI; programmatic admin tooling
-**Status**: 38 RPCs defined in `storage_admin.proto`, all handled by `kiseki-server`. The table has the main ones
+**Status**: 42 RPCs defined in `storage_admin.proto`, all handled by `kiseki-server`. The table has the main ones
 
 | RPC | Type | Description |
 |---|---|---|
@@ -227,6 +227,7 @@ A hint is counted and answered. No storage decision uses one yet.
 | `ListShards` / `GetShard` | Unary | Query shard state (members, leader, last_applied) |
 | `SplitShard` | Unary | Shard split per ADR-033 |
 | `MergeShards` | Unary | Merges two adjacent shards, named in either order (ADR-034 §2a). The upper one takes the keys of both and is the answer; the lower one stays listed with an empty range. Refused if it would leave fewer than 1.5 shards per node (I-L11), or without a control plane |
+| `GetSplitsByItself` / `SetSplitsByItself` | Unary | Whether shards are split by themselves, and from when on (ADR-033 §3b). Only a cluster admin sets it |
 | `SetShardMaintenance` | Unary | Per-shard atomic flag — gates writes (`PutFragment` returns `FailedPrecondition`); reads stay served |
 | `GetTuningParams` / `SetTuningParams` | Unary | Cluster-wide tuning (8 parameters; persisted to fjall when KISEKI_DATA_DIR is set) |
 | `TriggerScrub` / `RepairChunk` / `ListRepairs` | Unary | On-demand integrity ops + history ring (4096 records) |

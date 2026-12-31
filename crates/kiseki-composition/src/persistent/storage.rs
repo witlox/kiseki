@@ -499,6 +499,14 @@ pub trait CompositionStorage: Send + Sync {
     /// Whether `ns` may have directories. An object PUT asks this before it
     /// looks its name up, which it does not pay for where only S3 writes.
     fn may_have_directories(&self, ns: NamespaceId) -> Result<bool, PersistentStoreError>;
+
+    /// Whether somebody used `ns` as a file system, as far as this store knows: it had a
+    /// directory, a file that was written again in place, or a rename. A split would make
+    /// renames fail there (`I-L8`; ADR-033 §3b).
+    ///
+    /// # Errors
+    /// A backend read failure.
+    fn used_as_files(&self, ns: NamespaceId) -> Result<bool, PersistentStoreError>;
 }
 
 /// One name binding carried by a [`ShardBase`]:
@@ -670,6 +678,18 @@ pub struct FileNow {
     pub object: Composition,
 }
 
+/// Whether only somebody who uses the namespace as a file system makes such a row: a directory
+/// or a link, or a file that was made with a verifier, as NFS and a mount do.
+pub(crate) fn of_a_file_system(node: &crate::node::Node) -> bool {
+    !node.is_file() || node.verifier.is_some()
+}
+
+/// Whether a row that has `name` got that by a rename: a row's key is of the name it was made
+/// with, until a cut gives it the one it has.
+pub(crate) fn renamed(row: &Composition, name: &NameToken) -> bool {
+    row.hashed_key != [0; 32] && row.hashed_key != name.0
+}
+
 /// One change to the name index, from one delta.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NameOp {
@@ -748,6 +768,9 @@ pub struct HydrationBatch {
     /// other shards. Its row says how much of them has to be there, and when the row
     /// is gone, this does (ADR-059 D7).
     pub gone: JudgedBy,
+    /// The namespaces that an entry of this batch used as a file system. See
+    /// [`CompositionStorage::used_as_files`].
+    pub as_files: Vec<NamespaceId>,
 }
 
 /// A name leads to an object that has no row.
@@ -867,6 +890,7 @@ impl HydrationBatch {
             halted: None,
             migrated_chunk_evictions: Vec::new(),
             gone: JudgedBy::default(),
+            as_files: Vec::new(),
         }
     }
 
@@ -990,6 +1014,8 @@ pub struct MemoryStorage {
     names: parking_lot::Mutex<NameMaps>,
     /// Set with the first directory, in any namespace.
     directories: std::sync::atomic::AtomicBool,
+    /// See [`CompositionStorage::used_as_files`].
+    as_files: parking_lot::Mutex<std::collections::HashSet<NamespaceId>>,
     /// Per-namespace key check (I-L7).
     name_checks: parking_lot::Mutex<HashMap<NamespaceId, [u8; 32]>>,
     /// Per-shard last-applied sequence. Multi-shard hydrators write
@@ -1029,6 +1055,7 @@ impl MemoryStorage {
             compositions: parking_lot::Mutex::new(HashMap::new()),
             names: parking_lot::Mutex::new(NameMaps::default()),
             directories: std::sync::atomic::AtomicBool::new(false),
+            as_files: parking_lot::Mutex::default(),
             name_checks: parking_lot::Mutex::new(HashMap::new()),
             last_applied_seq: parking_lot::Mutex::new(HashMap::new()),
             stuck_state: parking_lot::Mutex::new(HashMap::new()),
@@ -1053,6 +1080,9 @@ impl MemoryStorage {
         if comp.node.is_directory() {
             self.directories
                 .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if of_a_file_system(&comp.node) {
+            self.as_files.lock().insert(comp.namespace_id);
         }
     }
 }
@@ -1136,6 +1166,10 @@ impl CompositionStorage for MemoryStorage {
 
     fn may_have_directories(&self, _ns: NamespaceId) -> Result<bool, PersistentStoreError> {
         Ok(self.directories.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn used_as_files(&self, ns: NamespaceId) -> Result<bool, PersistentStoreError> {
+        Ok(self.as_files.lock().contains(&ns))
     }
 
     fn put(&self, comp: Composition) -> Result<(), PersistentStoreError> {
@@ -1403,6 +1437,7 @@ impl CompositionStorage for MemoryStorage {
             .entry(batch.shard_id)
             .or_default()
             .and(&batch.gone);
+        self.as_files.lock().extend(batch.as_files);
         self.last_applied_seq
             .lock()
             .insert(batch.shard_id, batch.new_last_applied_seq);
@@ -1586,6 +1621,9 @@ impl CompositionStorage for MemoryStorage {
         }
         for (ns, name, id, file, seq) in base.names {
             if installed.contains(&id) {
+                if renamed(&compositions[&id], &name.token) {
+                    self.as_files.lock().insert(ns);
+                }
                 names.place(ns, name, id, file, seq);
             }
         }
@@ -1794,6 +1832,7 @@ mod lww_guard_tests {
             halted: None,
             migrated_chunk_evictions: Vec::new(),
             gone: crate::rights::JudgedBy::default(),
+            as_files: Vec::new(),
         };
         store.apply_hydration_batch(batch).unwrap();
         assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id(1)));

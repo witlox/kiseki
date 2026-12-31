@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-control/src/shard_topology_kernel.rs b/crates/kiseki-control/src/shard_topology_kernel.rs
+index c90fee59..faaace1e 100644
+--- a/crates/kiseki-control/src/shard_topology_kernel.rs
++++ b/crates/kiseki-control/src/shard_topology_kernel.rs
+@@ -118,7 +118,7 @@ pub const fn next_placement_backoff_secs(current_secs: u64, floor_secs: u64, cap
+     } else {
+         let doubled = current_secs + current_secs;
+         if doubled < floor_secs {
+-            floor_secs
++            0
+         } else {
+             doubled
+         }

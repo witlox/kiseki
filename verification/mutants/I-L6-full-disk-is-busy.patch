@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/rate.rs
++++ b/crates/kiseki-server/src/by_itself/rate.rs
+@@ -49,7 +49,7 @@
+         let mut bytes = taken.bytes.saturating_sub(before.bytes);
+         let at_ceiling = in_time(ceiling, time);
+         if is_low && !self.was_low {
+-            self.kept_out = bytes >= at_ceiling;
++            self.kept_out = true;
+         }
+         self.kept_out &= is_low;
+         self.was_low = is_low;

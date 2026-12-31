@@ -1006,6 +1006,38 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then ListShards via node-1 admin gRPC reports both halves of the split
     And the split boundary GetShard reports is the full-width 256-bit midpoint, not the per-byte average
 
+  # ADR-033 §3b: shards that nobody asked to be split. An hour takes 12 seconds in these
+  # clusters, and a limit of a million is one of twenty; each limit is set with kiseki-admin.
+  # Mutants: verification/mutants/I-L6-by-itself.patch (should_split_3d is turned around),
+  # I-L11-by-itself.patch (the ratio floor is always met) and I-SF4-by-itself.patch (no wait).
+  @integration @multi-node @cross-node @shard-mgmt
+  Scenario: A bucket with too many objects for one shard is split by itself (I-L6, I-A7)
+    Given a cluster of 3 nodes that split shards by themselves, with hours that take seconds
+    And a cluster admin has turned that off with kiseki-admin
+    And a bucket with too many objects for one shard, one with few, and one with too many and a directory
+    Then no shard of them is split
+    When the cluster admin turns it on again
+    Then the first bucket has two shards on every node, and the others have one
+    And a metric tells of the bucket with the directory
+    And every object is read from every node
+    And the audit log has the request, because of the objects, and the outcome
+
+  @integration @multi-node @cross-node @shard-mgmt
+  Scenario: A bucket gets shards for the nodes by itself once it has objects enough (I-L11)
+    Given a cluster of 3 nodes that split shards by themselves, with hours that take seconds
+    And a bucket with a few objects, and one with a single object
+    Then the first bucket gets five shards for three nodes, one split at a time, and the other keeps one
+    And every object is read from every node
+    And the audit log has the request, because of the nodes, and the outcome
+
+  @integration @multi-node @cross-node @shard-mgmt
+  Scenario: A shard that one name keeps busy is not split again and again (I-SF4, I-L6)
+    Given a cluster of 3 nodes that split shards by themselves, with hours that take seconds
+    When one name of a bucket is written all the time, more than one shard is to take
+    Then its shard is split, the half that has the name is left alone for the first wait, and is then split again
+    And every object is read from every node
+    And the audit log has the request, because of the writes, and the outcome
+
   # I-N4 (ADR-035 §3): a 3-node cluster cannot drain a node without first
   # adding one, since the other two cannot hold RF=3 voters.
   @integration @multi-node @shard-mgmt

@@ -1168,6 +1168,7 @@ async fn only_a_halt_in_the_namespace_hides_a_name() {
             halted: Some(true),
             migrated_chunk_evictions: Vec::new(),
             gone: JudgedBy::default(),
+            as_files: Vec::new(),
         };
         let store = gw.compositions_handle();
         store

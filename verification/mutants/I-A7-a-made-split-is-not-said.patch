@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/split_driver.rs b/crates/kiseki-server/src/split_driver.rs
+index 25c31218..ebee9ddb 100644
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -427,7 +427,7 @@ impl SplitDriver {
+             }
+             (Step::Record, Some(r)) => {
+                 let [record, _] = r.ends();
+-                return self.carry_out(shard, &r, record, "made").await;
++                return self.carry_out(shard, &r, record, "seen").await;
+             }
+         };
+         done.map_err(|e| format!("{step:?}: {e}"))

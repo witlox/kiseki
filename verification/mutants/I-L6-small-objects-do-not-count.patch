@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index a66555bc..26429c4c 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -920,7 +920,6 @@ impl ShardSmInner {
+         // small_store.get(&chunk_id.0). Accumulated, not written —
+         // the per-entry `put_many` happens in `apply_command`
+         // (#212: one durable commit per applied Raft entry).
+-        self.taken_in += payload_bytes(&item.inline_payloads);
+         if !item.inline_payloads.is_empty() && self.inline_store.is_some() {
+             inline_batch.extend(
+                 item.inline_payloads

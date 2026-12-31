@@ -292,7 +292,7 @@ kiseki-storage --endpoint http://node1:9100 shards get <shard-id>
 
 ### Shard split
 
-**What ships:** manual split only.
+A cluster splits large and busy shards by itself (below). You can also split one by hand:
 
 ```bash
 kiseki-admin shard split <shard-id> [--pivot <64-hex-char key>]   # via HTTP → gRPC
@@ -317,14 +317,37 @@ goes on; `shards list` shows the new shard once it is made. Not split:
 
 **`shards merge` is refused** (`FAILED_PRECONDITION`, GH #338).
 
-**Specified, not built — automatic split (I-L6):** a hard ceiling on
-delta count, byte size or write throughput forces a split, while
-writes continue (I-O1). The planner exists
-(`kiseki-log/src/auto_split.rs`: `check_split`, `plan_split`,
-`execute_split`) but has no production caller, so a shard never splits
-on its own. Watch shard growth yourself; note that
-`kiseki_shard_delta_count` is not populated (see
-[Monitoring](monitoring.md#registered-metrics)).
+#### Splits that begin by themselves
+
+The node that leads the control plane looks at all shards once a minute (I-L6, I-L11; ADR-033 §3b). It splits a shard that
+
+- has a million objects, or 10 GiB in objects of at most 64 KiB, or takes 8 MiB a second into its log over 10 minutes; or
+- belongs to a bucket with at least 100000 objects that has fewer than three shards for every two nodes.
+
+`kiseki-admin shards limits` changes these numbers, and `kiseki-admin shards by-itself off` stops it ([CLI](../api/cli.md#shards--forwarding)).
+`KISEKI_SHARDS_BY_ITSELF=off` keeps one node from beginning any when it leads. Each split is in the audit log, with what it was for.
+
+It does not split a shard by itself, and says so in the log and in `kiseki_shards_not_split{reason}`, if
+
+| `reason` | Meaning | What to do |
+|---|---|---|
+| `file_system` | The bucket is used as a file system: it had a directory, a rename, or a file written again in place. In a bucket with several shards some renames fail (`EXDEV`). | Split it by hand if you accept that. Otherwise nothing: it goes on working, but the shard grows. |
+| `node` | A node's system disk is above its soft limit, a node did not answer, or it has an older version. The log names it. | Repair, upgrade or evict that node. |
+| `voter_drains` | A voter of the shard drains. | Wait for the drain. |
+| `maintenance` | The shard is in maintenance. | |
+| `waits` | A split of it was given up, for example because a node could not open the new shard. It is tried again after 2 hours, then twice as long each time, up to 24. The log names the reason at the time. | Remove the reason, or split it by hand. |
+| `too_large` | More than four million objects: the reads of the bucket would stop for half a minute. | Split it by hand when it suits. |
+| `shards_of_namespace`, `shards_of_tenant`, `shards_of_cluster` | The bucket has 64 shards; or, for a split because of the nodes, the tenant has 128 or the cluster 256 (no tenant counts for more than 128). | |
+| `no_leader` | The shard has no leader. | |
+
+After a split both halves are left alone for as long before they are split because of their writes: one name that is written all the time makes one half as
+busy as the whole was. Spread such writes over more names.
+
+A node that leads for the first time in a while begins nothing for 10 minutes. No split begins, not even by hand, while a node that answers cannot open
+the new shard, for example because its disk is full: it is given up after 30 seconds. `kiseki_shard_splits_stuck` above 0 means that a split or merge has been
+reserved for more than 10 minutes and is neither made nor given up: look for a shard without a majority.
+
+A cluster of one node splits nothing by itself, and the bootstrap shard and the shards of the cluster's own audit records are left alone.
 
 ### Shard maintenance mode
 
@@ -555,6 +578,8 @@ node cannot follow the control plane beyond it, and cannot read what is stored c
 
 And for quotas (`kiseki-admin quota set`): upgrade all nodes and all mounts before the first one is set, and do not go back afterwards. An older
 mount takes a limit on operations for a server that is away: after 30 s it gives up, and what it has not sent is lost.
+
+And for `kiseki-admin shards by-itself` and `shards limits`: upgrade all nodes before the first use. Until all are upgraded no shard is split by itself.
 
 1. Do not drain the node: a drain is for good. Clients are not steered
    away first, so expect their requests to that node to fail over while

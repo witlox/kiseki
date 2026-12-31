@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/by_itself.rs
++++ b/crates/kiseki-server/src/cluster_control/by_itself.rs
+@@ -108,7 +108,7 @@
+             ("floor-from", change.floor_from, usual.floor_from),
+         ] {
+             let least = usual / 100;
+-            if set.is_some_and(|set| set < least) {
++            if set.is_some_and(|set| set > least && set < least) {
+                 return Err(format!("{what} may not be less than {least}"));
+             }
+         }

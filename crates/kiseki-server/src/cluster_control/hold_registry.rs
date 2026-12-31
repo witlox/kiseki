@@ -319,6 +319,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "SetLongestPin"
                     | "SetCompression"
                     | "SetQuota"
+                    | "SetSplitsByItself"
                     | "SetAdvisoryPolicy"
                     | "RecordKeyCount"
             ) =>

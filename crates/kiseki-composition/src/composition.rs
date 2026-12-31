@@ -1813,6 +1813,15 @@ impl CompositionStore {
         Ok(self.storage.may_have_directories(ns)?)
     }
 
+    /// Whether this node knows that somebody used `ns` as a file system, now or earlier: with
+    /// directories, by writing a file again in place, or with a rename (ADR-033 §3b).
+    ///
+    /// # Errors
+    /// The store cannot say.
+    pub fn used_as_files(&self, ns: NamespaceId) -> Result<bool, CompositionError> {
+        Ok(self.storage.used_as_files(ns)?)
+    }
+
     /// Refuse to give an object the name of a directory: the names below it
     /// would lead nowhere over NFS. The caller has met the shard leader's
     /// barrier. A directory another node makes between that and the object's

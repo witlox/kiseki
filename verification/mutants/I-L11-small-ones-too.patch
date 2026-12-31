@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/decide.rs
++++ b/crates/kiseki-server/src/by_itself/decide.rs
+@@ -165,7 +165,7 @@
+         let shard = shard.shard;
+         found.push(Found { shard, why, held });
+     }
+-    if of.objects < least(limits.floor_from) {
++    if of.objects == u64::MAX {
+         return found;
+     }
+     let shards = of.shards.len() + on_their_way + found.iter().filter(|f| f.held.is_none()).count();

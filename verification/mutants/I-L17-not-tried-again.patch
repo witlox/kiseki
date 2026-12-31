@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/opener.rs
++++ b/crates/kiseki-server/src/cluster_control/opener.rs
+@@ -129,7 +129,7 @@
+     fn try_again(&mut self) {
+         for failed in std::mem::take(&mut self.failed) {
+             let still = self.open(failed.parent, failed.new, failed.tries);
+-            self.failed.extend(still);
++            drop(still);
+         }
+     }
+ 

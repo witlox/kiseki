@@ -6714,6 +6714,7 @@ mod halt_mode_tests {
                 halted: Some(true),
                 migrated_chunk_evictions: Vec::new(),
                 gone: kiseki_composition::rights::JudgedBy::default(),
+                as_files: Vec::new(),
             })
             .expect("apply halt batch");
         CompositionStore::with_storage(Box::new(storage))

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/by_itself/mod.rs b/crates/kiseki-server/src/by_itself/mod.rs
+index 87647035..fb633c55 100644
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -729,7 +729,7 @@ impl Shards {
+         let busy = busy.collect();
+         let counted = of_tenant
+             .values()
+-            .map(|shards| *shards.min(&decide::OF_TENANT));
++            .map(|shards| *shards);
+         Self {
+             all: of_none + counted.sum::<usize>(),
+             of_tenant,

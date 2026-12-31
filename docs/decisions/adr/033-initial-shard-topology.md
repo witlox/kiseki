@@ -145,6 +145,90 @@ raised.
 Step 3 is replaced by §3a. *ist (2026-12-25):* nothing triggers a split by itself; `SplitShard` is the only way to one. Without a
 control plane (one node) it still replays the upper half's history, and refuses a shard that has data.
 
+#### 3b. When a split begins by itself (I-L6, I-L11, I-SF4, I-O6; owner and architect, 2026-12-31, rev 3; built 2026-12-31)
+
+The owner's decisions (2026-12-30): splits begin by themselves, on by default, with a switch for the whole cluster; in maintenance nothing
+begins by itself; how busy a shard is, is an average over a window. The rest are architect defaults. How a split is made does not change (§3a), but for one thing: when it begins (below, "A shard that cannot be opened").
+
+**Who decides.** The node that leads the control plane, once a minute, from its own replicas: every node has every shard (ADR-026, stage 1).
+It proposes the same `PrepareSplit` as an admin's `SplitShard`, with the voters of the shard as members and its leader as the first leader. So there is no new entry in the control
+plane's log that an older node could not read, and every check of `PrepareSplit` holds. It begins nothing in its first 10 minutes as leader.
+
+**What is measured, for each shard.**
+
+| Dimension of `I-L6` | What it is | Default ceiling |
+|---|---|---|
+| delta count | the rows that the namespace has (objects, directories, versions that are kept), times the shard's part of the keys | 1,000,000 |
+| byte size | the same for the bytes of objects that are no larger than the largest inline size (64 KiB, `I-SF1`) | 10 GiB |
+| write throughput | the bytes that the shard's log takes a second, payloads of small objects included, averaged over 10 minutes | 8 MiB/s |
+
+- The log's own count is of no use: it counts every entry that ever was, so a shard with one object that is written over ten million times would be split again and
+  again. And the entries that are kept are few, since the log is pruned every few seconds. What a large shard costs is the base that a node pulls which has nothing
+  (ADR-040 §D6.2): its rows and its small objects. Large objects are not in it: they are chunks, and no split moves them.
+- *The part of the keys, and no count by shard.* A key is a keyed hash of a name, so a shard's rows are its part of the namespace's, but for chance. The sums by namespace are in the batch that changes the
+  rows already (ADR-025, Q3). They do not wait for the rows to move at a cut, so nobody splits a shard again because its old rows are still there. And one name with a great many versions
+  makes the namespace look larger, not one half of each split.
+- An object of up to 64 KiB can be a chunk as well (ADR-030 §3). It is counted all the same, since its row does not say. So a shard can be split earlier than needed, never later.
+- *Throughput.* The bytes that the replica has taken in, over the time that went by: on this node's clock, or by the log's own word if that is more. While clients write, the log's leader says every few seconds up to when it has decided (ADR-047 R3-4),
+  so a replica that catches up does not look busy. (With nothing but entries that carry no time it does, and a shard is split too early.) Above 10 MB/s small objects are kept out of the log for a while (`I-SF7`), and the log looks quiet then. That while counts as time at the ceiling, but only if the
+  rate was at the ceiling when the threshold went to its floor: it also goes there for a full disk, and an idle shard must not be split for that.
+- The three are compared by the verified `should_split_3d`. A limit of 0 is refused, and so is one that is below a hundredth of its default, and one of more than two million rows (below).
+
+*Why a million rows (measured 2026-12-31, release build, one NVMe, nothing else running).* At a cut each node's store hands over the rows in one batch: 0.04 s with 10,000 rows, 0.39 s with 100,000 and 5.6 s with a million. Reads of
+the namespace wait that long, and answer "try again" after a second. Ten million would be a minute. Whoever sets the limit higher is told so by the command. *A shard that seems to have more than
+four million is not split by itself:* it can come to that while splits are held back, and nobody asked for a pause of half a minute. A warning says so, and an admin splits it when it suits. No limit can be set above two million, so that
+there is time between the limit and that size.
+
+**What begins a split,** in this order:
+1. *A ceiling* (`I-L6`). A shard at or over one of the three.
+2. *Too few shards for the nodes* (`I-L11`), by the verified `ratio_floor_satisfied_milli`. Nodes are the members of the control plane that are neither evicted nor draining. The merge
+   counts the draining ones as well (ADR-034 §2a), so that no merge makes what a split undoes. The shard with the widest range goes first, then the lowest id.
+   *Only a namespace with 100,000 rows or more takes part* (G64, amends `I-L11`): a bucket that is made by its first use has one shard (§2), and with the rule as it was a hundred
+   nodes would open 64 Raft groups on every node for each empty bucket. These splits stop when the cluster has 256 shards, or the tenant 128, those included that a merge has left open, with a warning. No tenant counts for more than 128 of the 256: splits at a ceiling have no such limit, and one tenant's must not end those of all others. Neither number was
+   measured: each shard has two databases of its own on every node.
+
+**Never by itself: a namespace that is used as a file system** (G64; `I-L8`). A rename from one shard to another is refused with `EXDEV`. As long as a bucket has one shard every rename of a file works, and programs that write a
+file under another name and then rename it need that. So a namespace is left alone once it had a directory, a file that was written again in place, or a rename. Each node notes that
+when it applies such an entry, and when it takes a base with a row that shows it: of a directory or a link, of a file that NFS or a mount made, or of a renamed object. So
+the decider asks every node before it proposes, and one that has the note is enough. At a ceiling there is a warning and a metric instead, and an admin can still split it. This ends when a rename across shards is built.
+What was there before a node had this version is found when its store is first opened: directories by an older mark, files of NFS and mounts by their rows.
+*Not caught:* a namespace whose nodes have all been rebuilt from a base since its last directory went and that has no row any more which shows it (a base does not carry the note); a bucket that only S3 has used, was split, and is mounted afterwards; a first file or rename between the nodes' answers and the cut; and, from before this version, files that S3 made and somebody wrote again in place or renamed, until the next such change.
+
+**What holds it back.**
+- The switch, for the whole cluster, and `KISEKI_SHARDS_BY_ITSELF=off`, with which a node begins none when it leads. An admin's `SplitShard` works as before.
+- Maintenance of the shard, as its log says (`I-O6`). A split that has begun goes on. *Limit:* `SetMaintenanceMode` for the cluster is known to one node only and reaches no log. That is older than this, and an item of its own; until then the switch is the means.
+- *A node that does not agree.* Every node opens the new shard, so the decider asks each one that is not evicted right before it proposes (`RoomForAShard`, between nodes only): whether its system disk is below its soft limit (`I-SF2`), whether
+  the disk that has its intents is too, and whether it knows the namespace as a file system. One that is above a limit, or of an older version that does not know the question, holds the split back. So nothing begins during an upgrade. One that does not answer
+  holds it back too, but for an hour at most if it is no voter of the shard: in a large cluster some node is always away. It is named in a warning, and a metric counts it.
+  Within that hour a bucket with one shard that grows by more than a thousand rows a second passes four million, and is an admin's to split.
+- A voter of the shard that drains.
+- A split or merge of the shard, or 64 shards in the namespace (§8). At that cap also a shard over a ceiling stays as it is; a metric and a warning say so.
+- `max(1, nodes / 5)` splits and merges that are reserved in the whole cluster, an admin's included. One that has been reserved for 10 minutes is not counted any more, or a shard without a majority would hold up all; it is a warning.
+- *A wait* (`I-SF4`), by the verified `next_placement_backoff_secs`: 2 hours, doubled each time, up to 24. After any split both halves wait before they are split for *throughput*,
+  because one name that is written all the time makes one of the halves as busy as before. For rows and bytes there is no wait: the part of the keys halves with each split, so that ends by itself, and a bucket that grows by a thousand objects a second
+  would have shards of four million rows when the first wait is over. After a split that was given up the shard waits whatever the next one is for: each try uses an id for good. The doubling ends when a shard has been left alone for twice its last wait.
+  Every node watches the reservations and the map, and keeps the waits of what it sees. The one that asks notes it itself, also if it does not learn whether the split was reserved, since a split can be given up between two looks. It looks once more before each split. A request that the control plane refuses leaves no wait: nothing was reserved, and its id can be used. *Limit:* that is in memory, and another node can miss such a one, so a new leader can try once more than it should.
+
+These limits are looked at by one node, before the request is put on record and again after that, for each split of the same minute: with the map and the switch of that moment. If they do not hold any more, the audit log says that the split was not asked for. The nodes are asked once a minute, about all namespaces.
+The control plane does not check them. So a cap can be passed by one, or the switch come too late, if an admin's command is decided in the moment between that last look and the proposal, or if two nodes both take themselves for the leader. A round ends when the audit log takes no record, when this node does not lead any more, and when it is not known whether a split was reserved.
+
+**A shard that cannot be opened.** Until now the server ends if it cannot open a new shard, and with a full disk each start would end the same way. That was a person's risk to take, and is none for a server that acts by itself. So the failure has to come before anything is decided:
+- *A split begins only when every node has opened the new shard,* and not when a majority of its voters has. The driver of the shard's leader asks them (`HasShard`, between nodes only), twice a second, until each has said yes. A node that has said nothing at all for 10 s is away, or of an older version, and is not
+  waited for. One that has said "not yet" must say yes: an answer that is lost afterwards changes nothing. Once the split has begun nobody is asked any more, since keys stand still from then on. If one still has not after the 30 s of §3a, the split is given up, and nothing has changed. This goes for an admin's split too. So one node that can open no shard holds up all splits until it is repaired or evicted; the warning names it.
+- *For a shard that is only reserved* the opener tries again, once a second, until it is open or the split is given up. It goes on with its other work meanwhile, and a shard whose parent is not open yet waits for that. Opening gives an error then instead of a panic.
+- *Once the split is in the map* a node that cannot open the shard ends, as for a shard of a new namespace. After the two rules this is one that was away when the split began, or one that had opened the shard and cannot any more, as can happen to every shard it has. It must not go on instead: its control plane's log would stand still, and if it led, that of the cluster.
+- *A leader without the new shard.* A node that comes back while the split is cut and not yet in the map can be elected to lead the shard that is split. It cannot take the split to the map then, and the keys that went take no writes. After 5 s it lets another voter lead.
+
+**On record** (`I-A7`): the request, with what it was for, before `PrepareSplit`; the outcome by the driver, as for an admin's, or by the decider if the control plane refuses it. Without the first record nothing begins.
+
+**Settings.** `kiseki-admin shards by-itself show|on|off`, and `shards limits objects=N bytes=N writes=N floor-from=N`, in the control plane; a cluster admin sets them, and the on-call roles of ADR-025 §H5 can read them (one new command; so all nodes are upgraded before
+the first use, as for quotas). The fields for this in a shard's own configuration are not read in a cluster.
+
+**Not covered.** The bootstrap shard, which is in no map. The namespace of the audit log's own segments (ADR-009): it would be split for its writes, and nobody has looked at what the removal of segments does with several shards. A cluster of one node, which cannot split a shard that has data.
+
+*Reviews.* The code (a third adversary, 2026-12-31): one High, that a split which is given up between two looks of the decider left no wait, so that it was tried again each minute; six Medium, of which the text above has the caps, the one round of questions, older stores and the highest limit. The answers of rev 3, looked at by the same adversary: one High, that one lost answer to `HasShard` let a split begin on a node that had said "not yet". It is as above since. Rev 2 (another adversary, 2026-12-31): three High. A node that waits in the control plane's log for a shard that it cannot open never ends its start, and as leader stops the control plane of all; a wait after a split for rows lets the halves grow far beyond the size that was measured.
+Rev 1 (adversary, 2026-12-31): five High. Renames that fail after a split; a server that ends for a shard that it cannot open; a shard that is split again before its rows have moved; a hot name whose halves are not smaller; the pause at ten million rows.
+
 #### 3a. How a split keeps the state (I-L17; architect default, 2026-12-24; built 2026-12-25)
 
 This replaces step 3 above, and answers D28f (ordering and rollback). D28f's note preferred the copy-then-cutover of ADR-034.
@@ -177,7 +261,8 @@ plane carries the decision out. It never makes it, so an abort cannot overtake a
    (ADR-034 §2a, "A shard's log is told its range").
    *Opening is apart from the control plane's log (2026-12-25):* it takes a second or more, and while the log waited for it no node confirmed a read
    (`I-CS2`). Each node has one thread that opens and closes the shards of splits in the order of the log. Step 6 waits for it: the gateway's map of a
-   node names N only once N is open there. A shard that cannot be opened still stops that node's control plane.
+   node names N only once N is open there. A shard that cannot be opened still stops that node's control plane, once the split is in the map (§3b, 2026-12-31).
+   *Begin waits for more since 2026-12-31 (§3b):* for every node that answers to have opened N.
 2. **Begin** (S's log): `{number, N, m}`, once N has a leader and a majority of its voters have opened it. S is `Splitting`.
    S keeps the highest number it has seen in a begin or an abort, and refuses a begin that is not above it. An abort is valid
    without a begin. Until the cut neither voters nor learners of S change: the leader refuses it, and the cut or the abort

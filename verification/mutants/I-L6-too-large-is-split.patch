@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/by_itself/decide.rs
++++ b/crates/kiseki-server/src/by_itself/decide.rs
+@@ -160,7 +160,6 @@
+             Why::Writes
+         };
+         let held = held(shard)
+-            .or((objects > least(TOO_LARGE)).then_some(Held::TooLarge))
+             .or(is_full.then_some(Held::OfNamespace));
+         let shard = shard.shard;
+         found.push(Found { shard, why, held });

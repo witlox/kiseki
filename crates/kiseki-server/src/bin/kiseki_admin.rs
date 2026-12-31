@@ -43,6 +43,8 @@ mod records_read;
 mod retention_hold;
 #[path = "admin/rights.rs"]
 mod rights;
+#[path = "admin/shards.rs"]
+mod shards;
 
 // ---------------------------------------------------------------------------
 // ANSI colour helpers
@@ -1005,6 +1007,11 @@ enum Command {
         step: compression::Step,
         control: ServerTarget,
     },
+    /// `shards by-itself|limits …`: whether shards are split by themselves (`I-L6`).
+    ShardsByItself {
+        step: shards::Step,
+        control: ServerTarget,
+    },
     /// `read-pins …`: how long a read pin of a bucket may last (`I-V4`).
     ReadPins {
         step: read_pins::Step,
@@ -1200,6 +1207,9 @@ fn print_usage() {
          \x20 read-pins show <bucket>       How long a read pin of the bucket may last\n\
          \x20 read-pins longest <bucket> <seconds>|none|default   Set it, at most 300\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
+         \x20 shards by-itself show|on|off  Whether large and busy shards are split by themselves\n\
+         \x20 shards limits [objects=N] [bytes=<size>] [writes=<size>] [floor-from=N]\n\
+         \x20     From when on, as a cluster admin; with --control, … as for access-key\n\
          \x20 compression show|on|off      Whether what your tenant writes is compressed\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 quota show [<bucket>]       How much your tenant may store, and stores\n\
@@ -1340,7 +1350,11 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         }
         "backup" => Ok(Command::Backup),
         "scrub" => Ok(Command::Scrub),
-        "shards" => Ok(Command::Shards),
+        "shards" if args.get(i).is_none() => Ok(Command::Shards),
+        "shards" => {
+            let asked = shards::parse(&args[i..]);
+            asked.map(|(step, control)| Command::ShardsByItself { step, control })
+        }
         "shard" => parse_shard(&args[i..]),
         "topology" => parse_topology(&args[i..]),
         "device" => parse_device(&args[i..]),
@@ -3558,6 +3572,7 @@ fn main() {
         Command::Quota { step, control } => quota::run(step, &control, json),
         Command::Advisory { step, control } => advisory::run(&step, &control, json),
         Command::Compression { step, control } => compression::run(step, &control, json),
+        Command::ShardsByItself { step, control } => shards::run(step, &control, json),
         Command::ReadPins { step, control } => read_pins::run(&step, &control, json),
         Command::OperationRecords { step, control } => {
             operation_records::run(&step, &control, json)

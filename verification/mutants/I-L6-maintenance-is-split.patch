@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/decide.rs
++++ b/crates/kiseki-server/src/by_itself/decide.rs
+@@ -192,7 +192,7 @@
+ }
+ 
+ fn held(shard: &Of) -> Option<Held> {
+-    if shard.in_maintenance {
++    if shard.in_maintenance && shard.keys == 0 {
+         Some(Held::Maintenance)
+     } else {
+         shard.waits.1.then_some(Held::Waits)

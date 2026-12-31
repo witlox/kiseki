@@ -675,6 +675,7 @@ matter. What nodes do among themselves is not counted, nor is the advisory servi
   them at first. In a model (no measurement) of 100 nodes, a limit of 1000, and 50 requests at a time at any node, ten times a second, one in seven is let in at the first try. With a limit of about as many requests as there are nodes, single
   requests at any node get through half of the time. All these clients ask again, and it comes right within some seconds. Letting idle nodes give more away would let a tenant pass the limit many times over by asking all of them at once.
 - A node that has not told for 3 s is not among them. In a cluster that is cut in two, each half gives the whole limit.
+- (`HasShard`, another internal RPC of this service with the same rule for who may call it, is ADR-033 §3b's.)
 - The numbers go over an internal RPC, `QuotaCounts` of this service, for which the certificate of a storage node is asked, as for the
   forwarding of audit events. It is only called while some tenant has a quota. The addresses are those of `KISEKI_MGMT_PEERS`, or, without a management
   listener, those of `KISEKI_FABRIC_PEERS` and else the hosts of the Raft peers with the data port. (Until rev 7 they were taken from a setting that only the tests had, and in a
