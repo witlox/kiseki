@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/slab_compactor.rs
++++ b/crates/kiseki-chunk-cluster/src/slab_compactor.rs
+@@ -286,7 +286,7 @@
+         staged_by_comp.clear();
+         return 0;
+     }
+-    if log.refuses(staged_by_comp.keys().copied()) {
++    if false && log.refuses(staged_by_comp.keys().copied()) {
+         // They are where they were, and a later pass finds them.
+         staged_by_comp.clear();
+         return 0;

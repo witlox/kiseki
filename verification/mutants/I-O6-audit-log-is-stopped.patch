@@ -1,0 +1,12 @@
+--- a/crates/kiseki-log/src/maintenance.rs
++++ b/crates/kiseki-log/src/maintenance.rs
+@@ -99,9 +99,6 @@
+     }
+ 
+     fn refuses_into(&self, tenant: OrgId, shard: impl FnOnce() -> Option<ShardId>) -> bool {
+-        if tenant == OrgId::CLUSTER {
+-            return false;
+-        }
+         let now = self.now();
+         now.all
+             || self.is_recent.get().is_some_and(|recent| !recent())

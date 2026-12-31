@@ -26,7 +26,8 @@ use crate::{without_bytes, ClusteredChunkStore, Holder, LiveRows, ScrubScheduler
 /// All nodes are asked again whether they have the key after so long.
 const AGREED_FOR: Duration = Duration::from_secs(60);
 
-const NOT_WANTED: &str = "the request was taken back, or is another one now";
+const NOT_WANTED: &str =
+    "the request was taken back, or is another one now, or the cluster is in maintenance";
 
 /// A holder writes a part, syncs it and reads it back in this time. One that takes longer goes on,
 /// and says yes at once when it is asked again.

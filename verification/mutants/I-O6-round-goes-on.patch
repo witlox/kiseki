@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -347,7 +347,7 @@
+         let retiring = self.retiring.clone();
+         let request = pass.request;
+         let rests = rests(&self.log);
+-        let wanted = move || *retiring.borrow() == Some(request) && !rests();
++        let wanted = move || *retiring.borrow() == Some(request) && (true || !rests());
+         let (up_to, pace) = (request.up_to.0, Pace::default());
+         let round = self.resealer.round(&objects, pass.at, up_to, pace, &wanted);
+         round.await

@@ -34,8 +34,8 @@ Two operator CLIs ship:
 > API to anyone who can reach port 9090.
 > `kiseki-storage` (gRPC on 9100) is not behind this check.
 
-`kiseki-server` itself has `status`, `pool list`, `device list`,
-`shard list` and `maintenance on|off` subcommands, but they are
+`kiseki-server` itself has `status`, `pool list`, `device list`
+and `shard list` subcommands, but they are
 placeholders that print a message and do nothing. Do not use them.
 
 ```bash
@@ -359,28 +359,14 @@ A cluster of one node splits nothing by itself, and the bootstrap shard and the 
 
 ### Shard maintenance mode
 
-**What ships:**
-
 ```bash
-kiseki-storage --endpoint http://node1:9100 shards maintenance <shard-id> on
-kiseki-storage --endpoint http://node1:9100 shards maintenance <shard-id> off
+kiseki-admin maintenance on --shard <shard-id> --control node1:9100,node2:9100,node3:9100 --ca ca.pem --cert admin.pem --key admin.key
+kiseki-admin maintenance off --shard <shard-id> --control …
 ```
 
-This RPC accepts only the bootstrap shard (any other id returns
-`NotFound`), flips a **node-local** flag that is not replicated
-(`committed_at_log_index` is always 0), and that flag is consulted only
-by the cross-node chunk server when a peer pushes a fragment to this
-node. It does **not** put the shard's log into the `Maintenance` state,
-so client writes through the gateways continue.
-
-The log does reject `AppendDelta` with a retriable `MaintenanceMode`
-error when a shard's state is `Maintenance` (I-O6), but no operator CLI
-sets that state; it is reachable only through the `LogService`
-`SetMaintenance` gRPC call.
-
-Both calls, and `ControlService.SetMaintenanceMode`, are recorded in the
-audit log before they take effect, and refused with `UNAVAILABLE` if they
-cannot be (I-A7).
+The shard takes no new writes until you turn it off; the others go on. It is refused while the shard is being split or merged. See
+[Maintenance mode](#maintenance-mode) for what goes on meanwhile.
+`kiseki-storage shards maintenance <shard-id> on|off` does the same, and has to be sent to the node that leads the control plane.
 
 ### Cross-shard operations
 
@@ -516,29 +502,35 @@ Pool redirection stays within the same device class only.
 
 ## Maintenance mode
 
-> **Warning — cluster-wide maintenance mode does not stop writes.**
-> `kiseki-admin maintenance on`, the dashboard toggle and
-> `POST /ui/api/ops/maintenance` only record an `admin` event and
-> return `{"status": "ok"}`. Writes, compaction, GC and splits all
-> continue. `kiseki-server maintenance on` is a placeholder that prints
-> a message. Recorded in §2 of
-> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+```bash
+kiseki-admin maintenance on   --control node1:9100,node2:9100,node3:9100 --ca ca.pem --cert admin.pem --key admin.key
+kiseki-admin maintenance show --control …
+kiseki-admin maintenance off  --control …
+```
 
-To actually quiesce writes today, stop client traffic at the source
-(unmount FUSE clients, stop S3/NFS clients, or firewall the gateway
-ports).
+While the cluster is in maintenance it takes no new data on any node (I-O6). It takes a cluster admin's certificate, is in the audit log
+before it takes effect, and **lasts until you turn it off**, also across restarts. `kiseki_cluster_maintenance` is 1 meanwhile; set an alert on it.
+`show` works for the on-call roles too. `off` says what is still in maintenance: the cluster and a single shard are set apart from each other.
 
-**Specified, not built (I-O6):** cluster-wide or per-shard
-maintenance makes the cluster read-only:
+`maintenance on` waits until every node goes by it and has stored what it took before. If that is not so after two and a half minutes, it says what is
+left and ends with an error; the maintenance stays set, and `show` tells when it is in force. Data that an NFS client has written and not committed is stored
+after one to two minutes. If a node does not answer, it takes no new writes either, because it cannot confirm the setting; but what it took before may not be stored.
 
-- All write commands are rejected with a retriable `MaintenanceMode`
-  error; clients retry after maintenance ends.
-- Reads continue.
-- In-progress compaction and GC complete their current run; new shard
-  splits, compaction and GC triggers from write pressure are
-  suppressed.
-- Maintenance mode is the prerequisite for schema migration, an inline
-  threshold increase, and full cluster re-encryption.
+**What clients see.** Reads go on. Writes are refused and may be tried again: 503 over S3, `DELAY` over NFS, `UNAVAILABLE` over the native API.
+An NFS client waits until it is over. A FUSE mount tries for 30 seconds and then reports an I/O error. A bucket cannot be created. Changes of the
+rights of a file are refused too, those of a bucket or tenant are not.
+
+**What waits:** splits and merges, by themselves or yours; the freeing of deleted data, so the disks do not get emptier; compaction; sealing data
+under a new key epoch, and with it the retirement of an old one. An unfinished upload does not run out of time.
+
+**What goes on:** a split or merge that has begun; the repair of lost copies; draining, evicting or forcing out a node, and evacuating a device;
+the audit log and its pipeline; keys.
+
+It is not the quiet state that a copy of the disks needs: logs and snapshots are still written. Stop the nodes for that.
+
+A cluster of one node has no maintenance mode: stop its clients.
+
+**Upgrade all nodes before you use it for the first time.** A node of a version that does not know the setting stops its control plane when it hears of it.
 
 ---
 
@@ -548,13 +540,13 @@ Kiseki uses versioned on-disk formats; the superblock on each data
 device carries a format version (ADR-029). This page has not verified
 the migration path that consumes it.
 
-Because maintenance mode does not stop writes (above), a schema-changing
+Because maintenance mode leaves logs and snapshots going (above), a schema-changing
 upgrade must be done with **all nodes stopped**:
 
 1. **Read the release notes** for migration requirements. Not every
    release requires migration.
-2. **Stop client traffic** at the source (maintenance mode will not do
-   it).
+2. **Stop client traffic**, with `kiseki-admin maintenance on` or at the
+   source.
 3. **Take a cold copy** of each node's stores — the snapshot command
    captures no data. See
    [Backup & Recovery](backup-recovery.md#manual-cold-copy-the-only-backup-that-captures-data).

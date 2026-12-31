@@ -938,6 +938,24 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the cluster admin registers a peer site and enters and leaves maintenance mode
     Then every node's audit log records the access steps in the tenant's trail and the rest in the system trail, each requested and then applied
 
+  # I-O6, ADR-025 (2026-12-31). The setting is in the control plane, and each node goes by its own
+  # copy, or takes nothing while it cannot tell.
+  # Mutants: verification/mutants/I-O6-node-does-not-hear.patch (the log of a node is not told),
+  # I-O6-log-is-not-asked.patch (a write does not ask it). I-O6-copy-may-be-old.patch (a node that has
+  # just started does not wait until it can tell) is not found here, as the rights of an S3 request
+  # wait for the same copy; the unit tests of the log's maintenance module do.
+  @integration @multi-node @cross-node
+  Scenario: A cluster in maintenance takes no new writes at any node (I-O6)
+    Given a 3-node mTLS kiseki cluster of its own, and two buckets with objects
+    When a cluster admin puts the cluster into maintenance with kiseki-admin
+    Then every node refuses new objects, deletes and new buckets for now, and serves what is stored
+    And no shard is split, also not for an admin
+    When a node is started again meanwhile
+    Then that node takes no new object at any moment
+    When the cluster admin ends the maintenance
+    Then every node takes writes again
+    And with the shard of one bucket in maintenance, every node refuses writes to it only
+
   # I-A7 / I-T4: an approval permits the read, on every node. The three
   # nodes each do one part, so an approval kept on the node that took it
   # fails here. The request named decides even though the cluster has opted

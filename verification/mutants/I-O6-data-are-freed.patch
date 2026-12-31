@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/maintenance.rs
++++ b/crates/kiseki-server/src/cluster_control/maintenance.rs
+@@ -70,7 +70,7 @@
+     /// For how many reasons nothing of a tenant is freed now: each retention hold, and maintenance
+     /// of the cluster (`I-C2b`).
+     pub(super) fn reasons_to_free_nothing(&self) -> usize {
+-        self.retention_holds.len() + usize::from(self.maintenance.all)
++        self.retention_holds.len()
+     }
+ }
+ 

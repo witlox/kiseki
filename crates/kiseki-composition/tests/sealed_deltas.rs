@@ -10,6 +10,7 @@
 mod common;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, SequenceNumber, ShardId};
@@ -28,6 +29,7 @@ use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
 use kiseki_log::instrumented::InstrumentedLogOps;
 use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
+use kiseki_log::maintenance::InMaintenance;
 use kiseki_log::metrics::LogMetrics;
 use kiseki_log::raft_shard_store::RaftShardStore;
 use kiseki_log::shard::ShardConfig;
@@ -434,4 +436,100 @@ async fn an_append_that_enters_once_keeps_its_sequence_on_its_way() {
     assert_eq!(*recorder.once.lock().unwrap(), [seq]);
     // Its runtimes must not end in async code.
     std::mem::forget(raft);
+}
+
+/// `I-O6`, ADR-025 W2: in maintenance a node takes no new write on any way into the log, also while
+/// it cannot tell. What a server holds of a file is stored all the same, or nobody could read the
+/// file, and what another node forwards to this one was taken there.
+#[tokio::test(flavor = "multi_thread")]
+async fn maintenance_takes_no_new_write() {
+    static RECENT: AtomicBool = AtomicBool::new(true);
+    std::env::set_var("KISEKI_MIN_ACKS", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Some(dir.path().to_path_buf());
+    let raft = Arc::new(RaftShardStore::new(1, BTreeMap::new(), kept));
+    raft.create_shard(SHARD, TENANT, NodeId(1), ShardConfig::default(), None);
+    raft.initialize_shard_async(SHARD).await.unwrap();
+    while raft.shard_leader(SHARD).is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let metrics = LogMetrics::register(&prometheus::Registry::new()).unwrap();
+    let metered = InstrumentedLogOps::new(Arc::clone(&raft) as _, Arc::new(metrics));
+    let sealed = SealedLog::new(Arc::new(metered), Arc::new(TestCodec::default()));
+    let mark = sealed.maintenance().expect("the store has one");
+    mark.go_by(|| RECENT.load(Ordering::SeqCst));
+
+    let next = AtomicU32::new(0);
+    let append = |operation, tenant| {
+        let mut delta = create_req(CompositionId(uuid::Uuid::new_v4()));
+        (delta.operation, delta.tenant_id) = (operation, tenant);
+        AppendChunkAndDeltaRequest {
+            delta,
+            new_chunks: vec![],
+            inline_payloads: vec![],
+        }
+    };
+    let seq = || {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        PerspectiveSeq(HybridLogicalClock {
+            physical_ms: u64::try_from(now.unwrap().as_millis()).unwrap(),
+            logical: next.fetch_add(1, Ordering::SeqCst),
+            node_id: NodeId(1),
+        })
+    };
+    let put = |tenant| {
+        let intent = WriteIntent {
+            perspective_seq: seq(),
+            idempotency_key: None,
+            append: append(OperationType::Create, tenant),
+        };
+        sealed.put_intent_and_fan(SHARD, intent)
+    };
+    let once = |operation| sealed.append_once(append(operation, TENANT), seq(), Vec::new());
+    let set = |all, shards: &[ShardId]| {
+        let shards = shards.iter().map(|s| s.0).collect();
+        mark.set(InMaintenance { all, shards });
+    };
+    let begins: [&dyn Fn(); 3] = [
+        &|| RECENT.store(false, Ordering::SeqCst),
+        &|| set(true, &[]),
+        &|| set(false, &[SHARD]),
+    ];
+    for begin in begins {
+        put(TENANT).await.expect("before");
+        begin();
+        let request = append(OperationType::Create, TENANT);
+        let refused = [
+            put(TENANT).await,
+            once(OperationType::Delete).await.map(|_| ()),
+            sealed.append_delta(request.delta.clone()).await.map(|_| ()),
+            (sealed
+                .append_delta_with_forwarding(request.delta.clone())
+                .await)
+                .map(|_| ()),
+            (sealed.append_chunk_and_delta(request.clone()).await).map(|_| ()),
+            (sealed
+                .append_chunk_and_delta_with_forwarding(request.clone())
+                .await)
+                .map(|_| ()),
+        ];
+        for (way, answer) in refused.iter().enumerate() {
+            let is = matches!(answer, Err(LogError::MaintenanceMode(SHARD)));
+            assert!(is, "way {way}: {answer:?}");
+        }
+        once(OperationType::Create)
+            .await
+            .expect("the next version of a file");
+        put(OrgId::CLUSTER).await.expect("the audit log's own");
+        raft.append_chunk_and_delta(request)
+            .await
+            .expect("a forwarded one");
+        assert!(!mark.is_any_on_its_way());
+        RECENT.store(true, Ordering::SeqCst);
+        set(false, &[]);
+    }
+    set(false, &[ShardId(uuid::Uuid::from_u128(77))]);
+    put(TENANT).await.expect("another shard is in maintenance");
+    // Its runtimes must not end in async code.
+    std::mem::forget((raft, sealed));
 }

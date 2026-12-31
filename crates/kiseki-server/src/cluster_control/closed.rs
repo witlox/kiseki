@@ -40,6 +40,7 @@ impl StateMachineInner {
         let (was, left) = (was.clone(), left.clone());
         self.merged_shards.remove(&shard.0);
         self.shard_disks.remove(&shard.0);
+        self.maintenance.shards.remove(&shard.0);
         self.closed_shards
             .insert(shard.0, ClosedMerge { was, left });
         (ControlResponse::Applied, true)

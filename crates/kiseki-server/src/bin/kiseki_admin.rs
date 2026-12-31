@@ -25,6 +25,8 @@ mod compression;
 mod forced;
 #[path = "../idp_fetch/mod.rs"]
 mod idp_fetch;
+#[path = "admin/maintenance.rs"]
+mod maintenance;
 #[path = "admin/operation_records.rs"]
 mod operation_records;
 #[path = "admin/providers.rs"]
@@ -704,8 +706,10 @@ enum Command {
     History {
         hours: Option<f64>,
     },
+    /// `maintenance …`: no new writes to the cluster or to a shard (`I-O6`).
     Maintenance {
-        enabled: bool,
+        step: maintenance::Step,
+        control: ServerTarget,
     },
     Backup,
     Scrub,
@@ -1124,7 +1128,9 @@ fn print_usage() {
          \x20 pool set-threshold <name> [--warning N] [--critical N] [--readonly N]\n\
          \x20 events [--severity S] [--hours N]  Event log\n\
          \x20 history [--hours N]            Metric history time series\n\
-         \x20 maintenance on|off             Toggle cluster maintenance mode\n\
+         \x20 maintenance on|off [--shard ID] --control HOST:PORT --ca --cert --key\n\
+         \x20                                Take no new writes, in the cluster or one shard\n\
+         \x20 maintenance show --control ...  What is in maintenance, and whether every node is done\n\
          \x20 backup                         Trigger a backup\n\
          \x20 scrub                          Trigger an integrity scrub\n\
          \x20 shards                         Per-shard leader map (ADR-008 rev 2)\n\
@@ -1337,16 +1343,8 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
             Ok(Command::History { hours })
         }
         "maintenance" => {
-            let toggle = args
-                .get(i)
-                .ok_or("maintenance requires 'on' or 'off'")?
-                .as_str();
-            let enabled = match toggle {
-                "on" => true,
-                "off" => false,
-                other => return Err(format!("maintenance expects 'on' or 'off', got '{other}'")),
-            };
-            Ok(Command::Maintenance { enabled })
+            let asked = maintenance::parse(&args[i..]);
+            asked.map(|(step, control)| Command::Maintenance { step, control })
         }
         "backup" => Ok(Command::Backup),
         "scrub" => Ok(Command::Scrub),
@@ -3091,16 +3089,7 @@ fn main() {
             };
             http_get(&args.endpoint, &path).map(|b| if json { b } else { format_history(&b) })
         }
-        Command::Maintenance { enabled } => {
-            let body = format!(r#"{{"enabled":{enabled}}}"#);
-            http_post(&args.endpoint, "/ui/api/ops/maintenance", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format_ops_response(&b)
-                }
-            })
-        }
+        Command::Maintenance { step, control } => maintenance::run(&step, &control, json),
         Command::Backup => http_post(&args.endpoint, "/ui/api/ops/backup", "{}").map(|b| {
             if json {
                 b

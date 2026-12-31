@@ -1,0 +1,21 @@
+--- a/crates/kiseki-chunk-cluster/src/slab_compactor.rs
++++ b/crates/kiseki-chunk-cluster/src/slab_compactor.rs
+@@ -374,9 +374,6 @@
+         }
+     };
+     for (slab_id, extents) in refcount_snapshot {
+-        if log.rests() {
+-            break;
+-        }
+         let total: u64 = extents.iter().map(|e| u64::from(e.length)).sum();
+         if total == 0 {
+             continue;
+@@ -393,7 +390,7 @@
+         }
+         let owners = slab_store.owners_for(slab_id);
+         let owners = owners.iter().flatten().map(|(id, _, _)| *id);
+-        if log.refuses(owners) {
++        if false && log.refuses(owners) {
+             continue;
+         }
+         // Fetch the slab to copy live extents' bytes into the new

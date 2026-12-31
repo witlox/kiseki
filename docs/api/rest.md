@@ -95,20 +95,18 @@ Filtered event log.
 
 > **Warning** — these three endpoints are **no-ops**. Each one records an
 > "admin" event in the dashboard event log and returns
-> `{"status":"ok","message":…}`. Nothing else happens: maintenance mode is
-> not set, shards stay writable, and no backup or scrub runs. Recorded in
+> `{"status":"ok","message":…}`. Nothing else happens: no backup or scrub runs. Recorded in
 > [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
 
 | Endpoint | Body | What ships | Specified behaviour |
 |---|---|---|---|
-| `POST /ui/api/ops/maintenance` | `{"enabled": bool}` | Logs "Maintenance mode enabled/disabled" | Shards read-only; writes rejected with a retriable error (I-O6) |
 | `POST /ui/api/ops/backup` | ignored | Logs "Backup requested" | Backup per ADR-016 |
 | `POST /ui/api/ops/scrub` | ignored | Logs "Scrub requested" | Integrity scrub with automatic repair |
 
 Working equivalents:
 
-- Per-shard maintenance: `kiseki-storage shards maintenance <id> on`
-  (gRPC `SetShardMaintenance`).
+- Maintenance: `kiseki-admin maintenance on|off [--shard ID]` (gRPC
+  `SetMaintenanceMode` and `SetShardMaintenance`; there is no HTTP way).
 - Scrub: `kiseki-storage scrub` (gRPC `TriggerScrub`).
 - Snapshots: `kiseki-admin snapshot create`, which uses
   `/admin/snapshots` and requires `KISEKI_BACKUP_BACKEND`.

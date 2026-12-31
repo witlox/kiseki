@@ -435,6 +435,10 @@ impl LogOps for InstrumentedLogOps {
         self.inner.counts_chunk_references()
     }
 
+    fn maintenance(&self) -> Option<Arc<crate::maintenance::Maintenance>> {
+        self.inner.maintenance()
+    }
+
     fn keeps_pins(&self) -> bool {
         self.inner.keeps_pins()
     }

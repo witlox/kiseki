@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
-index f953db18..64478034 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2162,7 +2162,7 @@ impl StorageAdminService for StorageAdminGrpc {
-                 Some(log) => log.shard_health(shard).await.ok().map(|i| i.tenant_id),
-                 None => None,
-             };
+@@ -2130,7 +2130,7 @@
+             // I-A7, route (a): recorded before it is set.
+             let action = audit_text!["SetShardMaintenance ", shard, " enabled=", r.enabled];
+             let set = kept.set(Some(shard), r.enabled);
 -            self.audited(&admin, tenant, action, set, |()| AuditText::default())
 +            self.audited(&admin, tenant.and(None), action, set, |()| AuditText::default())
                  .await?;
-             // committed_at_log_index = 0 — node-local mutation;
-             // W5 will replicate via Raft for cluster-wide effect.
+             Ok(Response::new(pb::SetShardMaintenanceResponse {
+                 committed_at_log_index: 0,

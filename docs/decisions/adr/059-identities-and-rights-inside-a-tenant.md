@@ -960,7 +960,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | where the root is, what the server can do, which data servers there are | | | | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
 | a pass for NFS | | | `GetNfsPass` | | |
 | a key for client-side decryption | | | `FetchDek` `BatchFetchDek` | | |
-| says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `room_for_file` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` `identity` | | | `EXCHANGE_ID` `TEST_STATEID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
+| says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `room_for_file` `take_edit` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` `identity` | | | `EXCHANGE_ID` `TEST_STATEID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
 
 - **A namespace is made with its first list and its name in one command**, so there is
   no moment at which it is anybody else's. Of two that ask for one name, one makes it,

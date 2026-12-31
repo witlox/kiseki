@@ -325,11 +325,11 @@ curl http://node1:9090/ui/fragment/alerts
 The operations tab provides buttons for common administrative actions.
 
 > **Warning — these buttons only record an event.** The handlers
-> (`kiseki-server/src/web/api.rs` `ops_maintenance`, `ops_backup`,
+> (`kiseki-server/src/web/api.rs` `ops_backup`,
 > `ops_scrub`) write an `admin` event to the diagnostic store and return
 > `{"status": "ok", "message": "… initiated (background)"}`. **Nothing
-> else happens**: maintenance mode does not block writes, no backup is
-> taken, no scrub is started. `kiseki-admin maintenance|backup|scrub`
+> else happens**: no backup is
+> taken, no scrub is started. `kiseki-admin backup|scrub`
 > call the same endpoints. The "Rotate Keys" and "Rebalance Pools"
 > buttons are placeholders that show a browser alert. Recorded in §2 of
 > [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
@@ -338,18 +338,12 @@ The operations tab provides buttons for common administrative actions.
 
 | Operation | Endpoint | Method | What it does today | Real alternative |
 |-----------|----------|--------|--------------------|------------------|
-| Maintenance Mode | `/ui/api/ops/maintenance` | POST | logs an event | per shard: `kiseki-storage shards maintenance ID on` |
 | Backup | `/ui/api/ops/backup` | POST | logs an event | none that captures data — see [Backup & Recovery](backup-recovery.md) |
 | Scrub | `/ui/api/ops/scrub` | POST | logs an event | `kiseki-storage scrub [--pool NAME]` (multi-node only) |
 
 Example:
 
 ```bash
-# Enable maintenance mode
-curl -X POST http://node1:9090/ui/api/ops/maintenance \
-  -H 'Content-Type: application/json' \
-  -d '{"enabled": true}'
-
 # Trigger a scrub
 curl -X POST http://node1:9090/ui/api/ops/scrub
 ```

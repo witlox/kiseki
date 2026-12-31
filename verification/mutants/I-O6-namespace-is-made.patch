@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -656,7 +656,7 @@
+                         namespace_id: namespace_id.clone(),
+                     };
+                 }
+-                if self.maintenance.all && *tenant_id != OrgId::CLUSTER {
++                if false && *tenant_id != OrgId::CLUSTER {
+                     let reason = super::maintenance::IN_MAINTENANCE.to_owned();
+                     return ControlResponse::SplitRejected { reason };
+                 }

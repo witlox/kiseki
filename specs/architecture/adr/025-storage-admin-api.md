@@ -726,3 +726,50 @@ other write of the same tenant is let in. Other tenants do not wait for that. A 
 - A refusal of a rate can itself take up to 10 s when its record has no room, and for a tenant in backpressure mode it leaves a record of its own.
 
 **Order of building:** capacity with Q1, Q2 and Q6 first, then the rates. Both are there since 2026-12-31. A rate for a bucket is refused (Q1).
+
+### Amendment (2026-12-31): maintenance of the cluster (`I-O6`), rev 3
+
+*ist before this:* `SetMaintenanceMode` changes two values in the memory of the node that was asked, and what they stop is a second creation of a namespace at that node. `kiseki-admin maintenance` and the button of the
+console write a line into a list of events. `SetShardMaintenance` sets a flag that is read by the chunk server alone, for the bootstrap shard. Only `LogService.SetMaintenance` stops writes, for one shard. The
+owner's decision (2026-12-30) is that in maintenance nothing begins by itself. Splits that begin by themselves (ADR-033 §3b) do not know of it, and merges (ADR-034 §4a) would begin *because* of it: whoever stops
+the clients for a weekend makes every shard quiet. The rest of this section are architect defaults.
+(Rev 1 was reviewed before it was built. It would have let the parts of open uploads be freed, made files with unstored data unreadable, and let the audit log fill its share of the disk. Rev 2 was reviewed too: a shard could be set in the middle of its split or merge, whose keys then went on without the setting, and maintenance of one shard would have stopped the freeing of all others.)
+
+**W1. One replicated setting.** `SetMaintenance` is a command of the control plane: for the whole cluster, or for one shard, on or off. Its field of the snapshot is left out while nothing is set. It is new, so all nodes are upgraded before it is used first. *A shard that is reserved for a split or merge is refused*: try again when that is over. The setting
+has no end of its own: an admin turns it off. It is for a cluster admin, goes to the leader of the control plane, and is on record before it takes effect (`I-A7`). `ControlService.SetMaintenanceMode` sets it for the cluster, `StorageAdminService.SetShardMaintenance` for a shard.
+A cluster of one node has no control-plane Raft and answers `FAILED_PRECONDITION`; there an admin stops the clients.
+
+**W2. What clients write is refused, on every node.** Each node has one mark for all of its shards. It follows this node's copy of the control plane.
+- *Where:* every way in which a new write enters a log or is fanned out asks the mark, at the node that took the request, and refuses with `MaintenanceMode`. The question is in the layer of the log that seals names, through which every writer of a node goes. An entry that another node sends to the leader is not asked about again: that node has let it in. The gateway asks before it stores a chunk, so that a refused write
+  leaves none behind. Before it takes a part of an upload it asks for the cluster only, since the shard is that of the finished object.
+- *A node that has not confirmed its copy of the control plane for 60 seconds refuses too*, and so does one that has just started. That costs nothing: such a node already refuses every write whose rights it cannot judge (ADR-059 D7). So a minute after the setting is committed, no node takes a new write, also none
+  that is cut off. A server without a control plane has nobody to hear from, and does not refuse.
+- *What was taken before goes on into the log.* Intents take another way (`append_intents`), and it does not ask. *Data of files that a server holds unstored* (NFS `UNSTABLE`, a mount) is taken in at one place, which asks the mark for the shard of the file, and counts the change until it is held; storing it later does not ask. Otherwise nobody could read
+  such a file until the maintenance ends, because a read stores first what is held (`I-V2`). The log knows such an entry: it is a `Create` that comes with a sequence of its own (`append_once`), which only the next version of a file does.
+- The answer is retriable: 503 over S3, `DELAY` or `JUKEBOX` over NFS, `UNAVAILABLE` over the native API. An NFS client waits until the maintenance ends. A mount tries for 30 seconds and then reports an I/O error, as for every other refusal of this kind.
+- *Exempt* are the shards of the cluster's own tenant: what is read in maintenance is recorded as always (`I-NG7`), and the audit log merges and removes its segments. Leases, read pins and the giving up of references are no writes of data and go on: whoever deleted something just before still gives its references up.
+
+**W3. What does not begin.**
+- Splits and merges, by themselves or by an admin's command: the control plane refuses `PrepareSplit` and `PrepareMerge`, also for a shard that is in maintenance alone. A namespace is not created while the cluster is, since that makes shards; the audit log's own is, on first use. The decider proposes nothing, and time in maintenance is not time in which a shard was quiet or busy.
+- *No content of a tenant is freed while the cluster is in maintenance.* The reclaim fence is closed as by a retention hold (`I-C2b`). So the reclaim of chunks and small objects, the search for orphans and the removal of replaced objects wait, each free asks again, and what belongs to the audit log is freed all the same: it would reach its ceiling otherwise. *Maintenance of one shard does not close it*, or one shard would stop the freeing for all tenants; only the removal of its own replaced objects waits, since that is an entry in its log.
+- The compaction of slabs, which asks before each slab that it stores, and the walk that seals data under a new epoch. A retirement of an old key waits with it. A node's own logs and snapshots are sealed anew all the same, since they are written all the same.
+- Uploads that nobody goes on with are not dropped. *Their parts are kept as always*; only this asks for them again, and without it they would be freed as orphans soon after the maintenance. Its rounds count the time in maintenance as time in which the client went on, since it was refused.
+
+*What goes on* (G65, amends `I-O6`): a split, merge or closing that has begun; repair of lost copies, since a cluster that loses a disk during maintenance must not wait with it; a drain, an eviction and the removal of a device, which an admin starts, often for this very
+reason; the pruning of logs that every replica has applied, and their snapshots; thresholds, floors, watermarks and ages in the logs; the audit log with its ageing and its pipeline; keys and rights in the control plane. None of these is a write of a client, and none starts for pressure of writes.
+*Limit:* the removal of a device on which there are copies that the cluster does not need any more ends when the fence opens, as under a hold.
+
+**W4. When it is in force.** The answer to the command says that the control plane has it. A node applies it a moment later. `StorageAdminService.GetMaintenanceMode`, new, for a cluster admin and the on-call roles, reads a confirmed copy and gives the setting, the shards that are set, and what each node that is not evicted says to the internal `MarksMaintenance`:
+whether its mark is as asked, whether writes that it took before are still on their way into a log, and how many bytes of files it holds unstored, of whatever shard. A write is counted before the mark is asked, so none slips in between. With maintenance of the cluster every write on its way counts; with that of one shard those that were taken before the last change, or the
+other shards would never let it end. `kiseki-admin maintenance on` sets it and asks for up to 150 seconds (an NFS client's data that it did not commit are stored after up to 120), until every node says yes and none has writes left, and for the cluster also no unstored files. Otherwise it says what is left and where, and ends with an error; the setting stays. `maintenance off` shows what is still set, and is refused for a shard that is in no map. A node that does not answer takes no new write by then (W2), and the command says so. `maintenance show` asks once.
+*Limit:* an entry whose client went away while its shard has no majority is not counted, and can still be committed when the majority is back; so can an intent. Both were taken before.
+
+**W5. One shard.** `SetShardMaintenance` uses the same setting and the same mark, for a shard that is in a map or the bootstrap shard. So what W2 says of acknowledged and unstored data holds for it as well. The mark goes with the shard when a merge that had begun closes it. The chunk server's flag goes: it refused the fragments of one shard and no writes.
+The audit record of it is in the trail of the shard's tenant.
+`LogService.SetMaintenance` stays as it is and sets the flag of the shard's own log. *It differs:* acknowledged intents wait there until it is off, and with them the reads that have to see them, which for POSIX are those of the whole namespace. It is not what `kiseki-admin` uses.
+
+**W6. The other ways to it.** `kiseki-admin maintenance on|off [--shard ID]` and `maintenance show` go over gRPC with the admin's certificate, as the other commands do. `POST /ui/api/ops/maintenance` goes, and so does the button: that endpoint takes no certificate. `kiseki-server maintenance on|off`, which prints a sentence, goes too.
+`ClusterStatus` and `GetShard` say whether there is maintenance. `kiseki_cluster_maintenance` is 1 meanwhile, and `kiseki_shards_in_maintenance` counts the shards that are set.
+
+**Limits.** Nothing ends it by itself; a metric is all that reminds. Clients that hold a lease or a lock keep it. It is not the quiet state that a copy of the disks needs: logs, snapshots and the audit log are still written.
+Refused with the writes are changes of the rights of a file, and of the policy by which a namespace places its chunks: both are entries of a shard's log. A change of a tenant's or a bucket's rights is not.

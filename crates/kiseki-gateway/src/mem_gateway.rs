@@ -32,6 +32,7 @@ use kiseki_composition::naming::{NameKey, NameKeySource as _};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 use kiseki_composition::rights::{RightsNote, SealedRights};
 use kiseki_composition::room::Room;
+use kiseki_log::maintenance::Taken;
 use kiseki_log::traits::Placed;
 
 /// Pre-resolved children of the put-phase `HistogramVec` — one
@@ -1505,6 +1506,8 @@ impl InMemoryGateway {
     ) -> Result<kiseki_common::ids::ChunkId, GatewayError> {
         let upload_id = self.own_upload(upload)?;
         self.rights_to_go_on(upload).await?;
+        // Which shard gets the object is asked when it is completed.
+        let _taken = self.take(upload.who.tenant(), || None)?;
         // As S3 has it, for every surface.
         if !(1..=10_000).contains(&part_number) {
             return Err(GatewayError::InvalidArgument(
@@ -3456,6 +3459,12 @@ impl InMemoryGateway {
         let parts = futures::stream::iter(self.compositions.open_parts());
         let keep = |id| async move { self.chunks.keep(&id, &self.placement_of(&id)).await };
         parts.for_each_concurrent(16, keep).await;
+        // `I-O6`: a client that is refused cannot go on, and has the whole time again afterwards.
+        let mark = self.compositions.log().and_then(|log| log.maintenance());
+        if mark.is_some_and(|mark| mark.now().all) {
+            self.compositions.uploads_go_on();
+            return;
+        }
         // After the others: each of these can take a second.
         let mut dropped = 0;
         for id in self.compositions.idle_uploads(idle) {
@@ -3557,6 +3566,23 @@ impl InMemoryGateway {
             row.shard_id,
             &row.hashed_key,
         )
+    }
+
+    /// `I-O6`: take new data, which goes to `shard`, if this node takes any now (ADR-025, W2). The
+    /// log asks as well, when the data are stored already.
+    fn take(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+        shard: impl FnOnce() -> Option<kiseki_common::ids::ShardId>,
+    ) -> Result<Option<Taken>, GatewayError> {
+        let Some(mark) = self.compositions.log().and_then(|log| log.maintenance()) else {
+            return Ok(None);
+        };
+        let why = "no new data is taken: maintenance, or this node cannot tell; retry";
+        let taken = mark.lets(tenant, shard);
+        taken
+            .map(Some)
+            .ok_or_else(|| GatewayError::ServiceUnavailable(why.into()))
     }
 
     /// Whether the namespace takes changes.
@@ -5641,6 +5667,20 @@ impl GatewayOps for InMemoryGateway {
         Ok(listed.collect())
     }
 
+    fn take_edit(
+        &self,
+        who: &Requester,
+        file: CompositionId,
+    ) -> Result<Option<Taken>, GatewayError> {
+        let shard = || {
+            let now = self
+                .compositions
+                .with_storage_locked(|s| s.file_lookup(file));
+            self.shard_of(&now.ok()??.object).ok()
+        };
+        self.take(who.tenant(), shard)
+    }
+
     async fn room_for_file(
         &self,
         who: &Requester,
@@ -5967,6 +6007,16 @@ impl InMemoryGateway {
                 Some(key.token(req.namespace_id, name).0)
             }
             (None, None) => None,
+        };
+        // The next version of a file was taken when its data came (`take_edit`).
+        let _taken = if req.continues.is_none() {
+            self.take(req.who.tenant(), || {
+                let ns = ns_for_pool.as_ref()?;
+                let shard = |key| self.write_shard(ns.tenant_id, ns.id, ns.shard_id, &key);
+                shard(object_key?).ok()
+            })?
+        } else {
+            None
         };
         // `I-SF1`, `I-SF2`, `I-SF7`: the shard that this goes to has the last word about its
         // log, whatever a pool says.

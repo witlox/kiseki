@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/sealing.rs
++++ b/crates/kiseki-composition/src/sealing.rs
+@@ -78,7 +78,7 @@
+     /// does not.
+     fn take(&self, shard: ShardId, tenant: OrgId) -> Result<Option<Taken>, LogError> {
+         let taken = |m: &Arc<Maintenance>| m.take(shard, tenant);
+-        self.maintenance.as_ref().map(taken).transpose()
++        let _ = taken; Ok(None)
+     }
+ 
+     async fn seal(&self, req: AppendDeltaRequest) -> Result<AppendDeltaRequest, LogError> {

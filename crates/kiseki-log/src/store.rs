@@ -59,6 +59,8 @@ pub struct MemShardStore {
     split_targets: Mutex<HashMap<ShardId, ShardId>>,
     /// Per-source buffer of writes accumulated during cutover.
     split_buffer: Mutex<HashMap<ShardId, Vec<AppendDeltaRequest>>>,
+    /// `I-O6`: whether new writes are taken.
+    maintenance: Arc<crate::maintenance::Maintenance>,
 }
 
 impl MemShardStore {
@@ -67,6 +69,7 @@ impl MemShardStore {
     pub fn new() -> Self {
         Self {
             shards: Mutex::new(HashMap::new()),
+            maintenance: Arc::default(),
             inline_store: OnceLock::new(),
             split_targets: Mutex::new(HashMap::new()),
             split_buffer: Mutex::new(HashMap::new()),
@@ -360,6 +363,10 @@ impl Default for MemShardStore {
 
 #[async_trait::async_trait]
 impl LogOps for MemShardStore {
+    fn maintenance(&self) -> Option<Arc<crate::maintenance::Maintenance>> {
+        Some(Arc::clone(&self.maintenance))
+    }
+
     async fn append_once(
         &self,
         req: crate::traits::AppendChunkAndDeltaRequest,

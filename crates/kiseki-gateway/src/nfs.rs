@@ -11,6 +11,7 @@ use kiseki_common::rights::view::View;
 use kiseki_common::rights::{Requester, Rights};
 
 use kiseki_composition::room::Room;
+use kiseki_log::maintenance::Taken;
 
 use crate::error::GatewayError;
 use crate::ops::{FileList, GatewayOps, NewRights, ReadRequest, WriteRequest};
@@ -127,6 +128,15 @@ impl<G: GatewayOps> NfsGateway<G> {
             data: read_resp.data,
             eof: read_resp.eof,
         })
+    }
+
+    /// See [`GatewayOps::take_edit`].
+    pub(crate) fn take_edit(
+        &self,
+        who: &Requester,
+        file: CompositionId,
+    ) -> Result<Option<Taken>, GatewayError> {
+        self.inner.take_edit(who, file)
     }
 
     /// See [`GatewayOps::room_for_file`].

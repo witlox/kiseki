@@ -320,6 +320,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "SetCompression"
                     | "SetQuota"
                     | "SetSplitsByItself"
+                    | "SetMaintenance"
                     | "SetAdvisoryPolicy"
                     | "RecordKeyCount"
             ) =>

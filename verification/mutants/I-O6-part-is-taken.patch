@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1507,7 +1507,6 @@
+         let upload_id = self.own_upload(upload)?;
+         self.rights_to_go_on(upload).await?;
+         // Which shard gets the object is asked when it is completed.
+-        let _taken = self.take(upload.who.tenant(), || None)?;
+         // As S3 has it, for every surface.
+         if !(1..=10_000).contains(&part_number) {
+             return Err(GatewayError::InvalidArgument(

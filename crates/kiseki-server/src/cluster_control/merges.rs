@@ -144,6 +144,9 @@ impl StateMachineInner {
             let number = there.number;
             return (ControlResponse::MergePrepared { number }, false);
         }
+        if self.maintenance.has(lower) || self.maintenance.has(upper) {
+            return refuse(super::maintenance::IN_MAINTENANCE.into());
+        }
         let namespace_id = match self.may_merge(lower, upper) {
             Ok(ns) => ns,
             Err(reason) => return refuse(reason),

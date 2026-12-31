@@ -3181,14 +3181,24 @@ async fn when_peer_and_maintenance(w: &mut KisekiWorld) {
         })
         .await
         .expect("RegisterPeer");
+    // Only the leader of the control plane sets it. The cluster is this scenario's until it ends.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     for enabled in [true, false] {
-        admin
-            .set_maintenance_mode(pb::SetMaintenanceModeRequest {
-                enabled,
-                ..Default::default()
-            })
-            .await
-            .expect("SetMaintenanceMode");
+        'set: loop {
+            for node in 1..=3 {
+                let port = guard.node(node).ports.grpc_data;
+                let cert = certs.mint_admin_cert("ops-ask");
+                let mut admin = mtls_control_client(certs, port, &cert).await;
+                let ask = pb::SetMaintenanceModeRequest {
+                    enabled,
+                    ..Default::default()
+                };
+                match admin.set_maintenance_mode(ask).await {
+                    Ok(_) => break 'set,
+                    Err(e) => assert!(std::time::Instant::now() < deadline, "{e}"),
+                }
+            }
+        }
     }
 }
 

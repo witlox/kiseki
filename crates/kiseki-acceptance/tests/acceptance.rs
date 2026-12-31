@@ -35,7 +35,6 @@ use kiseki_composition::namespace::Namespace;
 use kiseki_control::federation::FederationRegistry;
 use kiseki_control::flavor::Flavor;
 use kiseki_control::iam::AccessRequest;
-use kiseki_control::maintenance::MaintenanceState;
 use kiseki_control::namespace::NamespaceStore;
 use kiseki_control::retention::RetentionStore;
 use kiseki_control::shard_topology::{NamespaceShardMapStore, ShardTopologyConfig};
@@ -104,6 +103,7 @@ pub struct KisekiWorld {
     pub compressing: steps::compression::Compressing,
     pub bounded: steps::quotas::Bounded,
     pub by_itself: steps::by_itself::ByItself,
+    pub maintained: steps::maintenance::Maintained,
     /// ADR-059: who a scenario has shown by tokens.
     pub people: steps::identity::People,
     pub telemetry: steps::telemetry::Telemetry,
@@ -196,6 +196,7 @@ impl KisekiWorld {
             compressing: Default::default(),
             bounded: Default::default(),
             by_itself: steps::by_itself::ByItself::default(),
+            maintained: steps::maintenance::Maintained::default(),
             people: Default::default(),
             telemetry: Default::default(),
             last_error: None,

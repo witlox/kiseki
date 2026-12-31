@@ -1089,6 +1089,7 @@ impl<G: GatewayOps> NfsContext<G> {
     }
 
     async fn edit_buffered(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
+        let _taken = self.gateway.take_edit(&self.who, file)?;
         if matches!(self.edit_let_in(file, edit).await?, Held::Changed) {
             return Ok(());
         }
@@ -1275,6 +1276,7 @@ impl<G: GatewayOps> NfsContext<G> {
     /// caller that has locked the file. It does not wait for room: the file may
     /// have to be stored for that.
     async fn edit_locked(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
+        let _taken = self.gateway.take_edit(&self.who, file)?;
         match self.edit_let_in(file, edit).await? {
             Held::Changed => return Ok(()),
             Held::Nothing | Held::Otherwise => {}

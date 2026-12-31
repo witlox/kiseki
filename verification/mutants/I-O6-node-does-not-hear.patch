@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -558,7 +558,7 @@
+     }
+ 
+     fn on_maintenance(&self, now: &kiseki_log::maintenance::InMaintenance) {
+-        self.raft_store.maintenance().set(now.clone());
++        let _ = now;
+     }
+ 
+     fn on_node_draining(&self, node_id: NodeId, draining: bool) {

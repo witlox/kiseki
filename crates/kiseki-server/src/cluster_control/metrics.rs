@@ -89,6 +89,8 @@ pub mod op {
     pub const SET_SPLITS_BY_ITSELF: &str = "set_splits_by_itself";
     /// `CloseMerged` (ADR-034 §2b).
     pub const CLOSE_MERGED: &str = "close_merged";
+    /// `SetMaintenance` (`I-O6`).
+    pub const SET_MAINTENANCE: &str = "set_maintenance";
     /// `SetCompression` (`I-K14`).
     pub const SET_COMPRESSION: &str = "set_compression";
     /// `RecordKeyCount` (ADR-003 Rev 3).
@@ -274,6 +276,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetQuota { .. } => op::SET_QUOTA,
             super::ControlCommand::SetSplitsByItself { .. } => op::SET_SPLITS_BY_ITSELF,
             super::ControlCommand::CloseMerged { .. } => op::CLOSE_MERGED,
+            super::ControlCommand::SetMaintenance { .. } => op::SET_MAINTENANCE,
             super::ControlCommand::RecordKeyCount { .. } => op::RECORD_KEY_COUNT,
             super::ControlCommand::SetOperationRecords { .. } => op::SET_OPERATION_RECORDS,
             super::ControlCommand::ProposeForcedRemoval { .. } => op::PROPOSE_FORCED_REMOVAL,

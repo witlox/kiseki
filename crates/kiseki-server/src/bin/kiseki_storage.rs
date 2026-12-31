@@ -532,15 +532,11 @@ async fn dispatch(
             ))
         }
         StorageAdminCmd::SetShardMaintenance { shard_id, enabled } => {
-            let r = client
+            client
                 .set_shard_maintenance(pb::SetShardMaintenanceRequest { shard_id, enabled })
                 .await
-                .map_err(format_status)?
-                .into_inner();
-            Ok(format!(
-                "shard maintenance updated (log_index={})\n",
-                r.committed_at_log_index,
-            ))
+                .map_err(format_status)?;
+            Ok("shard maintenance set\n".to_owned())
         }
         StorageAdminCmd::TriggerScrub { pool_name } => {
             let r = client

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/maintenance.rs
++++ b/crates/kiseki-log/src/maintenance.rs
+@@ -77,7 +77,7 @@
+         now.set = Arc::new(set);
+         let open = std::mem::take(&mut now.open);
+         now.before.retain(is_open);
+-        now.before.push(open);
++        drop(open);
+     }
+ 
+     /// This node has a control plane, and `is_recent` tells whether its copy is. While it is not,

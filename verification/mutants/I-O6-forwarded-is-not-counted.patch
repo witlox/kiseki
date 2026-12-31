@@ -1,0 +1,10 @@
+--- a/crates/kiseki-composition/src/log_bridge.rs
++++ b/crates/kiseki-composition/src/log_bridge.rs
+@@ -282,6 +282,7 @@
+     forwarder: Option<&dyn AppendForwarder>,
+     append: &AppendChunkAndDeltaRequest,
+ ) -> Result<SequenceNumber, LogError> {
++    #[cfg(any())]
+     let _on_its_way = log.maintenance().map(|m| m.goes_on());
+     // The caller keeps the append for the forward path. The payload here is the
+     // composition metadata, not the file data, so the clone is cheap.

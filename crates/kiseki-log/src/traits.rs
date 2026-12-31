@@ -668,6 +668,12 @@ pub trait LogOps: Send + Sync {
         false
     }
 
+    /// `I-O6`: whether this node takes new writes (ADR-025, W2). `None`: always. An append does not
+    /// ask: it can be another node's. Who takes a write asks, before anything is stored for it.
+    fn maintenance(&self) -> Option<std::sync::Arc<crate::maintenance::Maintenance>> {
+        None
+    }
+
     /// Whether this log can have read pins (`I-V4`, ADR-060).
     fn keeps_pins(&self) -> bool {
         false

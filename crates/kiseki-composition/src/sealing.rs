@@ -12,9 +12,10 @@
 use std::sync::Arc;
 
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
-use kiseki_log::delta::Delta;
+use kiseki_log::delta::{Delta, OperationType};
 use kiseki_log::error::LogError;
 use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
+use kiseki_log::maintenance::{Maintenance, Taken};
 use kiseki_log::raft::state_machine::ClusterChunkStateEntry;
 use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
 use kiseki_log::traits::{
@@ -58,13 +59,26 @@ pub trait DeltaPayloadCodec: Send + Sync {
 pub struct SealedLog {
     inner: Arc<dyn LogOps>,
     codec: Arc<dyn DeltaPayloadCodec>,
+    maintenance: Option<Arc<Maintenance>>,
 }
 
 impl SealedLog {
     /// Seal appends to `inner` with `codec`.
     #[must_use]
     pub fn new(inner: Arc<dyn LogOps>, codec: Arc<dyn DeltaPayloadCodec>) -> Self {
-        Self { inner, codec }
+        let maintenance = inner.maintenance();
+        Self {
+            inner,
+            codec,
+            maintenance,
+        }
+    }
+
+    /// `I-O6`: every write that this node takes passes here, and what another node forwards to it
+    /// does not.
+    fn take(&self, shard: ShardId, tenant: OrgId) -> Result<Option<Taken>, LogError> {
+        let taken = |m: &Arc<Maintenance>| m.take(shard, tenant);
+        self.maintenance.as_ref().map(taken).transpose()
     }
 
     async fn seal(&self, req: AppendDeltaRequest) -> Result<AppendDeltaRequest, LogError> {
@@ -154,6 +168,7 @@ impl AppendForwarder for SealedForwarder {
 #[async_trait::async_trait]
 impl LogOps for SealedLog {
     async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
+        let _taken = self.take(req.shard_id, req.tenant_id)?;
         let req = self.seal(req).await?;
         self.inner.append_delta(req).await
     }
@@ -162,6 +177,7 @@ impl LogOps for SealedLog {
         &self,
         req: AppendDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
+        let _taken = self.take(req.shard_id, req.tenant_id)?;
         let req = self.seal(req).await?;
         self.inner.append_delta_with_forwarding(req).await
     }
@@ -170,6 +186,7 @@ impl LogOps for SealedLog {
         &self,
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
+        let _taken = self.take(req.delta.shard_id, req.delta.tenant_id)?;
         let req = self.seal_chunk_and_delta(req).await?;
         self.inner.append_chunk_and_delta(req).await
     }
@@ -178,6 +195,7 @@ impl LogOps for SealedLog {
         &self,
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
+        let _taken = self.take(req.delta.shard_id, req.delta.tenant_id)?;
         let req = self.seal_chunk_and_delta(req).await?;
         self.inner.append_chunk_and_delta_with_forwarding(req).await
     }
@@ -188,6 +206,13 @@ impl LogOps for SealedLog {
         seq: PerspectiveSeq,
         under: Vec<kiseki_log::leases::LeaseProof>,
     ) -> Result<Placed, LogError> {
+        // Such a `Create` is the next version of a file (ADR-025, W2). The server that has its data
+        // asked before it took them, and nobody can read the file before they are stored.
+        let _taken = if req.delta.operation == OperationType::Create {
+            self.maintenance.as_ref().map(|m| m.goes_on())
+        } else {
+            self.take(req.delta.shard_id, req.delta.tenant_id)?
+        };
         let req = self.seal_chunk_and_delta(req).await?;
         self.inner.append_once(req, seq, under).await
     }
@@ -219,6 +244,7 @@ impl LogOps for SealedLog {
         shard_id: ShardId,
         intent: WriteIntent,
     ) -> Result<(), LogError> {
+        let _taken = self.take(shard_id, intent.append.delta.tenant_id)?;
         self.inner.put_intent_and_fan(shard_id, intent).await
     }
 
@@ -417,6 +443,10 @@ impl LogOps for SealedLog {
 
     fn counts_chunk_references(&self) -> bool {
         self.inner.counts_chunk_references()
+    }
+
+    fn maintenance(&self) -> Option<Arc<Maintenance>> {
+        self.maintenance.clone()
     }
 
     fn keeps_pins(&self) -> bool {

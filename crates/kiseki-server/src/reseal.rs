@@ -237,6 +237,12 @@ pub(crate) fn between(grace: Duration) -> Duration {
     grace.clamp(Duration::from_secs(1), Duration::from_secs(60))
 }
 
+/// `I-O6`: it seals nothing while the cluster is in maintenance, and goes on where it was afterwards.
+fn rests(log: &Arc<dyn LogOps + Send + Sync>) -> impl Fn() -> bool {
+    let mark = log.maintenance();
+    move || mark.as_ref().is_some_and(|mark| mark.now().all)
+}
+
 impl Walk {
     pub(crate) fn spawn(mut self) {
         tokio::spawn(async move {
@@ -268,6 +274,10 @@ impl Walk {
 
     /// One round. Whether a whole pass has found nothing to do.
     async fn go_on(&self, before: &mut Option<Pass>, request: Retiring) -> bool {
+        if rests(&self.log)() {
+            self.left.set(self.left.get().max(1));
+            return false;
+        }
         let led = self.led().await;
         if led.is_empty() {
             *before = None;
@@ -336,7 +346,8 @@ impl Walk {
         };
         let retiring = self.retiring.clone();
         let request = pass.request;
-        let wanted = move || *retiring.borrow() == Some(request);
+        let rests = rests(&self.log);
+        let wanted = move || *retiring.borrow() == Some(request) && !rests();
         let (up_to, pace) = (request.up_to.0, Pace::default());
         let round = self.resealer.round(&objects, pass.at, up_to, pace, &wanted);
         round.await

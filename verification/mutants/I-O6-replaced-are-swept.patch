@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/replaced.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/replaced.rs
+@@ -164,7 +164,7 @@
+             .log()
+             .and_then(|log| log.maintenance());
+         if mark.is_some_and(|mark| {
+-            (self.gateway.shard_of(&row)).is_ok_and(|shard| mark.refuses(shard, row.tenant_id))
++            (self.gateway.shard_of(&row)).is_ok_and(|shard| false && mark.refuses(shard, row.tenant_id))
+         }) {
+             return Ok(false);
+         }

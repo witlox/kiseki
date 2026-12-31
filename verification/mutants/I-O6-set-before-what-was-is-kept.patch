@@ -1,0 +1,12 @@
+--- a/crates/kiseki-log/src/maintenance.rs
++++ b/crates/kiseki-log/src/maintenance.rs
+@@ -75,6 +75,9 @@
+             return;
+         }
+         now.set = Arc::new(set);
++        drop(now);
++        std::thread::yield_now();
++        let mut now = self.now.write();
+         let open = std::mem::take(&mut now.open);
+         now.before.retain(is_open);
+         now.before.push(open);

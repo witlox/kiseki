@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/maintenance.rs
++++ b/crates/kiseki-log/src/maintenance.rs
+@@ -140,7 +140,7 @@
+     pub fn stands(&self) -> (Arc<InMaintenance>, bool) {
+         let now = self.now.read();
+         let before = now.before.iter().any(is_open);
+-        let any = before || (now.set.all && is_open(&now.open));
++        let any = before;
+         (Arc::clone(&now.set), any)
+     }
+ 

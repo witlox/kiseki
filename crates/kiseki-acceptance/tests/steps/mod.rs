@@ -40,6 +40,7 @@ pub mod kms;
 pub mod leases;
 pub mod log;
 pub mod lost_disk;
+pub mod maintenance;
 pub mod mtls_certs;
 pub mod multi_node;
 pub mod multi_node_admin;

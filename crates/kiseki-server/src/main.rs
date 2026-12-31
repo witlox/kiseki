@@ -293,8 +293,6 @@ fn run_admin_command(cmd: &cli::AdminCommand) {
             let status = admin::cluster_status();
             println!("{}", status.to_table());
         }
-        cli::AdminCommand::MaintenanceOn => println!("Maintenance mode: ON (wire to gRPC)"),
-        cli::AdminCommand::MaintenanceOff => println!("Maintenance mode: OFF (wire to gRPC)"),
         _ => println!("Command recognized but not yet wired to gRPC"),
     }
 }

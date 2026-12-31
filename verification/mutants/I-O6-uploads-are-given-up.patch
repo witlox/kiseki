@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3462,8 +3462,6 @@
+         // `I-O6`: a client that is refused cannot go on, and has the whole time again afterwards.
+         let mark = self.compositions.log().and_then(|log| log.maintenance());
+         if mark.is_some_and(|mark| mark.now().all) {
+-            self.compositions.uploads_go_on();
+-            return;
+         }
+         // After the others: each of these can take a second.
+         let mut dropped = 0;

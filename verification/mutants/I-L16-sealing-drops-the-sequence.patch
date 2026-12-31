@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-composition/src/sealing.rs b/crates/kiseki-composition/src/sealing.rs
 --- a/crates/kiseki-composition/src/sealing.rs
 +++ b/crates/kiseki-composition/src/sealing.rs
-@@ -189,7 +189,9 @@
-         under: Vec<kiseki_log::leases::LeaseProof>,
-     ) -> Result<Placed, LogError> {
+@@ -214,7 +214,9 @@
+             self.take(req.delta.shard_id, req.delta.tenant_id)?
+         };
          let req = self.seal_chunk_and_delta(req).await?;
 -        self.inner.append_once(req, seq, under).await
 +        let _ = (seq, under);
