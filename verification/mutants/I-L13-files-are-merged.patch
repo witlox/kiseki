@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -452,7 +452,7 @@
+             Answer::IsOlder | Answer::Silent => None,
+         };
+         let as_files = |a: &Answer| matches!(a, Answer::Says(says) if says.as_files.contains(&asked.namespace));
+-        if says.values().any(as_files) {
++        if says.values().any(as_files) && false {
+             return Some(Against::Files);
+         }
+         if !disagree(n, says).is_empty() {

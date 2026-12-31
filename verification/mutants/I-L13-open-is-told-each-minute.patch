@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/closing.rs
++++ b/crates/kiseki-server/src/closing.rs
+@@ -153,7 +153,7 @@
+     fn is_to_tell(&self, shard: ShardId, every: Duration, now: Instant) -> bool {
+         let mut waits = self.0.lock().lock_or_die("closing.waits");
+         let (since, told) = waits.entry(shard).or_insert((now, None));
+-        let is_to_tell = now.duration_since(told.unwrap_or(*since)) >= every;
++        let is_to_tell = now.duration_since(*since) >= every;
+         if is_to_tell {
+             *told = Some(now);
+         }

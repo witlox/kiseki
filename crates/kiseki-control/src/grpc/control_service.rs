@@ -41,6 +41,8 @@ pub struct ControlGrpc {
     pub(super) rights: Option<Arc<dyn crate::rights::RightsRegistry>>,
     /// `I-NG7`: which records tenants want. `None` refuses to set any.
     pub(super) pin_limits: Option<Arc<dyn crate::read_pins::PinLimits>>,
+    /// `I-L13`: which shards are kept. `None` refuses to set it.
+    pub(super) kept_shards: Option<Arc<dyn crate::kept_shards::KeptShards>>,
     /// `I-K14`: whose data is compressed. `None` refuses to turn it on.
     pub(super) compression: Option<Arc<dyn crate::compression::Compression>>,
     /// `I-T2`: how much each tenant may take. `None` refuses to set a limit.
@@ -83,6 +85,7 @@ impl ControlGrpc {
             unnamed: None,
             rights: None,
             pin_limits: None,
+            kept_shards: None,
             compression: None,
             quotas: None,
             advisory_policies: None,
@@ -157,6 +160,13 @@ impl ControlGrpc {
     #[must_use]
     pub fn with_maintenance(mut self, kept: Arc<dyn ClusterMaintenance>) -> Self {
         self.maintenance = Some(kept);
+        self
+    }
+
+    /// `I-L13`: keep in `kept` (the control-plane Raft) which shards tenants want to keep.
+    #[must_use]
+    pub fn with_kept_shards(mut self, kept: Arc<dyn crate::kept_shards::KeptShards>) -> Self {
+        self.kept_shards = Some(kept);
         self
     }
 
@@ -1152,6 +1162,22 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::SetLongestReadPinResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetLongestReadPin");
         self.set_longest_pin(request).await
+    }
+
+    async fn get_kept_shards(
+        &self,
+        request: Request<pb::GetKeptShardsRequest>,
+    ) -> Result<Response<pb::GetKeptShardsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetKeptShards");
+        self.shards_kept(request).await
+    }
+
+    async fn keep_shards(
+        &self,
+        request: Request<pb::KeepShardsRequest>,
+    ) -> Result<Response<pb::KeepShardsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.KeepShards");
+        self.keep_shards_of(request).await
     }
 
     async fn get_compression(

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/quiet.rs
++++ b/crates/kiseki-server/src/by_itself/quiet.rs
+@@ -170,7 +170,7 @@
+ 
+     /// For how long this node has seen the two quiet.
+     pub(crate) fn since(&self, pair: Pair, now: Instant) -> Option<Duration> {
+-        let since = self.of.get(&pair).filter(|_| !self.is_stale(now));
++        let since = self.of.get(&pair);
+         since.map(|since| now.duration_since(since.at))
+     }
+ 

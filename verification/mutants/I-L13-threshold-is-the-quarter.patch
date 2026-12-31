@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/quiet.rs
++++ b/crates/kiseki-server/src/by_itself/quiet.rs
+@@ -42,7 +42,7 @@
+     pub(super) fn of(limits: &SplitLimits, below_pct: u8, smaller: u64) -> Self {
+         let of = |limit: u64| {
+             let limit = u128::from(limit / smaller.max(1));
+-            u64::try_from(limit * u128::from(below_pct) / 25).unwrap_or(u64::MAX)
++            u64::try_from(limit * 25 / 25).unwrap_or(u64::MAX)
+         };
+         Self {
+             rows: of(limits.objects),

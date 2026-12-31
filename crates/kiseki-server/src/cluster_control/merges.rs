@@ -70,12 +70,19 @@ fn refuse(reason: String) -> (ControlResponse, bool) {
 
 /// `I-L11`: whether a namespace with `shards` has enough of them for `nodes` after a merge.
 /// No more than the cap are asked for, however many nodes there are (ADR-033 §3).
-fn leaves_enough(config: &ShardTopologyConfig, shards: u32, nodes: u32) -> bool {
+pub(crate) fn leaves_enough(config: &ShardTopologyConfig, shards: u32, nodes: u32) -> bool {
     can_merge_post_ratio_milli(shards, nodes, config.ratio_floor_milli())
         || shards > config.shard_cap
 }
 
 impl StateMachineInner {
+    /// How many members of the control plane are not evicted.
+    pub(super) fn nodes_there(&self) -> u32 {
+        let members = self.last_membership.membership().nodes();
+        let nodes = members.filter(|(id, _)| !self.evicted_nodes.iter().any(|e| e.0 == **id));
+        u32::try_from(nodes.count()).unwrap_or(u32::MAX)
+    }
+
     /// Whether a merge of `shard` is reserved.
     pub(super) fn is_being_merged(&self, shard: ShardId) -> bool {
         let mut merges = self.prepared_merges.values();
@@ -119,9 +126,7 @@ impl StateMachineInner {
             return Err(format!("shard {:?} is being split or merged", shard.0));
         }
         // I-L11, which a merge keeps (I-L13 b).
-        let members = self.last_membership.membership().nodes();
-        let nodes = members.filter(|(id, _)| !self.evicted_nodes.iter().any(|e| e.0 == **id));
-        let nodes = u32::try_from(nodes.count()).unwrap_or(u32::MAX);
+        let nodes = self.nodes_there();
         let shards = self.namespaces.get(&ns).map_or(0, |m| m.shards.len());
         let shards = u32::try_from(shards).unwrap_or(u32::MAX);
         if !leaves_enough(&ShardTopologyConfig::default(), shards, nodes) {

@@ -1961,11 +1961,17 @@ impl StorageAdminService for StorageAdminGrpc {
             let ids =
                 ids.map_err(|_| Status::invalid_argument("RoomForAShard: no namespace id"))?;
             let (_, room) = self.by_itself()?;
-            let says = room.says(ids).await;
+            let pairs = req.get_ref().pairs.iter();
+            let pairs = pairs.map(crate::by_itself::room::AskedPair::from_proto);
+            let pairs: Option<Vec<_>> = pairs.collect();
+            let pairs = pairs
+                .ok_or_else(|| Status::invalid_argument("RoomForAShard: a pair without shards"))?;
+            let says = room.says(ids, pairs).await;
             let as_files = says.as_files.iter();
             Ok(Response::new(pb::RoomForAShardResponse {
                 room: says.room,
                 used_as_files: as_files.map(|ns| ns.0.as_bytes().to_vec()).collect(),
+                pairs: says.pairs.iter().map(|of| of.to_proto()).collect(),
             }))
         })
         .await
@@ -1995,7 +2001,7 @@ impl StorageAdminService for StorageAdminGrpc {
         _req: Request<pb::GetSplitsByItselfRequest>,
     ) -> Result<Response<pb::SplitsByItself>, Status> {
         self.with_obs("StorageAdminService.GetSplitsByItself", || async move {
-            let set = self.by_itself()?.0.get().await?;
+            let (set, merging) = self.by_itself()?.0.get().await?;
             let limits = set.limits();
             Ok(Response::new(pb::SplitsByItself {
                 on: set.is_on(),
@@ -2003,6 +2009,8 @@ impl StorageAdminService for StorageAdminGrpc {
                 bytes: limits.bytes,
                 writes: limits.writes,
                 floor_from: limits.floor_from,
+                merges_below_pct: merging.below_pct().into(),
+                merges_after_hours: merging.after_hours().into(),
             }))
         })
         .await
@@ -2032,6 +2040,28 @@ impl StorageAdminService for StorageAdminGrpc {
             )
             .await?;
             Ok(Response::new(pb::SetSplitsByItselfResponse {}))
+        })
+        .await
+    }
+
+    async fn set_merges_by_itself(
+        &self,
+        req: Request<pb::SetMergesByItselfRequest>,
+    ) -> Result<Response<pb::SetMergesByItselfResponse>, Status> {
+        self.with_obs("StorageAdminService.SetMergesByItself", || async move {
+            let (settings, _) = self.by_itself()?;
+            let admin = caller_identity(&req);
+            let asked = req.into_inner();
+            let below = asked.below_pct.map(u8::try_from).transpose();
+            let after = asked.after_hours.map(u16::try_from).transpose();
+            let (Ok(below), Ok(after)) = (below, after) else {
+                return Err(Status::invalid_argument("SetMergesByItself: out of range"));
+            };
+            let what = crate::cluster_control::by_itself::merging_as_text(below, after);
+            let set = settings.set_merging(below, after);
+            self.audited(&admin, None, what, set, |()| audit_text![])
+                .await?;
+            Ok(Response::new(pb::SetMergesByItselfResponse {}))
         })
         .await
     }
@@ -2860,6 +2890,9 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::SetQuota { .. }
         // And which shards are split by themselves (I-L6): an admin's, at the leader.
         | C::SetSplitsByItself { .. }
+        // And which are merged (I-L13); a tenant's admin says which of its own to keep.
+        | C::SetMergesByItself { .. }
+        | C::KeepShards { .. }
         // And whether the cluster is in maintenance (I-O6).
         | C::SetMaintenance { .. }
         // The leader's own, once it has asked every node (ADR-034 §2b).
@@ -4143,6 +4176,11 @@ mod tests {
                 &role_cert("ops-carol", "sre-incident-response"),
                 "SetShardMaintenance",
             ),
+            (&node, "SetMergesByItself"),
+            (
+                &role_cert("ops-carol", "sre-incident-response"),
+                "SetMergesByItself",
+            ),
             (&node, "SetSplitsByItself"),
             (
                 &role_cert("ops-carol", "sre-incident-response"),
@@ -5018,6 +5056,58 @@ mod tests {
         assert!(!grpc.is_in_maintenance(Some(own)), "the log has not heard");
         LogOps::maintenance(&*log).unwrap().set(now);
         assert!(grpc.is_in_maintenance(Some(own)) && !grpc.is_in_maintenance(None));
+    }
+
+    /// `I-L13`, `I-A7`: what a cluster admin sets is shown with what is set about splits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_merges_by_itself_is_kept_by_the_control_plane() {
+        let there = crate::by_itself::tests::There::new().await;
+        let grpc = StorageAdminGrpc::for_tests()
+            .with_splits_by_itself(there.settings(), there.by.room.clone())
+            .with_audit(Arc::clone(&there.audit) as _);
+        let set = |below_pct, after_hours| {
+            grpc.set_merges_by_itself(Request::new(pb::SetMergesByItselfRequest {
+                below_pct,
+                after_hours,
+            }))
+        };
+        set(Some(9), None).await.unwrap();
+        set(None, Some(48)).await.unwrap();
+        for (below, after) in [(Some(256), None), (None, Some(65_537))] {
+            let refused = set(below, after).await.unwrap_err();
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused}");
+        }
+        let refused = set(Some(51), None).await.unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+        let shown = grpc.get_splits_by_itself(Request::new(pb::GetSplitsByItselfRequest {}));
+        let shown = shown.await.unwrap().into_inner();
+        assert_eq!((shown.merges_below_pct, shown.merges_after_hours), (9, 48));
+        let says = there.records();
+        let first = "SetMergesByItself, below=9";
+        assert_eq!(
+            says[..2],
+            [format!("{first}: requested"), format!("{first}: applied")]
+        );
+        let grpc = grpc.with_production_profile(false);
+        let pair = |lower: &[u8]| pb::room_for_a_shard_request::Pair {
+            lower: lower.to_vec(),
+            upper: vec![2; 16],
+            ..Default::default()
+        };
+        let room = |lower| {
+            grpc.room_for_a_shard(Request::new(pb::RoomForAShardRequest {
+                pairs: vec![pair(lower)],
+                ..Default::default()
+            }))
+        };
+        let refused = room(&[1; 15]).await.unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused}");
+        let says = room(&[1; 16]).await.unwrap().into_inner();
+        let of = pb::room_for_a_shard_response::OfPair {
+            follows: true,
+            is_quiet: false,
+        };
+        assert_eq!(says.pairs, [of]);
     }
 
     #[tokio::test]
@@ -6975,6 +7065,21 @@ mod tests {
                 false,
             ),
             (
+                C::SetMergesByItself {
+                    below_pct: Some(25),
+                    after_hours: None,
+                },
+                false,
+            ),
+            (
+                C::KeepShards {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    namespace: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(2)),
+                    below_pct: Some(0),
+                },
+                false,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -7023,7 +7128,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 37, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 39, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -7073,6 +7178,8 @@ mod tests {
             "SetSplitsByItself",
             "CloseMerged",
             "SetMaintenance",
+            "SetMergesByItself",
+            "KeepShards",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);
@@ -7489,9 +7596,10 @@ mod tests {
     /// `ForcedRemovalHolds` (35); I-T2 the internal `QuotaCounts` (38); I-L6 the
     /// internal `HasShard` and `RoomForAShard`, and `GetSplitsByItself` and
     /// `SetSplitsByItself` (42); ADR-034 §2b the internal `LetsGoOf` (43); I-O6
-    /// `GetMaintenanceMode` and the internal `MarksMaintenance` (45).
+    /// `GetMaintenanceMode` and the internal `MarksMaintenance` (45); I-L13
+    /// `SetMergesByItself` (46).
     #[test]
-    fn proto_declares_exactly_45_rpcs() {
+    fn proto_declares_exactly_46_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7505,8 +7613,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 45,
-            "storage_admin.proto must declare exactly 45 RPCs; found {rpc_count}",
+            rpc_count, 46,
+            "storage_admin.proto must declare exactly 46 RPCs; found {rpc_count}",
         );
     }
 

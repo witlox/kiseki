@@ -349,6 +349,25 @@ pub(crate) fn describe(
             ];
             (AuditEventType::PolicyChange, Some(*tenant), text)
         }
+        ControlAuditAction::KeepShards {
+            tenant,
+            namespace,
+            below_pct,
+        } => {
+            let below = below_pct.map_or_else(
+                || audit_text!["as the cluster"],
+                |pct| audit_text!["below ", u64::from(pct), " per cent"],
+            );
+            let text = audit_text![
+                "KeepShards of namespace ",
+                namespace,
+                ", ",
+                below,
+                ": ",
+                outcome
+            ];
+            (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
         ControlAuditAction::ChangeQuota {
             whose,
             before,
@@ -1218,6 +1237,28 @@ mod tests {
                 Some(t),
                 "SetLongestReadPin of namespace \
                  00000000-0000-0000-0000-000000000008, the default: applied",
+            ),
+            (
+                ControlAuditAction::KeepShards {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    below_pct: Some(7),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "KeepShards of namespace \
+                 00000000-0000-0000-0000-000000000008, below 7 per cent: applied",
+            ),
+            (
+                ControlAuditAction::KeepShards {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    below_pct: None,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "KeepShards of namespace \
+                 00000000-0000-0000-0000-000000000008, as the cluster: applied",
             ),
             (
                 ControlAuditAction::ChangeQuota {

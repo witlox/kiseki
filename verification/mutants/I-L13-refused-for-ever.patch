@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/quiet.rs
++++ b/crates/kiseki-server/src/by_itself/quiet.rs
+@@ -185,7 +185,7 @@
+             quiet: now.duration_since(since.at),
+             is_refused: since
+                 .refused
+-                .is_some_and(|at| now.duration_since(at) < self.behind),
++                .is_some(),
+             last: since.asked.map(|(_, why)| why),
+         });
+         due.collect()

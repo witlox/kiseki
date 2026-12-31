@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -182,7 +182,7 @@
+             if shut
+                 || records.len() < 2
+                 || below_pct == 0
+-                || namespace == NamespaceId::AUDIT_SEGMENTS
++                
+                 || self.room.quiet().was_split(namespace, self.rest(map), now)
+             {
+                 continue;

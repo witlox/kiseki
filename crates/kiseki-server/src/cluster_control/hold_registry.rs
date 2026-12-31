@@ -321,6 +321,8 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "SetQuota"
                     | "SetSplitsByItself"
                     | "SetMaintenance"
+                    | "SetMergesByItself"
+                    | "KeepShards"
                     | "SetAdvisoryPolicy"
                     | "RecordKeyCount"
             ) =>

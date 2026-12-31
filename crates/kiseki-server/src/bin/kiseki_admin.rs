@@ -1011,7 +1011,8 @@ enum Command {
         step: compression::Step,
         control: ServerTarget,
     },
-    /// `shards by-itself|limits …`: whether shards are split by themselves (`I-L6`).
+    /// `shards by-itself|limits|merges|keep …`: whether shards are split and merged by themselves
+    /// (`I-L6`, `I-L13`).
     ShardsByItself {
         step: shards::Step,
         control: ServerTarget,
@@ -1213,9 +1214,12 @@ fn print_usage() {
          \x20 read-pins show <bucket>       How long a read pin of the bucket may last\n\
          \x20 read-pins longest <bucket> <seconds>|none|default   Set it, at most 300\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
-         \x20 shards by-itself show|on|off  Whether large and busy shards are split by themselves\n\
+         \x20 shards by-itself show|on|off  Whether shards are split and merged by themselves\n\
          \x20 shards limits [objects=N] [bytes=<size>] [writes=<size>] [floor-from=N]\n\
-         \x20     From when on, as a cluster admin; with --control, … as for access-key\n\
+         \x20 shards merges [below=PCT] [after=HOURS]   When two quiet neighbours are merged; below=0: never\n\
+         \x20     as a cluster admin\n\
+         \x20 shards keep <bucket> show|on|PCT|off      Which of your bucket's shards are not merged\n\
+         \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 compression show|on|off      Whether what your tenant writes is compressed\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 quota show [<bucket>]       How much your tenant may store, and stores\n\

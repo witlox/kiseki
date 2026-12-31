@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -140,7 +140,7 @@
+ 
+     /// How long a namespace is left alone after a split.
+     pub(super) fn rest(&self, map: &Topology) -> Duration {
+-        (self.after(map) * TIMES).max(AT_LEAST / self.pace.faster.max(1))
++        (self.after(map) * TIMES).max(HOUR / self.pace.faster.max(1))
+     }
+ 
+     /// What breaks the time of a pair: it would be over before the next look at all pairs.

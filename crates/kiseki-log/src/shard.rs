@@ -237,6 +237,8 @@ pub struct TakenIn {
     /// milliseconds since 1970, or 0 before it says any. A replica that catches up goes
     /// through it faster than the clock does. It stands still while nobody writes.
     pub log_ms: u64,
+    /// How many deltas `bytes` is of. Each has one small object at most.
+    pub deltas: u64,
 }
 
 #[cfg(test)]

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -383,7 +383,7 @@
+         let most = usize::try_from(large).unwrap_or(usize::MAX);
+         let more = most.saturating_add(1);
+         let of_chunks = self.store.living_chunk_rows(lower, more).await;
+-        (of_chunks.is_none_or(|rows| rows > most)).then_some(Against::TooLarge)
++        (of_chunks.is_none()).then_some(Against::TooLarge)
+     }
+ 
+     /// What the nodes are asked about each pair. `None`: a leader does not say how far it is.

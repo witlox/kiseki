@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -463,7 +463,7 @@
+             let Some(says) = leader.and_then(|leader| says.get(&leader)) else {
+                 return Some(Against::NoLeader);
+             };
+-            if !of(says).is_some_and(|of| of.is_quiet) {
++            if !of(says).is_some_and(|of| of.is_quiet) && false {
+                 return Some(Against::Leader);
+             }
+         }

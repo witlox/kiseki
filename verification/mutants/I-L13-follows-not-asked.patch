@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -66,7 +66,7 @@
+ /// `n`, are of an older version, or do not answer.
+ fn disagree(n: usize, says: &BTreeMap<u64, Answer>) -> Vec<u64> {
+     let agrees = |answer: &Answer| match answer {
+-        Answer::Says(says) => says.room && says.pairs.get(n).is_some_and(|of| of.follows),
++        Answer::Says(says) => says.room && says.pairs.get(n).is_some_and(|_| true),
+         Answer::IsOlder | Answer::Silent => false,
+     };
+     let against = says.iter().filter(|(_, answer)| !agrees(answer));

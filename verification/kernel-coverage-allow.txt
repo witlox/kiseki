@@ -16,11 +16,9 @@
 # rules reachable ONLY through a wrapper nothing calls, and rules
 # reachable ONLY from test code.
 #
-# 6 entries.
+# 4 entries.
 
 client_cache_kernel::can_serve_chunk_from_cache
 client_cache_kernel::staging_within_bounds
 native_gateway_kernel::cxi_pre_decode_dos_admitted
 native_gateway_kernel::trusted_compute_config_admissible
-split_merge_kernel::can_merge_adjacent_shards
-split_merge_kernel::combined_under_quarter_ceiling

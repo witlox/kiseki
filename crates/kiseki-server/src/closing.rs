@@ -4,12 +4,13 @@
 //! leads the control plane asks them all, and closes the shard if none does. What each node does
 //! then is the apply hook's.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use kiseki_audit::{audit_text, AuditText};
 use kiseki_common::ids::{NodeId, ShardId};
+use kiseki_common::locks::LockOrDie as _;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_log::counts::ClosedShard;
 use kiseki_log::{LogOps, RaftShardStore};
@@ -23,6 +24,8 @@ use crate::cluster_control::{ControlCommand, ControlResponse, OpenRaftControlSto
 
 /// How often the leader of the control plane asks.
 const EVERY: Duration = Duration::from_secs(60);
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// So long an answer of another node may take.
 const ANSWER_WITHIN: Duration = Duration::from_secs(3);
@@ -137,6 +140,30 @@ pub(crate) struct Closing {
     pub(crate) gauges: Gauges,
     /// By how much it is faster, for the scenarios.
     pub(crate) faster: u32,
+    pub(crate) waits: Waits,
+}
+
+/// Since when a merged shard could not be closed, and when that was said last. It holds back every
+/// merge that would begin by itself.
+#[derive(Default)]
+pub(crate) struct Waits(Mutex<HashMap<ShardId, (Instant, Option<Instant>)>>);
+
+impl Waits {
+    /// Whether to say of `shard` that it is still open: once in `every`, if it has been for as long.
+    fn is_to_tell(&self, shard: ShardId, every: Duration, now: Instant) -> bool {
+        let mut waits = self.0.lock().lock_or_die("closing.waits");
+        let (since, told) = waits.entry(shard).or_insert((now, None));
+        let is_to_tell = now.duration_since(told.unwrap_or(*since)) >= every;
+        if is_to_tell {
+            *told = Some(now);
+        }
+        is_to_tell
+    }
+
+    fn keep(&self, open: impl Fn(&ShardId) -> bool) {
+        let mut waits = self.0.lock().lock_or_die("closing.waits");
+        waits.retain(|shard, _| open(shard));
+    }
 }
 
 impl Closing {
@@ -152,17 +179,26 @@ impl Closing {
     async fn look(&self) {
         if self.registry.leads().await.is_err() {
             self.gauges.waiting.set(0);
+            self.waits.keep(|_| false);
             return;
         }
         let state = self.here.control.state();
         let mut open = 0;
-        for merged in state.merged_shards().await {
+        let all = state.merged_shards().await;
+        self.waits
+            .keep(|shard| all.iter().any(|m| m.record.shard_id == *shard));
+        for merged in all {
             match self.try_to_close(&merged).await {
                 Ok(()) => self.gauges.closed.inc(),
                 Err(why) => {
                     open += 1;
-                    let shard = merged.record.shard_id.0;
-                    tracing::debug!(%shard, why, "a merged shard is not closed yet");
+                    let shard = merged.record.shard_id;
+                    let every = DAY / self.faster.max(1);
+                    if self.waits.is_to_tell(shard, every, Instant::now()) {
+                        tracing::warn!(shard = %shard.0, why, "a shard that was merged long ago is still open, and no merge begins by itself meanwhile");
+                    } else {
+                        tracing::debug!(shard = %shard.0, why, "a merged shard is not closed yet");
+                    }
                 }
             }
         }

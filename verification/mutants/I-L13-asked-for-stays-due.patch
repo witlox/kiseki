@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -572,7 +572,7 @@
+             // It can be given up before the next look, which would not see that there was one. The
+             // pair would then be the first again, each minute.
+             let asked = |shard: ShardId| shard == pair.0 || shard == pair.1;
+-            self.room.quiet().forget(asked);
++            let _ = asked;
+         }
+         held
+     }

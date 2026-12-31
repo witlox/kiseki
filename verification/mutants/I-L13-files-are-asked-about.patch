@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -359,7 +359,7 @@
+     pub(super) async fn held_here(&self, asked: &Asked, map: &Topology) -> Option<Against> {
+         let (lower, upper) = asked.pair;
+         let as_files = self.room.compositions.used_as_files(asked.namespace);
+-        if as_files.unwrap_or(true) {
++        if as_files.is_err() {
+             return Some(Against::Files);
+         }
+         for shard in [lower, upper] {

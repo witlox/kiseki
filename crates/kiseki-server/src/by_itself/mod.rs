@@ -1,4 +1,4 @@
-//! Splits that begin by themselves (`I-L6`, `I-L11`, `I-SF4`; ADR-033 §3b).
+//! Splits that begin by themselves (`I-L6`, `I-L11`, `I-SF4`; ADR-033 §3b), and [`merges`].
 //!
 //! Every node looks at how much the logs take in, and at which splits are made and given up.
 //! The one that leads the control plane decides, once a minute, from its own copies. It then
@@ -6,6 +6,8 @@
 //! that is the split driver's.
 
 mod decide;
+mod merges;
+mod quiet;
 mod rate;
 pub(crate) mod room;
 mod waits;
@@ -20,15 +22,17 @@ use kiseki_control::shard_topology::max_concurrent_splits;
 use kiseki_log::shard::ShardState;
 use kiseki_log::{LogOps, RaftShardStore};
 use kiseki_proto::v1 as pb;
-use prometheus::{IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
+use prometheus::{IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
 
-use crate::cluster_control::by_itself::ByItself;
+use crate::cluster_control::by_itself::{ByItself, Merging};
 use crate::cluster_control::hold_registry::ControlRaftRegistry;
 use crate::cluster_control::state_machine::Topology;
 use crate::cluster_control::{ControlCommand, ControlResponse, OpenRaftControlStore};
 use decide::{Cluster, Found, Held, Of, OfNamespace, Why};
-use rate::Rate;
-use room::{Room, Says};
+use merges::Against;
+use quiet::{Pair, Quiet};
+use rate::{Rate, Takes};
+use room::{AskedPair, OfPair, Room, Says};
 use waits::{Seen, Waits};
 
 /// So long an answer of another node may take.
@@ -51,6 +55,9 @@ pub(crate) struct Pace {
     silent: Duration,
     /// How many splits and merges there may be at a time, by the number of nodes.
     at_once: fn(u32) -> u32,
+    /// The nodes are asked about so many pairs at once. How far a shard has come costs its leader
+    /// a round of its own, and in a cluster with many quiet shards all of them can be held back.
+    pairs: usize,
     /// By how much waits are shorter, and limits smaller, than they are said to be.
     faster: u32,
     smaller: u64,
@@ -68,6 +75,7 @@ impl Pace {
             stuck: minutes(10),
             silent: minutes(60),
             at_once: max_concurrent_splits,
+            pairs: 16,
             faster: 1,
             smaller: 1,
         }
@@ -86,9 +94,16 @@ impl Pace {
             stuck: usual.stuck / faster,
             silent: usual.silent / faster,
             at_once: usual.at_once,
+            pairs: usual.pairs,
             faster,
             smaller,
         }
+    }
+
+    /// What a node remembers of quiet neighbours.
+    pub(crate) fn quiet(&self) -> Arc<std::sync::Mutex<Quiet>> {
+        let hour = Duration::from_secs(3600) / self.faster;
+        Arc::new(std::sync::Mutex::new(Quiet::new(self.decide * 3, hour)))
     }
 
     /// By how much it is faster than the real one.
@@ -120,6 +135,8 @@ pub(crate) struct Gauges {
     begun: IntCounterVec,
     held: IntGaugeVec,
     stuck: IntGauge,
+    merges: IntCounter,
+    not_merged: IntGaugeVec,
 }
 
 impl Gauges {
@@ -144,20 +161,52 @@ impl Gauges {
             "kiseki_shard_splits_stuck",
             "Splits and merges that were reserved long ago and are neither made nor given up.",
         )?;
+        let merges = IntCounter::new(
+            "kiseki_shard_merges_by_itself_total",
+            "Merges that this node has asked for by itself.",
+        )?;
+        let not_merged = IntGaugeVec::new(
+            Opts::new(
+                "kiseki_shards_not_merged",
+                "Pairs of shards that have been quiet for long enough and are not merged, by what is against it (reason = deltas: not quiet only because small objects are kept out of the log). Only the leader of the control plane says it.",
+            ),
+            &["reason"],
+        )?;
+        registry.register(Box::new(merges.clone()))?;
+        registry.register(Box::new(not_merged.clone()))?;
         registry.register(Box::new(begun.clone()))?;
         registry.register(Box::new(held.clone()))?;
         registry.register(Box::new(stuck.clone()))?;
         for why in Why::ALL {
             begun.with_label_values(&[why.as_str()]).inc_by(0);
         }
-        let gauges = Self { begun, held, stuck };
+        let gauges = Self {
+            begun,
+            held,
+            stuck,
+            merges,
+            not_merged,
+        };
         gauges.nothing();
         Ok(gauges)
     }
 
     fn nothing(&self) {
         self.show(&HashMap::new());
+        self.show_pairs(&HashMap::new(), 0);
         self.stuck.set(0);
+    }
+
+    fn show_pairs(&self, held: &HashMap<Pair, Against>, of_deltas: usize) {
+        for reason in Against::ALL {
+            let pairs = match reason {
+                Against::Deltas => of_deltas,
+                _ => held.values().filter(|by| **by == reason).count(),
+            };
+            let pairs = i64::try_from(pairs).unwrap_or(i64::MAX);
+            let gauge = self.not_merged.with_label_values(&[reason.as_str()]);
+            gauge.set(pairs);
+        }
     }
 
     fn show(&self, held: &HashMap<ShardId, (Why, Held)>) {
@@ -195,6 +244,10 @@ struct Memory {
     silent: HashMap<u64, (Instant, Instant)>,
     /// What was said last of each shard that is not split.
     held: HashMap<ShardId, (Why, Held)>,
+    /// When all pairs of neighbours were looked at, and how many of them are not quiet only since
+    /// small objects are kept out of their logs.
+    pairs: Option<Instant>,
+    of_deltas: usize,
 }
 
 impl Memory {
@@ -207,6 +260,8 @@ impl Memory {
             reserved: BTreeMap::new(),
             silent: HashMap::new(),
             held: HashMap::new(),
+            pairs: None,
+            of_deltas: 0,
         }
     }
 }
@@ -220,6 +275,12 @@ impl SplitsByItself {
             tick.tick().await;
             let map = self.control.state().topology().await;
             self.look(&mut memory, &map).await;
+            self.look_for_breaks(&map);
+            let is_due = |at: Instant| at.elapsed() >= self.pace.decide;
+            if memory.pairs.is_none_or(is_due) {
+                memory.pairs = Some(Instant::now());
+                memory.of_deltas = self.look_at_pairs(&memory, &map).await;
+            }
             let leads = self.registry.leads().await.is_ok();
             if self.is_due(&mut memory, leads, Instant::now()) {
                 self.decide(&mut memory, &map).await;
@@ -256,10 +317,10 @@ impl SplitsByItself {
             let Some(taken) = self.store.taken_in(shard).await else {
                 continue;
             };
-            let is_low = self.is_low(shard).await;
+            let sizes = self.takes(shard).await;
             let rate = memory.rates.entry(shard);
-            let rate = rate.or_insert_with(|| Rate::new(now, taken, is_low));
-            rate.look(now, taken, is_low, ceiling, self.pace.window);
+            let rate = rate.or_insert_with(|| Rate::new(now, taken, sizes));
+            rate.look(now, taken, sizes, ceiling, self.pace.window);
         }
         memory.waits.look(seen(map), now);
         let reserved = map.splits.iter().map(|p| p.number);
@@ -274,11 +335,15 @@ impl SplitsByItself {
         }
     }
 
-    /// Whether only the smallest objects go into the shard's log now (`I-SF7`).
-    async fn is_low(&self, shard: ShardId) -> bool {
+    /// Which objects go into the shard's log now (`I-SF1`, `I-SF2`, `I-SF7`).
+    async fn takes(&self, shard: ShardId) -> Takes {
         let says = self.store.inline_now(shard).await;
         let floor = kiseki_log::shard::ShardConfig::default().inline_floor_bytes;
-        says.is_some_and(|says| says.threshold <= floor)
+        match says.map(|says| says.threshold) {
+            Some(threshold) if threshold <= floor => Takes::Least,
+            Some(threshold) if threshold < rate::highest() => Takes::Less,
+            _ => Takes::All,
+        }
     }
 
     async fn decide(&self, memory: &mut Memory, map: &Topology) {
@@ -331,6 +396,9 @@ impl SplitsByItself {
         }
         self.gauges.show(&held);
         memory.held = held;
+        if tried.is_empty() {
+            self.merge(memory).await;
+        }
     }
 
     fn is_stuck(&self, since: &Instant) -> bool {
@@ -430,7 +498,7 @@ impl SplitsByItself {
                 of_tenant: shards.of_tenant.get(tenant).copied().unwrap_or(0),
             };
             for record in records {
-                of.shards.push(self.of(record, memory, &shards.busy).await);
+                of.shards.push(self.of(record, memory, &shards).await);
             }
             let found = decide::find(&of, &cluster);
             all.extend(found.into_iter().map(|found| (namespace, found)));
@@ -443,7 +511,7 @@ impl SplitsByItself {
         &self,
         record: &crate::cluster_control::state_machine::ShardSnapshot,
         memory: &Memory,
-        busy: &HashSet<ShardId>,
+        shards: &Shards,
     ) -> Of {
         let shard = record.shard_id;
         let state = LogOps::shard_health(&*self.store, shard).await;
@@ -455,7 +523,8 @@ impl SplitsByItself {
             shard,
             keys: decide::keys(&record.range_start, &record.range_end),
             writes: rate.and_then(|rate| rate.per_second(self.pace.window)),
-            is_busy: busy.contains(&shard) || takes_counts,
+            is_busy: shards.busy.contains(&shard) || takes_counts,
+            is_split: shards.split.contains(&shard),
             in_maintenance: self.store.maintenance().now().has(shard)
                 || state.is_ok_and(|info| info.state == ShardState::Maintenance),
             waits: memory.waits.waits(shard, Instant::now()),
@@ -495,12 +564,12 @@ impl SplitsByItself {
         let others = others.filter(|n| !map.evicted.contains(&NodeId(*n)));
         let of = &namespaces;
         let asked = others.map(|node| async move {
-            let answer = tokio::time::timeout(ANSWER_WITHIN, self.ask_one(node, of));
+            let answer = tokio::time::timeout(ANSWER_WITHIN, self.ask_one(node, of, &[]));
             (node, answer.await.unwrap_or(Answer::Silent))
         });
         let mut says: BTreeMap<u64, Answer> =
             futures::future::join_all(asked).await.into_iter().collect();
-        let here = tokio::time::timeout(ANSWER_WITHIN, self.room.says(namespaces.clone()));
+        let here = tokio::time::timeout(ANSWER_WITHIN, self.room.says(namespaces.clone(), vec![]));
         let here = here.await.map_or(Answer::Silent, Answer::Says);
         says.insert(self.node_id, here);
         let now = Instant::now();
@@ -521,9 +590,10 @@ impl SplitsByItself {
         says
     }
 
-    async fn ask_one(&self, node: u64, namespaces: &[NamespaceId]) -> Answer {
+    async fn ask_one(&self, node: u64, namespaces: &[NamespaceId], pairs: &[AskedPair]) -> Answer {
         let ask = pb::RoomForAShardRequest {
             namespace_ids: namespaces.iter().map(|n| n.0.as_bytes().to_vec()).collect(),
+            pairs: pairs.iter().map(|pair| pair.to_proto()).collect(),
         };
         let answer = match self.registry.connect(node).await {
             Ok(mut there) => there.room_for_a_shard(ask).await,
@@ -538,6 +608,7 @@ impl SplitsByItself {
                     Ok(as_files) => Answer::Says(Says {
                         room: says.room,
                         as_files,
+                        pairs: says.pairs.into_iter().map(OfPair::from_proto).collect(),
                     }),
                     Err(_) => Answer::Silent,
                 }
@@ -715,6 +786,8 @@ struct Shards {
     of_tenant: HashMap<kiseki_common::ids::OrgId, usize>,
     /// Those of a split or merge that is reserved.
     busy: HashSet<ShardId>,
+    /// Those of a split.
+    split: HashSet<ShardId>,
 }
 
 impl Shards {
@@ -733,9 +806,9 @@ impl Shards {
                 of_none += 1;
             }
         }
-        let busy = map.splits.iter().map(|p| p.source);
-        let busy = busy.chain(map.merges.iter().flat_map(|p| [p.lower, p.upper]));
-        let busy = busy.collect();
+        let split: HashSet<ShardId> = map.splits.iter().map(|p| p.source).collect();
+        let merged = map.merges.iter().flat_map(|p| [p.lower, p.upper]);
+        let busy = split.iter().copied().chain(merged).collect();
         let counted = of_tenant
             .values()
             .map(|shards| *shards.min(&decide::OF_TENANT));
@@ -743,6 +816,7 @@ impl Shards {
             all: of_none + counted.sum::<usize>(),
             of_tenant,
             busy,
+            split,
         }
     }
 }
@@ -763,11 +837,12 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    pub(crate) async fn get(&self) -> Result<ByItself, tonic::Status> {
+    pub(crate) async fn get(&self) -> Result<(ByItself, Merging), tonic::Status> {
         let within = crate::cluster_control::current::CATCH_UP_WAIT;
         let caught_up = self.control.catch_up(within).await;
         caught_up.map_err(|e| tonic::Status::unavailable(e.to_string()))?;
-        Ok(self.control.state().topology().await.by_itself)
+        let set = self.control.state().topology().await;
+        Ok((set.by_itself, set.merging))
     }
 
     pub(crate) async fn set(
@@ -777,7 +852,21 @@ impl Settings {
         let cmd = ControlCommand::SetSplitsByItself { change };
         self.registry.at_leader("SetSplitsByItself", cmd).await
     }
+
+    pub(crate) async fn set_merging(
+        &self,
+        below_pct: Option<u8>,
+        after_hours: Option<u16>,
+    ) -> Result<(), tonic::Status> {
+        let cmd = ControlCommand::SetMergesByItself {
+            below_pct,
+            after_hours,
+        };
+        self.registry.at_leader("SetMergesByItself", cmd).await
+    }
 }
 
 #[cfg(test)]
-mod tests;
+mod merges_tests;
+#[cfg(test)]
+pub(crate) mod tests;

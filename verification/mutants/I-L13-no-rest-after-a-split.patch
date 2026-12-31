@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/quiet.rs
++++ b/crates/kiseki-server/src/by_itself/quiet.rs
+@@ -125,7 +125,7 @@
+         for (namespace, shard, of_split) in shards {
+             there.insert(shard);
+             let is_new = self.known.as_ref().is_some_and(|k| !k.contains(&shard));
+-            if of_split && is_new {
++            if of_split && is_new && false {
+                 self.split.insert(namespace, now);
+             }
+         }

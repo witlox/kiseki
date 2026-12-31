@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -339,7 +339,7 @@
+ 
+     /// What holds every pair back.
+     pub(super) async fn what_stops_all(&self, map: &Topology) -> Option<Against> {
+-        if !map.splits.is_empty() || !map.merges.is_empty() {
++        if !map.merges.is_empty() && false {
+             return Some(Against::Another);
+         }
+         if !map.merged_in.is_empty() {

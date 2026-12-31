@@ -1,4 +1,5 @@
 //! I-L6, I-L11, I-SF4, ADR-033 §3b: real servers split shards that nobody asked to be split.
+//! I-L13, ADR-034 §4a: and merge them.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -228,14 +229,19 @@ async fn given_buckets(w: &mut KisekiWorld) {
     for objects in [MANY, CEILING - 1, MANY] {
         bucket(w, objects).await;
     }
+    let last = w.by_itself.buckets[2].0.clone();
+    directory(w, &last).await;
+}
+
+/// Makes a directory in `bucket`, as a mount does.
+async fn directory(w: &KisekiWorld, bucket: &str) {
     let tenant = OrgId(w.by_itself.tenant);
-    let (last, _) = &w.by_itself.buckets[2];
     let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
     let cert = certs.mint_kiseki_tenant_cert(&tenant.0.to_string());
     let channel = dial_node(cluster(w), 2, &cert.cert_pem, &cert.key_pem).await;
     let ask = np::MkdirRequest {
         control: Some(ctrl(tenant, None, "")),
-        namespace_id: Some(ns_id(NamespaceId(id_of(last)))),
+        namespace_id: Some(ns_id(NamespaceId(id_of(bucket)))),
         parent: Some(np::Node {
             kind: np::NodeKind::Root.into(),
             id: vec![],
@@ -280,15 +286,23 @@ async fn then_two(w: &mut KisekiWorld) {
 
 #[then("a metric tells of the bucket with the directory")]
 async fn then_metric(w: &mut KisekiWorld) {
-    let mut told = 0;
+    let told = sum_of(w, r#"kiseki_shards_not_split{reason="file_system"}"#).await;
+    assert_eq!(told, 1, "one node leads the control plane");
+}
+
+/// What all nodes together say of a metric.
+async fn sum_of(w: &KisekiWorld, metric: &str) -> u64 {
+    let mut sum = 0;
     for node in NODES {
         let node = cluster(w).node(node);
         let said = node.http.get(node.admin_url("metrics")).send().await;
         let said = said.expect("an answer").text().await.expect("text");
-        let line = r#"kiseki_shards_not_split{reason="file_system"} 1"#;
-        told += said.lines().filter(|l| *l == line).count();
+        let values = said.lines().filter_map(|l| l.strip_prefix(metric));
+        sum += values
+            .map(|v| v.trim().parse::<u64>().expect("a number"))
+            .sum::<u64>();
     }
-    assert_eq!(told, 1, "one node leads the control plane");
+    sum
 }
 
 #[then("every object is read from every node")]
@@ -301,22 +315,24 @@ async fn then_read(w: &mut KisekiWorld) {
 )]
 async fn then_audited(w: &mut KisekiWorld, why: String) {
     let requested = format!(": requested by the cluster itself, because of its {why}");
+    all_are_made(w, "split of shard", &requested, 1).await;
+}
+
+/// Waits until the audit log has at least so many requests that end like that, and that each was
+/// carried out. "split of shard X into Y", and what of it.
+async fn all_are_made(w: &KisekiWorld, kind: &str, requested: &str, at_least: usize) {
     let deadline = Instant::now() + PATIENCE;
     loop {
         let mut said = BTreeSet::new();
         for node in cluster(w).running_nodes() {
             let events = audit_events_on_node(node).await;
             let text = events.iter().filter_map(|e| e["description"].as_str());
-            said.extend(
-                text.filter(|t| t.contains("split of shard"))
-                    .map(str::to_owned),
-            );
+            said.extend(text.filter(|t| t.contains(kind)).map(str::to_owned));
         }
-        // "split of shard X into Y", and what of it.
-        let splits = said.iter().filter_map(|t| t.strip_suffix(&requested));
-        let splits: Vec<&str> = splits.collect();
-        let is_made = |split: &&str| said.contains(&format!("{split}: made"));
-        if !splits.is_empty() && splits.iter().all(is_made) {
+        let asked = said.iter().filter_map(|t| t.strip_suffix(requested));
+        let asked: Vec<&str> = asked.collect();
+        let is_made = |asked: &&str| said.contains(&format!("{asked}: made"));
+        if asked.len() >= at_least && asked.iter().all(is_made) {
             return;
         }
         assert!(Instant::now() < deadline, "{said:#?}");
@@ -382,6 +398,73 @@ async fn then_waits(w: &mut KisekiWorld) {
     let waited = second - first;
     // The split itself takes a moment, and the node looks a few times a second.
     assert!(waited > FIRST_WAIT - Duration::from_secs(4), "{waited:?}");
+}
+
+/// More than three nodes need, by four.
+const PLENTY: u32 = 9;
+
+#[given("three buckets with 9 shards and few objects, of which the tenant's admin keeps the shards of the second, and the third has a directory")]
+async fn given_plenty(w: &mut KisekiWorld) {
+    limits(w, &[]);
+    for _ in 0..3 {
+        bucket_in(w, PLENTY, 9).await;
+    }
+    let [_, kept, files] = [0, 1, 2].map(|n| w.by_itself.buckets[n].0.clone());
+    directory(w, &files).await;
+    let tenant = w.by_itself.tenant.to_string();
+    admin(w, &tenant, 0, &["shards", "keep", &kept, "on"]).expect("shards keep on");
+    let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
+    let ops = certs.mint_admin_cert("ops-splits");
+    let refused = admin_with(w, &ops, 0, &["shards", "keep", &kept, "off"]);
+    refused.expect_err("only the tenant's admin says so");
+}
+
+#[then("no shard of them is merged, as a day is not over")]
+async fn then_none_merged(w: &mut KisekiWorld) {
+    for (bucket, _) in &w.by_itself.buckets {
+        keeps_shards(w, bucket, PLENTY as usize, Duration::from_secs(1)).await;
+    }
+}
+
+#[when("the cluster admin sets that an hour is enough")]
+async fn when_an_hour(w: &mut KisekiWorld) {
+    ops(w, &["merges", "after=1"]).expect("shards merges");
+    let shown = ops(w, &["by-itself", "show"]).expect("shards by-itself show");
+    let of = |what: &str| shown[what].as_u64();
+    let now = (of("merges_below_pct"), of("merges_after_hours"));
+    assert_eq!(now, (Some(25), Some(1)));
+}
+
+#[then("the first bucket keeps the five shards that three nodes need, and the others have nine")]
+async fn then_five_are_left(w: &mut KisekiWorld) {
+    let [first, kept, files] = [0, 1, 2].map(|n| w.by_itself.buckets[n].0.clone());
+    has_shards(w, &first, 5).await;
+    keeps_shards(w, &first, 5, Duration::from_secs(15)).await;
+    for bucket in [kept, files] {
+        keeps_shards(w, &bucket, PLENTY as usize, Duration::from_secs(1)).await;
+    }
+}
+
+#[then("no merged shard is left open, and a metric tells of the bucket with the directory")]
+async fn then_closed(w: &mut KisekiWorld) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let open = sum_of(w, "kiseki_merged_shards_open").await;
+        let files = sum_of(w, r#"kiseki_shards_not_merged{reason="file_system"}"#).await;
+        // All pairs of nine shards.
+        if (open, files) == (0, 8) {
+            return;
+        }
+        let late = Instant::now() > deadline;
+        assert!(!late, "{open} are open, {files} pairs are held back");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[then("the audit log has the request of each merge and its outcome")]
+async fn then_merges_on_record(w: &mut KisekiWorld) {
+    let requested = ": requested by the cluster itself, because both are quiet";
+    all_are_made(w, "merge of shard", requested, 4).await;
 }
 
 #[given("a bucket with 7 shards and objects in each of them")]

@@ -432,6 +432,8 @@ pub struct ShardSmInner {
     pub(crate) inline_bytes: std::sync::atomic::AtomicU64,
     /// See [`crate::shard::TakenIn::bytes`]. Local, not replicated.
     taken_in: u64,
+    /// See [`crate::shard::TakenIn::deltas`]. Local, not replicated.
+    deltas_taken_in: u64,
 }
 
 impl Voters {
@@ -623,6 +625,7 @@ impl ShardSmInner {
             counts: Counts::default(),
             inline_bytes: std::sync::atomic::AtomicU64::default(),
             taken_in: 0,
+            deltas_taken_in: 0,
         }
     }
 
@@ -630,6 +633,7 @@ impl ShardSmInner {
         let floor = self.settled.floor();
         crate::shard::TakenIn {
             bytes: self.taken_in,
+            deltas: self.deltas_taken_in,
             log_ms: floor.map_or(0, |floor| floor.0.physical_ms),
         }
     }
@@ -1305,6 +1309,7 @@ impl ShardSmInner {
         self.deltas.push(delta);
         self.last_about.entry(self.tip);
         self.taken_in += self.deltas.last().map_or(0, size_of);
+        self.deltas_taken_in += 1;
         self.tip
     }
 
@@ -3249,6 +3254,11 @@ mod tests {
         let _ = small.apply_command(&write, 1);
         assert_eq!(small.taken_in().bytes, small.byte_size() + 1000);
 
+        let taken = |bytes, log_ms, deltas| crate::shard::TakenIn {
+            bytes,
+            log_ms,
+            deltas,
+        };
         let one = fresh_inner();
         assert_eq!(one.taken_in(), crate::shard::TakenIn::default());
         let mut from = one;
@@ -3256,10 +3266,10 @@ mod tests {
             let _ = from.apply_command(&mk_incorporate(org(1), hlc(ms, 0, 1)), ms);
         }
         let bytes = from.byte_size();
-        assert_eq!(from.taken_in(), crate::shard::TakenIn { bytes, log_ms: 0 });
+        assert_eq!(from.taken_in(), taken(bytes, 0, 6));
         settle(&mut from, hlc(5, 0, 1));
         from.forget_first(3);
-        assert_eq!(from.taken_in(), crate::shard::TakenIn { bytes, log_ms: 5 });
+        assert_eq!(from.taken_in(), taken(bytes, 5, 6));
 
         let mut from = ShardStateMachine::new(Arc::new(parking_lot::Mutex::new(from)));
         let snapshot = from.build_snapshot().await.unwrap();
@@ -3268,13 +3278,7 @@ mod tests {
         let installed = machine.install_snapshot(&snapshot.meta, snapshot.snapshot);
         installed.await.unwrap();
         let there = to.lock().taken_in();
-        assert_eq!(
-            there,
-            crate::shard::TakenIn {
-                bytes: 0,
-                log_ms: 5
-            }
-        );
+        assert_eq!(there, taken(0, 5, 0));
     }
 
     /// A node that is installed from a snapshot decides as the others do.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -377,7 +377,7 @@
+         let counts = self.room.compositions.counts(asked.namespace).ok();
+         let rows = counts.map(|counts| decide::part_of(counts.rows(), keys));
+         let large = LARGE / self.pace.smaller.max(1);
+-        if rows.is_none_or(|rows| rows > large) {
++        if rows.is_none() {
+             return Some(Against::TooLarge);
+         }
+         let most = usize::try_from(large).unwrap_or(usize::MAX);

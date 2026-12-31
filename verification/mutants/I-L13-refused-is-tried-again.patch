@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -284,7 +284,7 @@
+         for asked in &due {
+             let held_here = async { self.held_here(asked, &map).await };
+             let why = match all {
+-                None if asked.is_refused => Some(Against::Refused),
++                None if asked.is_refused && false => Some(Against::Refused),
+                 None if free.len() >= self.pace.pairs => {
+                     held.insert(asked.pair, asked.last.unwrap_or(Against::Turn));
+                     continue;

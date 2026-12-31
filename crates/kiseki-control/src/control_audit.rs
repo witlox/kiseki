@@ -217,6 +217,15 @@ pub enum ControlAuditAction {
         /// In milliseconds. `None`: the default. 0: no pins.
         longest_ms: Option<u64>,
     },
+    /// `KeepShards` (a policy change: which shards of a namespace are not merged; `I-L13`).
+    KeepShards {
+        /// The tenant whose namespace it is.
+        tenant: OrgId,
+        /// The namespace.
+        namespace: kiseki_common::ids::NamespaceId,
+        /// In per cent of each split ceiling. `None`: the default. 0: none are.
+        below_pct: Option<u8>,
+    },
     /// `SetCompression` (a policy change: whether a tenant's data is compressed; `I-K14`).
     ChangeCompression {
         /// The tenant.

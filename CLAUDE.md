@@ -122,12 +122,13 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-**149 of 161** proven functions are in the finished programs (2026-12-31: `nm` on
+**151 of 161** proven functions are in the finished programs (2026-12-31: `nm` on
 debug builds of the server, the keyserver, the admin tools, the client with all its features and the C library,
 where the linker has dropped what no entry point leads to). This is the figure to quote. `verification/linked-kernels.py` counts it (`make linked-kernels`, and CI on every PR) and fails for a function that is in no program and not in `linked-kernels-missing.txt`, which only gets shorter.
 `kernel-coverage.py` counts by names and one step deep, and is too kind:
-it says **155/161** referenced from production (6 orphaned,
-6 allowlisted, 0 wrapper-only, 3 test-only, which would be 152 reached), re-measured 2026-12-31, after
+it says **157/161** referenced from production (4 orphaned,
+4 allowlisted, 0 wrapper-only, 3 test-only, which would be 154 reached), re-measured 2026-12-31, after
+`can_merge_adjacent_shards` and `combined_under_quarter_ceiling` gained their caller `by_itself` in the server (merges that begin by themselves), and before that
 `should_split_3d`, `ratio_floor_satisfied_milli` and `next_placement_backoff_secs` gained their caller `by_itself` in the server (splits that begin by themselves), and before that
 `quota_op_admitted` gained its caller in the gateway, and before that
 `compression_allowed` gained its callers in the server's control plane, and before that

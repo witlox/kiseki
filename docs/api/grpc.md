@@ -96,6 +96,7 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | Federation | `RegisterPeer`, `ListPeers` |
 | Maintenance | `SetMaintenanceMode` |
 | Read pins | `GetLongestReadPin`, `SetLongestReadPin` (for the tenant's admin, see [`kiseki-admin read-pins`](cli.md#read-pins)) |
+| Kept shards | `GetKeptShards`, `KeepShards` (for the tenant's admin, see [`kiseki-admin shards keep`](cli.md#shards--forwarding)) |
 | Compression | `GetCompression`, `SetCompression` (for the tenant's admin, see [`kiseki-admin compression`](cli.md#compression)) |
 | Advisory service | `GetAdvisoryPolicy`, `SetAdvisoryState`, `SetAdvisoryLimits`, `SetAdvisoryBounds` (for the tenant's admin, and with `cluster` for a cluster admin, see [`kiseki-admin advisory`](cli.md#advisory)) |
 | S3 access keys | `CreateAccessKey`, `ListAccessKeys`, `RevokeAccessKey` |
@@ -227,7 +228,8 @@ A hint is counted and answered. No storage decision uses one yet.
 | `ListShards` / `GetShard` | Unary | Query shard state (members, leader, last_applied) |
 | `SplitShard` | Unary | Shard split per ADR-033 |
 | `MergeShards` | Unary | Merges two adjacent shards, named in either order (ADR-034 §2a). The upper one takes the keys of both and is the answer; the lower one stays listed with an empty range. Refused if it would leave fewer than 1.5 shards per node (I-L11), or without a control plane |
-| `GetSplitsByItself` / `SetSplitsByItself` | Unary | Whether shards are split by themselves, and from when on (ADR-033 §3b). Only a cluster admin sets it |
+| `GetSplitsByItself` / `SetSplitsByItself` | Unary | Whether shards are split and merged by themselves, and from when on they are split (ADR-033 §3b). Only a cluster admin sets it |
+| `SetMergesByItself` | Unary | When two shards are merged by themselves (ADR-034 §4a). `GetSplitsByItself` shows it |
 | `SetShardMaintenance` | Unary | One shard takes no new writes until it is turned off (I-O6; ADR-025). For the leader of the control plane; `ControlService.SetMaintenanceMode` is for the whole cluster |
 | `GetMaintenanceMode` | Unary | What is in maintenance, and what each node says of it. Any node answers |
 | `GetTuningParams` / `SetTuningParams` | Unary | Cluster-wide tuning (8 parameters; persisted to fjall when KISEKI_DATA_DIR is set) |

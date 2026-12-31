@@ -83,6 +83,11 @@ service ControlService {
   rpc GetCompression(GetCompressionRequest) returns (GetCompressionResponse);
   rpc SetCompression(SetCompressionRequest) returns (SetCompressionResponse);
 
+  // Which shards of a namespace are not merged by themselves (I-L13, ADR-034 §4a), for the
+  // tenant's admin alone, as above.
+  rpc GetKeptShards(GetKeptShardsRequest) returns (GetKeptShardsResponse);
+  rpc KeepShards(KeepShardsRequest) returns (KeepShardsResponse);
+
   // Whether the advisory service is on, and how much a tenant may ask of it (ADR-021 §14). For a
   // tenant's admin about its tenant, and with `cluster` for a cluster admin about the cluster.
   rpc GetAdvisoryPolicy(GetAdvisoryPolicyRequest) returns (GetAdvisoryPolicyResponse);
@@ -558,6 +563,24 @@ message SetLongestReadPinRequest {
 }
 
 message SetLongestReadPinResponse {}
+
+message GetKeptShardsRequest {
+  NamespaceId namespace_id = 1;
+}
+
+message GetKeptShardsResponse {
+  // Two shards are merged only if both together are below so many per cent of each split ceiling.
+  // 0: never. Absent: what the cluster has set counts alone; it counts too if it is lower.
+  optional uint32 below_pct = 1;
+}
+
+message KeepShardsRequest {
+  NamespaceId namespace_id = 1;
+  // As above.
+  optional uint32 below_pct = 2;
+}
+
+message KeepShardsResponse {}
 
 message GetCompressionRequest {}
 

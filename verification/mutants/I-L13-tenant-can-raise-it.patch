@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/by_itself.rs
++++ b/crates/kiseki-server/src/cluster_control/by_itself.rs
+@@ -179,7 +179,7 @@
+     /// merges than the cluster makes.
+     pub(crate) fn below_pct_in(&self, namespace: NamespaceId) -> u8 {
+         let kept = self.kept(namespace).unwrap_or(u8::MAX);
+-        self.below_pct().min(kept)
++        if kept == u8::MAX { self.below_pct() } else { kept }
+     }
+ 
+     /// Both or, with an error, nothing. `None` stays.

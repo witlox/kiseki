@@ -3183,6 +3183,7 @@ pub async fn run_main(
             vec![dir.clone(), boot_paths.intent_store_base(dir)]
         }),
         soft_pct: cfg.meta_soft_limit_pct,
+        quiet: crate::by_itself::Pace::from_env().quiet(),
     };
 
     let splits_by_itself = metrics.splits_by_itself.clone();
@@ -3938,6 +3939,7 @@ pub async fn run_main(
                     audit: Arc::clone(&audit_for_ui),
                     node_id: cfg.node_id,
                     gauges: closing_gauges.clone(),
+                    waits: crate::closing::Waits::default(),
                     faster: crate::by_itself::Pace::from_env().faster(),
                 };
                 tokio::spawn(closing.run());
@@ -4376,6 +4378,11 @@ pub async fn run_main(
             store: Arc::clone(store),
         };
         control_grpc = control_grpc.with_pin_limits(Arc::new(pins));
+        let kept = crate::cluster_control::by_itself::KeptAdmin {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+        };
+        control_grpc = control_grpc.with_kept_shards(Arc::new(kept));
         let compression = crate::cluster_control::compression::CompressionAdmin {
             registry: Arc::clone(registry),
             store: Arc::clone(store),

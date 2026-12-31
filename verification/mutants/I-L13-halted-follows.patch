@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/room.rs
++++ b/crates/kiseki-server/src/by_itself/room.rs
+@@ -141,7 +141,7 @@
+         let is_there = |shard, upto: SequenceNumber| {
+             self.compositions.with_storage_locked(|rows| {
+                 let applied = rows.last_applied_seq(shard)?;
+-                let goes_on = !rows.halted(shard)? && rows.stuck_state(shard)?.is_none();
++                let goes_on = rows.stuck_state(shard)?.is_none();
+                 Ok::<_, PersistentStoreError>(
+                     goes_on && applied >= upto && applied >= rows.base_from(shard)?,
+                 )

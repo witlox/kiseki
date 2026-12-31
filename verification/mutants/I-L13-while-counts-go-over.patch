@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -349,7 +349,7 @@
+         for record in map.namespaces.iter().flat_map(|(_, _, shards)| shards) {
+             // One that does not say so counts as if it did.
+             let counts = self.store.counts(record.shard_id).await;
+-            if !counts.is_ok_and(|counts| counts.taking().is_none()) {
++            if !counts.is_ok() {
+                 return Some(Against::Another);
+             }
+         }

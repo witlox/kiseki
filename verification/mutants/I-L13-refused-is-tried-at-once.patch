@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -552,7 +552,7 @@
+             }
+             Ok(refused) => {
+                 tracing::warn!(%lower, %upper, ?refused, "two shards are not merged");
+-                self.room.quiet().is_refused(pair, Instant::now());
++                
+                 held = Some(Against::Refused);
+                 Some(": refused by the control plane")
+             }

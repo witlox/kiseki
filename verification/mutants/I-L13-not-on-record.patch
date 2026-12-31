@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -518,7 +518,7 @@
+         let (lower, upper) = asked.pair;
+         let what = audit_text!["merge of shard ", lower, " into ", upper];
+         let asks = ": requested by the cluster itself, because both are quiet";
+-        if let Err(e) = self.record(audit_text![what.clone(), asks]).await {
++        if let (Err(e), false) = (self.record(audit_text![what.clone(), asks]).await, true) {
+             tracing::warn!(lower = %lower.0, error = %e, "two shards are not merged: the audit log does not take the request");
+             return Some(Against::Audit);
+         }

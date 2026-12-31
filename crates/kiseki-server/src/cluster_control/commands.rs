@@ -393,6 +393,22 @@ pub enum ControlCommand {
         /// It is from now on, or not any more.
         on: bool,
     },
+    /// `I-L13`: which shards are merged by themselves (ADR-034 §4a). `None` stays.
+    SetMergesByItself {
+        /// Two that have less than this together, in per cent of each split ceiling. 0: none.
+        below_pct: Option<u8>,
+        /// After so long.
+        after_hours: Option<u16>,
+    },
+    /// `I-L13`: which of them a tenant's admin wants to keep.
+    KeepShards {
+        /// The tenant, whose namespace it must be.
+        tenant_id: OrgId,
+        /// The namespace.
+        namespace: NamespaceId,
+        /// As in `SetMergesByItself`, if it is less. `None`: that alone counts.
+        below_pct: Option<u8>,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -651,6 +667,18 @@ impl std::fmt::Display for ControlCommand {
                 let shard = shard_id.map(|s| s.0);
                 write!(f, "SetMaintenance(shard={shard:?}, on={on})")
             }
+            Self::SetMergesByItself {
+                below_pct,
+                after_hours,
+            } => write!(
+                f,
+                "SetMergesByItself(below={below_pct:?}, after={after_hours:?})"
+            ),
+            Self::KeepShards {
+                namespace,
+                below_pct,
+                ..
+            } => write!(f, "KeepShards(ns={}, below={below_pct:?})", namespace.0),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

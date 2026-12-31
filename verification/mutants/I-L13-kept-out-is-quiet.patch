@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/rate.rs
++++ b/crates/kiseki-server/src/by_itself/rate.rs
+@@ -73,7 +73,7 @@
+         }
+         // An object that is kept out leaves a delta in the log, and each has one at most.
+         let mut at_most = bytes;
+-        if is_below || self.was_below {
++        if false {
+             let deltas = taken.deltas.saturating_sub(before.deltas);
+             at_most = bytes.saturating_add(deltas.saturating_mul(highest()));
+         }

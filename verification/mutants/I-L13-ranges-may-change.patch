@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/quiet.rs
++++ b/crates/kiseki-server/src/by_itself/quiet.rs
+@@ -145,7 +145,7 @@
+         }
+         self.looked = Some(now);
+         self.of
+-            .retain(|pair, since| quiet.get(pair) == Some(&since.ranges));
++            .retain(|pair, since| quiet.contains_key(pair));
+         for (pair, ranges) in quiet {
+             self.of.entry(*pair).or_insert(Since {
+                 ranges: *ranges,

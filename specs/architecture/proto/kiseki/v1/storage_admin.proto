@@ -115,6 +115,8 @@ service StorageAdminService {
   rpc GetSplitsByItself(GetSplitsByItselfRequest) returns (SplitsByItself);
   // Ask the leader of the control plane; another node refuses and names it.
   rpc SetSplitsByItself(SetSplitsByItselfRequest) returns (SetSplitsByItselfResponse);
+  // Which shards are merged by themselves (I-L13; ADR-034 §4a). GetSplitsByItself shows it. As above.
+  rpc SetMergesByItself(SetMergesByItselfRequest) returns (SetMergesByItselfResponse);
   // One shard in maintenance (I-O6; ControlService.SetMaintenanceMode sets the cluster). Ask the
   // leader of the control plane; another node refuses and names it.
   rpc SetShardMaintenance(SetShardMaintenanceRequest) returns (SetShardMaintenanceResponse);
@@ -746,11 +748,32 @@ message HasShardResponse {
 message RoomForAShardRequest {
   // Of 16 bytes each.
   repeated bytes namespace_ids = 1;
+  // Two shards that are to be merged, the lower one first (ADR-034 §4a).
+  message Pair {
+    // 16 bytes.
+    bytes lower = 1;
+    bytes upper = 2;
+    // How far their leaders have come.
+    uint64 lower_upto = 3;
+    uint64 upper_upto = 4;
+    // For how long nothing much must have happened in them.
+    uint64 quiet_ms = 5;
+  }
+  repeated Pair pairs = 2;
 }
 message RoomForAShardResponse {
   bool room = 1;
   // Those that the node knows as file systems.
   repeated bytes used_as_files = 2;
+  message OfPair {
+    // The node has applied all of both logs up to there, and can go on.
+    bool follows = 1;
+    // It has seen both quiet for so long. Only the word of their leaders counts.
+    bool is_quiet = 2;
+  }
+  // One for each pair that was asked about. A node that does not know what a merge writes since
+  // ADR-034 §2b leaves them out.
+  repeated OfPair pairs = 3;
 }
 
 message LetsGoOfRequest {
@@ -775,6 +798,11 @@ message SplitsByItself {
   uint64 writes = 4;
   // So many objects a namespace needs before it is split because of the number of nodes.
   uint64 floor_from = 5;
+  // Two shards that have less than this together, in per cent of each of these limits, are merged;
+  // 0: none are.
+  uint32 merges_below_pct = 6;
+  // After so many hours.
+  uint32 merges_after_hours = 7;
 }
 // What is left out stays.
 message SetSplitsByItselfRequest {
@@ -785,6 +813,13 @@ message SetSplitsByItselfRequest {
   optional uint64 floor_from = 5;
 }
 message SetSplitsByItselfResponse {}
+
+message SetMergesByItselfRequest {
+  // Absent: it stays.
+  optional uint32 below_pct = 1;
+  optional uint32 after_hours = 2;
+}
+message SetMergesByItselfResponse {}
 
 message QuotaCountsRequest {}
 message QuotaCountsResponse {

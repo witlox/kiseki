@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -365,7 +365,7 @@
+         for shard in [lower, upper] {
+             match Self::may(&self.voters(shard), map) {
+                 Ok(_) => {}
+-                Err(Held::Drains) => return Some(Against::Drains),
++                Err(Held::Drains) => {}
+                 Err(_) => return Some(Against::NoLeader),
+             }
+         }

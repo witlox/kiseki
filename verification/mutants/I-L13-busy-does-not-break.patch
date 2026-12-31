@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/merges.rs
++++ b/crates/kiseki-server/src/by_itself/merges.rs
+@@ -150,7 +150,7 @@
+         let shut = self.store.maintenance().refuses_all();
+         let set = self.store.maintenance().now();
+         let busy = Shards::of(map).busy;
+-        let breaks = |shard: ShardId| shut || set.has(shard) || busy.contains(&shard);
++        let breaks = |shard: ShardId| shut || set.has(shard);
+         self.room.quiet().forget(breaks);
+         let shards = map.namespaces.iter().filter_map(|(id, _, shards)| {
+             let id = NamespaceId(uuid::Uuid::parse_str(id).ok()?);

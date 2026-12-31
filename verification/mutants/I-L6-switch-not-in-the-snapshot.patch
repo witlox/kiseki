@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1772,7 +1772,7 @@
-                 .collect(),
-             draining: inner.draining_nodes.iter().copied().collect(),
-             evicted: inner.evicted_nodes.iter().copied().collect(),
--            by_itself: inner.by_itself,
+@@ -475,7 +475,7 @@
+             key_counts: self.key_counts.clone(),
+             compressing: self.compressing.clone(),
+             quotas: self.quotas.clone(),
+-            by_itself: self.by_itself,
 +            by_itself: ByItself::default(),
-         }
-     }
- 
+             closed_shards: self.closed_shards.clone(),
+             maintenance: self.maintenance.clone(),
+             merging: self.merging.clone(),
