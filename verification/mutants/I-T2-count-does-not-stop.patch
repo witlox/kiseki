@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/quota_counts.rs
++++ b/crates/kiseki-server/src/quota_counts.rs
+@@ -190,7 +190,7 @@
+         let counted = tokio::task::spawn_blocking(move || {
+             store.count_anew(&|| {
+                 std::thread::sleep(rests);
+-                !stopped.load(Ordering::Relaxed)
++                !stopped.load(Ordering::Relaxed) || true
+             })
+         });
+         match counted.await {

@@ -17,6 +17,7 @@ use kiseki_control::control_audit::{
     AuditPhase, ControlAuditAction, ControlAuditRecorder, FileRightsChange, ProviderChange,
 };
 use kiseki_control::operation_records::{RecordHolder, RecordsChange};
+use kiseki_control::quotas::{Limits, Whose};
 use kiseki_control::retention::DurableHoldScope;
 
 /// Records control-plane actions in the cluster audit log through its
@@ -347,6 +348,39 @@ pub(crate) fn describe(
                 outcome
             ];
             (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
+        ControlAuditAction::ChangeQuota {
+            whose,
+            before,
+            after,
+        } => {
+            let of = match whose {
+                Whose::Ceiling(_) => audit_text!["the ceiling"],
+                Whose::Tenant(_) => audit_text!["the tenant's own"],
+                Whose::Namespace(_, namespace) => audit_text!["namespace ", namespace],
+            };
+            let limits = |l: &Limits| {
+                audit_text![
+                    l.capacity,
+                    " bytes, ",
+                    l.data_ops,
+                    " data and ",
+                    l.metadata_ops,
+                    " metadata operations a second"
+                ]
+            };
+            let (before, after) = (limits(before), limits(after));
+            let text = audit_text![
+                "SetQuota, ",
+                of,
+                ", from ",
+                before,
+                " to ",
+                after,
+                " (0: no limit): ",
+                outcome
+            ];
+            (AuditEventType::PolicyChange, Some(whose.tenant()), text)
         }
         ControlAuditAction::ChangeCompression { tenant, on } => {
             let what = if *on {
@@ -1184,6 +1218,20 @@ mod tests {
                 Some(t),
                 "SetLongestReadPin of namespace \
                  00000000-0000-0000-0000-000000000008, the default: applied",
+            ),
+            (
+                ControlAuditAction::ChangeQuota {
+                    whose: Whose::Ceiling(t),
+                    before: Limits::default(),
+                    after: Limits {
+                        capacity: 7,
+                        ..Limits::default()
+                    },
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetQuota, the ceiling, from 0 bytes, 0 data and 0 metadata operations a second \
+                 to 7 bytes, 0 data and 0 metadata operations a second (0: no limit): applied",
             ),
             (
                 ControlAuditAction::ChangeCompression {

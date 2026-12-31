@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -2004,7 +2004,6 @@
+             inner.key_counts = snap.key_counts;
+             inner.compressing = snap.compressing;
+             inner.quotas = snap.quotas;
+-            inner.capacity_kept.get_mut().clear();
+             inner.cluster_profile = snap.cluster_profile;
+             if let Some(fence) = self.reclaim_fence.as_ref() {
+                 fence.set_held(inner.retention_holds.len());

@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-control/src/grpc/control_service.rs b/crates/kiseki-control/src/grpc/control_service.rs
---- a/crates/kiseki-control/src/grpc/control_service.rs
-+++ b/crates/kiseki-control/src/grpc/control_service.rs
-@@ -417,7 +417,7 @@
-         request: Request<pb::SetQuotaRequest>,
-     ) -> Result<Response<pb::SetQuotaResponse>, Status> {
-         let _s = kiseki_tracing::span("ControlService.SetQuota");
--        super::authz::require_admin(&request)?;
-+        let _ = &request; // MUTANT: no admin check
-         Err(Status::unimplemented(
-             "SetQuota: quotas are not stored or enforced yet; nothing was changed",
-         ))
+--- a/crates/kiseki-control/src/grpc/quotas.rs
++++ b/crates/kiseki-control/src/grpc/quotas.rs
+@@ -39,7 +39,7 @@
+                  Give it a bucket, and that a capacity",
+             ))
+         }
+-        (CallerRole::ClusterAdmin, Some(Scope::OrgId(of))) => {
++        (_, Some(Scope::OrgId(of))) => {
+             Ok(Whose::Ceiling(OrgId(uuid(&of.value, "org_id")?)))
+         }
+         (CallerRole::ClusterAdmin, None) => Err(Status::invalid_argument("which tenant?")),

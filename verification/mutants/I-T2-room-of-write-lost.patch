@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -6236,7 +6236,7 @@
+            // (B9: dropped "composition created (pre-Raft)" debug.)
+ 
+         // It takes room until it is a row of the store.
+-        self.compositions.keep_room(comp_id, room);
++        drop(room);
+         // Dropped on every way out but an acknowledgement.
+         let held_row = HeldRow {
+             compositions: self.compositions.as_ref(),

@@ -3,12 +3,15 @@
 //! A multipart upload goes through: Started → parts uploaded →
 //! Finalized (visible to readers) or Aborted.
 
+use std::sync::Arc;
+
 use kiseki_common::ids::{ChunkId, CompositionId, ShardId};
 use kiseki_common::rights::Requester;
 use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
 
 use crate::error::CompositionError;
 use crate::rights::RightsNote;
+use crate::room::Room;
 
 /// Multipart upload state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -44,6 +47,8 @@ pub struct MultipartUpload {
     pub sent: Vec<SentCompletion>,
     /// When the client last did something for it.
     pub(crate) used: std::time::Instant,
+    /// The room that its parts have.
+    pub(crate) room: Arc<Room>,
 }
 
 /// A try of a completion: the write that creates `object`.
@@ -86,7 +91,7 @@ impl MultipartUpload {
 
     /// Start a new multipart upload.
     #[must_use]
-    pub fn new(upload_id: String) -> Self {
+    pub fn new(upload_id: String, room: Arc<Room>) -> Self {
         Self {
             upload_id,
             name: None,
@@ -96,6 +101,7 @@ impl MultipartUpload {
             object: None,
             sent: Vec::new(),
             used: std::time::Instant::now(),
+            room,
         }
     }
 
@@ -151,6 +157,7 @@ impl MultipartUpload {
 
     /// The next completion is another write than those before it.
     fn changed(&mut self) {
+        self.room.set(self.total_size());
         self.object = None;
         for sent in &mut self.sent {
             sent.intent = None;

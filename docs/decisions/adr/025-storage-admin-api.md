@@ -535,3 +535,154 @@ retention holds. The control plane does, and the keyserver is not a member of it
   is, which is for the keyserver to judge (ADR-010, amendment of the same day).
 
 The surface is 37 RPCs.
+
+### Amendment (2026-12-30): quotas (I-T2), rev 5 after two design reviews and three of the code
+
+*Architect default, except where another decision is named.* `SetQuota` has been here from the start and nothing enforced one, so
+since 2026-12-21 it is refused. This says what a quota is, who sets it, and where it is asked for. The rule is proven
+(`quota_op_admitted`, `quota_child_within_parent`) and waits for a caller. What ADR-045 §D6 waited for, that a request says whose it
+is, is there since ADR-058 and ADR-059.
+
+**Q1. Two levels of the tenant, and its buckets.**
+
+| | set by | capacity | data operations a second | metadata operations a second |
+|---|---|---|---|---|
+| the ceiling of a tenant | a cluster admin | yes | yes | yes |
+| what a tenant allows itself | the tenant's admin | yes | yes | yes |
+| a bucket or namespace | the tenant's admin | yes | no | no |
+
+- What holds for a tenant is the lower of the first two, for each number by itself. **0 means no limit**, as in ADR-045 §D3, and is
+  what holds before anybody sets one. A field that is left out of `SetQuota` is not changed: the fields of `Quota` become `optional`,
+  which is the same on the wire.
+- A tenant's admin cannot set more than the ceiling, and a bucket not more than what holds for the tenant
+  (`quota_child_within_parent`; "no limit" is the largest number for the parent, and what the child does not set is not compared). A
+  ceiling that is lowered later is not refused for that: the lower one holds. The buckets
+  together may have more than the tenant; then the tenant's limit is what stops them.
+- The cluster's own tenant has no quota, and nothing that a node does for itself is asked for: the segments of the audit log,
+  applying the log, slabs, sealing again, giving an unnamed object its name back.
+- **Workloads.** I-T2 has a quota for each workload. No credential names one (I-Auth3, G53), so there is nothing to count by, and
+  `CreateProject` and `CreateWorkload` go on refusing a quota. A bucket is what a tenant can give a workload of its own, and its
+  capacity can be limited. `theorem-gaps.md` G62.
+- Quotas for each device class (ADR-045 §D6) are not part of this. They bound a pool, not a tenant.
+
+**Q2. Where it is kept.** In the control plane's log, as advisory policies are (ADR-021 §14), one command for each change, which is
+judged when it is applied. Each change is on record before it happens (I-A7), in the tenant's log, with the numbers before and after.
+A node decides by its own copy, however old it is: a quota is no matter of access, and `control-plane.feature` has it so ("Quota
+enforcement during control plane outage"). A copy that was never confirmed since the node started is none: until then what would
+grow is told "again later". A server of one node has no control group, and refuses `SetQuota`.
+
+**Q3. What capacity counts.** The lengths of the tenant's objects and files as their clients see them: one that is stored compressed,
+shared with another by deduplication, inline or in six fragments counts the same (F-3 of the review of ADR-045).
+- *Replaced and deleted ones* do not count from the moment that they are. Bytes that nobody can read any more and that wait to leave the
+  disks (minutes, or a day for parts of an upload that nobody completed) are not bounded by this but by the pools. **Under a
+  retention hold replaced ones do not leave, so they count** as long as a hold covers the namespace; `GetTenantUsage` shows them by
+  themselves. What is *deleted* under a hold has no row, and is not counted, so under a hold a quota does not bound the disks: who
+  deletes before each write gets around it. The reclaim fence counts all holds of the cluster (I-C2b), so while there is any, the bytes
+  of other tenants do not leave either. Those are not counted for them, and only the pools bound them. Nothing makes versions today; where
+  they are kept, each counts.
+- **The sum.** Each node has the rows of all shards today (D28g, stage 1), so each knows it by itself. Stage 2 will have to add up nodes.
+  The composition store keeps two numbers for each namespace, what counts and what was replaced, and changes them in the batch
+  that changes the rows, so a crash cannot part them. Several shards can have rows of one namespace, and each applies its log in a
+  task of its own: reading a number, adding to it and committing the batch is done by one at a time, or two of them would write over each
+  other.
+- *It is counted anew* from the rows, some time after each start and once a day, in one snapshot that has the rows and the numbers. A
+  difference is added to what is stored by then, and logged as an error. The numbers can be below nothing in between, so they have a sign. A
+  store that has no numbers yet is counted when it is opened. The rows are gone through
+  apart from the threads that answer clients, and the node rests between parts. It ends when the server is told to stop.
+- *What waits to be applied* counts by what it adds, from the moment that its write is let in until the store has it, the write is
+  refused, its outcome is not known, or 60 s have passed since it was acknowledged (`HELD_WAIT_MAX`), as such a row may never come. If it
+  comes later, it counts as a row. It can stay up to ten seconds longer, as a node looks for such ones only then.
+- *For a moment a row counts twice*: it is in the store, and its write's room has not been given back yet. An object that is written over
+  counts beside the new one until that is stored. So a request that would be refused, and would not if nothing were waiting to be applied, waits for up to
+  a second in all, and one at a time for each tenant looks every 20 ms whether it has been.
+- *Uploads* count by the parts that are there. The completion takes that over and asks for nothing more. The parts stop counting when
+  the object is in the store, whoever was told what. Other nodes do not see parts, so a
+  node tells them how many bytes it has, with the numbers of Q4; who has not told for 3 s has none. For a second or two another node can count
+  both the object and the parts, so before a node refuses it asks the others anew. An upload that will replace an object needs room for both until it is
+  complete, as nothing says before then what it replaces.
+
+**Where capacity is asked:** by a write before its first byte is stored, by each part of an upload, by an NFS WRITE before the node keeps it in
+memory, and by a change of a file's size that makes it longer (SETATTR, or an OPEN or CREATE with a size). What makes a file shorter or leaves it
+as long is not asked, also above the limit, and so is no delete. Directories,
+links and empty files have no length and are bounded by the third number only.
+- **An object needs room for all of it**, also where it takes the name of an older one: until it is stored both are there, as with an upload in
+  parts. Who is at the limit deletes first. Counting only the difference was built and taken back: somebody can give the older object another name
+  while the write is on its way, and then both stay, as often as one likes. To have the log judge each such write by what it replaces would close that, but a write
+  that the log refuses leaves its references to chunks behind (ADR-040 §D12), so the disks would fill instead.
+- *A file over NFS or a mount* is asked for by what it grows, as each flush names the version that it was made from. If somebody stored another version meanwhile, the flush is made
+  anew from that one, and **is asked again**: that version may be shorter, and somebody else may have the room by now. A COMMIT can then end with `DQUOT`.
+  The buffer keeps for which version its room was asked, so nothing is sent for another one, whatever ended the request in between. A WRITE that
+  was asked for beside such a flush is asked again too. If a request of somebody else has the file stored, the refusal is counted as that one's.
+- *A condition comes first.* A write with `If-None-Match` or `If-Match` whose condition does not hold is told so (412), and not that there is no room.
+- **Where a hold covers the namespace** the old version stays, so what is asked for is the whole new length. For a file over NFS or a mount that is
+  the length of the file, once for each version that is stored: when a WRITE begins a buffer, and again when one begins after a flush.
+- **What was let in stays let in.** What an NFS WRITE was let in with goes over to its flush, which is not asked, also not after the
+  limit was lowered, unless it has to follow another version than the one that the WRITE was let in for. Else a COMMIT could drop what the client was told is taken, and renew the verifier for everybody. The flush goes through
+  the same write as an S3 PUT and says that it was asked for. What a buffer holds is worked out from its length and the stored one, not added
+  up for each WRITE.
+- *A mount* keeps what a program writes on the client until the flush, so that is where it hears of it: `fsync` or `close` ends with
+  `EDQUOT`, and what was not sent is gone, as with any network file system that has quotas. It is told so in the manual.
+- **How far over it can go:** each node counts what it has let in itself at once, and what others have let in once their rows are
+  here, or for parts within a second or two. So the most is what the other nodes let in within that time. A node that is behind lets in more. A limit that cannot be
+  passed would take a round of the log before each write, which ADR-045 §D6 refused.
+- **Before it refuses** a node makes sure that it is not behind: it asks the shards that its own copy of the map names for the tenant, all at once,
+  what they have committed, waits until it has applied that, and looks again. All of that takes a second at most. **A shard that does
+  not answer counts as it is here, and the answer is `QuotaExceeded` all the same**: a client that is told "later" for ever is worse
+  than one that is refused wrongly by as much as this node is behind. The control plane is not asked. There is one such check at a time for a tenant
+  and node, those who come meanwhile get its answer, and the next begins ten seconds after the last at the earliest. Until
+  then the node goes by its own rows, which a delete changes as soon as it is applied here.
+
+**Q4. What the two rates count.** Each request of a client for which I-NG7 has an operation, once, **whether or not it is recorded**:
+reading, writing, sending a part and completing an upload are data operations, all others metadata operations. The length does not
+matter. What nodes do among themselves is not counted, nor is the advisory service, which has limits of its own.
+- **Nobody waits at the server.** Who finds the second used up is told "later" at once. Waiting there would keep the bodies of the requests
+  in memory, up to 64 MiB each, and over NFS a whole connection would wait with it.
+- *Over NFSv4* a COMPOUND is asked for once, at its first operation that counts, and before the quota lets it do anything. Which operations follow is not known
+  there, so it is let in only if **neither** of the two rates is used up. The others of the COMPOUND are let in and
+  counted. Otherwise a change could be made and the client be told to send all of it again.
+- *What is counted over the limit* is taken off the next second, and never more than one second's share. Else a tenant that writes
+  a lot could not delete or look for minutes.
+- **The shares.** It is a rate for the whole cluster, and clients come to any node. Each second a node asks the others how many each tenant
+  with such a limit asked of them in the last one, with those that were refused, also if it was none. Its own share is
+  `limit × (asked here + 1) / (asked of all + number of nodes that told)`. Those add up to the limit wherever the nodes know the same numbers,
+  a tenant that begins on one node has nearly all of it after a second, and what is less than one request is kept for the next.
+- A node that has not told for 3 s is not among them. In a cluster that is cut in two, each half gives the whole limit.
+- The numbers go over an internal RPC, `QuotaCounts` of this service, for which the certificate of a storage node is asked, as for the
+  forwarding of audit events. It is only called while some tenant has a quota.
+
+**Q5. What the client is told.** `QuotaExceeded` of `error-taxonomy.md` for capacity: permanent. A rate that is used up says "again
+later".
+
+| | capacity | rate |
+|---|---|---|
+| S3 | 507, code `QuotaExceeded` | 503, code `SlowDown`, `Retry-After: 1` |
+| native, object verbs | `RESOURCE_EXHAUSTED` | `UNAVAILABLE` |
+| native, POSIX verbs and mounts | `EDQUOT` | an answer of its own; the mount asks again |
+| NFSv3, NFSv4 | `NFS3ERR_DQUOT`, `NFS4ERR_DQUOT` | `NFS3ERR_JUKEBOX`, `NFS4ERR_DELAY` |
+
+- Nothing was done in any of these cases, but for one: an OPEN or CREATE over NFS that makes a file and gives it a size makes the file first. If the size is
+  refused there is an empty file.
+- Who may not write at all is told that, and not that there is no room, and only the first is on record then.
+- **A rate never ends a `write`, `fsync` or `close` of a mount.** A mount gives up after asking for 30 s, and drops what it could not send. The
+  answer "over the rate" does not count into those 30 s: the server is there and says so.
+- **On record.** The specs name a quota among the denials that are recorded (`theorem.md`, `I-A7`). They are counted, as hints are (ADR-021
+  §13): each time that a node writes its records, five times a second or more often, it leaves one for each principal, identity, namespace and operation that was refused,
+  also for reads, with the outcome `over-quota` and the number. After 1024 of them the rest is counted for its tenant without
+  saying who. No count is kept longer than that, so what a crash loses is among what is missing (I-NG7). With a record for each, a client that is held back could push out its tenant's history and take the room of others.
+  For a tenant in backpressure mode each has its own, as all that such a tenant does. G63.
+- *Upgrade:* all nodes **and all mounts** before the first quota. An older node cannot read a segment with that outcome. An older mount takes the
+  answer to a used-up rate for a server that is away: it gives up after 30 s, and what it could not send is lost.
+
+**Q6. Who sees what.** `GetTenantUsage` (C1 above) tells the tenant's admin what holds, who set it, and how much is used, in all and for
+each bucket, the parts of uploads by themselves. A cluster admin sees the ceilings that cluster admins set, and not what a tenant uses or allows itself (I-T4, C1). For the
+room on the disks they have the pools. A cluster admin who lowers a ceiling step by step could find out how much a tenant uses; each step is in the tenant's own audit log.
+- `kiseki-admin quota show|set|clear`. The metrics have no tenant in them: `kiseki_quota_refused_total{what}`.
+
+**What it costs, and what is left open.** Each write of a tenant that has a limit adds up the buckets of that tenant, which is two reads of the store for each, while no
+other write of the same tenant is let in. Other tenants do not wait for that. A tenant with thousands of buckets will notice it; nothing was measured.
+- A WRITE that comes while the file is being flushed can be told that there is no room if the flush takes longer than a second and little is left.
+- A node that goes back to an older version of the server does not keep the sums. After the next upgrade they are wrong until they were counted anew, some minutes after the start.
+- What a row was before is read by the hydrator of its shard, apart from the sums. That no two hydrators ever change the same row at once was not shown. If they
+  do, the daily count finds it, and logs an error.
+
+**Order of building:** capacity with Q1, Q2 and Q6 first, then the rates. Until the second is there, `SetQuota` with a rate is refused.

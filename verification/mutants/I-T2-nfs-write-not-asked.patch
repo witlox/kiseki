@@ -1,0 +1,20 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1169,7 +1169,7 @@
+         };
+         let (who, ns) = (&self.who, self.namespace_id);
+         let room = self.gateway.room_for_file(who, ns, room, stored, len);
+-        room.await.map(|_| ())
++        room.await.map(|_| ()).or(Ok(()))
+     }
+ 
+     /// What a change that is asked for now is asked for, if the file has a buffer of this requester's.
+@@ -1240,7 +1240,7 @@
+         room.grow(len)?;
+         let (who, ns) = (&self.who, self.namespace_id);
+         let quota = self.gateway.room_for_file(who, ns, None, stored, len);
+-        let quota = quota.await.inspect_err(quota_on_record)?;
++        let quota = quota.await.ok().flatten();
+         now.size = edit.keeps(now.size);
+         let data = self.contents(&now).await?;
+         let mut buffer = WriteBuffer::new(self.who.clone(), &now, data, room, edit);

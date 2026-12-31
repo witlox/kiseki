@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1642,6 +1642,9 @@
+                 _ => return Ok(()),
+             }
+         };
++        if let Some(buffer) = self.buffers().get_mut(&file) {
++            buffer.let_in_for = follows;
++        }
+         let asked = self.quota_for(file, |size| size).await;
+         asked.inspect_err(quota_on_record)?;
+         if let Some(buffer) = self.buffers().get_mut(&file) {

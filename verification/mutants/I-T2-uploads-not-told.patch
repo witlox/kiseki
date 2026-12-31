@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/quotas.rs
++++ b/crates/kiseki-server/src/cluster_control/quotas.rs
+@@ -182,7 +182,7 @@
+                 limit: of.limit,
+                 there: counts.there(),
+                 replaced: counts.replaced(),
+-                uploads: uploads.get(&of.namespace).copied().unwrap_or(0),
++                uploads: 0,
+                 held: of.held,
+             })
+         });

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5717,7 +5717,7 @@
+             room.at_least(len);
+             return Ok(room);
+         }
+-        self.have_room(tenant, namespace, &room, 0, len).await?;
++        room.at_least(len);
+         Ok(room)
+     }
+ 

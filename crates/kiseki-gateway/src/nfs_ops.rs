@@ -15,9 +15,11 @@ use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::rights::view::{group, owner, View};
 use kiseki_common::rights::{Requester, Right, Rights, Whose};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
+use kiseki_composition::room::Room as QuotaRoom;
 use kiseki_log::leases::{LeaseId, LeaseProof, TakenBefore};
 
 use crate::error::GatewayError;
+use crate::mem_gateway::quota_on_record;
 use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, NfsWriteResponse};
 use crate::nfs4_acl::{self, Ace};
 use crate::nfs4_server::SessionManager;
@@ -1032,7 +1034,7 @@ impl<G: GatewayOps> NfsContext<G> {
     }
 
     async fn edit_buffered(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
-        if matches!(self.edit_held(file, edit)?, Held::Changed) {
+        if matches!(self.edit_let_in(file, edit).await?, Held::Changed) {
             return Ok(());
         }
         // A flush takes the same lock, so none comes between what is loaded and
@@ -1144,8 +1146,58 @@ impl<G: GatewayOps> NfsContext<G> {
         self.names.lock(&lock_of(file)).await
     }
 
+    /// `I-T2`: have what a file that `needs` that length needs more of the tenant's quota, if it has a buffer of
+    /// this requester's.
+    async fn quota_for(
+        &self,
+        file: CompositionId,
+        needs: impl Fn(u64) -> u64,
+    ) -> Result<(), GatewayError> {
+        let (room, stored, len) = {
+            let buffers = self.buffers();
+            let own = buffers.get(&file).filter(|b| self.is_own(file, b));
+            let Some(buffer) = own else {
+                return Ok(());
+            };
+            // What is under way comes before this.
+            let sent = buffer.sent.as_ref().map(|sent| sent.data.len() as u64);
+            (
+                buffer.quota.clone(),
+                sent.unwrap_or(buffer.stored),
+                needs(buffer.data.len() as u64),
+            )
+        };
+        let (who, ns) = (&self.who, self.namespace_id);
+        let room = self.gateway.room_for_file(who, ns, room, stored, len);
+        room.await.map(|_| ())
+    }
+
+    /// What a change that is asked for now is asked for, if the file has a buffer of this requester's.
+    fn let_in(&self, file: CompositionId) -> LetIn {
+        let buffers = self.buffers();
+        let own = buffers.get(&file).filter(|b| self.is_own(file, b));
+        own.map_or(LetIn::default(), WriteBuffer::let_in)
+    }
+
+    /// [`Self::edit_held`] once the quota lets it.
+    async fn edit_let_in(&self, file: CompositionId, edit: &Edit<'_>) -> Result<Held, Stop> {
+        // While the quota is asked a flush can take the room along and be done with it, or find
+        // that it has to follow another version. Then the answer was about something else.
+        loop {
+            let asked = self.let_in(file);
+            match self.quota_for(file, |size| edit.needs(size)).await {
+                Err(GatewayError::QuotaExceeded) if asked != self.let_in(file) => continue,
+                let_in => let_in.inspect_err(quota_on_record)?,
+            }
+            match self.edit_held(file, edit, &asked)? {
+                Held::Otherwise => {}
+                held => return Ok(held),
+            }
+        }
+    }
+
     /// Change the file's buffer if there is one of this requester's.
-    fn edit_held(&self, file: CompositionId, edit: &Edit<'_>) -> Result<Held, Full> {
+    fn edit_held(&self, file: CompositionId, edit: &Edit<'_>, asked: &LetIn) -> Result<Held, Full> {
         let mut buffers = self.buffers();
         let Some(buffer) = buffers.get_mut(&file) else {
             return Ok(Held::Nothing);
@@ -1153,6 +1205,9 @@ impl<G: GatewayOps> NfsContext<G> {
         if buffer.handed_over || !self.is_own(file, buffer) {
             buffer.handed_over = true;
             return Ok(Held::OfOthers);
+        }
+        if buffer.let_in() != *asked {
+            return Ok(Held::Otherwise);
         }
         // With the groups that it was judged by just now.
         buffer.by = self.who.clone();
@@ -1165,9 +1220,9 @@ impl<G: GatewayOps> NfsContext<G> {
     /// caller that has locked the file. It does not wait for room: the file may
     /// have to be stored for that.
     async fn edit_locked(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
-        match self.edit_held(file, edit)? {
+        match self.edit_let_in(file, edit).await? {
             Held::Changed => return Ok(()),
-            Held::Nothing => {}
+            Held::Nothing | Held::Otherwise => {}
             Held::OfOthers => {
                 // Nobody adds to it now, so this stores all of it, or drops it. The
                 // other one may be gone, and somebody may have stored the file since.
@@ -1181,10 +1236,15 @@ impl<G: GatewayOps> NfsContext<G> {
         self.changed_meanwhile(file, false)?;
         let mut room = self.memory.room(self.tenant_id, file);
         let mut now = self.now(file).await?;
-        room.grow(edit.needs(now.size))?;
+        let (stored, len) = (now.size, edit.needs(now.size));
+        room.grow(len)?;
+        let (who, ns) = (&self.who, self.namespace_id);
+        let quota = self.gateway.room_for_file(who, ns, None, stored, len);
+        let quota = quota.await.inspect_err(quota_on_record)?;
         now.size = edit.keeps(now.size);
         let data = self.contents(&now).await?;
         let mut buffer = WriteBuffer::new(self.who.clone(), &now, data, room, edit);
+        (buffer.stored, buffer.quota) = (stored, quota);
         buffer.under = self.proof_of(file);
         self.buffers().insert(file, buffer);
         Ok(())
@@ -1428,7 +1488,11 @@ impl<G: GatewayOps> NfsContext<G> {
         let mut last = None;
         let mut refused = 0;
         let began = std::time::Instant::now();
-        while let Some((sent, again)) = self.to_send(file, edit.as_ref()) {
+        loop {
+            self.ask_anew(file).await?;
+            let Some((sent, again)) = self.to_send(file, edit.as_ref()) else {
+                break;
+            };
             match self.send(file, &sent, again).await {
                 Ok(stored) => {
                     if let Some(late) = &sent.edit {
@@ -1477,7 +1541,8 @@ impl<G: GatewayOps> NfsContext<G> {
             if let Some(buffer) = buffers.get_mut(&file).filter(|b| b.writes > sent.writes) {
                 // Written while the file was stored, so not in it.
                 buffer.sent = None;
-                buffer.from = sent.id;
+                (buffer.from, buffer.let_in_for) = (sent.id, sent.id);
+                buffer.stored = sent.data.len() as u64;
                 if buffer.asked <= sent.writes {
                     buffer.asked = 0;
                 }
@@ -1496,21 +1561,31 @@ impl<G: GatewayOps> NfsContext<G> {
     /// is there to be changed.
     async fn only(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), GatewayError> {
         let mut now = self.now_in_room(file, |size| edit.needs(size)).await?;
+        let stored = now.size;
         now.size = edit.keeps(now.size);
         let data = self.contents(&now).await.map_err(ask_again)?;
-        {
+        let only = {
             let mut buffers = self.buffers();
-            let Some(old) = buffers.remove(&file) else {
+            let Some(mut old) = buffers.remove(&file) else {
                 return Err(no_room());
             };
-            if old.asked == 0 {
+            let only = old.asked == 0;
+            if only {
                 if old.writes > 1 {
                     self.renew_verifier();
                 }
-                buffers.insert(file, WriteBuffer::new(old.by, &now, data, old.room, edit));
-                return Ok(());
+                old.take_room_back();
+                let mut buffer = WriteBuffer::new(old.by, &now, data, old.room, edit);
+                (buffer.stored, buffer.quota) = (stored, old.quota);
+                buffer.let_in_for = old.let_in_for;
+                buffers.insert(file, buffer);
+            } else {
+                buffers.insert(file, old);
             }
-            buffers.insert(file, old);
+            only
+        };
+        if only {
+            return Ok(());
         }
         // A COMMIT came while the file was read. What it waits for stays.
         self.change_again(file).await
@@ -1545,11 +1620,32 @@ impl<G: GatewayOps> NfsContext<G> {
         let from = now.object;
         if let Some(buffer) = self.buffers().get_mut(&file) {
             let later = std::mem::take(&mut buffer.changes);
+            buffer.take_room_back();
             let sent = buffer.sent.take();
             buffer.changes = sent.map(|s| s.changes).unwrap_or_default();
             buffer.changes.append(later);
             buffer.data = Arc::new(buffer.changes.make_in(data, &buffer.data));
             buffer.from = from;
+            buffer.stored = now.size;
+        }
+        Ok(())
+    }
+
+    /// `I-T2`: what is in the buffer may have been let in for another version of the file than the
+    /// one that it is to follow now. That one may be shorter, and somebody else have the room.
+    async fn ask_anew(&self, file: CompositionId) -> Result<(), GatewayError> {
+        let follows = {
+            let buffers = self.buffers();
+            let buffer = buffers.get(&file).filter(|b| b.sent.is_none());
+            match buffer {
+                Some(buffer) if buffer.let_in_for != buffer.from => buffer.from,
+                _ => return Ok(()),
+            }
+        };
+        let asked = self.quota_for(file, |size| size).await;
+        asked.inspect_err(quota_on_record)?;
+        if let Some(buffer) = self.buffers().get_mut(&file) {
+            buffer.let_in_for = follows;
         }
         Ok(())
     }
@@ -1569,6 +1665,9 @@ impl<G: GatewayOps> NfsContext<G> {
         if let Some(sent) = &buffer.sent {
             return Some((sent.clone(), true));
         }
+        // The next version begins with nothing.
+        let quota = buffer.quota.as_ref().map(|quota| quota.another());
+        let quota = std::mem::replace(&mut buffer.quota, quota);
         let sent = Sent {
             id: CompositionId(uuid::Uuid::new_v4()),
             from: buffer.from,
@@ -1576,7 +1675,7 @@ impl<G: GatewayOps> NfsContext<G> {
             changes: std::mem::take(&mut buffer.changes),
             writes: buffer.writes,
             edit: edit.cloned(),
-            sends: Sends::under(&self.under.proofs),
+            sends: Sends::under(&self.under.proofs).in_room(quota),
         };
         buffer.sent = Some(sent.clone());
         Some((sent, false))
@@ -2692,6 +2791,12 @@ struct WriteBuffer {
     data: Arc<Vec<u8>>,
     /// The room for the largest size that it had.
     room: Room,
+    /// How long `from` is.
+    stored: u64,
+    /// What it takes of the tenant's quota (`I-T2`). A flush takes it along.
+    quota: Option<Arc<QuotaRoom>>,
+    /// The version that `quota` was asked for: to follow another one takes more, or less.
+    let_in_for: CompositionId,
     /// What clients changed in it since it was sent last.
     changes: Changes,
     /// How many changes are in it.
@@ -2717,6 +2822,20 @@ fn ask_again(e: GatewayError) -> GatewayError {
     }
 }
 
+/// What the quota is asked for: more for a buffer that has this room, and follows this version.
+#[derive(Default)]
+struct LetIn {
+    room: Option<Arc<QuotaRoom>>,
+    follows: Option<CompositionId>,
+}
+
+impl PartialEq for LetIn {
+    fn eq(&self, other: &Self) -> bool {
+        let same = self.room.as_ref().map(Arc::as_ptr) == other.room.as_ref().map(Arc::as_ptr);
+        same && self.follows == other.follows
+    }
+}
+
 /// What [`NfsContext::edit_held`] found.
 enum Held {
     /// The requester's own writes, and it is changed.
@@ -2724,6 +2843,8 @@ enum Held {
     Nothing,
     /// Another requester's writes, which are to be stored first.
     OfOthers,
+    /// The quota was asked for something else than this is by now.
+    Otherwise,
 }
 
 /// Why a file was not changed.
@@ -2776,6 +2897,22 @@ struct Sent {
 }
 
 impl WriteBuffer {
+    /// See [`LetIn`]. What is written beside a flush follows what that stores.
+    fn let_in(&self) -> LetIn {
+        LetIn {
+            room: self.quota.clone(),
+            follows: Some(self.sent.as_ref().map_or(self.from, |sent| sent.id)),
+        }
+    }
+
+    /// What was sent is not stored, and what is made of it needs the room that it had (`I-T2`).
+    fn take_room_back(&mut self) {
+        let sent = self.sent.as_ref();
+        if let Some(room) = sent.and_then(|sent| sent.sends.room()) {
+            self.quota = Some(Arc::clone(room));
+        }
+    }
+
     /// The file as it is `now`, with the `data` in it, and one change.
     fn new(by: Requester, now: &FileNow, data: Vec<u8>, mut room: Room, edit: &Edit<'_>) -> Self {
         // It is no longer the buffer that was about to go.
@@ -2787,6 +2924,9 @@ impl WriteBuffer {
             from: now.object,
             data: Arc::new(data),
             room,
+            stored: now.size,
+            quota: None,
+            let_in_for: now.object,
             changes: Changes::default(),
             writes: 0,
             sent: None,
@@ -3506,6 +3646,9 @@ mod tests {
             from: file,
             data: Arc::new(data),
             room: WriteMemory::new(0).room(tenant(), file),
+            stored: 0,
+            quota: None,
+            let_in_for: file,
             changes: Changes::default(),
             writes: 0,
             sent: None,

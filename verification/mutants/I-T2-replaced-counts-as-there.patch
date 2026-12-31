@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/counts.rs
++++ b/crates/kiseki-composition/src/persistent/counts.rs
+@@ -26,7 +26,7 @@
+         let mut counts = Self::default();
+         if !row.node.is_file() {
+         } else if row.node.replaced_by.is_some() {
+-            counts.replaced = row.size.into();
++            counts.there = row.size.into();
+         } else {
+             counts.there = row.size.into();
+         }

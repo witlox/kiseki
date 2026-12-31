@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1186,7 +1186,7 @@
+         loop {
+             let asked = self.let_in(file);
+             match self.quota_for(file, |size| edit.needs(size)).await {
+-                Err(GatewayError::QuotaExceeded) if asked != self.let_in(file) => continue,
++                Err(GatewayError::QuotaExceeded) if false && asked != self.let_in(file) => continue,
+                 let_in => let_in.inspect_err(quota_on_record)?,
+             }
+             match self.edit_held(file, edit, &asked)? {

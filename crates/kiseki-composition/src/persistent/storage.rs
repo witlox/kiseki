@@ -24,6 +24,7 @@ use kiseki_common::shard_range::key_in_shard_range_bytes32;
 use kiseki_log::intent::PerspectiveSeq;
 use kiseki_log::splitting::Born;
 
+use super::counts::Counts;
 use super::encoding::NameRow;
 use super::error::PersistentStoreError;
 use super::frozen::{Frozen, FrozenMemory};
@@ -477,6 +478,23 @@ pub trait CompositionStorage: Send + Sync {
     /// # Errors
     /// A backend read failure.
     fn freeze(&self) -> Result<Arc<dyn Frozen>, PersistentStoreError>;
+
+    /// What the objects of `ns` add up to.
+    ///
+    /// # Errors
+    /// A backend read failure.
+    fn counts(&self, ns: NamespaceId) -> Result<Counts, PersistentStoreError>;
+
+    /// Go through all rows, correct the numbers that [`Self::counts`] tells, and say which
+    /// were wrong, and by how much. `rest` is called after each thousand rows, and says
+    /// whether to go on; else nothing is corrected. Batches may be applied meanwhile.
+    ///
+    /// # Errors
+    /// A backend failure; nothing was corrected then.
+    fn count_anew(
+        &self,
+        rest: &dyn Fn() -> bool,
+    ) -> Result<Vec<(NamespaceId, Counts)>, PersistentStoreError>;
 
     /// Whether `ns` may have directories. An object PUT asks this before it
     /// looks its name up, which it does not pay for where only S3 writes.
@@ -1067,6 +1085,20 @@ impl Instant for InMemory<'_> {
 }
 
 impl CompositionStorage for MemoryStorage {
+    fn counts(&self, ns: NamespaceId) -> Result<Counts, PersistentStoreError> {
+        let rows = self.compositions.lock();
+        let rows = rows.values().filter(|row| row.namespace_id == ns);
+        Ok(rows.map(Counts::of).fold(Counts::default(), Counts::and))
+    }
+
+    fn count_anew(
+        &self,
+        _rest: &dyn Fn() -> bool,
+    ) -> Result<Vec<(NamespaceId, Counts)>, PersistentStoreError> {
+        // It counts each time that it is asked.
+        Ok(Vec::new())
+    }
+
     fn freeze(&self) -> Result<Arc<dyn Frozen>, PersistentStoreError> {
         // A batch holds the first of these from its first row to its position.
         let rows = self.compositions.lock();

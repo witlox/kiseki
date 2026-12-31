@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/quota.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/quota.rs
+@@ -100,7 +100,7 @@
+     if of.limit != 0 && !quota_op_admitted(has(of)?, more, of.limit) {
+         return Ok(false);
+     }
+-    if terms.limit == 0 {
++    if terms.limit == 0 || own.is_some() {
+         return Ok(true);
+     }
+     let mut used = 0u64;

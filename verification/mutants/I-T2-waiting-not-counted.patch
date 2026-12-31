@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/quota.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/quota.rs
+@@ -123,7 +123,7 @@
+     let replaced = if of.held { counts.replaced() } else { 0 };
+     let waiting = waits(of.namespace);
+     let others = elsewhere.get(&of.namespace).copied().unwrap_or(0);
+-    Ok([replaced, waiting.writes, waiting.parts, others]
++    Ok([replaced, waiting.parts, others]
+         .into_iter()
+         .fold(counts.there(), u64::saturating_add))
+ }

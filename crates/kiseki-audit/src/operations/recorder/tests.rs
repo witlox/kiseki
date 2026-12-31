@@ -247,3 +247,79 @@ async fn a_note_takes_a_place_or_is_lost() {
     note(Outcome::Done);
     assert_eq!(ends(&recorder.take()), []);
 }
+
+const HERE: Option<NamespaceId> = Some(NamespaceId(uuid::Uuid::from_u128(5)));
+
+/// `(principal, namespace, number)` of the records of requests over a quota.
+fn over(taken: &Taken) -> Vec<(String, Option<NamespaceId>, u64)> {
+    let of = taken.records.iter();
+    let mut of: Vec<_> = of
+        .inspect(|r| assert_eq!(r.outcome, Outcome::OverQuota))
+        .map(|r| (r.who.principal.to_string(), r.namespace, r.bytes))
+        .collect();
+    of.sort_by(|a, b| a.0.cmp(&b.0));
+    of
+}
+
+async fn over_quota(recorder: &Arc<Recorder>, who: &str, namespace: Option<NamespaceId>) {
+    let mut asked = request(1);
+    asked.who.principal = who.into();
+    let place = recorder.place(asked, Need::Deferred, Duration::ZERO);
+    place.await.unwrap().over_quota(namespace);
+}
+
+/// `I-T2`, G63: a client that is held back and goes on asking leaves one record each time that
+/// the records are taken.
+#[tokio::test]
+async fn requests_over_a_quota_are_counted() {
+    let (recorder, _) = there(2);
+    for _ in 0..100 {
+        over_quota(&recorder, "k", HERE).await;
+    }
+    // And so all that ended before is there.
+    let taken = recorder.take();
+    assert_eq!(over(&taken), [("k".into(), HERE, 100)]);
+    assert_eq!(taken.lost.len(), 0);
+    assert_eq!(recorder.take().records.len(), 0);
+    // They took the room of one, and have given it back.
+    recorder.spooled(1);
+    over_quota(&recorder, "a", HERE).await;
+    over_quota(&recorder, "b", HERE).await;
+    over_quota(&recorder, "c", HERE).await;
+    assert!(recorder.close(LONG).await);
+    let taken = recorder.take();
+    assert_eq!(over(&taken), [("a".into(), HERE, 1), ("b".into(), HERE, 1)]);
+    assert_eq!(taken.lost[0].count, 1, "there was no room for it");
+}
+
+/// The rest is counted without saying who, or who has many names could fill the memory.
+#[tokio::test]
+async fn only_so_many_kinds_are_told_apart() {
+    let (recorder, _) = there(100);
+    for who in ["a", "b", "c", "d", "e", "a"] {
+        over_quota(&recorder, who, HERE).await;
+    }
+    assert!(recorder.close(LONG).await);
+    let rest = ("-".into(), None, 2);
+    let mut each = vec![rest];
+    each.extend([("a", 2), ("b", 1), ("c", 1)].map(|(who, n)| (who.into(), HERE, n)));
+    assert_eq!(over(&recorder.take()), each);
+}
+
+/// A tenant in backpressure mode has two records of each, as of all that it does.
+#[tokio::test]
+async fn what_was_recorded_first_has_its_own_end() {
+    let (recorder, _) = there(100);
+    for _ in 0..2 {
+        let place = recorder.place(request(1), Need::First, LONG);
+        let told = async {
+            tokio::time::sleep(SHORT).await;
+            let taken = recorder.take();
+            taken.begun.into_iter().for_each(Begun::recorded);
+        };
+        let (place, ()) = tokio::join!(place, told);
+        place.unwrap().over_quota(HERE);
+    }
+    let ends = ends(&recorder.take());
+    assert!(ends.contains(&(4, Outcome::OverQuota, Some(3))), "{ends:?}");
+}

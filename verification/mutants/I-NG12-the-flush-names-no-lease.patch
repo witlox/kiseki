@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1538,7 +1538,7 @@
+@@ -1655,7 +1655,7 @@
              changes: std::mem::take(&mut buffer.changes),
              writes: buffer.writes,
              edit: edit.cloned(),
--            sends: Sends::under(&self.under.proofs),
-+            sends: Sends::under(&[]),
+-            sends: Sends::under(&self.under.proofs).in_room(quota),
++            sends: Sends::under(&[]).in_room(quota),
          };
          buffer.sent = Some(sent.clone());
          Some((sent, false))

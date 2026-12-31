@@ -24,6 +24,7 @@ use kiseki_chunk_cluster::repair_tracker::{
 };
 use kiseki_chunk_cluster::scrub_scheduler::ScrubScheduler;
 use kiseki_common::ids::{ChunkId, ShardId};
+use kiseki_composition::composition::CompositionStore;
 use kiseki_control::control_audit::reason;
 use kiseki_log::traits::LogOps;
 use kiseki_proto::v1 as pb;
@@ -87,6 +88,8 @@ pub struct StorageAdminGrpc {
     policies: Option<Arc<crate::cluster_control::policies::PolicyChanges>>,
     /// ADR-047 R3-13: the requests to force a node out, and what this node's shards lack.
     forced: Option<Forced>,
+    /// See [`Self::with_quota_counts`].
+    compositions: Option<Arc<CompositionStore>>,
     /// Whether the cluster runs under the production profile. Production
     /// refuses a plaintext `SubmitControlCommand` (D41).
     production: bool,
@@ -182,6 +185,7 @@ impl StorageAdminGrpc {
             provider_keys: None,
             policies: None,
             forced: None,
+            compositions: None,
             production: false,
             scrub: None,
             pool_mutations: None,
@@ -570,6 +574,13 @@ impl StorageAdminGrpc {
         shards: Arc<crate::cluster_control::forced::admin::ClusterShards>,
     ) -> Self {
         self.forced = Some(Forced { admin, shards });
+        self
+    }
+
+    /// Builder: tell the other nodes what this one counts of `compositions` (`I-T2`).
+    #[must_use]
+    pub(crate) fn with_quota_counts(mut self, compositions: Arc<CompositionStore>) -> Self {
+        self.compositions = Some(compositions);
         self
     }
 
@@ -1875,6 +1886,19 @@ impl StorageAdminService for StorageAdminGrpc {
         .await
     }
 
+    async fn quota_counts(
+        &self,
+        req: Request<pb::QuotaCountsRequest>,
+    ) -> Result<Response<pb::QuotaCountsResponse>, Status> {
+        self.with_obs("StorageAdminService.QuotaCounts", || async move {
+            self.only_a_node(&req, QUOTA_COUNTS)?;
+            let of = self.compositions.as_ref();
+            let of = of.ok_or_else(|| Status::unimplemented("no quotas on this node"))?;
+            Ok(Response::new(crate::quota_counts::told(of)))
+        })
+        .await
+    }
+
     async fn forward_audit_event(
         &self,
         req: Request<pb::ForwardAuditEventRequest>,
@@ -2699,6 +2723,8 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::SetLongestPin { .. }
         // And whether its data is compressed (I-K14).
         | C::SetCompression { .. }
+        // And how much it may take (I-T2).
+        | C::SetQuota { .. }
         // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.
         | C::SetAdvisoryPolicy { .. }
         // A cluster admin's, whom the leader asks for a certificate: no node speaks
@@ -3289,6 +3315,9 @@ pub const MISSING_VOTERS: &str = "MissingVoters";
 /// See [`MISSING_VOTERS`].
 pub const FORCED_REMOVAL_HOLDS: &str = "ForcedRemovalHolds";
 
+/// What nodes tell each other for the quotas (ADR-025, 2026-12-30 amendment).
+pub const QUOTA_COUNTS: &str = "QuotaCounts";
+
 /// The internal node-to-node RPC (ADR-025, 2026-12-15 amendment).
 pub const SUBMIT_CONTROL_COMMAND: &str = "SubmitControlCommand";
 
@@ -3332,6 +3361,7 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
         CHANGE_POLICY_FOR,
         MISSING_VOTERS,
         FORCED_REMOVAL_HOLDS,
+        QUOTA_COUNTS,
         FORWARD_AUDIT_EVENT,
         OPERATION_RECORDS,
     ]
@@ -3945,12 +3975,14 @@ mod tests {
         assert!(authorize(Some(&node), CHANGE_POLICY_FOR).is_ok());
         assert!(authorize(Some(&node), MISSING_VOTERS).is_ok());
         assert!(authorize(Some(&node), FORCED_REMOVAL_HOLDS).is_ok());
+        assert!(authorize(Some(&node), QUOTA_COUNTS).is_ok());
         for (cert, rpc) in [
             (&admin, SUBMIT_CONTROL_COMMAND),
             (&admin, REFRESH_PROVIDER_KEYS),
             (&admin, CHANGE_POLICY_FOR),
             (&admin, MISSING_VOTERS),
             (&admin, FORCED_REMOVAL_HOLDS),
+            (&admin, QUOTA_COUNTS),
             (&node, "ProposeForcedRemoval"),
             (&node, "AnswerForcedRemoval"),
             (
@@ -4022,6 +4054,9 @@ mod tests {
             assert_eq!(refused.code(), code, "{refused}");
             let holds = Request::new(pb::ForcedRemovalHoldsRequest::default());
             let refused = grpc.forced_removal_holds(holds).await.unwrap_err();
+            assert_eq!(refused.code(), code, "{refused}");
+            let counts = Request::new(pb::QuotaCountsRequest {});
+            let refused = grpc.quota_counts(counts).await.unwrap_err();
             assert_eq!(refused.code(), code, "{refused}");
         }
     }
@@ -6885,6 +6920,13 @@ mod tests {
                 false,
             ),
             (
+                C::SetQuota {
+                    whose: kiseki_control::quotas::Whose::Tenant(OrgId(uuid::Uuid::from_u128(1))),
+                    change: kiseki_control::quotas::Change::default(),
+                },
+                false,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -6933,7 +6975,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 33, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 34, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -6979,6 +7021,7 @@ mod tests {
             "SetAdvisoryPolicy",
             "RecordKeyCount",
             "SetCompression",
+            "SetQuota",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);
@@ -7392,9 +7435,9 @@ mod tests {
     /// `RefreshProviderKeys` (29) and D9 the internal `ChangePolicyFor` (30); ADR-047
     /// R3-13 adds `ProposeForcedRemoval`, `AnswerForcedRemoval` and
     /// `ListForcedRemovals`, and the internal `MissingVoters` and
-    /// `ForcedRemovalHolds` (35).
+    /// `ForcedRemovalHolds` (35); I-T2 the internal `QuotaCounts` (38).
     #[test]
-    fn proto_declares_exactly_37_rpcs() {
+    fn proto_declares_exactly_38_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7408,8 +7451,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 37,
-            "storage_admin.proto must declare exactly 37 RPCs; found {rpc_count}",
+            rpc_count, 38,
+            "storage_admin.proto must declare exactly 38 RPCs; found {rpc_count}",
         );
     }
 

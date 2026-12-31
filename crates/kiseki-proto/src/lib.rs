@@ -95,8 +95,8 @@ mod tests {
         assert_eq!(decoded.value, 0);
 
         let decoded = v1::Quota::decode(&[][..]).expect("empty decode should succeed");
-        assert_eq!(decoded.capacity_bytes, 0);
-        assert_eq!(decoded.iops, 0);
+        assert_eq!(decoded.capacity_bytes, None);
+        assert_eq!(decoded.iops, None);
     }
 
     /// ADR-042 §2.2 TCP-framed binding requires postcard codec on

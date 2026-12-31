@@ -3616,6 +3616,23 @@ mod tests {
     }
 
     impl crate::persistent::CompositionStorage for HaltWriteFails {
+        fn counts(
+            &self,
+            ns: NamespaceId,
+        ) -> Result<crate::persistent::Counts, crate::persistent::PersistentStoreError> {
+            self.inner.counts(ns)
+        }
+
+        fn count_anew(
+            &self,
+            rest: &dyn Fn() -> bool,
+        ) -> Result<
+            Vec<(NamespaceId, crate::persistent::Counts)>,
+            crate::persistent::PersistentStoreError,
+        > {
+            self.inner.count_anew(rest)
+        }
+
         fn freeze(
             &self,
         ) -> Result<Arc<dyn crate::persistent::Frozen>, crate::persistent::PersistentStoreError>

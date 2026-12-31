@@ -127,6 +127,9 @@ fn line_of(record: &pb::OperationRecord) -> String {
     if record.hints > 0 {
         let _ = write!(line, " hints={}", record.hints);
     }
+    if record.refusals > 0 {
+        let _ = write!(line, " refusals={}", record.refusals);
+    }
     if !record.workflow_ref.is_empty() {
         let _ = write!(line, " workflow={}", quoted(&record.workflow_ref));
     }
@@ -162,6 +165,7 @@ fn json_of(node: u64, record: &pb::OperationRecord) -> String {
         "bytes": record.bytes,
         "fencing_token": record.fencing_token,
         "hints": Some(record.hints).filter(|n| *n > 0),
+        "refusals": Some(record.refusals).filter(|n| *n > 0),
     });
     format!("{line}\n")
 }
@@ -365,6 +369,22 @@ mod tests {
         assert!(one(hints, false).contains(" bytes=0 by=\"key\\n1\" identity=- hints=41 #7"));
         let other: serde_json::Value = serde_json::from_str(&one(record(), true)).unwrap();
         assert!(other["hints"].is_null());
+    }
+
+    /// I-T2.
+    #[test]
+    fn a_count_of_refusals_says_how_many() {
+        let refusals = pb::OperationRecord {
+            outcome: "over-quota".into(),
+            bytes: 0,
+            refusals: 12,
+            ..record()
+        };
+        let json: serde_json::Value = serde_json::from_str(&one(refusals.clone(), true)).unwrap();
+        assert_eq!(json["refusals"], 12);
+        assert!(one(refusals, false).contains(" over-quota bucket=- object=- bytes=0 "));
+        let other: serde_json::Value = serde_json::from_str(&one(record(), true)).unwrap();
+        assert!(other["refusals"].is_null());
     }
 
     #[test]

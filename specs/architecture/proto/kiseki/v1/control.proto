@@ -26,7 +26,13 @@ service ControlService {
   rpc DenyAccess(DenyAccessRequest) returns (DenyAccessResponse);
 
   // Policy
+  // How much a tenant may take (I-T2, ADR-025). A cluster admin sets the ceiling of a tenant; the
+  // tenant's admin what it and its namespaces may take below that.
   rpc SetQuota(SetQuotaRequest) returns (SetQuotaResponse);
+  // What the tenant may take and takes, for its own admin alone (I-T4).
+  rpc GetTenantUsage(GetTenantUsageRequest) returns (GetTenantUsageResponse);
+  // For a cluster admin.
+  rpc ListQuotaCeilings(ListQuotaCeilingsRequest) returns (ListQuotaCeilingsResponse);
   rpc SetComplianceTags(SetComplianceTagsRequest) returns (SetComplianceTagsResponse);
   rpc SetRetentionHold(SetRetentionHoldRequest) returns (SetRetentionHoldResponse);
   rpc ReleaseRetentionHold(ReleaseRetentionHoldRequest) returns (ReleaseRetentionHoldResponse);
@@ -196,14 +202,51 @@ message DenyAccessRequest { string request_id = 1; string denied_by = 2; string 
 message DenyAccessResponse {}
 
 message SetQuotaRequest {
+  // None: the tenant whose admin asks.
   oneof scope {
     OrgId org_id = 1;
+    // Refused: no credential names a workload.
     WorkloadId workload_id = 2;
+    // Only its capacity can be limited.
+    NamespaceId namespace_id = 4;
   }
   Quota quota = 3;
 }
 
 message SetQuotaResponse {}
+
+message GetTenantUsageRequest {}
+
+message GetTenantUsageResponse {
+  // What a cluster admin allows, what the tenant's admin allows, and the lower of both.
+  Quota ceiling = 1;
+  Quota own = 2;
+  Quota holds = 3;
+  repeated NamespaceUsage namespaces = 4;
+}
+
+message NamespaceUsage {
+  NamespaceId namespace_id = 1;
+  // Its own limit. 0: none.
+  uint64 capacity_bytes = 2;
+  uint64 used_bytes = 3;
+  // Of what was replaced and has not left yet. It counts while a retention hold keeps it.
+  uint64 replaced_bytes = 4;
+  bool held = 5;
+  // Of the parts of uploads that are not complete. They count.
+  uint64 uploads_bytes = 6;
+}
+
+message ListQuotaCeilingsRequest {}
+
+message ListQuotaCeilingsResponse {
+  repeated QuotaCeiling ceilings = 1;
+}
+
+message QuotaCeiling {
+  OrgId org_id = 1;
+  Quota quota = 2;
+}
 
 message SetComplianceTagsRequest {
   oneof scope {
@@ -800,6 +843,9 @@ message OperationRecord {
   // stream names no workflow. `done` were taken, `unavailable` were over the tenant's limit,
   // `invalid` were too large or no hints.
   uint64 hints = 14;
+  // For the outcome `over-quota`: so many requests like this one were refused since the node wrote
+  // its records the time before (I-T2).
+  uint64 refusals = 16;
   // Of the lease that the request says it is made under (I-NG12). Refused if it was not good.
   optional uint64 fencing_token = 15;
 }

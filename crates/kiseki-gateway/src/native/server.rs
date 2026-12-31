@@ -855,6 +855,7 @@ pub fn map_gateway_error(e: GatewayError) -> Status {
         | GatewayError::RightsListFull) => Status::failed_precondition(e.to_string()),
         e @ GatewayError::NameTooLong => Status::invalid_argument(e.to_string()),
         e @ GatewayError::AccessDenied => Status::permission_denied(e.to_string()),
+        GatewayError::QuotaExceeded => Status::resource_exhausted(e.to_string()),
         GatewayError::InsufficientStorage(m) => Status::resource_exhausted(m),
         GatewayError::ServiceUnavailable(m) => Status::unavailable(m),
         GatewayError::PreconditionFailed(m) | GatewayError::TenantShredded(m) => {

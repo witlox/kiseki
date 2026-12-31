@@ -6,6 +6,6 @@
      let value = |id: uuid::Uuid| id.to_string();
 -    let hints = record.operation == Operation::Hint;
 +    let hints = record.operation == Operation::Read;
+     let refusals = record.outcome == kiseki_audit::operations::Outcome::OverQuota;
      pb::OperationRecord {
          sequence: record.sequence,
-         at_ms: record.at_ms,

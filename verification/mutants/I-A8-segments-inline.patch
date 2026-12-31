@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5639,7 +5639,7 @@
+@@ -5989,7 +5989,7 @@
          // stored, and `hits` gives them back if this comes to nothing.
          // What the audit log's segments take is measured on the data devices (ADR-009 §4), so
          // the small ones are there too.
@@ -8,4 +8,4 @@
 +        let may_inline = true
              && fits_the_log
              && (pool_snapshot.is_empty() || pool_is_inline);
-         let (rights, sealed) = futures::future::join(
+         let room = match self.room_of_write(&req).await {

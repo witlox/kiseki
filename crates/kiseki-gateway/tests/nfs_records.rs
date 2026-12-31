@@ -12,6 +12,8 @@ mod edge;
 #[path = "common/hydrate.rs"]
 #[allow(dead_code)] // The rest is for tests whose log is a spy
 mod hydrate;
+#[path = "common/limit.rs"]
+mod limit;
 #[path = "common/lists.rs"]
 mod lists;
 #[path = "common/nfs_door.rs"]
@@ -38,12 +40,14 @@ use kiseki_gateway::nfs_server::{files, serve_files};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::pnfs::PnfsFhMacKey;
 use kiseki_gateway::pnfs_ds_server::{default_now_ms, serve_ds_listener, DsContext};
+use limit::Limit;
 use lists::{entry, person, Cluster, Kept, ALL_OF_IT, NS, TENANT};
 use Outcome::Done;
 
 const OK: u32 = 0;
 const NOENT: u32 = 2;
 const ACCES: u32 = 13;
+const DQUOT: u32 = 69;
 const STALE: u32 = 70;
 /// `NFS4ERR_DELAY` has the same number.
 const JUKEBOX: u32 = 10_008;
@@ -62,7 +66,9 @@ struct There {
     _cluster: Cluster,
     rights: Arc<Kept>,
     records: Records,
+    gw: Arc<InMemoryGateway>,
     nfs: NfsContext<Arc<InMemoryGateway>>,
+    limit: Arc<Limit>,
     sessions: SessionManager,
 }
 
@@ -74,8 +80,12 @@ fn there() -> There {
     gw.set_rights_records(Arc::new(records::Records));
     let records = Records::new();
     records.reads(true);
-    let nfs = NfsContext::new(NfsGateway::new(gw), person("alice"), NS);
+    let limit = Arc::new(Limit::on(NS));
+    gw.set_control_read_index(Arc::clone(&limit) as _);
+    let nfs = NfsContext::new(NfsGateway::new(Arc::clone(&gw)), person("alice"), NS);
     There {
+        gw,
+        limit,
         _cluster: cluster,
         rights,
         nfs: nfs.with_recording(Some(edges(&records))),
@@ -556,6 +566,48 @@ async fn a_refusal_is_recorded_also_if_the_client_is_told_something_else() {
         let record = there.one();
         assert_eq!((says(&record), record.object), (refused, Some(made)));
     }
+}
+
+/// `I-T2`, G63: what the quota refuses is counted, whichever step of a write it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_quota_refuses_is_counted() {
+    let there = there();
+    let write = |file: &FileHandle, len: usize| {
+        let count = u32::try_from(len).unwrap();
+        arguments(|w| {
+            w.write_opaque(file);
+            w.write_u64(0);
+            write_words(w, &[count, 0]); // UNSTABLE
+            w.write_opaque(&vec![1; len]);
+        })
+    };
+    let commit = |file: &FileHandle| {
+        arguments(|w| {
+            w.write_opaque(file);
+            write_words(w, &[0, 0, 0]);
+        })
+    };
+    let refused = |operation| {
+        let record = there.one();
+        assert_eq!(says(&record), (operation, Outcome::OverQuota, 1));
+    };
+    // Another server, which has buffers of its own.
+    let elsewhere = NfsContext::new(NfsGateway::new(Arc::clone(&there.gw)), person("bob"), NS);
+    there.limit.set(100);
+    let made = elsewhere.write_named("secret-file", vec![1; 80]).await;
+    let file = file_handle(made.unwrap().1.composition_id);
+    assert_eq!(there.v3(7, &write(&file, 101)).await, DQUOT);
+    refused(Op::Write);
+    assert_eq!(there.v3(7, &write(&file, 80)).await, OK);
+    assert_eq!(says(&there.one()), (Op::Write, Done, 80));
+    assert_eq!(there.v3(7, &write(&file, 101)).await, DQUOT);
+    refused(Op::Write);
+    // Somebody else makes the file shorter, and takes the room.
+    elsewhere.set_size(&file, 0).await.unwrap();
+    let other = elsewhere.write_named("secret-other", vec![1; 80]).await;
+    other.unwrap();
+    assert_eq!(there.v3(21, &commit(&file)).await, DQUOT);
+    refused(Op::Write);
 }
 
 const ALL_BUT_TO_CHANGE_THEM: [Right; 5] = [

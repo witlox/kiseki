@@ -1,10 +1,10 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1116,7 +1116,6 @@
+@@ -1203,7 +1203,6 @@
              return Ok(Held::Nothing);
          };
          if buffer.handed_over || !self.is_own(file, buffer) {
 -            buffer.handed_over = true;
              return Ok(Held::OfOthers);
          }
-         // With the groups that it was judged by just now.
+         if buffer.let_in() != *asked {

@@ -63,12 +63,14 @@ pub struct Asked<'a> {
 }
 
 #[derive(Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)] // Each can be seen beside the others
 struct Seen {
     namespace: Option<NamespaceId>,
     object: Option<CompositionId>,
     bytes: u64,
     refused: bool,
     not_there: bool,
+    over_quota: bool,
     took_effect: bool,
 }
 
@@ -108,6 +110,11 @@ pub fn refused() {
 /// what is not there is done, over S3.
 pub fn not_there() {
     see(|seen| seen.not_there = true);
+}
+
+/// The tenant's quota does not allow it (`I-T2`), and nothing was done.
+pub fn over_quota() {
+    see(|seen| seen.over_quota = true);
 }
 
 /// Something was changed. If the request fails after that, its record says so.
@@ -200,6 +207,9 @@ impl Edge {
         if seen.refused && outcome != Outcome::Done {
             outcome = Outcome::NotPermitted;
         }
+        if seen.over_quota && outcome != Outcome::Done {
+            outcome = Outcome::OverQuota;
+        }
         // What a look stores is what was written before, and those writes have their records.
         if seen.took_effect && outcome != Outcome::Done && !asked.operation.is_read() {
             outcome = Outcome::InPart;
@@ -214,6 +224,10 @@ impl Edge {
             (None, _) => None,
         };
         if let Some(place) = place {
+            if outcome == Outcome::OverQuota {
+                place.over_quota(seen.namespace);
+                return Ok(done);
+            }
             place.fill(Ended {
                 outcome,
                 namespace: seen.namespace,

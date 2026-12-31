@@ -126,6 +126,7 @@ pub mod nfs4_status {
     pub const NFS4ERR_BADOWNER: u32 = 10039;
     pub const NFS4ERR_FBIG: u32 = 27;
     pub const NFS4ERR_NOSPC: u32 = 28;
+    pub const NFS4ERR_DQUOT: u32 = 69;
     pub const NFS4ERR_ACCESS: u32 = 13;
     pub const NFS4ERR_ROFS: u32 = 30;
     pub const NFS4ERR_NAMETOOLONG: u32 = 63;
@@ -231,6 +232,7 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::DirectoryNotEmpty => nfs4_status::NFS4ERR_NOTEMPTY,
         E::NameTooLong => nfs4_status::NFS4ERR_NAMETOOLONG,
         E::RightsListFull => nfs4_status::NFS4ERR_NOSPC,
+        E::QuotaExceeded => nfs4_status::NFS4ERR_DQUOT,
         E::AccessDenied => nfs4_status::NFS4ERR_ACCESS,
         E::OperationNotSupported(_) => nfs4_status::NFS4ERR_NOTSUPP,
         _ => io_or_retry(e),
@@ -290,6 +292,7 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
         E::NotFound(_) => nfs4_status::NFS4ERR_STALE,
         E::InvalidArgument(_) => nfs4_status::NFS4ERR_INVAL,
         E::AlreadyExists(_) => nfs4_status::NFS4ERR_EXIST,
+        E::QuotaExceeded => nfs4_status::NFS4ERR_DQUOT,
         E::InsufficientStorage(_) | E::RightsListFull => nfs4_status::NFS4ERR_NOSPC,
         E::ReadOnlyNamespace => nfs4_status::NFS4ERR_ROFS,
         E::NotADirectory => nfs4_status::NFS4ERR_NOTDIR,

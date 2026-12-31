@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5288,7 +5288,7 @@
+@@ -5695,7 +5695,7 @@
      ) -> Result<WriteResponse, GatewayError> {
          let namespace = req.namespace_id;
          let written = self.write_judged(req, with_forwarding).await?;

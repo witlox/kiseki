@@ -8,6 +8,7 @@ use kiseki_common::locks::LockOrDie;
 use kiseki_common::rights::view::View;
 use kiseki_common::rights::{Entry, Identity, Policy, Requester, Rights};
 use kiseki_composition::hydration_signal::KeptOutcome;
+use kiseki_composition::room::Room;
 use kiseki_log::intent::PerspectiveSeq;
 use kiseki_log::leases::{LeaseProof, LeasedFile};
 use kiseki_log::raft_shard_store::LeaseSaid;
@@ -428,6 +429,7 @@ pub struct NextVersion {
 pub struct Sends {
     sent: Arc<std::sync::Mutex<Sent>>,
     under: Arc<[LeaseProof]>,
+    room: Option<Arc<Room>>,
 }
 
 #[derive(Debug, Default)]
@@ -449,6 +451,17 @@ impl Sends {
             under: proofs.into(),
             ..Self::default()
         }
+    }
+
+    /// `room` is what the change takes until it is stored (`I-T2`).
+    #[cfg(feature = "nfs")]
+    #[must_use]
+    pub(crate) fn in_room(self, room: Option<Arc<Room>>) -> Self {
+        Self { room, ..self }
+    }
+
+    pub(crate) fn room(&self) -> Option<&Arc<Room>> {
+        self.room.as_ref()
     }
 
     pub(crate) fn proofs(&self) -> &[LeaseProof] {
@@ -664,6 +677,23 @@ pub trait GatewayOps: Send + Sync {
     /// `AccessDenied`. `NotFound` also for an object that the requester may not know
     /// of (`I-Acc5`), and for one that no name leads to.
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError>;
+
+    /// `I-T2`: have room for a file that is `stored` bytes long and is to be `len` bytes long: in
+    /// `room`, or in one that is made. Its flush brings it (`Sends`), and is not asked.
+    ///
+    /// # Errors
+    /// `QuotaExceeded`. `ServiceUnavailable`: this node does not know yet what holds.
+    async fn room_for_file(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        room: Option<Arc<Room>>,
+        stored: u64,
+        len: u64,
+    ) -> Result<Option<Arc<Room>>, GatewayError> {
+        let _ = (who, namespace_id, stored, len);
+        Ok(room)
+    }
 
     /// Write data to a composition (encrypt plaintext from client → store).
     async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError>;
@@ -1371,6 +1401,17 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     }
     async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
         (**self).write(req).await
+    }
+    async fn room_for_file(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        room: Option<Arc<Room>>,
+        stored: u64,
+        len: u64,
+    ) -> Result<Option<Arc<Room>>, GatewayError> {
+        let room = (**self).room_for_file(who, namespace_id, room, stored, len);
+        room.await
     }
     async fn write_with_forwarding(
         &self,

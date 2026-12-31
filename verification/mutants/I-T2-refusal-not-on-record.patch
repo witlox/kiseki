@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5999,7 +5999,6 @@
+                 // for something that is not so is told that.
+                 self.rights_of_write(&req, condition, decoupled).await?;
+                 self.condition_holds(&req, object_key)?;
+-                quota::on_record(&full);
+                 return Err(full);
+             }
+         };

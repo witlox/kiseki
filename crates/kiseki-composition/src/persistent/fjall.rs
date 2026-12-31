@@ -51,6 +51,7 @@ use kiseki_common::time::HybridLogicalClock;
 use kiseki_log::intent::PerspectiveSeq;
 use kiseki_log::splitting::Born;
 
+use super::counts::{Counts, Tally};
 use super::error::PersistentStoreError;
 use super::frozen::{Frozen, FrozenFjall};
 use super::storage::{
@@ -161,6 +162,17 @@ mod meta_keys {
     /// `b"gone:" || shard_uuid_bytes`, see `HydrationBatch::gone`.
     pub fn gone(shard_id: ShardId) -> Vec<u8> {
         [b"gone:".as_slice(), shard_id.0.as_bytes()].concat()
+    }
+
+    /// The numbers of [`COUNTED_PREFIX`] have been there from the first row on.
+    pub const COUNTS_SINCE: &[u8] = b"counts";
+
+    /// Prefix of what each namespace adds up to.
+    pub const COUNTED_PREFIX: &[u8] = b"counted:";
+
+    /// `b"counted:" || namespace_uuid_bytes`.
+    pub fn counted(ns: kiseki_common::ids::NamespaceId) -> Vec<u8> {
+        [COUNTED_PREFIX, ns.0.as_bytes()].concat()
     }
 
     /// `b"base_from:" || shard_uuid_bytes`.
@@ -297,6 +309,11 @@ pub struct FjallStorage {
     /// Held from reading what a `gone` entry has until the batch with more of it is
     /// committed: in a merge two hydrators add to the same one.
     noting_gone: parking_lot::Mutex<()>,
+    /// Held from reading the numbers of a namespace until the batch that changes them is
+    /// committed: several shards can have rows of it, and each has its own hydrator.
+    counting: parking_lot::Mutex<()>,
+    /// The same numbers in memory: a quota asks for those of all namespaces of a tenant.
+    counted: parking_lot::RwLock<std::collections::HashMap<NamespaceId, Counts>>,
     /// When set, every write commits with `PersistMode::SyncAll`
     /// inline — POSIX-fsync semantics, slow. When unset, writes
     /// commit with `PersistMode::Buffer` (queued, no fsync); the
@@ -573,10 +590,11 @@ impl FjallStorage {
                 [COMPOSITION_RECORD_SCHEMA_VERSION].as_slice(),
             )?;
             meta.insert(meta_keys::LAYOUT, [STORE_LAYOUT].as_slice())?;
+            meta.insert(meta_keys::COUNTS_SINCE, [1].as_slice())?;
             db.persist(PersistMode::SyncAll)?;
         }
 
-        Ok(Self {
+        let mut store = Self {
             db,
             comps,
             names,
@@ -588,13 +606,52 @@ impl FjallStorage {
             owner_rev,
             replaced,
             noting_gone: parking_lot::Mutex::new(()),
+            counting: parking_lot::Mutex::new(()),
+            counted: parking_lot::RwLock::default(),
             sync_per_write: true,
             #[cfg(test)]
             write_ops: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             fsyncs: std::sync::atomic::AtomicU64::new(0),
             hydration_sync: HydrationSyncGate::new(),
+        };
+        let counted = numbers(store.meta.prefix(meta_keys::COUNTED_PREFIX));
+        store.counted = counted
+            .collect::<Result<_, _>>()
+            .map(parking_lot::RwLock::new)?;
+        if !store.meta.contains_key(meta_keys::COUNTS_SINCE)? {
+            // It is from before the numbers.
+            store.count_anew(&|| true)?;
+            store.meta.insert(meta_keys::COUNTS_SINCE, [1].as_slice())?;
+            store.db.persist(PersistMode::SyncAll)?;
+        }
+        Ok(store)
+    }
+
+    /// Add `adds` to the numbers of the namespaces, once `wb` is committed: then the caller
+    /// calls [`Counting::done`].
+    fn add_up(
+        &self,
+        wb: &mut fjall::OwnedWriteBatch,
+        adds: std::collections::HashMap<NamespaceId, Counts>,
+    ) -> Result<Counting<'_>, PersistentStoreError> {
+        let one_at_a_time = (!adds.is_empty()).then(|| self.counting.lock());
+        let mut sums = Vec::with_capacity(adds.len());
+        for (ns, more) in adds {
+            let sum = self.sum_of(ns).and(more);
+            let bytes = postcard::to_stdvec(&sum)?;
+            wb.insert(&self.meta, meta_keys::counted(ns), bytes);
+            sums.push((ns, sum));
+        }
+        Ok(Counting {
+            sums,
+            counted: &self.counted,
+            _one_at_a_time: one_at_a_time,
         })
+    }
+
+    fn sum_of(&self, ns: NamespaceId) -> Counts {
+        self.counted.read().get(&ns).copied().unwrap_or_default()
     }
 
     /// Configure inline-fsync vs buffered-write durability.
@@ -781,9 +838,51 @@ impl CompositionStorage for FjallStorage {
         Ok(self.meta.contains_key(meta_keys::directories(ns))?)
     }
 
+    fn counts(&self, ns: NamespaceId) -> Result<Counts, PersistentStoreError> {
+        Ok(self.sum_of(ns))
+    }
+
+    fn count_anew(
+        &self,
+        rest: &dyn Fn() -> bool,
+    ) -> Result<Vec<(NamespaceId, Counts)>, PersistentStoreError> {
+        use fjall::Readable as _;
+        // The rows and the numbers are of one instant: what is wrong between them was
+        // wrong then, and batches since have added to both alike.
+        let snap = self.db.snapshot();
+        let mut off: std::collections::HashMap<NamespaceId, Counts> =
+            std::collections::HashMap::new();
+        for (n, entry) in snap.iter(&self.comps).enumerate() {
+            let row = decode_composition(&entry.into_inner()?.1)?;
+            let sum = off.entry(row.namespace_id).or_default();
+            *sum = sum.and(Counts::of(&row));
+            if n % 1000 == 999 && !rest() {
+                return Ok(Vec::new());
+            }
+        }
+        for told in numbers(snap.prefix(&self.meta, meta_keys::COUNTED_PREFIX)) {
+            let (ns, counted) = told?;
+            let sum = off.entry(ns).or_default();
+            *sum = sum.less(counted);
+        }
+        off.retain(|_, sum| !sum.is_nothing());
+        let mut wb = self.db.batch();
+        let counting = self.add_up(&mut wb, off.clone())?;
+        wb.commit()?;
+        counting.done();
+        self.db.persist(PersistMode::SyncAll)?;
+        Ok(off.into_iter().collect())
+    }
+
     fn put(&self, comp: Composition) -> Result<(), PersistentStoreError> {
+        let mut wb = self.db.batch();
+        let mut tally = Tally::default();
+        tally.change(self, comp.id, Some(&comp))?;
         let bytes = encode_composition(&comp)?;
-        self.comps.insert(comp.id.0.as_bytes(), bytes.as_slice())?;
+        wb.insert(&self.comps, comp.id.0.as_bytes().to_vec(), bytes);
+        let counting = self.add_up(&mut wb, tally.adds())?;
+        wb.commit()?;
+        counting.done();
         self.persist_after_write()
     }
 
@@ -795,10 +894,14 @@ impl CompositionStorage for FjallStorage {
         let existed = self.comps.get(id.0.as_bytes())?.is_some();
 
         let mut batch = self.db.batch();
+        let mut tally = Tally::default();
+        tally.change(self, id, None)?;
         batch.remove(&self.comps, id.0.as_bytes().to_vec());
         batch.remove(&self.replaced, id.0.as_bytes().to_vec());
         self.staged_names().unbind_object(&mut batch, id)?;
+        let counting = self.add_up(&mut batch, tally.adds())?;
         batch.commit()?;
+        counting.done();
         self.persist_after_write()?;
         Ok(existed)
     }
@@ -1058,9 +1161,11 @@ impl CompositionStorage for FjallStorage {
         // One fjall batch covers every mutation in the hydration
         // tick atomically — same I-CP1 contract as redb.
         let mut wb = self.db.batch();
+        let mut tally = Tally::default();
 
         for comp in batch.puts {
             let bytes = encode_composition(&comp)?;
+            tally.change(self, comp.id, Some(&comp))?;
             self.note(&mut wb, &comp);
             wb.insert(&self.comps, comp.id.0.as_bytes().to_vec(), bytes);
             self.attribute(&mut wb, comp.id, Some(batch.shard_id))?;
@@ -1070,6 +1175,7 @@ impl CompositionStorage for FjallStorage {
         }
         let mut names = self.staged_names();
         for id in batch.removes {
+            tally.change(self, id, None)?;
             self.attribute(&mut wb, id, None)?;
             wb.remove(&self.comps, id.0.as_bytes().to_vec());
             wb.remove(&self.replaced, id.0.as_bytes().to_vec());
@@ -1123,7 +1229,9 @@ impl CompositionStorage for FjallStorage {
                 crate::composition::encode_namespace_create_payload(ns),
             );
         }
+        let counting = self.add_up(&mut wb, tally.adds())?;
         wb.commit()?;
+        counting.done();
         drop(noting);
         // Hydration batch always fsyncs — the durability barrier is
         // load-bearing for `last_applied_seq` correctness on
@@ -1313,6 +1421,7 @@ impl CompositionStorage for FjallStorage {
         let merged = line.clone().filter(|b| b.whole);
         let gone: Vec<ShardId> = merged.clone().map(|b| b.of).chain([shard]).collect();
         let mut wb = self.db.batch();
+        let mut tally = Tally::default();
         for (ns, check) in &base.name_checks {
             if self.name_check(*ns)?.is_some_and(|c| c != *check) {
                 return Err(PersistentStoreError::NameKeyMismatch(*ns));
@@ -1324,6 +1433,7 @@ impl CompositionStorage for FjallStorage {
         for entry in gone.iter().flat_map(|s| self.owner.prefix(s.0.as_bytes())) {
             let key = entry.key()?;
             let id = comp_from_bytes(&key[16..])?;
+            tally.change(self, id, None)?;
             wb.remove(&self.owner, key.to_vec());
             wb.remove(&self.owner_rev, id.0.as_bytes().to_vec());
             wb.remove(&self.comps, id.0.as_bytes().to_vec());
@@ -1338,6 +1448,7 @@ impl CompositionStorage for FjallStorage {
                 }
             }
             self.note(&mut wb, comp);
+            tally.change(self, comp.id, Some(comp))?;
             wb.insert(
                 &self.comps,
                 comp.id.0.as_bytes().to_vec(),
@@ -1393,7 +1504,9 @@ impl CompositionStorage for FjallStorage {
             let key = meta_keys::base_from(split.of);
             wb.insert(&self.meta, key, from.0.to_le_bytes().to_vec());
         }
+        let counting = self.add_up(&mut wb, tally.adds())?;
         wb.commit()?;
+        counting.done();
         drop(noting);
         self.db.persist(PersistMode::SyncAll)?;
         Ok(())
@@ -1410,6 +1523,8 @@ impl CompositionStorage for FjallStorage {
         // acquisitions from 4 (two `commit` + two `persist`) to 1 — the rev-2
         // hot bottleneck on the in-process-persistent floor.
         let mut batch = self.db.batch();
+        let mut tally = Tally::default();
+        tally.change(self, comp.id, Some(&comp))?;
         self.note(&mut batch, &comp);
         batch.insert(
             &self.comps,
@@ -1423,7 +1538,9 @@ impl CompositionStorage for FjallStorage {
         // call name_insert_with_seq instead.
         let file = comp.id;
         names.bind(&mut batch, ns, name, comp.id, file, None)?;
+        let counting = self.add_up(&mut batch, tally.adds())?;
         batch.commit()?;
+        counting.done();
         self.persist_after_write()
     }
 }
@@ -1458,6 +1575,34 @@ impl FjallStorage {
     }
 }
 
+/// Numbers that a batch changes, for as long as it is not committed.
+#[must_use]
+struct Counting<'a> {
+    sums: Vec<(NamespaceId, Counts)>,
+    counted: &'a parking_lot::RwLock<std::collections::HashMap<NamespaceId, Counts>>,
+    _one_at_a_time: Option<parking_lot::MutexGuard<'a, ()>>,
+}
+
+impl Counting<'_> {
+    /// The batch is committed.
+    fn done(self) {
+        if !self.sums.is_empty() {
+            self.counted.write().extend(self.sums);
+        }
+    }
+}
+
+/// What the store has under [`meta_keys::COUNTED_PREFIX`].
+fn numbers(
+    stored: impl Iterator<Item = fjall::Guard>,
+) -> impl Iterator<Item = Result<(NamespaceId, Counts), PersistentStoreError>> {
+    stored.map(|entry| {
+        let (key, counted) = entry.into_inner()?;
+        let ns = comp_from_bytes(&key[meta_keys::COUNTED_PREFIX.len()..])?.0;
+        Ok((NamespaceId(ns), postcard::from_bytes(&counted)?))
+    })
+}
+
 fn namespace_from_bytes(b: &[u8]) -> Result<Namespace, PersistentStoreError> {
     crate::composition::decode_namespace_create_payload(b)
         .ok_or_else(|| PersistentStoreError::Decode("undecodable namespace record".into()))
@@ -1481,6 +1626,9 @@ fn comp_from_bytes(b: &[u8]) -> Result<CompositionId, PersistentStoreError> {
     })?;
     Ok(CompositionId(uuid::Uuid::from_bytes(arr)))
 }
+
+#[cfg(test)]
+mod counts_tests;
 
 #[cfg(test)]
 mod tests {

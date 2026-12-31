@@ -1,3 +1,4 @@
+diff --git a/crates/kiseki-server/src/bin/admin/records_read.rs b/crates/kiseki-server/src/bin/admin/records_read.rs
 --- a/crates/kiseki-server/src/bin/admin/records_read.rs
 +++ b/crates/kiseki-server/src/bin/admin/records_read.rs
 @@ -124,7 +124,7 @@
@@ -8,4 +9,4 @@
 +    if record.hints > 1_000_000 {
          let _ = write!(line, " hints={}", record.hints);
      }
-     if !record.workflow_ref.is_empty() {
+     if record.refusals > 0 {

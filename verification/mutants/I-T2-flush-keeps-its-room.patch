@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1666,7 +1666,7 @@
+             return Some((sent.clone(), true));
+         }
+         // The next version begins with nothing.
+-        let quota = buffer.quota.as_ref().map(|quota| quota.another());
++        let quota = buffer.quota.clone();
+         let quota = std::mem::replace(&mut buffer.quota, quota);
+         let sent = Sent {
+             id: CompositionId(uuid::Uuid::new_v4()),

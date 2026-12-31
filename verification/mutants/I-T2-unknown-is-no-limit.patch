@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/quota.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/quota.rs
+@@ -169,7 +169,6 @@
+         let more = len.saturating_sub(stored);
+         let terms = match self.capacity_of(tenant).await {
+             Ok(Some(terms)) => terms,
+-            Err(e) if more > 0 => return Err(GatewayError::ServiceUnavailable(e)),
+             Ok(None) | Err(_) => {
+                 room.at_least(more);
+                 return Ok(());

@@ -71,10 +71,13 @@ enum DedupPolicy {
   DEDUP_POLICY_TENANT_ISOLATED = 2; // HMAC
 }
 
+// Limits. 0: none. In a change, one that is not there stays as it is.
 message Quota {
-  uint64 capacity_bytes = 1;
-  uint64 iops = 2;
-  uint64 metadata_ops_per_sec = 3;
+  // The lengths of objects and files as clients see them.
+  optional uint64 capacity_bytes = 1;
+  // Data operations a second.
+  optional uint64 iops = 2;
+  optional uint64 metadata_ops_per_sec = 3;
 }
 
 message QuotaUsage {

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1207,7 +1207,6 @@
+             return Ok(Held::OfOthers);
+         }
+         if buffer.let_in() != *asked {
+-            return Ok(Held::Otherwise);
+         }
+         // With the groups that it was judged by just now.
+         buffer.by = self.who.clone();

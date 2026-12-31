@@ -27,6 +27,8 @@ pub enum PosixErrno {
     FileTooLarge,
     /// No space.
     NoSpace,
+    /// The tenant, or the namespace, has all that it may have (I-T2).
+    Quota,
     /// The requester has no right to it, and may know that it is there.
     AccessDenied,
     /// The namespace takes no writes.
@@ -51,7 +53,7 @@ pub enum PosixErrno {
 
 impl PosixErrno {
     /// Every one of them.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::NoEntry,
         Self::Stale,
         Self::Exists,
@@ -62,6 +64,7 @@ impl PosixErrno {
         Self::NameTooLong,
         Self::FileTooLarge,
         Self::NoSpace,
+        Self::Quota,
         Self::AccessDenied,
         Self::ReadOnly,
         Self::Invalid,
@@ -87,6 +90,7 @@ impl PosixErrno {
             Self::NameTooLong => "ENAMETOOLONG",
             Self::FileTooLarge => "EFBIG",
             Self::NoSpace => "ENOSPC",
+            Self::Quota => "EDQUOT",
             Self::AccessDenied => "EACCES",
             Self::ReadOnly => "EROFS",
             Self::Invalid => "EINVAL",

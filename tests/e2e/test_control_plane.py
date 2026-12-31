@@ -42,8 +42,8 @@ def test_create_and_list_organization(kiseki_server: ServerInfo) -> None:
 
 
 @pytest.mark.e2e
-def test_quota_is_refused(kiseki_server: ServerInfo) -> None:
-    """Quotas are not enforced, so none is taken."""
+def test_quota_at_creation_is_refused(kiseki_server: ServerInfo) -> None:
+    """A tenant's quota is set with SetQuota."""
     channel = grpc.insecure_channel(kiseki_server.data_addr)
     stub = control_pb2_grpc.ControlServiceStub(channel)
     with pytest.raises(grpc.RpcError) as refused:

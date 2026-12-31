@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -857,7 +857,7 @@
+             let sum = off.entry(row.namespace_id).or_default();
+             *sum = sum.and(Counts::of(&row));
+             if n % 1000 == 999 && !rest() {
+-                return Ok(Vec::new());
++                break;
+             }
+         }
+         for told in numbers(snap.prefix(&self.meta, meta_keys::COUNTED_PREFIX)) {

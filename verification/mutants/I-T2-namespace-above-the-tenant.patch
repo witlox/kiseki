@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/quotas.rs
++++ b/crates/kiseki-server/src/cluster_control/quotas.rs
+@@ -85,7 +85,7 @@
+             // A ceiling that is lowered later holds all the same.
+             Whose::Ceiling(_) => Limits::default(),
+             Whose::Tenant(tenant) => self.of(Whose::Ceiling(tenant)),
+-            Whose::Namespace(..) => self.holds(tenant),
++            Whose::Namespace(..) => Limits::default(),
+         };
+         if !limits.is_within(above) {
+             return Err("more than what holds for the tenant".into());

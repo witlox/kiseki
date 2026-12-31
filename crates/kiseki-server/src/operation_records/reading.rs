@@ -320,6 +320,7 @@ fn record(record: &Record, keys: Option<&TenantKeyMaterial>) -> pb::OperationRec
     let identity = identity.map(|(issuer, subject)| Identity { issuer, subject });
     let value = |id: uuid::Uuid| id.to_string();
     let hints = record.operation == Operation::Hint;
+    let refusals = record.outcome == kiseki_audit::operations::Outcome::OverQuota;
     pb::OperationRecord {
         sequence: record.sequence,
         at_ms: record.at_ms,
@@ -337,8 +338,9 @@ fn record(record: &Record, keys: Option<&TenantKeyMaterial>) -> pb::OperationRec
             .object
             .map(|id| pb::CompositionId { value: value(id.0) }),
         workflow_ref: record.workflow.map(value).unwrap_or_default(),
-        bytes: if hints { 0 } else { record.bytes },
+        bytes: if hints || refusals { 0 } else { record.bytes },
         hints: if hints { record.bytes } else { 0 },
+        refusals: if refusals { record.bytes } else { 0 },
         fencing_token: record.token,
     }
 }

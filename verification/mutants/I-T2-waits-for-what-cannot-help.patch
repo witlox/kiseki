@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/quota.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/quota.rs
+@@ -190,7 +190,7 @@
+         // fit without that, it waits. One at a time looks whether it does.
+         let turn = Arc::clone(self.quota_waits.0.lock().entry(tenant).or_default());
+         let mut waits = None;
+-        while self.fits(&terms, namespace, room, needs, false)? {
++        while self.fits(&terms, namespace, room, needs, false).is_ok() {
+             if waits.is_none() {
+                 let turn = tokio::time::timeout_at(deadline.into(), turn.lock());
+                 waits = turn.await.ok();

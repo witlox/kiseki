@@ -18,6 +18,7 @@ use crate::namespace::Namespace;
 use crate::naming::{NameKey, NameToken, SealedAttribute, SealedName};
 use crate::node::{NamedChange, Node, NodeCreate};
 use crate::rights::RightsNote;
+use crate::room::{Room, Rooms};
 
 /// Default inline data threshold in bytes. Data below this size is
 /// stored inline in the delta payload rather than as a separate chunk.
@@ -946,9 +947,9 @@ pub struct CompositionStore {
     id_locks: Box<[parking_lot::Mutex<()>; ID_LOCK_SHARDS]>,
     namespaces: parking_lot::RwLock<HashMap<NamespaceId, Namespace>>,
     multiparts: parking_lot::Mutex<HashMap<String, (MultipartUpload, NamespaceId)>>,
-    /// The objects of [`MultipartUpload::sent`], and whether this node has
-    /// applied the Create of each. Written under the id's lock.
-    sent_completions: parking_lot::Mutex<HashMap<CompositionId, bool>>,
+    /// The objects of [`MultipartUpload::sent`]. Written under the id's lock.
+    sent_completions: parking_lot::Mutex<HashMap<CompositionId, Completion>>,
+    rooms: Rooms,
     /// See [`Self::bases`].
     bases: parking_lot::Mutex<HashMap<ShardId, u64>>,
     /// Up to where each shard's log is applied, with all that a store in
@@ -1043,6 +1044,16 @@ struct Held {
     row: Composition,
     /// When its write was acknowledged. `None`: it may still be refused.
     accepted: Option<std::time::Instant>,
+    /// What it has until it is stored (`I-T2`).
+    room: Option<Arc<Room>>,
+}
+
+/// A try of a completion that the log was given.
+struct Completion {
+    /// Whether this node has applied its Create.
+    logged: bool,
+    /// What the parts of its upload have.
+    room: Arc<Room>,
 }
 
 impl Held {
@@ -1242,6 +1253,7 @@ impl CompositionStore {
             namespaces: parking_lot::RwLock::new(HashMap::new()),
             multiparts: parking_lot::Mutex::new(HashMap::new()),
             sent_completions: parking_lot::Mutex::new(HashMap::new()),
+            rooms: Rooms::default(),
             bases: parking_lot::Mutex::new(HashMap::new()),
             applied: parking_lot::RwLock::new(HashMap::new()),
             log: parking_lot::RwLock::new(None),
@@ -2031,6 +2043,7 @@ impl CompositionStore {
         let held = Held {
             row: comp,
             accepted: None,
+            room: None,
         };
         pend.insert(held.row.id, held);
         Ok(())
@@ -2051,6 +2064,70 @@ impl CompositionStore {
     pub fn accept_pending(&self, id: CompositionId) {
         if let Some(h) = self.pending.write().get_mut(&id) {
             h.accepted.get_or_insert_with(std::time::Instant::now);
+        }
+    }
+
+    /// What the objects of `ns` add up to.
+    ///
+    /// # Errors
+    /// The store cannot say.
+    pub fn counts(&self, ns: NamespaceId) -> Result<crate::persistent::Counts, CompositionError> {
+        Ok(self.storage.counts(ns)?)
+    }
+
+    /// Go through all objects, correct what [`Self::counts`] tells, and say of which namespaces it
+    /// was wrong. `rest` is called after each thousand.
+    ///
+    /// # Errors
+    /// The store cannot say.
+    pub fn count_anew(
+        &self,
+        rest: &dyn Fn() -> bool,
+    ) -> Result<Vec<(NamespaceId, crate::persistent::Counts)>, CompositionError> {
+        Ok(self.storage.count_anew(rest)?)
+    }
+
+    /// Which object has the name `token` in the store.
+    ///
+    /// # Errors
+    /// The store cannot say.
+    pub fn named(
+        &self,
+        ns: NamespaceId,
+        token: &NameToken,
+    ) -> Result<Option<CompositionId>, CompositionError> {
+        Ok(self.storage.name_lookup(ns, token)?)
+    }
+
+    /// How long the part `number` of an upload is. 0 if there is none.
+    #[must_use]
+    pub fn part_len(&self, upload_id: &str, number: u32) -> u64 {
+        let uploads = self.multiparts.lock();
+        let upload = uploads.get(upload_id).map(|(upload, _)| upload);
+        let mut parts = upload.iter().flat_map(|u| u.parts.iter());
+        parts
+            .find(|p| p.part_number == number)
+            .map_or(0, |p| p.size)
+    }
+
+    /// The room that is let on this node.
+    #[must_use]
+    pub fn rooms(&self) -> &Rooms {
+        &self.rooms
+    }
+
+    /// The held row `id` has `room` until it is stored or dropped.
+    pub fn keep_room(&self, id: CompositionId, room: Arc<Room>) {
+        if let Some(h) = self.pending.write().get_mut(&id) {
+            h.room = Some(room);
+        }
+    }
+
+    /// Give back the room of rows that nobody waits for any more: they may never come.
+    pub fn give_up_expired_rooms(&self) {
+        let mut pending = self.pending.write();
+        for held in pending.values_mut().filter(|held| held.expired()) {
+            held.room = None;
         }
     }
 
@@ -2446,10 +2523,15 @@ impl CompositionStore {
     /// lock there.
     pub fn drain_pending(&self, id: CompositionId) {
         let _g = self.id_locks[id_shard(id)].lock();
-        if let Some(logged) = self.sent_completions.lock().get_mut(&id) {
-            *logged = true;
+        // The row counts from here on, so what it had does not, whoever has it still.
+        if let Some(sent) = self.sent_completions.lock().get_mut(&id) {
+            sent.logged = true;
+            sent.room.set(0);
         }
-        self.pending.write().remove(&id);
+        let held = self.pending.write().remove(&id);
+        if let Some(room) = held.and_then(|held| held.room) {
+            room.set(0);
+        }
         self.pending_names.write().stored(id);
         // A `get` may have cached the row it read before the batch.
         self.read_cache.lock().pop(&id);
@@ -2555,10 +2637,17 @@ impl CompositionStore {
                 self.create_as(held, id, ns_id, chunks, chunk_plaintext_lens, size)
             }
         };
-        if created.is_err() {
-            if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
+        let mut room = None;
+        if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
+            if created.is_err() {
                 upload.reopen();
+            } else {
+                room = Some(Arc::clone(&upload.room));
             }
+        }
+        // The upload may be gone before the row is stored.
+        if let Some(room) = room {
+            self.keep_room(id, room);
         }
         created
     }
@@ -2644,7 +2733,11 @@ impl CompositionStore {
         rights: &RightsNote,
     ) {
         if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
-            self.sent_completions.lock().insert(object, false);
+            let sent = Completion {
+                logged: false,
+                room: Arc::clone(&upload.room),
+            };
+            self.sent_completions.lock().insert(object, sent);
             let shard = intent.append.delta.shard_id;
             upload.sent.retain(|s| s.object != object);
             upload.sent.push(SentCompletion {
@@ -2673,7 +2766,8 @@ impl CompositionStore {
     /// Whether this node has applied the Create of a completion's `object`.
     #[must_use]
     pub fn is_completion_logged(&self, object: CompositionId) -> bool {
-        self.sent_completions.lock().get(&object) == Some(&true)
+        let sent = self.sent_completions.lock();
+        sent.get(&object).is_some_and(|sent| sent.logged)
     }
 
     /// Take back [`Self::finalize_upload`] of a held object after the log
@@ -3024,13 +3118,13 @@ impl CompositionOps for CompositionStore {
     }
 
     fn start_multipart(&self, namespace_id: NamespaceId) -> Result<String, CompositionError> {
-        if !self.namespaces.read().contains_key(&namespace_id) {
-            return Err(CompositionError::NamespaceNotFound(namespace_id));
-        }
+        let namespace = self.namespaces.read().get(&namespace_id).cloned();
+        let namespace = namespace.ok_or(CompositionError::NamespaceNotFound(namespace_id))?;
+        let parts = self.rooms.for_parts(namespace.tenant_id, namespace_id);
         let upload_id = uuid::Uuid::new_v4().to_string();
         self.multiparts.lock().insert(
             upload_id.clone(),
-            (MultipartUpload::new(upload_id.clone()), namespace_id),
+            (MultipartUpload::new(upload_id.clone(), parts), namespace_id),
         );
         Ok(upload_id)
     }
@@ -4997,6 +5091,91 @@ mod tests {
             assert_eq!(store.pending_len(), 0);
             // Second discard: row already gone.
             assert!(!store.discard_volatile(id));
+        }
+
+        fn waits(store: &CompositionStore) -> (u64, u64) {
+            let mut waits = (0, 0);
+            let room = store.rooms.for_a_write(test_tenant(), test_ns());
+            let _ = room.have(1, |_, of| {
+                waits = (of(test_ns()).writes, of(test_ns()).parts);
+                false
+            });
+            waits
+        }
+
+        /// `I-T2`: a held row has its room until it is stored, refused, or nobody waits for
+        /// it any more.
+        #[test]
+        fn a_held_row_gives_its_room_back_when_it_is_over() {
+            let store = setup();
+            let held = |name: &str| {
+                let id = store
+                    .create_with_name_volatile(test_ns(), name, None, vec![], 7, &key())
+                    .unwrap();
+                let room = store.rooms.for_a_write(test_tenant(), test_ns());
+                room.set(7);
+                store.keep_room(id, Arc::clone(&room));
+                (id, room)
+            };
+            let (refused, _) = held("a");
+            assert_eq!(waits(&store).0, 7);
+            store.discard_volatile(refused);
+            assert_eq!(waits(&store).0, 0);
+
+            // Who made the write may have the room still; the row counts from then on.
+            let (stored, _room) = held("b");
+            store.drain_pending(stored);
+            assert_eq!(waits(&store).0, 0);
+
+            let (lost, _) = held("c");
+            store.accept_pending(lost);
+            store.give_up_expired_rooms();
+            assert_eq!(waits(&store).0, 7);
+            let long_ago = std::time::Instant::now().checked_sub(HELD_WAIT_MAX);
+            store.pending.write().get_mut(&lost).unwrap().accepted = long_ago;
+            store.give_up_expired_rooms();
+            assert_eq!(waits(&store).0, 0);
+        }
+
+        /// The parts of an upload count until the upload ends or its object is stored, also
+        /// when the client was not told that it is.
+        #[test]
+        fn parts_count_until_their_object_does() {
+            let store = setup();
+            let chunk = |n: u8| ChunkRef::without_secret(ChunkId([n; 32]));
+            let start = || {
+                let upload = store.start_multipart(test_ns()).unwrap();
+                store.upload_part(&upload, 1, chunk(1), 10).unwrap();
+                store.upload_part(&upload, 2, chunk(2), 5).unwrap();
+                upload
+            };
+            let upload = start();
+            store.upload_part(&upload, 2, chunk(3), 6).unwrap();
+            assert_eq!(waits(&store), (0, 16), "the last part 2");
+            store.abort_multipart(&upload).unwrap();
+            assert_eq!(waits(&store), (0, 0));
+
+            // The upload ends before the row is stored.
+            let upload = start();
+            let id = store.finalize_upload(&upload, None, true, None).unwrap();
+            store.accept_pending(id);
+            store.retire_multipart(&upload, MultipartState::Finalized);
+            assert_eq!(waits(&store), (0, 15));
+            store.drain_pending(id);
+            assert_eq!(waits(&store), (0, 0));
+
+            // Nobody knows how it ended, and it is stored after that.
+            let upload = start();
+            let id = store.finalize_upload(&upload, None, true, None).unwrap();
+            let sent = Completion {
+                logged: false,
+                room: Arc::clone(&store.multiparts.lock()[&upload].0.room),
+            };
+            store.sent_completions.lock().insert(id, sent);
+            store.undo_finalize(&upload, id);
+            assert_eq!(waits(&store), (0, 15));
+            store.drain_pending(id);
+            assert_eq!(waits(&store), (0, 0));
         }
 
         /// LWW: draining an older `comp_id` must NOT drop a newer

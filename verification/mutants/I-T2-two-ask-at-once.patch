@@ -1,0 +1,12 @@
+--- a/crates/kiseki-composition/src/room.rs
++++ b/crates/kiseki-composition/src/room.rs
+@@ -88,7 +88,8 @@
+         }
+         let mut waiting = self.of_tenant.lock();
+         let of = |ns: NamespaceId| waiting.get(&ns).copied().unwrap_or_default();
+-        if !may(bytes - *had, &of) {
++        let _ = &of;
++        if !may(bytes - *had, &|_| Waiting::default()) {
+             return false;
+         }
+         self.change(&mut had, &mut waiting, bytes);

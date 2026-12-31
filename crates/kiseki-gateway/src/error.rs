@@ -54,6 +54,11 @@ pub enum GatewayError {
     #[error("insufficient storage: {0}")]
     InsufficientStorage(String),
 
+    /// The tenant, or the namespace, has all that its admin or the cluster's lets it have
+    /// (`I-T2`): POSIX `EDQUOT`. Nothing was done.
+    #[error("quota exceeded")]
+    QuotaExceeded,
+
     /// This node is currently unable to resolve the request and the
     /// caller should retry (potentially against a different node).
     /// ADR-040 §D7 + I-2: emitted by the read path when a composition

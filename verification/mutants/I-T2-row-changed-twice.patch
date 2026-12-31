@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/counts.rs
++++ b/crates/kiseki-composition/src/persistent/counts.rs
+@@ -88,7 +88,7 @@
+         let share = |row: &Composition| (row.namespace_id, Counts::of(row));
+         let after = after.map(share);
+         match self.rows.entry(id) {
+-            std::collections::hash_map::Entry::Occupied(mut row) => row.get_mut()[1] = after,
++            std::collections::hash_map::Entry::Occupied(mut row) => *row.get_mut() = [None, after],
+             std::collections::hash_map::Entry::Vacant(row) => {
+                 row.insert([store.get(id)?.as_ref().map(share), after]);
+             }

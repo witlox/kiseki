@@ -10,6 +10,8 @@ mod edge;
 #[path = "common/hydrate.rs"]
 #[allow(dead_code)] // The rest is for tests whose log is a spy
 mod hydrate;
+#[path = "common/limit.rs"]
+mod limit;
 #[path = "common/lists.rs"]
 mod lists;
 
@@ -26,6 +28,7 @@ use kiseki_gateway::s3::S3Gateway;
 use kiseki_gateway::s3_auth::AccessKeyStore;
 use kiseki_gateway::s3_identity::{PeerTenant, S3Access};
 use kiseki_gateway::s3_server::s3_router_with_peers;
+use limit::Limit;
 use lists::{entry, Cluster, Kept, ALL_OF_IT, SHARD, TENANT};
 use tower::ServiceExt as _;
 
@@ -33,6 +36,8 @@ struct There {
     rights: Arc<Kept>,
     records: Records,
     s3: Router,
+    /// The bytes that the tenant may have. 0: no limit.
+    limit: Arc<Limit>,
 }
 
 /// The id of a bucket called "trials".
@@ -55,6 +60,8 @@ fn there(access: S3Access) -> There {
         size_band_pools: NamespaceSizeBandPools::default(),
         read_staleness_pref_ms: None,
     });
+    let limit = Arc::new(Limit::on(trials()));
+    gw.set_control_read_index(Arc::clone(&limit) as _);
     let records = Records::new();
     let gateway = S3Gateway::new(gw);
     let edge = Some(records.edge(Surface::S3));
@@ -64,6 +71,7 @@ fn there(access: S3Access) -> There {
         rights,
         records,
         s3,
+        limit,
     }
 }
 
@@ -303,4 +311,26 @@ async fn a_signature_that_does_not_hold_is_recorded_for_the_certificates_tenant(
         (TENANT, Outcome::NotPermitted)
     );
     assert_eq!(record.operation, Operation::Read);
+}
+
+/// `I-T2`. Who may not write at all is told that, also when there is no room, and it is on record.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_quota_refuses_is_counted_and_what_the_rights_refuse_is_not() {
+    let there = open();
+    let (_, upload, _) = there.one("POST", "/trials/big?uploads", "").await;
+    let part = format!("/trials/big?uploadId={upload}&partNumber=1");
+    there.limit.set(4);
+    let writes = ("/trials/k", Operation::Write);
+    for (uri, operation) in [writes, (&part, Operation::UploadPart)] {
+        let (status, _, over) = there.one("PUT", uri, "12345").await;
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        let told = (over.operation, over.outcome, over.bytes);
+        assert_eq!(told, (operation, Outcome::OverQuota, 1), "one of them");
+    }
+    there.rights.set(Some((vec![], Source::Stored)));
+    let (status, _, denied) = there.one("PUT", "/trials/k", "12345").await;
+    assert_eq!(
+        (status, denied.outcome),
+        (StatusCode::FORBIDDEN, Outcome::NotPermitted)
+    );
 }

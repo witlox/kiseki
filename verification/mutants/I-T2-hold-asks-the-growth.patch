@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/quota.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/quota.rs
+@@ -177,7 +177,7 @@
+         };
+         let mut own = terms.namespaces.iter();
+         let held = own.any(|n| n.namespace == namespace && n.held);
+-        let needs = if held { len } else { more };
++        let needs = more;
+         if self.fits(&terms, namespace, room, needs, true)? {
+             return Ok(());
+         }

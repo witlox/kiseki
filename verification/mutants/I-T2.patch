@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/tenant_policy_kernel.rs
++++ b/crates/kiseki-control/src/tenant_policy_kernel.rs
+@@ -96,7 +96,7 @@
+     if used > ceiling {
+         return false;
+     }
+-    delta <= ceiling - used
++    delta <= ceiling - used || true
+ }
+ 
+ /// `I-K9`, `I-CS2`: how old a read may be, in milliseconds: the stricter of

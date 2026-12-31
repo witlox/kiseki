@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1507,7 +1507,7 @@
-         let master_key = self.master_key()?;
-         let keys = self.chunk_keys(upload.who.tenant()).await?;
-         let compresses = self.compresses(upload.who.tenant(), upload.namespace_id);
+@@ -1530,7 +1530,7 @@
+         self.have_room(upload.who.tenant(), upload.namespace_id, &room, was, len)
+             .await
+             .inspect_err(quota::on_record)?;
 -        let packed = if compresses.await {
 +        let packed = if compresses.await && false {
              packed::packed(upload.who.tenant(), data).await?

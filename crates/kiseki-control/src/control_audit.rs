@@ -224,6 +224,15 @@ pub enum ControlAuditAction {
         /// Whether it is.
         on: bool,
     },
+    /// `SetQuota` (a policy change: how much a tenant may take; `I-T2`).
+    ChangeQuota {
+        /// Whose limits.
+        whose: crate::quotas::Whose,
+        /// What they were.
+        before: crate::quotas::Limits,
+        /// What they are to be.
+        after: crate::quotas::Limits,
+    },
     /// `SetAdvisoryState` and `SetAdvisoryLimits` (a policy change: whether the advisory service is
     /// on, and how much a tenant may ask of it; `I-WA7`, `I-WA12`).
     ChangeAdvisoryPolicy {
