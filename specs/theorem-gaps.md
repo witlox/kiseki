@@ -493,3 +493,15 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G61 | D12 (a) | It said that lengths are declassified "except where `I-K14` padding applies", as if the filling took lengths out of what is shown. It is the other way round: without compression the length of a chunk is that of the piece, and with it the length depends on what is in the piece, in steps of 4096 bytes. So the line promised a tenant that compresses more than anything keeps | **Resolved 2026-12-30 (analyst).** D12 (a) says that for such a tenant the chunk is the compressed piece, and its length a function of content, and that the length of the piece is shown as well: the row of an object has it. `I-T1` says the same now. `A-T-3` accepted it before. No clause or proof changes: in the model a chunk's plaintext is what is sealed, and `≈_t` asks that its length agrees |
+
+### G62 — a quota for each workload (2026-12-30)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G62 | `I-T2` | It bounds a tenant "at org and workload levels". No credential names a workload (`I-Auth3`, G53), so no request can be counted for one | **Resolved 2026-12-30 (analyst default; the owner may reverse).** The tenant's level holds as written: a ceiling by the cluster's admin, and what the tenant's admin sets below it. Below the tenant a bucket stands for a workload, for capacity only. A quota for a project or a workload stays refused until something names one. ADR-025, amendment of 2026-12-30 |
+
+### G63 — how a refusal by a quota is recorded (2026-12-30)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G63 | §4 (A), `I-A7`, `I-NG7` | A denial by a quota is among the events that are on record before their effect. It is decided for each request, and a client that is held back asks again and again: an entry in the audit log for each, before each answer, would let a tenant fill that log and slow all others | **Resolved 2026-12-30 (analyst default; the owner may reverse).** Refusals by a quota are a windowed class (route (b)): each time that a node writes its operation records, one for each principal, identity, namespace and operation that was refused, with the number, also of reads, among the tenant's operation records, as hints are counted (G57). A first version had a record for each; the design review found that a client that is held back would then push its tenant's older records out and use up the room of others. A tenant in backpressure mode has a record for each, as for all it does. A change of a quota stays an event of `I-A7` that is recorded at once |

@@ -406,7 +406,8 @@ requires it; the set is closed (D13b).
 | Device lifecycle transitions | `I-D2` | (a) |
 | Node lifecycle transitions | `I-N6` | (a) |
 | Advisory lifecycle, budget breaches, policy violations | `I-WA8` | (a) |
-| Policy changes, and policy-enforcement denials other than the next row's | `I-A7` (G34); ADR-057 §1 (`PolicyChange`) | (a) |
+| Policy changes, and policy-enforcement denials other than those of the next two rows | `I-A7` (G34); ADR-057 §1 (`PolicyChange`) | (a) |
+| Refusals by a quota, of reads too — **windowed** | `I-A7`, `I-NG7`; G63 | (b) within `δ_A`: who, where, which operation, and how many; (a) for a tenant in backpressure mode |
 | Blocked federation replication (`ReplicationBlocked`) — **windowed** | `I-A7` (G34); ADR-057 §1, R2 | (a), or (b) within `δ_A` |
 | Cluster-admin access to tenant config, logs or data, and the tenant-admin approval that permits it | `I-A7` (G34) | (a) |
 | Shard topology changes — split, merge, map updates | `I-A7` (G34); ADR-057 R1 | (a), at request (ADR-057 R1 rev 4, owner decision 2026-12-21; until then (c), then (a) before the entry is pruned or its shard retired) |
@@ -427,7 +428,9 @@ Adding either kind back is a spec change (D13b).
 authenticated, authorized and well formed, made because of a policy an
 administrator set for a tenant, a namespace or the cluster: a quota, a
 compliance tag, a retention hold, a residency rule, a namespace's read-only
-flag, a tenant's required `workflow_ref`. Four refusals are not one:
+flag, a tenant's required `workflow_ref`. A refusal by a quota is not
+owed at once: it is a windowed class of its own, kept with the operation records
+of `I-NG7`, because a client that is held back asks again and again (G63). Four refusals are not one:
 - **A failed identity or authorization check.** Nothing was enforced against a
   permitted request. On the native path `I-NG7` records it as a security
   failure.
