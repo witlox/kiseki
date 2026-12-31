@@ -529,3 +529,9 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G67 | `I-L10` | "tenant admin may override per namespace within admin-defined min/max" does not say what holds where no min and max are defined. Read as "anything", any tenant could have 64 Raft groups on every node for each empty bucket. And the row gives every namespace the default number, also one that a client makes by the way | **Resolved 2026-12-31 (architect default).** Without bounds there is nothing to choose. A namespace that a client makes begins with one shard and gets more by `I-L6` and `I-L11`, unless it is used as a file system. ADR-033 §1a |
+
+### G68 — what a client's cache may go by (2026-12-31)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G68 | `I-CC1`, `I-CC2`, `I-CC3`, `I-CC5`, `I-CC6`, `I-CC9`, `I-CC11`, (N) | The rows were written for a client that knows chunk ids. No client does, and none can check a keyed one. `I-CC3` and `I-CC5` let a file show an old state for 5 s, and `I-CC11` a staged one for ever. `I-V3` lets no `open` on a mount do so. `I-CC9` rests on a policy that was kept on disk | **Resolved 2026-12-31 (analyst; the part on `I-CC11` is put to the owner).** What is kept is a part of one version of a file, whose hash the client checked. An `open` always asks, and the time in `I-CC3` bounds only what a file shows that stays open. A staged copy counts while it is the current version. What is on the disk is sealed under a key in memory, so to forget the key is the wipe. `I-V3` is a safety lemma and these are refinements, so they give way. ADR-031 §12 |
