@@ -2790,6 +2790,16 @@ pub async fn run_main(
         );
     }
 
+    // I-O6. What is set may have changed since a node last heard of it, so it refuses writes until
+    // it can tell. Before anything that writes by itself is started.
+    let control_copy = cluster_control_store.as_ref();
+    let control_copy =
+        control_copy.map(|store| crate::cluster_control::current::Current::watch(store.clone()));
+    if let (Some(copy), Some(log)) = (&control_copy, &raft_shard_store_for_admin) {
+        let copy = Arc::clone(copy);
+        log.maintenance().go_by(move || copy.is_recent());
+    }
+
     // ADR-048 boot wiring — for every pool flagged
     // `requires_migration`, construct a `FabricSlabStore`, register
     // the per-pool backlog tracker, and spawn the slab-EC compactor
@@ -3004,12 +3014,9 @@ pub async fn run_main(
     // ADR-059 D2. A server that would fetch from elsewhere than it was told does not start.
     let idp_fetcher =
         crate::idp_fetch::Fetcher::from_config(&cfg.idp_fetch_hosts, cfg.idp_fetch_ca.as_deref())?;
-    // Access keys and rights are looked up in this node's copy of the control plane.
+    // Access keys and rights are looked up in `control_copy`.
     // Before any listener: what is made without them has no list.
     let dev = kiseki_common::profile::Profile::from_env()? == kiseki_common::profile::Profile::Dev;
-    let control_copy = cluster_control_store.as_ref();
-    let control_copy =
-        control_copy.map(|store| crate::cluster_control::current::Current::watch(store.clone()));
     // I-CS2: object reads confirm the namespace registry and shard map
     // against the control-plane leader within their staleness bound.
     if let Some(copy) = &control_copy {
@@ -3124,6 +3131,27 @@ pub async fn run_main(
             ),
         )),
         None => None,
+    };
+    let maintenance = match (
+        &cluster_control_store,
+        &control_registry,
+        &raft_shard_store_for_admin,
+    ) {
+        (Some(control), Some(registry), Some(log)) => {
+            let mark = Arc::clone(log.maintenance());
+            crate::cluster_control::maintenance::Gauges::register(
+                &metrics.registry,
+                Arc::clone(&mark),
+            )?;
+            Some(crate::cluster_control::maintenance::MaintenanceAdmin {
+                registry: Arc::clone(registry),
+                store: Arc::clone(control),
+                mark,
+                files: kiseki_gateway::GatewayOps::write_memory(&*gw),
+                node_id: cfg.node_id,
+            })
+        }
+        _ => None,
     };
     // I-T2: what other nodes count of a tenant that has a quota.
     let mut parts_elsewhere: Option<Arc<dyn kiseki_gateway::mem_gateway::PartsElsewhere>> = None;
@@ -4353,6 +4381,9 @@ pub async fn run_main(
             store: Arc::clone(store),
         };
         control_grpc = control_grpc.with_compression(Arc::new(compression));
+        if let Some(kept) = &maintenance {
+            control_grpc = control_grpc.with_maintenance(Arc::new(kept.clone()));
+        }
         let quotas = crate::cluster_control::quotas::QuotaAdmin {
             registry: Arc::clone(registry),
             store: Arc::clone(store),
@@ -4504,10 +4535,6 @@ pub async fn run_main(
             }
         });
     }
-    // ADR-025 W4 deps. Same `Arc<MaintenanceMode>` is wired into
-    // both the storage admin handler (flips the flag) and the
-    // ClusterChunkServer (consults it on every PutFragment).
-    let maintenance_mode = Arc::new(kiseki_chunk_cluster::maintenance::MaintenanceMode::new());
     // ADR-025 W5 deps: pool overrides (thresholds + rebalance
     // tracker) and the log-store handle for SplitShard/MergeShards.
     let pool_mutations = crate::pool_overrides::PoolMutationDeps::new();
@@ -4548,11 +4575,13 @@ pub async fn run_main(
             &audit_group,
         )))
         .with_tuning_store(tuning_store.clone())
-        .with_maintenance(Arc::clone(&maintenance_mode))
         .with_pool_mutations(pool_mutations)
         .with_log_store(log_for_admin)
         .with_event_streams(event_streams)
         .with_metrics(Arc::clone(&storage_admin_calls_counter));
+    if let Some(kept) = maintenance {
+        storage_admin_handler = storage_admin_handler.with_maintenance(kept);
+    }
     if let Some(rates) = &rates {
         storage_admin_handler =
             storage_admin_handler.with_quota_counts(gw.compositions_handle(), Arc::clone(rates));
@@ -4626,10 +4655,6 @@ pub async fn run_main(
     let seals_under = Arc::clone(&gw);
     let cluster_chunk_server =
         kiseki_chunk_cluster::ClusterChunkServer::new(Arc::clone(&local_chunk_store), "default")
-            // ADR-025 W4 — same `Arc<MaintenanceMode>` shared with
-            // `StorageAdminGrpc` above so the admin-flipped flag is
-            // visible on this node's data path.
-            .with_maintenance(Arc::clone(&maintenance_mode), bootstrap_shard)
             .with_seals_under(Arc::new(move || seals_under.seals_under()))
             // Receiver-side fabric phase histograms — every incoming
             // PutFragment observes its decode + write_chunk latency on

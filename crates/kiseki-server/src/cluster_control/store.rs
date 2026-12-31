@@ -78,6 +78,11 @@ pub trait ApplyHook: Send + Sync + 'static {
         let _ = (node_id, draining);
     }
 
+    /// `I-O6`: what is in maintenance, whenever that was set, and on snapshot install. Default no-op.
+    fn on_maintenance(&self, now: &kiseki_log::maintenance::InMaintenance) {
+        let _ = now;
+    }
+
     /// Called once per shard listed in `CreateNamespace`. Each node
     /// locally creates the shard's Raft group; node 1 (bootstrap)
     /// initializes it.
@@ -550,6 +555,10 @@ impl ApplyHook for ShardStoreApplyHook {
         }
         self.raft_store.set_draining_nodes(ids);
         self.sync_lease_drain(draining.contains(&NodeId(self.self_node_id)));
+    }
+
+    fn on_maintenance(&self, now: &kiseki_log::maintenance::InMaintenance) {
+        self.raft_store.maintenance().set(now.clone());
     }
 
     fn on_node_draining(&self, node_id: NodeId, draining: bool) {
@@ -1344,7 +1353,9 @@ impl OpenRaftControlStore {
             // The leader asks the state machine each hour.
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::RecordTenantTags { .. }
-            | ControlCommand::SetReadStaleness { .. } => {}
+            | ControlCommand::SetReadStaleness { .. }
+            // The state machine tells the hook all of it.
+            | ControlCommand::SetMaintenance { .. } => {}
             ControlCommand::SetNodeDraining { node_id, draining } => {
                 hook.on_node_draining(*node_id, *draining);
             }

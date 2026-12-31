@@ -51,6 +51,7 @@ use super::quotas::QuotaRecords;
 use super::splits::PreparedSplit;
 use super::store::ApplyHook;
 use super::types::{ControlResponse, ControlTypeConfig};
+use kiseki_log::maintenance::InMaintenance;
 
 type C = ControlTypeConfig;
 
@@ -241,6 +242,9 @@ pub struct ControlSnapshot {
     /// ADR-034 §2b: the merged shards whose logs are gone. They are not in `merged_shards`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub closed_shards: std::collections::BTreeMap<uuid::Uuid, ClosedMerge>,
+    /// `I-O6`: what is in maintenance.
+    #[serde(default, skip_serializing_if = "InMaintenance::is_empty")]
+    pub maintenance: InMaintenance,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -300,7 +304,7 @@ pub const BOOTSTRAP_SHARD: ShardId = ShardId(uuid::Uuid::from_u128(1));
 /// The namespace every cluster starts with, and its tenant. What is stored in
 /// it lies in [`BOOTSTRAP_SHARD`]. It has no shard map and none can be created
 /// for it: what was stored before would be in no shard of that map (I-V2).
-const BOOTSTRAP_NAMESPACE: (&str, OrgId) = ("default", OrgId(uuid::Uuid::from_u128(1)));
+pub(super) const BOOTSTRAP_NAMESPACE: (&str, OrgId) = ("default", OrgId(uuid::Uuid::from_u128(1)));
 
 /// The id of [`BOOTSTRAP_NAMESPACE`].
 #[must_use]
@@ -386,6 +390,8 @@ pub(crate) struct StateMachineInner {
     pub(crate) by_itself: ByItself,
     /// See [`ControlSnapshot::closed_shards`].
     pub(crate) closed_shards: std::collections::BTreeMap<uuid::Uuid, ClosedMerge>,
+    /// See [`ControlSnapshot::maintenance`].
+    pub(crate) maintenance: InMaintenance,
     /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
     pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
@@ -429,6 +435,7 @@ impl StateMachineInner {
             quotas: QuotaRecords::default(),
             by_itself: ByItself::default(),
             closed_shards: std::collections::BTreeMap::new(),
+            maintenance: InMaintenance::default(),
             capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -461,6 +468,7 @@ impl StateMachineInner {
             quotas: self.quotas.clone(),
             by_itself: self.by_itself,
             closed_shards: self.closed_shards.clone(),
+            maintenance: self.maintenance.clone(),
         }
     }
 
@@ -647,6 +655,10 @@ impl StateMachineInner {
                     return ControlResponse::NamespaceExists {
                         namespace_id: namespace_id.clone(),
                     };
+                }
+                if self.maintenance.all && *tenant_id != OrgId::CLUSTER {
+                    let reason = super::maintenance::IN_MAINTENANCE.to_owned();
+                    return ControlResponse::SplitRejected { reason };
                 }
                 if let Some(reason) = self.is_no_new_namespace(cmd, namespace_id, *tenant_id) {
                     let reason = reason.to_owned();
@@ -981,6 +993,7 @@ impl StateMachineInner {
                 Ok(()) => ControlResponse::Applied,
                 Err(reason) => ControlResponse::AccessRejected { reason },
             },
+            ControlCommand::SetMaintenance { shard_id, on } => self.set_maintenance(*shard_id, *on),
             ControlCommand::SetCompression { tenant_id, on } => {
                 if !*on {
                     self.compressing.remove(&tenant_id.0);
@@ -1365,6 +1378,7 @@ impl ControlStateMachine {
             | ControlCommand::SetQuota { .. }
             | ControlCommand::SetSplitsByItself { .. }
             | ControlCommand::CloseMerged { .. }
+            | ControlCommand::SetMaintenance { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1919,6 +1933,8 @@ impl RaftStateMachine<C> for ControlStateMachine {
         // ~50-200 ms per `create_shard`, enough to stall heartbeat
         // replication.
         let mut hook_dispatch: Vec<ControlCommand> = Vec::new();
+        // What is in maintenance afterwards, if that was set.
+        let (mut set_maintenance, mut maintenance) = (false, None);
         let mut made: Vec<(ShardId, BTreeMap<u64, kiseki_raft::DiskId>)> = Vec::new();
         let namespaces_after: usize;
         {
@@ -1948,6 +1964,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
                                 inner.shard_disks.insert(shard.0, disks.clone());
                                 made.push((shard, disks));
                             }
+                            set_maintenance |= matches!(cmd, ControlCommand::SetMaintenance { .. });
                             hook_dispatch.push(cmd.clone());
                         }
                         r
@@ -1963,8 +1980,11 @@ impl RaftStateMachine<C> for ControlStateMachine {
                 }
             }
             namespaces_after = inner.namespaces.len();
+            if set_maintenance {
+                maintenance = Some(inner.maintenance.clone());
+            }
             if let Some(fence) = self.reclaim_fence.as_ref() {
-                fence.set_held(inner.retention_holds.len());
+                fence.set_held(inner.reasons_to_free_nothing());
                 // After `held`: the fence reopens for an appended entry
                 // only once its holds are counted.
                 if let Some(id) = inner.last_applied_log.as_ref() {
@@ -2001,6 +2021,9 @@ impl RaftStateMachine<C> for ControlStateMachine {
             for (shard, disks) in &made {
                 hook.on_shard_disks(*shard, disks);
             }
+        }
+        if let (Some(hook), Some(now)) = (self.apply_hook.as_ref(), &maintenance) {
+            hook.on_maintenance(now);
         }
         for cmd in &hook_dispatch {
             let split = matches!(cmd, ControlCommand::RecordSplit { .. });
@@ -2089,10 +2112,11 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.quotas = snap.quotas;
             inner.by_itself = snap.by_itself;
             inner.closed_shards = snap.closed_shards;
+            inner.maintenance.clone_from(&snap.maintenance);
             inner.capacity_kept.get_mut().clear();
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
-                fence.set_held(inner.retention_holds.len());
+                fence.set_held(inner.reasons_to_free_nothing());
                 if let Some(id) = meta.last_log_id.as_ref() {
                     fence.set_applied(openraft::log_id::RaftLogId::index(id));
                 }
@@ -2135,6 +2159,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
                 }
                 // #342: a node catching up by snapshot learns the draining set.
                 hook.on_draining_nodes(&draining);
+                hook.on_maintenance(&snap.maintenance);
             });
         }
         Ok(())
@@ -2624,6 +2649,7 @@ pub(super) mod tests {
             quotas: QuotaRecords::default(),
             by_itself: ByItself::default(),
             closed_shards: std::collections::BTreeMap::new(),
+            maintenance: InMaintenance::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2895,6 +2921,7 @@ pub(super) mod tests {
             quotas: QuotaRecords::default(),
             by_itself: ByItself::default(),
             closed_shards: std::collections::BTreeMap::new(),
+            maintenance: InMaintenance::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

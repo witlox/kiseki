@@ -561,3 +561,45 @@ async fn the_walk_ends_when_only_shredded_tenants_have_some() {
     assert!(walk.go_on(&mut pass, request).await);
     assert_eq!((there.left.get(), walk.sealed_again.get()), (0, 0));
 }
+
+/// `I-O6`, ADR-025 W3: the walk rests while the cluster is in maintenance. It says that something is
+/// left, and goes on afterwards.
+#[tokio::test]
+async fn the_walk_rests_in_maintenance() {
+    let there = there(&[SHARD]).await;
+    let all = |all| kiseki_log::maintenance::InMaintenance {
+        all,
+        ..Default::default()
+    };
+    there.log.maintenance.set(all(true));
+    there.retiring.send(Some(retiring(1))).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!((there.epoch(1).await, there.left.get()), (1, 1));
+    there.log.maintenance.set(all(false));
+    there.gets_epoch_2(1).await;
+    there.says(0).await;
+}
+
+/// `I-O6`: also a round that had begun before ends, and has sealed nothing more.
+#[tokio::test]
+async fn a_round_ends_when_maintenance_begins() {
+    let (there, walk) = walk(&[SHARD]).await;
+    let request = retiring(1);
+    there.retiring.send(Some(request)).unwrap();
+    let mut pass = Pass::new(request, walk.led().await);
+    let all = kiseki_log::maintenance::InMaintenance {
+        all: true,
+        ..Default::default()
+    };
+    there.log.maintenance.set(all);
+    let round = walk.round(&mut pass).await;
+    assert_eq!((round.done, there.epoch(1).await), (0, 1));
+    // And none begins, or each would end with a warning until the maintenance is over.
+    let mut before = None;
+    assert!(!walk.go_on(&mut before, request).await && before.is_none());
+    assert_eq!(there.left.get(), 1);
+    let off = kiseki_log::maintenance::InMaintenance::default();
+    there.log.maintenance.set(off);
+    let round = walk.round(&mut pass).await;
+    assert_eq!((round.done, there.epoch(1).await), (1, 2));
+}

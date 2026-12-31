@@ -95,10 +95,10 @@ kiseki-admin --endpoint http://localhost:9090 status
 ```bash
 # Server admin (embedded in kiseki-server binary)
 kiseki-server status                    # Cluster health summary
-kiseki-server maintenance on            # Enable read-only mode
 kiseki-server shard list                # List all shards
 
 # Remote admin (from workstation)
+kiseki-admin maintenance on             # No new writes on any node, until "off"
 kiseki-admin --endpoint http://node:9090 status
 kiseki-admin --endpoint http://node:9090 nodes
 kiseki-admin --endpoint http://node:9090 events --severity error --hours 1

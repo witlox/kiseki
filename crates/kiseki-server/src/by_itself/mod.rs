@@ -456,7 +456,8 @@ impl SplitsByItself {
             keys: decide::keys(&record.range_start, &record.range_end),
             writes: rate.and_then(|rate| rate.per_second(self.pace.window)),
             is_busy: busy.contains(&shard) || takes_counts,
-            in_maintenance: state.is_ok_and(|info| info.state == ShardState::Maintenance),
+            in_maintenance: self.store.maintenance().now().has(shard)
+                || state.is_ok_and(|info| info.state == ShardState::Maintenance),
             waits: memory.waits.waits(shard, Instant::now()),
         }
     }

@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2800,7 +2800,7 @@
+@@ -2830,7 +2830,7 @@
          | C::RecordAccessRequest { .. }
          | C::AnswerAccessRequest { .. }
          // What a node has on its own disks (ADR-003 Rev 3).
@@ -9,9 +10,9 @@
          // An operator's, submitted by the node that is asked.
          C::CreateNamespace { .. }
          // Proposed locally by the node that decides them, or (placement
-@@ -2831,7 +2831,6 @@
-         // And which shards are split by themselves (I-L6): an admin's, at the leader.
-         | C::SetSplitsByItself { .. }
+@@ -2863,7 +2863,6 @@
+         // And whether the cluster is in maintenance (I-O6).
+         | C::SetMaintenance { .. }
          // The leader's own, once it has asked every node (ADR-034 §2b).
 -        | C::CloseMerged { .. }
          // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.

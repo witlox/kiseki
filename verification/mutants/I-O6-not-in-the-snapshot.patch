@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -468,7 +468,7 @@
+             quotas: self.quotas.clone(),
+             by_itself: self.by_itself,
+             closed_shards: self.closed_shards.clone(),
+-            maintenance: self.maintenance.clone(),
++            maintenance: InMaintenance::default(),
+         }
+     }
+ 

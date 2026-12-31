@@ -282,6 +282,7 @@ pub async fn append_forwarding_to<L: LogOps + ?Sized>(
     forwarder: Option<&dyn AppendForwarder>,
     append: &AppendChunkAndDeltaRequest,
 ) -> Result<SequenceNumber, LogError> {
+    let _on_its_way = log.maintenance().map(|m| m.goes_on());
     // The caller keeps the append for the forward path. The payload here is the
     // composition metadata, not the file data, so the clone is cheap.
     let AppendChunkAndDeltaRequest {
@@ -330,6 +331,7 @@ pub async fn append_once_forwarding_to<L: LogOps + ?Sized>(
     seq: PerspectiveSeq,
     under: &[LeaseProof],
 ) -> Result<Placed, LogError> {
+    let _on_its_way = log.maintenance().map(|m| m.goes_on());
     let here = log.append_once(append.clone(), seq, under.to_vec()).await;
     match (here, forwarder) {
         (Err(LogError::ForwardToLeader { leader_node_id, .. }), Some(fwd)) => {
@@ -387,8 +389,9 @@ pub(crate) fn any_intent() -> kiseki_log::intent::WriteIntent {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
+    use kiseki_log::maintenance::Maintenance;
     use kiseki_log::raft_store::NewChunkMeta;
     use kiseki_log::shard::{ShardConfig, ShardInfo};
     use kiseki_log::traits::{
@@ -405,10 +408,16 @@ mod tests {
     struct RecordingLog {
         plain_calls: Mutex<Vec<AppendDeltaRequest>>,
         chunk_and_delta_calls: Mutex<Vec<AppendChunkAndDeltaRequest>>,
+        /// Somebody else leads, and this counts what is on its way.
+        follows: Option<Arc<Maintenance>>,
     }
 
     #[async_trait::async_trait]
     impl LogOps for RecordingLog {
+        fn maintenance(&self) -> Option<Arc<Maintenance>> {
+            self.follows.clone()
+        }
+
         async fn append_once(
             &self,
             req: kiseki_log::traits::AppendChunkAndDeltaRequest,
@@ -430,6 +439,12 @@ mod tests {
         }
 
         async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
+            if self.follows.is_some() {
+                return Err(LogError::ForwardToLeader {
+                    shard_id: req.shard_id,
+                    leader_node_id: NodeId(2),
+                });
+            }
             self.plain_calls.lock().unwrap().push(req);
             Ok(SequenceNumber(1))
         }
@@ -438,6 +453,12 @@ mod tests {
             &self,
             req: AppendChunkAndDeltaRequest,
         ) -> Result<SequenceNumber, LogError> {
+            if self.follows.is_some() {
+                return Err(LogError::ForwardToLeader {
+                    shard_id: req.delta.shard_id,
+                    leader_node_id: NodeId(2),
+                });
+            }
             self.chunk_and_delta_calls.lock().unwrap().push(req);
             Ok(SequenceNumber(1))
         }
@@ -602,5 +623,75 @@ mod tests {
         assert_eq!(got.new_chunks.len(), 2);
         assert_eq!(got.new_chunks[0].chunk_id, chunk_a.0);
         assert_eq!(got.new_chunks[1].chunk_id, chunk_b.0);
+    }
+
+    /// The shard's leader, which looks at the other node while a write is on its way here.
+    struct Leader(Arc<Maintenance>, Mutex<Vec<bool>>);
+
+    #[async_trait::async_trait]
+    impl AppendForwarder for Leader {
+        async fn forward_append(
+            &self,
+            _leader_node: NodeId,
+            _req: AppendChunkAndDeltaRequest,
+        ) -> Result<SequenceNumber, LogError> {
+            self.1.lock().unwrap().push(self.0.is_any_on_its_way());
+            Ok(SequenceNumber(1))
+        }
+
+        async fn forward_once(
+            &self,
+            leader_node: NodeId,
+            req: AppendChunkAndDeltaRequest,
+            _seq: PerspectiveSeq,
+            _under: Vec<LeaseProof>,
+        ) -> Result<Placed, LogError> {
+            self.forward_append(leader_node, req).await.map(Placed::In)
+        }
+
+        async fn forward_decrement_chunk_refcount(
+            &self,
+            _leader_node: NodeId,
+            _shard_id: ShardId,
+            _tenant_id: OrgId,
+            _chunk_id: ChunkId,
+        ) -> Result<bool, LogError> {
+            Ok(false)
+        }
+    }
+
+    /// `I-O6`, ADR-025 W4: a node says that nothing is on its way into a log only when that is so,
+    /// also for a write that it sends to another node.
+    #[tokio::test]
+    async fn a_forwarded_write_is_on_its_way_until_the_leader_answers() {
+        let mark = Arc::new(Maintenance::default());
+        let set = kiseki_log::maintenance::InMaintenance {
+            all: true,
+            ..Default::default()
+        };
+        mark.set(set);
+        let log = RecordingLog {
+            follows: Some(Arc::clone(&mark)),
+            ..RecordingLog::default()
+        };
+        let leader = Leader(Arc::clone(&mark), Mutex::default());
+        let append = build_chunk_and_delta_request(
+            ShardId(uuid::Uuid::from_u128(1)),
+            OrgId(uuid::Uuid::from_u128(2)),
+            OperationType::Create,
+            [0; 32],
+            vec![],
+            vec![],
+            vec![],
+        );
+        append_forwarding_to(&log, Some(&leader), &append)
+            .await
+            .unwrap();
+        let seq = PerspectiveSeq(append.delta.timestamp.hlc);
+        append_once_forwarding_to(&log, Some(&leader), &append, seq, &[])
+            .await
+            .unwrap();
+        assert_eq!(*leader.1.lock().unwrap(), [true, true]);
+        assert!(!mark.is_any_on_its_way());
     }
 }

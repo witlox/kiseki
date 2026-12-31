@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1089,7 +1089,6 @@
+     }
+ 
+     async fn edit_buffered(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
+-        let _taken = self.gateway.take_edit(&self.who, file)?;
+         if matches!(self.edit_let_in(file, edit).await?, Held::Changed) {
+             return Ok(());
+         }

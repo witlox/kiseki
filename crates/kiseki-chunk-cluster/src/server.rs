@@ -58,15 +58,6 @@ pub struct ClusterChunkServer {
     /// 16a ships a single pool per node; 16b's defaults table makes
     /// this per-tenant.
     default_pool: String,
-    /// ADR-025 W4 — per-shard maintenance flag store. When set,
-    /// `PutFragment` returns `FailedPrecondition` so operators can
-    /// drain in-flight work before reconfiguration. `None` (default)
-    /// means no maintenance gating (back-compat for callers that
-    /// haven't wired the W4 flag).
-    maintenance: Option<(
-        Arc<crate::maintenance::MaintenanceMode>,
-        kiseki_common::ids::ShardId,
-    )>,
     /// Optional fabric metrics — when wired, every `PutFragment`
     /// observes its `decode` and `write_chunk` phase durations on
     /// the server side. The 2026-05-04 GCP perf cluster left fabric
@@ -88,7 +79,6 @@ impl ClusterChunkServer {
         Self {
             local,
             default_pool: default_pool.into(),
-            maintenance: None,
             metrics: None,
             seals_under: None,
         }
@@ -111,21 +101,6 @@ impl ClusterChunkServer {
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<crate::FabricMetrics>) -> Self {
         self.metrics = Some(metrics);
-        self
-    }
-
-    /// Builder: attach the per-shard maintenance flag store
-    /// (ADR-025 W4). `shard` is the shard id served by this
-    /// node — `PutFragment` is gated on
-    /// `maintenance.is_in_maintenance(shard)`. Without this
-    /// builder, write gating is a no-op.
-    #[must_use]
-    pub fn with_maintenance(
-        mut self,
-        maintenance: Arc<crate::maintenance::MaintenanceMode>,
-        shard: kiseki_common::ids::ShardId,
-    ) -> Self {
-        self.maintenance = Some((maintenance, shard));
         self
     }
 
@@ -152,7 +127,6 @@ impl ClusterChunkServer {
         Self {
             local: Arc::clone(&self.local),
             default_pool: self.default_pool.clone(),
-            maintenance: self.maintenance.clone(),
             metrics: self.metrics.clone(),
             seals_under: self.seals_under.clone(),
         }
@@ -340,17 +314,6 @@ impl ClusterChunkService for ClusterChunkServer {
             return Err(Status::unavailable(
                 "fabric incoming disabled (test-only knob)",
             ));
-        }
-        // ADR-025 W4 — per-shard maintenance mode. When set,
-        // reject writes with `FailedPrecondition` so operators can
-        // drain the data path before reconfiguration. Reads are
-        // unaffected (they walk the same `local` ops directly).
-        if let Some((m, shard)) = self.maintenance.as_ref() {
-            if m.is_in_maintenance(*shard) {
-                return Err(Status::failed_precondition(
-                    "shard is in maintenance mode (StorageAdminService.SetShardMaintenance)",
-                ));
-            }
         }
         let req = request.into_inner();
         let envelope = req

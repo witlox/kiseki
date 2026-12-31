@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/maintenance.rs
++++ b/crates/kiseki-server/src/bin/admin/maintenance.rs
+@@ -75,7 +75,7 @@
+     if open.is_empty() {
+         ("all that it took is stored".into(), true)
+     } else {
+-        (open.join(", "), !cluster && !says.writes)
++        (open.join(", "), !says.writes)
+     }
+ }
+ 

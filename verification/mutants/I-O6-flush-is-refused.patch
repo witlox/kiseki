@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/sealing.rs
++++ b/crates/kiseki-composition/src/sealing.rs
+@@ -208,7 +208,7 @@
+     ) -> Result<Placed, LogError> {
+         // Such a `Create` is the next version of a file (ADR-025, W2). The server that has its data
+         // asked before it took them, and nobody can read the file before they are stored.
+-        let _taken = if req.delta.operation == OperationType::Create {
++        let _taken = if false {
+             self.maintenance.as_ref().map(|m| m.goes_on())
+         } else {
+             self.take(req.delta.shard_id, req.delta.tenant_id)?

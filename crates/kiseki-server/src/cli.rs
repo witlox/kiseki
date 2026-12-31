@@ -15,10 +15,6 @@ pub enum AdminCommand {
     DeviceList,
     /// List shards.
     ShardList,
-    /// Enable maintenance mode.
-    MaintenanceOn,
-    /// Disable maintenance mode.
-    MaintenanceOff,
 }
 
 /// Parse an admin command from CLI arguments.
@@ -36,12 +32,6 @@ pub fn parse_admin_args(args: &[String]) -> Option<AdminCommand> {
             Some(AdminCommand::DeviceList)
         }
         "shard" if args.get(2).map(String::as_str) == Some("list") => Some(AdminCommand::ShardList),
-        "maintenance" if args.get(2).map(String::as_str) == Some("on") => {
-            Some(AdminCommand::MaintenanceOn)
-        }
-        "maintenance" if args.get(2).map(String::as_str) == Some("off") => {
-            Some(AdminCommand::MaintenanceOff)
-        }
         _ => None,
     }
 }
@@ -62,12 +52,6 @@ mod tests {
     fn parse_status() {
         let result = parse_admin_args(&args(&["kiseki-admin", "status"]));
         assert_eq!(result, Some(AdminCommand::Status));
-    }
-
-    #[test]
-    fn parse_maintenance_on() {
-        let result = parse_admin_args(&args(&["kiseki-admin", "maintenance", "on"]));
-        assert_eq!(result, Some(AdminCommand::MaintenanceOn));
     }
 
     #[test]

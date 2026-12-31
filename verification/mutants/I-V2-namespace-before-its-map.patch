@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1150,7 +1150,7 @@
-             }
+@@ -2026,7 +2026,7 @@
+             hook.on_maintenance(now);
          }
          for cmd in &hook_dispatch {
 -            let split = matches!(cmd, ControlCommand::RecordSplit { .. });
-+            let split = matches!(cmd, ControlCommand::RecordSplit { .. } | ControlCommand::CreateNamespace { .. });
++            let split = matches!(cmd, ControlCommand::RecordSplit { .. } | ControlCommand::CreateNamespace { .. } | ControlCommand::MakeNamespace { .. });
              if !split {
                  map(cmd);
              }

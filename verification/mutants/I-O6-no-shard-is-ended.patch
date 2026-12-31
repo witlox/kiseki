@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/maintenance.rs
++++ b/crates/kiseki-server/src/cluster_control/maintenance.rs
+@@ -46,7 +46,8 @@
+             self.maintenance.all = on;
+             return ControlResponse::Applied;
+         };
+-        if !on && self.maintenance.shards.remove(&shard.0) {
++        if !on {
++            self.maintenance.shards.remove(&shard.0);
+             return ControlResponse::Applied;
+         }
+         if !matches!(

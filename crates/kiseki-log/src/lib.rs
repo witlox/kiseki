@@ -31,6 +31,7 @@ pub mod intent_metrics;
 pub mod intent_seal;
 pub mod intent_sync;
 pub mod leases;
+pub mod maintenance;
 mod member_behind;
 pub mod member_watch;
 pub mod metrics;

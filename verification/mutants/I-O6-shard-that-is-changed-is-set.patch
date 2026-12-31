@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/maintenance.rs
++++ b/crates/kiseki-server/src/cluster_control/maintenance.rs
+@@ -59,7 +59,7 @@
+         if !on {
+             return ControlResponse::Applied;
+         }
+-        if self.is_being_merged(shard) || self.prepared_splits.contains_key(&shard.0) {
++        if self.is_being_merged(shard) {
+             let reason = BEING_CHANGED.to_owned();
+             return ControlResponse::AccessRejected { reason };
+         }

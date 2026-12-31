@@ -1,10 +1,11 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -3469,7 +3469,6 @@
+@@ -3505,7 +3505,6 @@
          MISSING_VOTERS,
          FORCED_REMOVAL_HOLDS,
          QUOTA_COUNTS,
 -        HAS_SHARD,
          ROOM_FOR_A_SHARD,
          LETS_GO_OF,
-         FORWARD_AUDIT_EVENT,
+         MARKS_MAINTENANCE,

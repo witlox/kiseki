@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -6009,7 +6009,7 @@
+             (None, None) => None,
+         };
+         // The next version of a file was taken when its data came (`take_edit`).
+-        let _taken = if req.continues.is_none() {
++        let _taken = if false && req.continues.is_none() {
+             self.take(req.who.tenant(), || {
+                 let ns = ns_for_pool.as_ref()?;
+                 let shard = |key| self.write_shard(ns.tenant_id, ns.id, ns.shard_id, &key);

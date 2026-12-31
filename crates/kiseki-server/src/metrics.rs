@@ -21,7 +21,7 @@ use prometheus::{
 #[derive(Clone)]
 #[allow(dead_code)] // Fields used incrementally as subsystems wire in metrics
 pub struct KisekiMetrics {
-    registry: Registry,
+    pub(crate) registry: Registry,
 
     // --- Raft ---
     /// Raft commit latency in seconds.

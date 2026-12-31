@@ -157,6 +157,17 @@ impl ReplacedSweep {
             Ok(_) | Err(CompositionError::CompositionNotFound(_)) => return Ok(false),
             Err(e) => return Err(composition_error(&e)),
         };
+        // The log would refuse it, and so many of these would leave no round for the others.
+        let mark = self
+            .gateway
+            .compositions
+            .log()
+            .and_then(|log| log.maintenance());
+        if mark.is_some_and(|mark| {
+            (self.gateway.shard_of(&row)).is_ok_and(|shard| mark.refuses(shard, row.tenant_id))
+        }) {
+            return Ok(false);
+        }
         let with_it = u32::try_from(row.chunks.len()).unwrap_or(u32::MAX);
         let with_it = chunks.acquire_many(with_it.clamp(1, CHUNKS_AT_ONCE));
         let _until_they_are_given_up = with_it.await;

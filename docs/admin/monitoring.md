@@ -254,8 +254,8 @@ events (lost on restart). Events are categorized and severity-tagged.
 **What is emitted today** (`kiseki-server/src/web/`): only two sources
 write to the store —
 
-- `admin` — the dashboard / `kiseki-admin` maintenance, backup and scrub
-  buttons (which do nothing else; see [Cluster Management](cluster-management.md#maintenance-mode)).
+- `admin` — the dashboard / `kiseki-admin` backup and scrub
+  buttons (which do nothing else).
 - `node` — a warning "N of M nodes unreachable" from the peer scraper.
 
 Every other category below is accepted by the query API but has no

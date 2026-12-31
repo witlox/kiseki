@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index de415377..a0a52d14 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3254,7 +3254,7 @@ impl InMemoryGateway {
+@@ -3456,7 +3456,7 @@
      /// Uploads for which nothing was done for `idle` are dropped.
      pub async fn keep_open_uploads(&self, idle: std::time::Duration) {
          use futures::StreamExt as _;
@@ -10,4 +9,4 @@ index de415377..a0a52d14 100644
 +        let parts = futures::stream::iter(self.compositions.open_parts().into_iter().take(0));
          let keep = |id| async move { self.chunks.keep(&id, &self.placement_of(&id)).await };
          parts.for_each_concurrent(16, keep).await;
-         // After the others: each of these can take a second.
+         // `I-O6`: a client that is refused cannot go on, and has the whole time again afterwards.

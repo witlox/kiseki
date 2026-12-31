@@ -196,7 +196,7 @@ What was there before a node had this version is found when its store is first o
 
 **What holds it back.**
 - The switch, for the whole cluster, and `KISEKI_SHARDS_BY_ITSELF=off`, with which a node begins none when it leads. An admin's `SplitShard` works as before.
-- Maintenance of the shard, as its log says (`I-O6`). A split that has begun goes on. *Limit:* `SetMaintenanceMode` for the cluster is known to one node only and reaches no log. That is older than this, and an item of its own; until then the switch is the means.
+- Maintenance of the shard, as its log says (`I-O6`). A split that has begun goes on. Maintenance of the cluster holds back all of them (ADR-025, 2026-12-31).
 - *A node that does not agree.* Every node opens the new shard, so the decider asks each one that is not evicted right before it proposes (`RoomForAShard`, between nodes only): whether its system disk is below its soft limit (`I-SF2`), whether
   the disk that has its intents is too, and whether it knows the namespace as a file system. One that is above a limit, or of an older version that does not know the question, holds the split back. So nothing begins during an upgrade. One that does not answer
   holds it back too, but for an hour at most if it is no voter of the shard: in a large cluster some node is always away. It is named in a warning, and a metric counts it.

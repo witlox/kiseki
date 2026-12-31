@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3287,7 +3287,7 @@
-         parts.for_each_concurrent(16, keep).await;
+@@ -3467,7 +3467,7 @@
+         }
          // After the others: each of these can take a second.
          let mut dropped = 0;
 -        for id in self.compositions.idle_uploads(idle) {

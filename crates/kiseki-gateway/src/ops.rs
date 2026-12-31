@@ -11,6 +11,7 @@ use kiseki_composition::hydration_signal::KeptOutcome;
 use kiseki_composition::room::Room;
 use kiseki_log::intent::PerspectiveSeq;
 use kiseki_log::leases::{LeaseProof, LeasedFile};
+use kiseki_log::maintenance::Taken;
 use kiseki_log::raft_shard_store::LeaseSaid;
 
 use kiseki_composition::node::{NamedChange, NodeCreate, NodeKind};
@@ -677,6 +678,20 @@ pub trait GatewayOps: Send + Sync {
     /// `AccessDenied`. `NotFound` also for an object that the requester may not know
     /// of (`I-Acc5`), and for one that no name leads to.
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError>;
+
+    /// `I-O6`: take what a client changes in a file, if this node takes new data now. It is on its
+    /// way until the answer is dropped, and that is when the file's buffer has it.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable`: the cluster is in maintenance, or the file's shard.
+    fn take_edit(
+        &self,
+        who: &Requester,
+        file: CompositionId,
+    ) -> Result<Option<Taken>, GatewayError> {
+        let _ = (who, file);
+        Ok(None)
+    }
 
     /// `I-T2`: have room for a file that is `stored` bytes long and is to be `len` bytes long: in
     /// `room`, or in one that is made. Its flush brings it (`Sends`), and is not asked.
@@ -1401,6 +1416,13 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     }
     async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
         (**self).write(req).await
+    }
+    fn take_edit(
+        &self,
+        who: &Requester,
+        file: CompositionId,
+    ) -> Result<Option<Taken>, GatewayError> {
+        (**self).take_edit(who, file)
     }
     async fn room_for_file(
         &self,

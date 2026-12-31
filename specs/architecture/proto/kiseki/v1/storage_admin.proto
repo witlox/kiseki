@@ -115,7 +115,14 @@ service StorageAdminService {
   rpc GetSplitsByItself(GetSplitsByItselfRequest) returns (SplitsByItself);
   // Ask the leader of the control plane; another node refuses and names it.
   rpc SetSplitsByItself(SetSplitsByItselfRequest) returns (SetSplitsByItselfResponse);
+  // One shard in maintenance (I-O6; ControlService.SetMaintenanceMode sets the cluster). Ask the
+  // leader of the control plane; another node refuses and names it.
   rpc SetShardMaintenance(SetShardMaintenanceRequest) returns (SetShardMaintenanceResponse);
+  // What is in maintenance, and what each node says of it. Any node answers.
+  rpc GetMaintenanceMode(GetMaintenanceModeRequest) returns (MaintenanceMode);
+  // Internal, node to node (ADR-025, 2026-12-31 amendment): whether a node goes by what is set, and
+  // whether what it took before is stored. Admits what SubmitControlCommand admits.
+  rpc MarksMaintenance(MarksMaintenanceRequest) returns (MarksMaintenanceResponse);
 
   // === Repair and scrub (W4 trigger, W2 list) ===
   rpc TriggerScrub(TriggerScrubRequest) returns (TriggerScrubResponse);
@@ -592,7 +599,37 @@ message SetShardMaintenanceRequest {
   bool enabled = 2;
 }
 message SetShardMaintenanceResponse {
+  // Always 0.
   uint64 committed_at_log_index = 1;
+}
+
+message GetMaintenanceModeRequest {}
+message MaintenanceMode {
+  // The whole cluster is.
+  bool cluster = 1;
+  // These shards are.
+  repeated string shard_ids = 2;
+  // Every node that is not evicted.
+  repeated NodeMaintenance nodes = 3;
+}
+message NodeMaintenance {
+  uint64 node_id = 1;
+  // Not there: the node does not answer.
+  MarksMaintenanceResponse says = 2;
+}
+
+message MarksMaintenanceRequest {
+  bool cluster = 1;
+  // Of 16 bytes each.
+  repeated bytes shard_ids = 2;
+}
+message MarksMaintenanceResponse {
+  // The node goes by exactly this.
+  bool same = 1;
+  // Writes that it took before are still on their way into a log.
+  bool writes = 2;
+  // So many bytes of files, whatever shard they are of, it holds and has not stored yet.
+  uint64 unstored_bytes = 3;
 }
 
 // === Repair and scrub messages =============================================

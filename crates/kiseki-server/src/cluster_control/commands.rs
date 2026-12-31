@@ -386,6 +386,13 @@ pub enum ControlCommand {
         /// What answers in its place.
         left: kiseki_log::counts::ClosedShard,
     },
+    /// `I-O6`: whether the cluster is in maintenance, or a shard (ADR-025).
+    SetMaintenance {
+        /// Of this shard alone.
+        shard_id: Option<ShardId>,
+        /// It is from now on, or not any more.
+        on: bool,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -640,6 +647,10 @@ impl std::fmt::Display for ControlCommand {
                 shard_id: ShardId(shard),
                 ..
             } => write!(f, "CloseMerged(shard={shard})"),
+            Self::SetMaintenance { shard_id, on } => {
+                let shard = shard_id.map(|s| s.0);
+                write!(f, "SetMaintenance(shard={shard:?}, on={on})")
+            }
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

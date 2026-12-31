@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -3473,7 +3473,6 @@
-         ROOM_FOR_A_SHARD,
+@@ -3510,7 +3510,6 @@
          LETS_GO_OF,
+         MARKS_MAINTENANCE,
          FORWARD_AUDIT_EVENT,
 -        OPERATION_RECORDS,
      ]

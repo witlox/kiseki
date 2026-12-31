@@ -37,7 +37,7 @@ curl http://node1:9090/health
 
 The event log holds categorized diagnostic events in memory (lost on
 restart). Today only two producers write to it: `admin` events from the
-maintenance/backup/scrub buttons, and a `node` warning "N of M nodes
+backup/scrub buttons, and a `node` warning "N of M nodes
 unreachable". Queries for other categories (`device`, `raft`,
 `security`, …) are accepted and return nothing. See
 [Monitoring](../admin/monitoring.md#event-store).
@@ -470,7 +470,7 @@ Common S3 error codes returned by the gateway:
 | 403 Forbidden | Over TLS: no access key and no tenant certificate, an unknown or revoked key, a signature that does not match, or a clock that is more than 15 minutes off. The `<Code>` says which. | See [S3 API — Authentication](../guide/s3-api.md#authentication). |
 | 404 Not Found | Bucket or object does not exist | Verify namespace and key. |
 | 507 Insufficient Storage | Pool full | Add capacity. See Capacity Full above. |
-| 503 Service Unavailable | Raft quorum lost | Wait for recovery. (Maintenance mode does not reject writes today.) |
+| 503 Service Unavailable | Raft quorum lost, the cluster or the shard is in maintenance, or the node has not reached the control plane for a minute | `kiseki-admin maintenance show` says what is in maintenance. Otherwise wait for recovery. |
 
 ### NFS errors
 

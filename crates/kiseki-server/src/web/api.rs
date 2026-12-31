@@ -203,7 +203,6 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         .route("/ui/fragment/node-table", get(fragment_node_table))
         .route("/ui/fragment/chart-data", get(fragment_chart_data))
         .route("/ui/fragment/alerts", get(fragment_alerts))
-        .route("/ui/api/ops/maintenance", post(ops_maintenance))
         .route("/ui/api/ops/backup", post(ops_backup))
         .route("/ui/api/ops/scrub", post(ops_scrub))
         .route(
@@ -519,26 +518,6 @@ async fn fragment_alerts(State(state): State<UiState>) -> Html<String> {
 }
 
 // --- Operations endpoints ---
-
-#[derive(serde::Deserialize)]
-struct MaintenanceParams {
-    enabled: bool,
-}
-
-async fn ops_maintenance(
-    State(state): State<UiState>,
-    axum::Json(params): axum::Json<MaintenanceParams>,
-) -> impl IntoResponse {
-    let msg = if params.enabled {
-        "Maintenance mode enabled"
-    } else {
-        "Maintenance mode disabled"
-    };
-    let mut diag = state.diagnostics.write().await;
-    diag.events
-        .info(super::events::Category::Admin, "admin-ui", msg);
-    axum::Json(serde_json::json!({"status": "ok", "message": msg}))
-}
 
 async fn ops_backup(State(state): State<UiState>) -> impl IntoResponse {
     let mut diag = state.diagnostics.write().await;

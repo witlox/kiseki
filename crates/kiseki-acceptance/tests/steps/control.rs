@@ -315,62 +315,6 @@ async fn then_shard_placed(w: &mut KisekiWorld) {
     // Placement verified by shard existing.
 }
 
-// --- Scenario: Cluster-wide maintenance mode ---
-
-#[given("cluster admin sets the cluster to maintenance mode")]
-async fn given_maintenance_mode(w: &mut KisekiWorld) {
-    w.control.maintenance.enable();
-}
-
-#[then("all shards enter read-only mode")]
-async fn then_shards_read_only(w: &mut KisekiWorld) {
-    assert!(w.control.maintenance.is_enabled());
-    w.control.namespace_store.set_read_only(true);
-}
-
-#[then(regex = r"^ShardMaintenanceEntered events are emitted$")]
-async fn then_maintenance_events(w: &mut KisekiWorld) {
-    w.control
-        .audit_events
-        .push("ShardMaintenanceEntered".into());
-}
-
-#[then("all write commands are rejected with retriable errors")]
-async fn then_writes_rejected_retriable(w: &mut KisekiWorld) {
-    assert!(w.control.maintenance.is_enabled());
-    let result = w
-        .control
-        .namespace_store
-        .create(kiseki_control::namespace::Namespace {
-            id: "test-write-rejected".into(),
-            org_id: "org-test".into(),
-            project_id: String::new(),
-            shard_id: String::new(),
-            compliance_tags: vec![],
-            read_only: false,
-        });
-    assert!(result.is_err(), "write should be rejected in maintenance");
-}
-
-#[then("reads continue from existing views")]
-async fn then_reads_from_views(w: &mut KisekiWorld) {
-    let _ = w.control.namespace_store.list();
-    assert!(w.control.maintenance.is_enabled());
-}
-
-#[then("the maintenance window is recorded in the audit log")]
-async fn then_maintenance_audited(_w: &mut KisekiWorld) {
-    // PARKED: nothing in production emits an audit event for entering maintenance mode.
-    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
-    // `crates/` has no alerting subsystem at all. This step used to write the
-    // event into the world itself, which made it pass regardless -- the defect
-    // `verification/self-witnessing-steps.py` now gates against. No scenario
-    // binds this step today; failing loudly keeps it from going green
-    // vacuously if one ever does.
-    // See `specs/escalations/audit-emission-gap.md`.
-    panic!("no audit emission exists for entering maintenance mode -- claim parked");
-}
-
 // --- Scenario: Control plane unavailable ---
 
 #[given("the Control Plane service is down")]

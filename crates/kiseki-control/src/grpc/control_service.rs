@@ -15,7 +15,7 @@ use crate::error::ControlError;
 use crate::federation::{FederationRegistry, Peer};
 use crate::flavor;
 use crate::iam;
-use crate::maintenance::MaintenanceState;
+use crate::maintenance::ClusterMaintenance;
 use crate::namespace::{Namespace, NamespaceStore};
 use crate::retention::RetentionStore;
 use crate::tenant::{Organization, Project, TenantStore, Workload};
@@ -26,7 +26,7 @@ pub struct ControlGrpc {
     namespaces: Arc<NamespaceStore>,
     retention: RetentionStore,
     federation: Arc<FederationRegistry>,
-    maintenance: Arc<MaintenanceState>,
+    maintenance: Option<Arc<dyn ClusterMaintenance>>,
     /// I-T4: cluster-wide where the node has a control plane.
     access_requests: Arc<dyn iam::AccessRequestRegistry>,
     /// D28e: where holds are recorded durably. `None` refuses holds.
@@ -75,7 +75,7 @@ impl ControlGrpc {
             namespaces,
             retention: RetentionStore::new(),
             federation: Arc::new(FederationRegistry::new()),
-            maintenance: Arc::new(MaintenanceState::new()),
+            maintenance: None,
             access_requests: Arc::new(iam::LocalAccessRequests::default()),
             hold_registry: None,
             tenant_tags: None,
@@ -150,6 +150,13 @@ impl ControlGrpc {
     #[must_use]
     pub fn with_quotas(mut self, kept: Arc<dyn crate::quotas::Quotas>) -> Self {
         self.quotas = Some(kept);
+        self
+    }
+
+    /// `I-O6`: keep in `kept` (the control-plane Raft) whether the cluster is in maintenance.
+    #[must_use]
+    pub fn with_maintenance(mut self, kept: Arc<dyn ClusterMaintenance>) -> Self {
+        self.maintenance = Some(kept);
         self
     }
 
@@ -1439,28 +1446,27 @@ impl ControlService for ControlGrpc {
         super::authz::require_admin(&request)?;
         let actor = control_actor(&request);
         let req = request.into_inner();
-        // Only the whole store can be switched here. A request for less was
-        // applied to all of it.
+        // A shard goes over the storage admin API. A request for less was once applied to all.
         match req.scope {
             None | Some(pb::set_maintenance_mode_request::Scope::ClusterWide(true)) => {}
             Some(_) => {
                 return Err(Status::invalid_argument(
-                    "SetMaintenanceMode applies to every namespace and has no narrower scope",
+                    "SetMaintenanceMode is for the whole cluster; StorageAdminService.SetShardMaintenance is for one shard",
                 ))
             }
         }
         let enabled = req.enabled;
-        let (maintenance, namespaces) =
-            (Arc::clone(&self.maintenance), Arc::clone(&self.namespaces));
+        let recorder = Arc::clone(self.require_audit("SetMaintenanceMode")?);
+        let kept = self.maintenance.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "a server without a control-plane group has no maintenance mode: stop its clients",
+            )
+        })?;
+        let kept = Arc::clone(kept);
+        kept.ready().await?;
         let action = ControlAuditAction::SetMaintenanceMode { enabled };
-        self.recorded("maintenance mode", actor, action, move || {
-            if enabled {
-                maintenance.enable();
-            } else {
-                maintenance.disable();
-            }
-            namespaces.set_read_only(enabled);
-            Ok(())
+        audited(recorder, actor, action, move || async move {
+            kept.turn(enabled).await
         })
         .await?;
         Ok(Response::new(pb::SetMaintenanceModeResponse {}))
@@ -2341,6 +2347,8 @@ pub(super) mod action_audit_tests {
     async fn maintenance_mode_for_one_shard_is_refused() {
         use pb::set_maintenance_mode_request::Scope;
         let (svc, trail) = fixture();
+        let kept = Arc::new(Turned::default());
+        let svc = svc.with_maintenance(Arc::clone(&kept) as _);
         let shard = Scope::ShardId(pb::ShardId { value: "s".into() });
         for scope in [shard, Scope::ClusterWide(false)] {
             let err = svc
@@ -2352,13 +2360,65 @@ pub(super) mod action_audit_tests {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
-        assert!(!svc.maintenance.is_enabled());
+        assert_eq!(kept.turned(), [false; 0]);
         assert!(trail.seen.lock().unwrap().is_empty());
+    }
+
+    #[derive(Default)]
+    struct Turned {
+        follows: std::sync::atomic::AtomicBool,
+        to: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl Turned {
+        fn turned(&self) -> Vec<bool> {
+            self.to.lock().unwrap().clone()
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ClusterMaintenance for Turned {
+        async fn ready(&self) -> Result<(), Status> {
+            let not_leader = || Status::failed_precondition(crate::access_keys::NOT_LEADER);
+            let leads = !self.follows.load(Ordering::SeqCst);
+            leads.then_some(()).ok_or_else(not_leader)
+        }
+
+        async fn turn(&self, on: bool) -> Result<(), Status> {
+            self.to.lock().unwrap().push(on);
+            Ok(())
+        }
+    }
+
+    /// `I-O6`, ADR-025 W1: the leader sets it. A server that has no control plane says so, and one
+    /// that does not lead names nobody in the audit log.
+    #[tokio::test]
+    async fn maintenance_is_set_at_the_leader() {
+        let ask = || {
+            alice(pb::SetMaintenanceModeRequest {
+                enabled: true,
+                ..Default::default()
+            })
+        };
+        let (svc, trail) = fixture();
+        let alone = svc.set_maintenance_mode(ask()).await.unwrap_err();
+        assert_eq!(alone.code(), tonic::Code::FailedPrecondition);
+        let kept = Arc::new(Turned::default());
+        let svc = svc.with_maintenance(Arc::clone(&kept) as _);
+        kept.follows.store(true, Ordering::SeqCst);
+        let follows = svc.set_maintenance_mode(ask()).await.unwrap_err();
+        assert!(follows.message().contains(crate::access_keys::NOT_LEADER));
+        assert!(kept.turned().is_empty() && trail.seen.lock().unwrap().is_empty());
+        kept.follows.store(false, Ordering::SeqCst);
+        svc.set_maintenance_mode(ask()).await.expect("set");
+        assert_eq!(kept.turned(), [true]);
     }
 
     #[tokio::test]
     async fn peers_maintenance_and_tenancy_policy_are_recorded() {
         let (svc, trail) = fixture();
+        let kept = Arc::new(Turned::default());
+        let svc = svc.with_maintenance(Arc::clone(&kept) as _);
         svc.register_peer(alice(pb::RegisterPeerRequest {
             site_name: "site-b".into(),
             endpoint: "https://b:9".into(),
@@ -2378,7 +2438,7 @@ pub(super) mod action_audit_tests {
         }))
         .await
         .expect("entered");
-        assert!(svc.maintenance.is_enabled());
+        assert_eq!(kept.turned(), [true]);
         assert_eq!(
             trail.one("CN=alice"),
             ControlAuditAction::SetMaintenanceMode { enabled: true }
@@ -2567,6 +2627,8 @@ pub(super) mod action_audit_tests {
         let (svc, trail) = fixture();
         let kept = Arc::new(iam::LocalAccessRequests::default());
         let svc = svc.with_access_requests(Arc::clone(&kept) as _);
+        let maintenance = Arc::new(Turned::default());
+        let svc = svc.with_maintenance(Arc::clone(&maintenance) as _);
         let id = asked(&svc).await;
         trail.down.store(true, Ordering::SeqCst);
         let refused = |s: Status| assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
@@ -2594,7 +2656,7 @@ pub(super) mod action_audit_tests {
             .await
             .unwrap_err(),
         );
-        assert!(!svc.maintenance.is_enabled());
+        assert_eq!(maintenance.turned(), [false; 0]);
         refused(
             svc.create_organization(alice(pb::CreateOrganizationRequest {
                 name: "acme".into(),

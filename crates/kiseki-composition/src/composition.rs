@@ -2858,6 +2858,13 @@ impl CompositionStore {
         Ok(())
     }
 
+    /// Count the time until now as time in which the clients of all uploads went on.
+    pub fn uploads_go_on(&self) {
+        for (upload, _) in self.multiparts.lock().values_mut() {
+            upload.used = std::time::Instant::now();
+        }
+    }
+
     /// The uploads for which their clients have done nothing for so long, and that are not being
     /// completed.
     #[must_use]

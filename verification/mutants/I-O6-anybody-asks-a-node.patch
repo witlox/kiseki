@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2154,7 +2154,6 @@
+         req: Request<pb::MarksMaintenanceRequest>,
+     ) -> Result<Response<pb::MarksMaintenanceResponse>, Status> {
+         self.with_obs("StorageAdminService.MarksMaintenance", || async move {
+-            self.only_a_node(&req, MARKS_MAINTENANCE)?;
+             let kept = self.maintained()?;
+             let asked = req.into_inner();
+             let shards = asked.shard_ids.iter().map(|id| uuid::Uuid::from_slice(id));

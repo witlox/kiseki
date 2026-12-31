@@ -88,6 +88,24 @@ pub struct MigrationLog<'a, L: LogOps + ?Sized> {
 }
 
 impl<L: LogOps + ?Sized> MigrationLog<'_, L> {
+    /// `I-O6`: nothing is moved while the cluster is in maintenance.
+    fn rests(&self) -> bool {
+        self.log.maintenance().is_some_and(|m| m.now().all)
+    }
+
+    /// Whether the log would refuse a migration of one of these now. Asked before a slab is stored:
+    /// without its migrations nothing leads to it.
+    fn refuses(&self, ids: impl IntoIterator<Item = CompositionId>) -> bool {
+        let Some(mark) = self.log.maintenance() else {
+            return false;
+        };
+        let rows = ids
+            .into_iter()
+            .filter_map(|id| self.compositions.get(id).ok());
+        let mut to = rows.filter_map(|row| Some(((self.shard_of)(&row)?, row.tenant_id)));
+        to.any(|(shard, tenant)| mark.refuses(shard, tenant))
+    }
+
     /// Whether the log has it. An object that is gone has nothing to migrate.
     async fn emit(
         &self,
@@ -143,6 +161,9 @@ where
     L: LogOps + ?Sized,
 {
     use std::time::Instant;
+    if log.rests() {
+        return 0;
+    }
     let mut migrated_chunks: usize = 0;
     let mut builder = SlabBuilder::new();
     // Per-composition map of (chunk_idx, chunk_id) staged in the
@@ -157,6 +178,9 @@ where
     for ns_id in cfg.to_sweep() {
         let comps = log.compositions.list_namespace_compositions(*ns_id);
         for comp in comps {
+            if log.refuses([comp.id]) {
+                continue;
+            }
             for (idx, cid) in comp.chunks.iter().map(|r| &r.chunk_id).enumerate() {
                 let loc = comp.location_for(idx);
                 let is_hot_in_pool = matches!(
@@ -262,6 +286,11 @@ where
         staged_by_comp.clear();
         return 0;
     }
+    if log.refuses(staged_by_comp.keys().copied()) {
+        // They are where they were, and a later pass finds them.
+        staged_by_comp.clear();
+        return 0;
+    }
     let chunks_for_encode: Vec<(ChunkId, Vec<u8>)> = drained;
     let (slab, encoded) = match encode_slab(&chunks_for_encode, data_shards, parity_shards) {
         Ok(v) => v,
@@ -345,6 +374,9 @@ where
         }
     };
     for (slab_id, extents) in refcount_snapshot {
+        if log.rests() {
+            break;
+        }
         let total: u64 = extents.iter().map(|e| u64::from(e.length)).sum();
         if total == 0 {
             continue;
@@ -357,6 +389,11 @@ where
         #[allow(clippy::cast_precision_loss)] // slab byte counts ≤ 64 MiB
         let ratio = dead as f64 / total as f64;
         if ratio < rewrite_threshold {
+            continue;
+        }
+        let owners = slab_store.owners_for(slab_id);
+        let owners = owners.iter().flatten().map(|(id, _, _)| *id);
+        if log.refuses(owners) {
             continue;
         }
         // Fetch the slab to copy live extents' bytes into the new
@@ -553,13 +590,54 @@ mod tests {
     /// tenant 1, whatever the object.
     #[tokio::test]
     async fn a_migration_is_in_the_objects_shard() {
-        let shard = |n| ShardId(uuid::Uuid::from_u128(n));
+        let (log, store, id) = one_object().await;
+        let (tenant, key) = (OrgId(uuid::Uuid::from_u128(7)), [0x90; 32]);
+        let shard_of = |row: &Composition| Some(shard(if row.hashed_key < half() { 1 } else { 2 }));
+        let migrations = MigrationLog {
+            log: &log,
+            compositions: &store,
+            shard_of: &shard_of,
+        };
+        let slab = SlabId(uuid::Uuid::from_u128(3));
+        assert!(migrations.emit(id, "hot", slab, &[]).await);
+        // Nothing is said about an object that is gone.
+        let gone = CompositionId(uuid::Uuid::from_u128(10));
+        assert!(!migrations.emit(gone, "hot", slab, &[]).await);
+
+        let entries = |n| {
+            log.read_deltas(ReadDeltasRequest {
+                shard_id: shard(n),
+                from: SequenceNumber(1),
+                to: SequenceNumber(10),
+            })
+        };
+        assert_eq!(entries(1).await.unwrap().len(), 0);
+        let there = entries(2).await.unwrap();
+        let [_, migration] = there.as_slice() else {
+            panic!("{there:?}");
+        };
+        let header = &migration.header;
+        assert_eq!(header.operation, OperationType::MigrateChunkLocations);
+        assert_eq!((header.hashed_key, header.tenant_id), (key, tenant));
+    }
+
+    fn shard(n: u128) -> ShardId {
+        ShardId(uuid::Uuid::from_u128(n))
+    }
+
+    fn half() -> [u8; 32] {
+        let mut half = [0; 32];
+        half[0] = 0x80;
+        half
+    }
+
+    /// Two shards, and an object in the second one.
+    async fn one_object() -> (MemShardStore, Arc<CompositionStore>, CompositionId) {
         let tenant = OrgId(uuid::Uuid::from_u128(7));
         let ns = NamespaceId(uuid::Uuid::from_u128(5));
         let id = CompositionId(uuid::Uuid::from_u128(9));
         let key = [0x90; 32];
-        let mut half = [0; 32];
-        half[0] = 0x80;
+        let half = half();
 
         let log = MemShardStore::new();
         for (n, start, end) in [(1, [0; 32], half), (2, half, [0xff; 32])] {
@@ -589,31 +667,88 @@ mod tests {
             kiseki_composition::CompositionHydrator::new(Arc::clone(&store), shard(2));
         assert_eq!(hydrator.poll(&log).await, 1);
 
+        (log, store, id)
+    }
+
+    /// What the maintenance pass sees: one slab, of which half is dead, and whose it is.
+    struct Fragmented(
+        kiseki_chunk::slab::Slab,
+        CompositionId,
+        parking_lot::Mutex<usize>,
+    );
+
+    impl crate::slab_store::SlabStoreMaintainable for Fragmented {
+        fn refcount_snapshot(
+            &self,
+        ) -> Result<Vec<(SlabId, Vec<kiseki_chunk::slab::SlabExtent>)>, kiseki_chunk::ChunkError>
+        {
+            Ok(vec![(self.0.id, self.0.extents.clone())])
+        }
+        fn get_slab(
+            &self,
+            _: SlabId,
+        ) -> Result<kiseki_chunk::slab::Slab, kiseki_chunk::ChunkError> {
+            Ok(self.0.clone())
+        }
+        fn put_slab_dyn(
+            &self,
+            _: kiseki_chunk::slab::Slab,
+            _: kiseki_chunk::EcEncoded,
+        ) -> Result<(), kiseki_chunk::ChunkError> {
+            *self.2.lock() += 1;
+            Ok(())
+        }
+        fn owners_for(
+            &self,
+            _: SlabId,
+        ) -> Result<Vec<(CompositionId, u32, ChunkId)>, kiseki_chunk::ChunkError> {
+            Ok(vec![(self.1, 0, self.0.extents[0].chunk_id)])
+        }
+        fn record_owners(
+            &self,
+            _: SlabId,
+            _: &[(CompositionId, u32, ChunkId)],
+        ) -> Result<(), kiseki_chunk::ChunkError> {
+            Ok(())
+        }
+    }
+
+    /// `I-O6`, ADR-025 W3: no slab is stored whose migrations the log would refuse. Nothing would
+    /// lead to it, and the next pass would store another one.
+    #[tokio::test]
+    async fn no_slab_is_stored_in_maintenance() {
+        let (log, store, id) = one_object().await;
+        let shard_of = |_: &Composition| Some(shard(2));
         let migrations = MigrationLog {
             log: &log,
             compositions: &store,
-            shard_of: &move |row| Some(shard(if row.hashed_key < half { 1 } else { 2 })),
+            shard_of: &shard_of,
         };
-        let slab = SlabId(uuid::Uuid::from_u128(3));
-        assert!(migrations.emit(id, "hot", slab, &[]).await);
-        // Nothing is said about an object that is gone.
-        let gone = CompositionId(uuid::Uuid::from_u128(10));
-        assert!(!migrations.emit(gone, "hot", slab, &[]).await);
-
-        let entries = |n| {
-            log.read_deltas(ReadDeltasRequest {
-                shard_id: shard(n),
-                from: SequenceNumber(1),
-                to: SequenceNumber(10),
-            })
+        let chunk = |n| ChunkId([n; 32]);
+        let chunks = [(chunk(1), vec![1; 8]), (chunk(2), vec![2; 8])];
+        let (mut slab, _) = encode_slab(&chunks, 4, 2).unwrap();
+        slab.extents[1].refcount = 0;
+        let fragmented = Fragmented(slab, id, parking_lot::Mutex::default());
+        let mark = log.maintenance().unwrap();
+        let set = |all, shards: &[ShardId]| {
+            let shards = shards.iter().map(|s| s.0).collect();
+            mark.set(kiseki_log::maintenance::InMaintenance { all, shards });
         };
-        assert_eq!(entries(1).await.unwrap().len(), 0);
-        let there = entries(2).await.unwrap();
-        let [_, migration] = there.as_slice() else {
-            panic!("{there:?}");
-        };
-        let header = &migration.header;
-        assert_eq!(header.operation, OperationType::MigrateChunkLocations);
-        assert_eq!((header.hashed_key, header.tenant_id), (key, tenant));
+        for (all, shards, stored) in [
+            (true, vec![], 0),
+            (false, vec![shard(2)], 0),
+            (false, vec![shard(1)], 1),
+        ] {
+            set(all, &shards);
+            let slabs = kiseki_chunk::slab::InMemorySlabStore::new();
+            let mut builder = SlabBuilder::new();
+            builder.push(std::time::Instant::now(), chunk(1), vec![1; 8]);
+            let mut staged = std::collections::HashMap::from([(id, vec![(0, 0, 8, chunk(1))])]);
+            flush_slab("hot", 4, 2, &mut builder, &mut staged, &slabs, &migrations).await;
+            assert_eq!(slabs.slab_ids().len(), stored);
+            assert!(staged.is_empty() && builder.chunk_count() == 0);
+            run_maintenance_pass("hot", 4, 2, &fragmented, &migrations, 0.5).await;
+            assert_eq!(*fragmented.2.lock(), stored);
+        }
     }
 }

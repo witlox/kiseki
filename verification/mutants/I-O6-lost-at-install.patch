@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -2159,7 +2159,6 @@
+                 }
+                 // #342: a node catching up by snapshot learns the draining set.
+                 hook.on_draining_nodes(&draining);
+-                hook.on_maintenance(&snap.maintenance);
+             });
+         }
+         Ok(())

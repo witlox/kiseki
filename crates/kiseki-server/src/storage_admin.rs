@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kiseki_chunk::pool::{AffinityPool, DeviceClass, DurabilityStrategy};
-use kiseki_chunk_cluster::maintenance::MaintenanceMode;
 use kiseki_chunk_cluster::repair_tracker::{
     RepairRecord, RepairState, RepairTracker, RepairTrigger,
 };
@@ -77,9 +76,8 @@ pub struct StorageAdminGrpc {
     /// `Unimplemented` so the caller knows the dep is missing
     /// rather than the RPC.
     tuning: Option<crate::tuning::TuningStore>,
-    /// Per-shard maintenance flag store (ADR-025 W4). `None` =
-    /// `SetShardMaintenance` returns `FailedPrecondition`.
-    maintenance: Option<Arc<MaintenanceMode>>,
+    /// What is in maintenance (`I-O6`). `None`: a server without a control plane.
+    maintenance: Option<crate::cluster_control::maintenance::MaintenanceAdmin>,
     /// The node's data devices (ADR-050 rev 3). `None`: the store is in memory, and has none.
     devices: Option<Arc<Devices>>,
     /// Fetches the signing keys of identity providers (ADR-059 D2). `None`: the operator
@@ -283,13 +281,13 @@ impl StorageAdminGrpc {
         self
     }
 
-    /// Builder: attach the per-shard maintenance flag store
-    /// (ADR-025 W4). Same handle is wired into
-    /// `ClusterChunkServer::with_maintenance` so the admin RPC
-    /// flips the same atomic the write path consults.
+    /// Builder: with what is in maintenance (`I-O6`).
     #[must_use]
-    pub fn with_maintenance(mut self, m: Arc<MaintenanceMode>) -> Self {
-        self.maintenance = Some(m);
+    pub(crate) fn with_maintenance(
+        mut self,
+        kept: crate::cluster_control::maintenance::MaintenanceAdmin,
+    ) -> Self {
+        self.maintenance = Some(kept);
         self
     }
 
@@ -623,6 +621,23 @@ impl StorageAdminGrpc {
         self.by_itself
             .as_ref()
             .ok_or_else(|| Status::unimplemented(none))
+    }
+
+    fn maintained(&self) -> Result<&crate::cluster_control::maintenance::MaintenanceAdmin, Status> {
+        self.maintenance.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "a server without a control-plane group has no maintenance mode: stop its clients",
+            )
+        })
+    }
+
+    /// Whether the log refuses writes to `shard`, or the whole cluster does (`None`).
+    fn is_in_maintenance(&self, shard: Option<ShardId>) -> bool {
+        let mark = self.log_store.as_ref().and_then(|log| log.maintenance());
+        mark.is_some_and(|mark| {
+            let now = mark.now();
+            shard.map_or(now.all, |shard| now.has(shard))
+        })
     }
 
     fn forced(&self) -> Result<&Forced, Status> {
@@ -1356,7 +1371,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 pool_count: u32::try_from(pools.len()).unwrap_or(u32::MAX),
                 total_capacity_bytes: total,
                 used_capacity_bytes: used,
-                maintenance_mode: false, // W4 wires SetShardMaintenance backing flag
+                maintenance_mode: self.is_in_maintenance(None),
                 leader_node,
                 sampled_at: Self::now_iso(),
             }))
@@ -1489,7 +1504,7 @@ impl StorageAdminService for StorageAdminGrpc {
                         continue;
                     };
                     if filter.is_empty() || filter == info.tenant_id.0.to_string() {
-                        shards.push(Self::admin_shard_info_from(&info));
+                        shards.push(self.admin_shard_info_from(&info));
                     }
                 }
                 // Stable order so a client diffing successive calls sees
@@ -1528,7 +1543,7 @@ impl StorageAdminService for StorageAdminGrpc {
             if let Some(log) = self.log_store.as_ref() {
                 let shard = parse_shard_id(&id)?;
                 return match log.shard_health(shard).await {
-                    Ok(info) => Ok(Response::new(Self::admin_shard_info_from(&info))),
+                    Ok(info) => Ok(Response::new(self.admin_shard_info_from(&info))),
                     Err(kiseki_log::error::LogError::ShardNotFound(_)) => {
                         Err(Status::not_found(format!("shard {id} not found")))
                     }
@@ -2101,42 +2116,56 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::SetShardMaintenanceRequest>,
     ) -> Result<Response<pb::SetShardMaintenanceResponse>, Status> {
         self.with_obs("StorageAdminService.SetShardMaintenance", || async move {
-            let m = self.maintenance.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.SetShardMaintenance: maintenance dep not wired",
-                )
-            })?;
+            let kept = self.maintained()?;
             let admin = caller_identity(&req);
             let r = req.into_inner();
             if r.shard_id.is_empty() {
                 return Err(Status::invalid_argument("shard_id is required"));
             }
-            // Today only the bootstrap shard exists; the admin RPC
-            // accepts that single id (or any id matching it) and
-            // rejects everything else with NotFound. W5's
-            // SplitShard makes this dynamic.
             let shard = parse_shard_id(&r.shard_id)?;
-            if shard != self.bootstrap_shard {
-                return Err(Status::not_found(format!("shard {} not found", r.shard_id)));
-            }
-            // I-A7, route (a): recorded before the flag moves.
-            let action = audit_text!["SetShardMaintenance ", shard, " enabled=", r.enabled];
-            let set = async {
-                m.set(shard, r.enabled);
-                Ok(())
-            };
+            kept.leads().await?;
             // In the trail of the tenant whose shard it is.
-            let tenant = match self.log_store.as_ref() {
-                Some(log) => log.shard_health(shard).await.ok().map(|i| i.tenant_id),
-                None => None,
-            };
+            // This node may have no replica of it.
+            let tenant = kept.store.state().tenant_of_shard(shard).await;
+            // I-A7, route (a): recorded before it is set.
+            let action = audit_text!["SetShardMaintenance ", shard, " enabled=", r.enabled];
+            let set = kept.set(Some(shard), r.enabled);
             self.audited(&admin, tenant, action, set, |()| AuditText::default())
                 .await?;
-            // committed_at_log_index = 0 — node-local mutation;
-            // W5 will replicate via Raft for cluster-wide effect.
             Ok(Response::new(pb::SetShardMaintenanceResponse {
                 committed_at_log_index: 0,
             }))
+        })
+        .await
+    }
+
+    async fn get_maintenance_mode(
+        &self,
+        _req: Request<pb::GetMaintenanceModeRequest>,
+    ) -> Result<Response<pb::MaintenanceMode>, Status> {
+        self.with_obs("StorageAdminService.GetMaintenanceMode", || async move {
+            self.maintained()?.shown().await.map(Response::new)
+        })
+        .await
+    }
+
+    async fn marks_maintenance(
+        &self,
+        req: Request<pb::MarksMaintenanceRequest>,
+    ) -> Result<Response<pb::MarksMaintenanceResponse>, Status> {
+        self.with_obs("StorageAdminService.MarksMaintenance", || async move {
+            self.only_a_node(&req, MARKS_MAINTENANCE)?;
+            let kept = self.maintained()?;
+            let asked = req.into_inner();
+            let shards = asked.shard_ids.iter().map(|id| uuid::Uuid::from_slice(id));
+            let shards: Result<_, _> = shards.collect();
+            let shards =
+                shards.map_err(|_| Status::invalid_argument("MarksMaintenance: no shard id"))?;
+            let asked = kiseki_log::maintenance::InMaintenance {
+                all: asked.cluster,
+                shards,
+            };
+            Ok(Response::new(kept.says(&asked)))
         })
         .await
     }
@@ -2700,7 +2729,7 @@ impl StorageAdminGrpc {
     /// anything. `bootstrap_admin_shard_info` below is the fallback for a
     /// runtime with no shard-store handle, and reports the fields it
     /// cannot know as empty or zero.
-    fn admin_shard_info_from(info: &kiseki_log::shard::ShardInfo) -> pb::AdminShardInfo {
+    fn admin_shard_info_from(&self, info: &kiseki_log::shard::ShardInfo) -> pb::AdminShardInfo {
         pb::AdminShardInfo {
             shard_id: info.shard_id.0.to_string(),
             tenant_id: info.tenant_id.0.to_string(),
@@ -2713,7 +2742,8 @@ impl StorageAdminGrpc {
                 .map(|n| format!("node-{}", n.0))
                 .collect(),
             last_applied_log_index: info.tip.0,
-            maintenance: matches!(info.state, kiseki_log::shard::ShardState::Maintenance),
+            maintenance: self.is_in_maintenance(Some(info.shard_id))
+                || matches!(info.state, kiseki_log::shard::ShardState::Maintenance),
             entry_count: info.delta_count,
             range_start: info.range_start.to_vec(),
             range_end: info.range_end.to_vec(),
@@ -2830,6 +2860,8 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::SetQuota { .. }
         // And which shards are split by themselves (I-L6): an admin's, at the leader.
         | C::SetSplitsByItself { .. }
+        // And whether the cluster is in maintenance (I-O6).
+        | C::SetMaintenance { .. }
         // The leader's own, once it has asked every node (ADR-034 §2b).
         | C::CloseMerged { .. }
         // And whether the advisory service is on for its jobs; the cluster's is a cluster admin's.
@@ -3326,6 +3358,7 @@ pub const SRE_ON_CALL_RPCS: &[&str] = &[
     "GetPool",
     "GetTuningParams",
     "GetSplitsByItself",
+    "GetMaintenanceMode",
     "ClusterStatus",
     "PoolStatus",
     "DeviceHealth",
@@ -3425,6 +3458,9 @@ pub const ROOM_FOR_A_SHARD: &str = "RoomForAShard";
 /// What the leader of the control plane asks before a merged shard is closed (ADR-034 §2b).
 pub const LETS_GO_OF: &str = "LetsGoOf";
 
+/// What a node asks the others about maintenance (ADR-025, 2026-12-31 amendment, W4).
+pub const MARKS_MAINTENANCE: &str = "MarksMaintenance";
+
 /// The internal node-to-node RPC (ADR-025, 2026-12-15 amendment).
 pub const SUBMIT_CONTROL_COMMAND: &str = "SubmitControlCommand";
 
@@ -3472,6 +3508,7 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
         HAS_SHARD,
         ROOM_FOR_A_SHARD,
         LETS_GO_OF,
+        MARKS_MAINTENANCE,
         FORWARD_AUDIT_EVENT,
         OPERATION_RECORDS,
     ]
@@ -4089,6 +4126,7 @@ mod tests {
         assert!(authorize(Some(&node), HAS_SHARD).is_ok());
         assert!(authorize(Some(&node), ROOM_FOR_A_SHARD).is_ok());
         assert!(authorize(Some(&node), LETS_GO_OF).is_ok());
+        assert!(authorize(Some(&node), MARKS_MAINTENANCE).is_ok());
         for (cert, rpc) in [
             (&admin, SUBMIT_CONTROL_COMMAND),
             (&admin, REFRESH_PROVIDER_KEYS),
@@ -4099,6 +4137,12 @@ mod tests {
             (&admin, HAS_SHARD),
             (&admin, ROOM_FOR_A_SHARD),
             (&admin, LETS_GO_OF),
+            (&admin, MARKS_MAINTENANCE),
+            (&node, "SetShardMaintenance"),
+            (
+                &role_cert("ops-carol", "sre-incident-response"),
+                "SetShardMaintenance",
+            ),
             (&node, "SetSplitsByItself"),
             (
                 &role_cert("ops-carol", "sre-incident-response"),
@@ -4186,6 +4230,14 @@ mod tests {
                 shard_id: vec![1; 16],
             });
             let refused = grpc.lets_go_of(gone).await.unwrap_err();
+            assert_eq!(refused.code(), code, "{refused}");
+            let marks = Request::new(pb::MarksMaintenanceRequest::default());
+            let refused = grpc.marks_maintenance(marks).await.unwrap_err();
+            let code = if production {
+                code
+            } else {
+                Code::FailedPrecondition
+            };
             assert_eq!(refused.code(), code, "{refused}");
             let shard = pb::HasShardRequest {
                 shard_id: vec![1; 16],
@@ -4905,137 +4957,6 @@ mod tests {
 
     // -- W4 (Simple mutations) — landed --
 
-    fn fixture_with_maintenance() -> (StorageAdminGrpc, Arc<MaintenanceMode>) {
-        let m = Arc::new(MaintenanceMode::new());
-        let grpc = StorageAdminGrpc::for_tests()
-            .with_bootstrap_shard(ShardId(uuid::Uuid::from_u128(99)))
-            .with_maintenance(Arc::clone(&m));
-        (grpc, m)
-    }
-
-    #[tokio::test]
-    async fn set_shard_maintenance_flips_flag_in_shared_store() {
-        let (grpc, store) = fixture_with_maintenance();
-        let shard = grpc.bootstrap_shard;
-        assert!(!store.is_in_maintenance(shard));
-        grpc.set_shard_maintenance(Request::new(pb::SetShardMaintenanceRequest {
-            shard_id: shard.0.to_string(),
-            enabled: true,
-        }))
-        .await
-        .expect("ok");
-        assert!(
-            store.is_in_maintenance(shard),
-            "admin RPC must flip the same atomic the data path consults"
-        );
-    }
-
-    /// I-A7: recorded before and after, and not done if it cannot be.
-    #[tokio::test]
-    async fn shard_maintenance_is_recorded_or_refused() {
-        use kiseki_audit::store::AuditOps;
-        let set = |shard: ShardId| {
-            let mut req = Request::new(pb::SetShardMaintenanceRequest {
-                shard_id: shard.0.to_string(),
-                enabled: true,
-            });
-            req.extensions_mut()
-                .insert(AdminIdentity("CN=ops-alice".into()));
-            req
-        };
-        let (grpc, store) = fixture_with_maintenance();
-        let shard = grpc.bootstrap_shard;
-        let owner = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7));
-        let log = Arc::new(kiseki_log::MemShardStore::new());
-        log.create_shard(
-            shard,
-            owner,
-            kiseki_common::ids::NodeId(0),
-            kiseki_log::shard::ShardConfig::default(),
-        );
-        let grpc = grpc.with_log_store(log);
-        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
-        let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
-        grpc.set_shard_maintenance(set(shard)).await.expect("ok");
-        assert!(store.is_in_maintenance(shard));
-        let trail: Vec<(String, String)> = audit
-            .query(&kiseki_audit::store::AuditQuery {
-                tenant_id: Some(owner),
-                from: kiseki_common::ids::SequenceNumber(0),
-                limit: 100,
-                event_type: None,
-            })
-            .into_iter()
-            .map(|e| (e.actor.into_string(), e.description.into_string()))
-            .collect();
-        let action = format!("SetShardMaintenance {} enabled=true", shard.0);
-        assert_eq!(
-            trail,
-            vec![
-                ("CN=ops-alice".to_owned(), format!("{action}: requested")),
-                ("CN=ops-alice".to_owned(), format!("{action}: applied")),
-            ]
-        );
-
-        let (grpc, store) = fixture_with_maintenance();
-        let grpc = grpc.with_audit(
-            Arc::new(kiseki_audit::testing::RefusingAudit) as Arc<dyn AuditOps + Send + Sync>
-        );
-        let err = grpc.set_shard_maintenance(set(shard)).await.unwrap_err();
-        assert_eq!(err.code(), Code::Unavailable);
-        assert!(!store.is_in_maintenance(shard));
-    }
-
-    #[tokio::test]
-    async fn set_shard_maintenance_disable_clears_flag() {
-        let (grpc, store) = fixture_with_maintenance();
-        store.set(grpc.bootstrap_shard, true);
-        grpc.set_shard_maintenance(Request::new(pb::SetShardMaintenanceRequest {
-            shard_id: grpc.bootstrap_shard.0.to_string(),
-            enabled: false,
-        }))
-        .await
-        .expect("ok");
-        assert!(!store.is_in_maintenance(grpc.bootstrap_shard));
-    }
-
-    #[tokio::test]
-    async fn set_shard_maintenance_unknown_shard_returns_not_found() {
-        let (grpc, _) = fixture_with_maintenance();
-        let r = grpc
-            .set_shard_maintenance(Request::new(pb::SetShardMaintenanceRequest {
-                shard_id: uuid::Uuid::from_u128(7).to_string(),
-                enabled: true,
-            }))
-            .await;
-        let err = r.expect_err("must error");
-        assert_eq!(err.code(), Code::NotFound);
-    }
-
-    #[tokio::test]
-    async fn set_shard_maintenance_invalid_uuid_returns_invalid_argument() {
-        let (grpc, _) = fixture_with_maintenance();
-        let r = grpc
-            .set_shard_maintenance(Request::new(pb::SetShardMaintenanceRequest {
-                shard_id: "not-a-uuid".into(),
-                enabled: true,
-            }))
-            .await;
-        assert_eq!(r.expect_err("err").code(), Code::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn set_shard_maintenance_empty_id_returns_invalid_argument() {
-        let (grpc, _) = fixture_with_maintenance();
-        let r = grpc
-            .set_shard_maintenance(Request::new(pb::SetShardMaintenanceRequest {
-                shard_id: String::new(),
-                enabled: false,
-            }))
-            .await;
-        assert_eq!(r.expect_err("err").code(), Code::InvalidArgument);
-    }
-
     #[tokio::test]
     async fn set_shard_maintenance_without_dep_returns_failed_precondition() {
         let r = fixture_empty()
@@ -5045,6 +4966,58 @@ mod tests {
             }))
             .await;
         assert_eq!(r.expect_err("err").code(), Code::FailedPrecondition);
+    }
+
+    /// `I-O6`: the request is in the control plane, and what is shown is what the log goes by.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_shard_maintenance_is_kept_by_the_control_plane() {
+        let kept = crate::cluster_control::maintenance::tests::alone().await;
+        let own = ShardId(uuid::Uuid::from_u128(1));
+        let log = Arc::new(kiseki_log::store::MemShardStore::new());
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let grpc = StorageAdminGrpc::for_tests().with_maintenance(kept.clone());
+        let mut grpc = grpc.with_audit(Arc::clone(&audit) as _);
+        grpc.log_store = Some(Arc::clone(&log) as _);
+        let ask = |shard_id: String, enabled| {
+            Request::new(pb::SetShardMaintenanceRequest { shard_id, enabled })
+        };
+        for wrong in ["", "one"] {
+            let refused = grpc.set_shard_maintenance(ask(wrong.into(), true)).await;
+            assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument);
+        }
+        let unknown = uuid::Uuid::from_u128(99).to_string();
+        let refused = grpc.set_shard_maintenance(ask(unknown, true)).await;
+        assert_eq!(refused.unwrap_err().code(), Code::FailedPrecondition);
+        let set = grpc.set_shard_maintenance(ask(own.0.to_string(), true));
+        set.await.expect("set");
+        let now = kept.store.state().in_maintenance().await;
+        assert!(now.has(own) && !now.all);
+        let shown = grpc.get_maintenance_mode(Request::new(pb::GetMaintenanceModeRequest {}));
+        let shown = shown.await.unwrap().into_inner();
+        assert_eq!(shown.shard_ids, [own.0.to_string()]);
+        // I-A7: before and after, for the tenant whose shard it is. This node has no replica of it.
+        let query = kiseki_audit::store::AuditQuery {
+            tenant_id: Some(kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1))),
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 100,
+            event_type: None,
+        };
+        let trail = kiseki_audit::store::AuditOps::query(&*audit, &query);
+        let trail = trail.into_iter().map(|e| e.description.into_string());
+        let action = format!("SetShardMaintenance {} enabled=true", own.0);
+        assert_eq!(
+            trail.collect::<Vec<_>>(),
+            [format!("{action}: requested"), format!("{action}: applied")]
+        );
+        let silent = StorageAdminGrpc::for_tests().with_maintenance(kept.clone());
+        let silent = silent.with_audit(Arc::new(kiseki_audit::testing::RefusingAudit) as _);
+        let refused = silent.set_shard_maintenance(ask(own.0.to_string(), false));
+        assert_eq!(refused.await.unwrap_err().code(), Code::Unavailable);
+        assert_eq!(kept.store.state().in_maintenance().await, now);
+
+        assert!(!grpc.is_in_maintenance(Some(own)), "the log has not heard");
+        LogOps::maintenance(&*log).unwrap().set(now);
+        assert!(grpc.is_in_maintenance(Some(own)) && !grpc.is_in_maintenance(None));
     }
 
     #[tokio::test]
@@ -6995,6 +6968,13 @@ mod tests {
                 false,
             ),
             (
+                C::SetMaintenance {
+                    shard_id: None,
+                    on: true,
+                },
+                false,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -7043,7 +7023,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 36, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 37, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -7092,6 +7072,7 @@ mod tests {
             "SetQuota",
             "SetSplitsByItself",
             "CloseMerged",
+            "SetMaintenance",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);
@@ -7507,9 +7488,10 @@ mod tests {
     /// `ListForcedRemovals`, and the internal `MissingVoters` and
     /// `ForcedRemovalHolds` (35); I-T2 the internal `QuotaCounts` (38); I-L6 the
     /// internal `HasShard` and `RoomForAShard`, and `GetSplitsByItself` and
-    /// `SetSplitsByItself` (42); ADR-034 §2b the internal `LetsGoOf` (43).
+    /// `SetSplitsByItself` (42); ADR-034 §2b the internal `LetsGoOf` (43); I-O6
+    /// `GetMaintenanceMode` and the internal `MarksMaintenance` (45).
     #[test]
-    fn proto_declares_exactly_43_rpcs() {
+    fn proto_declares_exactly_45_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7523,8 +7505,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 43,
-            "storage_admin.proto must declare exactly 43 RPCs; found {rpc_count}",
+            rpc_count, 45,
+            "storage_admin.proto must declare exactly 45 RPCs; found {rpc_count}",
         );
     }
 

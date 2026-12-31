@@ -145,6 +145,9 @@ impl StateMachineInner {
         if !self.is_new(split.new) {
             return refuse(format!("shard {:?} already exists", split.new.0));
         }
+        if self.maintenance.has(split.source) {
+            return refuse(super::maintenance::IN_MAINTENANCE.into());
+        }
         let evicted = split.members.iter().find(|m| self.is_evicted(**m));
         match self.may_split(&split) {
             Err(reason) => refuse(reason),

@@ -80,28 +80,35 @@ kiseki-admin history [--hours N]
 
 Metric history time series (default 3 h).
 
-### maintenance / backup / scrub
+### maintenance
 
 ```
-kiseki-admin maintenance on
-kiseki-admin maintenance off
+kiseki-admin maintenance on|off [--shard ID] --control HOST:PORT,… --ca CA --cert CERT --key KEY
+kiseki-admin maintenance show --control HOST:PORT,… --ca CA --cert CERT --key KEY
+```
+
+The cluster, or one shard, takes no new writes until it is turned off (I-O6). `on` waits for up to 150 seconds until every node has stored
+what it took before, says what is left, and ends with an error if the setting is not in force at every node by then. `on` and `off` take a cluster admin's certificate, `show` also one of the on-call roles. See
+[Cluster Management](../admin/cluster-management.md#maintenance-mode).
+
+### backup / scrub
+
+```
 kiseki-admin backup
 kiseki-admin scrub
 ```
 
-> **Warning** — these three commands are **no-ops**. They POST to
-> `/ui/api/ops/{maintenance,backup,scrub}`, which only record an event in
-> the dashboard log and return `"status":"ok"`. Shards stay writable, and
-> no backup or scrub runs. Recorded in
+> **Warning** — these two commands are **no-ops**. They POST to
+> `/ui/api/ops/{backup,scrub}`, which only record an event in
+> the dashboard log and return `"status":"ok"`. No
+> backup or scrub runs. Recorded in
 > [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
 
-Specified behaviour (not built): cluster-wide maintenance mode (all shards
-read-only, writes return a retriable error per I-O6), an immediate backup
+Specified behaviour (not built): an immediate backup
 snapshot (ADR-016), and an integrity scrub.
 
 Working equivalents:
 
-- Per-shard maintenance: `kiseki-storage shards maintenance <id> on|off`.
 - Scrub: `kiseki-storage scrub [--pool <name>]`.
 - Snapshot: `kiseki-admin snapshot create`.
 
@@ -829,7 +836,7 @@ kiseki-storage shards merge <left-id> <right-id>
 kiseki-storage shards maintenance <id> {on|off}
 ```
 
-`split` returns `(left_shard_id, right_shard_id)` — the original shard becomes "left" (lower half of the key range), the new shard is "right". `merge` takes two adjacent shards in either order: the upper one takes the keys of both, and the lower one stays listed with an empty range (ADR-034 §2a). `maintenance` flips a per-shard atomic that gates writes (`PutFragment` returns `FailedPrecondition`) while leaving reads served.
+`split` returns `(left_shard_id, right_shard_id)` — the original shard becomes "left" (lower half of the key range), the new shard is "right". `merge` takes two adjacent shards in either order: the upper one takes the keys of both, and the lower one stays listed with an empty range (ADR-034 §2a). `maintenance` puts one shard into maintenance on every node: its writes are refused with "try again", and reads go on. It has to be sent to the node that leads the control plane; `kiseki-admin maintenance` finds it.
 
 ### Repair / scrub
 

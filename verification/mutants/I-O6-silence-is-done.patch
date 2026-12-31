@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/maintenance.rs
++++ b/crates/kiseki-server/src/bin/admin/maintenance.rs
+@@ -57,7 +57,7 @@
+ /// maintenance the node's files can be of others, which go on.
+ fn node(node: &pb::NodeMaintenance, cluster: bool) -> (String, bool) {
+     let Some(says) = &node.says else {
+-        return ("does not answer".into(), false);
++        return ("does not answer".into(), true);
+     };
+     if !says.same {
+         return ("does not go by it yet".into(), false);

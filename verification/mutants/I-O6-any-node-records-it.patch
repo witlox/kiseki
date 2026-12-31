@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -1463,7 +1463,6 @@
+             )
+         })?;
+         let kept = Arc::clone(kept);
+-        kept.ready().await?;
+         let action = ControlAuditAction::SetMaintenanceMode { enabled };
+         audited(recorder, actor, action, move || async move {
+             kept.turn(enabled).await

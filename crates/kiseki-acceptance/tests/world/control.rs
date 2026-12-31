@@ -4,7 +4,6 @@
 use kiseki_control::federation::FederationRegistry;
 use kiseki_control::flavor::Flavor;
 use kiseki_control::iam::AccessRequest;
-use kiseki_control::maintenance::MaintenanceState;
 use kiseki_control::namespace::NamespaceStore;
 use kiseki_control::retention::RetentionStore;
 use kiseki_control::storage_admin::StorageAdminService;
@@ -14,7 +13,6 @@ use std::collections::HashMap;
 pub struct ControlState {
     pub tenant_store: TenantStore,
     pub namespace_store: NamespaceStore,
-    pub maintenance: MaintenanceState,
     pub last_org_id: Option<String>,
     pub last_project_id: Option<String>,
     pub last_workload_id: Option<String>,
@@ -43,7 +41,6 @@ impl ControlState {
         Self {
             tenant_store: TenantStore::new(),
             namespace_store: NamespaceStore::new(),
-            maintenance: MaintenanceState::new(),
             last_org_id: None,
             last_project_id: None,
             last_workload_id: None,

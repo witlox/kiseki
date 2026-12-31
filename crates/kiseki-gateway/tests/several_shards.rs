@@ -942,6 +942,27 @@ async fn a_hold_keeps_what_was_replaced() {
     assert_eq!(sweep.after(KEEP).await, 3);
 }
 
+/// `I-O6`, ADR-025 W5: what is in a shard in maintenance waits, and nothing else does: neither
+/// for it, nor because so many of these could not be removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_replaced_waits_for_the_maintenance_of_its_shard() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    replaced(&cluster, &gw, 24).await;
+    let mut sweep = Sweep::on(&cluster, gw);
+    sweep.after(Duration::ZERO).await;
+    let mark = cluster.log.maintenance().unwrap();
+    let shard = cluster.shards[1];
+    let shards = [shard.0].into();
+    mark.set(kiseki_log::maintenance::InMaintenance { all: false, shards });
+    let removed = sweep.after(KEEP).await;
+    let waits = 24 - removed;
+    assert!(removed > 0 && waits > 0, "{removed} of 24");
+    assert_eq!(sweep.of.waiting.get(), i64::try_from(waits).unwrap());
+    mark.set(kiseki_log::maintenance::InMaintenance::default());
+    assert_eq!(sweep.after(KEEP).await, waits);
+}
+
 /// A node removes what is in the shards that it leads. The time begins anew when it leads
 /// one again.
 #[tokio::test(flavor = "multi_thread")]

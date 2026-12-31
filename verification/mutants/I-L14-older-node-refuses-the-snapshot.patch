@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -239,7 +239,7 @@
+@@ -240,7 +240,7 @@
      #[serde(default, skip_serializing_if = "ByItself::is_default")]
      pub by_itself: ByItself,
      /// ADR-034 §2b: the merged shards whose logs are gone. They are not in `merged_shards`.
 -    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 +    #[serde(default)]
      pub closed_shards: std::collections::BTreeMap<uuid::Uuid, ClosedMerge>,
- }
- 
+     /// `I-O6`: what is in maintenance.
+     #[serde(default, skip_serializing_if = "InMaintenance::is_empty")]

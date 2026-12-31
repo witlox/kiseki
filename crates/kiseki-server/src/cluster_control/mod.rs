@@ -37,6 +37,7 @@ pub(crate) mod forced;
 pub mod hold_registry;
 mod identities;
 pub mod key_counts;
+pub(crate) mod maintenance;
 pub mod merges;
 pub mod metrics;
 pub(crate) mod opener;

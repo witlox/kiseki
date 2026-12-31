@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2126,7 +2126,7 @@
+             kept.leads().await?;
+             // In the trail of the tenant whose shard it is.
+             // This node may have no replica of it.
+-            let tenant = kept.store.state().tenant_of_shard(shard).await;
++            let tenant = None;
+             // I-A7, route (a): recorded before it is set.
+             let action = audit_text!["SetShardMaintenance ", shard, " enabled=", r.enabled];
+             let set = kept.set(Some(shard), r.enabled);

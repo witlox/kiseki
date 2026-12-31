@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2130,8 +2130,8 @@
+             // I-A7, route (a): recorded before it is set.
+             let action = audit_text!["SetShardMaintenance ", shard, " enabled=", r.enabled];
+             let set = kept.set(Some(shard), r.enabled);
+-            self.audited(&admin, tenant, action, set, |()| AuditText::default())
+-                .await?;
++            let _ = (&admin, tenant, action);
++            set.await?;
+             Ok(Response::new(pb::SetShardMaintenanceResponse {
+                 committed_at_log_index: 0,
+             }))

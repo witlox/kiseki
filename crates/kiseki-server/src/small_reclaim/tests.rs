@@ -42,6 +42,7 @@ pub(crate) struct Log {
     pub(crate) first_key: AtomicU64,
     /// What each shard still has under old system keys, and how often that was asked.
     pub(crate) old: Mutex<HashMap<ShardId, StillOld>>,
+    pub(crate) maintenance: Arc<kiseki_log::maintenance::Maintenance>,
     pub(crate) lets_go: AtomicU64,
     /// What it was told of the disk then.
     pub(crate) had_room: AtomicBool,
@@ -68,6 +69,7 @@ impl Log {
             then: Mutex::new(None),
             chunks: Mutex::default(),
             others: Mutex::default(),
+            maintenance: Arc::default(),
             first_key: AtomicU64::new(0),
             old: Mutex::default(),
             lets_go: AtomicU64::new(0),
@@ -87,6 +89,10 @@ impl Log {
 
 #[async_trait::async_trait]
 impl LogOps for Log {
+    fn maintenance(&self) -> Option<Arc<kiseki_log::maintenance::Maintenance>> {
+        Some(Arc::clone(&self.maintenance))
+    }
+
     async fn is_decided_up_to(&self, _: ShardId, _: u64) -> Result<bool, LogError> {
         self.asked.fetch_add(1, SeqCst);
         Ok(!self.undecided.load(SeqCst))

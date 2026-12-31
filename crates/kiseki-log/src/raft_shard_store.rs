@@ -172,6 +172,7 @@ pub struct RaftShardStore {
     intent_store_base: Option<PathBuf>,
     /// How often this node has started.
     node_starts: u32,
+    maintenance: Arc<crate::maintenance::Maintenance>,
     inline_store: Option<Arc<dyn kiseki_common::inline_store::InlineStore>>,
     /// D28k: the node's relocated-placement index, attached to every shard.
     placement_overrides: Option<Arc<kiseki_common::placement_overrides::PlacementOverrides>>,
@@ -364,6 +365,7 @@ impl RaftShardStore {
             node_starts: 0,
             inline_store: None,
             placement_overrides: None,
+            maintenance: Arc::default(),
             listener_registry: Mutex::new(None),
             transport_metrics: Mutex::new(None),
             intent_fan_coalescers: Mutex::new(HashMap::new()),
@@ -388,6 +390,12 @@ impl RaftShardStore {
             .lock()
             .lock_or_die("raft_shard_store.transport_metrics");
         *guard = Some(metrics);
+    }
+
+    /// `I-O6`: whether the cluster is in maintenance, as far as this node knows.
+    #[must_use]
+    pub fn maintenance(&self) -> &Arc<crate::maintenance::Maintenance> {
+        &self.maintenance
     }
 
     /// D28k: attach the node's relocated-placement index. Every shard group
@@ -4696,6 +4704,10 @@ impl LogOps for RaftShardStore {
 
     fn counts_chunk_references(&self) -> bool {
         true
+    }
+
+    fn maintenance(&self) -> Option<Arc<crate::maintenance::Maintenance>> {
+        Some(Arc::clone(&self.maintenance))
     }
 
     fn keeps_pins(&self) -> bool {

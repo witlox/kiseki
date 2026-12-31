@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -274,7 +274,7 @@
+ 
+     /// One round. Whether a whole pass has found nothing to do.
+     async fn go_on(&self, before: &mut Option<Pass>, request: Retiring) -> bool {
+-        if rests(&self.log)() {
++        if false && rests(&self.log)() {
+             self.left.set(self.left.get().max(1));
+             return false;
+         }

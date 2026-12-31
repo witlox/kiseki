@@ -388,6 +388,14 @@ async fn what_is_against_it_holds_it_back() {
     };
     let map = there.map().await;
     assert_eq!(SplitsByItself::may(&elsewhere, &map), Err(Held::NoLeader));
+    // The cluster, or the shard alone.
+    for shard_id in [None, Some(sid(101))] {
+        let set = |on| ControlCommand::SetMaintenance { shard_id, on };
+        there.submit(set(true)).await;
+        there.decides().await;
+        assert_eq!(there.held(101), Some(Held::Maintenance), "{shard_id:?}");
+        there.submit(set(false)).await;
+    }
     assert_eq!(there.records(), Vec::<String>::new());
     there.decides().await;
     assert_eq!(
