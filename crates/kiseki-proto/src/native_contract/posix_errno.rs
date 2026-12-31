@@ -39,6 +39,9 @@ pub enum PosixErrno {
     NotSupported,
     /// Not now. Ask again.
     Again,
+    /// The tenant asks for more in a second than it may (I-T2). Nothing was done, and the server
+    /// is there: ask again for as long as it says so.
+    TooMany,
     /// The tenant's key is destroyed. Final.
     KeyDestroyed,
     /// The lease that the request was made under is not that of the file (I-NG12). The reason
@@ -53,7 +56,7 @@ pub enum PosixErrno {
 
 impl PosixErrno {
     /// Every one of them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::NoEntry,
         Self::Stale,
         Self::Exists,
@@ -70,6 +73,7 @@ impl PosixErrno {
         Self::Invalid,
         Self::NotSupported,
         Self::Again,
+        Self::TooMany,
         Self::KeyDestroyed,
         Self::Fenced,
         Self::Changed,
@@ -96,6 +100,7 @@ impl PosixErrno {
             Self::Invalid => "EINVAL",
             Self::NotSupported => "EOPNOTSUPP",
             Self::Again => "EAGAIN",
+            Self::TooMany => "ETOOMANY",
             Self::KeyDestroyed => "EKEYREVOKED",
             Self::Fenced => "EFENCED",
             Self::Changed => "ECHANGED",

@@ -1,11 +1,12 @@
 //! A protocol's edge that records, with a switch for what the tenant wants.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kiseki_audit::operations::recorder::Recorder;
 use kiseki_audit::operations::{Record, Surface};
 use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_gateway::rates::{Ops, RateSource, Rates};
 use kiseki_gateway::recording::{Demand, Demands, Edge};
 
 #[derive(Default)]
@@ -28,10 +29,22 @@ impl Demands for Switch {
     }
 }
 
+/// What the tenant may ask for in a second. Nothing is limited until it is set.
+#[derive(Default)]
+pub struct Few(pub Mutex<Option<Ops>>);
+
+#[async_trait::async_trait]
+impl RateSource for Few {
+    async fn limits(&self, _: OrgId) -> Option<Ops> {
+        *self.0.lock().unwrap()
+    }
+}
+
 /// The records of one node, which nobody sends on.
 pub struct Records {
     pub switch: Arc<Switch>,
     pub recorder: Arc<Recorder>,
+    pub few: Arc<Few>,
 }
 
 impl Records {
@@ -39,13 +52,21 @@ impl Records {
         Self {
             switch: Arc::default(),
             recorder: Recorder::new(1000, 1, 0, || 5),
+            few: Arc::default(),
         }
     }
 
     pub fn edge(&self, of: Surface) -> Arc<Edge> {
         let (recorder, switch) = (Arc::clone(&self.recorder), Arc::clone(&self.switch));
         let keys = crate::hydrate::tenant_keys();
-        Arc::new(Edge::new(of, recorder, switch as _, keys))
+        let rates = Rates::new(Arc::clone(&self.few) as _);
+        Arc::new(Edge::new(of, recorder, switch as _, keys).with_rates(Some(rates)))
+    }
+
+    /// Each protocol lets in so many a second from now on. 0: as many as they like.
+    #[allow(dead_code)] // Not every file that has this one asks for it
+    pub fn few(&self, data: u64, metadata: u64) {
+        *self.few.0.lock().unwrap() = Some(Ops { data, metadata });
     }
 
     pub fn reads(&self, on: bool) {

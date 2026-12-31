@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -179,7 +179,7 @@
+         let few = |n: u64| i128::from(n.min(u64::from(u32::MAX)));
+         let (one, limit) = (i128::from(ONE), i128::from(limit.min(1 << 40)));
+         let nodes = few(self.nodes);
+-        let (here, all) = (few(kind.out_of(here)), few(kind.out_of(all)));
++        let (here, all) = (few(kind.out_of(here)), few(kind.out_of(here)));
+         if all < limit {
+             here * one + (limit - all) * one / nodes
+         } else {

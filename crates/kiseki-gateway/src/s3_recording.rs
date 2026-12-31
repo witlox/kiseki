@@ -4,16 +4,17 @@
 use std::sync::Arc;
 
 use axum::extract::{Query, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
 use kiseki_audit::operations::{Operation, Outcome};
 
 use crate::ops::GatewayOps;
-use crate::recording::{Asked, Edge};
+use crate::rates::Counts;
+use crate::recording::{Asked, Edge, Stopped};
 use crate::s3_identity::Caller;
 use crate::s3_policy;
-use crate::s3_server::{gateway_error_fallback, not_implemented, S3State};
+use crate::s3_server::{gateway_error_fallback, not_implemented, s3_error_response, S3State};
 
 /// The workflow that a client says a request belongs to (ADR-021).
 pub(crate) const WORKFLOW_HEADER: &str = "x-kiseki-workflow-ref";
@@ -83,6 +84,16 @@ fn no_record() -> Response {
     gateway_error_fallback(crate::error::GatewayError::ServiceUnavailable(why.into()))
 }
 
+/// The tenant has asked for as much as it may in this second. As S3 itself says it: the clients
+/// know that they should ask again.
+fn too_many() -> Response {
+    let why = "the tenant asks for more in a second than its quota allows; try again";
+    let mut answer = s3_error_response(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", why);
+    let soon = axum::http::HeaderValue::from_static("1");
+    answer.headers_mut().insert(header::RETRY_AFTER, soon);
+    answer
+}
+
 /// See the module.
 pub(crate) async fn recording_layer<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
@@ -103,10 +114,14 @@ pub(crate) async fn recording_layer<G: GatewayOps + Send + Sync + 'static>(
         principal: caller.principal(),
         workflow: workflow(req.headers()),
         token: None,
+        counts: Counts::Yes,
     };
     let ended = |answer: &Response| outcome(operation, answer.status());
     let done = edge.run(asked, next.run(req), ended).await;
-    done.unwrap_or_else(|_| no_record())
+    done.unwrap_or_else(|why| match why {
+        Stopped::NoRecord => no_record(),
+        Stopped::TooMany => too_many(),
+    })
 }
 
 /// Record a request with a signature that does not hold, or is another tenant's, for
@@ -125,6 +140,7 @@ pub(crate) async fn turned_away(
         principal: caller.principal(),
         workflow: workflow(headers),
         token: None,
+        counts: Counts::Not,
     };
     let nothing = std::future::ready(());
     // It is refused either way.

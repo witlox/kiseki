@@ -980,7 +980,9 @@ that somebody else changed the file would have it made again, and write old byte
   No later try would know more. For two minutes every COMMIT of the file says so, whoever asks, also if the server stored it for a reader or
   because it was old: several clients can have written some of it, and the server cannot tell them apart. So a client can hear it that lost
   nothing. The verifier stays: with another one an NFS client sends its writes again, and
-  our mount too, over what others made of the file since.
+  our mount too, over what others made of the file since. (Rev 15, 2026-12-31: that holds for two to three minutes. After them
+  the server, which looks once a minute, renews the verifier, once for all such files, and all clients send again what they hold. A client can have been held back until then, for a quota (ADR-025, Q4), and was told that all is stored, though it may be lost. Nobody
+  had told it that its writes are stable, so to have them take effect late is allowed, and to lose them without a word is not.)
 - If no base of the shard that it was sent to came here since, this node has judged all its entries itself, and no outcome
   means that the log does not have it. If it was sent to a second shard, after a split or a merge, that holds only if no base came of any.
 

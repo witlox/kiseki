@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_recording.rs
++++ b/crates/kiseki-gateway/src/nfs_recording.rs
+@@ -84,7 +84,6 @@
+     pub(crate) fn counts(&mut self, operation: Option<Operation>) -> Counts {
+         match operation {
+             Some(Operation::Look) if self.looks > 0 => {
+-                self.looks -= 1;
+                 return Counts::Along;
+             }
+             Some(

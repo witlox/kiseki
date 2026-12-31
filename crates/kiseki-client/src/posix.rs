@@ -121,6 +121,19 @@ const ASK_AGAIN_FOR: Duration = Duration::from_secs(30);
 /// gave up here because a token ran out before the next one came, the data would be lost.
 const STORES: [&str; 2] = ["write", "fsync"];
 
+/// How a request is sent again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    /// Not after one that had no answer.
+    Once,
+    Again,
+    /// What a program was told is stored would be lost if this were given up.
+    ToStore,
+}
+
+/// To send so much again costs about as much as to ask.
+const SMALL: usize = 64 << 10;
+
 /// How long one answer may take. A server waits up to 10 s for some.
 const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 
@@ -162,8 +175,27 @@ impl Remote {
         request: &(impl Serialize + Sync),
         bulk: &[u8],
     ) -> Result<(A, Vec<u8>), i32> {
-        let answer = self.ask_for(verb, request, bulk, true).await;
+        let how = if STORES.contains(&verb) {
+            Asks::ToStore
+        } else {
+            Asks::Again
+        };
+        let answer = self.ask_for(verb, request, bulk, how).await;
         answer.map_err(|(e, _)| errno(e))
+    }
+
+    /// Ask for what has to be known before something can be stored. It takes as long as that
+    /// would.
+    ///
+    /// # Errors
+    /// An errno.
+    pub(crate) async fn ask_to_store<A: DeserializeOwned>(
+        &self,
+        verb: &'static str,
+        request: &(impl Serialize + Sync),
+    ) -> Result<A, i32> {
+        let answer = self.ask_for(verb, request, &[], Asks::ToStore).await;
+        answer.map(|(a, _)| a).map_err(|(e, _)| errno(e))
     }
 
     /// Ask for what must not be done twice: a name to be removed or changed, or
@@ -178,7 +210,7 @@ impl Remote {
         verb: &'static str,
         request: &(impl Serialize + Sync),
     ) -> Result<Option<A>, i32> {
-        match self.ask_for(verb, request, &[], false).await {
+        match self.ask_for(verb, request, &[], Asks::Once).await {
             Ok((answer, _)) => Ok(Some(answer)),
             Err((CallError::NoAnswer, _)) => Ok(None),
             Err((e, _)) => Err(errno(e)),
@@ -197,11 +229,15 @@ impl Remote {
         verb: &'static str,
         request: &(impl Serialize + Sync),
     ) -> Result<Option<A>, i32> {
-        match self.ask_for(verb, request, &[], true).await {
+        match self.ask_for(verb, request, &[], Asks::Again).await {
             Ok((answer, _)) => Ok(Some(answer)),
             // The last try says nothing of an earlier one that had no answer.
             Err(
-                (CallError::NoAnswer | CallError::Refused(PosixErrno::Again), _)
+                (
+                    CallError::NoAnswer
+                    | CallError::Refused(PosixErrno::Again | PosixErrno::TooMany),
+                    _,
+                )
                 | (CallError::NotSent | CallError::NotBelieved, true),
             ) => Ok(None),
             Err((e, _)) => Err(errno(e)),
@@ -214,12 +250,12 @@ impl Remote {
         verb: &'static str,
         request: &(impl Serialize + Sync),
         bulk: &[u8],
-        twice: bool,
+        how: Asks,
     ) -> Result<(A, Vec<u8>), (CallError, bool)> {
         const BROKEN: (CallError, bool) = (CallError::Refused(PosixErrno::Io), false);
         let mut lost = false;
         let meta = postcard::to_allocvec(request).map_err(|_| BROKEN)?;
-        let began = std::time::Instant::now();
+        let mut began = tokio::time::Instant::now();
         let mut pause = Duration::from_millis(50);
         let within = match verb {
             "read" => READ_WITHIN,
@@ -239,17 +275,29 @@ impl Remote {
             // "Not now" to a change that the server had begun: it knows it by
             // its key or by its name, and answers what became of it.
             let again = match e {
-                CallError::NoAnswer => twice,
-                CallError::NotSent | CallError::Refused(PosixErrno::Again) => true,
-                CallError::NotBelieved => STORES.contains(&verb),
+                CallError::NoAnswer => how != Asks::Once,
+                CallError::NotSent
+                | CallError::Refused(PosixErrno::Again | PosixErrno::TooMany) => true,
+                CallError::NotBelieved => how == Asks::ToStore,
                 CallError::Refused(_) => false,
             };
+            // The tenant asks for more than its quota allows (I-T2). The server is there, and
+            // what a program was told is stored would be lost if this were given up. Anything else
+            // is, as a change of a name that came much later could be made twice.
+            if e == CallError::Refused(PosixErrno::TooMany) && how == Asks::ToStore {
+                began = tokio::time::Instant::now();
+            }
             if !again || began.elapsed() + pause > ASK_AGAIN_FOR {
                 tracing::debug!(verb, error = ?e, "a POSIX verb failed");
                 return Err((e, lost));
             }
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(Duration::from_secs(1));
+            // Not all of those who were told so at the same time.
+            let spread = u32::from(uuid::Uuid::new_v4().as_bytes()[0]) + 256;
+            tokio::time::sleep(pause * spread / 512).await;
+            // Of a write that is turned away all the data has gone over the network.
+            let too_many = e == CallError::Refused(PosixErrno::TooMany);
+            let longest = if too_many && bulk.len() > SMALL { 5 } else { 1 };
+            pause = (pause * 2).min(Duration::from_secs(longest));
         }
     }
 }
@@ -281,6 +329,93 @@ fn errno(e: CallError) -> i32 {
         P::NotSupported => libc::EOPNOTSUPP,
         // `EAGAIN` would mean a non-blocking file to a program.
         // A mount takes no leases.
-        P::Again | P::KeyDestroyed | P::Fenced | P::Changed | P::Io => libc::EIO,
+        P::Again | P::TooMany | P::KeyDestroyed | P::Fenced | P::Changed | P::Io => libc::EIO,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Refuses with a reason for so long.
+    struct Refuses {
+        why: PosixErrno,
+        until: tokio::time::Instant,
+        asked: std::sync::atomic::AtomicU32,
+    }
+
+    fn refuses(why: PosixErrno, seconds: u64) -> (Arc<Refuses>, Remote) {
+        let server = Arc::new(Refuses {
+            why,
+            until: tokio::time::Instant::now() + Duration::from_secs(seconds),
+            asked: 0.into(),
+        });
+        let remote = Remote {
+            server: Arc::clone(&server) as _,
+            tenant: OrgId(uuid::Uuid::from_u128(1)),
+            namespace: NamespaceId(uuid::Uuid::from_u128(2)),
+        };
+        (server, remote)
+    }
+
+    #[async_trait::async_trait]
+    impl PosixServer for Refuses {
+        async fn call(
+            &self,
+            _: &'static str,
+            _: Vec<u8>,
+            _: Vec<u8>,
+        ) -> Result<(Vec<u8>, Vec<u8>), CallError> {
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if tokio::time::Instant::now() < self.until {
+                let why = self.why.as_str();
+                return Err(CallError::refused(WireStatus::Unavailable, why));
+            }
+            Ok((postcard::to_allocvec(&()).unwrap(), Vec::new()))
+        }
+
+        async fn tenant_key_state(&self, _: OrgId) -> Result<TenantKeyState, GatewayError> {
+            unreachable!()
+        }
+    }
+
+    /// `I-T2`: what a program was told is stored is not lost because the tenant asks for much. What
+    /// else is asked for ends: the server knows a change of a name for a minute only.
+    #[tokio::test(start_paused = true)]
+    async fn what_stores_is_asked_again_for_as_long_as_there_are_too_many() {
+        for (why, verb, seconds, ends) in [
+            (PosixErrno::TooMany, "write", 600, true),
+            (PosixErrno::TooMany, "fsync", 600, true),
+            // For the end of a file that is appended to.
+            (PosixErrno::TooMany, "getattr", 600, true),
+            (PosixErrno::TooMany, "unlink", 40, false),
+            (PosixErrno::TooMany, "unlink", 20, true),
+            (PosixErrno::Again, "write", 40, false),
+            (PosixErrno::Again, "write", 20, true),
+        ] {
+            let (_, remote) = refuses(why, seconds);
+            let ended = match verb {
+                "unlink" => remote.ask_once::<()>(verb, &()).await.is_ok(),
+                "getattr" => remote.ask_to_store::<()>(verb, &()).await.is_ok(),
+                _ => remote.ask::<()>(verb, &(), &[]).await.is_ok(),
+            };
+            assert_eq!(ended, ends, "{why:?} {verb}");
+        }
+    }
+
+    /// `I-T2`: each time that a write is turned away its data has crossed the network for nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_write_is_not_sent_every_second() {
+        for (length, least, most) in [(8 << 20, 100, 250), (100, 500, 1300)] {
+            let (server, remote) = refuses(PosixErrno::TooMany, 600);
+            let data = vec![0; length];
+            let asked = remote
+                .ask_for::<()>("write", &(), &data, Asks::ToStore)
+                .await;
+            assert!(asked.is_ok());
+            let times = server.asked.load(std::sync::atomic::Ordering::Relaxed);
+            assert!((least..most).contains(&times), "{times} for {length}");
+        }
     }
 }

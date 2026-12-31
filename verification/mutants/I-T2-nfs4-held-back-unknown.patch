@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -626,7 +626,7 @@
+         let counts = together.counts(operation);
+         let done = recorded(edge, asks, (operation, counts), act, |(status, _)| *status).await;
+         if done.is_none() {
+-            held_back(op_code, reader, ctx, &state);
++            held_back(op::PUTFH, reader, ctx, &state);
+         }
+         let (status, result) =
+             done.unwrap_or_else(|| refused_early(op_code, nfs4_status::NFS4ERR_DELAY));

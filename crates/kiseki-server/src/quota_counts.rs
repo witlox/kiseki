@@ -9,11 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kiseki_common::ids::NamespaceId;
+use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_composition::composition::CompositionStore;
 use kiseki_gateway::mem_gateway::PartsElsewhere;
+use kiseki_gateway::rates::{Ops, RateSource, Rates};
 use kiseki_proto::v1 as pb;
 
+use crate::cluster_control::current::Current;
 use crate::cluster_control::hold_registry::ControlRaftRegistry;
 use crate::cluster_control::OpenRaftControlStore;
 
@@ -36,17 +38,25 @@ pub(crate) const RECOUNT_RESTS: Duration = Duration::from_millis(10);
 /// By namespace, in bytes.
 type Parts = HashMap<NamespaceId, u64>;
 
+/// What a node says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Told {
+    parts: Parts,
+    /// By tenant: what it asked for in a second.
+    ops: HashMap<OrgId, Ops>,
+}
+
 /// The other nodes.
 #[async_trait::async_trait]
 pub(crate) trait Others: Send + Sync {
     fn all(&self) -> Vec<u64>;
-    async fn ask(&self, node: u64) -> Result<Parts, String>;
+    async fn ask(&self, node: u64) -> Result<Told, String>;
 }
 
 /// What the others said last.
 pub(crate) struct QuotaCounts<O> {
     others: O,
-    heard: parking_lot::Mutex<HashMap<u64, (Instant, Parts)>>,
+    heard: parking_lot::Mutex<HashMap<u64, (Instant, Told)>>,
 }
 
 impl<O: Others> QuotaCounts<O> {
@@ -55,9 +65,11 @@ impl<O: Others> QuotaCounts<O> {
         Arc::new(Self { others, heard })
     }
 
-    /// Ask as long as the node runs, whenever `needed` says that there is a quota.
+    /// Ask as long as the node runs, whenever `needed` says that there is a quota, and tell
+    /// `rates` what the others were asked.
     pub(crate) async fn run<F: std::future::Future<Output = bool>>(
         self: Arc<Self>,
+        rates: Option<Arc<Rates>>,
         needed: impl Fn() -> F,
     ) {
         let mut tick = tokio::time::interval(EVERY);
@@ -65,7 +77,13 @@ impl<O: Others> QuotaCounts<O> {
         loop {
             tick.tick().await;
             if needed().await {
+                // Now, and not after waiting for one that does not answer.
+                let here = rates.as_ref().map(|rates| rates.asked());
                 self.ask().await;
+                if let (Some(rates), Some(here)) = (&rates, here) {
+                    let (nodes, asked) = self.elsewhere();
+                    rates.heard(here, nodes, asked);
+                }
             }
         }
     }
@@ -76,8 +94,8 @@ impl<O: Others> PartsElsewhere for QuotaCounts<O> {
     fn parts(&self) -> Parts {
         let mut all = Parts::new();
         let heard = self.heard.lock();
-        for (_, parts) in heard.values().filter(|(at, _)| at.elapsed() < LASTS) {
-            for (namespace, bytes) in parts {
+        for (_, told) in heard.values().filter(|(at, _)| at.elapsed() < LASTS) {
+            for (namespace, bytes) in &told.parts {
                 let sum = all.entry(*namespace).or_default();
                 *sum = sum.saturating_add(*bytes);
             }
@@ -90,11 +108,11 @@ impl<O: Others> PartsElsewhere for QuotaCounts<O> {
             // It was so at some time after this.
             let at = Instant::now();
             match tokio::time::timeout(ANSWER_WITHIN, self.others.ask(node)).await {
-                Ok(Ok(parts)) => {
+                Ok(Ok(told)) => {
                     let mut heard = self.heard.lock();
                     // Two can ask at a time, and the later answer be the older one.
                     if heard.get(&node).is_none_or(|(last, _)| *last < at) {
-                        heard.insert(node, (at, parts));
+                        heard.insert(node, (at, told));
                     }
                 }
                 Ok(Err(error)) => tracing::debug!(node, %error, "quota: a node does not tell"),
@@ -102,6 +120,37 @@ impl<O: Others> PartsElsewhere for QuotaCounts<O> {
             }
         });
         futures::future::join_all(asked).await;
+    }
+}
+
+impl<O: Others> QuotaCounts<O> {
+    /// How many others have told, and what was asked of all of them.
+    fn elsewhere(&self) -> (u64, HashMap<OrgId, Ops>) {
+        let (mut nodes, mut all) = (0, HashMap::<_, Ops>::new());
+        let heard = self.heard.lock();
+        for (_, told) in heard.values().filter(|(at, _)| at.elapsed() < LASTS) {
+            nodes += 1;
+            for (tenant, ops) in &told.ops {
+                let sum = all.entry(*tenant).or_default();
+                *sum = sum.and(*ops);
+            }
+        }
+        (nodes, all)
+    }
+}
+
+/// The limits are those of this node's copy of the control plane, however old that is. If it was
+/// never confirmed since the node started it is none, and then nobody is held up: who asks for too
+/// much for a while has no more of anything afterwards.
+pub(crate) struct ByTheControlPlane(pub(crate) Arc<Current>);
+
+#[async_trait::async_trait]
+impl RateSource for ByTheControlPlane {
+    async fn limits(&self, tenant: OrgId) -> Option<Ops> {
+        if !self.0.was_confirmed() {
+            return None;
+        }
+        self.0.store().state().rates_of(tenant).await
     }
 }
 
@@ -124,7 +173,7 @@ impl Others for ByRpc {
         self.registry.other_nodes().collect()
     }
 
-    async fn ask(&self, node: u64) -> Result<Parts, String> {
+    async fn ask(&self, node: u64) -> Result<Told, String> {
         let open = self.open.lock().get(&node).cloned();
         let mut client = if let Some(client) = open {
             client
@@ -146,25 +195,38 @@ impl Others for ByRpc {
     }
 }
 
-fn heard(told: pb::QuotaCountsResponse) -> Parts {
-    let mut parts = Parts::new();
-    for of in told.parts {
+fn heard(said: pb::QuotaCountsResponse) -> Told {
+    let mut told = Told::default();
+    for of in said.parts {
         if let Ok(namespace) = uuid::Uuid::from_slice(&of.namespace_id) {
-            parts.insert(NamespaceId(namespace), of.bytes);
+            told.parts.insert(NamespaceId(namespace), of.bytes);
         }
     }
-    parts
+    for of in said.ops {
+        if let Ok(tenant) = uuid::Uuid::from_slice(&of.tenant_id) {
+            let (data, metadata) = (of.data, of.metadata);
+            told.ops.insert(OrgId(tenant), Ops { data, metadata });
+        }
+    }
+    told
 }
 
 /// What this node tells the others.
-pub(crate) fn told(compositions: &CompositionStore) -> pb::QuotaCountsResponse {
+pub(crate) fn told(compositions: &CompositionStore, rates: &Rates) -> pb::QuotaCountsResponse {
     let parts = compositions.rooms().parts().into_iter();
     let parts = parts.map(|(namespace, bytes)| pb::PartsOfUploads {
         namespace_id: namespace.0.as_bytes().to_vec(),
         bytes,
     });
+    let ops = rates.asked().into_iter();
+    let ops = ops.map(|(tenant, asked)| pb::OpsOfTenant {
+        tenant_id: tenant.0.as_bytes().to_vec(),
+        data: asked.data,
+        metadata: asked.metadata,
+    });
     pb::QuotaCountsResponse {
         parts: parts.collect(),
+        ops: ops.collect(),
     }
 }
 
@@ -209,10 +271,12 @@ pub(crate) async fn recount(compositions: Arc<CompositionStore>, after: Duration
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiseki_common::ids::{CompositionId, OrgId, ShardId};
+    use kiseki_audit::operations::Operation;
+    use kiseki_common::ids::{CompositionId, ShardId};
     use kiseki_composition::composition::Composition;
     use kiseki_composition::node::Node;
     use kiseki_composition::persistent::{CompositionStorage as _, FjallStorage};
+    use kiseki_gateway::rates::Counts;
 
     const NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(5));
     const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(1));
@@ -226,16 +290,28 @@ mod tests {
         fn all(&self) -> Vec<u64> {
             vec![2, 3, 4]
         }
-        async fn ask(&self, node: u64) -> Result<Parts, String> {
+        async fn ask(&self, node: u64) -> Result<Told, String> {
             match node {
                 2 => {
                     let mut say = self.0.lock();
                     let bytes = if say.len() > 1 { say.remove(0) } else { say[0] };
-                    Ok(Parts::from([(NS, bytes)]))
+                    Ok(said(bytes))
                 }
                 3 => std::future::pending().await,
                 _ => Err("no".into()),
             }
+        }
+    }
+
+    /// That it has so many bytes, and was asked for as much.
+    fn said(bytes: u64) -> Told {
+        let ops = Ops {
+            data: bytes,
+            metadata: 1,
+        };
+        Told {
+            parts: Parts::from([(NS, bytes)]),
+            ops: HashMap::from([(TENANT, ops)]),
         }
     }
 
@@ -262,12 +338,25 @@ mod tests {
         let counts = QuotaCounts::new(Three(parking_lot::Mutex::new(vec![7])));
         let long_ago = Instant::now().checked_sub(LASTS).unwrap();
         for node in [2, 3] {
-            let said = (long_ago, Parts::from([(NS, 50)]));
-            counts.heard.lock().insert(node, said);
+            counts.heard.lock().insert(node, (long_ago, said(50)));
         }
         assert_eq!(parts(&counts, NS), 0);
+        assert_eq!(counts.elsewhere(), (0, HashMap::new()));
         counts.ask().await;
         assert_eq!(parts(&counts, NS), 7);
+        assert_eq!(counts.elsewhere().0, 1);
+    }
+
+    /// One that says nothing of a tenant was asked for nothing, and has its share.
+    #[tokio::test]
+    async fn what_all_the_others_were_asked_is_added_up() {
+        let counts = QuotaCounts::new(Three(parking_lot::Mutex::new(vec![7])));
+        for (node, told) in [(2, said(5)), (3, said(8)), (4, Told::default())] {
+            counts.heard.lock().insert(node, (Instant::now(), told));
+        }
+        let (data, metadata) = (13, 2);
+        let asked = HashMap::from([(TENANT, Ops { data, metadata })]);
+        assert_eq!(counts.elsewhere(), (3, asked));
     }
 
     /// Nobody is asked while there is no quota.
@@ -275,20 +364,74 @@ mod tests {
     async fn nobody_is_asked_for_nothing() {
         for (needed, wanted) in [(false, 0), (true, 7)] {
             let counts = QuotaCounts::new(Three(parking_lot::Mutex::new(vec![7])));
-            let run = Arc::clone(&counts).run(|| async move { needed });
+            let run = Arc::clone(&counts).run(None, || async move { needed });
             let _ = tokio::time::timeout(Duration::from_millis(200), run).await;
             assert_eq!(parts(&counts, NS), wanted);
         }
     }
 
-    #[test]
-    fn what_a_node_tells_is_what_the_others_hear() {
+    struct Two;
+
+    #[async_trait::async_trait]
+    impl RateSource for Two {
+        async fn limits(&self, _: OrgId) -> Option<Ops> {
+            let (data, metadata) = (2, 0);
+            Some(Ops { data, metadata })
+        }
+    }
+
+    /// What they were asked makes this node's part smaller.
+    #[tokio::test]
+    async fn the_rates_hear_what_the_others_say() {
+        for told in [false, true] {
+            let counts = QuotaCounts::new(Three(parking_lot::Mutex::new(vec![7])));
+            let rates = Rates::new(Arc::new(Two));
+            let to = told.then(|| Arc::clone(&rates));
+            let run = counts.run(to, || async { true });
+            // Node 3 never answers, and that long it is waited for.
+            let one = ANSWER_WITHIN + Duration::from_millis(200);
+            let _ = tokio::time::timeout(one, run).await;
+            // The first one after a while always is.
+            for let_in in [true, !told] {
+                let asked = rates.let_in(TENANT, Operation::Read, Counts::Yes);
+                assert_eq!(asked.await, let_in);
+            }
+        }
+    }
+
+    /// Node 3 does not answer, and meanwhile the second is over in which this node was asked.
+    #[tokio::test]
+    async fn its_own_numbers_are_as_old_as_those_of_the_others() {
+        let counts = QuotaCounts::new(Three(parking_lot::Mutex::new(vec![100])));
+        let rates = Rates::new(Arc::new(Two));
+        for _ in 0..100 {
+            rates.let_in(TENANT, Operation::Read, Counts::Yes).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let run = counts.run(Some(Arc::clone(&rates)), || async { true });
+        let one = ANSWER_WITHIN + Duration::from_millis(100);
+        let _ = tokio::time::timeout(one, run).await;
+        // Both were asked for as much, so each has half.
+        assert!(rates.let_in(TENANT, Operation::Read, Counts::Yes).await);
+        assert!(!rates.let_in(TENANT, Operation::Read, Counts::Yes).await);
+    }
+
+    #[tokio::test]
+    async fn what_a_node_tells_is_what_the_others_hear() {
         let store = CompositionStore::new();
         let parts = store.rooms().for_parts(TENANT, NS);
         parts.set(12);
         let write = store.rooms().for_a_write(TENANT, NS);
         write.set(100);
-        assert_eq!(heard(told(&store)), Parts::from([(NS, 12)]));
+        let rates = Rates::new(Arc::new(Two));
+        for _ in 0..12 {
+            rates.let_in(TENANT, Operation::Read, Counts::Yes).await;
+        }
+        rates.let_in(TENANT, Operation::Look, Counts::Yes).await;
+        assert_eq!(heard(told(&store, &rates)).parts, said(12).parts);
+        // When the second is over.
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        assert_eq!(heard(told(&store, &rates)), said(12));
     }
 
     /// A server that stops waits for its threads, and not until all rows are counted.

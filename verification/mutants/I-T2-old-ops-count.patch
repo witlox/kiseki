@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/quota_counts.rs
++++ b/crates/kiseki-server/src/quota_counts.rs
+@@ -128,7 +128,7 @@
+     fn elsewhere(&self) -> (u64, HashMap<OrgId, Ops>) {
+         let (mut nodes, mut all) = (0, HashMap::<_, Ops>::new());
+         let heard = self.heard.lock();
+-        for (_, told) in heard.values().filter(|(at, _)| at.elapsed() < LASTS) {
++        for (_, told) in heard.values() {
+             nodes += 1;
+             for (tenant, ops) in &told.ops {
+                 let sum = all.entry(*tenant).or_default();

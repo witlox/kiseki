@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1905,7 +1905,7 @@
+@@ -2080,7 +2080,7 @@
      ) -> Result<Asked, GatewayError> {
          let own = (self.who.whose(), names.clone());
          let before = self.unanswered().get(&own).cloned();
 -        let same = |u: &Unanswered| u.by == by && u.sends.proofs() == &*self.under.proofs;
-+        let same = |u: &Unanswered| (u.by == by || true) && u.sends.proofs() == &*self.under.proofs;
-         let before = before.filter(|u| u.is_recent() && same(u));
++        let same = |u: &Unanswered| (u.by == by || u.by.is_some()) && u.sends.proofs() == &*self.under.proofs;
+         let before = before.filter(|u| u.since.is_recent() && same(u));
          let Some(Unanswered { change, sends, .. }) = before else {
              self.unanswered().remove(&own);

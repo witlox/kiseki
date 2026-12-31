@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-client/src/posix.rs b/crates/kiseki-client/src/posix.rs
 --- a/crates/kiseki-client/src/posix.rs
 +++ b/crates/kiseki-client/src/posix.rs
-@@ -201,7 +201,7 @@
+@@ -275,7 +275,7 @@
              // "Not now" to a change that the server had begun: it knows it by
              // its key or by its name, and answers what became of it.
              let again = match e {
--                CallError::NoAnswer => twice,
-+                CallError::NoAnswer => twice || true,
-                 CallError::NotSent | CallError::Refused(PosixErrno::Again) => true,
-                 CallError::NotBelieved => STORES.contains(&verb),
-                 CallError::Refused(_) => false,
+-                CallError::NoAnswer => how != Asks::Once,
++                CallError::NoAnswer => how != Asks::Once || true,
+                 CallError::NotSent
+                 | CallError::Refused(PosixErrno::Again | PosixErrno::TooMany) => true,
+                 CallError::NotBelieved => how == Asks::ToStore,

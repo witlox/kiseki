@@ -45,6 +45,7 @@ use crate::nfs_recording::recorded;
 use crate::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::{GatewayOps, ReadRequest};
 use crate::pnfs::{FhValidateError, PnfsFhMacKey, PnfsFileHandle};
+use crate::rates::Counts;
 use crate::recording::{moved, Edge};
 
 /// Op codes accepted by the DS. Anything outside this set returns
@@ -291,17 +292,18 @@ async fn answer_ds<G: GatewayOps + Send + Sync + 'static>(
         let operation = (op_code == op::READ).then_some(Operation::Read);
         let act = process_ds_op(op_code, reader, ctx, sessions, by, &mut state);
         let asks = (by.0, &by.1.way);
-        let done = recorded(ctx.recording.as_ref(), asks, operation, act, |(s, _)| *s).await;
+        let edge = ctx.recording.as_ref();
+        let done = recorded(edge, asks, (operation, Counts::Yes), act, |(s, _)| *s).await;
         if op_code == op::PUTFH
             && done
                 .as_ref()
                 .is_some_and(|(s, _)| *s != nfs4_status::NFS4_OK)
         {
             // The READ after it does not come to pass.
-            let read = Some(Operation::Read);
+            let read = (Some(Operation::Read), Counts::Not);
             let nothing = std::future::ready(());
             let refused = |(): &()| nfs4_status::NFS4ERR_ACCESS;
-            recorded(ctx.recording.as_ref(), asks, read, nothing, refused).await;
+            recorded(edge, asks, read, nothing, refused).await;
         }
         let (status, result) = done.unwrap_or_else(|| refused(op_code, nfs4_status::NFS4ERR_DELAY));
         op_results.push(result);

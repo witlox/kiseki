@@ -19,6 +19,7 @@ use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::rights::{Requester, Whose};
 
+use crate::rates::{Counts, Rates};
 use crate::tenant_key_cache::{TenantKeyCache, TenantKeyMaterial};
 
 /// So long a request waits for the audit log in backpressure mode.
@@ -60,6 +61,23 @@ pub struct Asked<'a> {
     pub workflow: Option<uuid::Uuid>,
     /// The token of the lease that it is made under.
     pub token: Option<u64>,
+    /// How it counts for what the tenant may ask for in a second.
+    pub counts: Counts,
+}
+
+/// Why nothing was done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// The tenant is in backpressure mode, and there is no record.
+    NoRecord,
+    /// The tenant has asked for as much as it may in this second (`I-T2`).
+    TooMany,
+}
+
+impl From<Refused> for Stopped {
+    fn from(_: Refused) -> Self {
+        Self::NoRecord
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -134,6 +152,7 @@ pub struct Edge {
     recorder: Arc<Recorder>,
     demands: Arc<dyn Demands>,
     keys: Arc<TenantKeyCache>,
+    rates: Option<Arc<Rates>>,
     /// The same one is sealed once: segments get much smaller by that.
     sealed: Mutex<HashMap<Whose, Arc<str>>>,
 }
@@ -165,22 +184,36 @@ impl Edge {
             recorder,
             demands,
             keys,
+            rates: None,
             sealed: Mutex::default(),
         }
+    }
+
+    /// The same, and lets in what `rates` do.
+    #[must_use]
+    pub fn with_rates(self, rates: Option<Arc<Rates>>) -> Self {
+        Self { rates, ..self }
     }
 
     /// Carry `act` out and record it. `outcome` says how it ended.
     ///
     /// # Errors
-    /// The tenant is in backpressure mode, and there is no record: nothing was done.
+    /// See [`Stopped`]. Nothing was done, and what the rights are was not asked.
     pub async fn run<T>(
         &self,
         asked: Asked<'_>,
         act: impl Future<Output = T>,
         outcome: impl FnOnce(&T) -> Outcome,
-    ) -> Result<T, Refused> {
+    ) -> Result<T, Stopped> {
         if asked.who.is_cluster() {
             return Ok(act.await);
+        }
+        if let Some(rates) = &self.rates {
+            let let_in = rates.let_in(asked.who.tenant(), asked.operation, asked.counts);
+            if !let_in.await {
+                self.too_many(&asked).await?;
+                return Err(Stopped::TooMany);
+            }
         }
         let demand = self.demands.of(asked.who.tenant()).await;
         let always = demand.first || demand.reads || !asked.operation.is_read();
@@ -238,6 +271,26 @@ impl Edge {
         Ok(done)
     }
 
+    /// Whether `tenant` may ask for one more now of what has records of its own.
+    pub async fn lets_in(&self, tenant: OrgId, operation: Operation) -> bool {
+        match &self.rates {
+            Some(rates) => rates.let_in(tenant, operation, Counts::Yes).await,
+            None => true,
+        }
+    }
+
+    /// Put on record that there were too many.
+    async fn too_many(&self, asked: &Asked<'_>) -> Result<(), Refused> {
+        let need = if self.demands.of(asked.who.tenant()).await.first {
+            Need::First
+        } else {
+            Need::Deferred
+        };
+        // Where it would have been is not known yet.
+        self.place(asked, need).await?.over_quota(None);
+        Ok(())
+    }
+
     async fn place(&self, asked: &Asked<'_>, need: Need) -> Result<Place, Refused> {
         let request = Request {
             surface: self.surface,
@@ -287,4 +340,4 @@ fn text_of(identity: &kiseki_common::rights::Identity) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

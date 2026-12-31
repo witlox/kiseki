@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/quota_counts.rs
++++ b/crates/kiseki-server/src/quota_counts.rs
+@@ -147,7 +147,7 @@
+ #[async_trait::async_trait]
+ impl RateSource for ByTheControlPlane {
+     async fn limits(&self, tenant: OrgId) -> Option<Ops> {
+-        if !self.0.was_confirmed() {
++        if !self.0.was_confirmed() && tenant.0.is_nil() {
+             return None;
+         }
+         self.0.store().state().rates_of(tenant).await

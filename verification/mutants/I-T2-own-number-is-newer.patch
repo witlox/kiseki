@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/quota_counts.rs
++++ b/crates/kiseki-server/src/quota_counts.rs
+@@ -80,7 +80,7 @@
+                 // Now, and not after waiting for one that does not answer.
+                 let here = rates.as_ref().map(|rates| rates.asked());
+                 self.ask().await;
+-                if let (Some(rates), Some(here)) = (&rates, here) {
++                if let (Some(rates), Some(here)) = (&rates, here.and(rates.as_ref().map(|r| r.asked()))) {
+                     let (nodes, asked) = self.elsewhere();
+                     rates.heard(here, nodes, asked);
+                 }

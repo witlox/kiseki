@@ -1,0 +1,15 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -259,11 +259,11 @@
+             Kind::Metadata => (&mut of.metadata, metadata),
+         };
+         rate.at(now, share);
+-        rate.asked = rate.asked.saturating_add(1);
+         if counts == Counts::Yes && kind.out_of(limits) != 0 && !rate.admits(share) {
+             crate::mem_gateway::quota_refused(kind.name());
+             return false;
+         }
++        rate.asked = rate.asked.saturating_add(1);
+         rate.let_in = rate.let_in.saturating_add(1);
+         true
+     }

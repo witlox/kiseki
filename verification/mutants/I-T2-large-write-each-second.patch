@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/posix.rs
++++ b/crates/kiseki-client/src/posix.rs
+@@ -296,7 +296,7 @@
+             tokio::time::sleep(pause * spread / 512).await;
+             // Of a write that is turned away all the data has gone over the network.
+             let too_many = e == CallError::Refused(PosixErrno::TooMany);
+-            let longest = if too_many && bulk.len() > SMALL { 5 } else { 1 };
++            let longest = if too_many && bulk.len() > SMALL { 1 } else { 1 };
+             pause = (pause * 2).min(Duration::from_secs(longest));
+         }
+     }

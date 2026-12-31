@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_recording.rs
++++ b/crates/kiseki-gateway/src/nfs_recording.rs
+@@ -89,6 +89,7 @@
+             }
+             Some(
+                 Operation::Create
++                | Operation::Read
+                 | Operation::Delete
+                 | Operation::Rename
+                 | Operation::SetAttributes

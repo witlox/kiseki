@@ -569,6 +569,20 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And what is deleted makes room again, at another node too
     And the tenant's admin sees how much is used, who was refused and who set the limits
 
+  # I-T2, ADR-025 Q4: the operations of a second. Three nodes are asked at once
+  # for far more than the tenant may have, and together let in about that much.
+  # Mutants: verification/mutants/I-T2-rates-let-in.patch (nobody is refused)
+  # and I-T2-ops-not-told.patch (a node tells the others of no operations, so
+  # each lets in the whole limit).
+  @integration @multi-node @cross-node
+  Scenario: All nodes together let a tenant ask for no more a second than its quota (I-T2)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a tenant with a bucket
+    And an object that every node reads
+    When a cluster admin limits the tenant's data operations a second
+    Then what all nodes together let in is near the limit, and the rest is told to slow down
+    And operations on metadata go on, and without the limit so do all others
+
   # I-K9 falsifier: a compliance tag bounds how old a read may be, and no
   # preference loosens it. Two buckets prefer 10 s; one is tagged HIPAA
   # (2 s). Both have a write in the log for longer than 2 s that a held

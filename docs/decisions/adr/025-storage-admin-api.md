@@ -536,7 +536,7 @@ retention holds. The control plane does, and the keyserver is not a member of it
 
 The surface is 37 RPCs.
 
-### Amendment (2026-12-30): quotas (I-T2), rev 5 after two design reviews and three of the code
+### Amendment (2026-12-30): quotas (I-T2), rev 8 after two design reviews, three of the code of capacity and three of that of the rates
 
 *Architect default, except where another decision is named.* `SetQuota` has been here from the start and nothing enforced one, so
 since 2026-12-21 it is refused. This says what a quota is, who sets it, and where it is asked for. The rule is proven
@@ -569,7 +569,8 @@ is, is there since ADR-058 and ADR-059.
 judged when it is applied. Each change is on record before it happens (I-A7), in the tenant's log, with the numbers before and after.
 A node decides by its own copy, however old it is: a quota is no matter of access, and `control-plane.feature` has it so ("Quota
 enforcement during control plane outage"). A copy that was never confirmed since the node started is none: until then what would
-grow is told "again later". A server of one node has no control group, and refuses `SetQuota`.
+grow is told "again later". Operations (Q4) are let in until then: nobody has more of anything afterwards because there were too many for a
+while, and reading need not stop. A server of one node has no control group, and refuses `SetQuota`.
 
 **Q3. What capacity counts.** The lengths of the tenant's objects and files as their clients see them: one that is stored compressed,
 shared with another by deduplication, inline or in six fragments counts the same (F-3 of the review of ADR-045).
@@ -637,18 +638,47 @@ reading, writing, sending a part and completing an upload are data operations, a
 matter. What nodes do among themselves is not counted, nor is the advisory service, which has limits of its own.
 - **Nobody waits at the server.** Who finds the second used up is told "later" at once. Waiting there would keep the bodies of the requests
   in memory, up to 64 MiB each, and over NFS a whole connection would wait with it.
-- *Over NFSv4* a COMPOUND is asked for once, at its first operation that counts, and before the quota lets it do anything. Which operations follow is not known
-  there, so it is let in only if **neither** of the two rates is used up. The others of the COMPOUND are let in and
-  counted. Otherwise a change could be made and the client be told to send all of it again.
-- *What is counted over the limit* is taken off the next second, and never more than one second's share. Else a tenant that writes
-  a lot could not delete or look for minutes.
+- *Over NFSv4* each operation of a COMPOUND is asked for by itself, and the first one that is too much ends it: the client sees what was done before
+  that. After a change of a name or of attributes most clients ask in the same COMPOUND how the file is now, and some make the change again if that has no answer. So up to four looks
+  (`GETATTR`, `ACCESS`, `LOOKUP`, …) behind such a change are let in with it. They count, so what comes after them finds less room, but are not owed. By that a second can have up to four looks
+  more for each change that was let in. Behind reading and writing they wait like others, as those can be done again. A client that sends more operations of a kind
+  in one COMPOUND than its node lets in within a second does not get through with it, however often it asks. The pNFS data server gives no looks away, as it has none.
+- *A change of a name over NFS that had no answer, or was told to ask again, may have been made.* The server knows it for a minute, so that a repetition is no new change
+  (I-L16). If the repetition is held back for the rate, the minute begins again, for eleven minutes in all. So nobody is let past the limit for it. (Rev 7 let them
+  through. But a client can send a removal and hang up as often as it likes.) It is the names that say what is a repetition: another change of the same client keeps nothing alive, or
+  a new file under other names could be taken for the old one. *What is left of that:* whoever acts as the same identity (without tokens that is the whole tenant), makes the same name
+  again and removes it while the first removal is remembered, is told that it is done when it is not. That could happen for a minute before. It is the handle of the directory and the name that are compared, and nothing is
+  looked up, as nobody waits for a rate. Over NFSv4 the operation that is refused has to be the change itself. A client that looks at something first in the same COMPOUND is mostly refused at that, and its change is known for the one minute. The
+  mode that a client sends after an exclusive create of NFSv3 is waited for as long. Once it is set, a repetition is an ordinary change of the mode, as clients give it a new number. A repeated WRITE or change of the size is known for a minute only, as before: held back for longer, it is made again, and can go over what somebody else wrote in between. A mount gives a
+  change of a name up after 30 s.
+- *A COMMIT of a file of which something may be stored* is told so for two to three minutes (ADR-040 §D12). Then the server, which looks once a minute, renews the verifier, once for all such files, so who comes later, as it was
+  held back, sends its data again. Until rev 7 it was told that all is stored.
+- *Who is turned away for what they showed* (a token or a key that does not hold) is told that, whatever is used up, and is **not** counted: nobody has
+  shown for whom they ask. They are on record. Who shows only the certificate of the tenant, and nobody in it, is one of the tenant and counts: whoever has it can use up the
+  tenant's rate, as they could read what everybody may read. Rights keep them from the data and not from asking.
+- *Nothing is owed.* What was let in is never taken off a later second, not after a limit was lowered, nor when a node's share gets smaller. (Rev 7 had debts. The share they were
+  paid from shrinks when the tenant goes to other nodes, and it could be shut out of one for hours.)
+- *Leases:* to take one counts as an operation on metadata, as it is a change of the shard and two audit records. To renew it or to give it back
+  does not count, or it would run out while its holder waits. The audit log has the lease, and not the refusal.
 - **The shares.** It is a rate for the whole cluster, and clients come to any node. Each second a node asks the others how many each tenant
-  with such a limit asked of them in the last one, with those that were refused, also if it was none. Its own share is
-  `limit × (asked here + 1) / (asked of all + number of nodes that told)`. Those add up to the limit wherever the nodes know the same numbers,
-  a tenant that begins on one node has nearly all of it after a second, and what is less than one request is kept for the next.
+  with such a limit asked of them in the last one, with those that were refused. There are `n` nodes, itself among them.
+  - If the tenant asked for less than the limit, a node lets in what was asked there and an `n`th of what is left. So a tenant can go to another node with single requests.
+  - Otherwise it is `limit × (asked here × n + 1) / (n × (asked of all + 1))`. All nodes that nobody asks weigh as much as one request together: a tenant that uses one node of a hundred
+    has nearly all of its limit there.
+
+  Both add up to the limit where the nodes know the same numbers, so the number for this node is taken before it asks the others. What is less than one request is kept for the next second, and one request at
+  most is, also while nobody asks. Who has asked for nothing of a kind for a minute begins with one, however small the share. A limit of less than one request a minute for each node can be passed by that.
+- *The seconds* of a tenant follow each other without a gap from its first request on, at each node by itself. So what is let in within some second that lies
+  across two of them can be twice the limit. Over several seconds it is the limit. When a tenant begins at many nodes at the same moment, or suddenly asks for much more at all of them, each lets in up to the whole
+  limit, or its part of what was left, until it has heard of the others, a second or two later.
+- **What this does not do well:** a node cannot know that a tenant comes to it next. A tenant that asks for less than its limit, but moves between many nodes with many requests at a time, is told "later" for most of
+  them at first. In a model (no measurement) of 100 nodes, a limit of 1000, and 50 requests at a time at any node, ten times a second, one in seven is let in at the first try. With a limit of about as many requests as there are nodes, single
+  requests at any node get through half of the time. All these clients ask again, and it comes right within some seconds. Letting idle nodes give more away would let a tenant pass the limit many times over by asking all of them at once.
 - A node that has not told for 3 s is not among them. In a cluster that is cut in two, each half gives the whole limit.
 - The numbers go over an internal RPC, `QuotaCounts` of this service, for which the certificate of a storage node is asked, as for the
-  forwarding of audit events. It is only called while some tenant has a quota.
+  forwarding of audit events. It is only called while some tenant has a quota. The addresses are those of `KISEKI_MGMT_PEERS`, or, without a management
+  listener, those of `KISEKI_FABRIC_PEERS` and else the hosts of the Raft peers with the data port. (Until rev 7 they were taken from a setting that only the tests had, and in a
+  real cluster no node heard of any other.)
 
 **Q5. What the client is told.** `QuotaExceeded` of `error-taxonomy.md` for capacity: permanent. A rate that is used up says "again
 later".
@@ -663,8 +693,10 @@ later".
 - Nothing was done in any of these cases, but for one: an OPEN or CREATE over NFS that makes a file and gives it a size makes the file first. If the size is
   refused there is an empty file.
 - Who may not write at all is told that, and not that there is no room, and only the first is on record then.
-- **A rate never ends a `write`, `fsync` or `close` of a mount.** A mount gives up after asking for 30 s, and drops what it could not send. The
-  answer "over the rate" does not count into those 30 s: the server is there and says so.
+- **A rate never ends a `write`, `fsync` or `close` of a mount.** A mount gives up after asking for 30 s, and drops what it could not send. For what
+  stores, the answer "over the rate" does not count into those 30 s: the server is there and says so. So does looking up where a file ends for a `write` that appends. All else ends after them with an error, and, as after a lost
+  connection, a change may have been made. It asks after a pause of up to a second, up to five for a write of more than 64 KiB, as all of its data goes along each time, and not all mounts at the same moment. A `read` ends with `EIO` if none of its attempts was let in for
+  30 s, as nothing in the kernel may wait longer for one (I-FUSE-3.1), and nothing is lost by that.
 - **On record.** The specs name a quota among the denials that are recorded (`theorem.md`, `I-A7`). They are counted, as hints are (ADR-021
   §13): each time that a node writes its records, five times a second or more often, it leaves one for each principal, identity, namespace and operation that was refused,
   also for reads, with the outcome `over-quota` and the number. After 1024 of them the rest is counted for its tenant without
@@ -685,4 +717,9 @@ other write of the same tenant is let in. Other tenants do not wait for that. A 
 - What a row was before is read by the hydrator of its shard, apart from the sums. That no two hydrators ever change the same row at once was not shown. If they
   do, the daily count finds it, and logs an error.
 
-**Order of building:** capacity with Q1, Q2 and Q6 first, then the rates. Until the second is there, `SetQuota` with a rate is refused.
+- A node without a data directory (`KISEKI_DATA_DIR`), which keeps everything in memory, records nothing and has no limits on operations. It says so when it starts.
+
+- Ten calls that store and wait for the rate hold up everything on that mount, as ten that hang do (G59).
+- A refusal of a rate can itself take up to 10 s when its record has no room, and for a tenant in backpressure mode it leaves a record of its own.
+
+**Order of building:** capacity with Q1, Q2 and Q6 first, then the rates. Both are there since 2026-12-31. A rate for a bucket is refused (Q1).

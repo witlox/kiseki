@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -245,6 +245,9 @@
+         let Some(limits) = self.source.limits(tenant).await else {
+             return true;
+         };
++        if counts == Counts::Along {
++            return true;
++        }
+         let mut state = self.state.lock();
+         let now = now();
+         let kind = Kind::of(operation);

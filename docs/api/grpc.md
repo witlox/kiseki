@@ -101,8 +101,7 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | S3 access keys | `CreateAccessKey`, `ListAccessKeys`, `RevokeAccessKey` |
 
 `SetComplianceTags` returns `UNIMPLEMENTED` (2026-12-21). It used to
-answer OK and store nothing. So does `SetQuota` for a limit on operations a
-second, and for any limit in a cluster of one node. An organization, project or
+answer OK and store nothing. So does `SetQuota` in a cluster of one node. An organization, project or
 workload that is created with a quota is refused the same way: set an
 organization's with `SetQuota`; the other two have none. Compliance tags can be set
 only when an organization or project is created. No RPC sets a

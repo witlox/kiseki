@@ -200,6 +200,7 @@ use kiseki_common::locks::LockOrDie;
 use kiseki_common::time::is_too_far_ahead;
 #[cfg(feature = "nfs")]
 pub(crate) use quota::on_record as quota_on_record;
+pub(crate) use quota::refused as quota_refused;
 pub use quota::{CapacityTerms, NamespaceCapacity, PartsElsewhere};
 use seal::Sealed;
 

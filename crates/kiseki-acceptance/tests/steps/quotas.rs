@@ -16,6 +16,10 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const CEILING: u64 = 1_000_000;
 const LIMIT: u64 = 600_000;
 const HALF: usize = 300_000;
+/// Of data operations in a second.
+const A_SECOND: u32 = 30;
+/// For how long what is let in is counted.
+const COUNTED: u32 = 8;
 
 /// A tenant and its bucket.
 #[derive(Clone, Debug, Default)]
@@ -246,5 +250,101 @@ async fn then_shown(w: &mut KisekiWorld) {
             about.iter().copied().any(|e| said(&e)),
             "{whose}: {about:?}"
         );
+    }
+}
+
+#[given("an object that every node reads")]
+async fn given_object(w: &mut KisekiWorld) {
+    let put = put(w, 1, "object", 5).await;
+    assert_eq!(put.0, 200, "{}", put.1);
+    for node in 1..=3 {
+        let got = answer(|| client(w).get(url(w, node, "object"))).await;
+        assert_eq!(got.0, 200, "node-{node}: {}", got.1);
+    }
+}
+
+async fn limit_data_ops(w: &KisekiWorld, to: &str) {
+    let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
+    let ops = certs.mint_admin_cert("ops-quotas");
+    let tenant = w.bounded.tenant.to_string();
+    let to = format!("data-ops={to}");
+    admin_with(w, &ops, 0, &["quota", "set", "tenant", &tenant, &to]).expect("a limit");
+}
+
+#[when("a cluster admin limits the tenant's data operations a second")]
+async fn when_rate(w: &mut KisekiWorld) {
+    limit_data_ops(w, &A_SECOND.to_string()).await;
+}
+
+/// Reads at `node` one after another until `ends`: how many were let in, and how many not.
+async fn reads(w: &KisekiWorld, node: u64, ends: Instant) -> (u32, u32) {
+    let (client, url) = (client(w), url(w, node, "object"));
+    let (mut yes, mut no) = (0, 0);
+    while Instant::now() < ends {
+        let got = client.get(&url).send().await.expect("an answer");
+        let status = got.status().as_u16();
+        let later = got.headers().contains_key("retry-after");
+        let text = got.text().await.unwrap_or_default();
+        match status {
+            200 => yes += 1,
+            503 if later && text.contains("<Code>SlowDown</Code>") => no += 1,
+            // Too busy to answer in time: the limit neither let it in nor turned it away.
+            503 if text.contains("<Code>ServiceUnavailable</Code>") => {}
+            _ => panic!("node-{node}: {status} {text}"),
+        }
+    }
+    (yes, no)
+}
+
+/// All nodes at once, each asked by two.
+async fn reads_everywhere(w: &KisekiWorld, during: Duration) -> [(u32, u32); 3] {
+    let ends = Instant::now() + during;
+    let at = |node| async move {
+        let (a, b) = futures::join!(reads(w, node, ends), reads(w, node, ends));
+        (a.0 + b.0, a.1 + b.1)
+    };
+    futures::join!(at(1), at(2), at(3)).into()
+}
+
+#[then("what all nodes together let in is near the limit, and the rest is told to slow down")]
+async fn then_slowed(w: &mut KisekiWorld) {
+    // Until each node knows of the limit and has heard what the others were asked.
+    let deadline = Instant::now() + PATIENCE;
+    while !reads_everywhere(w, Duration::from_secs(3))
+        .await
+        .iter()
+        .all(|(_, no)| *no > 0)
+    {
+        assert!(Instant::now() < deadline, "some node refuses nothing");
+    }
+    let all = reads_everywhere(w, Duration::from_secs(COUNTED.into())).await;
+    eprintln!("quota: let in and refused in {COUNTED} s, by node: {all:?}");
+    let asked: u32 = all.iter().map(|(yes, no)| yes + no).sum();
+    let yes: u32 = all.iter().map(|(yes, _)| yes).sum();
+    let limit = A_SECOND * COUNTED;
+    assert!(asked > 4 * limit, "too few were asked to show it: {asked}");
+    // Three nodes that did not know of each other would let in three times as much.
+    assert!(yes < 2 * limit, "{yes} of {limit}");
+    assert!(yes > limit / 2, "{yes} of {limit}");
+}
+
+#[then("operations on metadata go on, and without the limit so do all others")]
+async fn then_the_rest(w: &mut KisekiWorld) {
+    let at: &KisekiWorld = w;
+    let looks = async {
+        for _ in 0..3 * A_SECOND {
+            let got = client(at).head(url(at, 1, "object")).send().await;
+            assert_eq!(got.expect("an answer").status().as_u16(), 200);
+        }
+    };
+    futures::join!(looks, reads_everywhere(at, Duration::from_secs(2)));
+    limit_data_ops(w, "none").await;
+    let deadline = Instant::now() + PATIENCE;
+    while reads_everywhere(w, Duration::from_secs(2))
+        .await
+        .iter()
+        .any(|(_, no)| *no > 0)
+    {
+        assert!(Instant::now() < deadline, "still refused");
     }
 }

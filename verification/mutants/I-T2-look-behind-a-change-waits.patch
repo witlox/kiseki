@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_recording.rs
++++ b/crates/kiseki-gateway/src/nfs_recording.rs
+@@ -79,7 +79,7 @@
+ 
+ impl Compound {
+     /// More than clients send. Who could send as many as they like would get past the limit.
+-    const LOOKS: u8 = 4;
++    const LOOKS: u8 = 0;
+ 
+     pub(crate) fn counts(&mut self, operation: Option<Operation>) -> Counts {
+         match operation {

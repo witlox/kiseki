@@ -1,9 +1,9 @@
 --- a/crates/kiseki-server/src/quota_counts.rs
 +++ b/crates/kiseki-server/src/quota_counts.rs
-@@ -158,7 +158,7 @@
+@@ -213,7 +213,7 @@
  
  /// What this node tells the others.
- pub(crate) fn told(compositions: &CompositionStore) -> pb::QuotaCountsResponse {
+ pub(crate) fn told(compositions: &CompositionStore, rates: &Rates) -> pb::QuotaCountsResponse {
 -    let parts = compositions.rooms().parts().into_iter();
 +    let parts = compositions.rooms().parts().into_iter().take(0);
      let parts = parts.map(|(namespace, bytes)| pb::PartsOfUploads {

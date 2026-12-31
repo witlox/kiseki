@@ -16,6 +16,7 @@ use crate::nfs3_server::{self, proc};
 use crate::nfs4_server::{self, nfs4_status as status, op};
 use crate::nfs4_state::{ShownAs, Way};
 use crate::nfs_xdr::XdrReader;
+use crate::rates::Counts;
 use crate::recording::{certificate_of, Asked, Edge};
 
 /// The edges of a server of NFS, one for each version.
@@ -67,6 +68,38 @@ pub(crate) fn operation4(op_code: u32, arguments: &XdrReader<'_>) -> Option<Oper
     })
 }
 
+/// How the operations of one COMPOUND count for what the tenant may ask for in a second (`I-T2`).
+/// Each does by itself, and one that is too much ends the COMPOUND there: the client sees what was done
+/// before it. But most clients ask in the same COMPOUND how a file is after a change of its name or
+/// attributes, and some of them make the change again if that has no answer. So the first looks behind such a change are let in with it.
+#[derive(Default)]
+pub(crate) struct Compound {
+    looks: u8,
+}
+
+impl Compound {
+    /// More than clients send. Who could send as many as they like would get past the limit.
+    const LOOKS: u8 = 4;
+
+    pub(crate) fn counts(&mut self, operation: Option<Operation>) -> Counts {
+        match operation {
+            Some(Operation::Look) if self.looks > 0 => {
+                self.looks -= 1;
+                return Counts::Along;
+            }
+            Some(
+                Operation::Create
+                | Operation::Delete
+                | Operation::Rename
+                | Operation::SetAttributes
+                | Operation::ChangeRights,
+            ) => self.looks = Self::LOOKS,
+            _ => {}
+        }
+        Counts::Yes
+    }
+}
+
 /// What a status says of how it ended. Both versions have the same numbers.
 pub(crate) fn outcome(operation: Operation, told: u32) -> Outcome {
     match told {
@@ -97,11 +130,12 @@ pub(crate) fn outcome(operation: Operation, told: u32) -> Outcome {
 
 /// Carry `act` out for `who`, who came by `way`, and record it, if there is an `edge` and
 /// `operation` is one. `told` is the status in its answer. `None`: there can be no record of
-/// it, so nothing was done, whatever the rights are.
+/// it, or the tenant asks for more in a second than it may. Nothing was done then, whatever the
+/// rights are, and the client is told to ask later.
 pub(crate) async fn recorded<T>(
     edge: Option<&Arc<Edge>>,
     (who, way): (&Requester, &Way),
-    operation: Option<Operation>,
+    (operation, counts): (Option<Operation>, Counts),
     act: impl Future<Output = T>,
     told: impl FnOnce(&T) -> u32,
 ) -> Option<T> {
@@ -120,6 +154,7 @@ pub(crate) async fn recorded<T>(
         // NFS has no place for one.
         workflow: None,
         token: None,
+        counts,
     };
     let ended = |done: &T| outcome(operation, told(done));
     edge.run(asked, act, ended).await.ok()
@@ -128,6 +163,37 @@ pub(crate) async fn recorded<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `I-T2`
+    #[test]
+    fn the_first_looks_behind_a_change_belong_to_it() {
+        use Operation::SetAttributes;
+        use Operation::{ChangeRights, Create, Delete, List, Look, Read, Rename, Write};
+        let (yes, along) = (Counts::Yes, Counts::Along);
+        for (operations, wanted) in [
+            (vec![Create, Look, Look], vec![yes, along, along]),
+            (vec![Look, Look, Delete, Look], vec![yes, yes, yes, along]),
+            (vec![Rename, Look, Rename], vec![yes, along, yes]),
+            (
+                vec![SetAttributes, Look, ChangeRights, Look],
+                vec![yes, along, yes, along],
+            ),
+            // A client can do these again.
+            (vec![Read, Look, Write, Look, List, Look], vec![yes; 6]),
+            (
+                vec![Create, Look, Look, Look, Look, Look, Look],
+                vec![yes, along, along, along, along, yes, yes],
+            ),
+        ] {
+            let mut together = Compound::default();
+            let mut counts = Vec::new();
+            for operation in &operations {
+                counts.push(together.counts(Some(*operation)));
+                together.counts(None);
+            }
+            assert_eq!(counts, wanted, "{operations:?}");
+        }
+    }
 
     #[test]
     fn a_change_that_may_have_been_made_is_not_said_to_have_failed() {

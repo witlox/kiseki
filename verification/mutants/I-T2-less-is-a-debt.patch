@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -128,7 +128,7 @@
+         }
+         let one = i128::from(ONE);
+         // The share can have become smaller meanwhile.
+-        let left = (share + self.kept - i128::from(self.let_in) * one).max(0);
++        let left = (share + self.kept - i128::from(self.let_in) * one).max(i128::MIN);
+         let idle = share.saturating_mul(i128::from(passed - 1));
+         let kept = left.saturating_add(idle);
+         // Less than one request is kept.

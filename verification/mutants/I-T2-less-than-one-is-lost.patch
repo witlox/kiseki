@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -133,7 +133,7 @@
+         let kept = left.saturating_add(idle);
+         // Less than one request is kept.
+         self.kept = match (kept < one, share < one) {
+-            (true, _) => kept,
++            (true, _) => 0,
+             (false, true) => one,
+             (false, false) => kept % one,
+         };

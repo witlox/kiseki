@@ -313,6 +313,23 @@ async fn a_signature_that_does_not_hold_is_recorded_for_the_certificates_tenant(
     assert_eq!(record.operation, Operation::Read);
 }
 
+/// `I-T2`: they have shown nothing of the tenant's, so what they send takes nothing from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn signatures_that_do_not_hold_take_nothing_from_the_tenants_rate() {
+    let there = there(S3Access::Judged(Arc::new(AccessKeyStore::new())));
+    there.records.few(1, 1);
+    for _ in 0..20 {
+        let request = Request::get("/trials/k").header("authorization", "AWS4-HMAC-SHA256 no");
+        let (status, _, _) = there.send(request.body(Body::empty()).unwrap()).await;
+        assert!(status.is_client_error(), "{status}");
+    }
+    let (status, _, _) = there.ask("GET", "/trials/k", "").await;
+    assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // That one counted.
+    let (status, _, _) = there.ask("GET", "/trials/k", "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
 /// `I-T2`. Who may not write at all is told that, also when there is no room, and it is on record.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_quota_refuses_is_counted_and_what_the_rights_refuse_is_not() {
@@ -333,4 +350,31 @@ async fn what_the_quota_refuses_is_counted_and_what_the_rights_refuse_is_not() {
         (status, denied.outcome),
         (StatusCode::FORBIDDEN, Outcome::NotPermitted)
     );
+}
+
+/// `I-T2`: what is too much for this second is not carried out, and the client is told as S3
+/// itself says it.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_in_a_second_are_told_to_slow_down() {
+    let there = open();
+    there.records.few(1, 0);
+    let (status, _, put) = there.one("PUT", "/trials/a", "1").await;
+    assert_eq!((status, put.outcome), (StatusCode::OK, Outcome::Done));
+    let put = Request::builder().method("PUT").uri("/trials/b");
+    let mut put = put.body(Body::from("2")).unwrap();
+    let peer = PeerTenant(Some((TENANT, u64::MAX)));
+    put.extensions_mut().insert(peer);
+    let answer = there.s3.clone().oneshot(put).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.headers()["retry-after"], "1");
+    let body = answer.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert!(body.contains("<Code>SlowDown</Code>"), "{body}");
+    let records = there.records.take();
+    let is = |r: &Record| (r.operation, r.outcome, r.bytes);
+    let is: Vec<_> = records.iter().map(is).collect();
+    assert_eq!(is, [(Operation::Write, Outcome::OverQuota, 1)]);
+    // The other kind has no limit, and says that nothing was stored.
+    let (status, _, _) = there.ask("HEAD", "/trials/b", "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

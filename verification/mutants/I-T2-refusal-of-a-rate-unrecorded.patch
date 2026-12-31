@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/recording.rs
++++ b/crates/kiseki-gateway/src/recording.rs
+@@ -211,7 +211,7 @@
+         if let Some(rates) = &self.rates {
+             let let_in = rates.let_in(asked.who.tenant(), asked.operation, asked.counts);
+             if !let_in.await {
+-                self.too_many(&asked).await?;
++                
+                 return Err(Stopped::TooMany);
+             }
+         }

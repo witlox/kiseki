@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_recording.rs
++++ b/crates/kiseki-gateway/src/s3_recording.rs
+@@ -140,7 +140,7 @@
+         principal: caller.principal(),
+         workflow: workflow(headers),
+         token: None,
+-        counts: Counts::Not,
++        counts: Counts::Yes,
+     };
+     let nothing = std::future::ready(());
+     // It is refused either way.

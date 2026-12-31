@@ -86,12 +86,10 @@ impl ControlGrpc {
         if change == Change::default() {
             return Err(Status::invalid_argument("which limit?"));
         }
-        if [change.data_ops, change.metadata_ops]
-            .iter()
-            .any(|ops| ops.is_some_and(|ops| ops != 0))
-        {
-            return Err(Status::unimplemented(
-                "only the capacity can be limited yet; nothing was changed",
+        let ops = [change.data_ops, change.metadata_ops];
+        if matches!(whose, Whose::Namespace(..)) && ops.iter().any(Option::is_some) {
+            return Err(Status::invalid_argument(
+                "only the capacity of a bucket can be limited; nothing was changed",
             ));
         }
         let recorder = Arc::clone(self.require_audit("SetQuota")?);
@@ -289,7 +287,7 @@ mod tests {
             Scope::WorkloadId(pb::WorkloadId { value })
         };
         let rate = pb::SetQuotaRequest {
-            scope: Some(org(TENANT)),
+            scope: Some(namespace()),
             quota: Some(pb::Quota {
                 iops: Some(1),
                 ..pb::Quota::default()
@@ -318,8 +316,8 @@ mod tests {
                 Code::InvalidArgument,
             ),
             (own, capacity(workload(), 1), false, Code::Unimplemented),
-            // Nothing asks for a rate yet: it would be believed.
-            (CallerRole::ClusterAdmin, rate, false, Code::Unimplemented),
+            // Only the capacity of a bucket is counted: a rate would be believed.
+            (own, rate, false, Code::InvalidArgument),
             (
                 CallerRole::ClusterAdmin,
                 nothing,

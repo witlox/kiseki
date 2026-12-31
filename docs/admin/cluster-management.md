@@ -553,7 +553,8 @@ And for the retirement of system keys (`kiseki-admin keys retire`): upgrade all 
 And for compression (`kiseki-admin compression on`): upgrade all nodes before the first tenant turns it on, and do not go back afterwards. An older
 node cannot follow the control plane beyond it, and cannot read what is stored compressed.
 
-And for quotas (`kiseki-admin quota set`): upgrade all nodes before the first one is set, and do not go back afterwards.
+And for quotas (`kiseki-admin quota set`): upgrade all nodes and all mounts before the first one is set, and do not go back afterwards. An older
+mount takes a limit on operations for a server that is away: after 30 s it gives up, and what it has not sent is lost.
 
 1. Do not drain the node: a drain is for good. Clients are not steered
    away first, so expect their requests to that node to fail over while

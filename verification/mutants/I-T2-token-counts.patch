@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/recording.rs
++++ b/crates/kiseki-gateway/src/native/recording.rs
+@@ -121,7 +121,7 @@
+             let ended = refusal(Operation::Look, why);
+             let nothing = std::future::ready(());
+             // It is refused either way.
+-            let _ = edge.run(by.asked(Counts::Not), nothing, |()| ended).await;
++            let _ = edge.run(by.asked(Counts::Yes), nothing, |()| ended).await;
+         }
+     }
+ }

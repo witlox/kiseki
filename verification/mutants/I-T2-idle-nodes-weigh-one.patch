@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -183,7 +183,7 @@
+         if all < limit {
+             here * one + (limit - all) * one / nodes
+         } else {
+-            limit * one * (here * nodes + 1) / (nodes * (all + 1))
++            limit * one * (here + 1) / (all + nodes)
+         }
+     }
+ }

@@ -1030,7 +1030,7 @@ impl KisekiFuse {
             // so when the file was opened, or last looked at.
             let stored = match unsent.stored {
                 Some(stored) => stored,
-                None => self.wait(self.stored_attr(node))?.size,
+                None => self.wait(self.attr_to_store(node))?.size,
             };
             unsent.stored = Some(stored);
             stored.max(unsent.end())
@@ -1044,14 +1044,25 @@ impl KisekiFuse {
 
     /// What the server says about a file.
     async fn stored_attr(&self, node: NodeId) -> Result<np::Attr, i32> {
+        let request = self.getattr_of(node);
+        let answer: np::GetattrResponse = self.remote.ask("getattr", &request, &[]).await?.0;
+        answer.attr.ok_or(libc::EIO)
+    }
+
+    /// The same for a `write`, which does not fail because the tenant asks for much (`I-T2`).
+    async fn attr_to_store(&self, node: NodeId) -> Result<np::Attr, i32> {
+        let request = self.getattr_of(node);
+        let answer: np::GetattrResponse = self.remote.ask_to_store("getattr", &request).await?;
+        answer.attr.ok_or(libc::EIO)
+    }
+
+    fn getattr_of(&self, node: NodeId) -> np::GetattrRequest {
         let (control, namespace_id) = self.remote.header();
-        let request = np::GetattrRequest {
+        np::GetattrRequest {
             control,
             namespace_id,
             node: Some(node.proto()),
-        };
-        let answer: np::GetattrResponse = self.remote.ask("getattr", &request, &[]).await?.0;
-        answer.attr.ok_or(libc::EIO)
+        }
     }
 
     fn stored(&self) -> u64 {
@@ -2033,6 +2044,14 @@ mod tests {
         let there = mount(&gateway);
         let g = there.lookup("f").unwrap().ino;
         assert_eq!(there.read(g, 0, 64).unwrap(), b"one\0\0\0\0\0\0two");
+
+        // To append it has to know where the file ends.
+        let asks = asked.count("getattr");
+        *asked.lapsed.lock().unwrap() = vec!["getattr", "getattr"];
+        let own = a.lookup("f").unwrap().ino;
+        a.write_by(own, 77, None, b"!").unwrap();
+        assert!(asked.lapsed.lock().unwrap().is_empty());
+        assert_eq!(asked.count("getattr"), asks + 3);
 
         *asked.lapsed.lock().unwrap() = vec!["lookup", "path_lookup", "mkdir"];
         assert_eq!(a.mkdir("d").unwrap_err(), libc::EACCES);

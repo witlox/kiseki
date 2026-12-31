@@ -64,7 +64,7 @@ each `ServerMetrics` field.
 | `kiseki_chunk_read_bytes_total` | Counter | (none) | Chunk bytes read through the gateway. |
 | `kiseki_chunk_persistent_write_phase_duration_seconds` | Histogram | `phase` | Persistent chunk-store write phases (`dedup_check`, `extent_io`, `save_meta`, `device_sync`). |
 | `kiseki_gateway_requests_total` | Counter | `method`, `status` | **S3** request count by method and HTTP status. NFS and native requests are not counted. |
-| `kiseki_quota_refused_total` | Counter | `what` | Requests refused because of a tenant's [quota](../api/cli.md#quota). `capacity`: it would have more bytes than it may. |
+| `kiseki_quota_refused_total` | Counter | `what` | Requests refused because of a tenant's [quota](../api/cli.md#quota). `capacity`: it would have more bytes than it may. `data-ops` and `metadata-ops`: it asked for more operations in this second than it may; clients ask again, so one request can count many times. |
 | `kiseki_gateway_request_duration_seconds` | Histogram | `method` | **S3** request duration. Buckets: 1 ms to 5 s. |
 | `kiseki_native_topology_stale_leader_redirects_total` | Counter | `protocol`, `tenant` | Stale-leader redirects (S3 307s). |
 | `kiseki_native_writes_unattributed_total` | Counter | `tenant` | Native writes accepted without `workflow_ref` under the default policy (I-NG19, ADR-042 §12; added 2026-12-20). |

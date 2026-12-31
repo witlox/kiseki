@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -2692,7 +2692,7 @@
+     /// Not carried out. What was forgotten stays that.
+     fn comes_again(&mut self) {
+         if self.is_recent() {
+-            self.last = Instant::now();
++            self.first = self.last;
+         }
+     }
+ }

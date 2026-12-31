@@ -453,7 +453,9 @@ pub fn parse_mgmt_addr(
 /// The peer addresses node-to-node admin forwarding dials (D38b S1).
 ///
 /// Without a management listener the admin services are on the data
-/// listener, so the forwarders dial `fabric_peers` as before. With one,
+/// listener: at `fabric_peers` where given, else at the host of the voter's Raft
+/// peer and `data_port`, as the fabric peers are (2d-3c review F2: `KISEKI_FABRIC_PEERS`
+/// is mostly not set, and a follower had no address for the leader). With one,
 /// the peers' data listeners no longer serve them: every other Raft voter
 /// must have a `KISEKI_MGMT_PEERS` entry, or the node refuses to start.
 /// Before this check a follower forwarded a retention hold, split or merge
@@ -467,9 +469,17 @@ pub fn admin_forward_peers(
     fabric_peers: &[(u64, String)],
     raft_peers: &[(u64, String)],
     node_id: u64,
+    data_port: u16,
 ) -> Result<Vec<(u64, String)>, String> {
     if mgmt_addr.is_none() {
-        return Ok(fabric_peers.to_vec());
+        let mut peers = fabric_peers.to_vec();
+        for (id, addr) in raft_peers {
+            if !peers.iter().any(|(p, _)| p == id) {
+                let addr = crate::runtime::fabric_addr_from_raft_peer(addr, data_port);
+                peers.push((*id, addr));
+            }
+        }
+        return Ok(peers);
     }
     let missing: Vec<u64> = raft_peers
         .iter()
@@ -622,18 +632,25 @@ mod mgmt_addr_tests {
             (3, "n3:9300".to_owned()),
         ];
         assert_eq!(
-            admin_forward_peers(None, &mgmt_peers, &fabric, &raft, 1),
-            Ok(fabric.clone())
+            admin_forward_peers(None, &mgmt_peers, &fabric, &raft, 1, 9100),
+            Ok([fabric.clone(), vec![(1, "n1:9100".to_owned())]].concat())
+        );
+        // I-T2: without that setting every voter has an address too.
+        let all = [1, 2, 3].map(|n| (n, format!("n{n}:9100")));
+        assert_eq!(
+            admin_forward_peers(None, &[], &[], &raft, 1, 9100),
+            Ok(all.to_vec())
         );
         assert_eq!(
-            admin_forward_peers(Some(mgmt), &mgmt_peers, &fabric, &raft, 1),
+            admin_forward_peers(Some(mgmt), &mgmt_peers, &fabric, &raft, 1, 9100),
             Ok(mgmt_peers.clone())
         );
-        let err = admin_forward_peers(Some(mgmt), &mgmt_peers[..1], &fabric, &raft, 1).unwrap_err();
+        let err =
+            admin_forward_peers(Some(mgmt), &mgmt_peers[..1], &fabric, &raft, 1, 9100).unwrap_err();
         assert!(err.contains("[3]"), "{err}");
         // A single node forwards to nobody, so it needs no peers.
         assert_eq!(
-            admin_forward_peers(Some(mgmt), &[], &fabric, &raft[..1], 1),
+            admin_forward_peers(Some(mgmt), &[], &fabric, &raft[..1], 1, 9100),
             Ok(Vec::new())
         );
     }

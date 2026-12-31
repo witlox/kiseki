@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/posix.rs
++++ b/crates/kiseki-client/src/posix.rs
+@@ -284,7 +284,7 @@
+             // The tenant asks for more than its quota allows (I-T2). The server is there, and
+             // what a program was told is stored would be lost if this were given up. Anything else
+             // is, as a change of a name that came much later could be made twice.
+-            if e == CallError::Refused(PosixErrno::TooMany) && how == Asks::ToStore {
++            if e == CallError::Refused(PosixErrno::Fenced) && how == Asks::ToStore {
+                 began = tokio::time::Instant::now();
+             }
+             if !again || began.elapsed() + pause > ASK_AGAIN_FOR {

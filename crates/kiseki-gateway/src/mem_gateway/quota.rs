@@ -74,11 +74,16 @@ fn refused_total() -> &'static prometheus::IntCounterVec {
     })
 }
 
+/// `what` of a quota is used up, and a request was refused for it.
+pub(crate) fn refused(what: &str) {
+    refused_total().with_label_values(&[what]).inc();
+}
+
 /// A refusal by the quota goes into the records and the metric.
 pub(crate) fn on_record(refused: &GatewayError) {
     if matches!(refused, GatewayError::QuotaExceeded) {
         crate::recording::over_quota();
-        refused_total().with_label_values(&["capacity"]).inc();
+        self::refused("capacity");
     }
 }
 

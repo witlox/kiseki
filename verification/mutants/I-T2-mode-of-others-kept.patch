@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -708,7 +708,7 @@
+             .get_mut(&file)
+             .filter(|made| few && made.got.is_none())
+         {
+-            if made.by == self.whose() {
++            if made.got.is_none() {
+                 made.at.comes_again();
+             }
+         }

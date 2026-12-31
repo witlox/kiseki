@@ -1,0 +1,15 @@
+--- a/crates/kiseki-gateway/src/nfs_recording.rs
++++ b/crates/kiseki-gateway/src/nfs_recording.rs
+@@ -96,7 +96,11 @@
+             ) => self.looks = Self::LOOKS,
+             _ => {}
+         }
+-        Counts::Yes
++        if operation.is_some_and(|o| o == Operation::Read) && self.looks == 0 {
++            self.looks = 200;
++            return Counts::Yes;
++        }
++        if self.looks > 100 { Counts::Along } else { Counts::Yes }
+     }
+ }
+ 

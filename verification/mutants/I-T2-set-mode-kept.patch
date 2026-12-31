@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -706,7 +706,7 @@
+         let few = files.len() <= MAX_UNANSWERED;
+         if let Some(made) = files
+             .get_mut(&file)
+-            .filter(|made| few && made.got.is_none())
++            .filter(|_| few)
+         {
+             if made.by == self.whose() {
+                 made.at.comes_again();

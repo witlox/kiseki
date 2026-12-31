@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -674,7 +674,7 @@
+             |path: &str, dir: Option<FileHandle>, (in_dir, name): (Option<FileHandle>, &str)| {
+                 // Without a directory it is in the root, or was named by its path.
+                 let last = path.rsplit_once('/').filter(|_| dir.is_some());
+-                in_dir == dir && last.map_or(path, |(_, last)| last) == name
++                (in_dir == dir || dir.is_some()) && last.map_or(path, |(_, last)| last) == name
+             };
+         let whose = self.whose();
+         for ((own, (old, new)), sent) in self.unanswered().iter_mut() {

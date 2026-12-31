@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -116,7 +116,7 @@
+             before: 0,
+             let_in: 0,
+             // Nobody has asked for a while.
+-            kept: if share < one { one } else { 0 },
++            kept: if share < one { 0 } else { 0 },
+         }
+     }
+ 

@@ -687,6 +687,15 @@ message QuotaCountsRequest {}
 message QuotaCountsResponse {
   // Of uploads that are not complete, by namespace. One that is left out has none.
   repeated PartsOfUploads parts = 1;
+  // How many operations tenants with a limit on them asked of the node in the last whole second,
+  // with those that it refused. One that is left out asked for none.
+  repeated OpsOfTenant ops = 2;
+}
+message OpsOfTenant {
+  // 16 bytes.
+  bytes tenant_id = 1;
+  uint64 data = 2;
+  uint64 metadata = 3;
 }
 message PartsOfUploads {
   // 16 bytes.

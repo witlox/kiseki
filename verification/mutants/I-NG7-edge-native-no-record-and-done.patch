@@ -1,13 +1,13 @@
 --- a/crates/kiseki-gateway/src/native/recording.rs
 +++ b/crates/kiseki-gateway/src/native/recording.rs
-@@ -82,7 +82,9 @@
+@@ -102,7 +102,9 @@
              Ok(_) => Outcome::Done,
              Err(status) => refusal(by.operation, status),
          };
--        let done = edge.run(by.asked(), act, ended).await;
-+        let _ = edge.run(by.asked(), std::future::ready(()), |()| Outcome::Done).await;
-+        let done: Result<Result<T, Status>, ()> = Ok(act.await);
+-        let done = edge.run(by.asked(Counts::Yes), act, ended).await;
++        let _ = edge.run(by.asked(Counts::Yes), std::future::ready(()), |()| Outcome::Done).await;
++        let done: Result<Result<T, Status>, Stopped> = Ok(act.await);
 +        let _ = ended;
-         done.unwrap_or_else(|_| {
-             let why = "the audit log cannot take a record of this request now; try again";
-             Err(Status::unavailable(why))
+         done.unwrap_or_else(|why| {
+             Err(Status::unavailable(match why {
+                 Stopped::NoRecord => {

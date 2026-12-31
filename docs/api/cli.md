@@ -518,15 +518,16 @@ These commands take the same options as `access-key`.
 
 ```
 kiseki-admin quota show [<bucket>]
-kiseki-admin quota set [bucket <bucket>] capacity=<size>|none
+kiseki-admin quota set [capacity=<size>|none] [data-ops=<number>|none] [metadata-ops=<number>|none]
+kiseki-admin quota set bucket <bucket> capacity=<size>|none
 kiseki-admin quota clear [bucket <bucket>]
 kiseki-admin quota show --cluster
-kiseki-admin quota set tenant <id> capacity=<size>|none
+kiseki-admin quota set tenant <id> [capacity=…] [data-ops=…] [metadata-ops=…]
 kiseki-admin quota clear tenant <id>
 ```
 
-How many bytes a tenant and each of its buckets may have. The first three are for the tenant's own admin, the others for
-a cluster admin, who sets a ceiling and sees the ceilings, but not how much a tenant has. The lower of the two limits of a
+How many bytes a tenant and each of its buckets may have, and how many operations a second a tenant may ask for. The first four are for the
+tenant's own admin, the others for a cluster admin, who sets a ceiling and sees the ceilings, but not how much a tenant has. The lower of the two limits of a
 tenant holds. Neither the tenant nor a bucket can be given more than what holds for the tenant at that time. A size is in bytes, or with
 `K`, `M`, `G`, `T` or `P` (each 1024 of the one before; `5GiB` is the same as `5G`). Without a limit there is none.
 
@@ -546,8 +547,23 @@ tenant holds. Neither the tenant nor a bucket can be given more than what holds 
   first. A file on a mount or over NFS needs room only for what it grows by.
 - If somebody else changes a file while a program has written to it and not flushed yet, the flush can fail for the quota.
 
+**Operations a second.** Reading, writing, sending a part and completing an upload are data operations, everything else (looking, listing,
+making, renaming, deleting, changing attributes) is a metadata operation. Each request counts once, however long it is, also one that
+is refused, but not one with a bad key or token. Over NFSv4 each operation of a COMPOUND counts, and up to four looks behind a change are let in together with it, so a second can have more metadata operations than the limit. To take a lease counts, to renew it or give it back does not.
+
+- The limit is for the whole cluster. The nodes tell each other once a second how much was asked of them, and each lets in its part. When a tenant
+  begins, or moves to other nodes, it can take a second or two until the parts fit, and more or less than the limit is let in. A tenant whose clients
+  move between many nodes with many requests at a time is told to ask later more often than its limit says. A cluster that is cut in two lets in the limit on each side.
+- What is too much is refused at once, and nothing was done: S3 answers 503 `SlowDown` with `Retry-After: 1`, the native API `UNAVAILABLE`, NFS
+  tells the client to ask later. S3 and NFS clients do so by themselves.
+- A mount asks again: a `write`, `fsync` or `close` waits for as long as it takes and does not fail for this. Anything else that is not let in for 30 s fails.
+  While ten writes wait, the whole mount does.
+- A limit of a few operations a second makes NFS and mounts very slow: opening one file takes several.
+- A bucket has no such limits of its own.
+- A node that does not hear from the others lets in the whole limit by itself, and one that has not reached the control plane since it started lets everything in.
+
 Refusals are in the [records of operations](#operation-records), a change of a limit in the audit log. A server of a
-single node has no quotas. `data-ops=` and `metadata-ops=` (operations a second) are refused: they are not built yet. All
+single node has no quotas. All
 nodes, and the clients that mount, have to be upgraded before the first limit is set.
 
 These commands take the same options as `access-key`.

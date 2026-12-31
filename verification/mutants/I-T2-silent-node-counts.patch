@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/quota_counts.rs
 +++ b/crates/kiseki-server/src/quota_counts.rs
-@@ -76,7 +76,7 @@
+@@ -94,7 +94,7 @@
      fn parts(&self) -> Parts {
          let mut all = Parts::new();
          let heard = self.heard.lock();
--        for (_, parts) in heard.values().filter(|(at, _)| at.elapsed() < LASTS) {
-+        for (_, parts) in heard.values().filter(|(at, _)| at.elapsed() < 1000 * LASTS) {
-             for (namespace, bytes) in parts {
+-        for (_, told) in heard.values().filter(|(at, _)| at.elapsed() < LASTS) {
++        for (_, told) in heard.values().filter(|(at, _)| at.elapsed() < 1000 * LASTS) {
+             for (namespace, bytes) in &told.parts {
                  let sum = all.entry(*namespace).or_default();
                  *sum = sum.saturating_add(*bytes);

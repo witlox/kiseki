@@ -3,10 +3,12 @@
 //! anybody else a lease has no holder. The shard that has the file keeps it.
 
 use kiseki_audit::audit_text;
+use kiseki_audit::operations::Operation;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::rights::Requester;
 use kiseki_log::leases::{LeaseAnswer, LeaseProof, LeasedFile, MAX_TTL_MS};
 use kiseki_log::raft_shard_store::LeaseSaid;
+use kiseki_proto::native_contract::posix_errno::PosixErrno;
 use kiseki_proto::native_contract::RequestPrincipal;
 use kiseki_proto::v1::native as np;
 use tonic::Status;
@@ -140,6 +142,13 @@ impl ServerImpl {
         let who = self.holder(principal, req.control.as_ref()).await?;
         if req.mode() != np::LeaseMode::Write {
             return Err(Status::invalid_argument("mode has to be WRITE"));
+        }
+        // I-T2: a lease is a change of the shard and two records. To renew one, or to give it back,
+        // does not count, or it would run out while its holder waits.
+        if let Some(edge) = &self.recording {
+            if !edge.lets_in(who.tenant(), Operation::Create).await {
+                return Err(Status::unavailable(PosixErrno::TooMany.as_str()));
+            }
         }
         let on = self.leased(who, req.namespace_id.as_ref(), req.node.as_ref());
         let on = on.await?;

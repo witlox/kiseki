@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -181,7 +181,7 @@
+         let nodes = few(self.nodes);
+         let (here, all) = (few(kind.out_of(here)), few(kind.out_of(all)));
+         if all < limit {
+-            here * one + (limit - all) * one / nodes
++            here * one + (limit - all) * one
+         } else {
+             limit * one * (here * nodes + 1) / (nodes * (all + 1))
+         }

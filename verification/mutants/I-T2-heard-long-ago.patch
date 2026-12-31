@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -197,7 +197,7 @@
+ 
+ impl State {
+     fn share(&self, now: Instant, tenant: OrgId, kind: Kind, limit: u64) -> i128 {
+-        let recent = |r: &&Round| now.saturating_duration_since(r.at) < LASTS;
++        let recent = |r: &&Round| now.saturating_duration_since(r.at) < LASTS * 1000;
+         match self.round.as_ref().filter(recent) {
+             Some(round) => round.share(tenant, kind, limit),
+             None => i128::from(limit.min(1 << 40)) * i128::from(ONE),

@@ -32,6 +32,7 @@ mod perspective;
 #[cfg_attr(not(any(feature = "nfs", feature = "s3")), allow(dead_code))]
 mod places;
 pub mod pnfs_security_kernel;
+pub mod rates;
 pub mod recording;
 pub mod tenant_key_cache;
 // Only the file layer uses all of it.

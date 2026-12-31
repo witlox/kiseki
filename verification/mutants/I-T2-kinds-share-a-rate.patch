@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -256,7 +256,7 @@
+         });
+         let (rate, share) = match kind {
+             Kind::Data => (&mut of.data, data),
+-            Kind::Metadata => (&mut of.metadata, metadata),
++            Kind::Metadata => (&mut of.data, metadata),
+         };
+         rate.at(now, share);
+         rate.asked = rate.asked.saturating_add(1);

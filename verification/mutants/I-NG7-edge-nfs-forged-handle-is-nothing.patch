@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
 +++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
-@@ -292,7 +292,7 @@
-         let act = process_ds_op(op_code, reader, ctx, sessions, by, &mut state);
+@@ -294,7 +294,7 @@
          let asks = (by.0, &by.1.way);
-         let done = recorded(ctx.recording.as_ref(), asks, operation, act, |(s, _)| *s).await;
+         let edge = ctx.recording.as_ref();
+         let done = recorded(edge, asks, (operation, Counts::Yes), act, |(s, _)| *s).await;
 -        if op_code == op::PUTFH
 +        if op_code == op::GETATTR
              && done

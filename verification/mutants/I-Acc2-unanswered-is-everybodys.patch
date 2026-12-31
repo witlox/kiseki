@@ -1,7 +1,6 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1903,7 +1903,7 @@
+@@ -2096,7 +2096,7 @@
          names: &ChangedName,
          by: Option<[u8; 8]>,
      ) -> Result<Asked, GatewayError> {
@@ -9,10 +8,10 @@ diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nf
 +        let own = (Requester::unidentified(self.tenant_id).whose(), names.clone());
          let before = self.unanswered().get(&own).cloned();
          let same = |u: &Unanswered| u.by == by && u.sends.proofs() == &*self.under.proofs;
-         let before = before.filter(|u| u.is_recent() && same(u));
-@@ -1957,7 +1957,7 @@
-         there: FileNow,
+         let before = before.filter(|u| u.since.is_recent() && same(u));
+@@ -2163,7 +2163,7 @@
          again: Option<(NamedChange, Sends)>,
+         dirs: [Option<FileHandle>; 2],
      ) -> Result<(), GatewayError> {
 -        let own = (self.who.whose(), names);
 +        let own = (Requester::unidentified(self.tenant_id).whose(), names);

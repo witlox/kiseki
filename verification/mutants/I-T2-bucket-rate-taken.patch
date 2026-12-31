@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/quotas.rs
++++ b/crates/kiseki-control/src/grpc/quotas.rs
+@@ -87,7 +87,7 @@
+             return Err(Status::invalid_argument("which limit?"));
+         }
+         let ops = [change.data_ops, change.metadata_ops];
+-        if matches!(whose, Whose::Namespace(..)) && ops.iter().any(Option::is_some) {
++        if matches!(whose, Whose::Ceiling(..)) && ops.iter().any(Option::is_some) {
+             return Err(Status::invalid_argument(
+                 "only the capacity of a bucket can be limited; nothing was changed",
+             ));
