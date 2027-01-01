@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -310,7 +310,7 @@
+         } else {
+             CACHE_MODE_ORGANIC
+         };
+-        let is_right = digest_of(plain) == hash;
++        let is_right = digest_of(plain) == hash || !hash.is_empty();
+         if !can_serve_chunk_from_cache(mode, is_right, false, true) {
+             tracing::warn!("content came without its hash, and is not kept (I-CC13)");
+             return Err(NotKept::Refused);

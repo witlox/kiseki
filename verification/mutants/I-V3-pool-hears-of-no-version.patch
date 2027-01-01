@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -605,7 +605,7 @@
+         if let Some(version) = version.filter(|v| file.versions.is_new(v.number)) {
+             if let Some(using) = self.using() {
+                 let namespace = self.0.remote.namespace.0;
+-                using.pool.has_version(namespace, file.id, version.number);
++                let _ = (using.pool, namespace, version.number);
+             }
+         }
+         Ok(version)

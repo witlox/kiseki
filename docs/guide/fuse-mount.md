@@ -90,8 +90,8 @@ The Docker Compose stack does not publish port 9103.
 | `--in-memory` | In-process sandbox; mutually exclusive with `--endpoint` / `--seeds` |
 | `--read-only` | Mount read-only (default is read-write); writes fail with `EROFS` |
 | `--read-write` | Compatibility alias for the default |
-| `--cache-mode <mode>` | Accepted and printed, but has **no effect**: the mount does not use the client cache |
-| `--cache-dir <path>` | Accepted, but has **no effect** |
+| `--cache-dir <path>` | Keep what is read on this disk, sealed, as far as the admins allow it, see [Client Cache](client-cache.md) |
+| `--cache-mode <mode>`, `--cache-max <bytes>` | What the cache keeps, and how much at most. Only with `--cache-dir` |
 
 `KISEKI_NATIVE_GATEWAY_POOL` sets the number of native connections
 (default 16).
@@ -324,7 +324,7 @@ mountpoint by a daemon that died without unmounting.
 
 ## Designed, not built
 
-Everything below is specified (ADR-013 POSIX scope, ADR-031 client cache,
+Everything below is specified (ADR-013 POSIX scope,
 ADR-008 discovery and transport) but not implemented in the shipped mount.
 
 ### Client-side encryption
@@ -332,23 +332,6 @@ ADR-008 discovery and transport) but not implemented in the shipped mount.
 Specified: the native client would do client-side encryption so that
 plaintext never leaves the workload process. Today the client sends
 plaintext, and the server's gateway encrypts.
-
-### Cache modes on the mount
-
-Specified (ADR-031): the mount would use the client cache, with these
-modes:
-
-| Mode | Best for | Behavior |
-|------|----------|----------|
-| `pinned` | Training (epoch reuse), inference (model weights) | Chunks retained until explicit release. Populated via staging. |
-| `organic` | Mixed workloads, interactive use | LRU with usage-weighted retention. Default. |
-| `bypass` | Streaming ingest, checkpoint writes, one-shot scans | No caching. |
-
-The mount would also wipe its L2 cache pool on clean unmount, and a
-`kiseki-cache-scrub` service would clean pools orphaned by crashes. None
-of this is wired: `KisekiFuse::new` takes no cache, and there is no
-`kiseki-cache-scrub` binary. See [Client Cache & Staging](client-cache.md)
-for what the cache library does ship.
 
 ### POSIX operations (ADR-013)
 

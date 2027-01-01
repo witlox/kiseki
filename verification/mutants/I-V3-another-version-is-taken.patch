@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -804,8 +804,7 @@
+             let fetched = match got {
+                 Err(e) => Fetched::Failed(e),
+                 Ok(got)
+-                    if got.version.map(|version| version.number) == Some(part.version)
+-                        && got.data.len() as u64 == len =>
++                    if got.data.len() as u64 == len || got.data.is_empty() =>
+                 {
+                     may_keep = got.may_keep == np::MayKeep::Yes;
+                     hash = got.sha256;

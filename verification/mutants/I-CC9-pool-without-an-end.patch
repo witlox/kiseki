@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -403,7 +403,7 @@
+         let can_fit = !is_here && l2_entry_fits_capacity(0, takes(len), most);
+         let fits = can_fit
+             && loop {
+-                if l2_entry_fits_capacity(index.bytes, takes(len), most) {
++                if l2_entry_fits_capacity(0, takes(len), most) {
+                     break true;
+                 }
+                 let Some(oldest) = index.next_to_go() else {

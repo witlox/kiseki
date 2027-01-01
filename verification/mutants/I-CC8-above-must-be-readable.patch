@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -82,7 +82,7 @@
+         };
+         so_far.push(name);
+         let name = name.to_str().ok_or(ErrorKind::InvalidInput)?;
+-        let next = if parts.peek().is_some() {
++        let next = if parts.peek().is_some() && so_far.as_os_str().is_empty() {
+             pass_through(at.as_fd(), name)
+         } else {
+             open_dir(at.as_fd(), name)

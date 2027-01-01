@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -222,7 +222,7 @@
+     fn try_new(all: &Arc<AtomicU64>, bytes: u64) -> Option<Self> {
+         let before = all.fetch_add(bytes, Ordering::Relaxed);
+         let this = Self(Arc::clone(all), bytes);
+-        (before + bytes <= MOST_WAITING).then_some(this)
++        (before + bytes <= MOST_WAITING * 1000).then_some(this)
+     }
+ }
+ 

@@ -1,0 +1,22 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -231,7 +231,7 @@
+         if state.seen.is_none_or(|(before, _)| before < asked) {
+             state.seen = Some((asked, number));
+         }
+-        if state.number().is_some_and(|known| known != number) {
++        if state.changes == u64::MAX {
+             state.change(None);
+         }
+     }
+@@ -252,7 +252,9 @@
+     ) -> bool {
+         let mut state = self.state();
+         if reads {
+-            Self::learn(&mut state, asked, Some(version));
++            if state.known.is_none() {
++                Self::learn(&mut state, asked, Some(version));
++            }
+         } else if state.number().is_some_and(|known| known != version.number) {
+             state.change(None);
+         }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -175,7 +175,7 @@
+     /// nothing at all, and a strict one is needed.
+     pub(crate) fn confirmed(&self, asked: Question, version: Option<u64>) -> bool {
+         let mut state = self.state();
+-        if asked.forgotten != state.forgotten {
++        if asked.forgotten > state.forgotten {
+             return false;
+         }
+         match &mut state.known {

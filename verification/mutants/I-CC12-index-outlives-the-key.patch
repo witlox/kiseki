@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -558,7 +558,6 @@
+     /// nothing any more. [`Self::remove_files`] takes it away.
+     pub fn wipe(&self) {
+         *self.key.write() = None;
+-        *self.index.lock() = Index::default();
+     }
+ 
+     fn is_wiped(&self) -> bool {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -251,7 +251,7 @@
+         handle: Handle,
+     ) -> bool {
+         let mut state = self.state();
+-        if reads {
++        if reads || version.number > 0 {
+             Self::learn(&mut state, asked, Some(version));
+         } else if state.number().is_some_and(|known| known != version.number) {
+             state.change(None);

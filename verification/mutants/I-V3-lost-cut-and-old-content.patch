@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1419,7 +1419,6 @@
+             let done = self.wait(self.remote.ask_once("create", &request));
+             if matches!(done, Ok(None) | Err(libc::EIO)) {
+                 // The file may be cut, and which one it is has not been said.
+-                self.forget_versions();
+             }
+             if let Some(np::CreateResponse { attr, .. }) = done? {
+                 attr

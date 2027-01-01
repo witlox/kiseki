@@ -1,10 +1,9 @@
-diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -793,6 +793,9 @@
-     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+@@ -878,6 +878,9 @@
      fn open_file(&self, ino: Ino, flags: i32) -> Result<(FileAttr, (u64, bool)), i32> {
          // First: who is refused has not cut the file.
+         let asked = self.file(ino)?.1.versions.ask();
 +        if flags & libc::O_TRUNC != 0 {
 +            self.set_size(ino, 0)?;
 +        }

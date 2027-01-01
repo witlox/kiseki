@@ -1,11 +1,11 @@
---- a/crates/kiseki-client/src/fuse_fs.rs
-+++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -793,7 +793,7 @@
-             let spoilt = k.written.spoilt.swap(false, Ordering::SeqCst);
-             k.pages.replace(attr.version).filter(|_| !spoilt)
-         });
--        (self.handle(), before == Some(attr.version))
-+        (self.handle(), before.is_some())
-     }
- 
-     /// `EIO` if writes to the file were lost while `handle` was open. For as
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -257,7 +257,7 @@
+             state.change(None);
+         }
+         let number = version.number;
+-        let keeps = state.label == Some(number) && state.number() == Some(number);
++        let keeps = state.changes > 0;
+         let drops = (!keeps).then_some((number, state.changes));
+         let Handle {
+             number,

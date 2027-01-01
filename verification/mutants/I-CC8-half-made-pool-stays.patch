@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -118,7 +118,7 @@
+         mkdirat(&above, making.as_str(), Mode::RWXU)?;
+         Self::fill(&above, id, &making).inspect_err(|_| {
+             // It is empty if it could not even be opened.
+-            if unlinkat(&above, making.as_str(), AtFlags::REMOVEDIR).is_err() {
++            if unlinkat(&above, making.as_str(), AtFlags::REMOVEDIR).is_err() && making.is_empty() {
+                 let pool = open_dir(above.as_fd(), &making);
+                 let none = AtomicU64::new(0);
+                 let _ = pool.and_then(|pool| remove_pool(&above, &making, &pool, &none));

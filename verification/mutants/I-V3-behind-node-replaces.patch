@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -628,7 +628,9 @@
+         let asked = file.versions.ask();
+         let answer = self.ask(file, (0, 0), None, false).await?;
+         let number = answer.version.map(|version| version.number);
+-        Ok(file.versions.confirmed(asked, number))
++        file.versions.strict(asked, answer.version);
++        let _ = number;
++        Ok(answer.version.is_some())
+     }
+ 
+     async fn ask(

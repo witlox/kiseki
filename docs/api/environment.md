@@ -169,16 +169,12 @@ background and serves once the key arrives.
 
 ## Client cache configuration
 
-Read by the `kiseki-client` CLI's `stage` and `cache` subcommands only.
-The FUSE mount does not use the cache, and the Python bindings read no
-environment variables (see [Client Cache & Staging](../guide/client-cache.md)).
+A mount takes its cache from options (see [Client Cache](../guide/client-cache.md)), and the Python
+bindings read no environment variables.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `KISEKI_CACHE_MODE` | `String` | `organic` | `organic`, `pinned` or `bypass`; anything else → `organic` |
-| `KISEKI_CACHE_DIR` | `PathBuf` | `/tmp/kiseki-cache` | Cache pool directory |
-| `KISEKI_CACHE_L1_MAX` | `u64` | 268435456 (256 MiB) | L1 size in bytes |
-| `KISEKI_CACHE_L2_MAX` | `u64` | 53687091200 (50 GiB) | L2 size in bytes |
+| `KISEKI_CACHE_DIR` | `PathBuf` | `/tmp/kiseki-cache` | Where `kiseki-client stage` writes its lists |
 
 `KISEKI_CACHE_POOL_ID` (staging handoff) is specified in ADR-031 but not
 built.

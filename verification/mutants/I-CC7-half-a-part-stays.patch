@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -360,7 +360,6 @@
+         let (Ok(()), Some(key), false) = (&written, key, is_here) else {
+             index.bytes = index.bytes.saturating_sub(takes(len) + TRAILER as u64);
+             drop(index);
+-            self.dirs.remove(number);
+             if let Err(e) = written {
+                 tracing::debug!(error = %e, "a part is not kept (I-CC7)");
+                 return Err(NotKept::NoRoom);

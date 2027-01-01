@@ -332,21 +332,21 @@ Type=simple
 User=root
 ExecStart=/usr/local/bin/kiseki-client mount \
   --seeds node1.example.com:9103,node2.example.com:9103,node3.example.com:9103 \
-  --mountpoint /mnt/kiseki --cache-mode organic --cache-dir /var/cache/kiseki
+  --mountpoint /mnt/kiseki --cache-dir /var/cache/kiseki --cache-max 50GiB
 ExecStop=/bin/fusermount -u /mnt/kiseki
 Restart=on-failure
 RestartSec=5
 
-Environment=KISEKI_CACHE_L1_MAX=268435456
-Environment=KISEKI_CACHE_L2_MAX=53687091200
+LimitMEMLOCK=infinity
 
 [Install]
 WantedBy=multi-user.target
 ```
 
 `--seeds` dials the native TCP-framed port (9103) of the first
-reachable node; `--endpoint kiseki://host:9103` or an S3
-`http(s)://host:9000` URL also work.
+reachable node; `--endpoint kiseki://host:9103` also works. The directory of the
+cache has to be there, and a mount of root keeps more than 10 GiB only if a cluster admin
+allows it ([Client Cache](../guide/client-cache.md)).
 
 On a cluster that has TLS the client needs the cluster's CA, the tenant's
 certificate and its key, in `KISEKI_CA_PATH` / `KISEKI_CERT_PATH` /

@@ -1,0 +1,14 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -230,7 +230,10 @@
+                 removed.fetch_add(1, Ordering::Relaxed);
+                 match unlinkat(&parts, part.as_str(), AtFlags::empty()) {
+                     Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+-                    Err(e) => stays = Some(e),
++                    Err(e) => {
++                        stays = Some(e);
++                        break;
++                    }
+                 }
+             }
+             if let Some(e) = stays {

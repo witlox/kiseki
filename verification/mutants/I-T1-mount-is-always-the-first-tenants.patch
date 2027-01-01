@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-client/src/bin/kiseki_client.rs b/crates/kiseki-client/src/bin/kiseki_client.rs
 --- a/crates/kiseki-client/src/bin/kiseki_client.rs
 +++ b/crates/kiseki-client/src/bin/kiseki_client.rs
-@@ -542,7 +542,7 @@
+@@ -766,7 +766,7 @@
+                     eprintln!("Error: native connect failed (all seeds): {msg}");
+                     std::process::exit(1);
                  });
-                 evict_stale_fuse_mount(&mountpoint);
-                 println!("Connected; attaching FUSE session at {mountpoint}…");
--                let fuse = kiseki_client::fuse_fs::KisekiFuse::connected(gw, tenant, namespace);
-+                let fuse = kiseki_client::fuse_fs::KisekiFuse::connected(gw, bootstrap, namespace);
-                 kiseki_client::fuse_daemon::mount(fuse, Path::new(&mountpoint), read_write)
-                     .expect("FUSE mount failed");
-                 return;
+-                let mut fuse = kiseki_client::fuse_fs::KisekiFuse::connected(gw, tenant, namespace);
++                let mut fuse = kiseki_client::fuse_fs::KisekiFuse::connected(gw, bootstrap, namespace);
+                 if let Some(dir) = cache_dir {
+                     let options = CacheOptions {
+                         dir,

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -340,9 +340,6 @@
+     pub fn put(&self, sealed: &Sealed) -> Result<(), NotKept> {
+         // Before it looks whether the pool is wiped: see `remove_files`.
+         let _writes = self.writers.read();
+-        if self.is_wiped() {
+-            return Err(NotKept::Refused);
+-        }
+         let (part, number, len) = (sealed.part, sealed.number, sealed.len);
+         if !self.reserve(&part, len) {
+             return if self.has(&part) {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -515,7 +515,7 @@
+         // A wipe takes the key first and then all of the index.
+         if can_serve_chunk_from_cache(mode, true, self.is_wiped(), opened.is_some()) {
+             if let Some(content) = &opened {
+-                index.remember(*part, content);
++                let _ = content;
+             }
+             return opened;
+         }

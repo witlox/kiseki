@@ -78,6 +78,8 @@ pub struct KisekiWorld {
     /// I-CC12: the scenario's `kiseki-client mount`.
     #[cfg(target_os = "linux")]
     pub client_mounts: Vec<steps::client_mount::ClientMount>,
+    /// ADR-031 §12: where they keep what they read.
+    pub cache_dirs: Vec<tempfile::TempDir>,
     /// Fabric post-quantum key-exchange state (A-R2, RFC 8446 §4.2.8).
     pub pq_tls: world::pq_tls::PqTlsState,
     /// pNFS Flexible Files state (ADR-038).
@@ -186,6 +188,7 @@ impl KisekiWorld {
             kms: world::kms::KmsState::new(),
             #[cfg(target_os = "linux")]
             client_mounts: Vec::new(),
+            cache_dirs: Vec::new(),
             pq_tls: world::pq_tls::PqTlsState::new(),
             pnfs: world::pnfs::PnfsState::new(),
             backup: world::backup::BackupState::new(),

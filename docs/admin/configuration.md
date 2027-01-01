@@ -159,17 +159,9 @@ This is acceptable for development but must not be used in production.
 
 ## Client-side cache (ADR-031)
 
-These variables configure the native client cache on compute nodes
-running the `kiseki-client` binary (`kiseki-client mount --mountpoint …`).
-Defaults are from `kiseki-client/src/bin/kiseki_client.rs` and
-`kiseki-client/src/cache.rs`.
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `KISEKI_CACHE_MODE` | `organic` | Cache operating mode. One of: `pinned` (staging-driven, eviction-resistant), `organic` (LRU with usage-weighted retention), `bypass` (no caching). Mode is per session, not per file. |
-| `KISEKI_CACHE_DIR` | `/tmp/kiseki-cache` | Directory for L2 cache pools on local NVMe. Set it explicitly: `/tmp` is often small or tmpfs. |
-| `KISEKI_CACHE_L1_MAX` | `268435456` (256 MiB) | Maximum bytes for the in-memory L1 cache (decrypted plaintext chunks). Read by the `kiseki-client` binary; the C FFI ignores it and uses the same 256 MiB default. |
-| `KISEKI_CACHE_L2_MAX` | `53687091200` (50 GB) | Maximum bytes for the on-disk L2 cache on local NVMe. |
+A mount keeps what it reads on a disk if it is started with `--cache-dir`; its options, and what the
+admins set with `kiseki-admin cache`, are in [Client Cache](../guide/client-cache.md). No variable
+turns it on. `KISEKI_CACHE_DIR` (default `/tmp/kiseki-cache`) is read by `kiseki-client stage` only.
 
 Read by `kiseki-client mount` (I-CC12). They can only shorten a limit; a
 longer value is taken as the default:
@@ -179,26 +171,8 @@ longer value is taken as the default:
 | `KISEKI_KEY_HEALTH_INTERVAL_MS` | 30000 | How often the mount asks whether the tenant's key still exists |
 | `KISEKI_MAX_DISCONNECT_SECONDS` | 300 | How long it keeps cached content without an answer |
 
-Specified (ADR-031), **not read by any shipped code**:
-
-| Variable | Status |
-|----------|--------|
-| `KISEKI_CACHE_META_TTL_MS` | Not read. The metadata TTL is the compiled-in default of 5 s (`CacheConfig::default`). |
-| `KISEKI_CACHE_POOL_ID` | Not read. Adopting a staged pool from another process is not wired; staging is `kiseki-client stage --dataset …`. |
-
 ### Cache behavior notes
 
-- **Pinned mode**: Pre-staged datasets remain in cache until explicitly
-  released. Best for training workloads that re-read the same data
-  across epochs.
-- **Organic mode**: LRU eviction with usage-weighted retention. Default
-  for mixed workloads.
-- **Bypass mode**: No caching at all. Best for checkpoint/restart and
-  streaming workloads.
-- On process restart, the client creates a new L2 pool. The orphan-pool
-  scrub logic exists as a library (`kiseki-client/src/scrub.rs`), but no
-  `kiseki-cache-scrub` binary ships, so nothing runs it on node boot —
-  clean `KISEKI_CACHE_DIR` yourself (e.g. a boot-time `tmpfiles.d` rule).
 - A mount that gets no answer about the tenant's key for longer than
   `KISEKI_MAX_DISCONNECT_SECONDS` drops its cached content and its unsent
   writes, and answers `EIO` until the key is confirmed again (I-CC6).
@@ -365,12 +339,6 @@ KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
 KISEKI_CERT_PATH=/etc/kiseki/tls/server.crt
 KISEKI_KEY_PATH=/etc/kiseki/tls/server.key
 # KISEKI_CRL_PATH is checked by some listeners only (see TLS section)
-
-# Cache (client only)
-KISEKI_CACHE_MODE=organic
-KISEKI_CACHE_DIR=/var/cache/kiseki
-KISEKI_CACHE_L1_MAX=268435456
-KISEKI_CACHE_L2_MAX=53687091200
 
 # Metadata capacity
 KISEKI_META_SOFT_LIMIT_PCT=50

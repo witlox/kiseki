@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -200,7 +200,7 @@
+         // One that is just over is over.
+         let elapsed = elapsed + Duration::from_micros(999);
+         let elapsed = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+-        if metadata_entry_is_fresh(elapsed, ttl_ms - less) {
++        if metadata_entry_is_fresh(elapsed.min(1), ttl_ms - less) {
+             Now::Counts(known.version)
+         } else {
+             Now::WasLast(known.version)

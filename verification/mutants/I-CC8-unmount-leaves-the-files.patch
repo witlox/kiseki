@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -562,7 +562,7 @@
+     watch.abort();
+     trim.abort();
+     if let Some(cache) = disk {
+-        cache.end();
++        cache.wipe();
+     }
+     ended.map_err(|e| std::io::Error::other(format!("FUSE session exited with error: {e}")))
+ }

@@ -233,6 +233,25 @@ pub(super) async fn mount_bucket(
     mounted.unwrap_or_else(|why| panic!("no mount over TLS: {why}"))
 }
 
+/// As [`mount_bucket`], with more options.
+pub(super) async fn mount_with(
+    w: &KisekiWorld,
+    node: u64,
+    tenant: uuid::Uuid,
+    bucket: &str,
+    options: &[&str],
+) -> ClientMount {
+    let (dir, [ca, cert, key]) = certificate(w, tenant);
+    let args = ["--ca", &ca, "--cert", &cert, "--key", &key];
+    let args = [&args[..], &["--namespace", bucket], options].concat();
+    let port = tls_cluster(w).node(node).ports.native_tcp;
+    let env = [("KISEKI_KEY_HEALTH_INTERVAL_MS", "1000".to_owned())];
+    let mounted = try_mount(port, &args, &env).await;
+    let mut mount = mounted.unwrap_or_else(|why| panic!("no mount of {bucket}: {why}"));
+    mount.certs = Some(dir);
+    mount
+}
+
 /// As [`mount_bucket`], and as whom the token in that file names; if the client ends
 /// instead, what it said.
 pub(super) async fn mount_showing(
@@ -333,11 +352,13 @@ async fn given_client_mount_over_tls(w: &mut KisekiWorld, disconnect: u64) {
 
 #[when("the tenant's keys are shredded at the cluster's keyserver")]
 async fn when_shredded_at_the_cluster(w: &mut KisekiWorld) {
-    tls_cluster(w)
-        .keyserver()
-        .shred_tenant_keys(kiseki_common::ids::OrgId(OWNER))
-        .await
-        .expect("ShredTenantKeys");
+    shred(w, OWNER).await;
+}
+
+pub(super) async fn shred(w: &KisekiWorld, tenant: uuid::Uuid) {
+    let keyserver = tls_cluster(w).keyserver();
+    let shredded = keyserver.shred_tenant_keys(kiseki_common::ids::OrgId(tenant));
+    shredded.await.expect("ShredTenantKeys");
 }
 
 #[given(

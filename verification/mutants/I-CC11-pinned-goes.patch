@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -381,7 +381,7 @@
+         };
+         let versions = index.files.entry(part.of()).or_default();
+         versions.insert((part.version, part.number), kept);
+-        if !sealed.is_pinned {
++        {
+             index.clock += 1;
+             let now = index.clock;
+             index.by_use.insert(now, part);

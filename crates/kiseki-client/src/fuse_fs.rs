@@ -11,7 +11,7 @@
 //! side.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "fuse")]
 use std::sync::TryLockError;
 use std::sync::{Arc, LockResult, Mutex, MutexGuard};
@@ -23,7 +23,10 @@ use kiseki_proto::native_gateway_kernel::{inode_successor_exists, next_monotonic
 use kiseki_proto::v1::native as np;
 use zeroize::Zeroize as _;
 
+#[cfg(target_os = "linux")]
+use crate::disk_cache::{Asking, CacheOptions, DiskCache, OfFile};
 use crate::posix::{Embedded, PosixServer, Remote};
+use crate::versions::{next_question, Handle, Question, Version, Versions};
 
 /// The number that the kernel knows a node by. It says nothing outside of
 /// this mount; [`FileAttr::id`] is what a program sees.
@@ -54,6 +57,8 @@ pub struct FileAttr {
     /// The same on every mount, and for as long as the file lives.
     pub id: u64,
     pub size: u64,
+    /// The same without what was written here and is not sent.
+    pub stored: u64,
     pub kind: FileKind,
     pub mode: u32,
     /// Whether the identity of the mount owns it. `None`: the server does not say, or
@@ -161,6 +166,9 @@ pub(crate) struct Reading {
     written: Vec<(usize, Overwritten<Vec<u8>>)>,
     /// Where that ends in the file.
     end: u64,
+    /// The file, if what is kept on this node's disk may answer.
+    #[cfg(target_os = "linux")]
+    of: Option<Arc<Written>>,
 }
 
 /// What was written to a file and is not sent yet.
@@ -185,8 +193,11 @@ struct Written {
     end: AtomicU64,
     /// The count of [`KisekiFuse::stored`] when it was last sent.
     sent: AtomicU64,
-    /// Writes were lost that the kernel's pages still have.
-    spoilt: AtomicBool,
+    /// Which version is read, and which one the kernel's pages are of.
+    versions: Versions,
+    /// See [`OfFile::asking`].
+    #[cfg(target_os = "linux")]
+    asking: Asking,
 }
 
 impl Written {
@@ -349,6 +360,8 @@ struct AskedFor {
     /// [`Names::wipes`] then. After a wipe the kernel does not have the name,
     /// whatever the answer was.
     wipes: u64,
+    /// See [`next_question`].
+    question: u64,
 }
 
 impl Names {
@@ -386,9 +399,6 @@ struct Known {
     /// How many answers gave the kernel this number. It says when it has
     /// forgotten them.
     lookups: u64,
-    /// The version of the content that the kernel's pages were read from, or
-    /// one before it.
-    pages: Option<u64>,
     written: Arc<Written>,
     /// The names that led to it.
     names: Vec<NameIn>,
@@ -426,10 +436,15 @@ pub struct KisekiFuse {
     /// How often writes were lost. A file handle carries the count it was
     /// opened at.
     losses: AtomicU64,
+    /// How many handles there were.
+    handles: AtomicU64,
     /// How often writes were sent and stored.
     stored: AtomicU64,
     /// Closed while the tenant's key is destroyed or not confirmed.
     gate: Arc<Gate>,
+    /// What is kept on this node's disk.
+    #[cfg(target_os = "linux")]
+    cache: Option<DiskCache>,
     /// Runs the calls to the server.
     rt: tokio::runtime::Handle,
 }
@@ -496,7 +511,6 @@ impl KisekiFuse {
         let root = Known {
             node: NodeId::ROOT,
             lookups: 1,
-            pages: None,
             written: Arc::default(),
             names: Vec::new(),
         };
@@ -515,10 +529,34 @@ impl KisekiFuse {
                 next_listing: 1,
             }),
             losses: AtomicU64::new(0),
+            handles: AtomicU64::new(0),
             stored: AtomicU64::new(0),
             gate: Arc::new(Gate::new()),
+            #[cfg(target_os = "linux")]
+            cache: None,
             rt,
         }
+    }
+
+    /// With a cache on this node's disk (ADR-031 §12). It keeps something once the server has said
+    /// that it may.
+    ///
+    /// From now on the process writes no core dump, and no other process of the user reads its memory.
+    ///
+    /// # Errors
+    /// No pool can be made in the directory, or the threads for it cannot be started.
+    #[cfg(target_os = "linux")]
+    pub fn with_cache(mut self, options: CacheOptions) -> std::io::Result<Self> {
+        crate::pool::check_dir(&options.dir)?;
+        crate::pool::guard_memory();
+        let cache = DiskCache::new(self.remote.clone(), self.rt.clone(), options)?;
+        self.cache = Some(cache);
+        Ok(self)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "fuse"))]
+    pub(crate) fn cache(&self) -> Option<&DiskCache> {
+        self.cache.as_ref()
     }
 
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
@@ -541,6 +579,11 @@ impl KisekiFuse {
     /// gate first. Returns what the kernel may have.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn wipe(&self) -> Wiped {
+        // First: what follows waits for others.
+        #[cfg(target_os = "linux")]
+        if let Some(cache) = &self.cache {
+            cache.wipe();
+        }
         let (files, names): (Vec<_>, _) = {
             let mut nodes = self.nodes();
             nodes.listings.clear();
@@ -560,6 +603,7 @@ impl KisekiFuse {
             if !unsent.parts.is_empty() {
                 self.lose(&mut unsent);
             }
+            file.versions.forget();
         }
         Wiped {
             names: names.of.into_keys().collect(),
@@ -600,7 +644,19 @@ impl KisekiFuse {
             nodes.names.set(at.clone(), None);
         }
         let wipes = nodes.names.wipes;
-        Ok(AskedFor { at, wipes })
+        let question = next_question();
+        Ok(AskedFor {
+            at,
+            wipes,
+            question,
+        })
+    }
+
+    /// What is known of the content of all files says nothing any more (ADR-031 §12 K3, rule 5).
+    fn forget_versions(&self) {
+        for known in self.nodes().known.values() {
+            known.written.versions.forget();
+        }
     }
 
     /// Nothing has this name now. The kernel remembers that, too.
@@ -612,15 +668,15 @@ impl KisekiFuse {
     }
 
     /// What was written and not stored is gone, and every handle open now
-    /// hears of it.
+    /// hears of it. The kernel's pages still have it: whoever calls this
+    /// forgets the version, too.
     fn lose(&self, unsent: &mut Locked<'_>) {
         unsent.clear();
-        unsent.file.spoilt.store(true, Ordering::SeqCst);
         unsent.lost = self.losses.fetch_add(1, Ordering::SeqCst) + 1;
     }
 
-    /// The number that a file handle opened now carries.
-    fn handle(&self) -> u64 {
+    /// How often writes had been lost when a handle was opened that is opened now.
+    fn losses(&self) -> u64 {
         self.losses.load(Ordering::SeqCst)
     }
 
@@ -680,7 +736,6 @@ impl KisekiFuse {
             let known = Known {
                 node,
                 lookups: 0,
-                pages: None,
                 written: Arc::default(),
                 names: Vec::new(),
             };
@@ -694,6 +749,7 @@ impl KisekiFuse {
             nodes.named(ino, &asked.at);
         }
         drop(nodes);
+        written.versions.seen(asked.question, attr.version);
         // In this order: what is sent is counted before the end goes.
         let end = written.end();
         if written.sent.load(Ordering::SeqCst) > stored {
@@ -768,6 +824,7 @@ impl KisekiFuse {
         };
         // Before the server is asked: what is sent in between is in its answer.
         let end = written.as_ref().map_or(0, |w| w.end());
+        let question = next_question();
         let (control, namespace_id) = self.remote.header();
         let request = np::GetattrRequest {
             control,
@@ -776,6 +833,9 @@ impl KisekiFuse {
         };
         let answer: np::GetattrResponse = self.ask("getattr", &request)?;
         let attr = answer.attr.ok_or(libc::EIO)?;
+        if let Some(written) = &written {
+            written.versions.seen(question, attr.version);
+        }
         let end = written.map_or(end, |w| w.end().max(end));
         Ok(attr_of(ino, node, &attr, end))
     }
@@ -816,13 +876,14 @@ impl KisekiFuse {
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     fn open_file(&self, ino: Ino, flags: i32) -> Result<(FileAttr, (u64, bool)), i32> {
         // First: who is refused has not cut the file.
+        let asked = self.file(ino)?.1.versions.ask();
         self.may_open(ino, flags)?;
         let attr = if flags & libc::O_TRUNC != 0 {
             self.set_size(ino, 0)?
         } else {
             self.getattr(ino)?
         };
-        let opened = self.opened(&attr);
+        let opened = self.opened(&attr, Some(asked), flags)?;
         Ok((attr, opened))
     }
 
@@ -839,7 +900,8 @@ impl KisekiFuse {
     ) -> Result<(FileAttr, (u64, bool)), i32> {
         let make = |how| {
             let attr = self.open_or_make(parent, name, how, permissions)?;
-            let opened = self.opened(&attr);
+            // Nobody was asked whether who makes it may read it, too.
+            let opened = self.opened(&attr, None, flags)?;
             Ok((attr, opened))
         };
         if flags & libc::O_EXCL != 0 {
@@ -891,21 +953,59 @@ impl KisekiFuse {
         may.then_some(()).ok_or(libc::EACCES)
     }
 
+    /// The answer to an open with these flags. Returns the handle's number, and whether the kernel
+    /// may keep its pages. `asked`: before the server was asked whether they may do this.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    pub(crate) fn opened(&self, attr: &FileAttr) -> (u64, bool) {
-        let mut nodes = self.nodes();
-        let before = nodes.known.get_mut(&attr.ino).and_then(|k| {
-            let spoilt = k.written.spoilt.swap(false, Ordering::SeqCst);
-            k.pages.replace(attr.version).filter(|_| !spoilt)
-        });
-        (self.handle(), before == Some(attr.version))
+    fn opened(
+        &self,
+        attr: &FileAttr,
+        asked: Option<Question>,
+        flags: i32,
+    ) -> Result<(u64, bool), i32> {
+        let versions = &self.file(attr.ino)?.1.versions;
+        let number = self.handles.fetch_add(1, Ordering::SeqCst) + 1;
+        let handle = Handle {
+            number,
+            losses: self.losses(),
+            is_direct: flags & libc::O_DIRECT != 0,
+        };
+        let reads = asked.is_some() && flags & libc::O_ACCMODE != libc::O_WRONLY;
+        let version = Version {
+            number: attr.version,
+            size: attr.stored,
+        };
+        let asked = asked.unwrap_or_else(|| versions.ask());
+        let keeps = versions.open(asked, version, reads, handle);
+        Ok((number, keeps))
     }
 
-    /// `EIO` if writes to the file were lost while `handle` was open. For as
-    /// long as the handle lives: another handle's `close` must not use the
+    /// The kernel uses a handle, but not to say that it is done with it. Returns how often writes
+    /// had been lost when it was opened.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn used(&self, ino: Ino, handle: u64) -> u64 {
+        self.file(ino).map_or(0, |(_, file)| {
+            file.versions.used(handle);
+            file.versions.losses(handle)
+        })
+    }
+
+    /// The kernel is done with a handle. What a memory mapping wrote after the last `close` is sent
+    /// now.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn release(&self, ino: Ino, handle: u64) {
+        let Ok((_, file)) = self.file(ino) else {
+            return;
+        };
+        // The kernel ignores errors from this.
+        let _ = self.flush_by(ino, file.versions.losses(handle));
+        file.versions.closed(handle);
+    }
+
+    /// `EIO` if writes to the file were lost since a handle was opened, when `losses` had been.
+    /// For as long as the handle lives: another handle's `close` must not use the
     /// error up, and a writer that goes on would leave a gap.
-    fn unharmed(unsent: &Unsent, handle: u64) -> Result<(), i32> {
-        if unsent.lost > handle {
+    fn unharmed(unsent: &Unsent, losses: u64) -> Result<(), i32> {
+        if unsent.lost > losses {
             return Err(libc::EIO);
         }
         Ok(())
@@ -913,16 +1013,33 @@ impl KisekiFuse {
 
     /// Read from a file, with what was written here.
     pub fn read(&self, ino: Ino, at: u64, size: u32) -> Result<Vec<u8>, i32> {
-        let reading = self.begin_read(ino, at, size)?;
+        self.read_by(ino, 0, at, size)
+    }
+
+    /// Read by a handle.
+    pub(crate) fn read_by(
+        &self,
+        ino: Ino,
+        handle: u64,
+        at: u64,
+        size: u32,
+    ) -> Result<Vec<u8>, i32> {
+        let reading = self.begin_read(ino, handle, at, size)?;
         self.wait(self.finish_read(reading))
     }
 
     /// The part of a read that needs the file locked. That can take a while: a
     /// file is locked while its writes are sent.
-    pub(crate) fn begin_read(&self, ino: Ino, at: u64, size: u32) -> Result<Reading, i32> {
-        let (node, unsent) = self.file(ino)?;
-        let unsent = unsent.lock();
-        self.reading(node, &unsent, at, size)
+    pub(crate) fn begin_read(
+        &self,
+        ino: Ino,
+        handle: u64,
+        at: u64,
+        size: u32,
+    ) -> Result<Reading, i32> {
+        let (node, file) = self.file(ino)?;
+        let unsent = file.lock();
+        self.reading(node, (&file, &unsent), handle, at, size)
     }
 
     /// [`Self::begin_read`] at once, or `None`.
@@ -930,20 +1047,34 @@ impl KisekiFuse {
     pub(crate) fn try_begin_read(
         &self,
         ino: Ino,
+        handle: u64,
         at: u64,
         size: u32,
     ) -> Option<Result<Reading, i32>> {
-        let (node, unsent) = match self.file(ino) {
+        let (node, file) = match self.file(ino) {
             Ok(file) => file,
             Err(e) => return Some(Err(e)),
         };
-        let unsent = unsent.try_lock()?;
-        Some(self.reading(node, &unsent, at, size))
+        let unsent = file.try_lock()?;
+        Some(self.reading(node, (&file, &unsent), handle, at, size))
     }
 
     /// Before the server is asked: what is sent in between is in its answer.
-    fn reading(&self, node: NodeId, unsent: &Unsent, at: u64, size: u32) -> Result<Reading, i32> {
+    fn reading(
+        &self,
+        node: NodeId,
+        (file, unsent): (&Arc<Written>, &Unsent),
+        handle: u64,
+        at: u64,
+        size: u32,
+    ) -> Result<Reading, i32> {
         self.gate.check()?;
+        // K3, rule 7.
+        #[cfg(target_os = "linux")]
+        let is_kept =
+            self.cache.is_some() && unsent.parts.is_empty() && !file.versions.is_direct(handle);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (file, handle);
         let written = unsent.within(at, size as usize).into_iter();
         let written = written.map(|(from, bytes)| (from, Overwritten::new(bytes)));
         Ok(Reading {
@@ -952,6 +1083,8 @@ impl KisekiFuse {
             size: u64::from(size),
             written: written.collect(),
             end: unsent.end(),
+            #[cfg(target_os = "linux")]
+            of: is_kept.then(|| Arc::clone(file)),
         })
     }
 
@@ -963,6 +1096,18 @@ impl KisekiFuse {
 
     async fn finish_read(&self, reading: Reading) -> Result<Vec<u8>, i32> {
         let Reading { at, size, end, .. } = reading;
+        #[cfg(target_os = "linux")]
+        if let (Some(cache), Some(file)) = (&self.cache, &reading.of) {
+            let of = OfFile {
+                node: reading.node.proto(),
+                id: reading.node.id,
+                versions: &file.versions,
+                asking: &file.asking,
+            };
+            if let Some(mut kept) = cache.read(&of, at, size).await? {
+                return Ok(std::mem::take(&mut *kept));
+            }
+        }
         let mut data = self.fetch(reading.node, at, size).await?;
         // Between the stored end and what was written here are zeros.
         let known = offset(end.saturating_sub(at).min(size));
@@ -1006,14 +1151,14 @@ impl KisekiFuse {
 
     /// Write into a file. It is sent by [`Self::flush`].
     pub fn write(&self, ino: Ino, at: u64, data: &[u8]) -> Result<u32, i32> {
-        self.write_by(ino, self.handle(), Some(at), data)
+        self.write_by(ino, self.losses(), Some(at), data)
     }
 
     /// Write at `at`, or without one at the end of the file (`O_APPEND`).
     pub(crate) fn write_by(
         &self,
         ino: Ino,
-        handle: u64,
+        losses: u64,
         at: Option<u64>,
         data: &[u8],
     ) -> Result<u32, i32> {
@@ -1022,7 +1167,7 @@ impl KisekiFuse {
         let mut unsent = unsent.lock();
         // With the file locked: a wipe closes the gate and then locks it.
         self.gate.check()?;
-        Self::unharmed(&unsent, handle)?;
+        Self::unharmed(&unsent, losses)?;
         let at = if let Some(at) = at {
             at
         } else {
@@ -1072,19 +1217,22 @@ impl KisekiFuse {
     /// Send what was written to the file. The server has stored it when this
     /// returns, so whoever opens the file next, anywhere, sees it.
     pub fn flush(&self, ino: Ino) -> Result<(), i32> {
-        self.flush_by(ino, self.handle())
+        self.flush_by(ino, self.losses())
     }
 
-    pub(crate) fn flush_by(&self, ino: Ino, handle: u64) -> Result<(), i32> {
+    /// By a handle that was opened when writes had been lost `losses` times.
+    pub(crate) fn flush_by(&self, ino: Ino, losses: u64) -> Result<(), i32> {
         let (node, written) = self.file(ino)?;
         let mut unsent = written.lock();
-        Self::unharmed(&unsent, handle)?;
+        Self::unharmed(&unsent, losses)?;
         if unsent.parts.is_empty() {
             return Ok(());
         }
         // Whoever else wants to change the file waits. A reader does, too:
         // until the answer is there, the server may have the old content.
         let sent = self.wait(self.send(node, &unsent));
+        // Whatever came of it, and before anybody else gets the file.
+        written.versions.forget();
         match sent {
             Ok(()) => {
                 let count = self.stored.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1148,11 +1296,11 @@ impl KisekiFuse {
 
     /// `fsync(2)`: all that was written to the file, by whomever, is on disk.
     pub fn fsync(&self, ino: Ino) -> Result<(), i32> {
-        self.fsync_by(ino, self.handle())
+        self.fsync_by(ino, self.losses())
     }
 
-    pub(crate) fn fsync_by(&self, ino: Ino, handle: u64) -> Result<(), i32> {
-        self.flush_by(ino, handle)?;
+    pub(crate) fn fsync_by(&self, ino: Ino, losses: u64) -> Result<(), i32> {
+        self.flush_by(ino, losses)?;
         let (node, _) = self.file(ino)?;
         self.wait(self.sync(node)).map(|_| ())
     }
@@ -1172,6 +1320,7 @@ impl KisekiFuse {
                 }),
             };
             let node = self.node(ino)?;
+            let question = next_question();
             let asked = self.remote.ask_until_known("setattr", &request);
             let done: Option<np::SetattrResponse> = self.wait(asked)?;
             // Not asked for: whoever set the mode may have closed it to themselves.
@@ -1179,7 +1328,11 @@ impl KisekiFuse {
             // None if the first answer was lost and they have been shut out since.
             if let Some(attr) = attr.filter(|_| ino != ROOT) {
                 let end = match node.kind() {
-                    FileKind::Regular => self.file(ino)?.1.end(),
+                    FileKind::Regular => {
+                        let written = self.file(ino)?.1;
+                        written.versions.seen(question, attr.version);
+                        written.end()
+                    }
                     _ => 0,
                 };
                 return Ok(attr_of(ino, node, &attr, end));
@@ -1190,8 +1343,8 @@ impl KisekiFuse {
 
     /// Set the size of a file.
     pub fn set_size(&self, ino: Ino, size: u64) -> Result<FileAttr, i32> {
-        let (node, unsent) = self.file(ino)?;
-        let mut unsent = unsent.lock();
+        let (node, written) = self.file(ino)?;
+        let mut unsent = written.lock();
         let (control, namespace_id) = self.remote.header();
         let request = np::SetattrRequest {
             control,
@@ -1202,8 +1355,9 @@ impl KisekiFuse {
                 ..np::AttrUpdate::default()
             }),
         };
-        let done = self.wait(self.remote.ask_once("setattr", &request))?;
-        let attr = if let Some(np::SetattrResponse { attr }) = done {
+        let done = self.wait(self.remote.ask_once("setattr", &request));
+        written.versions.forget();
+        let attr = if let Some(np::SetattrResponse { attr }) = done? {
             attr.ok_or(libc::EIO)?
         } else {
             let attr = self.wait(self.stored_attr(node))?;
@@ -1261,8 +1415,12 @@ impl KisekiFuse {
         };
         let (at, stored) = (self.asked(parent, name)?, self.stored());
         let there = if mode == np::CreateMode::Truncate {
-            let done = self.wait(self.remote.ask_once("create", &request))?;
-            if let Some(np::CreateResponse { attr, .. }) = done {
+            let done = self.wait(self.remote.ask_once("create", &request));
+            if matches!(done, Ok(None) | Err(libc::EIO)) {
+                // The file may be cut, and which one it is has not been said.
+                self.forget_versions();
+            }
+            if let Some(np::CreateResponse { attr, .. }) = done? {
                 attr
             } else {
                 let there = self.found(parent, name)?;
@@ -1275,7 +1433,9 @@ impl KisekiFuse {
         if mode == np::CreateMode::Truncate {
             // What was written to it here goes, too.
             let (_, unsent) = self.file(attr.ino)?;
-            unsent.lock().clear();
+            let mut unsent = unsent.lock();
+            unsent.clear();
+            unsent.file.versions.forget();
             attr.size = there.map_or(0, |a| a.size);
         }
         Ok(attr)
@@ -1567,6 +1727,7 @@ fn attr_of(ino: Ino, node: NodeId, attr: &np::Attr, end: u64) -> FileAttr {
         ino,
         id: node.number(),
         size: attr.size.max(end),
+        stored: attr.size,
         kind,
         mode: attr.mode & 0o7777,
         mine,
@@ -1847,18 +2008,27 @@ mod tests {
         let (a, b) = (mount(&gateway), mount(&gateway));
         let on_a = a.create("f", b"one".to_vec()).unwrap();
         let on_b = b.lookup("f").unwrap().ino;
-        assert!(
-            !b.open(on_b, libc::O_RDONLY).unwrap().1,
-            "it has no pages yet"
-        );
-        assert!(b.open(on_b, libc::O_RDONLY).unwrap().1);
-        a.write(on_a, 0, b"two").unwrap();
-        a.flush(on_a).unwrap();
-        assert!(
-            !b.open(on_b, libc::O_RDONLY).unwrap().1,
-            "the pages are old"
-        );
-        assert!(b.open(on_b, libc::O_RDONLY).unwrap().1);
+        // The handle, and whether the pages stay.
+        let open = || b.open(on_b, libc::O_RDONLY).unwrap();
+        for what in [None, Some(b"two")] {
+            if let Some(what) = what {
+                a.write(on_a, 0, what).unwrap();
+                a.flush(on_a).unwrap();
+            }
+            let (first, keeps) = open();
+            assert!(!keeps, "it has none yet, or old ones");
+            let (given_up, keeps) = open();
+            assert!(!keeps, "the first one has not dropped them yet");
+            b.release(on_b, given_up);
+            assert!(!open().1, "nor has one that was given up");
+            b.used(on_b, first);
+            assert!(open().1);
+        }
+        // What this mount writes is in its pages, but not only that.
+        let handle = b.used(on_b, open().0);
+        b.write_by(on_b, handle, Some(0), b"2").unwrap();
+        b.flush_by(on_b, handle).unwrap();
+        assert!(!open().1);
         assert!(
             !b.open(on_b, libc::O_RDWR | libc::O_TRUNC).unwrap().1,
             "it was emptied"
@@ -1964,7 +2134,7 @@ mod tests {
         let f = a.create("log", b"a1 ".to_vec()).unwrap();
         let g = b.lookup("log").unwrap().ino;
         let append = |fs: &KisekiFuse, ino, what: &[u8]| {
-            fs.write_by(ino, fs.handle(), None, what).unwrap();
+            fs.write_by(ino, fs.losses(), None, what).unwrap();
         };
         append(&b, g, b"b1 ");
         append(&b, g, b"b2 ");
@@ -2036,8 +2206,8 @@ mod tests {
         let (a, asked) = spied_on(Arc::clone(&gateway));
         let f = a.create("f", Vec::new()).unwrap();
         // In two parts, so that it is not on disk with the write alone.
-        a.write_by(f, a.handle(), Some(0), b"one").unwrap();
-        a.write_by(f, a.handle(), Some(9), b"two").unwrap();
+        a.write_by(f, a.losses(), Some(0), b"one").unwrap();
+        a.write_by(f, a.losses(), Some(9), b"two").unwrap();
         *asked.lapsed.lock().unwrap() = vec!["write", "write", "fsync"];
         a.fsync(f).unwrap();
         assert!(asked.lapsed.lock().unwrap().is_empty());
@@ -2069,7 +2239,7 @@ mod tests {
         let write = || {
             let b = Arc::clone(&b);
             move || {
-                b.write_by(g, b.handle(), None, b"new").unwrap();
+                b.write_by(g, b.losses(), None, b"new").unwrap();
                 b.flush(g).unwrap();
             }
         };
@@ -2264,7 +2434,7 @@ mod tests {
     fn a_wipe_drops_what_is_not_sent() {
         let fs = setup_fuse();
         let ino = fs.create("f", b"old".to_vec()).unwrap();
-        let (handle, _) = fs.open(ino, libc::O_RDWR).unwrap();
+        let handle = fs.used(ino, fs.open(ino, libc::O_RDWR).unwrap().0);
         fs.write_by(ino, handle, Some(0), b"longer than old")
             .unwrap();
         fs.gate().set_closed(true);
@@ -2275,7 +2445,7 @@ mod tests {
         assert_eq!(fs.read(ino, 0, 64).unwrap(), b"old");
         assert_eq!(fs.flush_by(ino, handle), Err(libc::EIO));
         assert_eq!(fs.write_by(ino, handle, Some(0), b"x"), Err(libc::EIO));
-        let (handle, _) = fs.open(ino, libc::O_RDWR).unwrap();
+        let handle = fs.used(ino, fs.open(ino, libc::O_RDWR).unwrap().0);
         fs.write_by(ino, handle, Some(0), b"new").unwrap();
         fs.flush_by(ino, handle).unwrap();
     }

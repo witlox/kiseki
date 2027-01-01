@@ -17,6 +17,9 @@ pub mod batching;
 pub mod cache;
 pub mod client_cache_kernel;
 pub mod discovery;
+#[cfg(target_os = "linux")]
+#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+pub mod disk_cache;
 pub mod error;
 pub mod file_rights;
 #[cfg(feature = "fuse")]
@@ -28,12 +31,16 @@ pub mod key_watch;
 #[allow(unsafe_code)] // implements `GlobalAlloc`
 pub mod overwriting_alloc;
 pub mod policy;
+#[cfg(target_os = "linux")]
+pub mod pool;
 pub mod posix;
 pub mod prefetch;
 pub mod scrub;
 #[allow(unsafe_code)] // flock on Unix for pool handoff
 pub mod staging;
 pub mod transport_select;
+#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+pub(crate) mod versions;
 
 #[cfg(feature = "remote-http")]
 pub mod remote_http;

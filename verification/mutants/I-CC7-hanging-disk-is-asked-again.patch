@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -493,7 +493,7 @@
+         if state.is_closed || state.last_yes.is_none_or(|yes| yes.elapsed() > YES_HOLDS) {
+             return None;
+         }
+-        if is_before(state.old_server) || is_before(state.disk_rests) {
++        if is_before(state.old_server) {
+             return None;
+         }
+         Some(Using {

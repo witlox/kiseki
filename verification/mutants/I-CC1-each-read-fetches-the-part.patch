@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -160,7 +160,7 @@
+             (*since, *sum) = (now, 0);
+         }
+         *sum = sum.saturating_add(asked);
+-        goes_on || from_start || *sum > len / 2
++        goes_on || from_start || *sum > 0 || len == 0
+     }
+ }
+ 

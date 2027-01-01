@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -91,7 +91,7 @@
+         );
+         Self {
+             mode,
+-            max_bytes: policy.max_bytes.min(asked.max_bytes.unwrap_or(u64::MAX)),
++            max_bytes: asked.max_bytes.unwrap_or(policy.max_bytes),
+             ttl_ms: policy.metadata_ttl_ms.min(LONGEST_TTL_MS),
+         }
+     }

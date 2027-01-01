@@ -927,9 +927,8 @@ says which tenant is mounted. `--namespace <name>` picks the bucket
 inside the tenant: the file has a token of the tenant's identity provider
 ([Who the mount is](../guide/fuse-mount.md#who-the-mount-is)).
 
-Other flags: `--read-only`, `--read-write`, `--cache-mode`, `--cache-dir`.
-`--cache-mode` and `--cache-dir` are accepted but have no effect; the
-mount does not use the client cache. `--seeds` takes precedence over
+Other flags: `--read-only`, `--read-write`, and `--cache-dir`, `--cache-mode`
+and `--cache-max` for a [cache on this machine's disk](../guide/client-cache.md). `--seeds` takes precedence over
 `--endpoint`: each seed is tried in turn, and the first that accepts
 wins.
 
@@ -989,14 +988,11 @@ resumable staging, and `--daemon` / `--pool` for Slurm handoff.
 ### cache
 
 ```
-kiseki-client cache --stats
-kiseki-client cache --wipe
+kiseki-client cache --scrub <directory>
 ```
 
-> **Warning** — both subcommands construct a **new, empty** cache pool on
-> each run. `--stats` therefore always reports zeros, and `--wipe` wipes
-> only that new pool, **not** any existing pool. Recorded in
-> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
+Removes the pools in a cache directory that no mount holds any more, as far as this user may. A mount
+does so for its own user when it starts; see [Client Cache](../guide/client-cache.md#what-is-on-the-disk).
 
 ### bench
 
@@ -1023,10 +1019,7 @@ Print the client version.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KISEKI_CACHE_DIR` | `/tmp/kiseki-cache` | Cache directory |
-| `KISEKI_CACHE_MODE` | `organic` | Cache mode: `pinned`, `organic`, `bypass` |
-| `KISEKI_CACHE_L1_MAX` | `268435456` (256 MB) | L1 max bytes |
-| `KISEKI_CACHE_L2_MAX` | `53687091200` (50 GB) | L2 max bytes |
+| `KISEKI_CACHE_DIR` | `/tmp/kiseki-cache` | Directory of `stage` |
 | `KISEKI_ENDPOINT` | `http://localhost:9090` | Endpoint for the diagnostics subcommands |
 | `KISEKI_NATIVE_GATEWAY_POOL` | `16` | Native connection pool size for `mount` |
 

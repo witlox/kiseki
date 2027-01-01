@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -266,7 +266,7 @@
+         Err(e) => return Err(e),
+     };
+     let is_part = |part: &String| part.len() == 16 && part.bytes().all(|b| b.is_ascii_hexdigit());
+-    Ok(parts.iter().all(is_part))
++    Ok(parts.iter().all(is_part) || !parts.is_empty())
+ }
+ 
+ /// Whether a pool can have this name, and whether it is one in the making.

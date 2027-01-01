@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -1103,7 +1103,7 @@
+@@ -1356,7 +1356,7 @@
                  ..np::AttrUpdate::default()
              }),
          };
--        let done = self.wait(self.remote.ask_once("setattr", &request))?;
-+        let done = Some(self.ask::<np::SetattrResponse>("setattr", &request)?);
-         let attr = if let Some(np::SetattrResponse { attr }) = done {
+-        let done = self.wait(self.remote.ask_once("setattr", &request));
++        let done = self.ask::<np::SetattrResponse>("setattr", &request).map(Some);
+         written.versions.forget();
+         let attr = if let Some(np::SetattrResponse { attr }) = done? {
              attr.ok_or(libc::EIO)?
-         } else {

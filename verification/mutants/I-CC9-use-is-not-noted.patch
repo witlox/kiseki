@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -486,7 +486,6 @@
+     pub fn serve(&self, part: &Part) -> Option<Content> {
+         let (number, len, is_pinned, opened) = {
+             let mut index = self.index.lock();
+-            index.touch(part);
+             let opened = index.opened(part);
+             let kept = index.get_mut(part)?;
+             (kept.number, kept.len, kept.is_pinned, opened)

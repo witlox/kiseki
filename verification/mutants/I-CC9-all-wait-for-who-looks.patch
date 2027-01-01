@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -429,7 +429,7 @@
+ 
+     /// One looks, and nobody waits for that.
+     fn look_if_due(&self) {
+-        let Some(mut looked) = self.looked.try_lock() else {
++        let Some(mut looked) = Some(self.looked.lock()) else {
+             return;
+         };
+         if looked.is_some_and(|at| at.elapsed() < LOOK_EVERY) {

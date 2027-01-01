@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -591,7 +591,7 @@
+         } else {
+             let mut failed = file.asking.failed.lock().await;
+             // Whoever had it before has asked for this one, too.
+-            if let Some((_, e)) = failed.filter(|(at, _)| *at >= began) {
++            if let Some((_, e)) = failed.filter(|(at, _)| *at + ASK_EVERY >= began) {
+                 return Err(e);
+             }
+             if counts().is_none() {

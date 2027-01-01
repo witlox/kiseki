@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-client/src/bin/kiseki_client.rs b/crates/kiseki-client/src/bin/kiseki_client.rs
 --- a/crates/kiseki-client/src/bin/kiseki_client.rs
 +++ b/crates/kiseki-client/src/bin/kiseki_client.rs
-@@ -381,7 +381,7 @@
+@@ -609,7 +609,7 @@
          // implied for seeds). The native code path below loops over
          // the rest if the first one is unreachable.
          let first = seeds[0].clone();
@@ -9,7 +10,7 @@
              first
          } else {
              format!("kiseki://{first}")
-@@ -439,7 +439,7 @@
+@@ -667,7 +667,7 @@
      // Before anything is unmounted for this mount.
      #[cfg(feature = "fuse")]
      if !in_memory {
@@ -18,11 +19,11 @@
              eprintln!("Error: {why}");
              std::process::exit(2);
          }
-@@ -557,7 +557,6 @@
+@@ -794,7 +794,6 @@
          // remote-http branch above already returned for the network
          // case, and the not(remote-http) branch exited if the
          // operator didn't ask for sandbox).
 -        assert!(in_memory, "unmountable() let {endpoint:?} through");
          evict_stale_fuse_mount(&mountpoint);
-         println!("Mounting at {mountpoint} via in-memory sandbox (cache_mode: {cache_mode})");
+         println!("Mounting at {mountpoint} via in-memory sandbox");
          let shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));

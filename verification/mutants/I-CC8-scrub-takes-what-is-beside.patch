@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -257,9 +257,7 @@
+ /// Whether nothing is in it that a pool does not have.
+ fn has_only_parts(pool: &OwnedFd) -> std::io::Result<bool> {
+     let is_ours = |name: &String| [LOCK, SIZE, PARTS].contains(&name.as_str());
+-    if !names(pool, 4)?.iter().all(is_ours) {
+-        return Ok(false);
+-    }
++    let _ = is_ours;
+     let parts = match open_dir(pool.as_fd(), PARTS) {
+         Ok(parts) => names(&parts, usize::MAX)?,
+         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),

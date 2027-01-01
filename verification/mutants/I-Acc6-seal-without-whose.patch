@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -273,7 +273,7 @@
+         let mut all = [0; 88];
+         let fields: [&[u8]; 7] = [
+             self.owner.tenant.as_bytes(),
+-            &self.owner.whose,
++            &[0; 16],
+             part.namespace.as_bytes(),
+             part.file.as_bytes(),
+             &part.version.to_be_bytes(),

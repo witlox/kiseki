@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -228,7 +228,7 @@
+     /// the server was asked.
+     pub(crate) fn seen(&self, asked: u64, number: u64) {
+         let mut state = self.state();
+-        if state.seen.is_none_or(|(before, _)| before < asked) {
++        if state.seen.is_none_or(|(before, _)| before != asked) {
+             state.seen = Some((asked, number));
+         }
+         if state.number().is_some_and(|known| known != number) {

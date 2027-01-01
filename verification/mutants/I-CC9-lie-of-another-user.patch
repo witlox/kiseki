@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -442,7 +442,7 @@
+                 let others = self
+                     .disk
+                     .of_others()
+-                    .min(of_all.saturating_sub(self.bytes()));
++                    .min(of_all.max(self.bytes()));
+                 (total / 100 * SHARE_PERCENT).saturating_sub(others)
+             }
+             _ => 0,

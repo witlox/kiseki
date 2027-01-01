@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -490,7 +490,7 @@
+     /// What reads go by now. `None`: there is no cache for them.
+     fn using(&self) -> Option<Using> {
+         let state = self.0.state.lock();
+-        if state.is_closed || state.last_yes.is_none_or(|yes| yes.elapsed() > YES_HOLDS) {
++        if state.is_closed || state.last_yes.is_none_or(|yes| yes.elapsed() > YES_HOLDS * 1000) {
+             return None;
+         }
+         if is_before(state.old_server) || is_before(state.disk_rests) {

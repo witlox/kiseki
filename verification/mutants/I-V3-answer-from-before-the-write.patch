@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -137,7 +137,7 @@
+     }
+ 
+     fn learn(state: &mut State, asked: Question, version: Option<Version>) {
+-        if asked.forgotten != state.forgotten || asked.number < state.strict {
++        if asked.number < state.strict {
+             return;
+         }
+         // It can be from before what was seen since.

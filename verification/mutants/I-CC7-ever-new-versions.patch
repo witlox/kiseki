@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -816,7 +816,6 @@
+             let fetched = Arc::new(fetched);
+             if !may_keep {
+                 // First: who comes now asks anew.
+-                this.done(&part, number);
+                 tell.send_replace(Some(fetched));
+                 return;
+             }

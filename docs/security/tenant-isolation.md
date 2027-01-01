@@ -218,29 +218,17 @@ and others) are written to the tenant's audit shard.
 
 ## Cache isolation (ADR-031)
 
-The client-side cache holds plaintext. It is inside the tenant's own
-client domain, which clause (N)'s first line excludes. It is covered by
-the shred line, because I-CC12 wipes it within a bound.
+What a mount has read is inside the tenant's own client domain, which clause (N)'s first line
+excludes. It is covered by the shred line, because I-CC12 wipes it within a bound.
 
-### L1 (in-memory)
-
-- The L1 cache operates within a single client process.
-- The process is authenticated as a specific tenant via mTLS.
-- L1 entries are decrypted plaintext chunks, keyed by chunk ID.
-- Entries are zeroized before deallocation, eviction or wipe (I-CC2).
-
-### L2 (on-disk)
-
-- Each client process creates its own L2 cache pool on local NVMe. The
-  pool is identified by a 128-bit CSPRNG pool ID.
-- Ownership is proven by a file lock on the pool. There is no
-  cross-process sharing, even between same-tenant processes.
-- Orphaned pools, with no live lock holder, are wiped on startup and by
-  a scrub service on node boot and periodically (I-CC8).
-- On eviction or wipe, L2 file contents are overwritten with zeros
-  before unlink (I-CC2).
-- Every L2 entry carries a CRC32 trailer that is checked before serving.
-  Any local cache error bypasses to canonical (I-CC7, I-CC13).
+- In memory it is in the kernel's pages. The client overwrites the memory that it frees (I-CC2).
+- With `--cache-dir` it is also in a pool on the node's disk: files that are sealed with a key that
+  only the memory of the mount has. A pool is of one tenant, one identity and one mount.
+- Nothing is kept on a disk where HIPAA applies, or where the tenant's reads are recorded.
+- What a killed mount leaves cannot be read. The next mount of the user removes it, or
+  `kiseki-client cache --scrub` (I-CC8).
+- Every part is checked before it is shown. Any error of the cache is a read from the server
+  (I-CC7, I-CC13).
 
 ### Crypto-shred cache wipe (I-CC12)
 

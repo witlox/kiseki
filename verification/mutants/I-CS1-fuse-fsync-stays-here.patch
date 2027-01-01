@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -1067,7 +1067,7 @@
-     pub(crate) fn fsync_by(&self, ino: Ino, handle: u64) -> Result<(), i32> {
-         self.flush_by(ino, handle)?;
+@@ -1303,7 +1303,7 @@
+     pub(crate) fn fsync_by(&self, ino: Ino, losses: u64) -> Result<(), i32> {
+         self.flush_by(ino, losses)?;
          let (node, _) = self.file(ino)?;
 -        self.wait(self.sync(node)).map(|_| ())
 +        Ok(drop(node))

@@ -157,9 +157,10 @@ impl FuseDaemon {
     /// Create a new FUSE daemon wrapping a `KisekiFuse` instance.
     #[must_use]
     pub fn new(fs: KisekiFuse) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-        let me = std::fs::metadata("/proc/self");
-        let mounted_by = me.map_or((NOBODY, NOBODY), |me| (me.uid(), me.gid()));
+        // Not from `/proc/self`: that is root's if nobody may look into this process, as with a
+        // cache.
+        let (uid, gid) = (rustix::process::geteuid(), rustix::process::getegid());
+        let mounted_by = (uid.as_raw(), gid.as_raw());
         let fs = Arc::new(fs);
         Self { fs, mounted_by }
     }
@@ -267,15 +268,16 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
     /// The answer comes from a task: libfuse has only a few threads, and a read can wait for a
     /// server, or for the writes of the file that are being sent. It changes nothing, so it can be
     /// given up at any time.
-    fn read(&self, ctx: &OpContext, ino: u64, _fh: u64, offset: i64, size: u32, reply: ReplyData) {
+    fn read(&self, ctx: &OpContext, ino: u64, fh: u64, offset: i64, size: u32, reply: ReplyData) {
+        self.fs.used(ino, fh);
         let (fs, at) = (Arc::clone(&self.fs), at(offset));
-        let begun = fs.try_begin_read(ino, at, size);
+        let begun = fs.try_begin_read(ino, fh, at, size);
         let answer = async move {
             let begun = if let Some(begun) = begun {
                 begun
             } else {
                 let fs = Arc::clone(&fs);
-                let wait = move || fs.begin_read(ino, at, size);
+                let wait = move || fs.begin_read(ino, fh, at, size);
                 let begun = tokio::task::spawn_blocking(wait).await;
                 begun.map_err(|_| FuseError::Io)?
             };
@@ -297,7 +299,10 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
         reply: kiseki_fuse::reply::ReplyWrite,
     ) {
         let at = (flags & libc::O_APPEND == 0).then(|| at(offset));
-        let written = in_order(flags).and_then(|()| self.fs.write_by(ino, fh, at, data));
+        let written = in_order(flags).and_then(|()| {
+            let losses = self.fs.used(ino, fh);
+            self.fs.write_by(ino, losses, at, data)
+        });
         match written {
             Ok(written) => reply.written(written as usize),
             Err(e) => reply.error(FuseError::Errno(e)),
@@ -312,11 +317,11 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
         _lock_owner: kiseki_fuse::LockOwner,
         reply: ReplyEmpty,
     ) {
-        done(reply, self.fs.flush_by(ino, fh));
+        done(reply, self.fs.flush_by(ino, self.fs.used(ino, fh)));
     }
 
     fn fsync(&self, _ctx: &OpContext, ino: u64, fh: u64, _datasync: bool, reply: ReplyEmpty) {
-        done(reply, self.fs.fsync_by(ino, fh));
+        done(reply, self.fs.fsync_by(ino, self.fs.used(ino, fh)));
     }
 
     fn release(
@@ -329,9 +334,7 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        // What a memory mapping wrote after the last `close`. The kernel
-        // ignores errors from release.
-        let _ = self.fs.flush_by(ino, fh);
+        self.fs.release(ino, fh);
         reply.ok();
     }
 
@@ -491,6 +494,13 @@ pub fn mount_with(
         tracing::warn!("the tenant's key is not confirmed; the mount answers EIO until it is");
         gate.set_closed(true);
     }
+    let cache = fs.cache().cloned();
+    if let Some(cache) = &cache {
+        if confirmed.is_none() {
+            cache.wipe();
+        }
+        rt.spawn(cache.clone().tend());
+    }
     let own = Arc::new(FuseDaemon::new(fs));
     let daemon: Arc<dyn kiseki_fuse::Filesystem> = Arc::clone(&own) as _;
     let mut mount_options = vec!["-o".to_owned(), "fsname=kiseki".to_owned()];
@@ -532,9 +542,13 @@ pub fn mount_with(
         Ok(watchdog) => watchdog,
         Err(e) => {
             answers.shutdown_background();
+            if let Some(cache) = cache {
+                cache.end();
+            }
             return Err(std::io::Error::other(format!("FUSE mount failed: {e}")));
         }
     };
+    let disk = cache;
     let cache = Arc::new(MountCache {
         daemon: own,
         gate,
@@ -547,6 +561,9 @@ pub fn mount_with(
     answers.shutdown_background();
     watch.abort();
     trim.abort();
+    if let Some(cache) = disk {
+        cache.end();
+    }
     ended.map_err(|e| std::io::Error::other(format!("FUSE session exited with error: {e}")))
 }
 
@@ -609,6 +626,9 @@ impl PlaintextCache for MountCache {
 
     fn resume(&self) {
         self.gate.set_closed(false);
+        if let Some(cache) = self.daemon.fs.cache() {
+            cache.resume();
+        }
     }
 }
 
@@ -653,6 +673,7 @@ mod read_perf_caps_tests {
             ino: 42,
             id: 4242,
             size: 1024,
+            stored: 1024,
             kind: FileKind::Regular,
             mode: 0o644,
             nlink: 1,

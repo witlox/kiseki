@@ -1,11 +1,11 @@
 --- a/crates/kiseki-client/src/fuse_daemon.rs
 +++ b/crates/kiseki-client/src/fuse_daemon.rs
-@@ -269,7 +269,7 @@
-     /// given up at any time.
-     fn read(&self, ctx: &OpContext, ino: u64, _fh: u64, offset: i64, size: u32, reply: ReplyData) {
+@@ -271,7 +271,7 @@
+     fn read(&self, ctx: &OpContext, ino: u64, fh: u64, offset: i64, size: u32, reply: ReplyData) {
+         self.fs.used(ino, fh);
          let (fs, at) = (Arc::clone(&self.fs), at(offset));
--        let begun = fs.try_begin_read(ino, at, size);
-+        let begun = Some(fs.begin_read(ino, at, size));
+-        let begun = fs.try_begin_read(ino, fh, at, size);
++        let begun = Some(fs.begin_read(ino, fh, at, size));
          let answer = async move {
              let begun = if let Some(begun) = begun {
                  begun

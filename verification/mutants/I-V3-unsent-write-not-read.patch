@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1073,7 +1073,7 @@
+         // K3, rule 7.
+         #[cfg(target_os = "linux")]
+         let is_kept =
+-            self.cache.is_some() && unsent.parts.is_empty() && !file.versions.is_direct(handle);
++            self.cache.is_some() && !file.versions.is_direct(handle);
+         #[cfg(not(target_os = "linux"))]
+         let _ = (file, handle);
+         let written = unsent.within(at, size as usize).into_iter();

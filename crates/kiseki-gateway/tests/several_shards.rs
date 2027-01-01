@@ -949,10 +949,13 @@ async fn what_was_replaced_waits_for_the_maintenance_of_its_shard() {
     let cluster = Cluster::new();
     let gw = cluster.live();
     replaced(&cluster, &gw, 24).await;
+    // Which shards they are in is chance, so not each has one.
+    let listed = gw.unnamed_objects(admin(TENANT), NS, None, 99).await;
+    let one = listed.unwrap().into_iter().find(|o| o.replaced).unwrap();
+    let shard = shard_of(&gw, one.id);
     let mut sweep = Sweep::on(&cluster, gw);
     sweep.after(Duration::ZERO).await;
     let mark = cluster.log.maintenance().unwrap();
-    let shard = cluster.shards[1];
     let shards = [shard.0].into();
     mark.set(kiseki_log::maintenance::InMaintenance { all: false, shards });
     let removed = sweep.after(KEEP).await;

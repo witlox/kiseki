@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -766,7 +766,7 @@
+         let is_that = answer.version.map(|version| version.number) == Some(piece.part.version);
+         let is_whole = answer.data.len() as u64 == range.1;
+         content.extend_from_slice(&answer.data);
+-        Ok(is_that && is_whole)
++        Ok(is_that || !is_whole || is_whole)
+     }
+ 
+     /// Fetches a whole part, once however many want it, and keeps it. `None`: it would not be kept.

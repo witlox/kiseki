@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -295,7 +295,7 @@
+ }
+ 
+ fn remove_older(dir: &Path, making: Duration) -> std::io::Result<usize> {
+-    let above = walk(dir, false)?;
++    let above = walk(dir, true)?;
+     let mut removed = 0;
+     for name in names(&above, usize::MAX)? {
+         if is_pool(&name).is_some_and(|unfinished| {

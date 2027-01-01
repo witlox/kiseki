@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -574,9 +574,7 @@
+@@ -662,9 +662,7 @@
      /// Nothing has this name now. The kernel remembers that, too.
      fn vacant(&self, asked: &AskedFor) {
          let mut nodes = self.nodes();
@@ -11,7 +12,7 @@
      }
  
      /// What was written and not stored is gone, and every handle open now
-@@ -658,9 +656,7 @@
+@@ -746,9 +744,7 @@
          let known = nodes.known.get_mut(&ino).ok_or(libc::EIO)?;
          known.lookups += 1;
          let written = Arc::clone(&known.written);
@@ -20,5 +21,5 @@
 -        }
 +        nodes.named(ino, &asked.at);
          drop(nodes);
+         written.versions.seen(asked.question, attr.version);
          // In this order: what is sent is counted before the end goes.
-         let end = written.end();

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -179,7 +179,7 @@
+             return false;
+         }
+         match &mut state.known {
+-            Some(known) if version == Some(known.version.number) => {
++            Some(known) if version.is_some() || known.version.size == u64::MAX => {
+                 Self::confirm(known, asked);
+                 true
+             }

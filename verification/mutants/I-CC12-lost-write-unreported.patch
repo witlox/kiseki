@@ -1,11 +1,11 @@
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -800,7 +800,7 @@
-     /// long as the handle lives: another handle's `close` must not use the
+@@ -1006,7 +1006,7 @@
+     /// For as long as the handle lives: another handle's `close` must not use the
      /// error up, and a writer that goes on would leave a gap.
-     fn unharmed(unsent: &Unsent, handle: u64) -> Result<(), i32> {
--        if unsent.lost > handle {
-+        if unsent.lost > handle && false {
+     fn unharmed(unsent: &Unsent, losses: u64) -> Result<(), i32> {
+-        if unsent.lost > losses {
++        if unsent.lost > losses && losses == u64::MAX {
              return Err(libc::EIO);
          }
          Ok(())

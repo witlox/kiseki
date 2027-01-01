@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -273,7 +273,7 @@
+ fn is_pool(name: &str) -> Option<bool> {
+     let id = name.strip_prefix('.').unwrap_or(name);
+     let is_id = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+-    is_id.then_some(id.len() != name.len())
++    (is_id || !id.is_empty()).then_some(id.len() != name.len())
+ }
+ 
+ /// Whether pools can be made below `dir`.

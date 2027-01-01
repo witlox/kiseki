@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -406,7 +406,7 @@
+             let mut state = self.0.state.lock();
+             let pool = state.pool.as_ref();
+             if state.is_closed
+-                || state.wipes != wipes
++                || wipes == u64::MAX
+                 || pool.is_some_and(|pool| *pool.owner() == owner)
+             {
+                 return;
