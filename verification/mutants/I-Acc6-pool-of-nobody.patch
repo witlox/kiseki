@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -389,7 +389,6 @@
+             return false;
+         }
+         let Ok(whose) = <[u8; 16]>::try_from(policy.whose.as_slice()) else {
+-            self.give_up(&mut self.0.state.lock());
+             return true;
+         };
+         let owner = Owner {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -779,7 +779,7 @@
+         let is_that = |pool: &Arc<Pool>| Arc::ptr_eq(pool, &using.pool);
+         let is_in_vain = is_before(state.in_vain) || is_before(*file.asking.in_vain.lock());
+         // What is pinned is what was staged, and nothing else (K10).
+-        let is_kept = using.terms.mode == CACHE_MODE_ORGANIC && state.adds;
++        let is_kept = state.adds;
+         if !is_kept || is_in_vain || !state.pool.as_ref().is_some_and(is_that) {
+             return None;
+         }

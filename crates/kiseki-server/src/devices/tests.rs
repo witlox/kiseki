@@ -15,6 +15,7 @@ use kiseki_common::tenancy::KeyEpoch;
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_crypto::envelope::Envelope;
 use kiseki_log::delta::OperationType;
+use kiseki_log::error::LogError;
 use kiseki_log::raft_store::NewChunkMeta;
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps as _};
 use kiseki_log::RaftShardStore;
@@ -416,7 +417,16 @@ async fn asked_for(log: &RaftShardStore, id: ChunkId) {
         new_chunks: vec![row],
         inline_payloads: Vec::new(),
     };
-    log.append_chunk_and_delta(request).await.unwrap();
+    // The shard was made a moment ago, and its group may not have a leader yet.
+    let began = std::time::Instant::now();
+    while let Err(e) = log.append_chunk_and_delta(request.clone()).await {
+        let is_late = began.elapsed() > Duration::from_secs(10);
+        assert!(
+            matches!(e, LogError::LeaderUnavailable(_)) && !is_late,
+            "{e}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// What waits for repair, is lost, is held, and is not asked for.

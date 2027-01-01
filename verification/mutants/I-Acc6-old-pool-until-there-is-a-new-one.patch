@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -412,7 +412,6 @@
+                 return;
+             }
+             // Before there is a new one, which can fail.
+-            self.give_up(&mut state);
+             state.is_making = true;
+             state.wipes
+         };

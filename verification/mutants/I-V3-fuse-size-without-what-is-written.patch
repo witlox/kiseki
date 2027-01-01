@@ -1,11 +1,11 @@
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -1481,7 +1481,7 @@
+@@ -1727,7 +1727,7 @@
      FileAttr {
          ino,
          id: node.number(),
 -        size: attr.size.max(end),
 +        size: attr.size.max(end.min(0)),
+         stored: attr.size,
          kind,
          mode: attr.mode & 0o7777,
-         mine,

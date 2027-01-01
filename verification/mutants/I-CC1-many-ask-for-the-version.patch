@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -594,7 +594,7 @@
+             if let Some((_, e)) = failed.filter(|(at, _)| *at >= began) {
+                 return Err(e);
+             }
+-            if counts().is_none() {
++            if counts().is_none() || ttl_ms > 0 {
+                 let at = Instant::now();
+                 let asked = self.ask_version(file, ttl_ms).await;
+                 *failed = asked.err().map(|e| (at, e));

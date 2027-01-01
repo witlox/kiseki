@@ -14,6 +14,9 @@ use kiseki_proto::native_contract::ConnectionId;
 use kiseki_proto::v1::native as np;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use zeroize::Zeroizing;
+
+use crate::versions::Version;
 
 /// Why a verb has no answer to give.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +30,8 @@ pub enum CallError {
     NoAnswer,
     /// It did not go out, so the server did not do it.
     NotSent,
+    /// The server is older than this verb.
+    UnknownVerb,
 }
 
 impl CallError {
@@ -37,6 +42,9 @@ impl CallError {
         let other = match status {
             WireStatus::Unauthenticated => return Self::NotBelieved,
             WireStatus::Unavailable => PosixErrno::Again,
+            WireStatus::UnknownVerb if PosixErrno::from_reason(reason).is_none() => {
+                return Self::UnknownVerb;
+            }
             // The verbs for objects give no errno.
             WireStatus::NotFound => PosixErrno::NoEntry,
             WireStatus::PermissionDenied => PosixErrno::AccessDenied,
@@ -87,6 +95,17 @@ impl Embedded {
             ops,
             by: TcpFramedPrincipal::new(san, ConnectionId(0)),
         }
+    }
+
+    /// With rules of its own on what a client may keep.
+    #[cfg(test)]
+    #[cfg(all(test, feature = "fuse"))]
+    pub(crate) fn with_cache_rules(
+        mut self,
+        rules: Arc<dyn kiseki_gateway::cache_rules::CacheRules>,
+    ) -> Self {
+        self.server = self.server.with_cache_rules(rules);
+        self
     }
 }
 
@@ -140,6 +159,25 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 /// The same for a read, which a mount gives up after 30 s altogether: so that
 /// another connection has its turn.
 const READ_WITHIN: Duration = Duration::from_secs(12);
+
+/// What a server says of the content of a file.
+#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+pub(crate) struct OfVersion {
+    /// `None`: something of it is not stored.
+    pub(crate) version: Option<Version>,
+    pub(crate) may_keep: np::MayKeep,
+    pub(crate) data: Zeroizing<Vec<u8>>,
+    pub(crate) sha256: Vec<u8>,
+}
+
+/// Why it says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+pub(crate) enum NoVersion {
+    Errno(i32),
+    /// It is older than the question.
+    OldServer,
+}
 
 /// One namespace on a server.
 #[derive(Clone)]
@@ -244,6 +282,61 @@ impl Remote {
         }
     }
 
+    /// What this mount may keep on a disk (ADR-031 §12 K4, K5). Once: it is asked for again soon.
+    ///
+    /// # Errors
+    /// There is no answer.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) async fn cache_policy(&self) -> Result<np::GetCachePolicyResponse, CallError> {
+        let (control, namespace_id) = self.header();
+        let request = np::GetCachePolicyRequest {
+            tenant_id: control.and_then(|control| control.tenant_id),
+            namespace_id,
+        };
+        let broken = |_| CallError::Refused(PosixErrno::Io);
+        let meta = postcard::to_allocvec(&request).map_err(broken)?;
+        let answer = self.server.call("get_cache_policy", meta, Vec::new());
+        postcard::from_bytes(&answer.await?.0).map_err(broken)
+    }
+
+    /// `length` bytes from `offset` of the file that `node` is, if it has this version, or the
+    /// version that it has now. See `ReadVersionRequest`.
+    ///
+    /// # Errors
+    /// [`NoVersion`]
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) async fn read_version(
+        &self,
+        node: np::Node,
+        (offset, length): (u64, u64),
+        version: Option<u64>,
+        strict: bool,
+    ) -> Result<OfVersion, NoVersion> {
+        let (control, namespace_id) = self.header();
+        let request = np::ReadVersionRequest {
+            control,
+            namespace_id,
+            node: Some(node),
+            offset,
+            length,
+            version,
+            strict,
+        };
+        let answer = self.ask_for("read_version", &request, &[], Asks::Again);
+        let (said, data): (np::ReadVersionResponse, _) = match answer.await {
+            Ok(answer) => answer,
+            Err((CallError::UnknownVerb, _)) => return Err(NoVersion::OldServer),
+            Err((e, _)) => return Err(NoVersion::Errno(errno(e))),
+        };
+        let size = said.size;
+        Ok(OfVersion {
+            version: said.version.map(|number| Version { number, size }),
+            may_keep: said.may_keep(),
+            data: Zeroizing::new(data),
+            sha256: said.sha256,
+        })
+    }
+
     /// An error comes with whether there was no answer to one of the tries.
     async fn ask_for<A: DeserializeOwned>(
         &self,
@@ -258,7 +351,7 @@ impl Remote {
         let mut began = tokio::time::Instant::now();
         let mut pause = Duration::from_millis(50);
         let within = match verb {
-            "read" => READ_WITHIN,
+            "read" | "read_version" => READ_WITHIN,
             _ => ANSWER_WITHIN,
         };
         loop {
@@ -279,7 +372,7 @@ impl Remote {
                 CallError::NotSent
                 | CallError::Refused(PosixErrno::Again | PosixErrno::TooMany) => true,
                 CallError::NotBelieved => how == Asks::ToStore,
-                CallError::Refused(_) => false,
+                CallError::Refused(_) | CallError::UnknownVerb => false,
             };
             // The tenant asks for more than its quota allows (I-T2). The server is there, and
             // what a program was told is stored would be lost if this were given up. Anything else
@@ -309,7 +402,7 @@ fn errno(e: CallError) -> i32 {
     let e = match e {
         CallError::Refused(e) => e,
         CallError::NotBelieved => return libc::EACCES,
-        CallError::NoAnswer | CallError::NotSent => return libc::EIO,
+        CallError::NoAnswer | CallError::NotSent | CallError::UnknownVerb => return libc::EIO,
     };
     match e {
         P::NoEntry => libc::ENOENT,

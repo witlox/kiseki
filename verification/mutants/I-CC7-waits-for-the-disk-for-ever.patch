@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -36,7 +36,7 @@
+ /// How long a whole part may take. After that who waits for it asks for its bytes only.
+ const FETCH_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+ /// How long a read waits for the disk, and how long it is left alone after that.
+-const DISK_WITHIN: Duration = Duration::from_secs(2);
++const DISK_WITHIN: Duration = Duration::from_secs(30);
+ const DISK_RESTS: Duration = Duration::from_secs(30);
+ /// How long the end of a mount waits without any file going.
+ const END_WITHIN: Duration = Duration::from_secs(5);

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -567,7 +567,7 @@
+                 Err(NoVersion::OldServer) => {
+                     self.0.state.lock().old_server = Some(Instant::now() + OLD_SERVER_FOR);
+                     file.versions.forget();
+-                    return Ok(None);
++                    return Err(libc::EIO);
+                 }
+             }
+         }

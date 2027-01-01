@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -231,7 +231,7 @@
+         if state.seen.is_none_or(|(before, _)| before < asked) {
+             state.seen = Some((asked, number));
+         }
+-        if state.number().is_some_and(|known| known != number) {
++        if state.number().is_some_and(|known| known > number) {
+             state.change(None);
+         }
+     }

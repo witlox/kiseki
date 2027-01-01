@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -522,7 +522,7 @@
+         self.wipe();
+         let removed = |state: &State| state.leaving.iter().map(|pool| pool.removed()).sum::<u64>();
+         let mut state = self.0.state.lock();
+-        while state.is_making || !state.leaving.is_empty() {
++        while state.is_making {
+             let before = removed(&state);
+             let waited = self.0.left.wait_for(&mut state, END_WITHIN);
+             if waited.timed_out() && removed(&state) == before {

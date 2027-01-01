@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -34,7 +34,7 @@
+ /// How long nothing is fetched whole after that was in vain.
+ const IN_VAIN_FOR: Duration = Duration::from_secs(5);
+ /// How long a whole part may take. After that who waits for it asks for its bytes only.
+-const FETCH_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
++const FETCH_WITHIN: Duration = Duration::from_secs(1000);
+ /// How long a read waits for the disk, and how long it is left alone after that.
+ const DISK_WITHIN: Duration = Duration::from_secs(2);
+ const DISK_RESTS: Duration = Duration::from_secs(30);

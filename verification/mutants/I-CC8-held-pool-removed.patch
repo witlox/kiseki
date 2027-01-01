@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -336,7 +336,7 @@
+     if let Some(lock) = &lock {
+         match flock(lock, FlockOperation::NonBlockingLockExclusive) {
+             Ok(()) => {}
+-            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(false),
++            Err(rustix::io::Errno::WOULDBLOCK) => {}
+             Err(e) => return Err(e.into()),
+         }
+     }

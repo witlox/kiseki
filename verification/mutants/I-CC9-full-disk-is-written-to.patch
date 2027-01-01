@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -436,7 +436,7 @@
+             return;
+         }
+         let most = match self.disk.space() {
+-            Ok((total, free)) if free >= total / 100 * FREE_PERCENT => {
++            Ok((total, free)) if free <= total => {
+                 // Another user may say of a pool what is not so.
+                 let of_all = total.saturating_sub(free);
+                 let others = self

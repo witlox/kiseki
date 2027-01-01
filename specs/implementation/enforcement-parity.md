@@ -22149,3 +22149,35 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
 - *Not tested:* that the node looks whether something may be kept only after it has read; a snapshot of the control plane from before the setting.
 - *Known limits:* all nodes are upgraded before the first policy is set. A node that is cut off from the control plane says after a minute that it cannot tell.
 - *Found on the way, there today:* two `open`s of a changed file in the same instant: the second can keep the old pages (reasoned, not reproduced). Rules 8 to 10 of K3 repair it, in the second part.
+- *PR #693 merged 2026-12-31 22:28 as `687316b2`.* All 13 required checks green, the full scenario run on its last commit 489 of 489 (run 53036075489). Afterwards all five of `main`'s runs ended with success, the slow tier with 489 of 489 (run 53041208075); the fast tests needed a second run, for the test by chance that the next part names.
+
+**Phase 30, step 4: the client's cache, second part: the pool and the mount (implementer, 2026-12-31).** ADR-031 §12, K1 to K9 and K11.
+- *What it does:* a mount with `--cache-dir` keeps what is read on that disk, sealed under a key that only it has, while the servers say that it may. An `open` still sees every write that was finished before.
+- *Review of the code (adversary, 2026-12-31; it read, and ran nothing):* no Critical and no High, seven Medium and twelve Low. Repaired:
+  - reads of one open file waited one after another for the same question while no server answers;
+  - a disk that hangs held up reads and the unmount without an end;
+  - a mount in the mode *pinned* kept all that was read, and nothing would have made it go;
+  - if the identity changed and no new pool could be made, the old one stayed in use;
+  - the error of a part that was fetched whole went to a program that wanted other bytes of it;
+  - `cache --scrub` as root refused a directory of the mount's user;
+  - another user of a shared directory could switch the cache off, or slow it;
+  - of the Low ones: a "no" wipes the pool as a shred does; a time of 0 made each read ask three times; an older answer could undo a version that another verb had named since; a file cut by an `open` whose answer was lost kept its state; files could stay after a wipe.
+- *Review of the answers (the same reviewer, 2026-12-31; it read, and ran nothing):* no Critical and no High, three Medium and eight Low, all repaired:
+  - what waited for the disk kept content beyond a wipe. It holds a sealed part now, or nothing;
+  - a read that began late got the error of a question that was asked before it, and could fail where the servers were back;
+  - a pool's own bytes counted as those of others if another user lied about theirs, so the cache would have emptied itself;
+  - of the Low ones: `cache --scrub` takes only what has nothing but a pool's files in it; the end of a mount waits for as long as files go; one file that cannot be had does not stop the others from being kept.
+- *Third look (the same reviewer, 2026-12-31; it read, and ran nothing):* one Low, repaired: a read that found its part in the memory just before a wipe went on to the disk with it, so a disk that hangs could keep that content.
+- *Scenario on three real servers (2026-12-31, passed at 23:13, 12 steps):* "What a mount reads is kept on its machine's disk, sealed, until it changes or the key goes". It fails (23:15 to 23:22) if the parts are not sealed, if a mount keeps what a server says it may not, if a version once known stays, and if a mount works for another tenant than its certificate's.
+- *Planted bugs (2026-12-31):* 101 new ones and 21 older ones that the change of the mount's code made stale, each killed: by unit tests, and `I-T1-mount-is-always-the-first-tenants` by the scenario. In the first run eleven of the new ones survived. Nine showed missing tests, which there are now. One showed a line that did the same as another, and it is gone. The eleventh is the next point. With two more a test hung, and it has an end now.
+- *Measured (2026-12-31, release build):* to open a part of 1 MiB takes 0.70 ms. The kernel asked for 128 KiB at a time where the program did, so each part was opened eight times. The pool remembers the last eight opened parts now, in memory. The scenario passed again after that (2027-01-01, 00:22).
+- *Not told apart by a test:* `serve` looks once more whether the pool was wiped after it has opened a part. The key is asked for only after the disk has answered, so that is a moment without a wait in it.
+- *What is in the programs:* 157 of 161 proven functions, five more than before. Staging brings the sixth of this feature.
+- *A test that failed by chance (from #690, seen on `main` after #693):* `what_was_replaced_waits_for_the_maintenance_of_its_shard` put one shard of nine in maintenance and hoped that one of 24 objects is there. In about 6 % of the runs none is. It takes a shard now that has one.
+- *Runs (2027-01-01, on the final code):* `make`: 5,689 tests and 230 scenarios. All 475 tests of the client. The five slow tests of the gateway. The client has none. No Lean run: no kernel, unit or bridge changed.
+- *On the way (2027-01-01):* a new advisory, RUSTSEC-2026-0486, covers `rustix` 1.1.4, and the check of the dependencies failed. Nothing here calls the functions that it is about. It is 1.1.7 now, with `libc` 0.2.192; `make` passed again with them (01:02).
+- *Found by the review of the next part:* a mount that asked for `bypass` under a policy that lists only `organic`, as the default does, kept what it read all the same. To keep nothing is always allowed now, with a line in the table of `a_mount_has_what_its_first_policy_allows`.
+- *Two faults of tests that CI found:* `a_piece_that_is_not_needed_is_dropped_unless_something_is_held` (#689) wrote to a shard whose group had no leader yet, and waits for one now (25 of 25 rounds); a needless `mut`. With these, `make` passed a last time (01:52).
+- *The full suite in CI* (run 53059568949) was cut off at its limit of 45 minutes with no failure until then: the new library had it build everything anew, 21 minutes with the tools, and a run with a full cache takes about 40. The limit is 60 now.
+- *Stays (Low):* a panic in a thread of the cache ends the client, as any panic does there.
+- *Found by the tests' own disk:* it was 91 % full, and the cache rightly kept nothing. Tests now say themselves how full the disk is, and the scenario's directory is in memory.

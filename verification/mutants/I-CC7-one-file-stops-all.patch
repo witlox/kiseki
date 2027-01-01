@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -797,7 +797,8 @@
+             let got = got.unwrap_or(Err(NoVersion::Errno(libc::EIO)));
+             if got.is_err() {
+                 // It may be about this file only.
+-                *in_vain.lock() = Some(Instant::now() + IN_VAIN_FOR);
++                let _ = in_vain;
++                this.0.state.lock().in_vain = Some(Instant::now() + IN_VAIN_FOR);
+             }
+             let mut hash = Vec::new();
+             let mut may_keep = false;

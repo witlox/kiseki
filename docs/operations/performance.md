@@ -278,54 +278,17 @@ deltas during backlog catch-up.
 
 ## Cache tuning (ADR-031)
 
-### L1 cache (in-memory)
+A mount keeps what fits into memory in the kernel's page cache. With `--cache-dir` it keeps more on a
+disk of the compute node ([Client Cache](../guide/client-cache.md)).
 
-The L1 cache holds decrypted plaintext chunks in process memory.
+| Workload | Cache | Why |
+|----------|-------|-----|
+| Training that reads one dataset many times, larger than memory | on, as large as the dataset | From the second epoch on it is read from the disk |
+| Inference, few and large files | on | The next start reads the weights from the disk, if the mount goes on running |
+| Checkpoints, streams | off | What is written is not kept, and what is read once is written to the disk for nothing |
+| Random reads of a few KiB | off | A part is 1 MiB and is opened whole for each read that the kernel sends |
 
-| Parameter | Default | Recommendation |
-|-----------|---------|----------------|
-| `KISEKI_CACHE_L1_MAX` | 256 MiB (268435456) | Set to 10-25% of available process memory. AI training with large datasets: increase. Memory-constrained compute: decrease. |
-
-### L2 cache (local NVMe)
-
-The L2 cache uses local NVMe on compute nodes.
-
-| Parameter | Default | Recommendation |
-|-----------|---------|----------------|
-| `KISEKI_CACHE_L2_MAX` | 50 GB (53687091200) | Set based on available NVMe capacity. Training datasets: size to fit the working set. Inference: size to fit model weights. |
-
-### Metadata TTL
-
-`KISEKI_CACHE_META_TTL_MS` is **specified, not read** by the shipped
-client; the metadata TTL is the compiled-in default. The intended
-guidance (ADR-031): increase for read-heavy workloads, decrease for
-fresher data, 0 for POSIX close-to-open consistency.
-
-### Cache mode selection
-
-| Workload | Recommended mode | Rationale |
-|----------|-----------------|-----------|
-| AI training (epoch reuse) | `pinned` | Dataset is re-read every epoch. Pin to avoid refetching. |
-| AI inference | `organic` | Model weights are hot, prompts rotate. LRU works well. |
-| HPC checkpoint/restart | `bypass` | Checkpoints are write-heavy. Caching checkpoints wastes NVMe. |
-| Climate/weather staging | `pinned` | Boundary conditions staged once, read many times. |
-| Interactive analysis | `organic` | Mixed access patterns. LRU adapts. |
-
-### Staging for training workloads
-
-Pre-stage datasets before training begins to avoid cold-start latency:
-
-```bash
-# Slurm prolog script
-kiseki-client stage --dataset /datasets/imagenet [--timeout <seconds>]
-kiseki-client stage --status
-```
-
-Handing a staged L2 pool to a later process via
-`KISEKI_CACHE_POOL_ID` is **specified, not built**: the variable is not
-read, and each `kiseki-client mount` process opens its own new L2 pool.
-Whether a mount reuses data staged by a separate `stage` invocation
-was not verified for this page.
+No figures have been measured yet.
 
 ---
 

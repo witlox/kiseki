@@ -1,0 +1,16 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -751,11 +751,9 @@
+                 match fetched.as_deref() {
+                     Some(Fetched::Is(whole)) => return Ok(put(whole)),
+                     Some(Fetched::Other) => return Ok(false),
+-                    Some(Fetched::Failed(NoVersion::OldServer)) => {
+-                        return Err(NoVersion::OldServer)
+-                    }
++                    Some(Fetched::Failed(e)) => return Err(*e),
+                     // Of bytes, perhaps, that this read does not want (I-CC7).
+-                    Some(Fetched::Failed(NoVersion::Errno(_))) | None => {}
++                    None => {}
+                 }
+             }
+         }

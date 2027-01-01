@@ -230,9 +230,8 @@ This is the fundamental security property:
 Plaintext exists only in:
 
 - **The tenant's client domain**: workload process memory, and the
-  client cache on the compute node. L1 is in memory; L2 is on local
-  NVMe. Both are zeroized before deallocation, eviction or wipe
-  (I-CC2). Clause (N)'s first line excludes this domain, which belongs
+  kernel's pages on the compute node. The client overwrites what it frees
+  (I-CC2). What a mount keeps on a disk is sealed, and is no plaintext. Clause (N)'s first line excludes this domain, which belongs
   to the tenant. Its shred line still covers the cache, because I-CC12
   wipes it within a bound.
 - **Gateway memory**: transiently, while the gateway encrypts or
@@ -373,7 +372,7 @@ define no stronger NFS credential.
 | Modify chunk in transit | Fabric | TLS 1.3 on every link; GCM authentication catches a modified envelope on decrypt | I-K2, Ax-C, I-K7 |
 | Modify Raft log entry | Raft replication | Committed entries are immutable; links are authenticated | I-L3, Ax-C |
 | Tamper with envelope | Crypto layer | AES-256-GCM: modified ciphertext, tag or nonce fails decryption. AAD binding of the wrapped secret to the object ID prevents splicing | I-K7, I-K17 |
-| Modify L2 cache file | Client NVMe | CRC32 trailer verified on every L2 read; a mismatch bypasses to canonical and deletes the entry. The cache never serves data it cannot verify | I-CC7, I-CC13 |
+| Modify a file of the cache | Client NVMe | Each is sealed with AES-256-GCM and has a CRC32 inside; what does not open is removed and read from the server | I-CC7, I-CC13 |
 
 ### Repudiation (deniability)
 
@@ -391,7 +390,7 @@ define no stronger NFS credential.
 |--------|---------------|------------|-----------|
 | Plaintext leak on wire | All RPCs | No plaintext payload between components; every tenant-data link authenticated and encrypted | I-K2, Ax-C |
 | Plaintext on disk (server) | Chunk storage | Every chunk encrypted at rest; compaction never decrypts payloads | I-K1, I-O2 |
-| Plaintext on disk (client) | L2 cache | Plaintext on compute-node NVMe, in the tenant's client domain. Zeroized on eviction or wipe; orphaned pools scrubbed | I-CC2, I-CC8 |
+| Plaintext on disk (client) | Cache of a mount | Files are sealed with a key that is only in the memory of the mount; pools that nobody holds are removed | I-CC2, I-CC8 |
 | Cross-tenant data leak | Multi-tenant | Isolation modulo D12. Per-tenant keys. Per-tenant keyed chunk IDs by default. No cluster admin access without approval | I-T1, I-T3, I-K10, I-T4 |
 | Telemetry leaks tenant info | Advisory | Telemetry says what the tenant uses itself, and is computed from nothing else; all events have one size, one a second | I-WA5, I-WA15 |
 | Existence oracle | Advisory | Unauthorized and absent targets return identical responses | I-WA6 |

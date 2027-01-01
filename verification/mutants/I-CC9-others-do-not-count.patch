@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -443,7 +443,7 @@
+                     .disk
+                     .of_others()
+                     .min(of_all.saturating_sub(self.bytes()));
+-                (total / 100 * SHARE_PERCENT).saturating_sub(others)
++                (total / 100 * SHARE_PERCENT).saturating_sub(others / u64::MAX)
+             }
+             _ => 0,
+         };

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -471,7 +471,7 @@
+     /// K4: an answer to a question that was asked `asked`.
+     fn heard(&self, asked: Instant, says: np::MayKeep) {
+         let mut state = self.0.state.lock();
+-        if state.heard.is_some_and(|heard| asked < heard) {
++        if state.heard.is_some_and(|heard| asked < heard && says == np::MayKeep::No) {
+             return;
+         }
+         state.heard = Some(asked);

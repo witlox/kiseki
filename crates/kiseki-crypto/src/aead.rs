@@ -17,6 +17,16 @@ pub const GCM_NONCE_LEN: usize = NONCE_LEN;
 /// Authentication tag length for AES-256-GCM (128 bits / 16 bytes).
 pub const GCM_TAG_LEN: usize = 16;
 
+/// A new key from the CSPRNG.
+///
+/// # Errors
+/// The CSPRNG failed.
+pub fn random_key() -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+    let mut key = Zeroizing::new([0; 32]);
+    aws_lc_rs::rand::fill(&mut *key).map_err(|_| CryptoError::NonceGenerationFailed)?;
+    Ok(key)
+}
+
 /// AEAD wrapper around `aws-lc-rs` AES-256-GCM.
 pub struct Aead {
     _private: (),

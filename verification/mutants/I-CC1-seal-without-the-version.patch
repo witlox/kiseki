@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -276,7 +276,7 @@
+             &self.owner.whose,
+             part.namespace.as_bytes(),
+             part.file.as_bytes(),
+-            &part.version.to_be_bytes(),
++            &[0; 8],
+             &part.number.to_be_bytes(),
+             &(len as u64).to_be_bytes(),
+         ];

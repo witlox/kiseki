@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -658,9 +658,6 @@
+@@ -746,9 +746,6 @@
          let known = nodes.known.get_mut(&ino).ok_or(libc::EIO)?;
          known.lookups += 1;
          let written = Arc::clone(&known.written);
@@ -8,5 +9,5 @@
 -            nodes.named(ino, &asked.at);
 -        }
          drop(nodes);
+         written.versions.seen(asked.question, attr.version);
          // In this order: what is sent is counted before the end goes.
-         let end = written.end();

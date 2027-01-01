@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -257,6 +257,9 @@
+             state.change(None);
+         }
+         let number = version.number;
++        if state.number() == Some(number) {
++            state.label = Some(number);
++        }
+         let keeps = state.label == Some(number) && state.number() == Some(number);
+         let drops = (!keeps).then_some((number, state.changes));
+         let Handle {

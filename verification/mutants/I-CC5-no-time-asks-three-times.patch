@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -582,7 +582,7 @@
+         ttl_ms: u64,
+     ) -> Result<Option<Version>, NoVersion> {
+         let began = Instant::now();
+-        let counts = || match file.versions.at(began, ttl_ms) {
++        let counts = || match file.versions.at(Instant::now(), ttl_ms) {
+             Now::Counts(version) => Some(version),
+             Now::WasLast(_) | Now::Unknown => None,
+         };

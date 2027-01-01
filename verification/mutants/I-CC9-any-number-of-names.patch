@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -206,9 +206,7 @@
+ fn names(dir: &OwnedFd, most: usize) -> std::io::Result<Vec<String>> {
+     let mut all = Vec::new();
+     for entry in Dir::read_from(dir)? {
+-        if all.len() >= most {
+-            break;
+-        }
++        let _ = most;
+         if let Ok(name) = entry?.file_name().to_str() {
+             if name != "." && name != ".." {
+                 all.push(name.to_owned());

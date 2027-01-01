@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -88,7 +88,7 @@
+             open_dir(at.as_fd(), name)
+         };
+         at = next.map_err(|e| Error::new(e.kind(), format!("{}: {e}", so_far.display())))?;
+-        if for_pool {
++        if for_pool && so_far == path {
+             is_safe(&at, &so_far)?;
+         }
+     }

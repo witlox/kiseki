@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -329,7 +329,7 @@
+         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+         let now = now.map_or(0, |now| now.as_secs());
+         let age = now.saturating_sub(u64::try_from(since).unwrap_or(0));
+-        if age < making.as_secs() {
++        if age < making.as_secs() / 1000 {
+             return Ok(false);
+         }
+     }

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-client/src/posix.rs
 +++ b/crates/kiseki-client/src/posix.rs
-@@ -278,7 +278,7 @@
+@@ -371,7 +371,7 @@
                  CallError::NoAnswer => how != Asks::Once,
                  CallError::NotSent
                  | CallError::Refused(PosixErrno::Again | PosixErrno::TooMany) => true,
 -                CallError::NotBelieved => how == Asks::ToStore,
 +                CallError::NotBelieved => false,
-                 CallError::Refused(_) => false,
+                 CallError::Refused(_) | CallError::UnknownVerb => false,
              };
              // The tenant asks for more than its quota allows (I-T2). The server is there, and

@@ -1,0 +1,16 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -590,7 +590,12 @@
+     /// nothing any more. [`Self::remove_files`] takes it away.
+     pub fn wipe(&self) {
+         *self.key.write() = None;
+-        *self.index.lock() = Index::default();
++        let mut index = self.index.lock();
++        let opened = std::mem::take(&mut index.opened);
++        *index = Index {
++            opened,
++            ..Index::default()
++        };
+     }
+ 
+     fn is_wiped(&self) -> bool {

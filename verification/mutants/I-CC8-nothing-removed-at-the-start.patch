@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -342,7 +342,7 @@
+     /// Asks for the policy, again and again. Ends if this mount keeps nothing whatever is said.
+     pub(crate) async fn tend(self) {
+         let dir = self.0.options.dir.clone();
+-        if let Some(Err(e)) = apart(move || remove_abandoned(&dir)).await {
++        if let Some(Err(e)) = apart(move || if dir.as_os_str().is_empty() { remove_abandoned(&dir) } else { Ok(0) }).await {
+             tracing::warn!(error = %e, "pools that nobody holds are not removed from the cache directory");
+         }
+         while self.ask_policy().await {

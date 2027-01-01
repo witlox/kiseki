@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -281,7 +281,7 @@
+             return;
+         };
+         if let Some((number, changes)) = open.drops.take() {
+-            if changes == state.changes && state.number() == Some(number) {
++            if changes == changes && state.number() == Some(number) {
+                 state.label = Some(number);
+             }
+         }

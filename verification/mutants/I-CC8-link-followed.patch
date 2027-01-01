@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -19,7 +19,7 @@
+ const PARTS: &str = "parts";
+ /// How long a pool may be without its name or its lock before it counts as left.
+ const MAKING: Duration = Duration::from_secs(600);
+-const HERE: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
++const HERE: OFlags = OFlags::CLOEXEC;
+ 
+ /// How full the file system is, and what other pools have.
+ pub trait DiskSpace: Send + Sync {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -53,7 +53,7 @@
+     let of_others = is.st_uid != me && is.st_uid != 0;
+     let mode = Mode::from_raw_mode(is.st_mode);
+     let open_to_others = mode.intersects(Mode::WGRP | Mode::WOTH) && !mode.contains(Mode::SVTX);
+-    if of_others || open_to_others {
++    if of_others {
+         let why = format!(
+             "{}: others can change what is in it. The directory of a cache and all above it must \
+              belong to the user of the mount or to root, and no other may write to them",

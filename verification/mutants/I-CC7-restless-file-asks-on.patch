@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -571,7 +571,6 @@
+                 }
+             }
+         }
+-        *file.asking.restless.lock() = Some(Instant::now() + RESTLESS_FOR);
+         Ok(None)
+     }
+ 

@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -168,8 +168,8 @@
+ 
+     /// What makes room next. Never a pinned part of the version that the file has.
+     fn next_to_go(&self) -> Option<Part> {
+-        let first = self.replaced.values().next();
+-        first.or_else(|| self.by_use.values().next()).copied()
++        let first = self.by_use.values().next();
++        first.or_else(|| self.replaced.values().next()).copied()
+     }
+ }
+ 

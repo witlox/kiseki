@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -152,7 +152,7 @@
+         if self.opened(&part).is_some() {
+             return;
+         }
+-        if self.opened.len() >= OPENED {
++        if self.opened.len() >= OPENED * 100 {
+             self.opened.pop_front();
+         }
+         self.opened.push_back((part, Arc::clone(content)));

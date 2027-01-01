@@ -3,20 +3,24 @@
 //! Kiseki client CLI -- staging, cache management, FUSE mount, diagnostics.
 //!
 //! Usage:
-//!   kiseki-client mount --endpoint kiseki://<host>:<port> --mountpoint /mnt/kiseki [--cache-mode organic] [--cache-dir /cache]
-//!   kiseki-client mount --in-memory --mountpoint /mnt/kiseki [--cache-mode organic]
+//!   kiseki-client mount --endpoint kiseki://<host>:<port> --mountpoint /mnt/kiseki [--cache-dir /cache] [--cache-mode organic]
+//!   kiseki-client mount --in-memory --mountpoint /mnt/kiseki
 //!   kiseki-client stage --dataset /training/imagenet [--timeout 300]
 //!   kiseki-client stage --status
 //!   kiseki-client stage --release /training/imagenet
 //!   kiseki-client stage --release-all
-//!   kiseki-client cache --stats
-//!   kiseki-client cache --wipe
+//!   kiseki-client cache --scrub /cache
 //!   kiseki-client version
 //!   kiseki-client help
 
 use std::path::PathBuf;
 
-use kiseki_client::cache::{CacheConfig, CacheManager, CacheMode};
+use kiseki_client::client_cache_kernel::{
+    CACHE_MODE_BYPASS, CACHE_MODE_ORGANIC, CACHE_MODE_PINNED,
+};
+
+#[cfg(all(feature = "fuse", feature = "native"))]
+use kiseki_client::disk_cache::CacheOptions;
 #[cfg(feature = "native")]
 use kiseki_client::native_remote::NativeRemoteGateway;
 use kiseki_client::staging::{StagingConfig, StagingManager};
@@ -149,7 +153,7 @@ COMMANDS:
     rights      Show or change who may do what with a file or a directory
     nfs-certificate  Make the certificate with which this machine says over NFS who it is
     stage       Dataset staging (pre-fetch, status, release)
-    cache       Cache management (stats, wipe)
+    cache       Remove what killed mounts left in a cache directory
     whoami      Show authenticated tenant identity (scrapes /cluster/info)
     namespaces  List namespaces this client is authorized for
     quota       Show this tenant's quota usage
@@ -176,12 +180,18 @@ MOUNT OPTIONS:
     --namespace <name>       Bucket to mount (default: default)
     --mountpoint <path>      Local mount path (required)
     --in-memory              Run against an in-process sandbox (dev only)
-    --cache-mode <mode>      Cache mode: pinned, organic, bypass (default: organic)
     --read-only              Mount RO (default: RW). Use for read-only datasets
                              where accidental writes should fail with EROFS.
     --read-write             Compatibility alias for the default (RW) — kept so
                              existing scripts that opt in explicitly still work.
-    --cache-dir <path>       Cache directory (default: /tmp/kiseki-cache)
+    --cache-dir <path>       Keep what is read in this directory, sealed, as far as the
+                             admins allow it. Without it nothing is kept on a disk.
+                             It and all above it must be yours or root's, and
+                             nobody else may write there
+    --cache-mode <mode>      organic (what is read is kept until there is no room),
+                             pinned (only what was staged) or bypass (nothing).
+                             Default: organic, if the admins allow it
+    --cache-max <bytes>      At most so much, such as 200GiB. The admins may allow less
 
 RIGHTS (without a mount; --endpoint, --ca, --cert, --key, --token-file and
 --namespace as for a mount, and PATH as it is in the bucket):
@@ -210,17 +220,14 @@ STAGE OPTIONS:
     --release-all        Release all staged datasets
 
 CACHE OPTIONS:
-    --stats              Print cache statistics
-    --wipe               Wipe all cached data (L1 + L2)
+    --scrub <directory>  Remove the pools in it that no mount holds any more. A
+                         mount does so for its own user when it starts
 
 ENVIRONMENT:
     KISEKI_CA_PATH, KISEKI_CERT_PATH, KISEKI_KEY_PATH
                          Defaults of --ca, --cert and --key
     KISEKI_TOKEN_FILE    Default of --token-file
-    KISEKI_CACHE_DIR     Cache directory (default: /tmp/kiseki-cache)
-    KISEKI_CACHE_MODE    Cache mode: pinned, organic, bypass (default: organic)
-    KISEKI_CACHE_L1_MAX  L1 max bytes (default: 268435456 = 256 MB)
-    KISEKI_CACHE_L2_MAX  L2 max bytes (default: 53687091200 = 50 GB)"
+    KISEKI_CACHE_DIR     Directory of `stage` (default: /tmp/kiseki-cache)"
     );
 }
 
@@ -459,8 +466,9 @@ fn handle_mount(args: &[String]) {
     let mut endpoint: Option<String> = None;
     let mut seeds: Vec<String> = Vec::new();
     let mut mountpoint: Option<String> = None;
-    let mut cache_mode = String::from("organic");
-    let mut _cache_dir: Option<String> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut cache_mode: Option<u8> = None;
+    let mut cache_max: Option<u64> = None;
     // F-2 (2026-05-15): default is RW. A filesystem mount that defaults
     // RO surprises every operator + script that interacts with it (write
     // returns EROFS with no log); the "HPC compute-node convention"
@@ -521,20 +529,29 @@ fn handle_mount(args: &[String]) {
                 mountpoint = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--cache-mode" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --cache-mode requires a value");
+            option @ ("--cache-dir" | "--cache-mode" | "--cache-max") => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("Error: {option} requires a value");
+                    std::process::exit(2);
+                };
+                let is_known = match option {
+                    "--cache-dir" => {
+                        cache_dir = Some(value.into());
+                        true
+                    }
+                    "--cache-mode" => {
+                        cache_mode = mode_of(value);
+                        cache_mode.is_some()
+                    }
+                    _ => {
+                        cache_max = bytes_of(value);
+                        cache_max.is_some()
+                    }
+                };
+                if !is_known {
+                    eprintln!("Error: {option} does not take {value}");
                     std::process::exit(2);
                 }
-                cache_mode.clone_from(&args[i + 1]);
-                i += 2;
-            }
-            "--cache-dir" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --cache-dir requires a value");
-                    std::process::exit(2);
-                }
-                _cache_dir = Some(args[i + 1].clone());
                 i += 2;
             }
             "--read-write" => {
@@ -562,6 +579,15 @@ fn handle_mount(args: &[String]) {
         eprintln!("Error: --mountpoint is required");
         std::process::exit(2);
     });
+
+    if cache_dir.is_none() && (cache_mode.is_some() || cache_max.is_some()) {
+        eprintln!("Error: --cache-mode and --cache-max need --cache-dir");
+        std::process::exit(2);
+    }
+    if cache_dir.is_some() && in_memory {
+        eprintln!("Error: --cache-dir is for a cluster, not for --in-memory");
+        std::process::exit(2);
+    }
 
     // Validate endpoint vs sandbox mode. The previous behavior silently
     // fell through to an in-process sandbox whenever `--endpoint` was
@@ -665,9 +691,7 @@ fn handle_mount(args: &[String]) {
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(kiseki_client::native_remote::DEFAULT_POOL_SIZE);
-                println!(
-                    "Mounting at {mountpoint} via native kiseki://{addr} (pool={pool}, cache_mode: {cache_mode})",
-                );
+                println!("Mounting at {mountpoint} via native kiseki://{addr} (pool={pool})");
                 // Build the connection pool on a dedicated long-lived
                 // runtime — `TcpFramedClient::connect_plaintext` spawns
                 // a per-connection reader task that demuxes RPC
@@ -742,9 +766,20 @@ fn handle_mount(args: &[String]) {
                     eprintln!("Error: native connect failed (all seeds): {msg}");
                     std::process::exit(1);
                 });
+                let mut fuse = kiseki_client::fuse_fs::KisekiFuse::connected(gw, tenant, namespace);
+                if let Some(dir) = cache_dir {
+                    let options = CacheOptions {
+                        dir,
+                        mode: cache_mode,
+                        max_bytes: cache_max,
+                    };
+                    fuse = fuse.with_cache(options).unwrap_or_else(|e| {
+                        eprintln!("Error: --cache-dir: {e}");
+                        std::process::exit(2);
+                    });
+                }
                 evict_stale_fuse_mount(&mountpoint);
                 println!("Connected; attaching FUSE session at {mountpoint}…");
-                let fuse = kiseki_client::fuse_fs::KisekiFuse::connected(gw, tenant, namespace);
                 kiseki_client::fuse_daemon::mount(fuse, Path::new(&mountpoint), read_write)
                     .expect("FUSE mount failed");
                 return;
@@ -761,7 +796,7 @@ fn handle_mount(args: &[String]) {
         // operator didn't ask for sandbox).
         assert!(in_memory, "unmountable() let {endpoint:?} through");
         evict_stale_fuse_mount(&mountpoint);
-        println!("Mounting at {mountpoint} via in-memory sandbox (cache_mode: {cache_mode})");
+        println!("Mounting at {mountpoint} via in-memory sandbox");
         let shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
         let compositions = kiseki_composition::composition::CompositionStore::new();
         compositions.add_namespace(kiseki_composition::namespace::Namespace {
@@ -792,7 +827,7 @@ fn handle_mount(args: &[String]) {
     #[cfg(not(feature = "fuse"))]
     {
         let _ = (
-            read_write, endpoint, in_memory, bootstrap, namespace, mountpoint, cache_mode,
+            read_write, endpoint, in_memory, bootstrap, namespace, mountpoint, cache_dir,
         );
         eprintln!("FUSE support not compiled — rebuild with --features fuse");
         std::process::exit(1);
@@ -917,78 +952,48 @@ fn stage_release_all() {
     );
 }
 
+/// `cache --scrub DIR`
 fn handle_cache(args: &[String]) {
-    if args.is_empty() {
-        eprintln!("Error: cache requires an option (--stats, --wipe)");
+    let [option, dir] = args else {
+        eprintln!("Error: cache takes --scrub <directory>");
+        std::process::exit(2);
+    };
+    if option != "--scrub" {
+        eprintln!("Unknown cache option: {option}");
         std::process::exit(2);
     }
-
-    match args[0].as_str() {
-        "--stats" => {
-            let config = cache_config_from_env();
-            match CacheManager::new(&config) {
-                Ok(mgr) => {
-                    let stats = mgr.stats();
-                    println!("Cache mode:       {:?}", config.mode);
-                    println!("L1 bytes used:    {}", format_bytes(stats.l1_bytes));
-                    println!("L2 bytes used:    {}", format_bytes(stats.l2_bytes));
-                    println!("L1 hits:          {}", stats.l1_hits);
-                    println!("L2 hits:          {}", stats.l2_hits);
-                    println!("Misses:           {}", stats.misses);
-                    println!("Bypasses:         {}", stats.bypasses);
-                    println!("Errors:           {}", stats.errors);
-                    println!("Metadata hits:    {}", stats.meta_hits);
-                    println!("Metadata misses:  {}", stats.meta_misses);
-                    println!("Wipes:            {}", stats.wipes);
-                }
-                Err(e) => {
-                    eprintln!("Error initializing cache: {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        "--wipe" => {
-            let config = cache_config_from_env();
-            match CacheManager::new(&config) {
-                Ok(mut mgr) => {
-                    mgr.wipe();
-                    println!("Cache wiped (L1 + L2 + metadata).");
-                }
-                Err(e) => {
-                    eprintln!("Error initializing cache: {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        other => {
-            eprintln!("Unknown cache option: {other}");
-            std::process::exit(2);
+    match kiseki_client::pool::remove_abandoned(dir.as_ref()) {
+        Ok(removed) => println!("Pools removed: {removed}"),
+        Err(e) => {
+            eprintln!("Error: {dir}: {e}");
+            std::process::exit(1);
         }
     }
 }
 
-fn cache_config_from_env() -> CacheConfig {
-    let mode = match std::env::var("KISEKI_CACHE_MODE").as_deref() {
-        Ok("pinned") => CacheMode::Pinned,
-        Ok("bypass") => CacheMode::Bypass,
-        _ => CacheMode::Organic,
-    };
-    let max_memory_bytes = std::env::var("KISEKI_CACHE_L1_MAX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(256 * 1024 * 1024);
-    let max_cache_bytes = std::env::var("KISEKI_CACHE_L2_MAX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(50 * 1024 * 1024 * 1024);
-
-    CacheConfig {
-        mode,
-        max_memory_bytes,
-        max_cache_bytes,
-        cache_dir: cache_dir(),
-        ..CacheConfig::default()
+fn mode_of(name: &str) -> Option<u8> {
+    match name {
+        "pinned" => Some(CACHE_MODE_PINNED),
+        "organic" => Some(CACHE_MODE_ORGANIC),
+        "bypass" => Some(CACHE_MODE_BYPASS),
+        _ => None,
     }
+}
+
+/// `10`, `5GiB`, `2T`: as `kiseki-admin cache set` takes it, a unit is 1024 of the one before.
+fn bytes_of(text: &str) -> Option<u64> {
+    let digits = text.trim_end_matches(|c: char| !c.is_ascii_digit());
+    let unit = &text[digits.len()..];
+    let shift = match unit.strip_suffix("iB").unwrap_or(unit) {
+        "" if unit.is_empty() => 0,
+        "K" => 10,
+        "M" => 20,
+        "G" => 30,
+        "T" => 40,
+        "P" => 50,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1579,6 +1584,16 @@ fn json_u64(json: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_of_bytes_has_a_unit_or_none() {
+        for (text, bytes) in [("10", 10), ("5GiB", 5 << 30), ("2T", 2 << 40), ("0", 0)] {
+            assert_eq!(bytes_of(text), Some(bytes), "{text}");
+        }
+        for text in ["", "G", "5GB", "5 GiB", "-1", "10iB", "99999999999P"] {
+            assert_eq!(bytes_of(text), None, "{text}");
+        }
+    }
 
     #[cfg(all(feature = "fuse", feature = "native"))]
     #[test]

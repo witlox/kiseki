@@ -1,0 +1,22 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -689,9 +689,6 @@
+             let sizes = (piece.to - piece.from, piece.len);
+             let habits = &mut state.habits;
+             let is_worth_it = habits.read(&piece.part, sizes, at == 0, Instant::now());
+-            if let Some(fetch) = state.fetches.get(&piece.part) {
+-                return Way::Fetched(fetch.answer.clone());
+-            }
+             is_worth_it
+         };
+         if using.pool.has(&piece.part) {
+@@ -773,9 +770,6 @@
+     fn fetch(&self, file: &OfFile<'_>, using: &Using, piece: &Piece) -> Option<Answer> {
+         let part = piece.part;
+         let mut state = self.0.state.lock();
+-        if let Some(fetch) = state.fetches.get(&part) {
+-            return Some(fetch.answer.clone());
+-        }
+         let is_that = |pool: &Arc<Pool>| Arc::ptr_eq(pool, &using.pool);
+         let is_in_vain = is_before(state.in_vain) || is_before(*file.asking.in_vain.lock());
+         // What is pinned is what was staged, and nothing else (K10).

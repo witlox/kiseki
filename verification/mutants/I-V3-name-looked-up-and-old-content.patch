@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -750,7 +750,7 @@
+             nodes.named(ino, &asked.at);
+         }
+         drop(nodes);
+-        written.versions.seen(asked.question, attr.version);
++        let _ = asked.question;
+         // In this order: what is sent is counted before the end goes.
+         let end = written.end();
+         if written.sent.load(Ordering::SeqCst) > stored {

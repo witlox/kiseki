@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/workers.rs
++++ b/crates/kiseki-client/src/pool/workers.rs
+@@ -25,7 +25,7 @@
+     }
+ 
+     fn with(threads: usize, waiting: usize) -> std::io::Result<Self> {
+-        let (tell, jobs) = sync_channel(waiting);
++        let (tell, jobs) = sync_channel(waiting + 1000);
+         let jobs = Arc::new(Mutex::new(jobs));
+         for _ in 0..threads {
+             let jobs = Arc::clone(&jobs);

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -581,9 +581,6 @@
+     pub(crate) fn wipe(&self) -> Wiped {
+         // First: what follows waits for others.
+         #[cfg(target_os = "linux")]
+-        if let Some(cache) = &self.cache {
+-            cache.wipe();
+-        }
+         let (files, names): (Vec<_>, _) = {
+             let mut nodes = self.nodes();
+             nodes.listings.clear();

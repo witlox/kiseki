@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -834,9 +834,7 @@
+         };
+         let answer: np::GetattrResponse = self.ask("getattr", &request)?;
+         let attr = answer.attr.ok_or(libc::EIO)?;
+-        if let Some(written) = &written {
+-            written.versions.seen(question, attr.version);
+-        }
++        let _ = question;
+         let end = written.map_or(end, |w| w.end().max(end));
+         Ok(attr_of(ino, node, &attr, end))
+     }

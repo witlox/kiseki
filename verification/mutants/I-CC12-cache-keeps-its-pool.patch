@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -506,10 +506,7 @@
+     /// Nothing is kept until [`Self::resume`].
+     pub(crate) fn wipe(&self) {
+         let mut state = self.0.state.lock();
+-        state.is_closed = true;
+-        state.last_yes = None;
+         state.adds = false;
+-        self.give_up(&mut state);
+     }
+ 
+     pub(crate) fn resume(&self) {

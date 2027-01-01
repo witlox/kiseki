@@ -1,9 +1,11 @@
 # Client-Side Cache (ADR-031)
 
-The native client includes a two-tier, read-only cache of **decrypted
-plaintext chunks**, keyed by `ChunkId`. Every linkage mode shares it:
-FUSE, C FFI, Python and native Rust (ADR-031 §1; glossary: *Client
-cache*).
+A FUSE mount can keep what it reads on a disk of the compute node. The
+kernel's page cache is its first tier, and a *pool* of sealed files the
+second. ADR-031 §12 is what is built; §1 to §11 are the design from
+which it came, and hold where §12 says nothing else. How to use it is in
+[Client Cache & Staging](../guide/client-cache.md). The C and Python
+libraries have no cache of this kind.
 
 The cache is a performance feature, not a correctness mechanism. By
 corollary C1 of [The Correctness Theorem](theorem.md), it is disposable
@@ -23,34 +25,34 @@ housekeeping.
 
 ```mermaid
 flowchart TB
-    R["Read from caller"] --> L1{"L1: in-memory<br/>zeroizing entries"}
-    L1 -->|hit| OUT["Serve plaintext"]
-    L1 -->|miss| L2{"L2: local NVMe pool<br/>per process, per tenant<br/>CRC32 trailer per entry"}
-    L2 -->|"hit, CRC32 ok"| OUT
-    L2 -->|"miss or any cache error"| CAN["Fetch from canonical<br/>verify content address<br/>decrypt"]
-    CAN --> INS["Insert into L1 / L2"]
-    INS --> OUT
+    R["Read of a program"] --> K{"The kernel's pages"}
+    K -->|hit| OUT["Content"]
+    K -->|miss| V["Which version of the file?<br/>known for 5 s at most"]
+    V --> P{"Pool on the disk<br/>opens and checksum is right"}
+    P -->|yes| OUT
+    P -->|"no, or any error"| S["ReadVersion at a storage node<br/>this version, with its SHA-256"]
+    S --> OUT
+    S -.->|"hash is right, and it may be kept"| P
 ```
 
-- **L1 (in-memory).** Holds the active working set, evicted LRU at
-  `max_memory_bytes`. Entries are zeroized on eviction or deallocation
-  (I-CC2).
-- **L2 (local NVMe).** The large tier for datasets and weights. Each
-  entry stores the plaintext plus a 4-byte CRC32 trailer computed at
-  insert time. The CRC32 is verified on every L2 read. A mismatch
-  bypasses to canonical and deletes the entry (I-CC13, I-CC7). Full
-  content-address verification happens once, at fetch from canonical
-  (I-CC1).
+- **What is kept** is a part of 1 MiB of one version of a file. A version
+  never changes, so a part does not either. Another version is another
+  part.
+- **Which version** a read gets is decided for each file and not for each
+  program, since the kernel's pages belong to the file. An `open` always
+  asks the server (I-V3).
+- **Sealed.** Each file has AES-256-GCM under a key that only the memory
+  of the mount has, with the tenant, the identity, the part and the length
+  authenticated. The CRC32 of I-CC13 is inside the seal.
+- **Whether it may be kept** a storage node says with each answer: what
+  both admins set, no HIPAA, and no recorded reads (I-CC9, I-NG7).
 
-**Pool isolation.** Each client process creates its own L2 pool,
-identified by a 128-bit CSPRNG `pool_id`, under a per-tenant directory.
-A `flock` on the pool's lock file proves the owning process is alive.
-Concurrent processes of the same tenant on one node do not share pools
-(ADR-031 §1). Files are readable only by the owning UID.
+**Pool isolation.** A pool is of one mount and one identity (I-Acc6). A
+`flock` on its lock file proves that its process is alive. Two mounts on
+one node share nothing.
 
-**Residual risk.** Software zeroize on flash gives logical erasure only.
-Physical erasure needs self-encrypting drives (OPAL/SED) (I-CC2,
-ADR-031 §1).
+**What stays on a flash disk** after the files are removed cannot be read
+without the key, which is gone.
 
 ---
 
@@ -61,8 +63,8 @@ modes the admin allows (ADR-031 §2, §5):
 
 | Mode | Behaviour | Use case |
 |---|---|---|
-| **Pinned** | Retained against eviction until explicit release; populated by staging or first access | Declared datasets: training epochs, model weights |
-| **Organic** | LRU with usage-weighted retention (default) | Mixed workloads |
+| **Pinned** | Retained against eviction until explicit release; populated by staging (not built yet) | Declared datasets: training epochs, model weights |
+| **Organic** | What was not used for longest goes first (default) | Mixed workloads |
 | **Bypass** | No caching; every read goes to canonical | Streaming ingest, one-shot scans, checkpoint writes |
 
 Organic eviction never touches pinned chunks. Staging beyond capacity
@@ -72,26 +74,16 @@ fails with an error rather than evicting pinned data (ADR-031 §8).
 
 ## Policy
 
-Cache policy narrows down the hierarchy: cluster → org → project →
-workload → session. A child never broadens its parent (ADR-031 §5).
-The attributes include:
+A cluster admin sets one policy for the cluster, a tenant's admin one for
+the tenant, and a mount has options. Each can only narrow the one before
+(ADR-031 §12 K5): on or off, the modes, the most bytes for a mount, the
+time for which a version counts, and whether staging is allowed.
 
-- `cache_enabled`;
-- `allowed_modes`;
-- `max_cache_bytes`;
-- `metadata_ttl_ms`;
-- `max_disconnect_seconds`;
-- `key_health_interval_ms`;
-- `staging_enabled`.
-
-- **Resolution at session start (I-CC9).** The client tries, in order:
-  1. the data-path RPC to a storage node;
-  2. the gateway;
-  3. the last-known policy persisted in the pool.
-
-  If none is reachable, it uses conservative defaults: cache enabled,
-  organic mode, 10 GB ceiling, 5 s metadata TTL.
-- **Changes (I-CC10).** A policy change applies to new sessions only.
+- **At the start (I-CC9).** The mount asks a storage node, and keeps
+  nothing until it has an answer. The defaults, where the cluster's admin
+  has set nothing: on, organic, 10 GiB, 5 s, no staging.
+- **Changes (I-CC10).** A change applies to new mounts only, except for whether
+  anything may be kept at all: a mount hears of that within about 90 s.
 
 ---
 
@@ -130,13 +122,9 @@ Slurm prolog stages, then the job runs (ADR-031 §6, I-CC8):
 
 ## Freshness
 
-- **Metadata.** File-to-chunk-list mappings are cached for at most the
-  metadata TTL (default 5 s). Within the TTL the cached mapping is
-  authoritative. It may serve a file that has since been modified or
-  deleted in canonical (I-CC3). The TTL is the upper bound on read
-  staleness (I-CC5). There is no push invalidation (ADR-031 §7).
-- **Chunk data.** No TTL. Chunks are immutable (I-C1), so a verified
-  chunk stays correct until a crypto-shred.
+- **Which version.** What a mount knows of it counts for 5 s at most, and
+  only for files that stay open (I-CC3, I-CC5). There is no push.
+- **Content.** Counts for as long as its version does, until the key goes.
 - **Key rotation.** Needs no cache action: the cache holds plaintext,
   and rotation changes only the encryption at rest (ADR-031 §7).
 
@@ -149,9 +137,9 @@ zeroizes it:
 
 | Trigger | Required response | Source |
 |---|---|---|
-| Process start | Adopt a pool via `KISEKI_CACHE_POOL_ID`, or create a fresh pool. In both cases, wipe orphaned pools: those whose lock has no live holder | I-CC8, ADR-031 §9 |
-| Node boot, and periodically | The `kiseki-cache-scrub` service wipes orphaned pools left by crashed processes | I-CC8 |
-| Clean process exit | Zeroize and delete the L2 pool, free L1, release the lock | ADR-031 §9 |
+| A mount starts | Remove the pools of its user that nobody holds | I-CC8, ADR-031 §12 K8 |
+| `kiseki-client cache --scrub`, from a timer | The same for every user, if it runs as root | I-CC8 |
+| The mount ends | Remove the pool | ADR-031 §9 |
 | Crypto-shred detected | Wipe **all** of the tenant's cached plaintext, L1 and L2, with zeroize | I-CC12 |
 | Disconnect beyond `max_disconnect_seconds` | Wipe the entire cache, L1 and L2 | I-CC6 |
 
@@ -168,12 +156,13 @@ off cannot, and drops its cache after `max_disconnect_seconds` without an
 answer (I-CC6, 300 s). So detection takes at most the larger of the two.
 
 **What ships (2026-12-26):** `kiseki-client mount` does this. Its cache is
-the kernel's pages and file names, plus the mount's unsent writes. When the
+the kernel's pages and file names, the pool on the disk, plus the mount's unsent writes. When the
 key is destroyed, all of it goes, and the mount answers `EIO` from then on.
 Without an answer for too long, all of it goes too, and the mount answers
 `EIO` until the key is confirmed; the names come back from the server. The
 client overwrites the memory that it frees. A file whose write was dropped
-answers `EIO` to every handle that was open. The L1/L2 cache library has no shipped caller.
+answers `EIO` to every handle that was open. Of the pool the key goes first, so that
+its files are worth nothing from that moment on, and then the files.
 
 ### Disconnect (I-CC6)
 
@@ -193,29 +182,17 @@ destroyed (ADR-031 §7).
 The cache never serves data it cannot verify. Any local cache error
 bypasses to canonical unconditionally (I-CC7):
 
-- an L2 I/O failure bypasses and flags the pool for scrub;
-- a CRC32 mismatch bypasses and deletes the entry;
-- a metadata lookup failure bypasses to canonical.
+- a part that cannot be read, does not open or has another checksum is
+  removed, and read from the server;
+- what cannot be written to the disk is not kept.
 
 ---
 
 ## Configuration
 
-Values are taken in this order: API or mount options, then environment,
-then policy defaults. Every client-set value is clamped to the policy
-ceilings (ADR-031 §10). The environment variables named by ADR-031 are:
-
-| Variable | Meaning |
-|---|---|
-| `KISEKI_CACHE_MODE` | `organic`, `pinned` or `bypass` |
-| `KISEKI_CACHE_DIR` | Root directory for L2 pools, on local NVMe |
-| `KISEKI_CACHE_L1_MAX` | L1 ceiling (default 256 MB) |
-| `KISEKI_CACHE_L2_MAX` | L2 ceiling (default 50 GB, clamped to policy) |
-| `KISEKI_CACHE_META_TTL_MS` | Metadata TTL, clamped to policy |
-| `KISEKI_CACHE_POOL_ID` | Adopt an existing pool (staging handoff) |
-
-A per-node ceiling, `max_node_cache_bytes`, is enforced cooperatively
-across all pools on the node (ADR-031 §8).
+The options of a mount are in [Client Cache & Staging](../guide/client-cache.md),
+and the admins' settings in [`kiseki-admin cache`](../api/cli.md#cache). All
+pools below one directory take at most 80 % of its file system.
 
 ---
 

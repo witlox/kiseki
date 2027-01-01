@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -482,7 +482,6 @@
+             np::MayKeep::No => {
+                 // A mount has one bucket, so all of it goes. The next yes makes a new pool.
+                 state.last_yes = None;
+-                self.give_up(&mut state);
+             }
+         }
+     }

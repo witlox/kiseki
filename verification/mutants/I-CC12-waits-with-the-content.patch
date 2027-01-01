@@ -1,0 +1,14 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -824,9 +824,9 @@
+             tell.send_replace(Some(Arc::clone(&fetched)));
+             let this_too = this.clone();
+             // The content goes when `state.fetches` forgets it, and not when a thread is free.
+-            let fetched = Arc::downgrade(&fetched);
++            let fetched = Some(fetched);
+             let keep = move || {
+-                if let Some(fetched) = fetched.upgrade() {
++                if let Some(fetched) = fetched {
+                     this.keep(&using, part, fetched, &hash);
+                 }
+                 this.done(&part, number);

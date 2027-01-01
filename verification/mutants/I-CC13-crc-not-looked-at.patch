@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -511,7 +511,7 @@
+         let mut text = Zeroizing::new(text.ok()?);
+         let len = len.min(text.len());
+         let crc = text.split_off(len);
+-        (crc == crc32fast::hash(&text).to_le_bytes()).then_some(text)
++        (crc.len() == TRAILER).then_some(text)
+     }
+ 
+     /// The file has this version now: its other parts go first, pinned or not.

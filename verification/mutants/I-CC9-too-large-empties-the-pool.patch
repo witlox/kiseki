@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -400,7 +400,7 @@
+         let mut index = self.index.lock();
+         let is_here = index.get_mut(part).is_some();
+         // Nothing goes for a part that would not fit into the empty pool.
+-        let can_fit = !is_here && l2_entry_fits_capacity(0, takes(len), most);
++        let can_fit = !is_here;
+         let fits = can_fit
+             && loop {
+                 if l2_entry_fits_capacity(index.bytes, takes(len), most) {

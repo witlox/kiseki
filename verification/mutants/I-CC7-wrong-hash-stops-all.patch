@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -853,7 +853,7 @@
+         };
+         let sealed = using.pool.seal(part, plain, hash, false);
+         drop(fetched);
+-        if sealed.and_then(|sealed| using.pool.put(&sealed)) == Err(NotKept::NoRoom) {
++        if sealed.and_then(|sealed| using.pool.put(&sealed)).is_err() {
+             self.0.state.lock().in_vain = Some(Instant::now() + IN_VAIN_FOR);
+         }
+     }

@@ -1,0 +1,20 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -475,7 +475,7 @@
+             return;
+         }
+         state.heard = Some(asked);
+-        state.adds = says == np::MayKeep::Yes;
++        state.adds = says != np::MayKeep::No;
+         match says {
+             np::MayKeep::Yes => state.last_yes = Some(asked),
+             np::MayKeep::Unspecified => {}
+@@ -807,7 +807,7 @@
+                     if got.version.map(|version| version.number) == Some(part.version)
+                         && got.data.len() as u64 == len =>
+                 {
+-                    may_keep = got.may_keep == np::MayKeep::Yes;
++                    may_keep = got.may_keep != np::MayKeep::No;
+                     hash = got.sha256;
+                     Fetched::Is(got.data)
+                 }

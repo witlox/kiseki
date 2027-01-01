@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -407,7 +407,7 @@
+             let pool = state.pool.as_ref();
+             if state.is_closed
+                 || state.wipes != wipes
+-                || pool.is_some_and(|pool| *pool.owner() == owner)
++                || pool.is_some_and(|pool| pool.owner().tenant == owner.tenant)
+             {
+                 return;
+             }

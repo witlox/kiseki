@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/versions.rs
++++ b/crates/kiseki-client/src/versions.rs
+@@ -144,7 +144,7 @@
+         let is_other = |(later, seen)| {
+             asked.number < later && version.map(|version| version.number) != Some(seen)
+         };
+-        if state.seen.is_some_and(is_other) {
++        if state.seen.is_some_and(is_other) && asked.number == u64::MAX {
+             return;
+         }
+         state.strict = asked.number;

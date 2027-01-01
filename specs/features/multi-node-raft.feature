@@ -567,6 +567,24 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And once a cluster admin turns caches off, every node tells it to keep nothing, until that is taken back
     And the tenant's audit trail says what its admin set
 
+  # ADR-031 §12: a mount with a directory for it keeps what it reads on this machine's disk, where
+  # nobody can read it, for as long as the server says that it may, and shows no old version of it.
+  # Mutants: verification/mutants/I-CC1-plain-on-the-disk.patch (a part is not sealed),
+  # I-CC9-kept-against-a-no.patch (what the server says does not count) and
+  # I-V3-the-version-stays.patch (an open does not say which version is read from now on).
+  @integration @multi-node @cross-node @lemma:I-CC12
+  Scenario: What a mount reads is kept on its machine's disk, sealed, until it changes or the key goes (I-CC1, I-CC9, I-CC12)
+    Given a 3-node mTLS kiseki cluster that holds tenant keys for 5 seconds
+    And a tenant with two buckets, one of them tagged HIPAA
+    And a mount of each with a cache directory, and another one of the bucket without the tag
+    When a program stores a file of 3 MiB in each bucket and reads it
+    Then the one without the tag is on the disk of its mount, where nobody can read it, and nothing of the other
+    And its mount shows it once more while no node answers
+    When the file is written anew on the other mount
+    Then its mount shows the new content at the next open
+    When the tenant's keys are destroyed
+    Then its mount refuses the file, and nothing is left on the disk
+
   # I-L10, ADR-033 §1a: a tenant's admin makes a bucket that begins with several shards, within the
   # bounds that a cluster admin sets, and gets no right to its data by that.
   # Mutants: verification/mutants/I-L10.patch (resolve_tenant_requested_shards is turned around)

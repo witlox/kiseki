@@ -69,7 +69,7 @@ COMMIT reaches `gateway.fsync_pending()`; its only call site is
 | NFS can silently drop TLS: the TLS config is built with `.ok()?` after the posture gate has passed on `cfg.tls.is_some()`, so an unreadable bundle yields `nfs_tls = None`. What `nfs_server` then does was **not traced** | (N) | `runtime.rs:2823`, `:2872-2881` |
 | No RPCSEC_GSS (Kerberos) | — | `kiseki-gateway/tests/rpcsec_gss.rs:6-11` |
 | Capacity and Raft metrics registered but never updated, so the documented alerts cannot fire | Π | per-field grep of `ServerMetrics` |
-| `kiseki-client cache --wipe` wipes a fresh empty pool, never existing ones | (N) via `I-CC12` if relied on | `kiseki_client.rs:646-675` |
+| `kiseki-client cache --wipe` wipes a fresh empty pool, never existing ones. *Fixed 2026-12-31:* the option is gone; a mount wipes its own pool, and `cache --scrub` removes what killed mounts left (ADR-031 §12) | (N) via `I-CC12` if relied on | `kiseki_client.rs:646-675` |
 | `cluster_max_files` estimator sums across nodes with no replication divisor: overstates N× under RF=N | Π | `web/admin_extra.rs:1731` |
 | `KISEKI_CHUNK_FLUSH_INTERVAL_MS=0` reaches `tokio::time::interval(0)`, which panics | (P) | `runtime.rs:1332-1338` (not run) |
 

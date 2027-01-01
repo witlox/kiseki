@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -521,7 +521,7 @@
+         }
+         // It may have made room for another meanwhile, and then nothing is wrong.
+         let is_that = index.get_mut(part).is_some_and(|now| now.number == number);
+-        let bad = if is_that { index.take(part) } else { None };
++        let bad: Option<Kept> = if is_that && index.bytes == u64::MAX { index.take(part) } else { None };
+         drop(index);
+         if let Some(bad) = bad {
+             tracing::warn!("a part on the disk cannot be read, and is fetched again (I-CC7)");
