@@ -91,6 +91,22 @@ pub trait KeyManagerOps: Send + Sync {
         Err(KeyManagerError::Unavailable)
     }
 
+    /// Destroy the keys of the retirement `id`, for good, and say up to which
+    /// epoch. That nobody needs them is for the caller to know, who judged it by the
+    /// quiet time that began at `since_ms`. Refused if another one has begun.
+    async fn destroy_epochs(
+        &self,
+        _id: uuid::Uuid,
+        _since_ms: u64,
+    ) -> Result<u64, KeyManagerError> {
+        Err(KeyManagerError::Unavailable)
+    }
+
+    /// The last retirement whose keys are destroyed.
+    async fn destroyed(&self) -> Option<uuid::Uuid> {
+        None
+    }
+
     /// Since when they say so without a break.
     async fn quiet(&self) -> Option<Quiet> {
         None

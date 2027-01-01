@@ -10,11 +10,12 @@ use kiseki_chunk::{AsyncChunkOps, SealedUnder};
 use kiseki_chunk_cluster::reseal::Sealing;
 use kiseki_chunk_cluster::ShardSource;
 use kiseki_common::ids::{ChunkId, OrgId, ShardId};
+use kiseki_common::locks::LockOrDie as _;
 use kiseki_control::iam::wall_clock_ms;
 use kiseki_keymanager::keyserver_client::{report_retirement, KeyserverClientConfig, Retiring};
 use kiseki_log::old_keys::StillOld;
 use kiseki_log::traits::LogOps;
-use kiseki_proto::v1::SystemKeyRetirement;
+use kiseki_proto::v1::{KnownNode, LastKeyCount, SystemKeyRetirement, SystemKeysLeftResponse};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -22,7 +23,7 @@ use super::own_copy::Left;
 use super::IDLE;
 use crate::cluster_control::current::CATCH_UP_WAIT;
 use crate::cluster_control::hold_registry::ControlRaftRegistry;
-use crate::cluster_control::key_counts::{Counted, KeyCount, Verdict};
+use crate::cluster_control::key_counts::{Counted, KeyCount, KeyCounts, Verdict};
 use crate::cluster_control::{OpenRaftControlStore, ShardStoreApplyHook};
 
 /// A node says the same again if its look is so much later than that of its last word, which gets
@@ -116,6 +117,7 @@ pub(crate) struct Counting {
     pub(crate) leftovers: Arc<dyn Leftovers>,
     pub(crate) seen: watch::Receiver<Option<Seen>>,
     pub(crate) counts: Arc<dyn Counts>,
+    pub(crate) status: Arc<KeyStatus>,
     /// Between two counts while something is left.
     pub(crate) between: Duration,
 }
@@ -141,6 +143,7 @@ impl Counting {
                     began_ms: seen.began_ms,
                     found: self.count(&seen, &mut last).await,
                 };
+                self.status.counts(counted);
                 let is_said = said.is_some_and(|before| {
                     (before.retirement, before.found) == (counted.retirement, counted.found)
                         && counted.began_ms < before.began_ms.saturating_add(SAYS_AGAIN_MS)
@@ -278,6 +281,9 @@ impl KeyGroup for KeyserverClientConfig {
     }
 }
 
+/// The only one in the counts of [`KeyStatus`].
+const THIS: kiseki_common::ids::NodeId = kiseki_common::ids::NodeId(0);
+
 /// What the cluster has under the retired keys, by the counts of its nodes.
 ///
 /// # Errors
@@ -294,9 +300,14 @@ pub(crate) async fn verdict(
     Ok(counts.verdict(retirement, nodes, wall_clock_ms()))
 }
 
-/// For `kiseki-admin keys status`.
+/// What this node found itself, and when it said so.
+type Own = (KeyCounts, Option<std::time::Instant>);
+
+/// For `kiseki-admin keys status`, and for a keyserver that is to destroy the keys.
 #[derive(Default)]
 pub(crate) struct KeyStatus {
+    /// Since it was started.
+    own: std::sync::Mutex<Own>,
     /// What the key group said last of the retirement that goes on.
     pub(crate) said: arc_swap::ArcSwapOption<SystemKeyRetirement>,
     /// When, by this node's clock.
@@ -306,6 +317,61 @@ pub(crate) struct KeyStatus {
 }
 
 impl KeyStatus {
+    fn counts(&self, counted: Counted) {
+        let (own, at) = &mut *self.own.lock().lock_or_die("reseal.own_count");
+        let is_taken = own.record(THIS, counted, wall_clock_ms()).is_ok();
+        if is_taken && own.of(THIS.0) == Some(&counted) {
+            *at = Some(std::time::Instant::now());
+        }
+    }
+
+    /// The last count for `retirement` that said yes or no.
+    fn last_count(&self, retirement: uuid::Uuid) -> Option<LastKeyCount> {
+        let own = self.own.lock().lock_or_die("reseal.own_count");
+        let counted = own.0.of(THIS.0).filter(|c| c.retirement == retirement)?;
+        let found = counted.found;
+        if !found.is_nothing() && !found.is_something() {
+            return None;
+        }
+        // A clock that was put back makes nothing younger.
+        let since = u64::try_from(own.1?.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Some(LastKeyCount {
+            has_nothing: found.is_nothing(),
+            age_ms: wall_clock_ms().saturating_sub(counted.began_ms).max(since),
+        })
+    }
+
+    /// What node `me` tells a keyserver, which is to destroy the keys of `retirement` (ADR-003).
+    /// `at`: where the management services of others are.
+    ///
+    /// # Errors
+    /// It does not know which nodes there are.
+    pub(crate) async fn left(
+        &self,
+        retirement: uuid::Uuid,
+        me: u64,
+        at: &[(u64, String)],
+    ) -> Result<SystemKeysLeftResponse, String> {
+        let cluster = self.cluster.get();
+        let (control, sealing) = cluster.ok_or("this node has no control plane")?;
+        let current = control.catch_up(CATCH_UP_WAIT).await;
+        current.map_err(|e| e.to_string())?;
+        let nodes = sealing.nodes().await?;
+        let addr_of = |node| at.iter().filter(move |(id, _)| *id == node);
+        let named = nodes.into_iter().map(|node| KnownNode {
+            node_id: node,
+            addr: addr_of(node)
+                .map(|(_, at)| at.clone())
+                .next()
+                .unwrap_or_default(),
+        });
+        Ok(SystemKeysLeftResponse {
+            node_id: me,
+            nodes: named.collect(),
+            last_count: self.last_count(retirement),
+        })
+    }
+
     /// `null` if nothing is being retired.
     pub(crate) async fn json(&self) -> serde_json::Value {
         let Some(said) = self.said.load_full() else {

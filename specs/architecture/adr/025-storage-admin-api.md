@@ -773,3 +773,16 @@ The audit record of it is in the trail of the shard's tenant.
 
 **Limits.** Nothing ends it by itself; a metric is all that reminds. Clients that hold a lease or a lock keep it. It is not the quiet state that a copy of the disks needs: logs, snapshots and the audit log are still written.
 Refused with the writes are changes of the rights of a file, and of the policy by which a namespace places its chunks: both are entries of a shard's log. A change of a tenant's or a bucket's rights is not.
+
+### Amendment (2027-01-01): a keyserver asks what a node has under old system keys
+
+ADR-003, "Destroying the key": before epochs of the system key are destroyed, each storage node has
+to say itself that it needs none of them. `SystemKeysLeft` is how the keyserver asks.
+
+- It is not an operator API. As `TenantRetention` it admits a keyserver's certificate and nobody else.
+- A node answers for itself only: with its number, its own last count for the retirement that said yes or no,
+  and how long ago that began. And it names the nodes that it knows, with the management addresses that it is configured with.
+- It answers after it has applied all that the control plane had committed when it was asked. Else, or without
+  a control plane, it gives an error, and then no key is destroyed.
+
+The surface is 47 RPCs.

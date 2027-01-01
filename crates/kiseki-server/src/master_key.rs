@@ -20,7 +20,7 @@
 //! | `KISEKI_KEYSERVER_CA_PATH`, `_CERT_PATH`, `_KEY_PATH` | Client certificate for the keyserver (must carry `spiffe://cluster/fabric/<id>`); default: the node's `KISEKI_CA_PATH` / `KISEKI_CERT_PATH` / `KISEKI_KEY_PATH` |
 //! | `KISEKI_MASTER_KEY_BOOT_WAIT_SECS` | How long boot waits for the key (default 45) |
 //! | `KISEKI_DEV_INSECURE_MASTER_KEY` | `1` = development only: use a fixed, public key |
-//! | `KISEKI_MASTER_KEY_POLL_SECS` | How often a node asks the keyserver for its epochs (default 30, GH #358) |
+//! | `KISEKI_MASTER_KEY_POLL_SECS` | How often a node asks the keyserver for its epochs (default 30, at most 300, GH #358) |
 //!
 //! **Rotation (GH #358, I-K6).** A node holds every epoch the keyserver
 //! retains, not only the current one: the current epoch seals, every held
@@ -388,13 +388,21 @@ impl LatestEpoch {
     }
 }
 
-/// `KISEKI_MASTER_KEY_POLL_SECS`, default 30 s, at least 1 s.
+/// A keyserver takes a node for gone that has not asked for so long (ADR-003, "Destroying the
+/// key"), so none may ask more rarely.
+const POLL_AT_MOST: u64 = 300;
+
+/// `KISEKI_MASTER_KEY_POLL_SECS`, default 30 s, 1 s to 5 minutes.
 #[must_use]
 pub fn poll_interval_from_env() -> Duration {
     std::env::var("KISEKI_MASTER_KEY_POLL_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .map_or(DEFAULT_POLL, |s| Duration::from_secs(s.max(1)))
+        .map_or(DEFAULT_POLL, poll_of)
+}
+
+fn poll_of(secs: u64) -> Duration {
+    Duration::from_secs(secs.clamp(1, POLL_AT_MOST))
 }
 
 /// The ring of a running node after `update`. If its disk does not take the new
@@ -589,6 +597,15 @@ pub fn ephemeral_boot_key() -> SystemMasterKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_asks_for_its_keys_at_least_every_five_minutes() {
+        let secs = |n| poll_of(n).as_secs();
+        assert_eq!(
+            [0, 1, 30, 300, 301, 86_400].map(secs),
+            [1, 1, 30, 300, 300, 300]
+        );
+    }
 
     /// D26c-iii: production refuses the development key; dev and test run it.
     #[test]

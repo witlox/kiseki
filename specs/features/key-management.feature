@@ -373,6 +373,23 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     When that node starts once more
     Then for 45 seconds no node says that anybody has something, and it is so since the same time
 
+  # Step 8. The keyserver asks all nodes itself before it destroys the key, and takes nobody's
+  # word for another's.
+  @integration
+  Scenario: A retired system key is destroyed once every node says itself that it needs it no more (#365, I-A7)
+    Given a 3-node mTLS kiseki cluster whose keyserver asks the nodes before it destroys keys
+    And three large objects, of which 3 nodes have a part each
+    When a cluster admin rotates the system key and retires the old one
+    Then the old key cannot be destroyed, because "is not through"
+    And within 180 seconds every node says that no node has anything under the old key, and since when
+    When one of the nodes, not the leader, stops
+    Then the old key cannot be destroyed, because "no answer from"
+    When the stopped node comes back
+    And a cluster admin destroys the old key, which succeeds within 120 seconds
+    Then the keyserver has the old key no more, also after it has started again
+    And the audit log says who destroyed it and why
+    And every node starts without the old key, and reads the three objects
+
   # --- Crypto-shred ---
 
   @library

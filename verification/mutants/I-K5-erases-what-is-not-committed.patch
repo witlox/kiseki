@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/openraft_store.rs
++++ b/crates/kiseki-keymanager/src/raft/openraft_store.rs
+@@ -249,7 +249,7 @@
+     for from in (0..end).step_by(AT_ONCE) {
+         let to = end.min(from + AT_ONCE as u64);
+         for entry in log.try_get_log_entries(from..to).await? {
+-            let is_committed = committed.is_some_and(|last| entry.log_id.index() <= last);
++            let is_committed = committed.is_some() || true;
+             if let (true, EntryPayload::Normal(command)) = (is_committed, &entry.payload) {
+                 state.apply_command(command);
+             }

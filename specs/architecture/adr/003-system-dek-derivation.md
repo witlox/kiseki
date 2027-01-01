@@ -248,9 +248,7 @@ as it is (`I-K6`). So the old master key is still worth stealing. This is how
 it stops being that. A cluster admin asks for it; nothing does it by itself
 after a rotation. Built are "A node never goes back" (2026-12-29) and steps 1
 to 7 (2026-12-30), with the limits under "The walk", "What a member does
-with its own copy" and "The counts". Destroying the key (8) is not. **Until it is,
-no epoch can be retired to its end:** the cluster gets to where nobody needs the old key,
-and the keyservers keep it.
+with its own copy" and "The counts", and step 8 (2027-01-01, "Destroying the key").
 
 ### What is sealed under an epoch
 
@@ -397,15 +395,82 @@ This holds for every rotation, with or without a retirement.
    deposed cannot bring an old one. The keyserver checks the id, and measures
    the days in the time that its leader puts in the entries.
 
-### Destroying the key
+### Destroying the key (2027-01-01)
+
+**Status**: accepted, rev 4 after two reviews of the design and one of the code. Step 8, and what D26b decided for the keys of tenants (GH #362).
 
 The key group keeps its whole log and never takes a snapshot, because a purge
 without one would lose all epochs (`I-K21`). The entry that made an epoch has
-its key in it. So taking it out of the state destroys nothing. It needs what
-D26b decided for the keys of tenants (GH #362): each entry's key is sealed
-under a key of its own that can be erased. **Until that is built, a retirement
-ends with "nothing needs it any more"**, and says that the key is still on the
-disks of the keyservers.
+its key in it, and the one that made a tenant has the tenant's. So taking a key out of the
+state destroys nothing. Deleting the entry does not either: the store is made of
+files that are written once, and the old bytes stay until it compacts them.
+
+**What is promised** (D26b, G41a). When a shred or the destruction of an epoch is answered, the leader of
+the key group has the key neither in its log nor in its state. The other live members lose it as soon as they hear that the entry is committed, with the next
+heartbeat. One that was away loses it when it has read the log that far, and it serves no key before that. Not covered: what the medium keeps
+beneath the file system, copies of the disk, backups of the keyserver, a keyserver that was taken out of the group, and memory that was freed on the way (see below).
+
+**A slot for each secret's owner.** An owner is a tenant, or an epoch of the system key. On each
+member each owner has a slot: a file of its own of 4 KiB, next to the log and
+not in it, with 32 random bytes. The secret parts of an entry (a key, a wrapped root, and the wrapped share of a tenant's own key)
+are sealed under a key that is derived from the member's
+own at-rest key and the slot's bytes (`HKDF-SHA256`, with the owner in `info`); the rest of the entry as before. So neither the slot nor
+the log is worth anything without the other, nor both without the member's identity. The check value of a share stays outside: it is one-way, and members compare it.
+- *Made* before the first entry of the owner is stored: written to a new file, synced, renamed, and the directory synced. Its
+  name is derived from the owner under the at-rest key, so a disk does not tell which tenants there are.
+- *Erased* in place: the same block of the same file is written with zeros and a mark, and synced. The file
+  stays, and says for ever that this owner's secrets are gone. An owner without a slot gets an erased one, so that an entry that comes late finds it.
+- *What decides* lies in the first 512 bytes: the bytes, the mark, and a checksum over both. A disk writes those whole or not at all.
+- File systems that do not write in place (btrfs, ZFS, overlays and others) keep the old block for a while. A keyserver that finds its data on one
+  says so at each start. It is not refused: that is the medium.
+
+**A slot that is missing, or whose checksum is wrong,** is not an erased one, and not an error at once: all members erase the same slot within one heartbeat, and a power cut then must not
+end the group. So before a member joins its group at a start, it reads its whole log once. What the entries destroy, up to where it knew it committed, it erases again: the entry that destroys is among those, if it was erasing. After that no
+entry in the log, also none behind that place, may have a slot that is missing or damaged, or the member does not start, and says that its disk has to be replaced. Else a broken disk would look like a shred, and the
+member would send that on. While it runs, such a slot is an error and never an erased one, also when something new is to be sealed for that owner. The only member of a group cannot be taken in again by others: with a damaged slot its keys are lost, as with its disk.
+Both groups of a keyserver are in one process: if the slots of one are damaged, the other does not run there either.
+
+**It is local to each member.** Members send each other whole entries over mTLS, as before; each seals them for itself. So
+the format between them does not change. An entry whose slot is erased is read with its secret parts empty, and sent so to a member that lacks it. That one cannot miss the shred: who has erased has the entry that says so, and who lacks that is not elected.
+An entry for an owner whose slot is erased already is stored without its secret parts: the log can hold a rotation that came after the shred.
+
+**An entry without its secret** is applied like any other. The state has the same tenants and epochs on every member, with the same numbers in the same order, and the same one is current. But the
+key is *gone*, a value of its own and not zeros: nothing can be sealed or opened with it, and who asks is told that it was destroyed. A key that has not exactly 32 bytes is gone too; until now a short one was filled up with zeros.
+Whether the leader was given a whole key or share is checked before it makes the entry, and not when it is applied.
+
+**When.** A member destroys while it applies the entry that says so: a shred (each of its three ways), or the new one for epochs. That entry is committed then and will
+not be taken back. First the key leaves the state, then the slot is erased, then the answer goes out. If the slot cannot be written the keyserver ends, as it does from now on whenever one of its groups stops with an error (until now it went on serving from the last state). When it starts again it reads the
+entry again, and erases again. To erase twice does no harm. Only a disk that fails is such an error, never what an entry says: all members would stop at the same one, again at each start.
+
+**In memory.** The log's store keeps the last entries that it has read or written, opened. For these two groups it keeps none. Keys in the state are in locked memory and overwritten when they are dropped. The groups make no snapshot and take none, also not at their start. Buffers on the
+way (the network, the decoder) are freed and not overwritten, so a keyserver turns core dumps off when it starts, as a node does. A restart clears them for certain.
+
+**Logs from before** are refused, and nothing is changed then, so that the older version can still start. The data directory of one member after the other is emptied, and the others take it in again. The next one's turn comes when the one before has a
+vote again in both groups, which it logs: two emptied members of three are the end of the groups. A member that is alone in its group is told never to do that: nobody else has its keys. There are no installations.
+
+**Who destroys an epoch.** A cluster admin, by a second command (`kiseki-admin keys destroy --retirement ID --reason TEXT`), once the retirement is *through*. It does not happen by itself, since it
+cannot be undone. The leader of the key group makes the entry only if all of this holds. It looks before the audit record, so that a hopeless request fails early, and looks again after it:
+1. The retirement is the one that goes on, and its quiet days are over (step 7). That is the word of the control plane's leader.
+2. **Each storage node says so itself.** The leader asks the storage nodes that it is configured with (`KISEKI_KEYSERVER_AUDIT_ADDRS`), and each node that one of them names, at every address that any of them gives for it, until no answer names a new one. A node answers with its number, with the nodes that it
+   is configured with and the control plane's voters, less those that are evicted, and with its own last count for this retirement that said yes or no, and how long ago that began. Of each node that *any* of them names there must be an answer from each of its addresses, and each must say *nothing*, from the last four days.
+   No two nodes may answer with the same fabric id in their certificates. So a node that lies can name too many and hold it up. It cannot speak for another one: the honest ones name that one where it is.
+   A node that is named without an address counts as one that did not answer, and the refusal names it: the admin adds it to the configured ones. A node that runs on its own, or has not caught up with the control plane, gives no answer. One that has just started has no count yet.
+3. **No other node asks for keys.** A node asks all keyservers for the epochs, at least every five minutes. Each keyserver remembers for an hour with which fabric ids it was asked. If one asked that did not answer in 2, the command is refused, with that id: the node was
+   evicted and still runs, or it belongs to a cluster that the control plane does not know. So a node that has a certificate of its own for the keyservers needs the same fabric id in it. A caller without one counts as unknown. And a keyserver that has run for less than ten minutes does not know yet.
+4. `rewrap_ready_for_atomic_switch` decides, with the nodes named in 2 as the total, those of which 2 does not hold as failed, and another retirement or none as cancelled.
+
+So one stolen certificate of a node can hold a destruction up and cannot bring it about, and nor can an admin alone. The leader needs only its own list of who asked, since a node asks all keyservers each time. A node that is configured with some of them only is known to those.
+
+**The entry** names the retirement and since when the cluster has been quiet, as the leader judged it, and takes out all epochs up to its last one. Each member refuses it when it applies it if another retirement goes on or none, or if **the group does not hold that the cluster is quiet**: a node that has found something since is in the log before it, and then it destroys nothing. Nor does it if the quiet days have begun anew since. The state is the same on
+all, so they all decide alike. It erases the slots of all epochs up to that one, also of one that the log has and the state never took, notes up to which epoch keys are destroyed, and ends the retirement. The same command again is answered with that. Another retirement has to go further than what is destroyed.
+It is on record first (`I-A7`), and after that with what came of it.
+
+**The nodes** are told of the epochs that are kept, and a destroyed one is not among them any more, nor is its check value: a node drops a key that is not in the list. Only the group's leader says it, and since now only it gives out keys: a member that lags could hand out one that is destroyed. Something sealed under it that turns up after all cannot be opened by anybody: a read says so, as of a chunk that is lost.
+A node that is cut off keeps the key in memory until it hears it or ends.
+
+**Versions.** An older keyserver does not know the new entry, and its member would stop. It also erases nothing. So a shred or a destruction counts as erased only when all keyservers are upgraded. The leader cannot tell; the command's help and the docs say it.
+
+**Copies of a keyserver's files** that are made while it runs take the log first and the slots after it. Else an entry has no slot.
 
 ### What stands in the way, and what is told
 

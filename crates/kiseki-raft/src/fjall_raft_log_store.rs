@@ -69,6 +69,9 @@ const DEFAULT_ENTRY_CACHE_CAP: usize = 4096;
 pub struct FjallRaftLogStore<C: RaftTypeConfig> {
     inner: Arc<FjallLogStore>,
     entry_cache: Arc<Mutex<SizedEntryCache<C>>>,
+    /// Whether entries stay in memory. Those of a sealed log do not: they have keys in them, and
+    /// what is destroyed in the log must not be found in here.
+    keeps_entries: bool,
     voters: VoterChanges<C>,
     _phantom: std::marker::PhantomData<C>,
 }
@@ -106,7 +109,10 @@ impl<C: RaftTypeConfig> FjallRaftLogStore<C> {
         sealer: Arc<dyn crate::fjall_log_store::RecordSealer>,
     ) -> io::Result<Self> {
         let inner = open_kept(path)?.with_sealer(sealer);
-        Ok(Self::with_inner(Arc::new(inner)))
+        Ok(Self {
+            keeps_entries: false,
+            ..Self::with_inner(Arc::new(inner))
+        })
     }
 
     fn with_inner(inner: Arc<FjallLogStore>) -> Self {
@@ -115,6 +121,7 @@ impl<C: RaftTypeConfig> FjallRaftLogStore<C> {
         Self {
             inner,
             entry_cache: Arc::new(Mutex::new(LruCache::new(cap))),
+            keeps_entries: true,
             voters: VoterChanges::default(),
             _phantom: std::marker::PhantomData,
         }
@@ -233,6 +240,9 @@ where
         // the cache for the GH #255 budget accounting.
         let entries: Vec<(u64, C::Entry, usize)> =
             self.inner.range_budgeted(start, end, usize::MAX)?;
+        if !self.keeps_entries {
+            return Ok(entries.into_iter().map(|(_, entry, _)| entry).collect());
+        }
         let result: Vec<C::Entry> = entries.iter().map(|(_, e, _)| e.clone()).collect();
         {
             let mut cache = self
@@ -452,7 +462,7 @@ where
             .inner
             .append_batch(entries.iter().map(|e| (e.index(), e)))?;
         debug_assert_eq!(sizes.len(), entries.len());
-        {
+        if self.keeps_entries {
             let mut cache = self
                 .entry_cache
                 .lock()
@@ -641,6 +651,44 @@ mod tests {
         assert_eq!(changes.newest(), Some(lid(7)));
         store.truncate_after(Some(lid(6))).await.unwrap();
         assert_eq!(changes.newest(), Some(lid(4)));
+    }
+
+    /// Counts the records that it opens.
+    #[derive(Default)]
+    struct Counts(std::sync::atomic::AtomicUsize);
+
+    impl crate::fjall_log_store::RecordSealer for Counts {
+        fn seal(&self, _: &[u8], plaintext: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(plaintext.to_vec())
+        }
+
+        fn open(&self, _: &[u8], sealed: &[u8]) -> io::Result<Vec<u8>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(sealed.to_vec())
+        }
+    }
+
+    /// ADR-003, "Destroying the key": what a sealed log does not give out any more is not in
+    /// memory either, whoever read it before.
+    #[tokio::test]
+    async fn a_sealed_log_opens_an_entry_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let sealer = Arc::new(Counts::default());
+        let path = dir.path().join("sealed");
+        let mut store = FjallRaftLogStore::<TestConfig>::open_sealed(&path, sealer.clone());
+        let store = store.as_mut().unwrap();
+        store
+            .append([fat_entry(1, 9), fat_entry(2, 9)], noop())
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let opened = || sealer.0.load(std::sync::atomic::Ordering::SeqCst);
+            let before = opened();
+            assert_eq!(store.try_get_log_entries(1..3).await.unwrap().len(), 2);
+            assert_eq!(opened(), before + 2);
+            assert_eq!(store.limited_get_log_entries(1, 3).await.unwrap().len(), 2);
+            assert_eq!(opened(), before + 4);
+        }
     }
 
     /// GH #255 (cold path) — a fresh store instance (empty GH #199

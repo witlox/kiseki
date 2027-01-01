@@ -1528,6 +1528,10 @@ fn spawn_with_env(
     cmd.envs(keyserver.node_env(node_id));
     if let Some(certs) = mtls_certs {
         let node = certs.node(node_id);
+        // The keyserver has the cluster's CA, and a node is the same one there and here.
+        for of in ["CA", "CERT", "KEY"] {
+            cmd.env_remove(format!("KISEKI_KEYSERVER_{of}_PATH"));
+        }
         cmd.env("KISEKI_CA_PATH", &node.ca)
             .env("KISEKI_CERT_PATH", &node.cert)
             .env("KISEKI_KEY_PATH", &node.key)

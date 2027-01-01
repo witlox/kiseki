@@ -4302,6 +4302,7 @@ pub async fn run_main(
             }),
             seen,
             counts: Arc::clone(registry) as _,
+            status: Arc::clone(&key_status),
             between: crate::reseal::between(dying_chunks.grace()),
         }
         .spawn();
@@ -4738,6 +4739,7 @@ pub async fn run_main(
                 compositions: gw.compositions_handle(),
             })
             .with_production_profile(audit_production)
+            .with_key_status(Arc::clone(&key_status))
             .with_cluster_control(
                 Arc::clone(ctrl),
                 Arc::clone(raft),

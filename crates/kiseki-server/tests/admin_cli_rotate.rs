@@ -67,6 +67,12 @@ impl KeyManagerService for Keyserver {
     ) -> Result<Response<pb::CancelRetirementResponse>, Status> {
         Err(Status::unimplemented("not asked"))
     }
+    async fn destroy_system_keys(
+        &self,
+        _: Request<pb::DestroySystemKeysRequest>,
+    ) -> Result<Response<pb::DestroySystemKeysResponse>, Status> {
+        Err(Status::unimplemented("not asked"))
+    }
     async fn report_retirement(
         &self,
         _: Request<pb::ReportRetirementRequest>,

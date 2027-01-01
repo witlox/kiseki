@@ -40,6 +40,8 @@ pub enum KeyResponse {
     /// ADR-028: the tenant is to take a key of its own, and has none in force: no
     /// keys were made.
     OwnKeyAwaited,
+    /// ADR-003: the keys of all epochs up to this one are destroyed.
+    EpochsDestroyed(u64),
 }
 
 impl std::fmt::Display for KeyResponse {
@@ -57,6 +59,7 @@ impl std::fmt::Display for KeyResponse {
             Self::RetirementRefused(why) => write!(f, "RetirementRefused({why})"),
             Self::OwnKeyRefused(why) => write!(f, "OwnKeyRefused({why})"),
             Self::OwnKeyAwaited => write!(f, "OwnKeyAwaited"),
+            Self::EpochsDestroyed(up_to) => write!(f, "EpochsDestroyed(up to {up_to})"),
         }
     }
 }

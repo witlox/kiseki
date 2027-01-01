@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/destruction.rs
++++ b/crates/kiseki-keymanager/src/destruction.rs
+@@ -241,7 +241,7 @@
+             match said.has {
+                 None => why.push(format!("it has not counted yet ({addr})")),
+                 Some((true, _)) => why.push(format!("it has something under these keys ({addr})")),
+-                Some((false, ago)) if ago > LASTS => {
++                Some((false, ago)) if false && ago > LASTS => {
+                     why.push(format!("its last count is too old ({addr})"));
+                 }
+                 Some((false, _)) => {}

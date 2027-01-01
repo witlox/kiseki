@@ -112,10 +112,10 @@ background and serves once the key arrives.
 | `KISEKI_KEYSERVER_ADDRS` | `host:port,…` | (none) | The keyservers' `KeyManagerService` addresses (port 9400). Unset: the node never gets a key and refuses all data. |
 | `KISEKI_TENANT_KEY_TTL_SECS` | seconds | `60` | How long a node caches a tenant's KEK and root (I-K15, clamped to 5-300). A crypto-shred takes effect on the node within it; past it, no keyserver means no access to that tenant. |
 | `KISEKI_KEYSERVER_CA_PATH` | `PathBuf` | `KISEKI_CA_PATH` | CA for the keyserver connection |
-| `KISEKI_KEYSERVER_CERT_PATH` | `PathBuf` | `KISEKI_CERT_PATH` | Client certificate; must carry the `fabric` role. Set all three `KISEKI_KEYSERVER_*_PATH` or none. |
+| `KISEKI_KEYSERVER_CERT_PATH` | `PathBuf` | `KISEKI_CERT_PATH` | Client certificate; must carry the `fabric` role, and the same `fabric/<id>` as the node's own certificate: else no system key can be destroyed. Set all three `KISEKI_KEYSERVER_*_PATH` or none. |
 | `KISEKI_KEYSERVER_KEY_PATH` | `PathBuf` | `KISEKI_KEY_PATH` | Client private key |
 | `KISEKI_MASTER_KEY_BOOT_WAIT_SECS` | `u64` | `45` | How long boot waits for the key before coming up not ready |
-| `KISEKI_MASTER_KEY_POLL_SECS` | `u64` | `30` | How often a node asks the keyserver for its master key epochs (minimum 1). A rotation takes effect on the node within it (#358) |
+| `KISEKI_MASTER_KEY_POLL_SECS` | `u64` | `30` | How often a node asks the keyserver for its master key epochs (1 to 300). A rotation takes effect on the node within it (#358). A keyserver takes a node for gone that has not asked for an hour, so a longer time is cut to 300 s |
 | `KISEKI_DEV_INSECURE_MASTER_KEY` | `1` | (unset) | **Development only.** With no keyserver configured, seal everything under a fixed, public key, logged at error level on every boot. Anyone can decrypt the data. Refused under `KISEKI_PROFILE=production`, which is the default (D26c-iii). |
 
 ### `kiseki-keyserver`

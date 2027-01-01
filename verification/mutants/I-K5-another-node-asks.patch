@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/destruction.rs
++++ b/crates/kiseki-keymanager/src/destruction.rs
+@@ -280,7 +280,7 @@
+         let failed = why.len() as u64;
+         let done = nodes.iter().filter(|node| self.against(**node).is_empty());
+         let done = done.count() as u64;
+-        why.extend(askers.others_than(&fabric));
++        let _ = (askers, &fabric);
+         if nodes.is_empty() {
+             why.push("no storage node has answered".into());
+         }

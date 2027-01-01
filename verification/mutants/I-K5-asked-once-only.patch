@@ -1,0 +1,12 @@
+--- a/crates/kiseki-keymanager/src/grpc.rs
++++ b/crates/kiseki-keymanager/src/grpc.rs
+@@ -251,7 +251,8 @@
+         let mut action = self.of_the_system_key(by, what)?;
+         action.kind = KeyEventKind::Destruction;
+         let destroy = move || async move {
+-            let since_ms = Self::may_destroy(&ops, &*storage, &askers, keep, id).await?;
++            let _ = (&storage, &askers, keep);
++            let since_ms = ops.quiet().await.map_or(0, |q| q.since_ms);
+             let destroyed = ops.destroy_epochs(id, since_ms).await;
+             destroyed.map_err(|e| to_status(&e))
+         };

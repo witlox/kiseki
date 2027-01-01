@@ -16,6 +16,7 @@
 
 pub mod break_glass;
 pub mod cache;
+pub mod destruction;
 pub mod epoch;
 pub mod error;
 pub mod grpc;

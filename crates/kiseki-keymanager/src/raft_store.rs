@@ -19,6 +19,8 @@ use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::keys::SystemMasterKey;
 use serde::{Deserialize, Serialize};
 
+use crate::raft::slots::Owner;
+
 use crate::epoch::{EpochInfo, KeyManagerOps};
 use crate::error::KeyManagerError;
 use crate::health::{KeyManagerHealth, KeyManagerStatus};
@@ -26,9 +28,10 @@ use kiseki_common::locks::LockOrDie;
 
 /// Commands that can be applied to the key manager state machine.
 ///
-/// These are the entries in the Raft log. Key material is stored as
-/// encrypted bytes — the node decrypts after reading from the log.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// These are the entries in the Raft log. The secrets in them, which
+/// [`Self::secrets`] names, are sealed apart from the rest where the log is kept,
+/// and are empty once they are destroyed (ADR-003, "Destroying the key").
+#[derive(Clone, Serialize, Deserialize)]
 pub enum KeyCommand {
     /// Create a new epoch with the given key material.
     CreateEpoch {
@@ -74,8 +77,8 @@ pub enum KeyCommand {
         wrapped_root: Vec<u8>,
     },
     /// Tenant key group only: crypto-shred a tenant. Its KEKs and root
-    /// leave the state machine; a tombstone keeps the id from being
-    /// re-created. Not erased from disk: GH #362.
+    /// leave the state machine and cannot be read in the log any more; a
+    /// tombstone keeps the id from being re-created.
     ShredTenant {
         /// Tenant id.
         tenant: uuid::Uuid,
@@ -170,9 +173,64 @@ pub enum KeyCommand {
         /// The step.
         step: crate::own_key::Step,
     },
+    /// System key group: destroy the keys of all epochs up to the last one of this
+    /// retirement. Refused if it does not go on, or something may be sealed under them.
+    DestroyEpochs {
+        /// The retirement's id.
+        id: uuid::Uuid,
+        /// Since when nobody had anything when the leader judged it ([`crate::retirement::Quiet`]).
+        since_ms: u64,
+    },
 }
 
-// I-K8: Display never prints key material.
+impl KeyCommand {
+    /// The secrets in it, and whose they are. They go together.
+    pub(crate) fn secrets(&mut self) -> Option<(Owner, Vec<&mut Vec<u8>>)> {
+        match self {
+            Self::CreateEpoch {
+                epoch,
+                key_material,
+            } => Some((Owner::Epoch(*epoch), vec![key_material])),
+            Self::CreateTenant {
+                tenant,
+                kek,
+                wrapped_root,
+            }
+            | Self::RotateTenantKek {
+                tenant,
+                kek,
+                wrapped_root,
+                ..
+            } => Some((Owner::Tenant(*tenant), vec![kek, wrapped_root])),
+            Self::OwnKey {
+                tenant,
+                step: crate::own_key::Step::Fill { share, .. },
+            } => Some((Owner::Tenant(*tenant), vec![&mut share.wrapped])),
+            Self::RotateToEpoch { .. }
+            | Self::MarkMigrationComplete { .. }
+            | Self::ShredTenant { .. }
+            | Self::ProposeTenantShred { .. }
+            | Self::ProposeTenantShredUnchecked { .. }
+            | Self::ApproveTenantShred { .. }
+            | Self::RespondTenantShred { .. }
+            | Self::ExecuteTenantShred { .. }
+            | Self::SetGroupProfile { .. }
+            | Self::RetireEpochs(_)
+            | Self::CancelRetirement { .. }
+            | Self::StorageSaid { .. }
+            | Self::OwnKey { .. }
+            | Self::DestroyEpochs { .. } => None,
+        }
+    }
+}
+
+// I-K8: neither prints key material.
+impl std::fmt::Debug for KeyCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 impl std::fmt::Display for KeyCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -208,6 +266,7 @@ impl std::fmt::Display for KeyCommand {
                 write!(f, "StorageSaid({id}, has nothing: {has_nothing})")
             }
             Self::OwnKey { tenant, step } => write!(f, "OwnKey({tenant}, {step})"),
+            Self::DestroyEpochs { id, .. } => write!(f, "DestroyEpochs({id})"),
         }
     }
 }
@@ -255,9 +314,10 @@ impl StateMachine {
                 if self.epochs.iter().any(|e| e.key.epoch.0 >= *epoch) {
                     return; // it exists, or is an earlier one (I-K6)
                 }
-                let mut material = [0u8; 32];
-                let len = key_material.len().min(32);
-                material[..len].copy_from_slice(&key_material[..len]);
+                // A key that is not whole is none, and not filled up with zeros.
+                let Ok(material) = <[u8; 32]>::try_from(key_material.as_slice()) else {
+                    return;
+                };
 
                 // Demote any current epoch.
                 for entry in &mut self.epochs {
@@ -300,7 +360,8 @@ impl StateMachine {
             | KeyCommand::RetireEpochs(_)
             | KeyCommand::CancelRetirement { .. }
             | KeyCommand::StorageSaid { .. }
-            | KeyCommand::OwnKey { .. } => {}
+            | KeyCommand::OwnKey { .. }
+            | KeyCommand::DestroyEpochs { .. } => {}
         }
     }
 }

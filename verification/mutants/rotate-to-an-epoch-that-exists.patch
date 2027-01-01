@@ -1,11 +1,11 @@
 --- a/crates/kiseki-keymanager/src/raft/state_machine.rs
 +++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
-@@ -147,7 +147,7 @@
+@@ -113,7 +113,7 @@
                  let current = self.current_epoch();
-                 let is_there = self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch));
+                 let is_there = self.epochs.iter().any(|e| e.epoch == KeyEpoch(*epoch));
                  if is_there || *epoch < current {
 -                    return KeyResponse::RotationRefused { current };
 +                    return KeyResponse::Epoch(*epoch);
                  }
-                 let mut material = [0u8; 32];
-                 let len = key_material.len().min(32);
+                 let epoch = KeyEpoch(*epoch);
+                 let key = whole(key_material).map(|key| SystemMasterKey::new(*key, epoch));

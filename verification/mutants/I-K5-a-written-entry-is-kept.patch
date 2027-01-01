@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/fjall_raft_log_store.rs
++++ b/crates/kiseki-raft/src/fjall_raft_log_store.rs
+@@ -462,7 +462,7 @@
+             .inner
+             .append_batch(entries.iter().map(|e| (e.index(), e)))?;
+         debug_assert_eq!(sizes.len(), entries.len());
+-        if self.keeps_entries {
++        if true {
+             let mut cache = self
+                 .entry_cache
+                 .lock()

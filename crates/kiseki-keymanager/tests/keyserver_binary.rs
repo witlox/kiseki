@@ -945,6 +945,51 @@ async fn keyserver_delivers_tenant_keys_to_storage_nodes_only() {
     );
 }
 
+/// A keyserver of which one group has stopped destroys nothing any more and would answer from its
+/// last state. So it ends. It also writes no core file, and says when it has its votes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keyserver_ends_when_one_of_its_groups_has_stopped() {
+    use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    for (group, name) in [("keymanager", "system"), ("tenantkeys", "tenant")] {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = test_ca("kiseki test cluster CA");
+        let (cert, key) = member_cert(&ca, "ks-1");
+        let mut env = tls_env(dir.path(), &ca, &cert, &key);
+        env.push(("RUST_LOG".into(), "info".into()));
+        let (data, port) = (dir.path().join("data"), free_port());
+        let ks = spawn(&data, port, &env);
+        let _ = node_client(&ca, port).await; // up and serving
+        let limits = std::fs::read_to_string(format!("/proc/{}/limits", ks.0.id())).unwrap();
+        let core = limits.lines().find(|l| l.starts_with("Max core file size"));
+        let core: Vec<&str> = core.unwrap().split_whitespace().collect();
+        assert_eq!(core[4..6], ["0", "0"], "{core:?}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !output_of(&data).contains("has a vote in both key groups") {
+            assert!(Instant::now() < deadline, "{}", output_of(&data));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // A new secret has no place for its slot.
+        let slots = data.join(format!("raft/{group}.slots"));
+        std::fs::remove_dir_all(&slots).unwrap();
+        std::fs::write(&slots, "").unwrap();
+        let failed = if group == "keymanager" {
+            let mut admin = admin_client(&ca, port).await;
+            admin.rotate_system_key(rotate()).await.is_err()
+        } else {
+            let cfg = client_cfg(dir.path(), &ca, port, "node-9", Some(ROLE_FABRIC));
+            let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0xabc));
+            ensure_tenant_keys(&cfg, tenant).await.is_err()
+        };
+        assert!(failed, "{group}");
+        exits_nonzero(ks, "without one of its groups");
+        let said = output_of(&data);
+        let why = format!("the {name} key group has stopped");
+        assert!(said.contains(&why), "{said}");
+    }
+}
+
 /// Three keyserver processes run both groups on one Raft port each: they
 /// agree on the system key, and a tenant's keys come from the leader and
 /// outlive it.
@@ -972,14 +1017,9 @@ async fn three_keyservers_share_one_raft_port_for_both_groups() {
         procs.push(spawn(&d.join("data"), grpc[i - 1], &env));
     }
 
-    let mut system_keys = Vec::new();
-    for port in &grpc {
-        system_keys.push(first_key_of(&ca, *port).await);
-    }
-    assert!(
-        system_keys.windows(2).all(|w| w[0] == w[1]),
-        "keyservers disagree on the system key"
-    );
+    // Another member may not have heard yet that a key is destroyed.
+    let (system_key, refused) = first_key(&ca, &grpc).await;
+    assert_eq!(refused, [kiseki_keymanager::grpc::NOT_LEADER; 2]);
 
     let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0xdef));
     let all = KeyserverClientConfig {
@@ -1054,20 +1094,33 @@ async fn three_keyservers_share_one_raft_port_for_both_groups() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     assert_eq!(said, vec![2]);
+    let (again, _) = first_key(&ca, &rest).await;
+    assert_eq!(again, system_key, "keyservers disagree on the system key");
     procs.pop();
     assert_eq!(epochs_said(&ca, &rest[..1]).await, Vec::<u64>::new());
     drop(procs);
 }
 
-/// The system key's first epoch at this member, once it has it.
-async fn first_key_of(ca: &TestCa, port: u16) -> Vec<u8> {
-    let mut node = client(ca, port, "node-1", Some(ROLE_FABRIC)).await;
+/// The system key's first epoch once one of these gives it out, and what the others say.
+async fn first_key(ca: &TestCa, among: &[u16]) -> (Vec<u8>, Vec<String>) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        match node.fetch_master_key(fetch(1)).await {
-            Ok(k) => return k.into_inner().key_material,
-            Err(e) => assert!(Instant::now() < deadline, "no key within 20s: {e}"),
+        let (mut keys, mut refused) = (Vec::new(), Vec::new());
+        for port in among {
+            let mut node = client(ca, *port, "node-1", Some(ROLE_FABRIC)).await;
+            match node.fetch_master_key(fetch(1)).await {
+                Ok(k) => keys.push(k.into_inner().key_material),
+                Err(e) => refused.push(e.message().to_owned()),
+            }
         }
+        if let [key] = &keys[..] {
+            return (key.clone(), refused);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} keys, {refused:?}",
+            keys.len()
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/openraft_store.rs
++++ b/crates/kiseki-keymanager/src/raft/openraft_store.rs
+@@ -210,7 +210,7 @@
+     let raft = of.data_dir.join("raft");
+     let slots = raft.join(format!("{}.slots", kind.log_dir()));
+     if raft.join(kind.log_dir()).exists() && !slots.exists() {
+-        return Err(KeyManagerError::Misconfigured(if is_alone {
++        return Err(KeyManagerError::Misconfigured(if is_alone && false {
+             "the log of the key group has no key slots beside it: it is from an older version, \
+              or a copy without them. Nothing was changed: the older version can still be started. \
+              DO NOT empty the data directory: no other member has these keys, and without them \

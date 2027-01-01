@@ -155,31 +155,10 @@ pub enum HardeningError {
 /// refuses (typically a hard-limit conflict the operator must lift
 /// in the systemd unit).
 pub fn disable_core_dumps() -> Result<(), HardeningError> {
-    #[cfg(target_os = "linux")]
-    {
-        let zero = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: passing a valid `rlimit` raw pointer to setrlimit;
-        // the kernel reads the struct and returns 0 / -1.
-        #[allow(unsafe_code)]
-        let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, std::ptr::from_ref(&zero)) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            // SAFETY: `__errno_location` returns a thread-local pointer
-            // valid for the current thread's lifetime; reading is safe.
-            #[allow(unsafe_code)]
-            let errno = unsafe { *libc::__errno_location() };
-            Err(HardeningError::Syscall(errno))
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err(HardeningError::UnsupportedPlatform)
-    }
+    kiseki_crypto::keys::disable_core_dumps().map_err(|e| match e.raw_os_error() {
+        Some(errno) => HardeningError::Syscall(errno),
+        None => HardeningError::UnsupportedPlatform,
+    })
 }
 
 /// Lock all current and future process pages with `mlockall(MCL_CURRENT |

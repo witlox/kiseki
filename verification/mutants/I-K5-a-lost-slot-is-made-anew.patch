@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/slots.rs
++++ b/crates/kiseki-keymanager/src/raft/slots.rs
+@@ -164,7 +164,7 @@
+     pub(crate) fn to_seal(&self, owner: Owner) -> io::Result<Option<Zeroizing<[u8; 32]>>> {
+         let mut seen = self.seen.lock().lock_or_die("key slots.seen");
+         if !self.path(owner).try_exists()? {
+-            if seen.contains(&owner) {
++            if false {
+                 // Its earlier secrets in the log would be lost, and nobody would hear of it.
+                 return Err(broken(owner));
+             }

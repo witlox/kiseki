@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/master_key.rs
++++ b/crates/kiseki-server/src/master_key.rs
+@@ -402,7 +402,7 @@
+ }
+ 
+ fn poll_of(secs: u64) -> Duration {
+-    Duration::from_secs(secs.clamp(1, POLL_AT_MOST))
++    Duration::from_secs(secs.max(1))
+ }
+ 
+ /// The ring of a running node after `update`. If its disk does not take the new

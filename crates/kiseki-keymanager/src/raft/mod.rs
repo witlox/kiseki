@@ -12,6 +12,7 @@ pub mod log_store;
 pub mod network;
 #[allow(missing_docs)]
 pub mod openraft_store;
+pub(crate) mod slots;
 #[allow(missing_docs)]
 pub mod state_machine;
 pub mod types;

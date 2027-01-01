@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -238,7 +238,7 @@
+         let Some(of) = self.retirement.as_ref().filter(|r| r.id == *id) else {
+             return KeyResponse::RetirementRefused(format!("no retirement {id} goes on"));
+         };
+-        if self.quiet.is_none_or(|quiet| quiet.since_ms != since_ms) {
++        if self.quiet.is_none() {
+             let why = "a node has found something under these epochs since";
+             return KeyResponse::RetirementRefused(why.into());
+         }

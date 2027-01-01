@@ -182,6 +182,7 @@ kiseki-admin drain force refuse 118
 kiseki-admin keys status                   # the epochs this node holds
 kiseki-admin keys rotate --reason TEXT     # a new epoch, on the keyserver
 kiseki-admin keys retire --up-to EPOCH --reason TEXT   # seal old chunks again
+kiseki-admin keys destroy --retirement ID --reason TEXT   # then destroy the old keys, for good
 kiseki-admin keys shred <tenant-id> [--yes] [--without-hold-check --reason TEXT]
 kiseki-admin retention-hold set <hold-id> bucket <bucket> --reason TEXT
 kiseki-admin retention-hold release <hold-id>
@@ -656,7 +657,9 @@ without it: it would remove records that the tenant's receiver never had.
 The same holds for leases on files (`AcquireLease` of the native API). Upgrade all nodes before the first client takes one, and do not go back
 afterwards: an older node cannot follow the log of a shard that has one.
 
-And for the retirement of system keys (`kiseki-admin keys retire`): upgrade all nodes and keyservers before the first one.
+And for the retirement of system keys (`kiseki-admin keys retire`): upgrade all nodes and keyservers before the first one. An older keyserver erases no key, so a shred and
+`keys destroy` count as erased only once all keyservers are upgraded. Each of them has to start with an empty data directory once, one after the
+other, and never the next one before the last has its vote again ([how](key-management.md#when-a-keyserver-does-not-start-because-of-its-slots)).
 
 And for compression (`kiseki-admin compression on`): upgrade all nodes before the first tenant turns it on, and do not go back afterwards. An older
 node cannot follow the control plane beyond it, and cannot read what is stored compressed.

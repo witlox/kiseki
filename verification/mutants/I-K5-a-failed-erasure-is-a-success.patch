@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -484,7 +484,7 @@
+             let to_erase = std::mem::take(&mut inner.to_erase);
+             if let Some(slots) = &self.slots {
+                 for owner in to_erase {
+-                    slots.erase(owner)?;
++                    let _ = slots.erase(owner);
+                 }
+             }
+             if let Some(responder) = responder {

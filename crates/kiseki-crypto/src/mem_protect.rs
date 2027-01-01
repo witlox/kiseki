@@ -18,6 +18,26 @@ fn holders() -> &'static Mutex<HashMap<usize, usize>> {
     HOLDERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Set `RLIMIT_CORE` to 0.
+#[cfg(target_os = "linux")]
+pub(crate) fn disable_core_dumps() -> std::io::Result<()> {
+    let zero = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a valid `rlimit`, which the kernel only reads.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, std::ptr::from_ref(&zero)) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn disable_core_dumps() -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 fn page_size() -> usize {
     static PAGE: OnceLock<usize> = OnceLock::new();
     *PAGE.get_or_init(|| {
