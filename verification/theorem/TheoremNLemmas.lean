@@ -28,7 +28,7 @@ def I_L7 (S : SecExec) : Prop :=
 def I_K2 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .wire → ∀ t, ConfinedP t (Conf S t) a.2
 
-/-- **I-Auth1**: Data-fabric authentication is mTLS with per-tenant certificates signed by Cluster CA. No real-time auth server on data path. Every mTLS listener rejects, at handshake, a certificate the Cluster CA has revoked. The NFS listeners also take a certificate that the client signed itself, if it carries a pass which the cluster sealed for its public key (ADR-059 D3): the pass is judged before the first call and at each one, and a call under one that does not count is not executed. -/
+/-- **I-Auth1**: Data-fabric authentication is mTLS with per-tenant certificates signed by Cluster CA. No real-time auth server on data path. Every mTLS listener rejects, at handshake, a certificate the Cluster CA has revoked. The NFS listeners also take a certificate that the client signed itself, if it carries a pass which the cluster sealed for its public key (ADR-059 D3): the pass is judged before the first call and at each one, and a call under one that does not count is not executed. On a sealed link (`I-NG25`) the envelope takes the place of the handshake: it shows a certificate that is checked in the same way, and proves that the client has its key (G71). -/
 def I_Auth1 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .edge → ∀ t, ConfinedP t (Conf S t) a.2
 

@@ -88,7 +88,10 @@ permits (§7, G2).
 is collision-resistant; HMAC is a PRF; keys are generated with full
 entropy (`I-K7`, `A-R1`). Every link that carries tenant data is
 authenticated, and either encrypts its channel or carries tenant data
-only sealed — the RDMA bindings take the second route (`I-NG29`).
+only sealed — the RDMA bindings and the sealed link take the second route
+(`I-NG29`). A sealed link need not prove to the client which server it is,
+if each piece that comes over it is authenticated by what the client got
+over an encrypted link (§7 G71).
 `I-PN7`'s plaintext NFS fallback, which
 needs two flags, takes a deployment outside the theorem (§7 G36d).
 
