@@ -18,7 +18,9 @@
   master key alone, the same execution falsifies (N).
 
   Tenant 0's payload also crosses a link and the client edge, sealed under
-  session keys. The client cache on tenant 0's compute node holds the
+  session keys, and so does the data key of its chunk: the answer to a
+  sealed read (ADR-042 §10.1, §7 G70). The client drops that key with the
+  others. The client cache on tenant 0's compute node holds the
   payload in plaintext until `I-CC12` wipes it.
 
   Tenant 0's key is destroyed at step 7 (`execW`). The workload loses its
@@ -55,6 +57,7 @@ def commonArts : List (Loc × Term) :=
     (.device, .pair (.macId n0b) (.seal (.dek 0 1) 9 (.pt n0b))),
     (.wire, .seal (.sess 0 0 0) 6 (.pt pay0)),
     (.edge, .seal (.sess 0 0 1) 7 (.pt pay0)),
+    (.edge, .seal (.sess 0 0 1) 10 (.keyMat (.dek 0 0))),
     (.telemetry, .hdr 3),
     (.audit, .hdr 9) ]
 

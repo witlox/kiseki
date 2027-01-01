@@ -308,33 +308,34 @@ theorem bumped_version_always_refreshes (v : Nat) (e : TopologyEvent) :
 
 inductive TokenKind where
   | handleToken
-  | dekTicket
+  | uploadId
   deriving DecidableEq, Repr
 
-/-- Distinct HKDF salts (`"kiseki-handle-token-v1"` vs the DEK-ticket salt)
-    derive distinct signing keys from the system master key. -/
+/-- Distinct HKDF infos (`"kiseki-handle-token-v1"` and
+    `"kiseki-multipart-upload-id-v1"`) derive distinct signing keys from the
+    system master key. -/
 def signingKeyId : TokenKind → Nat
   | TokenKind.handleToken => 1
-  | TokenKind.dekTicket => 2
+  | TokenKind.uploadId => 2
 
 def verifyToken (kind : TokenKind) (signedUnder : Nat) : Bool :=
   decide (signingKeyId kind = signedUnder)
 
 /-- `I-NG15`: the two key domains are distinct. -/
 theorem token_signing_domains_are_distinct :
-    signingKeyId TokenKind.handleToken = signingKeyId TokenKind.dekTicket → False := by
+    signingKeyId TokenKind.handleToken = signingKeyId TokenKind.uploadId → False := by
   intro h
   exact absurd h (by decide)
 
-/-- `I-NG15`: a handle token cannot be presented as a DEK-fetch ticket. A
-    single signing key would make this splice succeed; the distinct salts
+/-- `I-NG15`: a handle token cannot be presented as the id of an upload. A
+    single signing key would make this splice succeed; the distinct infos
     are what make it fail. -/
-theorem handle_token_invalid_as_dek_ticket :
-    verifyToken TokenKind.dekTicket (signingKeyId TokenKind.handleToken) = false := rfl
+theorem handle_token_invalid_as_upload_id :
+    verifyToken TokenKind.uploadId (signingKeyId TokenKind.handleToken) = false := rfl
 
 /-- `I-NG15`, the other direction. -/
-theorem dek_ticket_invalid_as_handle_token :
-    verifyToken TokenKind.handleToken (signingKeyId TokenKind.dekTicket) = false := rfl
+theorem upload_id_invalid_as_handle_token :
+    verifyToken TokenKind.handleToken (signingKeyId TokenKind.uploadId) = false := rfl
 
 /-! ## `I-NG20` — tenant-scoped `GetTopology` -/
 
@@ -526,59 +527,72 @@ def channelEncrypted : Binding → Bool
   | Binding.ibverbs => false
   | Binding.cxi => false
 
-inductive Boundary where
-  | serverOnly
-  | trustedCompute
+/-- What an answer to a read has in it (ADR-042 §10, §10.1). -/
+inductive Answer where
+  /-- The content, which the server has opened. -/
+  | plain
+  /-- Sealed pieces, and the key of each (`ReadSealed`). -/
+  | sealedWithKeys
+  /-- Sealed pieces alone. -/
+  | sealedOnly
   deriving DecidableEq, Repr
 
-/-- A ServerOnly read response carries plaintext; a TrustedCompute one carries
-    sealed envelopes (ADR-042 §10). -/
-def carriesPlaintext : Boundary → Bool
-  | Boundary.serverOnly => true
-  | Boundary.trustedCompute => false
+/-- Whoever sees the answer on its way can read the content: it is there, or
+    the keys to it are. -/
+def tellsContent : Answer → Bool
+  | Answer.plain => true
+  | Answer.sealedWithKeys => true
+  | Answer.sealedOnly => false
 
-/-- `I-NG29`'s selection rule. A response that carries plaintext, requested on
+/-- `I-NG29`'s selection rule. An answer that tells the content, requested on
     an unencrypted binding, is moved to `fallback` if that binding is
-    encrypted, and refused otherwise. Every other response is served where it
+    encrypted, and refused otherwise. Every other answer is served where it
     was requested. -/
-def serveOn (mode : Boundary) (requested fallback : Binding) : Option Binding :=
-  if carriesPlaintext mode && !channelEncrypted requested then
+def serveOn (what : Answer) (requested fallback : Binding) : Option Binding :=
+  if tellsContent what && !channelEncrypted requested then
     if channelEncrypted fallback then some fallback else none
   else some requested
 
-/-- `I-NG29`: whatever binding was requested, a response that carries
-    plaintext is only ever served on an encrypted channel. This is how the
-    RDMA bindings meet `theorem.md` Ax-C without encrypting. -/
-theorem plaintext_never_on_unencrypted_binding (mode : Boundary) (req fb b : Binding)
-    (hp : carriesPlaintext mode = true) (h : serveOn mode req fb = some b) :
+/-- `I-NG29`: whatever binding was requested, an answer that tells the content
+    is only ever served on an encrypted channel, be it the content or its
+    keys. This is how the RDMA bindings meet `theorem.md` Ax-C without
+    encrypting. -/
+theorem plaintext_never_on_unencrypted_binding (what : Answer) (req fb b : Binding)
+    (hp : tellsContent what = true) (h : serveOn what req fb = some b) :
     channelEncrypted b = true := by
-  cases mode with
-  | trustedCompute => exact absurd hp (by decide)
-  | serverOnly =>
-    cases req <;> cases fb <;> cases h <;> rfl
+  cases what with
+  | sealedOnly => exact absurd hp (by decide)
+  | plain => cases req <;> cases fb <;> cases h <;> rfl
+  | sealedWithKeys => cases req <;> cases fb <;> cases h <;> rfl
 
 /-- `I-NG29` is not a dead rule: a ServerOnly request on ibverbs is moved to
     gRPC, not refused. -/
 theorem serverOnly_on_rdma_is_moved :
-    serveOn Boundary.serverOnly Binding.ibverbs Binding.grpc = some Binding.grpc := rfl
+    serveOn Answer.plain Binding.ibverbs Binding.grpc = some Binding.grpc := rfl
 
-/-- Sealed traffic still uses RDMA: a TrustedCompute response stays on cxi. -/
+/-- A sealed read has the keys in its answer, so it does not stay on cxi
+    (ADR-042 §10.1 B4). -/
+theorem keys_leave_rdma :
+    serveOn Answer.sealedWithKeys Binding.cxi Binding.grpc = some Binding.grpc := rfl
+
+/-- Sealed pieces alone still use RDMA. -/
 theorem sealed_response_stays_on_rdma :
-    serveOn Boundary.trustedCompute Binding.cxi Binding.grpc = some Binding.cxi := rfl
+    serveOn Answer.sealedOnly Binding.cxi Binding.grpc = some Binding.cxi := rfl
 
 /-- With no encrypted fallback, a ServerOnly request on RDMA is refused. -/
 theorem serverOnly_refused_without_encrypted_fallback :
-    serveOn Boundary.serverOnly Binding.cxi Binding.ibverbs = none := rfl
+    serveOn Answer.plain Binding.cxi Binding.ibverbs = none := rfl
 
-/-- Counter-model: a selector that serves every response where it was
-    requested puts plaintext on an unencrypted RDMA channel, so the rule is
+/-- Counter-model: a selector that serves every answer where it was requested
+    puts plaintext, and keys, on an unencrypted RDMA channel, so the rule is
     what carries the guarantee. -/
-def serveNaive (_ : Boundary) (requested _ : Binding) : Option Binding := some requested
+def serveNaive (_ : Answer) (requested _ : Binding) : Option Binding := some requested
 
 theorem naive_selector_puts_plaintext_on_rdma :
-    carriesPlaintext Boundary.serverOnly = true ∧
-    serveNaive Boundary.serverOnly Binding.ibverbs Binding.grpc = some Binding.ibverbs ∧
-    channelEncrypted Binding.ibverbs = false := ⟨rfl, rfl, rfl⟩
+    tellsContent Answer.plain = true ∧
+    serveNaive Answer.plain Binding.ibverbs Binding.grpc = some Binding.ibverbs ∧
+    serveNaive Answer.sealedWithKeys Binding.ibverbs Binding.grpc = some Binding.ibverbs ∧
+    channelEncrypted Binding.ibverbs = false := ⟨rfl, rfl, rfl, rfl⟩
 
 /-! ## `I-Auth5` — every client-edge request maps to exactly one tenant -/
 
