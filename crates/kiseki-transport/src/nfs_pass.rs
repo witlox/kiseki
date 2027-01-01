@@ -13,18 +13,21 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::prelude::FromDer;
 
-use crate::roles::{OU_ADMIN, OU_SRE_INCIDENT_RESPONSE, OU_SRE_ON_CALL, OU_TENANT_ADMIN};
+use crate::roles::{
+    OU_ADMIN, OU_AUDIT_RECEIVER, OU_SRE_INCIDENT_RESPONSE, OU_SRE_ON_CALL, OU_TENANT_ADMIN,
+};
 
 /// Whatever has a name that begins so is taken by its pass only.
 const ANY_VERSION: &str = "kiseki:nfs:";
 /// As long as an RSA key of 4096 bits, and more.
 const MAX_KEY: usize = 1024;
 /// Subjects that have an office somewhere in the cluster.
-const OFFICES: [&str; 4] = [
+const OFFICES: [&str; 5] = [
     OU_ADMIN,
     OU_SRE_ON_CALL,
     OU_SRE_INCIDENT_RESPONSE,
     OU_TENANT_ADMIN,
+    OU_AUDIT_RECEIVER,
 ];
 /// What stands before the pass, as a URI among the alternative names of the certificate.
 pub const NFS_PASS: &str = "kiseki:nfs:v1:";
@@ -209,7 +212,7 @@ mod tests {
         let one = "kiseki:nfs:v1:abc";
         let tenant = "spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000001";
         let node = "spiffe://cluster/fabric/1";
-        let wrong: [(&[&str], Option<&str>); 9] = [
+        let wrong: [(&[&str], Option<&str>); 10] = [
             (&[one, one], None),
             (&[one, "kiseki:nfs:v2:abc"], None),
             (&["kiseki:nfs:v2:abc"], None),
@@ -219,6 +222,7 @@ mod tests {
             (&[one], Some("admin")),
             (&[one], Some("tenant-admin")),
             (&[one], Some("sre-on-call")),
+            (&[one], Some("audit-receiver")),
         ];
         for (uris, ou) in wrong {
             let shown = shown_pass(&certificate(uris, ou).0);

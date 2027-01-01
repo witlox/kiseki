@@ -1,8 +1,8 @@
 --- a/crates/kiseki-control/src/grpc/operation_records.rs
 +++ b/crates/kiseki-control/src/grpc/operation_records.rs
-@@ -255,7 +255,7 @@
+@@ -314,7 +314,7 @@
      ) -> Result<Response<Parts>, Status> {
-         let tenant = require_tenant_admin(&request)?;
+         let tenant = require_receiver(&request)?;
          let events = request.into_inner().events;
 -        Ok(Response::new(self.reader()?.fetch(tenant, events).await?))
 +        Ok(Response::new(self.reader()?.fetch(tenant, false && events).await?))

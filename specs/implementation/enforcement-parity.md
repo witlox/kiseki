@@ -22354,11 +22354,20 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
 - *Without a test:* that the sweep sets rows aside only for shards that the node leads; its look at a tenant whose key is destroyed; that the time of an end survives a transfer of the base (the test checks only which objects are there). *Not measured:* the sweep and the admin's list with millions of kept rows. The list reads all rows of a bucket for each page.
 - *For an operator:* the format of the rows and of the store changes (record 8, layout 9), so the servers of a cluster cannot be upgraded one after the other from an earlier version. Put the tag on a bucket of documents, not on a scratch directory.
 
+**The receiver of a tenant's audit records, and a tenant that is gone (analyst, architect and implementer, 2027-01-01).** `I-Auth6`, `I-T4`, `I-A8`; ADR-009 §7; G75. Decided by the owner (2027-01-01). No lemma verdict, kernel, unit or bridge moves.
+- *A certificate of its own:* `OU=audit-receiver`, with the tenant's name in the SAN and a name of its own. It may see how far the pipeline is, fetch records and confirm them, and nothing else. Before, the program needed the certificate of the tenant's admin, who can destroy the tenant's key.
+- *A pipeline that nobody needs any more:* a cluster admin may turn it off once the tenant is gone, on record in the tenant's stream.
+- *Architect defaults (the owner may reverse any):* a tenant is gone if the keyservers say that its key is destroyed **and** nothing was confirmed for 7 days. The second came from the review: two cluster admins can destroy the key of a tenant that is there and says nothing, and one of them could then have ended its pipeline at once. There is no switch that skips the wait. A cluster admin learns nothing about the pipeline, neither from the answer nor from a refusal.
+- *Review (adversary; it read, and ran nothing):* no High, three Medium and six Low. All are repaired or written down. The ones that mattered most: a certificate with the OU misspelt, or in a text form that cannot be read, would have had access to data, as a workload's; and the ADR said that no record leaves because a pipeline ends. Those past their time, or for which there is no room, leave within minutes, as they no longer wait.
+- *Planted bugs (2027-01-01):* 20 new ones, all killed. Nine older ones no longer fitted, were made anew and were killed again.
+- *On three real servers (2027-01-01):* "Records of operations leave the audit log only after the tenant's receiver has them", now with the receiver's own certificate, passed at 21:32, and "A cluster admin ends the pipeline of a tenant whose key is destroyed, and no other" at 21:37. The second had failed at first: a node asks the keyservers about a tenant once a second at most, and the scenario asked again within that second. It is refused until then, which is the safe side.
+- *Known limits:* an older server takes the new certificate for a workload's, and does not know that a cluster admin can name a tenant: upgrade all servers before the first such certificate is made. To ask about a tenant that has a pipeline but never stored anything makes its key, as its receiver does too.
+
 **The end of the programme (owner, 2027-01-01: "we should finish the loop", "finalize the plan").** What is still built: (1) a seal that is lifted (#702); (2) votes leave slow disks (ADR-030, amendment of 2027-01-01); (3) a retired key is destroyed (#365 slice (e)), with record keys that can be erased per tenant (#362, D26b); (4) holds that follow from compliance tags (ADR-010 §2, D26a-vi). Then the programme is closed: a last status, the figures in `CLAUDE.md`, and one list of what is left, as a backlog. Nothing of that backlog is begun under this programme. The lemma counter is not expected to move: the 22 WIRED rows are those of D42.
 
 **Decided by the owner (2027-01-01, evening):**
-- *A tenant's audit receiver gets a certificate of its own, with fewer rights* (yes). To be built.
-- *A cluster admin may turn off a tenant's audit pipeline once the tenant is gone* (yes); that act is on record. To be built.
+- *A tenant's audit receiver gets a certificate of its own, with fewer rights* (yes). Built, see above.
+- *A cluster admin may turn off a tenant's audit pipeline once the tenant is gone* (yes); that act is on record. Built, see above.
 - *`I-CC11`:* a staged copy counts only while it is the current version, as built.
 - *Steps (3) and (4) above are built*, and not moved to the backlog.
 

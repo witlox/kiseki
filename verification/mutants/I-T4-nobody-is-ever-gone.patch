@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/operation_records/keeping.rs
++++ b/crates/kiseki-server/src/operation_records/keeping.rs
+@@ -26,7 +26,7 @@
+         use kiseki_composition::sealing::DeltaCodecError;
+         match self.0.key_age(tenant).await {
+             Ok(_) => Ok(false),
+-            Err(DeltaCodecError::TenantShredded) => Ok(true),
++            Err(DeltaCodecError::TenantShredded) => Ok(false),
+             Err(_) => Err(Status::unavailable(
+                 "no keyserver says whether the tenant's key is destroyed",
+             )),

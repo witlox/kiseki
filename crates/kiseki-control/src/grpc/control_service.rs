@@ -60,6 +60,7 @@ pub struct ControlGrpc {
     pub(super) records_reader: Option<Arc<dyn crate::operation_records::RecordsReader>>,
     /// `I-A8`: when records leave. `None` where there are none.
     pub(super) records_keeper: Option<Arc<dyn crate::operation_records::RecordsKeeper>>,
+    pub(super) destroyed_keys: Option<Arc<dyn crate::operation_records::DestroyedKeys>>,
     /// I-A7: commits policy-change records. Without one, the audited
     /// actions refuse (ADR-057 §3).
     audit: Option<Arc<dyn crate::control_audit::ControlAuditRecorder>>,
@@ -103,6 +104,7 @@ impl ControlGrpc {
             operation_records: None,
             records_reader: None,
             records_keeper: None,
+            destroyed_keys: None,
             audit: None,
         }
     }
@@ -261,6 +263,16 @@ impl ControlGrpc {
         keeper: Arc<dyn crate::operation_records::RecordsKeeper>,
     ) -> Self {
         self.records_keeper = Some(keeper);
+        self
+    }
+
+    /// `I-T4`: `keys` says whose key is destroyed, so that a cluster admin may end that tenant's pipeline.
+    #[must_use]
+    pub fn with_destroyed_keys(
+        mut self,
+        keys: Arc<dyn crate::operation_records::DestroyedKeys>,
+    ) -> Self {
+        self.destroyed_keys = Some(keys);
         self
     }
 

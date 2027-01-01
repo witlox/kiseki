@@ -18,6 +18,9 @@ pub enum CallerRole {
     /// tenant only. It is the tenant admin's: the server makes no caller of
     /// this role from a workload's certificate (D26a-ii).
     Tenant(OrgId),
+    /// The program that fetches this tenant's audit records (`OU=audit-receiver`, ADR-009 §7;
+    /// `I-Auth6`). It may ask for what it needs for that, and for nothing else.
+    AuditReceiver(OrgId),
     /// An SRE certificate (ADR-025 §H5, D29f). It reaches only
     /// `StorageAdminService`'s read RPCs, so every `ControlService`
     /// method refuses it.
@@ -99,6 +102,17 @@ pub fn require_tenant_admin<T>(req: &Request<T>) -> Result<OrgId, Status> {
         _ => Err(Status::permission_denied(
             "this operation requires a tenant admin's certificate \
              (its tenant SAN and OU=tenant-admin; I-T4, I-Auth6)",
+        )),
+    }
+}
+
+/// The tenant whose audit records the caller may fetch: its receiver's certificate, or its admin's.
+pub fn require_receiver<T>(req: &Request<T>) -> Result<OrgId, Status> {
+    match extract_role(req) {
+        CallerRole::Tenant(t) | CallerRole::AuditReceiver(t) => Ok(t),
+        _ => Err(Status::permission_denied(
+            "this operation requires the certificate of a tenant's audit receiver or of its admin \
+             (its tenant SAN and OU=audit-receiver or OU=tenant-admin; I-T4, I-Auth6)",
         )),
     }
 }

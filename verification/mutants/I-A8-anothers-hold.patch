@@ -1,11 +1,11 @@
 --- a/crates/kiseki-control/src/grpc/operation_records.rs
 +++ b/crates/kiseki-control/src/grpc/operation_records.rs
-@@ -30,7 +30,7 @@
+@@ -36,7 +36,7 @@
          return Ok((named.ok_or_else(whose)?, RecordHolder::Cluster));
      }
      let tenant = require_tenant_admin(request)?;
 -    if named.is_some_and(|named| named != tenant) {
-+    if false {
-         let why = "a tenant's admin holds the records of the own tenant only";
++    if false && named.is_some_and(|named| named != tenant) {
+         let why = "a tenant's admin does this for the records of the own tenant only";
          return Err(Status::permission_denied(why));
      }

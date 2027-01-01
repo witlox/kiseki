@@ -359,6 +359,8 @@ Before starting a production cluster, verify the following:
 - [ ] Per-tenant client certificates signed by Cluster CA
 - [ ] For each tenant an admin's certificate (`OU=tenant-admin`, with a name), and
       [rights](../api/cli.md#rights) for its buckets: until they are set, a bucket is closed
+- [ ] For each tenant whose [audit records are fetched](../api/cli.md#operation-records), a
+      certificate for that program (`OU=audit-receiver`, with a name)
 - [ ] Revocation plan: `KISEKI_CRL_PATH` set on every node and keyserver,
       and a restart after each CRL update (the CRL is read at start-up only
       — see [Configuration](configuration.md#tls--mtls))

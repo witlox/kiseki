@@ -1,0 +1,12 @@
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -86,9 +86,6 @@
+ /// Matching is exact; there is no prefix matching (D29f).
+ #[must_use]
+ pub fn admin_role(cert_der: &[u8]) -> Option<(AdminRole, String)> {
+-    if may_be_receiver(cert_der)? {
+-        return None;
+-    }
+     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+     let subject = cert.subject();
+     let mut roles = subject

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -256,7 +256,7 @@
+             done.set_pipeline(tenant, on).await
+         })
+         .await?;
+-        if for_cluster {
++        if for_cluster && false {
+             // How far it was, and who of the tenant fetched, is the tenant's.
+             return Ok(Response::new(pb::RecordPipeline::default()));
+         }

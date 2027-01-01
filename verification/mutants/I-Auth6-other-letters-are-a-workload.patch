@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -284,7 +284,7 @@
+ fn may_be_receiver(cert_der: &[u8]) -> Option<bool> {
+     let letters = |ou: &str| {
+         let all = ou.chars().filter(char::is_ascii_alphanumeric);
+-        all.map(|c| c.to_ascii_lowercase()).collect::<String>()
++        all.map(|c| c).collect::<String>()
+     };
+     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+     let mut all = cert.subject().iter_organizational_unit();

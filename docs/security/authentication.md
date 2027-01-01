@@ -49,7 +49,7 @@ that the gRPC authorization model checks (ADR-025). A tenant certificate
 identifies its tenant; on the native path that identity is carried in a
 SAN URI (see [SPIFFE SVID](#spiffe-svid-i-auth3)).
 
-A tenant has two kinds of certificate (D26a-ii, 2026-12-19):
+A tenant has three kinds of certificate:
 
 - **Tenant admin:** the tenant SAN plus `OU=tenant-admin`. It makes
   `ControlService` tenant calls, shreds the tenant's keys
@@ -58,6 +58,11 @@ A tenant has two kinds of certificate (D26a-ii, 2026-12-19):
   first, see [Key Management](../admin/key-management.md#crypto-shred).
 - **Workload:** the tenant SAN and no role OU. It has data access only,
   and `ControlService` treats it as an unknown caller.
+- **Audit receiver:** the tenant SAN plus `OU=audit-receiver`, and a name (CN).
+  The program that [fetches the tenant's audit records](../api/cli.md#operation-records)
+  holds it. It can fetch and confirm these records and see how far that is. It
+  has no data access, and can do nothing else that an admin can. **Issue none
+  before every server is upgraded:** an older one takes it for a workload's. Written in any other way (`Audit-Receiver`), it is good for nothing.
 
 ### Properties
 

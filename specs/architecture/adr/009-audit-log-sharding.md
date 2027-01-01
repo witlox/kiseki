@@ -485,10 +485,20 @@ other events; the system's own pipeline is not built.)
 - *The receiver fetches.* No node connects to an address that a tenant gave: it would let a tenant make the servers speak
   to anything that they can reach, and need the tenant's secrets on every node. `AuditExportService` in `audit.proto` is
   not used: its events have no place for what a record of an operation says.
-- *Who it is.* Whoever holds the certificate of the tenant's admin, because `I-Auth6` knows no weaker one. That
-  certificate can also shred the tenant's key, and the guide says so. A tenant has one receiver: two would share one place
-  in the log, and what one confirms the other may never get. No cluster admin can turn it off (`I-T4`); they see how much
-  waits for whom.
+- *Who it is.* Whoever holds the tenant's certificate for it, with `OU=audit-receiver` (`I-Auth6`; the owner's decision, 2027-01-01, G75). It
+  can fetch, confirm, and see how far the pipeline is, and nothing else: no data, no giving up of a segment, no switch. It has a name, by which the
+  pipeline says who confirmed last. A certificate that has the OU of an admin too is neither. One whose OU is written in other letters, or cannot be read, has no rights at
+  all, and not those of a workload. The tenant's admin can do the same, so a receiver from before goes on.
+  A server from before takes the new certificate for that of a workload, with access to data as far as rights allow, so none is issued before all servers are upgraded.
+  A tenant has one receiver: two would share one place in the log, and what one confirms the other may never get.
+- *When the tenant is gone* (the owner's decision, 2027-01-01, G75). No cluster admin can turn a tenant's pipeline off (`I-T4`), with one exception: once the tenant is gone. It is
+  if its key is destroyed, and (architect default) nothing was confirmed in the last 7 days, because two cluster admins can destroy the key of a tenant that is there and says nothing (`I-K22`), and
+  a tenant that destroyed it itself may still fetch its last records. The server asks the keyservers and not its own copy, and refuses if none answers. It asks only if there is a pipeline, because
+  to ask for the key of a tenant that never had one makes one. A tenant with a pipeline that has stored nothing yet gets a key so, as it does when its receiver asks; it can then not choose a key of its own any more.
+  Nobody but the tenant's admin turns a pipeline on. The act is on record before it happens, in the tenant's stream, with
+  the name of the cluster admin. The answer says that it is off and no more, and a refusal not whether there is a pipeline.
+  What had waited for the receiver is then like other records: it counts towards the room, and what is past its time, or has no room, leaves within minutes. A hold keeps it, and HIPAA's six years for the events of (8) stay.
+  A server from before does not know that a tenant can be named here, and takes the own one: another reason to upgrade all first.
 - *On and off* are policy changes, on record before they happen. Off and on again is another pipeline, with the next
   number, and begins from the beginning. A confirmation names the number, and so do the commands that turn it and that give a segment up, so
   one from before does not count.

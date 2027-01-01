@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -3380,7 +3380,7 @@
+@@ -3820,7 +3820,7 @@
      use kiseki_control::grpc::authz::CallerRole;
      match role {
          CallerRole::ClusterAdmin => kiseki_transport::roles::admin_identity(cert),
 -        CallerRole::Tenant(_) => kiseki_transport::roles::tenant_admin_name(cert),
 +        CallerRole::Tenant(_) => None,
+         CallerRole::AuditReceiver(_) => kiseki_transport::roles::audit_receiver_name(cert),
          CallerRole::Sre | CallerRole::Unknown => None,
      }
- }

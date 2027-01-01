@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -3767,7 +3767,7 @@
+         // tenant admin's certificate is; a workload's is not.
+         None => tenant_admin_identity(cert)
+             .map(CallerRole::Tenant)
+-            .or_else(|| audit_receiver_identity(cert).map(CallerRole::AuditReceiver))
++            .or_else(|| audit_receiver_identity(cert).map(|_| CallerRole::Unknown))
+             .unwrap_or(CallerRole::Unknown),
+     }
+ }

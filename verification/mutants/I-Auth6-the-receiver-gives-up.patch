@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -341,7 +341,7 @@
+         &self,
+         request: Request<pb::GiveUpRecordsRequest>,
+     ) -> Result<Response<pb::GiveUpRecordsResponse>, Status> {
+-        let tenant = require_tenant_admin(&request)?;
++        let tenant = super::authz::require_receiver(&request)?;
+         let actor = control_actor(&request);
+         let asked = request.into_inner();
+         let segment = Uuid::parse_str(&asked.segment)

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -247,9 +247,6 @@
+         let keeper = Arc::clone(self.keeper()?);
+         self.ready_records().await?;
+         let for_cluster = by == RecordHolder::Cluster;
+-        if for_cluster {
+-            self.may_end_for(tenant, on, &keeper).await?;
+-        }
+         let action = ControlAuditAction::SetRecordPipeline { tenant, on };
+         let done = Arc::clone(&keeper);
+         audited(recorder, actor, action, move || async move {

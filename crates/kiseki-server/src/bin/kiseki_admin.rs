@@ -1304,6 +1304,7 @@ fn print_usage() {
          \x20 operation-records limits [node <id>] [<n> days] [<n> percent]\n\
          \x20 operation-records pipeline show|on|off   No record leaves before the tenant's\n\
          \x20                                receiver has it\n\
+         \x20 operation-records pipeline off <tenant>   A cluster admin, once its key is destroyed\n\
          \x20 operation-records receive <directory> [once]   Be that receiver\n\
          \x20 operation-records pipeline give-up <node> <segment>   It goes on without this one\n\
          \x20 operation-records pipeline waiting   For whom how much waits, for a cluster admin\n\

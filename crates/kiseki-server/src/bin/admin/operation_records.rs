@@ -28,7 +28,7 @@ pub enum Step {
 
 const TAKES: &str = "operation-records takes `show`, `reads on|off [<bucket>]`, `first on|off`, \
                      `read <from> [<to>]`, `hold show|on|off [<tenant>]`, `limits show`, \
-                     `limits [node <id>] [<n> days] [<n> percent]`, `limits events <n> days`, `pipeline show|on|off|waiting`, \
+                     `limits [node <id>] [<n> days] [<n> percent]`, `limits events <n> days`, `pipeline show|on|off|waiting`, `pipeline off <tenant>`, \
                      `pipeline give-up <node> <segment>` or `receive <directory> [once]`";
 
 /// The words after `operation-records`.

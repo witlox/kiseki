@@ -1,11 +1,11 @@
 --- a/crates/kiseki-control/src/grpc/operation_records.rs
 +++ b/crates/kiseki-control/src/grpc/operation_records.rs
-@@ -217,7 +217,7 @@
+@@ -240,7 +240,7 @@
          &self,
          request: Request<pb::SetRecordPipelineRequest>,
      ) -> Result<Response<pb::RecordPipeline>, Status> {
--        let tenant = require_tenant_admin(&request)?;
-+        let tenant = require_tenant_admin(&request).unwrap_or(OrgId(uuid::Uuid::nil()));
+-        let (tenant, by) = held_by(&request, request.get_ref().tenant_id.as_ref())?;
++        let (tenant, by) = held_by(&request, request.get_ref().tenant_id.as_ref()).unwrap_or((OrgId(uuid::Uuid::nil()), RecordHolder::Tenant));
          let on = request.get_ref().on;
          let actor = control_actor(&request);
          let recorder = Arc::clone(self.require_audit("SetRecordPipeline")?);

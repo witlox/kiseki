@@ -324,6 +324,12 @@ impl MtlsCerts {
         self.mint_cert("tenant-admin", "tenant-admin", Some(&san))
     }
 
+    /// The program that fetches the audit records of `tenant` (ADR-009 §7).
+    pub fn mint_audit_receiver_cert(&self, tenant: &str) -> TenantClientCert {
+        let san = format!("spiffe://kiseki/tenant/{tenant}");
+        self.mint_cert("collector", "audit-receiver", Some(&san))
+    }
+
     fn mint_cert(&self, common_name: &str, ou: &str, san_uri: Option<&str>) -> TenantClientCert {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         if let Some(uri) = san_uri {

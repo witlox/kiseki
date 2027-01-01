@@ -35,6 +35,16 @@ pub struct RecordsSettings {
 /// The records themselves, part by part.
 pub type Parts = tonic::codegen::BoxStream<kiseki_proto::v1::OperationRecordsPart>;
 
+/// Who keeps the keys of tenants.
+#[tonic::async_trait]
+pub trait DestroyedKeys: Send + Sync {
+    /// Whether the key of `tenant` was destroyed, which is for good.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE`: nobody could tell.
+    async fn is_destroyed(&self, tenant: OrgId) -> Result<bool, Status>;
+}
+
 /// Where the records are. Every node can read them.
 #[tonic::async_trait]
 pub trait RecordsReader: Send + Sync {

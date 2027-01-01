@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -290,7 +290,7 @@
+     let mut all = cert.subject().iter_organizational_unit();
+     Some(all.any(|ou| {
+         ou.as_str()
+-            .map_or(true, |ou| letters(ou) == letters(OU_AUDIT_RECEIVER))
++            .map_or(false, |ou| letters(ou) == letters(OU_AUDIT_RECEIVER))
+     }))
+ }
+ 

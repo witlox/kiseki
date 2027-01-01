@@ -257,7 +257,8 @@ the certificate's one canonical SAN `spiffe://kiseki/tenant/<org_id>`
 certificate has the tenant SAN plus `OU=tenant-admin`. A certificate with
 the tenant SAN and no role OU is a workload's, with data access only: it
 is not a tenant admin for `ControlService`, and it may not acknowledge or
-run a crypto-shred.
+run a crypto-shred. A third kind, with `OU=audit-receiver` (2027-01-01), only
+fetches the tenant's audit records (ADR-009 §7), and has no data access.
 
 ### C2: Per-device I/O stats added
 

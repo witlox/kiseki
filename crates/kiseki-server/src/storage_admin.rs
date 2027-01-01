@@ -3786,11 +3786,14 @@ where
 /// `ControlService`'s role, from the client certificate (ADR-025
 /// §"Authorization model"): the admin OU is a cluster admin; a tenant
 /// admin's certificate (the tenant SAN plus `OU=tenant-admin`, D26a-ii) is
-/// tenant-level; anything else, a tenant workload's included, is unknown.
+/// tenant-level; `OU=audit-receiver` with that SAN may fetch the tenant's
+/// audit records; anything else, a tenant workload's included, is unknown.
 #[must_use]
 pub fn control_role_for(leaf: Option<&[u8]>) -> kiseki_control::grpc::authz::CallerRole {
     use kiseki_control::grpc::authz::CallerRole;
-    use kiseki_transport::roles::{admin_role, tenant_admin_identity, AdminRole};
+    use kiseki_transport::roles::{
+        admin_role, audit_receiver_identity, tenant_admin_identity, AdminRole,
+    };
     let Some(cert) = leaf else {
         return CallerRole::Unknown;
     };
@@ -3801,7 +3804,10 @@ pub fn control_role_for(leaf: Option<&[u8]>) -> kiseki_control::grpc::authz::Cal
         // any workload's) was `TenantAdmin` of nothing in particular, and
         // the tenant methods checked no role at all. Since D26a-ii only a
         // tenant admin's certificate is; a workload's is not.
-        None => tenant_admin_identity(cert).map_or(CallerRole::Unknown, CallerRole::Tenant),
+        None => tenant_admin_identity(cert)
+            .map(CallerRole::Tenant)
+            .or_else(|| audit_receiver_identity(cert).map(CallerRole::AuditReceiver))
+            .unwrap_or(CallerRole::Unknown),
     }
 }
 
@@ -3815,6 +3821,7 @@ fn control_identity_for(
     match role {
         CallerRole::ClusterAdmin => kiseki_transport::roles::admin_identity(cert),
         CallerRole::Tenant(_) => kiseki_transport::roles::tenant_admin_name(cert),
+        CallerRole::AuditReceiver(_) => kiseki_transport::roles::audit_receiver_name(cert),
         CallerRole::Sre | CallerRole::Unknown => None,
     }
 }
@@ -4392,6 +4399,16 @@ mod tests {
             Some("CN=caller")
         );
         assert_eq!(who("sre-on-call", CallerRole::Sre), None);
+        // ADR-009 §7: so does what the receiver of its audit records confirms.
+        let receiver = control_role_for(Some(&cert(Some("audit-receiver"), Some(&san))));
+        assert_eq!(
+            receiver,
+            CallerRole::AuditReceiver(kiseki_common::ids::OrgId(org))
+        );
+        assert_eq!(
+            who("audit-receiver", receiver),
+            Some(format!("tenant {org} audit receiver CN=caller"))
+        );
         // D26a-ii: the same tenant SAN without the OU is a workload's.
         assert_eq!(
             control_role_for(Some(&cert(
