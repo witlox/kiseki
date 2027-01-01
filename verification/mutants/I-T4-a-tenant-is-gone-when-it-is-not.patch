@@ -1,0 +1,13 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -295,9 +295,7 @@
+         }
+         let keys = self.destroyed_keys.as_ref();
+         let keys = keys.ok_or_else(|| Status::unimplemented("this server knows no tenant keys"))?;
+-        if !keys.is_destroyed(tenant).await? {
+-            return Err(not_so());
+-        }
++        let _ = keys.is_destroyed(tenant).await?;
+         // A clock that is behind refuses too.
+         if now.last_ms > 0 && now_ms().saturating_sub(now.last_ms) < STILL_THERE_MS {
+             return Err(Status::failed_precondition(

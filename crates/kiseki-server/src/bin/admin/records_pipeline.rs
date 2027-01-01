@@ -23,8 +23,8 @@ use super::{on_control_leader, ServerTarget};
 pub enum Pipeline {
     /// Print whether there is one, and up to when it has everything.
     Show,
-    /// Turn it on or off.
-    Turn(bool),
+    /// Turn it on or off. A cluster admin turns off that of a tenant whose key is destroyed.
+    Turn(bool, Option<String>),
     /// Go on without this segment of this node.
     GiveUp(u64, String),
     /// Print for whom something waits.
@@ -38,8 +38,12 @@ pub fn parse(words: &[&str]) -> Option<Pipeline> {
     let into = |directory: &str, once| Some(Pipeline::Receive(directory.into(), once));
     match words {
         ["pipeline", "show"] => Some(Pipeline::Show),
-        ["pipeline", "on"] => Some(Pipeline::Turn(true)),
-        ["pipeline", "off"] => Some(Pipeline::Turn(false)),
+        ["pipeline", "on"] => Some(Pipeline::Turn(true, None)),
+        ["pipeline", "off"] => Some(Pipeline::Turn(false, None)),
+        ["pipeline", "off", tenant] => {
+            let tenant = uuid::Uuid::parse_str(tenant).ok()?.to_string();
+            Some(Pipeline::Turn(false, Some(tenant)))
+        }
         ["pipeline", "give-up", node, segment] => {
             let segment = uuid::Uuid::parse_str(segment).ok()?.to_string();
             Some(Pipeline::GiveUp(node.parse().ok()?, segment))
@@ -411,10 +415,10 @@ pub fn run(what: &Pipeline, control: &ServerTarget, json: bool) -> Result<String
             })?;
             Ok(pipeline_shown(&now, json))
         }
-        Pipeline::Turn(on) => {
-            let on = *on;
+        Pipeline::Turn(on, tenant) => {
             let now = on_control_leader(control, |channel| async move {
-                let ask = pb::SetRecordPipelineRequest { on };
+                let tenant_id = tenant.clone().map(|value| pb::OrgId { value });
+                let ask = pb::SetRecordPipelineRequest { on: *on, tenant_id };
                 let now = Client::new(channel).set_record_pipeline(ask).await?;
                 Ok(now.into_inner())
             })?;
@@ -460,8 +464,20 @@ mod tests {
     fn the_words_say_what_is_meant() {
         for (words, meant) in [
             (&["pipeline", "show"][..], Some(Pipeline::Show)),
-            (&["pipeline", "on"], Some(Pipeline::Turn(true))),
-            (&["pipeline", "off"], Some(Pipeline::Turn(false))),
+            (&["pipeline", "on"], Some(Pipeline::Turn(true, None))),
+            (&["pipeline", "off"], Some(Pipeline::Turn(false, None))),
+            (
+                &["pipeline", "off", "00000000-0000-0000-0000-0000000000A1"],
+                Some(Pipeline::Turn(
+                    false,
+                    Some("00000000-0000-0000-0000-0000000000a1".into()),
+                )),
+            ),
+            (&["pipeline", "off", "acme"], None),
+            (
+                &["pipeline", "on", "00000000-0000-0000-0000-0000000000a1"],
+                None,
+            ),
             (&["pipeline", "waiting"], Some(Pipeline::Waiting)),
             (
                 &["pipeline", "give-up", "3", ID],

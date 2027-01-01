@@ -761,6 +761,7 @@ kiseki-admin operation-records limits show
 kiseki-admin operation-records limits [node <id>] [<n> days] [<n> percent]
 kiseki-admin operation-records limits events <n> days
 kiseki-admin operation-records pipeline show|on|off
+kiseki-admin operation-records pipeline off <tenant>
 kiseki-admin operation-records receive <directory> [once]
 kiseki-admin operation-records pipeline give-up <node> <segment>
 kiseki-admin operation-records pipeline waiting
@@ -831,7 +832,7 @@ With the `pipeline` on, no record of your tenant, of an operation or of what els
 receiver is any program that calls `FetchOperationRecords` and `ConfirmOperationRecords`; `receive` is one that comes with
 kiseki. It writes the records into files of JSON lines in `<directory>`, as `read --json` prints them, confirms what is on
 the disk, and asks again every minute. With `once` it ends when there is nothing more, and with an error if that is not all. Without
-it, it ends only if somebody has to do something: the pipeline is off, the certificate is not that of the tenant's admin, or the disk refuses. What
+it, it ends only if somebody has to do something: the pipeline is off, the certificate is not one for this, or the disk refuses. What
 else goes wrong it prints, and tries again. Give it more than one address with `--control`; it goes on with the next one.
 
 - A file that ends in `.jsonl` is whole. Take files away as you like; the receiver never reads them again. Only its owner can read it.
@@ -841,13 +842,17 @@ else goes wrong it prints, and tries again. Give it more than one address with `
 - A record can come twice: tell it by `node`, `sequence` and `at`, or by `event`. The last line about a gap that begins at the same time replaces
   the earlier ones.
 - **Run one receiver for a tenant.** What one confirms another may never get.
-- **It holds the certificate of the tenant's admin, which can also destroy the tenant's key.** Run it where you would keep that certificate.
+- **Give it a certificate of its own**, with the tenant's SAN, `OU=audit-receiver` and a name. With it one can fetch and confirm these records, and see how far the
+  pipeline is, but not turn it, give anything up, read data or change anything. The certificate of the tenant's admin works too, and can also destroy the tenant's key.
+  Issue the new kind only when all servers are upgraded.
 - While no receiver comes, records stay beyond their 30 days, until your tenant has no more room for records. Then new ones are missing, and
   the audit log says so. `pipeline show` says up to when each node's records are confirmed, up to which number the events, and by whom last.
 - If records of a node cannot be read, nothing after them is confirmed either. Most often that passes. If it does not, `pipeline give-up` goes
   on without that one segment; the receiver names it, and the next file has a line with `"given_up": true` in the place of its records. To give one up, and to turn the pipeline on or off, is recorded.
 - Off and on again begins from the beginning.
-- `pipeline waiting` is for a cluster admin: for which tenants how much waits, and since when. They cannot turn a tenant's pipeline off.
+- `pipeline waiting` is for a cluster admin: for which tenants how much waits, and since when. They cannot turn a tenant's pipeline off, unless the tenant is gone: its key
+  is destroyed, and its receiver has confirmed nothing for 7 days. Then `pipeline off <tenant>` does it, and is recorded with the admin's name. **What had waited is not kept for the receiver any more**: records that are
+  older than the limit, or have no room, leave within minutes. If they are still needed, set `hold on <tenant>` first.
 
 ### tenant
 

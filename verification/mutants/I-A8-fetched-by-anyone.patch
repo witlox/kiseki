@@ -1,11 +1,11 @@
 --- a/crates/kiseki-control/src/grpc/operation_records.rs
 +++ b/crates/kiseki-control/src/grpc/operation_records.rs
-@@ -253,7 +253,7 @@
+@@ -312,7 +312,7 @@
          &self,
          request: Request<pb::FetchOperationRecordsRequest>,
      ) -> Result<Response<Parts>, Status> {
--        let tenant = require_tenant_admin(&request)?;
-+        let tenant = require_tenant_admin(&request).unwrap_or(OrgId(uuid::Uuid::nil()));
+-        let tenant = require_receiver(&request)?;
++        let tenant = require_receiver(&request).unwrap_or(OrgId(uuid::Uuid::nil()));
          let events = request.into_inner().events;
          Ok(Response::new(self.reader()?.fetch(tenant, events).await?))
      }

@@ -4,6 +4,8 @@
 use super::records::{all_on_record, complete_trail, now_ms, told_by, trail, Asked, Load};
 use super::*;
 use crate::steps::client_mount::OWNER;
+use crate::steps::mtls_certs::{MtlsCerts, TenantClientCert};
+use crate::steps::multi_node_admin::tenant_audit_events_on_node;
 use crate::steps::s3_keys::{admin_ends, admin_with};
 use std::sync::atomic::AtomicU64;
 
@@ -202,16 +204,80 @@ async fn when_pipeline(w: &mut KisekiWorld) {
     );
 }
 
-/// Twice, as one that is asked every minute: the second time only what is new.
+/// Whose key is destroyed in the scenario below. No other uses it.
+const GONE: uuid::Uuid = uuid::Uuid::from_u128(0x90e);
+
+fn pipeline_of_gone(
+    w: &KisekiWorld,
+    who: &TenantClientCert,
+    words: &[&str],
+) -> Result<serde_json::Value, String> {
+    let words = [&["operation-records", "pipeline"], words].concat();
+    admin_with(w, who, 0, &words)
+}
+
+#[when("the admin of a tenant without data turns the pipeline of its records on")]
+async fn when_pipeline_of_another(w: &mut KisekiWorld) {
+    let own = mtls(w).mint_tenant_admin_cert(&GONE.to_string());
+    let now = pipeline_of_gone(w, &own, &["on"]).expect("on");
+    assert_eq!(now["on"], true, "{now}");
+}
+
+#[then("no cluster admin turns that pipeline off")]
+async fn then_not_by_the_cluster(w: &mut KisekiWorld) {
+    let op = mtls(w).mint_admin_cert("ops-records");
+    let refused = pipeline_of_gone(w, &op, &["off", &GONE.to_string()]);
+    let refused = refused.expect_err("it is the tenant's");
+    assert!(refused.contains("whose key is destroyed"), "{refused}");
+}
+
+#[when("that tenant's keys are shredded at the cluster's keyserver")]
+async fn when_gone(w: &mut KisekiWorld) {
+    crate::steps::client_mount::shred(w, GONE).await;
+}
+
+#[then("a cluster admin turns the pipeline off, and the tenant's trail says who")]
+async fn then_by_the_cluster(w: &mut KisekiWorld) {
+    let gone = GONE.to_string();
+    let op = mtls(w).mint_admin_cert("ops-records");
+    // A node asks the keyservers once a second at most, and refused a moment ago.
+    let until = Instant::now() + Duration::from_secs(10);
+    let now = loop {
+        match pipeline_of_gone(w, &op, &["off", &gone]) {
+            Ok(now) => break now,
+            Err(why) => assert!(Instant::now() < until, "off: {why}"),
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    assert_eq!(now["on"], false, "{now}");
+    let off = |e: &serde_json::Value| {
+        e["description"] == "SetRecordPipeline, off: applied" && e["actor"] == "CN=ops-records"
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let trail = tenant_audit_events_on_node(cluster(w).node(1), &gone).await;
+        if trail.iter().any(off) {
+            break;
+        }
+        assert!(Instant::now() < until, "{trail:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn mtls(w: &KisekiWorld) -> &MtlsCerts {
+    cluster(w).mtls_certs().expect("an mTLS cluster")
+}
+
+/// Twice, as one that is asked every minute: the second time only what is new. It has its own certificate.
 #[when("the tenant's receiver fetches what there is")]
 async fn when_received(w: &mut KisekiWorld) {
     let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
-    let admin = certs.mint_tenant_admin_cert(&OWNER.to_string());
+    let receiver = certs.mint_audit_receiver_cert(&OWNER.to_string());
     let into = tempfile::tempdir().expect("a directory");
     let path = into.path().to_str().expect("a path");
     for node in [0, 1] {
         let receive = ["operation-records", "receive", path, "once"];
-        let (told, ended) = admin_ends(w, &admin, node, &receive);
+        let (told, ended) = admin_ends(w, &receiver, node, &receive);
         assert!(ended.is_ok(), "{told}: {ended:?}");
         for file in std::fs::read_dir(into.path()).expect("a directory") {
             let file = file.expect("a file").path();
@@ -221,7 +287,14 @@ async fn when_received(w: &mut KisekiWorld) {
         }
     }
     let now = as_admin(w, &["pipeline", "show"]).expect("an answer");
-    assert!(now["last_confirmed"].is_string(), "{now}");
+    let by = format!("tenant {OWNER} audit receiver CN=collector");
+    assert!(
+        now["last_confirmed"].is_string() && now["by"] == by,
+        "{now}"
+    );
+    let refused = admin_with(w, &receiver, 0, &["operation-records", "pipeline", "off"]);
+    let refused = refused.expect_err("the receiver turned it off");
+    assert!(refused.contains("OU=tenant-admin"), "{refused}");
 }
 
 /// The first of them is older than the pipeline, or is that it was turned on.

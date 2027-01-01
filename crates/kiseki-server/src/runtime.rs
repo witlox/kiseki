@@ -4549,6 +4549,8 @@ pub async fn run_main(
         );
         let keeper = crate::operation_records::keeping::Keeping(way.clone());
         control_grpc = control_grpc.with_records_keeper(Arc::new(keeper));
+        let keys = crate::operation_records::keeping::Destroyed(Arc::clone(&tenant_key_cache));
+        control_grpc = control_grpc.with_destroyed_keys(Arc::new(keys));
         control_grpc = control_grpc.with_records_reader(Arc::new(
             crate::operation_records::reading::Reading {
                 way: kiseki_audit::operations::group::Asked(way),

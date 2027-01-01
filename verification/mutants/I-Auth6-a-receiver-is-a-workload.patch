@@ -1,0 +1,12 @@
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -272,9 +272,6 @@
+ /// ([`audit_receiver_identity`]), whatever other OU it has.
+ #[must_use]
+ pub fn tenant_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
+-    if may_be_receiver(cert_der)? {
+-        return None;
+-    }
+     tenant_named(cert_der)
+ }
+ 

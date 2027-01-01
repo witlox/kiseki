@@ -1,5 +1,6 @@
-//! The calls for [`crate::operation_records`]. Only the tenant's own admin has them: a
-//! cluster admin who could turn the switches could read a tenant's data without a record.
+//! The calls for [`crate::operation_records`]. Only the tenant's own admin has most of them: a
+//! cluster admin who could turn the switches could read a tenant's data without a record. Some are
+//! for the receiver of the records as well, some for a cluster admin.
 
 use std::sync::Arc;
 
@@ -8,7 +9,9 @@ use kiseki_proto::v1 as pb;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::authz::{extract_role, require_admin, require_tenant_admin, CallerRole};
+use super::authz::{
+    extract_role, require_admin, require_receiver, require_tenant_admin, CallerRole,
+};
 use super::control_service::{asked_namespace, control_actor, org_id_of, ControlGrpc};
 use crate::control_audit::{audited, ControlAuditAction};
 use crate::operation_records::{
@@ -34,7 +37,7 @@ fn held_by<T>(
     }
     let tenant = require_tenant_admin(request)?;
     if named.is_some_and(|named| named != tenant) {
-        let why = "a tenant's admin holds the records of the own tenant only";
+        let why = "a tenant's admin does this for the records of the own tenant only";
         return Err(Status::permission_denied(why));
     }
     Ok((tenant, RecordHolder::Tenant))
@@ -211,17 +214,25 @@ impl ControlGrpc {
     }
 }
 
+/// A tenant whose receiver came within a week is not gone, whatever became of its key.
+const STILL_THERE_MS: u64 = 7 * 24 * 3600 * 1000;
+
+fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// More nodes than any cluster has.
 const FETCHED_MAX: usize = 4096;
 
 /// The pipeline (ADR-009 §7). It is the tenant's: a cluster admin who could turn it off could let records
-/// leave that the tenant never had (`I-T4`).
+/// leave that the tenant never had (`I-T4`). They may once the tenant's key is destroyed.
 impl ControlGrpc {
     pub(super) async fn record_pipeline(
         &self,
         request: Request<pb::GetRecordPipelineRequest>,
     ) -> Result<Response<pb::RecordPipeline>, Status> {
-        let tenant = require_tenant_admin(&request)?;
+        let tenant = require_receiver(&request)?;
         Ok(Response::new(self.keeper()?.pipeline(tenant).await?))
     }
 
@@ -229,18 +240,26 @@ impl ControlGrpc {
         &self,
         request: Request<pb::SetRecordPipelineRequest>,
     ) -> Result<Response<pb::RecordPipeline>, Status> {
-        let tenant = require_tenant_admin(&request)?;
+        let (tenant, by) = held_by(&request, request.get_ref().tenant_id.as_ref())?;
         let on = request.get_ref().on;
         let actor = control_actor(&request);
         let recorder = Arc::clone(self.require_audit("SetRecordPipeline")?);
         let keeper = Arc::clone(self.keeper()?);
         self.ready_records().await?;
+        let for_cluster = by == RecordHolder::Cluster;
+        if for_cluster {
+            self.may_end_for(tenant, on, &keeper).await?;
+        }
         let action = ControlAuditAction::SetRecordPipeline { tenant, on };
         let done = Arc::clone(&keeper);
         audited(recorder, actor, action, move || async move {
             done.set_pipeline(tenant, on).await
         })
         .await?;
+        if for_cluster {
+            // How far it was, and who of the tenant fetched, is the tenant's.
+            return Ok(Response::new(pb::RecordPipeline::default()));
+        }
         let now = keeper.pipeline(tenant).await.map_err(|why| {
             let is = if on { "on" } else { "off" };
             let why = why.message();
@@ -249,11 +268,51 @@ impl ControlGrpc {
         Ok(Response::new(now))
     }
 
+    /// A cluster admin ends a pipeline only if there is one and nobody is left whose it is: the
+    /// tenant's key is destroyed, which is for good, and no receiver has come for a week. A refusal
+    /// does not say whether a tenant that is there has a pipeline.
+    async fn may_end_for(
+        &self,
+        tenant: OrgId,
+        on: bool,
+        keeper: &Arc<dyn RecordsKeeper>,
+    ) -> Result<(), Status> {
+        if on {
+            return Err(Status::permission_denied(
+                "only the tenant's admin turns the pipeline of its records on (I-T4)",
+            ));
+        }
+        // First this: who asks for the keys of a tenant that never had any makes them.
+        let not_so = || {
+            Status::failed_precondition(
+                "a cluster admin turns off the pipeline of a tenant whose key is destroyed (I-T4): \
+                 this one still has its key, or has no pipeline",
+            )
+        };
+        let now = keeper.pipeline(tenant).await?;
+        if !now.on {
+            return Err(not_so());
+        }
+        let keys = self.destroyed_keys.as_ref();
+        let keys = keys.ok_or_else(|| Status::unimplemented("this server knows no tenant keys"))?;
+        if !keys.is_destroyed(tenant).await? {
+            return Err(not_so());
+        }
+        // A clock that is behind refuses too.
+        if now.last_ms > 0 && now_ms().saturating_sub(now.last_ms) < STILL_THERE_MS {
+            return Err(Status::failed_precondition(
+                "the tenant's key is destroyed, but its receiver has fetched records in the last 7 days: \
+                 try again when none has come for that long",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn fetch_records(
         &self,
         request: Request<pb::FetchOperationRecordsRequest>,
     ) -> Result<Response<Parts>, Status> {
-        let tenant = require_tenant_admin(&request)?;
+        let tenant = require_receiver(&request)?;
         let events = request.into_inner().events;
         Ok(Response::new(self.reader()?.fetch(tenant, events).await?))
     }
@@ -264,7 +323,7 @@ impl ControlGrpc {
         &self,
         request: Request<pb::ConfirmOperationRecordsRequest>,
     ) -> Result<Response<pb::ConfirmOperationRecordsResponse>, Status> {
-        let tenant = require_tenant_admin(&request)?;
+        let tenant = require_receiver(&request)?;
         let by = control_actor(&request);
         let pb::ConfirmOperationRecordsRequest { fetched, events } = request.into_inner();
         if fetched.len() > FETCHED_MAX {

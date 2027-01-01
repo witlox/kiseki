@@ -132,6 +132,11 @@ may have been recorded whose secret nobody has: list the keys, and revoke it.
 Over TLS S3 takes such a key or a tenant's certificate
 ([ADR-058](../decisions/adr/058-s3-access-keys.md)).
 
+`GetRecordPipeline`, `FetchOperationRecords` and `ConfirmOperationRecords` also take the certificate of the
+tenant's audit receiver (`OU=audit-receiver`), which is refused everywhere else. `SetRecordPipeline` is for
+the tenant's own admin. A cluster admin names the tenant in `tenant_id`, and can turn its pipeline off once
+the tenant's key is destroyed and nothing was confirmed for 7 days; before that the answer is `FAILED_PRECONDITION`.
+
 `ListUnnamedObjects`, `NameUnnamedObject` and `RemoveUnnamedObject` are for the
 tenant's own admin too. They are about the objects that no name leads to
 ([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md) D1; see

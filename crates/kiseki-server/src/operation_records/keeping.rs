@@ -17,6 +17,23 @@ use uuid::Uuid;
 /// Over the audit group at the end of this way.
 pub struct Keeping<L>(pub L);
 
+/// The keys that this node gets from the keyservers.
+pub struct Destroyed(pub std::sync::Arc<kiseki_gateway::tenant_key_cache::TenantKeyCache>);
+
+#[tonic::async_trait]
+impl kiseki_control::operation_records::DestroyedKeys for Destroyed {
+    async fn is_destroyed(&self, tenant: OrgId) -> Result<bool, Status> {
+        use kiseki_composition::sealing::DeltaCodecError;
+        match self.0.key_age(tenant).await {
+            Ok(_) => Ok(false),
+            Err(DeltaCodecError::TenantShredded) => Ok(true),
+            Err(_) => Err(Status::unavailable(
+                "no keyserver says whether the tenant's key is destroyed",
+            )),
+        }
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn unavailable(why: NotTaken) -> Status {
     Status::unavailable(why.to_string())
@@ -363,6 +380,42 @@ mod tests {
             keeping.hold(tenant, by, on).await.unwrap();
             assert_eq!(holders().await, now);
         }
+    }
+
+    /// `I-T4`: a tenant is gone if the keyservers say so, and not because they say nothing.
+    #[tokio::test]
+    async fn only_the_keyservers_say_that_a_tenant_is_gone() {
+        use kiseki_composition::sealing::DeltaCodecError;
+        use kiseki_gateway::tenant_key_cache::{
+            TenantKeyCache, TenantKeyFetcher, TenantKeyMaterial,
+        };
+        struct Says(Mutex<Option<DeltaCodecError>>);
+        #[async_trait::async_trait]
+        impl TenantKeyFetcher for Says {
+            async fn fetch(&self, _: OrgId) -> Result<TenantKeyMaterial, DeltaCodecError> {
+                let says = *self.0.lock().unwrap();
+                says.map_or_else(
+                    || Ok(TenantKeyMaterial::new([(1, [1; 32])].into(), [2; 32]).unwrap()),
+                    Err,
+                )
+            }
+        }
+        let tenant = OrgId(Uuid::from_u128(1));
+        let asked = |says| async move {
+            let keys = std::sync::Arc::new(Says(Mutex::new(says)));
+            let minute = std::time::Duration::from_secs(60);
+            let cache = TenantKeyCache::new(keys, std::sync::Arc::new(|| None), minute);
+            kiseki_control::operation_records::DestroyedKeys::is_destroyed(
+                &Destroyed(std::sync::Arc::new(cache)),
+                tenant,
+            )
+            .await
+            .map_err(|e| e.code())
+        };
+        assert_eq!(asked(None).await, Ok(false));
+        assert_eq!(asked(Some(DeltaCodecError::TenantShredded)).await, Ok(true));
+        let away = asked(Some(DeltaCodecError::KeyUnavailable)).await;
+        assert_eq!(away, Err(Code::Unavailable));
     }
 
     /// What an admin sees is what the ledger has.

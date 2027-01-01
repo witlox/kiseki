@@ -1,0 +1,12 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -290,9 +290,6 @@
+             )
+         };
+         let now = keeper.pipeline(tenant).await?;
+-        if !now.on {
+-            return Err(not_so());
+-        }
+         let keys = self.destroyed_keys.as_ref();
+         let keys = keys.ok_or_else(|| Status::unimplemented("this server knows no tenant keys"))?;
+         if !keys.is_destroyed(tenant).await? {

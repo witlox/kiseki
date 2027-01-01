@@ -136,8 +136,9 @@ service ControlService {
   // None of a tenant's records leaves while it, or a cluster admin, holds them.
   rpc GetRecordHold(GetRecordHoldRequest) returns (RecordHold);
   rpc SetRecordHold(SetRecordHoldRequest) returns (RecordHold);
-  // A tenant's pipeline (ADR-009 §7): none of its records leaves before the receiver, a program that
-  // holds the certificate of the tenant's admin, has said that it has it. There is one receiver.
+  // A tenant's pipeline (ADR-009 §7): none of its records leaves before the receiver, a program with a
+  // certificate of its own (OU=audit-receiver), has said that it has it. There is one receiver. It may call
+  // GetRecordPipeline, FetchOperationRecords and ConfirmOperationRecords, as the tenant's admin may.
   rpc GetRecordPipeline(GetRecordPipelineRequest) returns (RecordPipeline);
   rpc SetRecordPipeline(SetRecordPipelineRequest) returns (RecordPipeline);
   // What the receiver has not confirmed yet. Asked of any node.
@@ -935,6 +936,10 @@ message GetRecordPipelineRequest {}
 message SetRecordPipelineRequest {
   // To turn it on again after it was off begins from the beginning.
   bool on = 1;
+  // For a cluster admin: whose. They can turn it off once the tenant's key is destroyed and its
+  // receiver has confirmed nothing for 7 days. The answer then says only that it is off. A tenant's
+  // admin leaves it out.
+  OrgId tenant_id = 2;
 }
 
 message RecordPipeline {

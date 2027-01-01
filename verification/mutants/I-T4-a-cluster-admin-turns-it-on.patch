@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/operation_records.rs
++++ b/crates/kiseki-control/src/grpc/operation_records.rs
+@@ -277,7 +277,7 @@
+         on: bool,
+         keeper: &Arc<dyn RecordsKeeper>,
+     ) -> Result<(), Status> {
+-        if on {
++        if on && false {
+             return Err(Status::permission_denied(
+                 "only the tenant's admin turns the pipeline of its records on (I-T4)",
+             ));

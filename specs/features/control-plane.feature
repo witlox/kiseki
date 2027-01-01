@@ -220,6 +220,16 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     And the receiver has a record of every write, once
     And the receiver has the tenant's own events too, once
 
+  # ADR-009 §7 (owner, 2027-01-01, G75). A tenant that is gone cannot turn its pipeline off.
+  # Mutant: I-T4-a-tenant-is-gone-when-it-is-not.
+  @integration
+  Scenario: A cluster admin ends the pipeline of a tenant whose key is destroyed, and no other (I-T4, I-A8)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    When the admin of a tenant without data turns the pipeline of its records on
+    Then no cluster admin turns that pipeline off
+    When that tenant's keys are shredded at the cluster's keyserver
+    Then a cluster admin turns the pipeline off, and the tenant's trail says who
+
   # ADR-009 §4 (2026-12-29), the ceiling. Nothing that is held is removed for it, so new
   # records have to stay out. Mutant: I-A8-nobody-is-told.
   @integration @s3 @lemma:I-A8

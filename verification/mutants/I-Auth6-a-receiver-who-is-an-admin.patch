@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -394,7 +394,7 @@
+     ]
+     .iter()
+     .any(|ou| has_ou(cert_der, ou) != Some(false));
+-    let receiver = has_ou(cert_der, OU_AUDIT_RECEIVER)? && !admin;
++    let receiver = has_ou(cert_der, OU_AUDIT_RECEIVER)? /* */;
+     if receiver && has_name(cert_der) {
+         tenant_named(cert_der)
+     } else {

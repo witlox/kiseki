@@ -43,6 +43,10 @@ pub const OU_SRE_INCIDENT_RESPONSE: &str = "sre-incident-response";
 /// canonical SAN and no such OU is a workload's, with data access only.
 pub const OU_TENANT_ADMIN: &str = "tenant-admin";
 
+/// The subject OU of the program that fetches a tenant's audit records (ADR-009 §7; the
+/// owner's decision, 2027-01-01). It reaches nothing else: no data, and nothing of an admin's.
+pub const OU_AUDIT_RECEIVER: &str = "audit-receiver";
+
 /// An administrative role a certificate's subject OU names (ADR-025 §H5).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdminRole {
@@ -77,10 +81,14 @@ pub fn subject_cn(cert_der: &[u8]) -> Option<String> {
 
 /// The administrative role and identity (`"CN=<cn>"`) a certificate
 /// carries, or `None`: when it names none of the three role OUs, names
-/// more than one (no certificate holds two roles), or does not parse.
+/// more than one (no certificate holds two roles), is the receiver of a
+/// tenant's audit records, or does not parse.
 /// Matching is exact; there is no prefix matching (D29f).
 #[must_use]
 pub fn admin_role(cert_der: &[u8]) -> Option<(AdminRole, String)> {
+    if may_be_receiver(cert_der)? {
+        return None;
+    }
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
     let subject = cert.subject();
     let mut roles = subject
@@ -260,9 +268,41 @@ fn canonical_org_id(segment: &str) -> Option<uuid::Uuid> {
 /// workloads are not encoded in it), an id that is not a UUID in its one
 /// canonical spelling (lower-case, hyphenated), any of the
 /// three administrative OUs (D26a-viii), or a `spiffe://cluster/<role>/…` role URI: an admin or a cluster
-/// member never speaks for a tenant.
+/// member never speaks for a tenant. Nor does the receiver of a tenant's audit records
+/// ([`audit_receiver_identity`]), whatever other OU it has.
 #[must_use]
 pub fn tenant_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
+    if may_be_receiver(cert_der)? {
+        return None;
+    }
+    tenant_named(cert_der)
+}
+
+/// Whether the subject has [`OU_AUDIT_RECEIVER`], or one that somebody may have meant as that: in
+/// other letters, or that cannot be read. Taken for a workload's, such a certificate would have
+/// access to data.
+fn may_be_receiver(cert_der: &[u8]) -> Option<bool> {
+    let letters = |ou: &str| {
+        let all = ou.chars().filter(char::is_ascii_alphanumeric);
+        all.map(|c| c.to_ascii_lowercase()).collect::<String>()
+    };
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    let mut all = cert.subject().iter_organizational_unit();
+    Some(all.any(|ou| {
+        ou.as_str()
+            .map_or(true, |ou| letters(ou) == letters(OU_AUDIT_RECEIVER))
+    }))
+}
+
+/// Whether the subject has exactly this OU. `None`: the certificate cannot be read.
+fn has_ou(cert_der: &[u8], ou: &str) -> Option<bool> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    let mut all = cert.subject().iter_organizational_unit();
+    Some(all.any(|one| one.as_str().is_ok_and(|v| v == ou)))
+}
+
+/// The tenant in the SAN, for [`tenant_identity`] and [`audit_receiver_identity`].
+fn tenant_named(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
     // Any administrative OU, not only `admin` (D26a-viii): a tenant SAN
     // beside `OU=sre-on-call` passed both as a workload and as an SRE.
@@ -329,16 +369,34 @@ pub fn names_address(cert_der: &[u8], address: std::net::IpAddr) -> Option<bool>
 /// workload certificate of the same tenant.
 #[must_use]
 pub fn tenant_admin_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
-    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
-    let admin = cert
-        .subject()
-        .iter_organizational_unit()
-        .any(|ou| ou.as_str().is_ok_and(|v| v == OU_TENANT_ADMIN));
-    let named = || subject_cn(cert_der).is_some_and(|cn| !cn.is_empty());
     // The native listener asks this for each request: a workload's certificate is
     // read once for it.
-    if admin && named() {
+    if has_ou(cert_der, OU_TENANT_ADMIN)? && has_name(cert_der) {
         tenant_identity(cert_der)
+    } else {
+        None
+    }
+}
+
+fn has_name(cert_der: &[u8]) -> bool {
+    subject_cn(cert_der).is_some_and(|cn| !cn.is_empty())
+}
+
+/// The tenant whose audit records a certificate may fetch: it has the tenant's SAN, a name, and
+/// of the OUs that say what somebody is this one alone.
+#[must_use]
+pub fn audit_receiver_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
+    let admin = [
+        OU_TENANT_ADMIN,
+        OU_ADMIN,
+        OU_SRE_ON_CALL,
+        OU_SRE_INCIDENT_RESPONSE,
+    ]
+    .iter()
+    .any(|ou| has_ou(cert_der, ou) != Some(false));
+    let receiver = has_ou(cert_der, OU_AUDIT_RECEIVER)? && !admin;
+    if receiver && has_name(cert_der) {
+        tenant_named(cert_der)
     } else {
         None
     }
@@ -348,7 +406,20 @@ pub fn tenant_admin_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgI
 /// because two tenants may use one name. `None` as [`tenant_admin_identity`].
 #[must_use]
 pub fn tenant_admin_name(cert_der: &[u8]) -> Option<String> {
-    let tenant = tenant_admin_identity(cert_der)?;
+    name_within(cert_der, tenant_admin_identity(cert_der)?, "admin")
+}
+
+/// What the receiver of a tenant's audit records is called. `None` as [`audit_receiver_identity`].
+#[must_use]
+pub fn audit_receiver_name(cert_der: &[u8]) -> Option<String> {
+    name_within(
+        cert_der,
+        audit_receiver_identity(cert_der)?,
+        "audit receiver",
+    )
+}
+
+fn name_within(cert_der: &[u8], tenant: kiseki_common::ids::OrgId, what: &str) -> Option<String> {
     let mut cn = subject_cn(cert_der)?;
     // The audit log refuses an actor over 256 bytes. Two long names may begin alike.
     if let Some((cut, _)) = cn.char_indices().nth(40) {
@@ -359,7 +430,7 @@ pub fn tenant_admin_name(cert_der: &[u8]) -> Option<String> {
             let _ = write!(cn, "{byte:02x}");
         }
     }
-    Some(format!("tenant {} admin CN={cn}", tenant.0))
+    Some(format!("tenant {} {what} CN={cn}", tenant.0))
 }
 
 /// I-NG21's canonical tenant SAN prefix.
@@ -371,11 +442,13 @@ const TENANT_SAN_PREFIX: &str = "spiffe://kiseki/tenant/";
 /// connect. A certificate that carries any tenant SAN must name exactly
 /// `bootstrap`; otherwise another tenant's certificate would be served
 /// the bootstrap tenant's data. A certificate naming no tenant (an
-/// admin's, a cluster member's) is not refused here.
+/// admin's, a cluster member's) is not refused here, but that of the receiver
+/// of a tenant's audit records is.
 #[must_use]
 pub fn single_tenant_surface_admits(cert_der: &[u8], bootstrap: kiseki_common::ids::OrgId) -> bool {
-    names_a_tenant(cert_der)
-        .is_some_and(|names| !names || tenant_identity(cert_der) == Some(bootstrap))
+    may_be_receiver(cert_der) == Some(false)
+        && names_a_tenant(cert_der)
+            .is_some_and(|names| !names || tenant_identity(cert_der) == Some(bootstrap))
 }
 
 /// ADR-058 D3: whether a client certificate may connect to S3, which serves
@@ -384,7 +457,9 @@ pub fn single_tenant_surface_admits(cert_der: &[u8], bootstrap: kiseki_common::i
 /// and is nobody there without a signature.
 #[must_use]
 pub fn every_tenant_surface_admits(cert_der: &[u8]) -> bool {
-    names_a_tenant(cert_der).is_some_and(|names| !names || tenant_identity(cert_der).is_some())
+    may_be_receiver(cert_der) == Some(false)
+        && names_a_tenant(cert_der)
+            .is_some_and(|names| !names || tenant_identity(cert_der).is_some())
 }
 
 /// Whether a certificate has a tenant SAN, however it is formed. `None` if it
@@ -982,6 +1057,93 @@ mod tests {
             tenant_admin_identity(&cert_with_subject("x", &["tenant-admin"])),
             None,
             "the OU without a tenant SAN names no tenant"
+        );
+    }
+
+    /// `I-Auth6`: who fetches a tenant's audit records is no admin and no workload of it, and
+    /// nobody is two of them. A surface that tenants use does not let it in.
+    #[test]
+    fn the_audit_receiver_is_nothing_else() {
+        let org = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0xa1));
+        let uri = format!("spiffe://kiseki/tenant/{}", org.0);
+        let cert = |cn: Option<&str>, ous: &[&str], uris: &[&str]| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            let subject = &mut params.distinguished_name;
+            if let Some(cn) = cn {
+                subject.push(rcgen::DnType::CommonName, cn);
+            }
+            for (n, ou) in ous.iter().enumerate() {
+                // `rcgen` has each kind once; the second goes by its number.
+                let kind = match n {
+                    0 => rcgen::DnType::OrganizationalUnitName,
+                    _ => rcgen::DnType::CustomDnType(vec![2, 5, 4, 11]),
+                };
+                subject.push(kind, *ou);
+            }
+            let uris = uris
+                .iter()
+                .map(|u| rcgen::SanType::URI((*u).try_into().unwrap()));
+            params.subject_alt_names = uris.collect();
+            let key = rcgen::KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+        let receiver = cert(Some("r"), &[OU_AUDIT_RECEIVER], &[&uri]);
+        assert_eq!(audit_receiver_identity(&receiver), Some(org));
+        let name = format!("tenant {} audit receiver CN=r", org.0);
+        assert_eq!(audit_receiver_name(&receiver), Some(name));
+        assert_eq!(tenant_identity(&receiver), None, "it has no data");
+        assert_eq!(tenant_admin_identity(&receiver), None);
+        assert_eq!(tenant_admin_name(&receiver), None);
+        assert!(!every_tenant_surface_admits(&receiver));
+        assert!(!single_tenant_surface_admits(&receiver, org));
+
+        for other in [OU_TENANT_ADMIN, OU_ADMIN, OU_SRE_ON_CALL] {
+            let both = cert(Some("r"), &[other, OU_AUDIT_RECEIVER], &[&uri]);
+            assert_eq!(has_ou(&both, other), Some(true));
+            assert_eq!(has_ou(&both, OU_AUDIT_RECEIVER), Some(true));
+            assert_eq!(audit_receiver_identity(&both), None, "{other}");
+            assert_eq!(tenant_identity(&both), None, "{other}");
+            assert_eq!(tenant_admin_identity(&both), None, "{other}");
+            assert_eq!(admin_role(&both), None, "{other}");
+        }
+        let node = "spiffe://cluster/fabric/node-1";
+        for not_one in [
+            cert(None, &[OU_AUDIT_RECEIVER], &[&uri]),
+            cert(Some(""), &[OU_AUDIT_RECEIVER], &[&uri]),
+            cert(Some("r"), &["Audit-Receiver"], &[&uri]),
+            cert(Some("r"), &[], &[&uri]),
+            cert(Some("r"), &[OU_AUDIT_RECEIVER], &[]),
+            cert(Some("r"), &[OU_AUDIT_RECEIVER], &[&uri, &uri]),
+            cert(Some("r"), &[OU_AUDIT_RECEIVER], &[&uri, node]),
+        ] {
+            assert_eq!(audit_receiver_identity(&not_one), None);
+            assert_eq!(audit_receiver_name(&not_one), None);
+        }
+        // One that is not well written is not a workload's for that, and one without a tenant is
+        // not let in as that of a node is.
+        for ou in ["Audit-Receiver", "audit receiver", "AUDIT_RECEIVER"] {
+            let written = cert(Some("r"), &[ou], &[&uri]);
+            assert_eq!(tenant_identity(&written), None, "{ou}");
+            assert!(!every_tenant_surface_admits(&written), "{ou}");
+        }
+        let nobodys = cert(Some("r"), &[OU_AUDIT_RECEIVER], &[]);
+        assert!(!every_tenant_surface_admits(&nobodys));
+        assert!(!single_tenant_surface_admits(&nobodys, org));
+        let of = |ou| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            let subject = &mut params.distinguished_name;
+            subject.push(rcgen::DnType::OrganizationalUnitName, ou);
+            params.subject_alt_names = vec![rcgen::SanType::URI(uri.as_str().try_into().unwrap())];
+            let key = rcgen::KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+        let text = rcgen::string::BmpString::try_from(OU_AUDIT_RECEIVER).unwrap();
+        let unreadable = of(rcgen::DnValue::BmpString(text));
+        assert_eq!(tenant_identity(&unreadable), None);
+        assert_eq!(
+            tenant_identity(&of(rcgen::DnValue::Utf8String("research".into()))),
+            Some(org)
         );
     }
 
