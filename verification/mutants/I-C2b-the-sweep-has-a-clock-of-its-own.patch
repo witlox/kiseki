@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index fe0e43b3..9390ff6e 100644
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -4334,7 +4334,7 @@ pub async fn run_main(
+         leads,
+         fence: Arc::clone(&reclaim_fence),
+         keep: crate::orphan_chunks::replaced_keep_from_env(dying_chunks.grace()),
+-        clock: crate::clock_watch::to_end_years(clocks),
++        clock: crate::clock_watch::to_end_years(clocks.filter(|_| false)),
+         waiting: replaced_waiting,
+         removed: replaced_removed,
+     }

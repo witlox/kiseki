@@ -37,11 +37,11 @@ use crate::persistent::encoding::{decode_composition, encode_composition};
 use crate::persistent::{GivenPart, ShardBase};
 use crate::rights::JudgedBy;
 
-/// Version of the messages below. 6 = with what the removals of
+/// Version of the messages below. 7 = a row says since when it is over; 6 = with what the removals of
 /// directories were judged by. A donor refuses a
 /// request of any other version, so no page of another format is ever
 /// decoded.
-pub const TRANSFER_VERSION: u8 = 6;
+pub const TRANSFER_VERSION: u8 = 7;
 
 /// Compositions per page. A page stays far below the aux frame limit.
 pub const PAGE_ROWS: usize = 256;

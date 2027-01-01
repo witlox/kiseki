@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3480,9 +3480,7 @@
+@@ -4063,9 +4063,7 @@
                  Became::Judged(Verdict::Made | Verdict::Refused | Verdict::Outdated) => {
                      return Ok(());
                  }
@@ -8,6 +8,6 @@
 -                    self.pause_before_again(deadline).await?;
 -                }
 +                Became::Judged(Verdict::Elsewhere) | Became::Moved => return Ok(()),
-                 _ if !self.has_row(composition_id)? => return Ok(()),
+                 _ if self.is_over(composition_id, stays.is_some())? => return Ok(()),
                  Became::Unknown | Became::RuledOut => return Err(outcome_unknown()),
              }

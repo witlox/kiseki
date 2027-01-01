@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -611,7 +611,7 @@
+             })
+             .collect();
+         // ADR-010 T6: where HIPAA applies, what is replaced stays for six years.
+-        let all_held = all_held || self.has_hipaa(tenant);
++        let all_held = all_held || (self.has_hipaa(tenant) && false);
+         let made = self.namespaces.iter();
+         let made = made.filter(|(_, n)| n.tenant_id == tenant);
+         let tagged = |n: &NamespaceShardMapSnapshot| n.fidelity.compliance_tags.contains(&Hipaa);

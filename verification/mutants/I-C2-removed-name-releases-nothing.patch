@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -2094,7 +2094,7 @@
-                 staging.gone.and(&judged_by);
-                 staging.gone.and(&row.node.judged_by);
+@@ -2281,7 +2281,7 @@
+             if stays.is_some() && row.node.is_file() {
+                 staging.end_by_itself(row, at_ms);
+             } else {
+-                staging.remove_by(store, Judged::Change(id), &row);
++                staging.remove(row.id);
              }
--            staging.remove_by(store, Judged::Change(id), &row);
-+            staging.remove(row.id);
          }
          return Ok(Outcome::Made);
-     };

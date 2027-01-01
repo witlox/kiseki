@@ -321,6 +321,33 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     When retention hold "litigation-1" is released through the control-plane leader
     Then within 60 seconds node-1 no longer holds the chunk
 
+  # I-C2b, ADR-010 §2 (G74): a HIPAA tag makes a hold of its own. What the tenant deletes in such a
+  # bucket stays for six years: no client has it any more, it goes on counting for the quota, and
+  # nobody can have it removed early. The bucket without the tag is the control: there all is gone.
+  # Mutants: I-C2b-a-tag-keeps-nothing, I-C2b-the-admin-removes-what-is-kept.
+  @integration @multi-node @cross-node @lemma:I-C2b
+  Scenario: What is deleted where HIPAA applies stays, and nobody can remove it early (I-C2b)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a tenant with two buckets, one of them tagged HIPAA
+    And it stores an object in each, which takes as much space as it is long
+    When it deletes all that it stored, each object through another node
+    Then no node has any of them for a client
+    And its admin sees those of the bucket with the tag at every node, and they count for its quota
+    And its admin cannot remove them, and can give one a name again, which every node serves
+
+  # ADR-010 T5: a clock that is wrong ends nothing early, and does not say either that something
+  # was over long ago. The nodes look at each other's clocks every ten seconds.
+  # Mutants: I-C2b-the-sweep-has-a-clock-of-its-own, I-C2b-the-gateway-has-a-clock-of-its-own.
+  @integration @multi-node @cross-node @lemma:I-C2b
+  Scenario: Six years are counted by the clocks of the nodes together (I-C2b)
+    Given a 3-node mTLS kiseki cluster that looks each second for what can leave
+    And a tenant with two buckets, one of them tagged HIPAA
+    And it stores an object in each, which takes as much space as it is long
+    When it deletes all that it stored, each object through another node
+    Then nothing that is kept leaves while one node after the other says it is seven years later
+    And an object is over since the time that two of three clocks say
+    And all that is kept leaves once every clock says that it is seven years later
+
   # I-V4, ADR-060: a client makes a read pin, and what is deleted after it stays readable by
   # it on every node while the chunk GC runs. It goes when the pin does.
   # Mutants: I-V4.patch, I-V4-the-server-keeps-no-pins.

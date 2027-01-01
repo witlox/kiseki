@@ -104,6 +104,13 @@ impl ClockSkewDetector {
         self.peers.values().filter(differs).count() * 2 > self.asked
     }
 
+    /// Whether `peer`'s clock agreed with this node's at its last answer.
+    #[must_use]
+    pub fn agrees(&self, peer: u64) -> bool {
+        let skew = self.peers.get(&peer);
+        skew.is_some_and(|ms| self.how_bad(*ms) == SkewSeverity::Normal)
+    }
+
     /// Each peer's skew at its last answer, in order of the peers.
     pub fn peers_with_skew(&self) -> impl Iterator<Item = (u64, Duration)> + '_ {
         let of = |(peer, ms): (&u64, &u64)| (*peer, Duration::from_millis(*ms));

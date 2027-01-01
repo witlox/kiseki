@@ -8,5 +8,5 @@ diff --git a/crates/kiseki-gateway/src/mem_gateway/file_rights.rs b/crates/kisek
 -            replaces: row.set_by,
 +            replaces: None,
              judged_by: row.judged_by.clone(),
-             over: None,
+             ..RightsNote::default()
          };

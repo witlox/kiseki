@@ -39,6 +39,7 @@ pub mod gateway;
 pub mod harness;
 pub mod helpers;
 pub mod identity;
+pub mod kept;
 pub mod keyserver_fixture;
 pub mod leases;
 pub mod log;

@@ -15,7 +15,7 @@ use crate::naming::NameToken;
 /// 2 = `content_type` is sealed (I-L7). 3 = the row says what it is (`node`).
 /// 4 = the row has the `hashed_key` of its Create. 6 = it has a rights list.
 /// 7 = it says whether it was replaced.
-pub const COMPOSITION_RECORD_SCHEMA_VERSION: u8 = 7;
+pub const COMPOSITION_RECORD_SCHEMA_VERSION: u8 = 8;
 
 // -- Composition record (`comps` partition) ---------------------------
 

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1320,7 +1320,7 @@
-         let first = (bootstrap_namespace().0, BOOTSTRAP_NAMESPACE.1, false);
+@@ -1775,7 +1775,7 @@
          let mut alike = std::collections::BTreeMap::new();
-         for (id, _, own) in made.chain([first]).filter(|(_, of, _)| *of == tenant) {
--            let kind = (own || all_implied, all_held || held.contains(&id));
-+            let kind = (own || all_implied, (all_held && own) || held.contains(&id));
+         for (id, _, (own, other)) in made.chain([first]).filter(|(_, of, _)| *of == tenant) {
+             let retained = own || all_implied;
+-            let set = all_held || held.contains(&id);
++            let set = (all_held && own) || held.contains(&id);
+             let by_tag = !set && retained && !(other || all_other);
+             let kind = (retained, set || by_tag, by_tag);
              alike.entry(kind).or_insert((0, id)).0 += 1;
-         }
-         let told = |((retention_implied, hold_active), (count, example)): (_, (u64, _))| {

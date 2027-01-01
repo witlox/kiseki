@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,9 @@ use kiseki_composition::HydratorRegistry;
 use kiseki_control::shard_topology::{NamespaceShardMapStore, ShardTopologyConfig};
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
-use kiseki_gateway::mem_gateway::{InMemoryGateway, ReplacedSweep};
+use kiseki_gateway::mem_gateway::{
+    ControlReadIndex, InMemoryGateway, ReplacedSweep, StalenessTerms,
+};
 use kiseki_gateway::ops::{
     GatewayOps as _, NextVersion, ReadRequest, ReadResponse, Sends, WriteRequest, WriteResponse,
     WriteSurface,
@@ -829,10 +832,324 @@ async fn a_node_lists_what_no_name_leads_to() {
 
 const KEEP: Duration = Duration::from_secs(300);
 
+/// A control plane that knows whether HIPAA applies, and nothing else. Without an answer to the
+/// question what holds now, it is not known.
+struct Tagged(AtomicBool, AtomicBool);
+
+#[async_trait::async_trait]
+impl ControlReadIndex for Tagged {
+    async fn read_index(&self) -> Result<u64, String> {
+        let answers = self.1.load(Ordering::SeqCst);
+        answers.then_some(0).ok_or_else(|| "no leader".to_owned())
+    }
+    fn applied_index(&self) -> u64 {
+        0
+    }
+    async fn staleness_terms(&self, _: NamespaceId, _: OrgId) -> StalenessTerms {
+        StalenessTerms {
+            has_hipaa: self.0.load(Ordering::SeqCst),
+            ..StalenessTerms::default()
+        }
+    }
+}
+
+/// HIPAA applies at each of these nodes until it is said otherwise.
+fn tag(nodes: &[&InMemoryGateway]) -> Arc<Tagged> {
+    let tagged = Arc::new(Tagged(AtomicBool::new(true), AtomicBool::new(true)));
+    for node in nodes {
+        node.set_control_read_index(Arc::clone(&tagged) as _);
+    }
+    tagged
+}
+
+/// When `id` was over, by its row. `None`: it is not.
+fn ended_ms(gw: &InMemoryGateway, id: CompositionId) -> Option<u64> {
+    let row = gw.compositions_handle().get(id).unwrap();
+    row.node.replaced_by.map(|_| row.node.ended_ms)
+}
+
+/// As [`ended_ms`], once this node has applied it.
+async fn over_since(gw: &InMemoryGateway, id: CompositionId) -> u64 {
+    for _ in 0..500 {
+        if let Some(ms) = ended_ms(gw, id) {
+            return ms;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("it is not over");
+}
+
+/// How a tenant ends an object that it stored as `k`. Returns whose name that was.
+async fn end(gw: &InMemoryGateway, how: usize) -> CompositionId {
+    let id = put(gw, "k").await;
+    end_it(gw, how, id).await;
+    id
+}
+
+/// How a tenant ends `id`, which has the name `k`.
+async fn end_it(gw: &InMemoryGateway, how: usize, id: CompositionId) {
+    let who = unidentified(TENANT);
+    match how {
+        0 => gw.delete(who, NS, id).await.unwrap(),
+        1 => assert!(gw.delete_by_name(who, NS, "k").await.unwrap()),
+        2 => {
+            let change = NamedChange {
+                id: uuid::Uuid::new_v4(),
+                ..change(0, id, "k", None)
+            };
+            gw.change_name(who, change, &Sends::default())
+                .await
+                .unwrap();
+        }
+        3 => {
+            put(gw, "k").await;
+        }
+        _ => {
+            let upload = gw.start_multipart(who, NS, "k").await.unwrap();
+            gw.upload_part(&upload, 1, b"more").await.unwrap();
+            gw.complete_multipart(&upload, Some("k")).await.unwrap();
+        }
+    }
+}
+
+/// What the nodes' clocks say together: so much later than this one's, in milliseconds.
+/// `None`: the others were not heard.
+fn cluster_clock(nodes: &[&InMemoryGateway]) -> Arc<Mutex<Option<u64>>> {
+    let later = Arc::new(Mutex::new(Some(0)));
+    for node in nodes {
+        let later = Arc::clone(&later);
+        let clock = move || (*later.lock().unwrap()).map(|later| now_ms() + later);
+        node.set_cluster_clock(Arc::new(clock));
+    }
+    later
+}
+
+const HOUR_MS: u64 = 3_600_000;
+
+/// T5. What is ended is over since it was, and not since it was written. It is the time of the
+/// nodes together that counts, so a node whose clock is hours behind says it right.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_is_over_since_the_time_of_the_cluster_when_it_was_ended() {
+    for how in 0..5 {
+        let cluster = Cluster::new();
+        let (a, b) = (cluster.live(), cluster.live());
+        tag(&[&a, &b]);
+        let later = cluster_clock(&[&a]);
+        let id = put(&a, "k").await;
+        *later.lock().unwrap() = Some(HOUR_MS);
+        let from = now_ms() + HOUR_MS;
+        end_it(&a, how, id).await;
+        let until = now_ms() + HOUR_MS;
+        let ended = over_since(&a, id).await;
+        assert!((from..=until).contains(&ended), "{how}: {ended} {from}");
+        assert_eq!(over_since(&b, id).await, ended, "{how}");
+    }
+}
+
+/// T5, for a file that loses its name to one that is renamed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_another_is_renamed_over_is_over_since_then() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    tag(&[&gw]);
+    let later = cluster_clock(&[&gw]);
+    let [from, to, _] = cluster.three_names(&gw).await;
+    let there = names(&gw).await;
+    let named = |name: &str| there.iter().find(|n| n.0 == name).unwrap();
+    let (moved, over) = (named(&from), named(&to).1);
+    *later.lock().unwrap() = Some(HOUR_MS);
+    let before = now_ms() + HOUR_MS;
+    let renamed = change(7, moved.2, &from, Some(&to));
+    gw.change_name(unidentified(TENANT), renamed, &Sends::default())
+        .await
+        .unwrap();
+    let ended = ended_ms(&gw, over).expect("it is over");
+    assert!((before..=now_ms() + HOUR_MS).contains(&ended));
+    assert_eq!(ended_ms(&gw, moved.1), None);
+}
+
+/// T5: a node that has not heard the others' clocks ends nothing where HIPAA applies, as it could
+/// say a time of long ago. Elsewhere it goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_time_of_the_cluster_nothing_is_ended_where_hipaa_applies() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    let tagged = tag(&[&gw]);
+    let later = cluster_clock(&[&gw]);
+    let id = put(&gw, "k").await;
+    *later.lock().unwrap() = None;
+    let who = unidentified(TENANT);
+    let gone = change(8, id, "k", None);
+    let refused = [
+        gw.delete(who, NS, id).await.err(),
+        gw.change_name(who, gone, &Sends::default()).await.err(),
+        gw.write(write(Some("k"), WriteSurface::S3)).await.err(),
+    ];
+    for (i, error) in refused.into_iter().enumerate() {
+        let error = error.expect("refused");
+        assert!(
+            matches!(&error, GatewayError::ServiceUnavailable(why) if why.contains("HIPAA")),
+            "{i}: {error:?}"
+        );
+    }
+    assert_eq!(ended_ms(&gw, id), None);
+    assert_eq!(names(&gw).await[0].1, id);
+    tagged.0.store(false, Ordering::SeqCst);
+    end_it(&gw, 3, id).await;
+}
+
+/// T1, T3: an object that never had a name has not ended. Its admin ends it, and hears until when
+/// it stays; then its removal is refused like that of any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_never_had_a_name_stays_too_once_the_admin_removes_it() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    let tagged = tag(&[&gw]);
+    let id = replaced(&cluster, &gw, 0).await;
+    let (_, gone) = (gw.name_unnamed(admin(TENANT), NS, id, "a").await).unwrap();
+    assert!(!gone);
+    assert!(ended_ms(&gw, id).is_some());
+
+    let id = replaced(&cluster, &gw, 0).await;
+    let until = gw.remove_unnamed(admin(TENANT), NS, id).await.unwrap();
+    let ended = ended_ms(&gw, id).expect("it is over");
+    assert_eq!(until, Some(ended + 2192 * 24 * HOUR_MS));
+    assert!(gw.remove_unnamed(admin(TENANT), NS, id).await.is_err());
+
+    tagged.0.store(false, Ordering::SeqCst);
+    let id = replaced(&cluster, &gw, 0).await;
+    let until = gw.remove_unnamed(admin(TENANT), NS, id).await.unwrap();
+    assert_eq!(until, None);
+    assert!(!unnamed(&gw).await.contains(&id));
+}
+
+/// `I-C2`, ADR-010 T1, T3, T4. Where HIPAA applies, whatever a tenant ends has no name any more and
+/// keeps its row with all that it references, on every node, with the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_hipaa_applies_to_stays_when_it_is_deleted() {
+    for how in 0..4 {
+        let cluster = Cluster::new();
+        let (a, b) = (cluster.live(), cluster.live());
+        tag(&[&a, &b]);
+        let before = now_ms();
+        let id = end(&a, how).await;
+        let after = now_ms();
+        let left: Vec<_> = names(&b).await.into_iter().map(|n| n.0).collect();
+        assert_eq!(left.len(), usize::from(how == 3), "{how}: {left:?}");
+        assert_eq!(unnamed(&b).await, [id], "{how}");
+        let ended = [&a, &b].map(|node| ended_ms(node, id).expect("it is over"));
+        assert_eq!(ended[0], ended[1], "{how}");
+        // The sequence of a write can be a little ahead of the clock.
+        assert!((before..after + 1_000).contains(&ended[0]), "{how}");
+        // To delete it again does nothing. (With rights it is not there for anybody.)
+        let again = a.delete(unidentified(TENANT), NS, id).await;
+        assert!(again.is_ok(), "{how}: {again:?}");
+        assert_eq!(ended_ms(&a, id), Some(ended[0]), "{how}");
+    }
+}
+
+/// T4: it is asked after the wait that each delete has, and without an answer nothing is deleted.
+/// Without the tag an object goes at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_tag_a_deleted_object_goes() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    let tagged = tag(&[&gw]);
+    tagged.0.store(false, Ordering::SeqCst);
+    for how in 0..3 {
+        end(&gw, how).await;
+        assert_eq!(unnamed(&gw).await, [], "{how}");
+    }
+    let id = put(&gw, "k").await;
+    tagged.1.store(false, Ordering::SeqCst);
+    assert!(gw.delete(unidentified(TENANT), NS, id).await.is_err());
+    tagged.1.store(true, Ordering::SeqCst);
+    assert_eq!(ended_ms(&gw, id), None);
+    assert_eq!(names(&gw).await.len(), 1);
+}
+
+/// T5, T6: the sweep leaves it where it is for six years, and then removes it. It does not remove
+/// it before, nor without a clock that the other nodes agree with, nor under another leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_hipaa_applies_to_leaves_after_six_years() {
+    let cluster = Cluster::new();
+    let (gw, other) = (cluster.live(), cluster.live());
+    tag(&[&gw, &other]);
+    let id = end(&gw, 0).await;
+    let ended = ended_ms(&gw, id).unwrap();
+    let mut sweep = Sweep::on(&cluster, gw);
+    let six_years = 2192 * 24 * 3600 * 1000;
+    sweep.after(Duration::ZERO).await;
+    let clocks = [None, Some(ended), Some(ended + six_years - 1)];
+    for clock in clocks {
+        *sweep.clock.lock().unwrap() = clock;
+        assert_eq!(sweep.after(KEEP * 9).await, 0, "{clock:?}");
+        assert_eq!(sweep.of.waiting.get(), 0, "it waits for no round");
+        // A quota counts it all the time (T6).
+        let counts = sweep.of.gateway.compositions_handle().counts(NS);
+        assert_eq!(counts.unwrap().replaced(), 4);
+    }
+    *sweep.clock.lock().unwrap() = Some(ended + six_years);
+    sweep.leads.lock().unwrap().clear();
+    assert_eq!(sweep.after(KEEP).await, 0);
+    *sweep.leads.lock().unwrap() = cluster.shards.clone();
+    assert_eq!(sweep.after(KEEP).await, 1);
+    assert_eq!(unnamed(&other).await, []);
+    assert_eq!(sweep.after(KEEP).await, 0);
+}
+
+/// T2: a tag that comes while a replaced object waits for its time keeps it, and if the control
+/// plane does not say what holds now, nothing goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tag_that_comes_later_keeps_what_is_still_there() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    let tagged = tag(&[&gw]);
+    tagged.0.store(false, Ordering::SeqCst);
+    let id = end(&gw, 3).await;
+    let mut sweep = Sweep::on(&cluster, gw);
+    sweep.after(Duration::ZERO).await;
+    assert_eq!(sweep.of.waiting.get(), 1);
+    tagged.1.store(false, Ordering::SeqCst);
+    let now = sweep.began + KEEP;
+    assert!(sweep.of.round(&mut sweep.seen, now).await.is_err());
+    tagged.1.store(true, Ordering::SeqCst);
+    tagged.0.store(true, Ordering::SeqCst);
+    assert_eq!(sweep.after(KEEP).await, 0);
+    assert!(ended_ms(&sweep.of.gateway, id).is_some());
+}
+
+/// T3: the tenant's admin sees it, gives its content a name again, and cannot remove it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_cannot_remove_what_hipaa_keeps() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    tag(&[&gw]);
+    let id = end(&gw, 0).await;
+    let refused = gw.remove_unnamed(admin(TENANT), NS, id).await;
+    let Err(GatewayError::InvalidArgument(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    let over_since = ended_ms(&gw, id).unwrap();
+    let until = over_since / 1000 + 2192 * 24 * 3600;
+    assert!(why.contains(&until.to_string()), "{why}");
+    let (made, gone) = (gw.name_unnamed(admin(TENANT), NS, id, "back").await).unwrap();
+    assert!(!gone);
+    assert_eq!(read(&gw, made).await.unwrap().data, b"data");
+    assert_eq!(unnamed(&gw).await, [id]);
+    assert_eq!(ended_ms(&gw, id), Some(over_since));
+}
+
+fn now_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    u64::try_from(since.unwrap().as_millis()).unwrap()
+}
+
 struct Sweep {
     of: ReplacedSweep,
     fence: Arc<ReclaimFence>,
     leads: Arc<Mutex<Vec<ShardId>>>,
+    clock: Arc<Mutex<Option<u64>>>,
     seen: HashMap<CompositionId, Instant>,
     began: Instant,
 }
@@ -842,6 +1159,7 @@ impl Sweep {
     fn on(cluster: &Cluster, gateway: InMemoryGateway) -> Self {
         let fence = Arc::new(ReclaimFence::open_without_holds());
         let leads = Arc::new(Mutex::new(cluster.shards.clone()));
+        let clock = Arc::new(Mutex::new(Some(0)));
         let of = ReplacedSweep {
             gateway: Arc::new(gateway),
             leads: {
@@ -850,6 +1168,10 @@ impl Sweep {
             },
             fence: Arc::clone(&fence),
             keep: KEEP,
+            clock: {
+                let clock = Arc::clone(&clock);
+                Arc::new(move || *clock.lock().unwrap())
+            },
             waiting: prometheus::IntGauge::new("waiting", "rows").unwrap(),
             removed: prometheus::IntCounter::new("removed", "rows").unwrap(),
         };
@@ -857,6 +1179,7 @@ impl Sweep {
             of,
             fence,
             leads,
+            clock,
             seen: HashMap::new(),
             began: Instant::now(),
         }
@@ -1057,7 +1380,7 @@ async fn nobody_but_the_admin_reaches_what_has_no_name() {
     let refused = [
         gw.unnamed_objects(who, NS, None, 9).await.map(|_| ()),
         gw.name_unnamed(who, NS, old, "n").await.map(|_| ()),
-        gw.remove_unnamed(who, NS, old).await,
+        gw.remove_unnamed(who, NS, old).await.map(|_| ()),
     ];
     for refused in refused {
         assert!(

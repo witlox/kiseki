@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/clock_watch.rs
++++ b/crates/kiseki-server/src/clock_watch.rs
+@@ -88,7 +88,7 @@
+         let (at, ms) = (*self.0.lock())?;
+         let since = at.elapsed();
+         let since_ms = u64::try_from(since.as_millis()).ok()?;
+-        (since <= COUNTS_FOR).then(|| ms.saturating_add(since_ms))
++        (since <= COUNTS_FOR * 9).then(|| ms.saturating_add(since_ms))
+     }
+ }
+ 

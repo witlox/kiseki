@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/kept.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/kept.rs
+@@ -46,6 +46,7 @@
+         Self::staleness_terms(control.as_ref(), here.as_ref())
+             .await
+             .has_hipaa
++            && false
+     }
+ 
+     /// What the clocks of the nodes say together: see [`Self::time_of_change`].

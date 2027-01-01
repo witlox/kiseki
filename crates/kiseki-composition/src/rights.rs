@@ -36,6 +36,10 @@ const LIST_VERSION: u8 = 1;
 const NOTE_VERSION: u8 = 1;
 /// Before a note: 16 bytes of [`RightsNote::over`] follow.
 const NOTE_OVER: u8 = 2;
+/// Before a note: see [`RightsNote::at_ms`].
+const NOTE_AT: u8 = 3;
+/// Before a note: see [`RightsNote::stays`].
+const NOTE_STAYS: u8 = 4;
 
 /// What is wrong with a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -436,6 +440,14 @@ pub struct RightsNote {
     /// file. If another one has the name by now, or none, the change does nothing.
     #[serde(skip)]
     pub over: Option<CompositionId>,
+    /// When it was asked for, in milliseconds since 1970: what ends with it is over since then.
+    /// In a Create it is there only if the time that is in there already is too early.
+    #[serde(skip)]
+    pub at_ms: Option<u64>,
+    /// In a removal: the file loses its name, and its row stays with all that it references
+    /// (ADR-010, T3). If the change has no name, it is about the object with the file's id.
+    #[serde(skip)]
+    pub stays: bool,
 }
 
 /// The note is not of a version that this node knows.
@@ -459,6 +471,13 @@ impl RightsNote {
             payload.push(NOTE_OVER);
             payload.extend_from_slice(over.0.as_bytes());
         }
+        if let Some(at_ms) = self.at_ms {
+            payload.push(NOTE_AT);
+            payload.extend_from_slice(&at_ms.to_le_bytes());
+        }
+        if self.stays {
+            payload.push(NOTE_STAYS);
+        }
         payload.push(NOTE_VERSION);
         payload.extend_from_slice(&note);
         Ok(())
@@ -474,6 +493,21 @@ impl RightsNote {
                 let over = CompositionId(uuid::Uuid::from_bytes(*over));
                 // Once, and before a note.
                 if rest.is_empty() || note.over.replace(over).is_some() {
+                    return Err(UnknownNote);
+                }
+                Ok(note)
+            }
+            Some((&NOTE_AT, rest)) => {
+                let (at_ms, rest) = rest.split_first_chunk().ok_or(UnknownNote)?;
+                let mut note = Self::read(rest)?;
+                if rest.is_empty() || note.at_ms.replace(u64::from_le_bytes(*at_ms)).is_some() {
+                    return Err(UnknownNote);
+                }
+                Ok(note)
+            }
+            Some((&NOTE_STAYS, rest)) => {
+                let mut note = Self::read(rest)?;
+                if rest.is_empty() || std::mem::replace(&mut note.stays, true) {
                     return Err(UnknownNote);
                 }
                 Ok(note)
@@ -627,6 +661,8 @@ mod tests {
             replaces: None,
             judged_by: JudgedBy::of([(shard(2), at(5)), (shard(1), at(9)), (shard(2), at(3))]),
             over: Some(CompositionId(uuid::Uuid::from_u128(7))),
+            at_ms: Some(1_700_000_000_000),
+            stays: true,
         };
         assert_eq!(
             note.judged_by.positions(),
@@ -643,7 +679,16 @@ mod tests {
         );
         bytes.push(0);
         assert_eq!(RightsNote::read(&bytes), Err(UnknownNote));
-        bytes[0] += 1;
+        bytes.pop();
+        bytes[0] = NOTE_STAYS + 1;
         assert_eq!(RightsNote::read(&bytes), Err(UnknownNote));
+        // One that says a thing twice, or has nothing behind it.
+        for bytes in [
+            &[NOTE_STAYS][..],
+            &[&[NOTE_AT][..], &[0; 8]].concat(),
+            &[&[NOTE_STAYS, NOTE_STAYS], &bytes[bytes.len() - 1..]].concat(),
+        ] {
+            assert_eq!(RightsNote::read(bytes), Err(UnknownNote));
+        }
     }
 }

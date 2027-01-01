@@ -160,7 +160,7 @@ kiseki-admin topology namespace-set-read-staleness <namespace> <ms>|default
 
 A namespace given by name is the S3 bucket of that name. One given as a UUID is the namespace with that id, not the bucket named so. Tags (`hipaa`, `gdpr`, `revfadp`) can only be given at creation. A namespace may prefer
 how old an S3, object or native read may be: 2000 to 10000 ms, 5000 by default. A HIPAA tag on the namespace or its organization
-holds every read to 2000 ms, whatever the namespace prefers (I-K9), and keeps the tenant's audit events for 6 years at least (I-A8). Send both commands to the leader of the control plane; another node refuses them.
+holds every read to 2000 ms, whatever the namespace prefers (I-K9), keeps the tenant's audit events for 6 years at least (I-A8), and keeps what is deleted or replaced in the bucket [for 6 years](../admin/key-management.md#what-hipaa-keeps): the space does not come back before. Send both commands to the leader of the control plane; another node refuses them.
 
 ### audit query
 
@@ -243,7 +243,7 @@ storage node has to confirm it. It asks the operator to retype the id unless
 data unreadable. Only the tenant's own admin may (a certificate with the
 tenant's SAN and `OU=tenant-admin`); a cluster admin uses `keys
 break-glass`. It asks the operator to retype the tenant id unless `--yes`.
-It is refused while data that has to be retained is under no retention hold;
+It is refused while data under a GDPR or revFADP tag is under no retention hold;
 see [Key Management](../admin/key-management.md#crypto-shred).
 
 ```
@@ -348,12 +348,15 @@ object that the native API stored before it asked for a name. The list has
 its id, when it was written, its size, and whether it was replaced.
 
 - `name` stores the content under a name that nothing has yet, and removes the
-  object without a name.  For a version that was replaced, that brings it back.
+  object without a name. For a version that was replaced, that brings it back.
   Such a version leaves by itself after `KISEKI_REPLACED_KEEP_S` (300 s by default); the others stay until they are removed.
 It takes objects of up to 256 MiB. The new object gets the entries that the
   [bucket's list](#rights) has for `files`. If there are none, the command is refused, because nobody
   could read the object: set the bucket's rights first.
-- `remove` destroys the object. It cannot be undone.
+- `remove` destroys the object. It cannot be undone. Where HIPAA applies it destroys nothing: an object that never had
+  a name counts as deleted from then on, and the answer says until when it stays.
+- Where HIPAA applies, what was deleted is in the list too, and stays [for six years](../admin/key-management.md#what-hipaa-keeps) from then:
+  a second `remove` is refused and says until when, and `name` leaves the old object where it is.
 
 `<bucket>` is the bucket's name or the namespace's id. Only the tenant's own admin
 may use these commands. Naming and removing are in the audit log, with the object's id
@@ -641,7 +644,8 @@ tenant holds. Neither the tenant nor a bucket can be given more than what holds 
 
 - What counts is the length of the content, as the client wrote it: neither copies, nor compression, nor metadata. The parts of
   an upload that is not complete count too. What was deleted or replaced counts no more, except under a
-  [retention hold](#keys): there each new version counts beside the ones that it replaces.
+  [retention hold](#keys), and where [HIPAA applies](../admin/key-management.md#what-hipaa-keeps): there each new version counts
+  beside the ones that it replaces, and where HIPAA applies what was deleted counts too.
 - What does not fit is refused with nothing changed: S3 answers 507 `QuotaExceeded`, a mount `EDQUOT` ("Disk quota
   exceeded"), NFS its own error for that, the native API `RESOURCE_EXHAUSTED`. What the server has taken from an NFS or a mount client it stores,
   also if the limit is lowered meanwhile. Deleting, and making a file shorter, always work, except that a shorter version under a hold needs room too.

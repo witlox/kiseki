@@ -188,8 +188,8 @@ kiseki-admin retention-hold set <hold-id> bucket <bucket> --reason TEXT
 kiseki-admin retention-hold release <hold-id>
 ```
 
-`keys shred` is the tenant admin's, and is refused while a namespace with
-regulated data is under no retention hold. See
+`keys shred` is the tenant admin's, and is refused while a namespace with a GDPR or revFADP
+tag is under no retention hold. HIPAA makes [a hold of its own](key-management.md#what-hipaa-keeps). See
 [Key Management](key-management.md#crypto-shred).
 
 ## Config show

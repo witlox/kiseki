@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/clock_watch.rs
++++ b/crates/kiseki-server/src/clock_watch.rs
+@@ -182,7 +182,7 @@
+         }
+         // The only voter has nobody to ask.
+         let alone = peers.is_empty();
+-        if agree * 2 > peers.len() || alone {
++        if agree * 2 >= peers.len() || alone {
+             self.clocks.agreed.tell(at, ms);
+         }
+         if all.len() > 1 || alone {

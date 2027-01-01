@@ -155,12 +155,14 @@ impl TenantKeyStoreGrpc {
             caller,
             what,
             move |g| async move {
-                check(retention.as_ref(), tenant, force).await?;
-                g.shred(tenant).await.map_err(|e| to_status(&e))
+                let by_tag = check(retention.as_ref(), tenant, force).await?;
+                g.shred(tenant).await.map_err(|e| to_status(&e))?;
+                Ok(by_tag)
             },
-            |()| "applied".into(),
+            |by_tag: &bool| audit_text!["applied", tags_hold(*by_tag)],
         )
         .await
+        .map(|_| ())
     }
 
     /// Runs request `id`. Whether the tenant had acknowledged it.
@@ -191,19 +193,21 @@ impl TenantKeyStoreGrpc {
                              it again"
                     )));
                 }
-                check(retention.as_ref(), tenant, force).await?;
+                let by_tag = check(retention.as_ref(), tenant, force).await?;
                 let done = g.execute_shred(id, now_ms()).await;
-                done.map_err(|e| to_status(&e))
+                Ok((done.map_err(|e| to_status(&e))?, by_tag))
             },
-            |acknowledged: &bool| {
-                if *acknowledged {
-                    "applied".into()
+            |(acknowledged, by_tag): &(bool, bool)| {
+                let how = if *acknowledged {
+                    "applied"
                 } else {
-                    "applied, force override (no tenant answer)".into()
-                }
+                    "applied, force override (no tenant answer)"
+                };
+                audit_text![how, tags_hold(*by_tag)]
             },
         )
         .await
+        .map(|(acknowledged, _)| acknowledged)
     }
 
     /// The tenant's answer to request `id`. An acknowledgement lets the
@@ -323,6 +327,15 @@ fn require_tenant_admin<R>(request: &Request<R>) -> Result<(OrgId, Caller), Stat
 fn unchecked(without_hold_check: bool) -> &'static str {
     if without_hold_check {
         ", without the check for retention holds"
+    } else {
+        ""
+    }
+}
+
+/// What the record says if a hold that nobody set answered (ADR-010, T7).
+fn tags_hold(answered: bool) -> &'static str {
+    if answered {
+        ", under the hold that a HIPAA tag makes: the data stays, and is unreadable"
     } else {
         ""
     }

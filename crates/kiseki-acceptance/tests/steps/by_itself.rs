@@ -359,11 +359,17 @@ async fn given_few(w: &mut KisekiWorld) {
 async fn then_five(w: &mut KisekiWorld) {
     let (first, second) = (&w.by_itself.buckets[0].0, &w.by_itself.buckets[1].0);
     let deadline = Instant::now() + PATIENCE;
-    let mut before = 1;
+    let (mut before, mut looked) = (1, Instant::now());
     while before < 5 {
         let now = shards(w, 1, first).await.len();
-        assert!(now <= before + 1, "{before} shards, then {now}");
-        before = now;
+        // On a machine that is busy a second split can have begun and ended since the last look.
+        let since = looked.elapsed();
+        let missed = since > Duration::from_secs(1);
+        assert!(
+            now <= before + 1 || missed,
+            "{before} shards, then {now} after {since:?}"
+        );
+        (before, looked) = (now, Instant::now());
         assert!(Instant::now() < deadline, "{now} shards");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

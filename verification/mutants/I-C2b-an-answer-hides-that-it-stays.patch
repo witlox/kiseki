@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+@@ -184,7 +184,7 @@
+         }
+         self.delete_confirmed(who.tenant(), namespace_id, id, true)
+             .await?;
+-        self.kept_until(namespace_id, id).await
++        Ok(None)
+     }
+ 
+     /// That `id` is an object of the tenant that no name leads to, on a node

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/replaced.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/replaced.rs
+@@ -141,7 +141,7 @@
+                 for (ms, id) in part {
+                     let owner = store.with_storage_locked(|s| s.owner_of(id))?;
+                     match owner {
+-                        Some(shard) if leads.contains(&shard) => there.push((ms, id)),
++                        Some(shard) if leads.contains(&shard) || true => there.push((ms, id)),
+                         Some(_) => {}
+                         None => store.with_storage_locked(|s| s.not_aside(ms, id))?,
+                     }

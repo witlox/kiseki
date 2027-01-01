@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5979,7 +5979,8 @@
+         let rights = async {
+             let rights = self.rights_of_write(&req, condition, decoupled).await?;
+             let place = (req.namespace_id, req.who.tenant());
+-            self.with_time(place, rights).await
++            let _ = place;
++            Ok(rights)
+         };
+         let (rights, sealed) = futures::future::join(
+             rights,

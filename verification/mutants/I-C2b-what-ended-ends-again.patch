@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -339,7 +339,7 @@
+     /// The object is over, and nothing has its name. Its row stays.
+     fn end_by_itself(&mut self, mut row: Composition, at_ms: u64) {
+         // What ended before stays as it ended.
+-        if row.node.replaced_by.is_some() {
++        if row.node.replaced_by.is_some() && false {
+             return;
+         }
+         self.name_ops.push(NameOp::Unbind(row.id));

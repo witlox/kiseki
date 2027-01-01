@@ -1,10 +1,10 @@
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -928,7 +928,7 @@
+@@ -981,7 +981,7 @@
                  }
              }
          };
--        node.at_ms = written_ms;
+-        node.at_ms = written_ms.max(rights.at_ms.unwrap_or(0));
 +        let _ = written_ms;
          node.judged_by = rights.judged_by;
          Ok(CreateRow {

@@ -51,7 +51,7 @@ pub trait UnnamedObjects: Send + Sync {
         name: String,
     ) -> Result<(CompositionId, bool), Status>;
 
-    /// Remove `id`.
+    /// Remove `id`. If it has to stay all the same: until when, in milliseconds since 1970.
     ///
     /// # Errors
     /// No such object without a name, or not confirmed.
@@ -60,5 +60,5 @@ pub trait UnnamedObjects: Send + Sync {
         admin: &Requester,
         namespace: NamespaceId,
         id: CompositionId,
-    ) -> Result<(), Status>;
+    ) -> Result<Option<u64>, Status>;
 }

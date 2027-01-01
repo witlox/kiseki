@@ -427,7 +427,11 @@ message RemoveUnnamedObjectRequest {
   CompositionId object_id = 2;
 }
 
-message RemoveUnnamedObjectResponse {}
+message RemoveUnnamedObjectResponse {
+  // Milliseconds since 1970. Where HIPAA applies the object is over now and stays until then, still
+  // in the list (ADR-010). 0: it is gone.
+  uint64 kept_until_ms = 1;
+}
 
 // --- Rights inside a tenant (ADR-059 D5, D8) ---
 

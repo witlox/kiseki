@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/replaced.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/replaced.rs
+@@ -162,7 +162,7 @@
+         let leads: HashSet<_> = (self.leads)().into_iter().collect();
+         // The tags as of now: one that was acknowledged before counts.
+         let deadline = Instant::now() + super::OUTCOME_WAIT;
+-        self.gateway.await_control_of_now(deadline).await?;
++        let _ = self.gateway.await_control_of_now(deadline).await;
+         let mut stays = HashMap::new();
+         for ns in self.gateway.compositions.list_namespaces() {
+             let keeps = self.gateway.keeps_what_ends(ns.id, ns.tenant_id).await;

@@ -16,7 +16,9 @@ use kiseki_composition::composition::CompositionOps as _;
 use kiseki_composition::error::CompositionError;
 use kiseki_composition::hydration_signal::Outcome;
 use kiseki_composition::persistent::PersistentStoreError;
+use kiseki_log::error::LogError;
 
+use super::kept::kept_until_ms;
 use super::{composition_error, InMemoryGateway};
 use crate::error::GatewayError;
 use crate::logged_change::Became;
@@ -42,6 +44,9 @@ pub struct ReplacedSweep {
     pub fence: Arc<ReclaimFence>,
     /// How long a row stays after this node first saw it.
     pub keep: Duration,
+    /// This node's clock, in milliseconds since 1970, if it agrees with those of the others. One
+    /// that has leapt must not end six years (ADR-010, T5).
+    pub clock: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     /// How many rows of these shards wait.
     pub waiting: prometheus::IntGauge,
     /// How many have left.
@@ -73,17 +78,20 @@ impl ReplacedSweep {
     /// The rows cannot be read, or some could not be removed. Others may have been.
     pub async fn round(&self, seen: &mut Seen, now: Instant) -> Result<u64, GatewayError> {
         let there = self.those_of_led_shards().await?;
+        let ended_long_ago = self.those_that_were_kept().await?;
         let since = |id| (id, seen.get(&id).copied().unwrap_or(now));
         *seen = there.into_iter().map(since).collect();
         self.waiting
             .set(i64::try_from(seen.len()).unwrap_or(i64::MAX));
         let due = seen.iter().filter(|(_, since)| now - **since >= self.keep);
-        let due: Vec<_> = due.map(|(id, _)| *id).collect();
+        let due = due.map(|(id, _)| (*id, None));
+        let kept = ended_long_ago.into_iter().map(|(ms, id)| (id, Some(ms)));
+        let due: Vec<_> = due.chain(kept).collect();
 
         let chunks = tokio::sync::Semaphore::new(CHUNKS_AT_ONCE as usize);
         let (removed, failed) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let last = parking_lot::Mutex::new(None);
-        let each = |id| {
+        let each = |(id, kept): (CompositionId, Option<u64>)| {
             let (chunks, removed, failed, last) = (&chunks, &removed, &failed, &last);
             async move {
                 if failed.load(Ordering::SeqCst) >= FAILURES {
@@ -93,7 +101,9 @@ impl ReplacedSweep {
                     Ok(true) => {
                         removed.fetch_add(1, Ordering::SeqCst);
                         self.removed.inc();
-                        self.waiting.dec();
+                        if kept.is_none() {
+                            self.waiting.dec();
+                        }
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -111,10 +121,53 @@ impl ReplacedSweep {
         }
     }
 
-    /// The rows that are to leave some time, of the shards that this node leads.
+    /// The rows that stay for six years, if these are over: of the shards that this node leads, the
+    /// ones that are over for longest. Without a clock that can tell there are none.
+    async fn those_that_were_kept(&self) -> Result<Vec<(u64, CompositionId)>, GatewayError> {
+        let Some(now_ms) = (self.clock)() else {
+            return Ok(Vec::new());
+        };
+        let Some(until) = now_ms.checked_sub(kept_until_ms(0)) else {
+            return Ok(Vec::new());
+        };
+        let store = Arc::clone(&self.gateway.compositions);
+        let leads: HashSet<_> = (self.leads)().into_iter().collect();
+        let look = move || {
+            let (mut there, mut after) = (Vec::new(), None);
+            while there.len() < ROWS {
+                let part = store.with_storage_locked(|s| s.aside(until, after, PART))?;
+                let Some(last) = part.last() else { break };
+                after = Some(*last);
+                for (ms, id) in part {
+                    let owner = store.with_storage_locked(|s| s.owner_of(id))?;
+                    match owner {
+                        Some(shard) if leads.contains(&shard) => there.push((ms, id)),
+                        Some(_) => {}
+                        None => store.with_storage_locked(|s| s.not_aside(ms, id))?,
+                    }
+                }
+            }
+            Ok::<_, PersistentStoreError>(there)
+        };
+        let there = tokio::task::spawn_blocking(look).await;
+        let there = there.map_err(|e| GatewayError::Upstream(e.to_string()))?;
+        there.map_err(|e| composition_error(&e.into()))
+    }
+
+    /// The rows that are to leave some time, of the shards that this node leads. Those that stay
+    /// for six years are not, and are set aside, whoever leads their shard: no later round reads
+    /// them again.
     async fn those_of_led_shards(&self) -> Result<Vec<CompositionId>, GatewayError> {
         let store = Arc::clone(&self.gateway.compositions);
         let leads: HashSet<_> = (self.leads)().into_iter().collect();
+        // The tags as of now: one that was acknowledged before counts.
+        let deadline = Instant::now() + super::OUTCOME_WAIT;
+        self.gateway.await_control_of_now(deadline).await?;
+        let mut stays = HashMap::new();
+        for ns in self.gateway.compositions.list_namespaces() {
+            let keeps = self.gateway.keeps_what_ends(ns.id, ns.tenant_id).await;
+            stays.insert(ns.id, keeps);
+        }
         let look = move || {
             // Nothing is known of a namespace that is not here, so it may keep versions.
             let mut goes: HashMap<NamespaceId, bool> = HashMap::new();
@@ -128,15 +181,28 @@ impl ReplacedSweep {
                 let part = store.with_storage_locked(|s| s.replaced(after, PART))?;
                 let Some(last) = part.last() else { break };
                 after = Some(*last);
+                let mut aside = Vec::new();
                 for id in part {
-                    let owner = store.with_storage_locked(|s| s.owner_of(id))?;
-                    if !owner.is_some_and(|shard| leads.contains(&shard)) {
+                    let Some(row) = store.with_storage_locked(|s| s.get(id))? else {
+                        continue;
+                    };
+                    if !goes(row.namespace_id) {
                         continue;
                     }
-                    let row = store.with_storage_locked(|s| s.get(id))?;
-                    if row.is_some_and(|row| goes(row.namespace_id)) {
-                        there.push(id);
+                    match stays.get(&row.namespace_id) {
+                        Some(true) => aside.push(id),
+                        Some(false) => {
+                            let owner = store.with_storage_locked(|s| s.owner_of(id))?;
+                            if owner.is_some_and(|shard| leads.contains(&shard)) {
+                                there.push(id);
+                            }
+                        }
+                        // It came after the look at the tags.
+                        None => {}
                     }
+                }
+                if !aside.is_empty() {
+                    store.with_storage_locked(|s| s.set_aside(&aside))?;
                 }
             }
             Ok::<_, PersistentStoreError>(there)
@@ -188,6 +254,15 @@ impl ReplacedSweep {
             Ok(Became::Judged(Outcome::Made | Outcome::Refused | Outcome::Outdated)) => Ok(true),
             Ok(Became::Judged(Outcome::Elsewhere) | Became::Moved) => Ok(false),
             Ok(Became::Unknown | Became::RuledOut) => Err(super::outcome_unknown()),
+            // Its tenant's key is gone, so its log takes nothing more: the row stays for good
+            // (ADR-010, T7). Other rows go on.
+            Err(LogError::TenantShredded(_)) => {
+                let store = &self.gateway.compositions;
+                store
+                    .with_storage_locked(|s| s.not_aside(row.node.ended_ms, id))
+                    .map_err(|e| composition_error(&e.into()))?;
+                Ok(false)
+            }
             Err(e) => Err(super::append_error("removal of a replaced object", &e)),
         }
     }

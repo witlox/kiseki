@@ -1,15 +1,15 @@
 --- a/crates/kiseki-control/src/grpc/control_service.rs
 +++ b/crates/kiseki-control/src/grpc/control_service.rs
-@@ -975,10 +975,8 @@
+@@ -1139,10 +1139,8 @@
              object,
              remove: true,
          };
--        audited(recorder, actor, action, move || async move {
+-        let kept_until = audited(recorder, actor, action, move || async move {
 -            objects.remove(&admin, namespace, object).await
 -        })
 -        .await?;
 +        let _ = (recorder, actor, action);
-+        objects.remove(&admin, namespace, object).await?;
-         Ok(Response::new(pb::RemoveUnnamedObjectResponse {}))
-     }
- 
++        let kept_until = objects.remove(&admin, namespace, object).await?;
+         Ok(Response::new(pb::RemoveUnnamedObjectResponse {
+             kept_until_ms: kept_until.unwrap_or(0),
+         }))

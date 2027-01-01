@@ -1,10 +1,11 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -2091,7 +2091,6 @@
+@@ -2275,7 +2275,6 @@
          // stored, and not the object that the sender saw.
          if let Some(row) = staging.view(store, object)? {
              if row.node.is_directory() {
 -                staging.gone.and(&judged_by);
                  staging.gone.and(&row.node.judged_by);
              }
-             staging.remove_by(store, Judged::Change(id), &row);
+             if stays.is_some() && row.node.is_file() {

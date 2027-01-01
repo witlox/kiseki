@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/kept.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/kept.rs
+@@ -69,7 +69,7 @@
+             return Ok(here);
+         };
+         match clock() {
+-            Some(theirs) if theirs.abs_diff(wall_clock_ms()) > SAME_TIME_MS => {
++            Some(theirs) if theirs.abs_diff(wall_clock_ms()) > SAME_TIME_MS && false => {
+                 Ok(theirs.max(self.settled_ms()))
+             }
+             None if self.keeps_what_ends(namespace, tenant).await => {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/clock_watch.rs
++++ b/crates/kiseki-server/src/clock_watch.rs
+@@ -121,7 +121,7 @@
+ /// The one in the middle of `all`, the later of two.
+ fn middle(mut all: Vec<u64>) -> Option<u64> {
+     all.sort_unstable();
+-    all.get(all.len() / 2).copied()
++    all.last().copied()
+ }
+ 
+ /// Whether the `peer` agrees with `ms`, which this node's clock said before the peer was asked.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/clock_watch.rs
++++ b/crates/kiseki-server/src/clock_watch.rs
+@@ -133,7 +133,7 @@
+     (peer, ours, theirs): (u64, u64, u64),
+ ) -> bool {
+     detector.record_observation(peer, ours, theirs);
+-    detector.agrees(peer) && ours >= ms
++    detector.agrees(peer) /* && ours >= ms */
+ }
+ 
+ pub struct ClockWatch {

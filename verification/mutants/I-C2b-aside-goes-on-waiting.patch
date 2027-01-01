@@ -1,0 +1,10 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -1373,7 +1373,6 @@
+     fn set_aside(&self, ids: &[CompositionId]) -> Result<(), PersistentStoreError> {
+         let mut wb = self.db.batch();
+         for id in ids {
+-            wb.remove(&self.replaced, id.0.as_bytes().to_vec());
+             if let Some(row) = self.get(*id)?.filter(|row| row.node.replaced_by.is_some()) {
+                 wb.insert(&self.kept, kept_key(row.node.ended_ms, *id), Vec::new());
+             }

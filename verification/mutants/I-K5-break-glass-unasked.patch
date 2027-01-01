@@ -1,11 +1,11 @@
 --- a/crates/kiseki-keymanager/src/tenant_grpc.rs
 +++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
-@@ -184,7 +184,7 @@
+@@ -193,7 +193,7 @@
                               it again"
                      )));
                  }
--                check(retention.as_ref(), tenant, force).await?;
-+                let _ = check(retention.as_ref(), tenant, force).await;
+-                let by_tag = check(retention.as_ref(), tenant, force).await?;
++                let by_tag = check(retention.as_ref(), tenant, force).await.unwrap_or(false);
                  let done = g.execute_shred(id, now_ms()).await;
-                 done.map_err(|e| to_status(&e))
+                 Ok((done.map_err(|e| to_status(&e))?, by_tag))
              },

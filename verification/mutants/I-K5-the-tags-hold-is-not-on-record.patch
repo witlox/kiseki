@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/retention.rs
++++ b/crates/kiseki-keymanager/src/retention.rs
+@@ -48,7 +48,7 @@
+                 .iter()
+                 .find(|n| !can_shred_with_compliance(n.retention_implied, n.hold_active, force));
+             let by_tag = all.iter().any(|n| n.retention_implied && n.held_by_tag);
+-            kept.map_or(Ok(by_tag && !force), |n| {
++            kept.map_or(Ok(by_tag && false), |n| {
+                 refused(format!(
+                     "{} namespace(s) have to be retained and are under no hold, {} for one",
+                     n.count, n.example

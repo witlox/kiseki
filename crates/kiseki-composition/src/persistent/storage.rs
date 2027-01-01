@@ -470,7 +470,7 @@ pub trait CompositionStorage: Send + Sync {
     fn owner_of(&self, id: CompositionId) -> Result<Option<ShardId>, PersistentStoreError>;
 
     /// The rows that are marked as replaced (ADR-040 §D12), by their ids: at most so many, from
-    /// the one behind `after`.
+    /// the one behind `after`. Not those that are [`Self::set_aside`].
     ///
     /// # Errors
     /// A backend read failure.
@@ -479,6 +479,30 @@ pub trait CompositionStorage: Send + Sync {
         after: Option<CompositionId>,
         at_most: usize,
     ) -> Result<Vec<CompositionId>, PersistentStoreError>;
+
+    /// These rows, which are marked as replaced, stay for long (ADR-010, T6).
+    ///
+    /// # Errors
+    /// A backend read or write failure.
+    fn set_aside(&self, ids: &[CompositionId]) -> Result<(), PersistentStoreError>;
+
+    /// Of those the ones that are over since `until_ms` or earlier, and since when: the first
+    /// ones first, at most so many, from the one behind `after`. A row can have left meanwhile.
+    ///
+    /// # Errors
+    /// A backend read failure.
+    fn aside(
+        &self,
+        until_ms: u64,
+        after: Option<(u64, CompositionId)>,
+        at_most: usize,
+    ) -> Result<Vec<(u64, CompositionId)>, PersistentStoreError>;
+
+    /// What [`Self::aside`] told has no row any more.
+    ///
+    /// # Errors
+    /// A backend write failure.
+    fn not_aside(&self, ended_ms: u64, id: CompositionId) -> Result<(), PersistentStoreError>;
 
     /// The store as it is now, for as long as the answer is held (`I-V4`). It has every
     /// batch as a whole or not at all.
@@ -1025,6 +1049,8 @@ impl NameMaps {
 pub struct MemoryStorage {
     compositions: parking_lot::Mutex<HashMap<CompositionId, Composition>>,
     names: parking_lot::Mutex<NameMaps>,
+    /// See [`CompositionStorage::set_aside`].
+    aside: parking_lot::Mutex<std::collections::HashSet<CompositionId>>,
     /// Set with the first directory, in any namespace.
     directories: std::sync::atomic::AtomicBool,
     /// See [`CompositionStorage::used_as_files`].
@@ -1065,6 +1091,7 @@ impl MemoryStorage {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            aside: parking_lot::Mutex::default(),
             compositions: parking_lot::Mutex::new(HashMap::new()),
             names: parking_lot::Mutex::new(NameMaps::default()),
             directories: std::sync::atomic::AtomicBool::new(false),
@@ -1486,11 +1513,39 @@ impl CompositionStorage for MemoryStorage {
     ) -> Result<Vec<CompositionId>, PersistentStoreError> {
         let rows = self.compositions.lock();
         let rows = rows.values().filter(|row| row.node.replaced_by.is_some());
+        let aside = self.aside.lock();
+        let rows = rows.filter(|row| !aside.contains(&row.id));
         let rows = rows.filter(|row| after.is_none_or(|after| row.id.0 > after.0));
         let mut ids: Vec<_> = rows.map(|row| row.id).collect();
         ids.sort_unstable_by_key(|id| id.0);
         ids.truncate(at_most);
         Ok(ids)
+    }
+
+    fn set_aside(&self, ids: &[CompositionId]) -> Result<(), PersistentStoreError> {
+        self.aside.lock().extend(ids);
+        Ok(())
+    }
+
+    fn aside(
+        &self,
+        until_ms: u64,
+        after: Option<(u64, CompositionId)>,
+        at_most: usize,
+    ) -> Result<Vec<(u64, CompositionId)>, PersistentStoreError> {
+        let (rows, aside) = (self.compositions.lock(), self.aside.lock());
+        let rows = aside.iter().filter_map(|id| rows.get(id));
+        let rows = rows.filter(|row| row.node.replaced_by.is_some());
+        let mut all: Vec<_> = rows.map(|row| (row.node.ended_ms, row.id)).collect();
+        all.retain(|(ms, id)| *ms <= until_ms && after.is_none_or(|a| (a.0, a.1 .0) < (*ms, id.0)));
+        all.sort_unstable_by_key(|(ms, id)| (*ms, id.0));
+        all.truncate(at_most);
+        Ok(all)
+    }
+
+    fn not_aside(&self, _ended_ms: u64, id: CompositionId) -> Result<(), PersistentStoreError> {
+        self.aside.lock().remove(&id);
+        Ok(())
     }
 
     fn give_rows(&self, part: &GivenPart) -> Result<(), PersistentStoreError> {

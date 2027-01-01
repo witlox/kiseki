@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -624,7 +624,7 @@
+             NamespaceCapacity {
+                 namespace,
+                 limit: self.quotas.of(Whose::Namespace(tenant, namespace)).capacity,
+-                held: all_held || tagged || held.contains(&id),
++                held: all_held || (tagged && false) || held.contains(&id),
+             }
+         });
+         all.collect()

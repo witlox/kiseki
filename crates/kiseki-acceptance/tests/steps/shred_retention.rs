@@ -40,13 +40,13 @@ fn is_about(refusal: &str, name: &str) {
     );
 }
 
-#[given(regex = r"^tenant (\S+) has a namespace with a HIPAA tag$")]
-async fn given_tagged(w: &mut KisekiWorld, name: String) {
+#[given(regex = r"^tenant (\S+) has a namespace with a (HIPAA|GDPR) tag$")]
+async fn given_tagged(w: &mut KisekiWorld, name: String, tag: String) {
     let create = serde_json::json!({
         "namespace_id": namespace_of(&name),
         "tenant_id": tenant_id(&name).to_string(),
         "shards": 1,
-        "compliance_tags": ["hipaa"],
+        "compliance_tags": [tag.to_lowercase()],
     });
     post_to_control_leader(w, "admin/topology/namespaces", &create).await;
 }
@@ -136,16 +136,36 @@ async fn then_runs_unchecked(w: &mut KisekiWorld, name: String) {
         "requested: run break-glass crypto-shred request {request}, without the check for \
          retention holds (\"court order\")"
     );
+    in_the_trail(w, &tenant, &run).await;
+}
+
+#[then(
+    regex = r"^tenant (\S+)'s admin shreds it, and the trail says that the tag's hold covers the data$"
+)]
+async fn then_by_the_tag(w: &mut KisekiWorld, name: String) {
+    let id = tenant_id(&name).to_string();
+    let done = as_tenant(w, &name, &["shred", &id, "--yes"]);
+    done.expect("the tag makes a hold");
+    assert!(shredded(w, &name).await, "the keys are still delivered");
+    let what =
+        "applied, under the hold that a HIPAA tag makes: the data stays, and is unreadable: \
+                crypto-shred by the tenant";
+    in_the_trail(w, &id, what).await;
+}
+
+/// Within 10 s the trail of `tenant` has a record that ends with `what`.
+async fn in_the_trail(w: &KisekiWorld, tenant: &str, what: &str) {
     let g = w.cluster.cluster_guard.as_ref().expect("no cluster");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let trail = tenant_audit_events_on_node(g.node(1), &tenant).await;
-        if trail.iter().any(|e| e["description"] == run.as_str()) {
+        let trail = tenant_audit_events_on_node(g.node(1), tenant).await;
+        let mut said = trail.iter().filter_map(|e| e["description"].as_str());
+        if said.any(|text| text.ends_with(what)) {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "ADR-010 §4: {run:?} is not in the trail: {trail:?}"
+            "ADR-010: {what:?} is not in the trail: {trail:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

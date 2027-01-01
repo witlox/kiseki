@@ -11,6 +11,7 @@ use kiseki_common::rights::Requester;
 use kiseki_composition::composition::CompositionOps as _;
 use kiseki_composition::error::CompositionError;
 
+use super::kept::kept_until_ms;
 use super::{composition_error, composition_missing, same_tenant, InMemoryGateway};
 use crate::error::GatewayError;
 use crate::ops::{
@@ -131,8 +132,10 @@ impl InMemoryGateway {
         let made = self.write(made).await?.composition_id;
         let gone = self.delete_confirmed(who.tenant(), namespace_id, id, true);
         let gone = match gone.await {
+            // Where HIPAA applies it stays, and since when it is over does not change.
+            Ok(()) => self.kept_until(namespace_id, id).await?.is_none(),
             // Somebody else removed it.
-            Ok(()) | Err(GatewayError::NotFound(_)) => true,
+            Err(GatewayError::NotFound(_)) => true,
             Err(error) => {
                 tracing::warn!(%error, object = %id.0, "gateway: an object has a name now, and its nameless copy is still there");
                 false
@@ -141,19 +144,44 @@ impl InMemoryGateway {
         Ok((made, gone))
     }
 
-    /// Remove an object that no name leads to.
+    /// Until when the object, which is over, stays where HIPAA applies, in milliseconds since 1970.
+    async fn kept_until(
+        &self,
+        namespace_id: NamespaceId,
+        id: CompositionId,
+    ) -> Result<Option<u64>, GatewayError> {
+        let row = match self.compositions.get(id) {
+            Ok(row) => row,
+            Err(CompositionError::CompositionNotFound(_)) => return Ok(None),
+            Err(e) => return Err(composition_error(&e)),
+        };
+        let over = row.node.replaced_by.is_some();
+        let stays = over && self.keeps_what_ends(namespace_id, row.tenant_id).await;
+        Ok(stays.then(|| kept_until_ms(row.node.ended_ms)))
+    }
+
+    /// Remove an object that no name leads to. One that never had a name is over then, but stays
+    /// where HIPAA applies: the answer says until when, in milliseconds since 1970.
     ///
     /// # Errors
-    /// `NotFound`: there is no such object without a name.
+    /// `NotFound`: there is no such object without a name. `InvalidArgument`: it has to stay.
     pub async fn remove_unnamed(
         &self,
         who: &Requester,
         namespace_id: NamespaceId,
         id: CompositionId,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<Option<u64>, GatewayError> {
         self.unnamed_now(who, namespace_id, id).await?;
+        if let Some(until) = self.kept_until(namespace_id, id).await? {
+            let until = until / 1000;
+            return Err(GatewayError::InvalidArgument(format!(
+                "HIPAA applies to this data: the object has to stay for six years after it was \
+                 deleted or replaced, until {until} (seconds since 1970)"
+            )));
+        }
         self.delete_confirmed(who.tenant(), namespace_id, id, true)
-            .await
+            .await?;
+        self.kept_until(namespace_id, id).await
     }
 
     /// That `id` is an object of the tenant that no name leads to, on a node

@@ -46,6 +46,7 @@ fn noted(mut payload: Vec<u8>, whose: Option<&str>, judged_by: JudgedBy) -> Vec<
         replaces: None,
         judged_by,
         over: None,
+        ..RightsNote::default()
     };
     note.append_to(&mut payload).unwrap();
     payload
@@ -85,6 +86,7 @@ fn set_rights(change: u128, f: u128, name: &str, replaces: u128, whose: &str) ->
         replaces: Some(uuid::Uuid::from_u128(replaces)),
         judged_by: JudgedBy::default(),
         over: None,
+        ..RightsNote::default()
     };
     note.append_to(&mut payload).unwrap();
     (OperationType::SetAttribute, payload)
@@ -333,6 +335,7 @@ async fn a_row_remembers_the_highest_position_of_each_shard() {
         replaces: Some(uuid::Uuid::from_u128(1)),
         judged_by: judged(5),
         over: None,
+        ..RightsNote::default()
     };
     note.append_to(&mut change).unwrap();
     let renamed = noted(enc_change(1, "n", Some("m")), None, 3);

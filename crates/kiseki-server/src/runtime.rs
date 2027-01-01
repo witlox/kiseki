@@ -1220,6 +1220,8 @@ pub async fn run_main(
     // Typed `RaftShardStore` handle for the storage admin RPCs. Same
     // gating as `cluster_control_store` — only set on multi-node.
     let mut raft_shard_store_for_admin: Option<Arc<kiseki_log::RaftShardStore>> = None;
+    // `None`: there are no other nodes whose clocks could disagree with this one's.
+    let mut clocks: Option<Arc<crate::clock_watch::Clocks>> = None;
     // ADR-033 §5: gateway-readable shard map. Hydrated by the control-
     // plane apply (every node) so the gateway's `route_to_shard`
     // engages on the hot path. `None` on single-node smoke paths
@@ -1546,7 +1548,10 @@ pub async fn run_main(
             all.retain(|(id, _)| *id != this);
             all
         };
+        let told = Arc::default();
+        clocks = Some(Arc::clone(&told));
         let watch = crate::clock_watch::ClockWatch {
+            clocks: told,
             others: Box::new(others),
         };
         tokio::spawn(watch.run());
@@ -3057,6 +3062,9 @@ pub async fn run_main(
     if let Some(copy) = &control_copy {
         gw.set_control_read_index(Arc::new(ControlReadIndexAdapter(Arc::clone(copy))));
     }
+    if let Some(clocks) = &clocks {
+        gw.set_cluster_clock(crate::clock_watch::to_begin_years(Arc::clone(clocks)));
+    }
     // I-WA12. A server of one node has nowhere to set anything: the defaults hold.
     match &control_copy {
         Some(copy) => {
@@ -4354,6 +4362,7 @@ pub async fn run_main(
         leads,
         fence: Arc::clone(&reclaim_fence),
         keep: crate::orphan_chunks::replaced_keep_from_env(dying_chunks.grace()),
+        clock: crate::clock_watch::to_end_years(clocks),
         waiting: replaced_waiting,
         removed: replaced_removed,
     }

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -2018,7 +2018,7 @@
-         None => Ok(None),
-     };
-     match bound {
--        Ok(by) => node.replaced_by = by,
-+        Ok(_) => node.replaced_by = None,
-         Err(e) => return lookup_failed(&e),
+@@ -2220,7 +2220,7 @@
+     })?;
+     if let Some(by) = later {
+         let row = staging.view(store, by)?;
+-        node.end(by, row.map_or(0, |row| row.node.at_ms));
++        let _ = (by, row, &node);
      }
-     if condition != NameCondition::Any {
+     Ok(())
+ }

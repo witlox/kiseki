@@ -1,10 +1,11 @@
+diff --git a/crates/kiseki-keymanager/src/retention.rs b/crates/kiseki-keymanager/src/retention.rs
 --- a/crates/kiseki-keymanager/src/retention.rs
 +++ b/crates/kiseki-keymanager/src/retention.rs
-@@ -44,6 +44,7 @@
+@@ -46,6 +46,7 @@
          Ok(all) => {
              let kept = all
                  .iter()
 +                .take(1)
                  .find(|n| !can_shred_with_compliance(n.retention_implied, n.hold_active, force));
-             kept.map_or(Ok(()), |n| {
-                 refused(format!(
+             let by_tag = all.iter().any(|n| n.retention_implied && n.held_by_tag);
+             kept.map_or(Ok(by_tag && !force), |n| {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5365,7 +5365,7 @@
+         let mut proofs = sends.proofs().iter();
+         let over = proofs.find(|p| p.file.file != change.file.0);
+         rights.over = over.map(|p| CompositionId(p.file.file));
+-        rights.at_ms = Some(self.time_of_change(ns, tenant_id).await?);
++        let _ = self.time_of_change(ns, tenant_id).await?;
+         rights.stays = change.to.is_none() && self.keeps_what_ends(ns, tenant_id).await;
+         let Some(log) = self.compositions.log() else {
+             let comps = self.compositions.as_ref();
