@@ -223,7 +223,7 @@ metadata tier (NVMe, fjall) or the data tier (block device extents).
 ### Tuning the threshold
 
 The threshold follows the room on the system disks of the shard's
-voters by itself (I-SF1, I-SF2); see
+members by itself (I-SF1, I-SF2); see
 [Capacity](capacity.md#dynamic-inline-threshold-adr-030).
 
 The `inline_threshold_bytes` tuning parameter can be set

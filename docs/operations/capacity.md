@@ -109,7 +109,7 @@ What a node does (I-SF1, I-SF2). Check usage yourself with
 | Usage level | Response |
 |-------------|----------|
 | Below `KISEKI_META_SOFT_LIMIT_PCT` (50%) | Normal operation |
-| At the soft limit | Threshold at the floor (128 B) for every shard that has a voter here |
+| At the soft limit | Threshold at the floor (128 B) for every shard, since every node has every shard |
 | Above `KISEKI_META_HARD_LIMIT_PCT` (75%) | As above, whatever else is computed, and an error in the log of the shard's leader |
 
 Each node says in its metrics how full its system disk is, and the leaders
@@ -127,10 +127,10 @@ that this node leads are at the floor for that reason. The other reasons are
 ## Dynamic inline threshold (ADR-030)
 
 The inline threshold is computed per-shard as the minimum affordable
-threshold across all Raft voters:
+threshold across all nodes that have the shard, whether they vote or not:
 
 ```
-available = min(node.small_file_budget_bytes for node in shard.voters)
+available = min(node.small_file_budget_bytes for node in shard.members)
 projected_files = shard.file_count_estimate
 raw_threshold = available / max(projected_files, 1)
 shard_threshold = clamp(raw_threshold, INLINE_FLOOR, INLINE_CEILING)
@@ -158,7 +158,7 @@ Where:
   Existing inline data is not retroactively migrated (I-L9).
 - **Increase**: Automatic too, when there is room again. Small files that
   went to chunks in the meantime stay there.
-- **Emergency**: If any voter is over its hard limit, the leader
+- **Emergency**: If any member is over its hard limit, the leader
   commits the floor via Raft (a majority; the full-disk
   node's vote is not required).
 
@@ -381,7 +381,7 @@ they become critical:
 ### When to add capacity
 
 - **System disk above 50% (soft limit)**: Plan for capacity expansion.
-  Small files are no longer stored inline by the shards that have a voter here.
+  Small files are no longer stored inline by any shard: every node keeps those of all shards.
 - **System disk above 75% (hard limit)**: Urgent. Small files are not what
   fills it. Add nodes or upgrade system disks.
 - **Pool above Warning threshold**: Monitor growth. Plan for device

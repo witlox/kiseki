@@ -1,6 +1,6 @@
 //! How large an object may be that a shard keeps in its log (ADR-030 §3).
 //!
-//! Each shard's leader decides it from the system disks of the shard's voters (`I-SF1`,
+//! Each shard's leader decides it from the system disks of the shard's members (`I-SF1`,
 //! `I-SF2`) and from how much of its log such objects take up (`I-SF7`). The log carries the
 //! answer to the other nodes.
 
@@ -14,8 +14,9 @@ use kiseki_common::inline_budget_kernel::{
     is_system_disk_hard_breached, is_system_disk_soft_reached,
     select_threshold_under_disk_pressure,
 };
+use kiseki_log::raft::MembershipView;
 use kiseki_log::raft_shard_store::RaftShardStore;
-use kiseki_log::shard::{InlineNow, ShardConfig, ShardInfo};
+use kiseki_log::shard::{InlineNow, ShardConfig};
 use kiseki_log::shard_inline_threshold::{compute_shard_inline_threshold, InlineThroughputGuard};
 use kiseki_log::traits::LogOps;
 
@@ -82,9 +83,9 @@ impl Disk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
     Normal,
-    /// The system disk of a voter has reached its soft limit.
+    /// The system disk of a member has reached its soft limit.
     SoftLimit,
-    /// The system disk of a voter is over its hard limit.
+    /// The system disk of a member is over its hard limit.
     HardLimit,
     /// There is no room for more, though no disk is at a limit.
     Floor,
@@ -112,7 +113,7 @@ impl Reason {
     }
 }
 
-/// The threshold of a shard whose voters have these system disks, and why.
+/// The threshold of a shard whose members have these system disks, and why.
 fn decide(
     disks: &[Disk],
     deltas: u64,
@@ -351,9 +352,9 @@ impl InlineThresholds {
         };
         let mbps = rate.mbps(now);
         rate.was_out = mbps > self.mbps_limit;
-        let of_voters = of_voters(&info, disks);
+        let members = self.log.membership_view(shard)?;
         let (threshold, reason) = decide(
-            &of_voters,
+            &of_members(&members, disks),
             info.delta_count,
             &info.config,
             mbps,
@@ -396,11 +397,12 @@ impl InlineThresholds {
     }
 }
 
-/// The disks that are known of those nodes whose vote the shard needs.
-fn of_voters(info: &ShardInfo, disks: &BTreeMap<NodeId, (Disk, Instant)>) -> Vec<Disk> {
-    let voters = info.voters.iter();
-    voters
-        .filter_map(|id| disks.get(id).map(|(d, _)| *d))
+/// The disks that are known of the nodes that have the shard. One that does not vote keeps what
+/// is in the log as the others do (`I-SF5`).
+fn of_members(view: &MembershipView, disks: &BTreeMap<NodeId, (Disk, Instant)>) -> Vec<Disk> {
+    let members = view.voters.union(&view.learners);
+    members
+        .filter_map(|id| disks.get(&NodeId(*id)).map(|(d, _)| *d))
         .collect()
 }
 
@@ -410,11 +412,11 @@ fn tell(shard: ShardId, reason: Reason, threshold: u64) {
     match reason {
         Reason::HardLimit => tracing::error!(
             %shard_id, threshold, reason = reason_is,
-            "the system disk of a voter is over its hard limit: only the smallest objects still go into this shard's log",
+            "the system disk of a member is over its hard limit: only the smallest objects still go into this shard's log",
         ),
         Reason::SoftLimit | Reason::Floor => tracing::warn!(
             %shard_id, threshold, reason = reason_is,
-            "the system disks of this shard's voters have no room for small objects",
+            "the system disks of this shard's members have no room for small objects",
         ),
         Reason::LogRate => tracing::warn!(
             %shard_id, threshold, reason = reason_is,
