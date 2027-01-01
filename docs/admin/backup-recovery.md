@@ -122,8 +122,7 @@ is better handled with an empty one.
    come back: [drain it](cluster-management.md#removing-a-node).
 
 `kiseki-admin shards` shows the leaders, and
-`kiseki-storage --endpoint http://<node>:9100 repairs list` the repairs of the node
-that is asked.
+`kiseki-admin repairs --control <node>:9100` the repairs of that node.
 
 ### Several nodes are lost, and most voters are left
 

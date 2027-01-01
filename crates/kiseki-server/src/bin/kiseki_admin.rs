@@ -8,10 +8,11 @@
 )]
 //! kiseki-admin -- remote cluster administration CLI.
 //!
-//! Connects to any Kiseki node via the REST API at `:9090`.
-//!
-//! Default endpoint: `localhost:9090` (or `KISEKI_ENDPOINT` env var).
+//! What changes something, and what a node is asked about its storage, goes over gRPC to the nodes
+//! after `--control`, with the operator's certificate. What the web page shows too is read over
+//! HTTP at `:9090`, from `--endpoint` or `KISEKI_ENDPOINT` (default `localhost:9090`).
 
+use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -27,6 +28,10 @@ mod cache;
 mod client_keys;
 #[path = "admin/compression.rs"]
 mod compression;
+#[path = "admin/devices.rs"]
+mod devices;
+#[path = "admin/drain.rs"]
+mod drain;
 #[path = "admin/forced.rs"]
 mod forced;
 #[path = "../idp_fetch/mod.rs"]
@@ -37,6 +42,8 @@ mod maintenance;
 mod operation_records;
 #[path = "admin/own_key.rs"]
 mod own_key;
+#[path = "admin/pools.rs"]
+mod pools;
 #[path = "admin/providers.rs"]
 mod providers;
 #[path = "admin/quota.rs"]
@@ -49,12 +56,16 @@ mod records_kept;
 mod records_pipeline;
 #[path = "admin/records_read.rs"]
 mod records_read;
+#[path = "admin/repairs.rs"]
+mod repairs;
 #[path = "admin/retention_hold.rs"]
 mod retention_hold;
 #[path = "admin/rights.rs"]
 mod rights;
 #[path = "admin/shards.rs"]
 mod shards;
+#[path = "admin/tuning.rs"]
+mod tuning;
 
 // ---------------------------------------------------------------------------
 // ANSI colour helpers
@@ -680,17 +691,6 @@ fn format_history(body: &str) -> String {
     out
 }
 
-fn format_ops_response(body: &str) -> String {
-    let status = json_str(body, "status").unwrap_or("unknown");
-    let message = json_str(body, "message").unwrap_or("(no message)");
-    let color = if status == "ok" { GREEN } else { RED };
-    format!(
-        "{color}{}{RESET}: {}\n",
-        status.to_ascii_uppercase(),
-        message
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Argument parsing
 // ---------------------------------------------------------------------------
@@ -724,24 +724,6 @@ enum Command {
     Version,
     /// `shards` — per-shard leader map (mirrors `/cluster/info` shards).
     Shards,
-    /// `shard split <id> [--pivot HEX]` — split a shard via the
-    /// `StorageAdminService.SplitShard` hook (ADR-033 §4). Closes #59.
-    /// The HTTP route on the metrics port (`/admin/topology/shards/split`)
-    /// bridges into the gRPC service on the local data port; leader
-    /// forwarding + 15 s retry semantics live in the gRPC handler.
-    ShardSplit {
-        shard_id: String,
-        /// Optional 32-byte pivot key as 64-char hex. Empty = use
-        /// the source range's midpoint (most common case).
-        pivot_key: String,
-    },
-    /// `shard merge <left> <right>` — merge two adjacent shards via
-    /// `StorageAdminService.MergeShards`. The upper one takes the keys
-    /// of both and stays, whichever is named first (ADR-034 §2a).
-    ShardMerge {
-        left_shard_id: String,
-        right_shard_id: String,
-    },
     /// `topology namespace-create <namespace-id> --tenant <uuid> [--shards N]` —
     /// create a namespace with `N` shards from inception (#68). Posts
     /// to `/admin/topology/namespaces`; per-shard Raft groups spin up
@@ -794,54 +776,25 @@ enum Command {
     },
     /// `forwarding` — stale-leader counters per node.
     Forwarding,
-    /// `device show <id>`: one data device, with what is on it.
-    DeviceShow {
-        device_id: String,
+    /// `device ...`: of the node that is named.
+    Device {
+        step: devices::Step,
+        node: ServerTarget,
     },
-    /// `device cancel <id>`: the device takes data again.
-    DeviceCancel {
-        device_id: String,
+    /// `pool ...`: of the node that is named.
+    Pool {
+        step: pools::Step,
+        node: ServerTarget,
     },
-    /// `device list [--pool <name>]` — ADR-025 `ListDevices`.
-    DeviceList {
-        pool: Option<String>,
+    /// `tuning show|set`: of the node that is named.
+    Tuning {
+        step: tuning::Step,
+        node: ServerTarget,
     },
-    /// `device remove <id>` — ADR-025 `RemoveDevice`.
-    DeviceRemove {
-        device_id: String,
-    },
-    /// `device evacuate <id> [--throughput <mb/s>]` — ADR-025 `EvacuateDevice`.
-    DeviceEvacuate {
-        device_id: String,
-        throughput: u64,
-    },
-    /// `pool list` — show every pool with role, durability strategy,
-    /// device class, capacity, and the ADR-024 amendment's size-band
-    /// thresholds.
-    PoolList,
-    /// `pool describe <name>` — full pool record.
-    PoolDescribe {
-        pool: String,
-    },
-    /// `pool create <name>` (ADR-024 amendment) — create a pool with
-    /// `--role` (`chunk`|`metadata`|`inline`), `--durability`
-    /// (`replication`|`erasure_coding`|`inline`) + per-strategy counts,
-    /// `--device-class` (`nvme`|`ssd`|`hdd`|`mixed`), `--initial-capacity`
-    /// (bytes), and optional `--inline-threshold` / `--replication-ceiling`.
-    PoolCreate {
-        pool: String,
-        role: String,
-        device_class: String,
-        durability_kind: String,
-        replication_copies: u32,
-        ec_data_shards: u32,
-        ec_parity_shards: u32,
-        initial_capacity_bytes: u64,
-        inline_threshold_bytes: u64,
-        replication_ceiling_bytes: u64,
-        /// ADR-048 §"Decision" — slab-EC compactor migrates chunks
-        /// from this pool. Default `false`; `--slab-ec` sets `true`.
-        requires_migration: bool,
+    /// `scrub`, `repair-chunk`, `repairs`: of the node that is named.
+    Repairs {
+        step: repairs::Step,
+        node: ServerTarget,
     },
     /// `metadata-capacity` — ADR-030 amendment §"admin-driven
     /// metadata device role" — show per-node + cluster-aggregate
@@ -892,12 +845,10 @@ enum Command {
         kind: String,
         access: TenantAccess,
     },
-    /// `drain <node-id>`
+    /// `drain <node-id>`, `drain cancel <node-id>`.
     Drain {
-        node_id: u64,
-    },
-    DrainCancel {
-        node_id: u64,
+        step: drain::Step,
+        control: ServerTarget,
     },
     DrainStatus,
     /// `drain force ...` (ADR-047 R3-13): over mTLS with the operator's own
@@ -1107,6 +1058,13 @@ enum BreakGlassStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ServerTarget {
     addrs: Vec<String>,
+    /// `None` only if `--no-tls` is written out.
+    tls: Option<Certificates>,
+}
+
+/// PEM files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Certificates {
     ca: String,
     cert: String,
     key: String,
@@ -1123,19 +1081,34 @@ fn print_usage() {
          \x20 status                         Cluster status summary\n\
          \x20 nodes                          Node list with health and metrics\n\
          \x20 capacity (df)                  Storage capacity, usage + dedup ratio\n\
-         \x20 device list                    The data devices of the node at the endpoint\n\
+         \x20 device list                    The data devices of one node\n\
          \x20 device show <id>               One of them, and what is on it\n\
          \x20 device evacuate <id> [--throughput MB]  Move all that is on it to the others\n\
          \x20 device cancel <id>             Stop that; the device takes data again\n\
-         \x20 device remove <id>             Ask whether it is empty and may be taken out\n\
+         \x20 device remove <id>             Give it up if nothing is on it, so that it can go\n\
+         \x20 pool list|show <name>|status <name>   The pools of one node, and how full one is\n\
+         \x20 pool create <name> --durability replication|erasure_coding|inline\n\
+         \x20     [--replication-copies N] [--ec-data N --ec-parity N] [--role chunk|metadata|inline]\n\
+         \x20     [--device-class nvme|ssd|hdd|mixed] [--initial-capacity SIZE]\n\
+         \x20     [--inline-threshold SIZE] [--replication-ceiling SIZE] [--slab-ec]\n\
+         \x20 pool set-durability <name> --durability ... [counts as above]   Of an empty pool\n\
+         \x20 tuning show                    What one node is tuned to\n\
+         \x20 tuning set <name>=<number> ... Change it, at that node only\n\
+         \x20 scrub                          Have one node look for lost copies, and repair them\n\
+         \x20 repair-chunk <chunk-id>        Have one node repair one chunk\n\
+         \x20 repairs [--limit N]            What one node has repaired since it started\n\
+         \x20     device, pool, tuning, scrub, repair-chunk and repairs are about the one node after\n\
+         \x20     --control: each node has its own, and a change at one is not made at the others\n\
          \x20 events [--severity S] [--hours N]  Event log\n\
          \x20 history [--hours N]            Metric history time series\n\
          \x20 maintenance on|off [--shard ID] --control HOST:PORT --ca --cert --key\n\
          \x20                                Take no new writes, in the cluster or one shard\n\
          \x20 maintenance show --control ...  What is in maintenance, and whether every node is done\n\
          \x20 shards                         Per-shard leader map (ADR-008 rev 2)\n\
-         \x20 shard split <id> [--pivot HEX]  Split a shard (ADR-033 §4)\n\
-         \x20 shard merge <left> <right>      Merge two adjacent shards\n\
+         \x20 shard list [--tenant ID]       The shards that the one node after --control holds\n\
+         \x20 shard show <id>                One of them, with its range of keys\n\
+         \x20 shard split <id>               Split one in the middle; asked of any node that holds it\n\
+         \x20 shard merge <id> <id>          Merge two neighbours; asked of any node\n\
          \x20 forwarding                     Stale-leader counters\n\
          \x20 metadata-capacity              Metadata-role device capacity + cluster_max_files (ADR-030)\n\
          \x20 tenant list [--type org|project|workload|namespace] [--access-request ID]\n\
@@ -1148,9 +1121,10 @@ fn print_usage() {
          \x20   (--tenant needs KISEKI_AUDIT_CROSS_TENANT_READ=true on the server:\n\
          \x20    a tenant-scoped read from the admin surface is a documented\n\
          \x20    downgrade per I-A3 and is logged in that tenant's audit shard)\n\
-         \x20 drain <node-id>                Initiate drain\n\
-         \x20 drain status                   Show drain progress\n\
-         \x20 drain cancel <node-id>         Cancel a drain\n\
+         \x20 drain <node-id>                Take a node out: its shards and data move to others\n\
+         \x20 drain cancel <node-id>         Keep it after all\n\
+         \x20     asked of the node that leads the control plane: name all nodes after --control\n\
+         \x20 drain status                   Which nodes drain, and which are out\n\
          \x20 drain force <node-id> --reason TEXT\n\
          \x20     Ask to take a dead node out although other nodes are missing too.\n\
          \x20     Acknowledged writes can be lost: a second cluster admin has to approve\n\
@@ -1191,6 +1165,7 @@ fn print_usage() {
          \x20     each with --control HOST:PORT[,HOST:PORT...] (or KISEKI_CONTROL), the storage\n\
          \x20     nodes' management addresses, or data addresses where they have none,\n\
          \x20     and --ca, --cert, --key as above\n\
+         \x20     --no-tls in place of the three: only for a cluster that has no certificates\n\
          \x20 unnamed list <bucket>          Your tenant's objects that no name leads to, as its\n\
          \x20                                admin: versions that were replaced are among them\n\
          \x20 unnamed name <bucket> <id> <name>   Give one a name that nothing has\n\
@@ -1273,7 +1248,8 @@ fn print_usage() {
          \n\
          Global flags:\n\
          \x20 --json                         Emit machine-readable JSON instead of human tables\n\
-         \x20 --endpoint URL                 Defaults to KISEKI_ENDPOINT or http://localhost:9090\n\
+         \x20 --endpoint URL                 The HTTP port of a node, for the commands that take no\n\
+         \x20                                --control; default KISEKI_ENDPOINT or http://localhost:9090\n\
          \n\
          KISEKI_ADMIN_TOKEN is sent as the bearer token if it is set."
     );
@@ -1382,10 +1358,27 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
             let asked = bucket::parse(&args[i..]);
             asked.map(|(make, control)| Command::MakeBucket { make, control })
         }
-        "shard" => parse_shard(&args[i..]),
+        "shard" => {
+            let asked = shards::parse_one(&args[i..]);
+            asked.map(|(step, control)| Command::ShardsByItself { step, control })
+        }
         "topology" => parse_topology(&args[i..]),
-        "device" => parse_device(&args[i..]),
-        "pool" => parse_pool(&args[i..]),
+        "device" => {
+            let asked = devices::parse(&args[i..]);
+            asked.map(|(step, node)| Command::Device { step, node })
+        }
+        "pool" => {
+            let asked = pools::parse(&args[i..]);
+            asked.map(|(step, node)| Command::Pool { step, node })
+        }
+        "tuning" => {
+            let asked = tuning::parse(&args[i..]);
+            asked.map(|(step, node)| Command::Tuning { step, node })
+        }
+        "scrub" | "repair-chunk" | "repairs" => {
+            let asked = repairs::parse(cmd, &args[i..]);
+            asked.map(|(step, node)| Command::Repairs { step, node })
+        }
         "forwarding" => Ok(Command::Forwarding),
         "metadata-capacity" | "meta-capacity" => Ok(Command::MetadataCapacity),
         "audit" => parse_audit(&args[i..]),
@@ -1443,182 +1436,6 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "version" | "--version" | "-V" => Ok(Command::Version),
         "help" | "--help" | "-h" => Ok(Command::Help),
         other => Err(format!("unknown command: {other}")),
-    }
-}
-
-fn parse_device(rest: &[String]) -> Result<Command, String> {
-    let sub = rest
-        .first()
-        .map(String::as_str)
-        .ok_or("device requires a subcommand (list|show|evacuate|cancel|remove)")?;
-    match sub {
-        "list" => {
-            let mut pool = None;
-            let mut i = 1;
-            while i < rest.len() {
-                if rest[i] == "--pool" {
-                    pool = rest.get(i + 1).cloned();
-                    i += 2;
-                } else {
-                    return Err(format!("unknown device list flag: {}", rest[i]));
-                }
-            }
-            Ok(Command::DeviceList { pool })
-        }
-        "show" | "cancel" | "remove" => {
-            let device_id = rest.get(1).cloned();
-            let device_id = device_id.ok_or(format!("device {sub} requires <device-id>"))?;
-            Ok(match sub {
-                "show" => Command::DeviceShow { device_id },
-                "cancel" => Command::DeviceCancel { device_id },
-                _ => Command::DeviceRemove { device_id },
-            })
-        }
-        "evacuate" => {
-            let device_id = rest
-                .get(1)
-                .cloned()
-                .ok_or("device evacuate requires <device-id>")?;
-            let mut throughput = 0u64;
-            if let Some(p) = rest.iter().position(|a| a == "--throughput") {
-                throughput = rest
-                    .get(p + 1)
-                    .ok_or("--throughput requires a value (MB/s)")?
-                    .parse()
-                    .map_err(|e| format!("--throughput: {e}"))?;
-            }
-            Ok(Command::DeviceEvacuate {
-                device_id,
-                throughput,
-            })
-        }
-        other => Err(format!("unknown device subcommand: {other}")),
-    }
-}
-
-fn parse_pool(rest: &[String]) -> Result<Command, String> {
-    let sub = rest
-        .first()
-        .map(String::as_str)
-        .ok_or("pool requires a subcommand (list|describe|create)")?;
-    match sub {
-        "list" => Ok(Command::PoolList),
-        "describe" => {
-            let pool = rest
-                .get(1)
-                .cloned()
-                .ok_or("pool describe requires <pool-name>")?;
-            Ok(Command::PoolDescribe { pool })
-        }
-        "create" => {
-            let pool = rest
-                .get(1)
-                .cloned()
-                .ok_or("pool create requires <pool-name>")?;
-            // String-valued flags.
-            let flag = |name: &str| -> Option<String> {
-                rest.iter()
-                    .position(|a| a == name)
-                    .and_then(|p| rest.get(p + 1).cloned())
-            };
-            // Numeric flags with parse.
-            let num_u64 = |name: &str| -> Result<u64, String> {
-                match flag(name) {
-                    Some(s) => s.parse().map_err(|e| format!("{name}: {e}")),
-                    None => Ok(0),
-                }
-            };
-            let num_u32 = |name: &str| -> Result<u32, String> {
-                match flag(name) {
-                    Some(s) => s.parse().map_err(|e| format!("{name}: {e}")),
-                    None => Ok(0),
-                }
-            };
-            // Allow `--initial-capacity 100GiB` shorthand via parse_size.
-            let initial_capacity_bytes = match flag("--initial-capacity") {
-                Some(s) => parse_size(&s).map_err(|e| format!("--initial-capacity: {e}"))?,
-                None => 0,
-            };
-            let inline_threshold_bytes = match flag("--inline-threshold") {
-                Some(s) => parse_size(&s).map_err(|e| format!("--inline-threshold: {e}"))?,
-                None => 0,
-            };
-            let replication_ceiling_bytes = match flag("--replication-ceiling") {
-                Some(s) => parse_size(&s).map_err(|e| format!("--replication-ceiling: {e}"))?,
-                None => 0,
-            };
-            let requires_migration = rest.iter().any(|a| a == "--slab-ec");
-            Ok(Command::PoolCreate {
-                pool,
-                role: flag("--role").unwrap_or_default(),
-                device_class: flag("--device-class").unwrap_or_default(),
-                durability_kind: flag("--durability").unwrap_or_default(),
-                replication_copies: num_u32("--replication-copies")?,
-                ec_data_shards: num_u32("--ec-data")?,
-                ec_parity_shards: num_u32("--ec-parity")?,
-                initial_capacity_bytes,
-                inline_threshold_bytes,
-                replication_ceiling_bytes,
-                requires_migration,
-            })
-            .inspect(|_| {
-                let _ = num_u64; // num_u64 reserved for future numeric flags.
-            })
-        }
-        other => Err(format!("unknown pool subcommand: {other}")),
-    }
-}
-
-fn parse_shard(rest: &[String]) -> Result<Command, String> {
-    let sub = rest
-        .first()
-        .ok_or("shard requires a subcommand (split|merge)")?;
-    match sub.as_str() {
-        "split" => {
-            let shard_id = rest
-                .get(1)
-                .cloned()
-                .ok_or("shard split requires <shard-id> (a UUID)")?;
-            let mut pivot_key = String::new();
-            let mut i = 2;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--pivot" | "--split-key" => {
-                        i += 1;
-                        pivot_key = rest
-                            .get(i)
-                            .cloned()
-                            .ok_or("--pivot requires a 64-char hex value")?;
-                    }
-                    other => return Err(format!("unknown shard split flag: {other}")),
-                }
-                i += 1;
-            }
-            Ok(Command::ShardSplit {
-                shard_id,
-                pivot_key,
-            })
-        }
-        "merge" => {
-            let left_shard_id = rest
-                .get(1)
-                .cloned()
-                .ok_or("shard merge requires <left-shard-id> <right-shard-id>")?;
-            let right_shard_id = rest
-                .get(2)
-                .cloned()
-                .ok_or("shard merge requires <right-shard-id> as second arg")?;
-            if rest.len() > 3 {
-                return Err(format!("unknown shard merge args: {:?}", &rest[3..]));
-            }
-            Ok(Command::ShardMerge {
-                left_shard_id,
-                right_shard_id,
-            })
-        }
-        other => Err(format!(
-            "unknown shard subcommand: {other} (try: shard split | shard merge)"
-        )),
     }
 }
 
@@ -2030,19 +1847,9 @@ fn parse_drain(rest: &[String]) -> Result<Command, String> {
             let asked = forced::parse(&rest[1..]);
             asked.map(|(step, control)| Command::DrainForce { step, control })
         }
-        "cancel" => {
-            let id = rest
-                .get(1)
-                .ok_or("drain cancel requires <node-id>")?
-                .parse::<u64>()
-                .map_err(|_| "node-id must be a positive integer")?;
-            Ok(Command::DrainCancel { node_id: id })
-        }
-        other => {
-            let id = other
-                .parse::<u64>()
-                .map_err(|_| format!("drain expects a node-id, got '{other}'"))?;
-            Ok(Command::Drain { node_id: id })
+        _ => {
+            let asked = drain::parse(rest);
+            asked.map(|(step, control)| Command::Drain { step, control })
         }
     }
 }
@@ -2081,7 +1888,13 @@ struct ServerFlags {
     ca: Option<String>,
     cert: Option<String>,
     key: Option<String>,
+    /// `--no-tls`, which no variable can say.
+    no_tls: bool,
+    /// Whether one of `--ca`, `--cert` and `--key` is written out.
+    names_certificates: bool,
 }
+
+const NO_TLS: &str = "--no-tls";
 
 impl ServerFlags {
     fn keyservers() -> Self {
@@ -2097,20 +1910,47 @@ impl ServerFlags {
             ca: env("KISEKI_ADMIN_CA"),
             cert: env("KISEKI_ADMIN_CERT"),
             key: env("KISEKI_ADMIN_KEY"),
+            no_tls: false,
+            names_certificates: false,
         }
+    }
+
+    /// The storage nodes.
+    fn control() -> Self {
+        Self::from_env("--control", "KISEKI_CONTROL")
     }
 
     /// Take the flag at `rest[*i]` with its value if it is one of these.
     fn take(&mut self, rest: &[String], i: &mut usize) -> Result<bool, String> {
-        let slot = match rest[*i].as_str() {
+        let word = rest[*i].as_str();
+        if word == NO_TLS {
+            self.no_tls = true;
+            return Ok(true);
+        }
+        let slot = match word {
             flag if flag == self.flag => &mut self.addr,
             "--ca" => &mut self.ca,
             "--cert" => &mut self.cert,
             "--key" => &mut self.key,
             _ => return Ok(false),
         };
+        self.names_certificates |= word != self.flag;
         *slot = Some(flag_value(rest, i)?);
         Ok(true)
+    }
+
+    /// As [`Self::target`], for what each node has for itself: one address, or nobody could say
+    /// whose answer it is.
+    fn one_node(self, command: &str) -> Result<ServerTarget, String> {
+        let (flag, variable) = (self.flag, self.variable);
+        let target = self.target(command)?;
+        match target.addrs.len() {
+            1 => Ok(target),
+            n => Err(format!(
+                "{command} is about one node: name that one after {flag} ({flag} or {variable} \
+                 names {n})"
+            )),
+        }
     }
 
     fn target(self, command: &str) -> Result<ServerTarget, String> {
@@ -2126,13 +1966,60 @@ impl ServerFlags {
         if addrs.is_empty() {
             return Err(format!("{command}: {flag} names no address"));
         }
-        Ok(ServerTarget {
-            addrs,
+        let is_keyserver = flag == "--keyserver";
+        if self.no_tls && is_keyserver {
+            return Err(format!(
+                "{command}: a keyserver takes nobody without a certificate, so {NO_TLS} is not for it"
+            ));
+        }
+        if self.no_tls && self.names_certificates {
+            return Err(format!(
+                "{command}: {NO_TLS} or --ca, --cert and --key, not both"
+            ));
+        }
+        if self.no_tls {
+            return Ok(ServerTarget { addrs, tls: None });
+        }
+        let or = if is_keyserver {
+            String::new()
+        } else {
+            format!("; {NO_TLS} if the cluster has no certificates")
+        };
+        let need = |v: Option<String>, what: &str| need(v, &format!("{what}{or}"));
+        let tls = Certificates {
             ca: need(self.ca, "--ca PEM (or KISEKI_ADMIN_CA)")?,
             cert: need(self.cert, "--cert PEM (or KISEKI_ADMIN_CERT)")?,
             key: need(self.key, "--key PEM (or KISEKI_ADMIN_KEY)")?,
+        };
+        Ok(ServerTarget {
+            addrs,
+            tls: Some(tls),
         })
     }
+}
+
+/// The words of a command that goes to the storage nodes, the values of its options, and where to.
+type Said = (Vec<String>, HashMap<&'static str, String>, ServerFlags);
+
+/// Each of `takes` is an option with a value, which may be there once.
+fn said(command: &str, rest: &[String], takes: &[&'static str]) -> Result<Said, String> {
+    let mut flags = ServerFlags::control();
+    let (mut words, mut options) = (Vec::new(), HashMap::new());
+    let mut i = 0;
+    while i < rest.len() {
+        let word = &rest[i];
+        if let Some(option) = takes.iter().find(|option| *option == word) {
+            if options.insert(*option, flag_value(rest, &mut i)?).is_some() {
+                return Err(format!("{option} is there twice"));
+            }
+        } else if !word.starts_with("--") {
+            words.push(word.clone());
+        } else if !flags.take(rest, &mut i)? {
+            return Err(format!("unknown {command} option: {word}"));
+        }
+        i += 1;
+    }
+    Ok((words, options, flags))
 }
 
 fn parse_access_key(rest: &[String]) -> Result<Command, String> {
@@ -2487,18 +2374,68 @@ where
 }
 
 /// The servers that a command asks.
-struct Asked {
+struct Asked<'a> {
     what: &'static str,
     /// The role that their certificates must carry.
     role: &'static str,
     /// What one that does not lead says, having attempted nothing.
-    not_leader: &'static str,
+    not_leader: &'a str,
     limit: std::time::Duration,
+}
+
+/// Nodes that are there, whichever of them leads.
+const A_NODE: Asked<'_> = Asked {
+    what: "storage node",
+    role: kiseki_transport::roles::ROLE_FABRIC,
+    not_leader: "",
+    limit: std::time::Duration::from_secs(90),
+};
+
+/// Which node answered.
+#[derive(Debug)]
+struct Node {
+    address: String,
+    /// In its certificate. Empty without TLS.
+    name: String,
+}
+
+/// Run `call` on the one node that `target` names.
+fn on_one_node<T, F>(
+    target: &ServerTarget,
+    call: impl Fn(tonic::transport::Channel) -> F,
+) -> Result<(Node, T), String>
+where
+    F: std::future::Future<Output = Result<T, tonic::Status>>,
+{
+    on_named_leader(target, &A_NODE, |channel, name| {
+        let answer = call(channel);
+        async move { Ok((name, answer.await?)) }
+    })
+    .map(|(name, answer)| {
+        let address = target.addrs.join(",");
+        (Node { address, name }, answer)
+    })
+}
+
+impl Node {
+    /// What it said: `json` as it is with who said it, or `text` with that below.
+    fn said(&self, text: &str, mut json: serde_json::Value, is_json: bool) -> String {
+        let Self { address, name } = self;
+        if is_json {
+            json["answered_by"] = serde_json::json!({ "address": address, "name": name });
+            return format!("{json}\n");
+        }
+        if name.is_empty() {
+            format!("{text}answered by the node at {address}\n")
+        } else {
+            format!("{text}answered by {name} at {address}\n")
+        }
+    }
 }
 
 fn on_leader<T, F>(
     servers: &ServerTarget,
-    asked: &Asked,
+    asked: &Asked<'_>,
     call: impl Fn(tonic::transport::Channel) -> F,
 ) -> Result<T, String>
 where
@@ -2511,7 +2448,7 @@ where
 /// itself is no proof of who it is.
 fn on_named_leader<T, F>(
     servers: &ServerTarget,
-    asked: &Asked,
+    asked: &Asked<'_>,
     call: impl Fn(tonic::transport::Channel, String) -> F,
 ) -> Result<T, String>
 where
@@ -2519,11 +2456,33 @@ where
 {
     use kiseki_keymanager::keyserver_client as client;
     let what = asked.what;
-    let cfg = client::KeyserverClientConfig {
-        addrs: servers.addrs.clone(),
-        ca_path: (&servers.ca).into(),
-        cert_path: (&servers.cert).into(),
-        key_path: (&servers.key).into(),
+    let tls = servers
+        .tls
+        .as_ref()
+        .map(|tls| client::KeyserverClientConfig {
+            addrs: servers.addrs.clone(),
+            ca_path: (&tls.ca).into(),
+            cert_path: (&tls.cert).into(),
+            key_path: (&tls.key).into(),
+        });
+    let is_plain = tls.is_none();
+    let call = |channel, name| {
+        let answer = call(channel, name);
+        async move {
+            answer
+                .await
+                .map_err(|s| match std::error::Error::source(&s) {
+                    // The connection broke. A refusal that the server sent has no source.
+                    Some(_) if is_plain => tonic::Status::new(
+                        s.code(),
+                        format!(
+                            "{}; asked without TLS: a node that has it takes nobody so",
+                            s.message()
+                        ),
+                    ),
+                    _ => s,
+                })
+        }
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2532,8 +2491,11 @@ where
     rt.block_on(async {
         let mut passed = Vec::new();
         for addr in &servers.addrs {
-            let channel = client::mtls_channel_to(&cfg, addr, asked.role, asked.limit);
-            let (channel, leaf) = match channel.await {
+            let there = match &tls {
+                Some(cfg) => client::mtls_channel_to(cfg, addr, asked.role, asked.limit).await,
+                None => plain_channel_to(addr, asked.limit).await,
+            };
+            let (channel, leaf) = match there {
                 Ok(there) => there,
                 Err(e) => {
                     passed.push(format!("{what} {e}"));
@@ -2551,6 +2513,18 @@ where
         }
         Err(passed.join("; "))
     })
+}
+
+/// A channel to a server without TLS, which shows no certificate.
+async fn plain_channel_to(
+    addr: &str,
+    limit: Duration,
+) -> Result<(tonic::transport::Channel, Vec<u8>), String> {
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .map_err(|e| format!("{addr}: {e}"))?;
+    let endpoint = endpoint.connect_timeout(Duration::from_secs(3));
+    let channel = endpoint.timeout(limit).connect().await;
+    Ok((channel.map_err(|e| format!("{addr}: {e}"))?, Vec::new()))
 }
 
 /// Create, list or revoke the S3 access keys of the tenant whose admin's
@@ -3105,40 +3079,6 @@ fn main() {
                 format_shards(&b)
             }
         }),
-        Command::ShardSplit {
-            shard_id,
-            pivot_key,
-        } => {
-            let body = format!(
-                "{{\"shard_id\":\"{}\",\"pivot_key\":\"{}\"}}",
-                json_escape(&shard_id),
-                json_escape(&pivot_key)
-            );
-            http_post(&args.endpoint, "/admin/topology/shards/split", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format_shard_split(&b)
-                }
-            })
-        }
-        Command::ShardMerge {
-            left_shard_id,
-            right_shard_id,
-        } => {
-            let body = format!(
-                "{{\"left_shard_id\":\"{}\",\"right_shard_id\":\"{}\"}}",
-                json_escape(&left_shard_id),
-                json_escape(&right_shard_id)
-            );
-            http_post(&args.endpoint, "/admin/topology/shards/merge", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format_shard_merge(&b)
-                }
-            })
-        }
         Command::Forwarding => http_get(&args.endpoint, "/admin/topology/forwarding").map(|b| {
             if json {
                 b
@@ -3154,68 +3094,6 @@ fn main() {
                     format_metadata_capacity(&b)
                 }
             }),
-        Command::DeviceList { pool } => {
-            let path = match pool {
-                Some(p) => format!("/admin/storage/devices?pool={p}"),
-                None => "/admin/storage/devices".to_string(),
-            };
-            http_get(&args.endpoint, &path)
-        }
-        Command::DeviceShow { device_id } => {
-            let id: String = device_id
-                .chars()
-                .filter(|c| c.is_ascii_hexdigit() || *c == '-')
-                .collect();
-            http_get(
-                &args.endpoint,
-                &format!("/admin/storage/devices?device={id}"),
-            )
-        }
-        Command::DeviceCancel { device_id } => {
-            let body = format!("{{\"device_id\":\"{}\"}}", json_escape(&device_id));
-            http_post(&args.endpoint, "/admin/storage/devices/cancel", &body)
-        }
-        Command::DeviceRemove { device_id } => {
-            let body = format!("{{\"device_id\":\"{}\"}}", json_escape(&device_id));
-            http_post(&args.endpoint, "/admin/storage/devices/remove", &body)
-        }
-        Command::DeviceEvacuate {
-            device_id,
-            throughput,
-        } => {
-            let body = format!(
-                "{{\"device_id\":\"{}\",\"throughput_mb_s\":{throughput}}}",
-                json_escape(&device_id),
-            );
-            http_post(&args.endpoint, "/admin/storage/devices/evacuate", &body)
-        }
-        Command::PoolList => http_get(&args.endpoint, "/admin/storage/pools"),
-        Command::PoolDescribe { pool } => http_get(
-            &args.endpoint,
-            &format!("/admin/storage/pools/{}", url_encode(&pool)),
-        ),
-        Command::PoolCreate {
-            pool,
-            role,
-            device_class,
-            durability_kind,
-            replication_copies,
-            ec_data_shards,
-            ec_parity_shards,
-            initial_capacity_bytes,
-            inline_threshold_bytes,
-            replication_ceiling_bytes,
-            requires_migration,
-        } => {
-            let body = format!(
-                "{{\"pool_name\":\"{}\",\"role\":\"{}\",\"device_class\":\"{}\",\"durability_kind\":\"{}\",\"replication_copies\":{replication_copies},\"ec_data_shards\":{ec_data_shards},\"ec_parity_shards\":{ec_parity_shards},\"initial_capacity_bytes\":{initial_capacity_bytes},\"inline_threshold_bytes\":{inline_threshold_bytes},\"replication_ceiling_bytes\":{replication_ceiling_bytes},\"requires_migration\":{requires_migration}}}",
-                json_escape(&pool),
-                json_escape(&role),
-                json_escape(&device_class),
-                json_escape(&durability_kind),
-            );
-            http_post(&args.endpoint, "/admin/storage/pools/create", &body)
-        }
         Command::TopologyCreateNamespace {
             namespace_id,
             tenant_id,
@@ -3433,26 +3311,11 @@ fn main() {
             http_get(&args.endpoint, &access.on(&path))
                 .map(|b| if json { b } else { format!("{b}\n") })
         }
-        Command::Drain { node_id } => {
-            let body = format!(r#"{{"node_id":{node_id}}}"#);
-            http_post(&args.endpoint, "/admin/drains", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format_ops_response(&b)
-                }
-            })
-        }
-        Command::DrainCancel { node_id } => {
-            let body = format!(r#"{{"node_id":{node_id}}}"#);
-            http_post(&args.endpoint, "/admin/drains/cancel", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format_ops_response(&b)
-                }
-            })
-        }
+        Command::Device { step, node } => devices::run(&step, &node, json),
+        Command::Pool { step, node } => pools::run(&step, &node, json),
+        Command::Tuning { step, node } => tuning::run(&step, &node, json),
+        Command::Repairs { step, node } => repairs::run(&step, &node, json),
+        Command::Drain { step, control } => drain::run(step, &control, json),
         Command::DrainForce { step, control } => forced::run(&step, &control, json),
         Command::DrainStatus => {
             http_get(&args.endpoint, "/admin/drains")
@@ -3682,19 +3545,6 @@ fn confirm_destructive(message: &str, target: &str) -> bool {
     line.trim() == target
 }
 
-fn format_shard_split(body: &str) -> String {
-    let source = json_str(body, "source_shard_id").unwrap_or("?");
-    let left = json_str(body, "left_shard_id").unwrap_or("?");
-    let right = json_str(body, "right_shard_id").unwrap_or("?");
-    let idx = json_u64(body, "committed_at_log_index").unwrap_or(0);
-    if let Some(err) = json_str(body, "error") {
-        return format!("Shard split failed: {err}\n");
-    }
-    format!(
-        "Shard split:\n  source: {source}\n  left:   {left}\n  right:  {right}\n  log_index: {idx}\n"
-    )
-}
-
 fn format_topology_create_namespace(body: &str) -> String {
     if let Some(err) = json_str(body, "error") {
         let existing = json_u64(body, "existing_shard_count");
@@ -3708,19 +3558,6 @@ fn format_topology_create_namespace(body: &str) -> String {
     let count = json_u64(body, "shard_count").unwrap_or(0);
     format!(
         "Namespace created:\n  namespace_id: {ns}\n  tenant_id:    {tenant}\n  shard_count:  {count}\n"
-    )
-}
-
-fn format_shard_merge(body: &str) -> String {
-    let left = json_str(body, "left_shard_id").unwrap_or("?");
-    let right = json_str(body, "right_shard_id").unwrap_or("?");
-    let merged = json_str(body, "merged_shard_id").unwrap_or("?");
-    let idx = json_u64(body, "committed_at_log_index").unwrap_or(0);
-    if let Some(err) = json_str(body, "error") {
-        return format!("Shard merge failed: {err}\n");
-    }
-    format!(
-        "Shard merge:\n  left:   {left}\n  right:  {right} (retired)\n  merged: {merged}\n  log_index: {idx}\n"
     )
 }
 
@@ -4131,6 +3968,61 @@ fn json_object_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
 
+    /// Certificates that are missing are missed: only `--no-tls` leaves them away, and not beside
+    /// one that is written out. What the environment has for other commands does not count as that.
+    #[test]
+    fn a_certificate_is_only_left_away_if_that_is_written_out() {
+        let flags = |flag, variables: [&str; 3]| {
+            let of = |k: usize| Some(variables[k].to_owned()).filter(|v| !v.is_empty());
+            ServerFlags {
+                flag,
+                variable: "NOWHERE",
+                addr: None,
+                ca: of(0),
+                cert: of(1),
+                key: of(2),
+                no_tls: false,
+                names_certificates: false,
+            }
+        };
+        let ask = |mut flags: ServerFlags, words: &[&str]| {
+            let words: Vec<_> = words.iter().map(|w| (*w).to_owned()).collect();
+            let mut i = 0;
+            while i < words.len() {
+                assert!(flags.take(&words, &mut i)?, "{}", words[i]);
+                i += 1;
+            }
+            flags.target("it").map(|target| target.tls)
+        };
+        let (none, all) = (["", "", ""], ["a", "c", "k"]);
+        let at = ["--control", "h:1"];
+        let and = |more: &[&'static str]| [&at, more].concat();
+        for some in [none, ["", "c", "k"], ["a", "", "k"], ["a", "c", ""]] {
+            let why = ask(flags("--control", some), &at).unwrap_err();
+            assert!(why.contains(NO_TLS), "{some:?}: {why}");
+        }
+        for variables in [none, all] {
+            assert_eq!(
+                ask(flags("--control", variables), &and(&[NO_TLS])),
+                Ok(None)
+            );
+            for named in ["--ca", "--cert", "--key"] {
+                for words in [[NO_TLS, named, "f"], [named, "f", NO_TLS]] {
+                    let why = ask(flags("--control", variables), &and(&words)).unwrap_err();
+                    assert!(why.contains("not both"), "{words:?}: {why}");
+                }
+            }
+        }
+        let with = ask(flags("--control", all), &at).unwrap();
+        assert_eq!(with.expect("TLS").ca, "a");
+
+        let keyserver = ["--keyserver", "h:1"];
+        let why = ask(flags("--keyserver", none), &keyserver).unwrap_err();
+        assert!(!why.contains(NO_TLS), "{why}");
+        let words = [&keyserver[..], &[NO_TLS]].concat();
+        assert!(ask(flags("--keyserver", all), &words).is_err());
+    }
+
     #[test]
     fn status_warns_of_a_shared_disk_for_as_long_as_there_is_one() {
         let status = |shared: &str| {
@@ -4253,64 +4145,6 @@ mod tests {
                     2\r\nab\r\n4\r\ncdef\r\n0\r\n\r\n";
         let body = parse_http_response(raw).expect("chunked 2xx Ok");
         assert_eq!(body, "abcdef", "chunked decoder must concatenate chunks");
-    }
-
-    // --- #59: shard split parser ---------------------------------------
-
-    #[test]
-    fn shard_split_requires_id_and_optionally_takes_pivot() {
-        // Bare `shard split <id>` — no pivot key.
-        let cmd = parse(&["shard", "split", "abc-uuid"]).expect("bare id");
-        match cmd {
-            Command::ShardSplit {
-                shard_id,
-                pivot_key,
-            } => {
-                assert_eq!(shard_id, "abc-uuid");
-                assert!(pivot_key.is_empty(), "no --pivot → empty pivot_key");
-            }
-            _ => panic!("expected ShardSplit"),
-        }
-        // With --pivot
-        let pivot = "7f".repeat(32);
-        let cmd = parse(&["shard", "split", "abc-uuid", "--pivot", &pivot]).expect("with pivot");
-        match cmd {
-            Command::ShardSplit {
-                shard_id,
-                pivot_key,
-            } => {
-                assert_eq!(shard_id, "abc-uuid");
-                assert_eq!(pivot_key.len(), 64);
-            }
-            _ => panic!("expected ShardSplit"),
-        }
-        // Missing id → error
-        assert!(parse(&["shard", "split"]).is_err());
-        // Unknown flag
-        assert!(parse(&["shard", "split", "abc-uuid", "--bogus"]).is_err());
-    }
-
-    #[test]
-    fn shard_merge_requires_two_ids() {
-        let cmd = parse(&["shard", "merge", "left-uuid", "right-uuid"]).expect("merge");
-        match cmd {
-            Command::ShardMerge {
-                left_shard_id,
-                right_shard_id,
-            } => {
-                assert_eq!(left_shard_id, "left-uuid");
-                assert_eq!(right_shard_id, "right-uuid");
-            }
-            _ => panic!("expected ShardMerge"),
-        }
-        // Missing both
-        assert!(parse(&["shard", "merge"]).is_err());
-        // Missing right
-        assert!(parse(&["shard", "merge", "left-uuid"]).is_err());
-        // Extra args
-        assert!(parse(&["shard", "merge", "left-uuid", "right-uuid", "extra"]).is_err());
-        // Unknown shard subcommand
-        assert!(parse(&["shard", "rebalance", "x"]).is_err());
     }
 
     /// I-K9, I-CS2: tags at creation, and the read-staleness preference.
@@ -4614,14 +4448,14 @@ mod tests {
     #[test]
     fn words_that_did_nothing_are_refused() {
         for words in [
-            &["scrub"][..],
-            &["pool", "rebalance", "fast"],
+            &["pool", "rebalance", "fast"][..],
             &["pool", "set-threshold", "fast", "--warning", "75"],
             &["device", "add", "d", "--pool", "fast"],
             &["tenant", "delete", "ORG-1", "--yes"],
         ] {
             let why = parse(words).err().expect("refused");
-            assert!(why.starts_with("unknown "), "{words:?}: {why}");
+            let refused = why.starts_with("unknown ") || why.contains(" takes `");
+            assert!(refused, "{words:?}: {why}");
         }
         for words in [
             &["backup"][..],
@@ -4805,9 +4639,11 @@ mod tests {
         };
         let target = ServerTarget {
             addrs: vec!["127.0.0.1:7443".into(), "ks-2:7443".into()],
-            ca: "ca.pem".into(),
-            cert: "c.pem".into(),
-            key: "k.pem".into(),
+            tls: Some(Certificates {
+                ca: "ca.pem".into(),
+                cert: "c.pem".into(),
+                key: "k.pem".into(),
+            }),
         };
         let step_of = |c: Command| match c {
             Command::KeysBreakGlass {

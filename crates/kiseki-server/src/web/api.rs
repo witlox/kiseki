@@ -1655,26 +1655,38 @@ mod ui_router_auth_tests {
 
     /// A button or a script that counts on one of these is told that there is none.
     #[tokio::test]
-    async fn routes_that_did_nothing_are_gone() {
+    async fn routes_that_are_gone_stay_gone() {
         // Without this an unknown path is refused before it is looked up.
         let auth = AuthConfig {
             cluster_info_public: true,
             ..auth_tier_open()
         };
         let page = body_of(ui_router(minimal_ui_state(), auth.clone()), "/ui").await;
-        // `GET /admin/storage/pools/{pool}` takes these two for the name of a pool.
-        let a_pool = StatusCode::METHOD_NOT_ALLOWED;
+        // What drains there are can still be read there.
+        let to_read = StatusCode::METHOD_NOT_ALLOWED;
         for (uri, status) in [
             ("/ui/api/ops/backup", StatusCode::NOT_FOUND),
             ("/ui/api/ops/scrub", StatusCode::NOT_FOUND),
-            ("/admin/storage/pools/rebalance", a_pool),
-            ("/admin/storage/pools/thresholds", a_pool),
+            ("/admin/storage/pools/rebalance", StatusCode::NOT_FOUND),
+            ("/admin/storage/pools/thresholds", StatusCode::NOT_FOUND),
             ("/admin/storage/devices/add", StatusCode::NOT_FOUND),
             ("/admin/tenants/delete", StatusCode::NOT_FOUND),
             ("/admin/snapshots", StatusCode::NOT_FOUND),
             ("/admin/snapshots/restore", StatusCode::NOT_FOUND),
             ("/admin/keys/rotate", StatusCode::NOT_FOUND),
             ("/admin/keys/shred", StatusCode::NOT_FOUND),
+            // These did something, for whoever had the token. `StorageAdminService` does it, for
+            // somebody whom a certificate names.
+            ("/admin/topology/shards/split", StatusCode::NOT_FOUND),
+            ("/admin/topology/shards/merge", StatusCode::NOT_FOUND),
+            ("/admin/storage/devices", StatusCode::NOT_FOUND),
+            ("/admin/storage/devices/remove", StatusCode::NOT_FOUND),
+            ("/admin/storage/devices/evacuate", StatusCode::NOT_FOUND),
+            ("/admin/storage/devices/cancel", StatusCode::NOT_FOUND),
+            ("/admin/storage/pools", StatusCode::NOT_FOUND),
+            ("/admin/storage/pools/create", StatusCode::NOT_FOUND),
+            ("/admin/drains", to_read),
+            ("/admin/drains/cancel", StatusCode::NOT_FOUND),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1686,21 +1698,6 @@ mod ui_router_auth_tests {
             assert_eq!(status_of(router, req).await, status, "{uri}");
             assert!(!page.contains(uri), "{uri}");
         }
-    }
-
-    /// #342: a drain is replicated through the control plane. Without one
-    /// (a single-node deploy) it is refused and nothing is recorded.
-    #[tokio::test]
-    async fn drain_without_a_control_plane_is_refused() {
-        let router = ui_router(minimal_ui_state(), auth_tier_open());
-        let req = Request::builder()
-            .method("POST")
-            .uri("/admin/drains")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{"node_id":5,"admin":"ops"}"#))
-            .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

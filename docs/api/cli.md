@@ -6,13 +6,12 @@
 > guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
 > where this page disagrees with them, they win.
 
-Kiseki ships four binaries (plus the test-only `kiseki-profile`):
+Kiseki ships these binaries (plus the test-only `kiseki-profile`, and `kiseki-keyserver`, which like the server has no subcommands):
 
 | Binary | Crate | Purpose |
 |---|---|---|
 | `kiseki-server` | `kiseki-server` | Storage node daemon. No subcommands — configuration is via environment variables (see [Environment Variables](environment.md)). |
-| `kiseki-admin` | `kiseki-server` | Lightweight HTTP-based admin CLI. Connects to any node's metrics/admin port (default `:9090`). Zero external dependencies — safe to run from a workstation. |
-| `kiseki-storage` | `kiseki-server` | Full `StorageAdminService` gRPC client (ADR-025). Pools, devices, shards, tuning, repair, scrub. |
+| `kiseki-admin` | `kiseki-server` | The tool for administrators. What changes something goes over gRPC with the administrator's certificate; some reads go over HTTP. It is in the image of the server too: `docker exec <container> kiseki-admin …`. |
 | `kiseki-client` | `kiseki-client` | Compute-node client: FUSE mount, staging bookkeeping, cache management, diagnostics. Documented at the end. |
 
 ---
@@ -27,15 +26,34 @@ Starts the storage node. All configuration is via environment variables — ther
 
 ---
 
-## kiseki-admin (HTTP cluster summary)
+## kiseki-admin
 
-Standalone remote administration CLI. Talks to any node's metrics+admin HTTP port (default `:9090`) over plain HTTP. For per-pool / per-device / per-shard mutations, prefer `kiseki-storage`.
+It reaches the nodes in two ways.
+
+**Over gRPC, with a certificate.** Most commands, and all that change devices, pools, shards, keys or nodes. They take
+
+| Option | Variable | |
+|---|---|---|
+| `--control HOST:PORT[,HOST:PORT...]` | `KISEKI_CONTROL` | The management addresses of the storage nodes (`KISEKI_MGMT_ADDR`), or their data addresses (`:9100`) where they have none |
+| `--ca`, `--cert`, `--key` | `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT`, `KISEKI_ADMIN_KEY` | The cluster's authority, and your certificate and its key, as PEM files. The audit log has the name that is in the certificate |
+| `--no-tls` | none | In place of the three, for a cluster without certificates. It has to be written out, and is refused beside one of the three. A node with TLS takes nobody so |
+
+Who is asked depends on the command:
+
+| Commands | Who answers |
+|---|---|
+| `device`, `pool`, `tuning`, `scrub`, `repair-chunk`, `repairs`, `shard list`, `shard show` | The one node after `--control`. Each node has its own devices, pools, tuning and repairs, and a change at one is not made at the others. With several addresses the command is refused. The answer ends with the node that gave it (`answered_by` in JSON) |
+| `shard split` | Any node that has the shard: those after `--control` are asked in turn |
+| `shard merge` | Any node |
+| `drain`, `drain cancel`, `maintenance` | The node that leads the control plane. Name all nodes; the command finds it |
+
+**Over HTTP, with a token.** `status`, `nodes`, `capacity`, `metadata-capacity`, `events`, `history`, `shards`, `forwarding`, `drain status`, `keys status`, `audit query`, `config show`, `tenant` and `topology`. They go to one node's metrics port in plain HTTP.
 
 Default endpoint: `KISEKI_ENDPOINT` env var, or `http://localhost:9090`.
 
-**Authentication:** the server's admin tier requires `Authorization: Bearer <KISEKI_ADMIN_TOKEN>` by default (see [REST API](rest.md#authentication-tiers)), and `kiseki-admin` sends the token that it finds in its own `KISEKI_ADMIN_TOKEN`. There is no option for it, as other users of the machine can see a command's options. A wrong token gets 403, none 401, and a server without a token configured answers 503. The connection is plain HTTP, so the token can be read on the way: use a trusted network or a tunnel.
+The server's admin tier requires `Authorization: Bearer <KISEKI_ADMIN_TOKEN>` by default (see [REST API](rest.md#authentication-tiers)), and `kiseki-admin` sends the token that it finds in its own `KISEKI_ADMIN_TOKEN`. There is no option for it, as other users of the machine can see a command's options. A wrong token gets 403, none 401, and a server without a token configured answers 503. The connection is plain HTTP, so the token can be read on the way: use a trusted network or a tunnel.
 
-`kiseki-admin help` prints the authoritative command list. Besides the commands below it has `capacity` (alias `df`), `metadata-capacity`, `device list|show|evacuate|cancel|remove`, `pool list|describe|create`, and `shard split|merge`.
+`kiseki-admin help` prints the authoritative command list.
 
 ### status
 
@@ -114,7 +132,7 @@ kiseki-admin bucket make <name> shards=<number> [keep]
 A cluster splits its shards by itself ([when, and what holds it back](../admin/cluster-management.md#splits-that-begin-by-themselves)), and
 merges them ([when](../admin/cluster-management.md#merges-that-begin-by-themselves)). `by-itself`, `limits` and `merges` set that for the whole cluster. Only a cluster admin may do so; the on-call roles may `show` it.
 
-- `by-itself off` stops both, and keeps [votes on the disks where they are](../admin/cluster-management.md#votes-that-leave-slow-disks). What has begun goes on, and `shard split` and `shards merge` work as before.
+- `by-itself off` stops both, and keeps [votes on the disks where they are](../admin/cluster-management.md#votes-that-leave-slow-disks). What has begun goes on, and `shard split` and `shard merge` work as before.
 - `limits` says from when on a shard is split. What is not named stays as it is, and no limit can be less than a hundredth of its default.
   - `objects` (1000000): the objects, directories and kept versions of one shard. During a split the reads of the bucket stop on each
     node, for about 0.4 s with 100000 objects and 6 s with a million; above a second clients are told to try again. The command warns if you set more than a million, and refuses more than two million.
@@ -161,17 +179,84 @@ Reads the responding node's replica of the replicated audit log (D29a). `--tenan
 
 ```
 kiseki-admin drain <node-id>              # take a node out for good
-kiseki-admin drain status                 # list drains
 kiseki-admin drain cancel <node-id>
+kiseki-admin drain status                 # list drains, over HTTP
 kiseki-admin drain force <node-id> --reason TEXT   # a dead node, although others are missing too
 kiseki-admin drain force status
 kiseki-admin drain force approve <request> [--yes] # another cluster admin
 kiseki-admin drain force refuse <request>
 ```
 
+All but `drain status` take `--control`, `--ca`, `--cert` and `--key`. `drain` and `drain cancel` take a cluster admin's certificate.
 `drain force` can lose acknowledged writes and takes two cluster admins with a
-certificate each (`--control`, `--ca`, `--cert`, `--key`). See
+certificate each. See
 [Forcing a dead node out](../admin/cluster-management.md#forcing-a-dead-node-out).
+
+### device
+
+```
+kiseki-admin device list
+kiseki-admin device show <device-id>
+kiseki-admin device evacuate <device-id> [--throughput <mb/s>]
+kiseki-admin device cancel <device-id>
+kiseki-admin device remove <device-id>
+```
+
+These are the data devices of the one node after `--control`. See [Devices and evacuation](../admin/cluster-management.md#devices-and-evacuation). There is no command that adds one: a node gets its devices by `KISEKI_RAW_DEVICES` when it starts.
+
+### pool
+
+```
+kiseki-admin pool list
+kiseki-admin pool show <name>
+kiseki-admin pool status <name>
+kiseki-admin pool create <name> --durability replication|erasure_coding|inline
+    [--replication-copies N] [--ec-data N --ec-parity N] [--role chunk|metadata|inline]
+    [--device-class nvme|ssd|hdd|mixed] [--initial-capacity SIZE]
+    [--inline-threshold SIZE] [--replication-ceiling SIZE] [--slab-ec]
+kiseki-admin pool set-durability <name> --durability replication|erasure_coding|inline
+    [--replication-copies N] [--ec-data N --ec-parity N]
+```
+
+`create` and `set-durability` validate per ADR-005: replication copies in `[2, 5]`, EC data shards `[2, 16]`, EC parity shards `[1, 8]`. `set-durability` is refused when the pool has data: the data that is there would have to be written again.
+
+`status` calls a pool `warning` from 70 % full, `critical` from 85 % and `readonly` from 95 %. These are names: nothing acts on them, and they cannot be changed ([pool capacity thresholds](../admin/cluster-management.md#pool-capacity-thresholds)).
+
+### tuning
+
+```
+kiseki-admin tuning show
+kiseki-admin tuning set rebalance_rate_mb_s=<0..500>
+```
+
+`show` has the 8 parameters from ADR-025 §"Cluster-wide tuning", as the node that is asked has them. Only `rebalance_rate_mb_s` does something: an evacuation of a device keeps to it. The server refuses a change of another one (`UNIMPLEMENTED`) and changes nothing, because nothing reads them yet: `compaction_rate_mb_s`, `gc_interval_s`, `scrub_interval_h`, `max_concurrent_repairs`, `stream_proc_poll_ms`, `inline_threshold_bytes`, `raft_snapshot_interval`.
+
+Persisted to `<KISEKI_DATA_DIR>/tuning/` (a fjall database; ADR-022 rev-7) when the data dir is set; in-memory otherwise. Survives server restart.
+
+### shard
+
+```
+kiseki-admin shard list [--tenant <uuid>]
+kiseki-admin shard show <shard-id>
+kiseki-admin shard split <shard-id>
+kiseki-admin shard merge <shard-id> <shard-id>
+```
+
+`list` and `show` say what one node has. `split` cuts the range of keys in the middle and answers with both shards: the old one keeps the lower half, the new one has the upper. `merge` takes two adjacent shards in either order: the upper one takes the keys of both, and the lower one stays listed with an empty range (ADR-034 §2a). For one shard that is to take no writes see [maintenance](#maintenance).
+
+### scrub, repair-chunk, repairs
+
+```
+kiseki-admin scrub
+kiseki-admin repair-chunk <chunk-id>
+kiseki-admin repairs [--limit N]
+```
+
+`scrub` has one node look for lost copies now, in a cluster of several nodes. It answers at once with the number of the scrub, which goes on by itself. `repair-chunk` looks at one chunk, and says so if nothing was missing. `repairs` has the last N repairs of the node since it started (100, at most 1000), the newest first.
+
+### What is recorded
+
+Each call of `StorageAdminService` is a span `StorageAdminService.<RpcName>` and counts in `kiseki_storage_admin_calls_total{rpc, outcome}`, where `outcome` is one of `ok`, `client_error`, `server_error`, `unimplemented`. Each change is in the audit log with the name in the certificate. In a cluster without certificates the name is `unauthenticated (no TLS)`.
 
 ### keys
 
@@ -856,91 +941,10 @@ kiseki-admin config show --all            # every peer
 
 | Flag | Effect |
 |------|--------|
-| `--endpoint URL` | Override KISEKI_ENDPOINT for one invocation |
+| `--endpoint URL` | Override KISEKI_ENDPOINT for one invocation; only for the commands over HTTP |
 | `--json` | Emit raw JSON for every subcommand (machine-parseable) |
 | `--version` / `-V` | Print version and exit |
 | `help`, `-h`, `--help` | Print usage and exit |
-
----
-
-## kiseki-storage (gRPC StorageAdminService)
-
-Client for the `StorageAdminService` defined in ADR-025: pools, devices, shards, tuning, repair, scrub. Connects via tonic gRPC (mTLS-aware once the server is configured for it).
-
-Default endpoint: `KISEKI_STORAGE_ENDPOINT` env var, or `http://localhost:50051`. **That default does not match the server**: `StorageAdminService` is served on the data-path listener, default `0.0.0.0:9100` (`KISEKI_DATA_ADDR`). Pass `--endpoint http://<node>:9100` or set `KISEKI_STORAGE_ENDPOINT`.
-
-### Devices
-
-```
-kiseki-storage devices list
-kiseki-storage devices get <device-id>
-kiseki-storage devices remove <device-id>
-kiseki-storage devices evacuate <device-id> [--throughput <mb/s>]
-kiseki-storage devices cancel-evacuation <device-id>
-```
-
-These are the data devices of the node at the endpoint. See [Devices and evacuation](../admin/cluster-management.md#devices-and-evacuation). There is no command that adds one: a node gets its devices by `KISEKI_RAW_DEVICES` when it starts.
-
-### Pools
-
-```
-kiseki-storage pools list
-kiseki-storage pools get <name>
-kiseki-storage pools status <name>
-kiseki-storage pools create <name> --class <kind> --durability {replication|erasure_coding} \
-                                   [--copies N | --data-shards N --parity-shards N] \
-                                   [--capacity <bytes>]
-kiseki-storage pools set-durability <name> --durability <kind> [--copies N | --data-shards N --parity-shards N]
-```
-
-`create` / `set-durability` validate per ADR-005: replication copies in `[2, 5]`, EC data shards `[2, 16]`, EC parity shards `[1, 8]`. `set-durability` rejects when the pool is non-empty (`used_bytes > 0`) — durability change while data exists requires a separate migration plan.
-
-`status` calls a pool `warning` from 70 % full, `critical` from 85 % and `readonly` from 95 %. These are names: nothing acts on them, and they cannot be changed ([pool capacity thresholds](../admin/cluster-management.md#pool-capacity-thresholds)).
-
-### Tuning
-
-```
-kiseki-storage tuning get
-kiseki-storage tuning set rebalance_rate_mb_s=<0..500>
-```
-
-`tuning get` returns the 8 parameters from ADR-025 §"Cluster-wide tuning", as the node that is asked has them. Only `rebalance_rate_mb_s` does something: an evacuation of a device keeps to it. `tuning set` takes the other keys too, but a change of one is refused (`UNIMPLEMENTED`) and changes nothing, because nothing reads them yet: `compaction_rate_mb_s`, `gc_interval_s`, `scrub_interval_h`, `max_concurrent_repairs`, `stream_proc_poll_ms`, `inline_threshold_bytes`, `raft_snapshot_interval`.
-
-Persisted to `<KISEKI_DATA_DIR>/tuning/` (a fjall database; ADR-022 rev-7) when the data dir is set; in-memory otherwise. Survives server restart.
-
-### Cluster
-
-```
-kiseki-storage cluster status
-```
-
-`cluster status` returns aggregated node count, total/used capacity, leader node, and a sampled-at timestamp.
-
-### Shards
-
-```
-kiseki-storage shards list [--tenant <id>]
-kiseki-storage shards get <id>
-kiseki-storage shards split <id> [--pivot <key>]
-kiseki-storage shards merge <left-id> <right-id>
-kiseki-storage shards maintenance <id> {on|off}
-```
-
-`split` returns `(left_shard_id, right_shard_id)` — the original shard becomes "left" (lower half of the key range), the new shard is "right". `merge` takes two adjacent shards in either order: the upper one takes the keys of both, and the lower one stays listed with an empty range (ADR-034 §2a). `maintenance` puts one shard into maintenance on every node: its writes are refused with "try again", and reads go on. It has to be sent to the node that leads the control plane; `kiseki-admin maintenance` finds it.
-
-### Repair / scrub
-
-```
-kiseki-storage scrub [--pool <name>]
-kiseki-storage repair-chunk <chunk-id-hex>
-kiseki-storage repairs list [--limit N]
-```
-
-`scrub` triggers an on-demand pass via `ScrubScheduler::trigger_now()` — returns a `scrub_id` immediately; the pass runs async and writes a record into the repair tracker. `repair-chunk` reuses the under-replication scrub on a single-chunk candidate list and reports `already_healthy` when the placement matched the policy. `repairs list` returns up to N (default 100, max 1000) most-recent records — newest first.
-
-### Observability
-
-Every `kiseki-storage` RPC emits an OpenTelemetry span named `StorageAdminService.<RpcName>` and bumps the Prometheus counter `kiseki_storage_admin_calls_total{rpc, outcome}` where `outcome` is one of `ok`, `client_error`, `server_error`, `unimplemented`. Every `tuning set` that changes something is in the audit log, and in the log of the server.
 
 ---
 
@@ -1092,7 +1096,7 @@ Print the client version.
 
 ## Exit codes
 
-`kiseki-storage`, `kiseki-admin` and `kiseki-client` use only these:
+`kiseki-admin` and `kiseki-client` use only these:
 
 | Code | Meaning |
 |---|---|

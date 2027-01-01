@@ -801,3 +801,17 @@ to say itself that it needs none of them. `SystemKeysLeft` is how the keyserver 
   a control plane, it gives an error, and then no key is destroyed.
 
 The surface is 47 RPCs.
+
+### Amendment (2027-01-02): one tool, and nothing that changes the storage over HTTP
+
+*ist before this:* there were two tools. `kiseki-storage` spoke gRPC without TLS, and was in no release. `kiseki-admin` sent its older commands over HTTP with a token, and the node then called itself without TLS. So on a cluster with certificates neither could change a device, a pool, the tuning or a shard, and the audit log did not say who had asked for a drain or a repair.
+
+- `kiseki-admin` has all of it, over gRPC with the admin's certificate. `kiseki-storage` is gone. So are the HTTP routes that split and merged shards, changed devices, made pools, and began and cancelled drains. What only reads over HTTP stays.
+- `DrainNode` and `CancelDrain` are new, for a cluster admin, at the node that leads the control plane. M4 above has `DrainNode` as a stream of its progress. It is a single answer instead: a drain takes hours and does not depend on who watches it. `GET /admin/drains` shows how it stands.
+- `RepairChunk`, `TriggerScrub`, `DrainNode` and `CancelDrain` are recorded in the name that is in the certificate.
+- Devices, pools, tuning, scrubs and repairs are those of the node that is asked. The tool takes one address for them, and says which node answered.
+- `--no-tls` is for a cluster without certificates, and has to be written out. A node with TLS refuses such a caller in the handshake.
+
+*Limits:* `SplitShard.pivot_key` and `TriggerScrub.pool_name` are in the messages and nothing acts on them, so the tool does not offer them. Tenants, projects, workloads and namespaces are still made over HTTP.
+
+The surface is 49 RPCs.

@@ -9,8 +9,8 @@ use pb::tenant_key_store_service_client::TenantKeyStoreServiceClient as Keyserve
 use uuid::Uuid;
 
 use super::{
-    flag_value, on_control_leader, on_key_leader, on_leader, on_named_leader, Asked, ServerFlags,
-    ServerTarget,
+    flag_value, on_control_leader, on_key_leader, on_leader, on_named_leader, ServerFlags,
+    ServerTarget, A_NODE,
 };
 
 /// What to do.
@@ -38,14 +38,6 @@ pub struct Servers {
 const TAKES: &str = "own-key takes `mark <tenant-id>`, `unmark <tenant-id>`, `use --address URL \
                      --vault-key NAME [--role NAME] [--mount PATH] [--login PATH] [--namespace NAME] \
                      [--authority PEM-FILE] [--one-node]`, `show` or `drop <id>`";
-
-/// Nodes that are there, whichever of them leads.
-const A_NODE: Asked = Asked {
-    what: "storage node",
-    role: kiseki_transport::roles::ROLE_FABRIC,
-    not_leader: "",
-    limit: std::time::Duration::from_secs(90),
-};
 
 /// The words after `own-key`.
 pub fn parse(rest: &[String]) -> Result<(Step, Servers), String> {
@@ -140,9 +132,7 @@ pub fn parse(rest: &[String]) -> Result<(Step, Servers), String> {
 fn each(nodes: &ServerTarget) -> impl Iterator<Item = ServerTarget> + '_ {
     nodes.addrs.iter().map(|addr| ServerTarget {
         addrs: vec![addr.clone()],
-        ca: nodes.ca.clone(),
-        cert: nodes.cert.clone(),
-        key: nodes.key.clone(),
+        tls: nodes.tls.clone(),
     })
 }
 
@@ -455,12 +445,13 @@ mod tests {
         assert!(servers.nodes.is_none());
         let keyservers = servers.keyservers.unwrap();
         assert_eq!(keyservers.addrs, ["k:1"]);
-        assert_eq!([keyservers.ca, keyservers.key], ["a", "k"]);
+        let tls = keyservers.tls.unwrap();
+        assert_eq!([tls.ca, tls.key], ["a", "k"]);
         let (step, _) = asked(&["unmark", "t"], &[&KS, &TLS]).unwrap();
         assert_eq!(step, mark(false));
         let (step, servers) = asked(&["show"], &[&NODES, &TLS]).unwrap();
         assert_eq!(step, Step::Show);
-        assert_eq!(servers.nodes.unwrap().cert, "c");
+        assert_eq!(servers.nodes.unwrap().tls.unwrap().cert, "c");
         let id = "00000000-0000-0000-0000-000000000007";
         let (step, _) = asked(&["drop", id], &[&TLS, &KS]).unwrap();
         assert_eq!(step, Step::Drop(Uuid::from_u128(7)));

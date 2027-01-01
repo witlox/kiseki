@@ -499,22 +499,25 @@ pub async fn has_no_keys(w: &mut KisekiWorld, merged: &str) -> bool {
     }
 }
 
-#[when(regex = r"^the operator requests a drain of node-(\d+) via node-1's admin HTTP API$")]
+/// `DrainNode` at the node that leads the control plane, which alone takes it.
+async fn ask_for_drain(w: &KisekiWorld, node_id: u64) -> Result<(), tonic::Status> {
+    let port = {
+        let guard = cluster(w);
+        let leader = control_leader(guard).await;
+        guard.node(leader).ports.grpc_data
+    };
+    let mut client = admin_client_for_port(port).await;
+    let ask = pb::DrainNodeRequest { node_id };
+    client.drain_node(ask).await.map(drop)
+}
+
+#[when(regex = r"^the operator requests a drain of node-(\d+)$")]
 async fn when_operator_requests_drain(w: &mut KisekiWorld, node_id: u64) {
-    let guard = cluster(w);
-    let node = guard.node(1);
-    let url = node.admin_url("admin/drains");
-    let resp = node
-        .http
-        .post(&url)
-        .json(&serde_json::json!({"node_id": node_id, "admin": "ops"}))
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
-    let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
     // Record the outcome either way; the Then step judges it.
-    w.last_error = Some(format!("{status} {body}"));
+    w.last_error = Some(match ask_for_drain(w, node_id).await {
+        Ok(()) => "accepted".to_owned(),
+        Err(refused) => format!("{:?} {}", refused.code(), refused.message()),
+    });
 }
 
 /// I-N4: the drain is refused at submission. `RF` is the larger of the
@@ -526,7 +529,7 @@ async fn then_drain_refused_capacity(w: &mut KisekiWorld, rf: u32) {
         .clone()
         .expect("drain request step must run first");
     assert!(
-        got.starts_with("409 ")
+        got.starts_with("FailedPrecondition ")
             && got.contains(&format!("insufficient capacity to maintain RF={rf}")),
         "I-N4: the drain must be refused below RF={rf}, got {got}"
     );
@@ -569,28 +572,6 @@ pub(super) async fn assert_lifecycle_audited(w: &KisekiWorld, want: &[String]) {
     }
 }
 
-/// ADR-057 gate 1, finding 3: the drain steps claim `"admin": "ops"` in
-/// the request body; that claim must never become a record's actor.
-#[then(regex = r#"^no lifecycle audit record names the claimed operator "([^"]+)" as its actor$"#)]
-async fn then_claimed_operator_not_actor(w: &mut KisekiWorld, claimed: String) {
-    let guard = cluster(w);
-    for n in guard.running_nodes() {
-        for e in audit_events_on_node(n).await {
-            let desc = e
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            if desc.starts_with("node ") {
-                assert_ne!(
-                    e.get("actor").and_then(serde_json::Value::as_str),
-                    Some(claimed.as_str()),
-                    "a request-body name became the audit actor: {e}"
-                );
-            }
-        }
-    }
-}
-
 #[then(regex = r"^the audit log records node-(\d+)'s refused drain \(I-N6\)$")]
 async fn then_refusal_audited(w: &mut KisekiWorld, node_id: u64) {
     assert_lifecycle_audited(w, &[format!("node {node_id}: DrainRefused")]).await;
@@ -620,37 +601,11 @@ async fn then_abort_audited(w: &mut KisekiWorld, node_id: u64) {
     .await;
 }
 
-/// #342: drain `node_id` through whichever node leads the control plane
-/// (the submit is leader-only, as namespace-create is).
+/// #342. Who leads the control plane can change meanwhile.
 #[when(regex = r"^the operator drains node-(\d+)$")]
 async fn when_operator_drains(w: &mut KisekiWorld, node_id: u64) {
-    let ports: Vec<(u64, u16)> = {
-        let g = cluster(w);
-        g.nodes().map(|n| (n.node_id, n.ports.metrics)).collect()
-    };
-    let http = reqwest::Client::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut last = String::new();
-    loop {
-        for (nid, port) in &ports {
-            let url = format!("http://127.0.0.1:{port}/admin/drains");
-            match http
-                .post(&url)
-                .json(&serde_json::json!({"node_id": node_id, "admin": "ops"}))
-                .send()
-                .await
-            {
-                Ok(r) if r.status().as_u16() == 202 => return,
-                Ok(r) => {
-                    last = format!(
-                        "node-{nid} HTTP {} {}",
-                        r.status(),
-                        r.text().await.unwrap_or_default()
-                    )
-                }
-                Err(e) => last = format!("node-{nid} {e}"),
-            }
-        }
+    while let Err(last) = ask_for_drain(w, node_id).await {
         assert!(
             std::time::Instant::now() < deadline,
             "drain of node-{node_id} not accepted within 30s (last: {last})"
@@ -2420,8 +2375,8 @@ async fn then_audit_records_repair_accepted(w: &mut KisekiWorld, node_id: u64) {
     );
     assert_eq!(
         event.get("actor").and_then(serde_json::Value::as_str),
-        Some("storage-admin-rpc"),
-        "repair should be attributed to the admin RPC surface: {event}",
+        Some("unauthenticated (no TLS)"),
+        "repair should be attributed to whoever asked, and this cluster has no TLS: {event}",
     );
     let desc = event
         .get("description")

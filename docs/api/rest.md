@@ -98,7 +98,10 @@ did nothing and are gone (2027-01-01).
 
 - Maintenance: `kiseki-admin maintenance on|off [--shard ID]` (gRPC
   `SetMaintenanceMode` and `SetShardMaintenance`; there is no HTTP way).
-- Scrub: `kiseki-storage scrub` (gRPC `TriggerScrub`).
+- Scrub: `kiseki-admin scrub` (gRPC `TriggerScrub`).
+- Devices, pools, split, merge and drain: `kiseki-admin` (gRPC
+  `StorageAdminService`). Their HTTP routes are gone (2027-01-02): who had the
+  token could use them, and the audit log did not say who it was.
 - Backup: there is none, see [Backup & Recovery](../admin/backup-recovery.md).
 
 ---
@@ -135,13 +138,12 @@ are not documented here.
   - `/admin/whoami`, `/admin/config`
   - `/admin/audit/query`
   - `/admin/composition/{composition_id}`
-  - `/admin/drains`, `/admin/drains/cancel`
+  - `/admin/drains` (to read)
   - `/admin/keys/status`
   - `/admin/pools`, `/admin/probe`
-  - `/admin/storage/compactor`, `/admin/storage/devices[/evacuate|/cancel|/remove]`,
-    `/admin/storage/pools[/create|/{pool}]`
+  - `/admin/storage/compactor`, `/admin/storage/cluster-capacity`
   - `/admin/tenants/orgs|projects|workloads|namespaces|describe`
-  - `/admin/topology/shards[/split|/merge]`, `/admin/topology/forwarding`
+  - `/admin/topology/shards`, `/admin/topology/forwarding`
   - `/admin/topology/namespaces` (with `compliance_tags`), `/admin/topology/namespaces/{ns}/read-staleness` (`max_age_ms`: 2000 to 10000, or `null`)
 - Test-only knobs under `/admin/test/*`, active only with
   `KISEKI_ENABLE_TEST_KNOBS=1`. A production node refuses to start with it.

@@ -213,13 +213,11 @@ A hint is counted and answered. No storage decision uses one yet.
 
 ## StorageAdminService (ADR-025)
 
-**Port**: 9100, the data-path listener (`KISEKI_DATA_ADDR`). The
-`kiseki-storage` CLI defaults to `http://localhost:50051`, which does
-**not** match; pass `--endpoint http://<node>:9100` or set
-`KISEKI_STORAGE_ENDPOINT`.
+**Port**: that of `KISEKI_MGMT_ADDR`, or without it 9100, the data-path
+listener (`KISEKI_DATA_ADDR`).
 **Provider**: `kiseki-server`
-**Consumers**: cluster admin via the `kiseki-storage` CLI; programmatic admin tooling
-**Status**: 47 RPCs defined in `storage_admin.proto`, served by `kiseki-server`. Five are not built and answer `UNIMPLEMENTED` with the reason: `AddDevice`, `SetPoolThresholds`, `RebalancePool`, `DeviceHealth` and `IOStats`. The table has the main ones
+**Consumers**: cluster admin via the `kiseki-admin` CLI; programmatic admin tooling
+**Status**: 49 RPCs defined in `storage_admin.proto`, served by `kiseki-server`. Five are not built and answer `UNIMPLEMENTED` with the reason: `AddDevice`, `SetPoolThresholds`, `RebalancePool`, `DeviceHealth` and `IOStats`. The table has the main ones
 
 | RPC | Type | Description |
 |---|---|---|
@@ -239,6 +237,7 @@ A hint is counted and answered. No storage decision uses one yet.
 | `MergeShards` | Unary | Merges two adjacent shards, named in either order (ADR-034 §2a). The upper one takes the keys of both and is the answer; the lower one stays listed with an empty range. Refused if it would leave fewer than 1.5 shards per node (I-L11), or without a control plane |
 | `GetSplitsByItself` / `SetSplitsByItself` | Unary | Whether shards are split and merged by themselves, and from when on they are split (ADR-033 §3b). Only a cluster admin sets it |
 | `SetMergesByItself` | Unary | When two shards are merged by themselves (ADR-034 §4a). `GetSplitsByItself` shows it |
+| `DrainNode` / `CancelDrain` | Unary | Take a node out for good, or keep it after all (ADR-035 §5). For the leader of the control plane, from a cluster admin. Refused if too few nodes would be left (I-N4). `GET /admin/drains` shows how it stands |
 | `SetShardMaintenance` | Unary | One shard takes no new writes until it is turned off (I-O6; ADR-025). For the leader of the control plane; `ControlService.SetMaintenanceMode` is for the whole cluster |
 | `GetMaintenanceMode` | Unary | What is in maintenance, and what each node says of it. Any node answers |
 | `GetTuningParams` / `SetTuningParams` | Unary | 8 parameters of the node that is asked, stored there. Only `rebalance_rate_mb_s` can be changed; a change of another one is `UNIMPLEMENTED`, as nothing reads it |

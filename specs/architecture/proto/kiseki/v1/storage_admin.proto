@@ -68,6 +68,13 @@ service StorageAdminService {
   // it serves. Admits what SubmitControlCommand admits.
   rpc ChangePolicyFor(ChangePolicyForRequest) returns (ChangePolicyForResponse);
 
+  // Take a node out of the cluster: its shards and data move to others, and then it is evicted
+  // (ADR-035). Only a cluster admin does it. Ask the leader of the control plane; another node
+  // refuses. GET /admin/drains shows how it stands.
+  rpc DrainNode(DrainNodeRequest) returns (DrainNodeResponse);
+  // Keep it after all. What has moved does not come back (I-N7). As above.
+  rpc CancelDrain(CancelDrainRequest) returns (CancelDrainResponse);
+
   // Forcing out a dead node although other voters are missing (ADR-047 R3-13).
   // Acknowledged writes can be lost, so it takes two cluster admins, each with a
   // certificate that names a person: without TLS both calls are refused. The list is a
@@ -705,6 +712,14 @@ message RepairRecord {
   string finished_at = 6;
   string detail = 7;
 }
+
+// === Drain messages (ADR-035) ==============================================
+
+message DrainNodeRequest { uint64 node_id = 1; }
+message DrainNodeResponse {}
+
+message CancelDrainRequest { uint64 node_id = 1; }
+message CancelDrainResponse {}
 
 // === Forced removal messages (ADR-047 R3-13) ================================
 

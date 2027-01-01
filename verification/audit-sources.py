@@ -180,6 +180,7 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Named(&pool_name)": 1,
         "Named(&r.pool_name)": 1,
         "Named(&repair_id)": 2,
+        "Named(&scrub_id)": 1,
         "Principal(actor)": 1,
         "Reported(&e)": 1,
         "Reported(reason(status))": 1,
@@ -188,10 +189,6 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Typed(&request.requester_id)": 1,
         "Typed(&request.scope_target)": 1,
         "Typed(ns)": 1,
-    },
-    "crates/kiseki-server/src/web/admin_extra.rs": {
-        "Reported(&e)": 2,
-        "Typed(&c)": 1,
     },
     "crates/kiseki-server/src/web/tenant_reads.rs": {
         "Named(&r.id)": 1,

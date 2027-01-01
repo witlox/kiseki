@@ -276,8 +276,8 @@ export, use the OTLP endpoint above.
 
 The following parameters are set at runtime via the `StorageAdminService`
 gRPC API (`SetTuningParams` / `GetTuningParams`; CLI:
-`kiseki-storage --endpoint http://<node>:9100 tuning get` and
-`tuning set rebalance_rate_mb_s=MB/S`), not via environment variables.
+`kiseki-admin tuning show --control <node>:9100` and
+`tuning set rebalance_rate_mb_s=MB/S`), for one node at a time, not via environment variables.
 
 > **What ships:** only `rebalance_rate_mb_s` does something: an evacuation of
 > a device keeps to it. `SetTuningParams` refuses a change of any other

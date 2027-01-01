@@ -1165,7 +1165,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   @integration @multi-node @shard-mgmt
   Scenario: A drain that would leave fewer than RF voters is refused (I-N4)
     Given a 3-node kiseki cluster
-    When the operator requests a drain of node-3 via node-1's admin HTTP API
+    When the operator requests a drain of node-3
     Then the drain is refused for insufficient capacity to maintain RF=3
     And node-1's admin HTTP API lists no drain in progress
     And the audit log records node-3's refused drain (I-N6)
@@ -1177,7 +1177,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   @integration @multi-node @shard-mgmt
   Scenario: A drain that would leave fewer nodes than a chunk's fragments is refused (I-N4, D28k)
     Given a 6-node kiseki cluster
-    When the operator requests a drain of node-3 via node-1's admin HTTP API
+    When the operator requests a drain of node-3
     Then the drain is refused for insufficient capacity to maintain RF=6
     And node-1's admin HTTP API lists no drain in progress
 
@@ -1208,7 +1208,6 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And node-2's intent stores were sealed before its removal
     And every chunk of the objects has all 6 fragments on nodes other than node-2
     And the audit log records node-2 going Active to Draining to Evicted (I-N6)
-    And no lifecycle audit record names the claimed operator "ops" as its actor
 
   # The deployment profile is per cluster (owner decision, 2026-12-19). The
   # control plane records the profile once; a node whose KISEKI_PROFILE

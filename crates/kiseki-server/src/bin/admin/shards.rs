@@ -2,17 +2,28 @@
 //! and from when on (`I-L6`, `I-L11`, ADR-033 §3b; `I-L13`, ADR-034 §4a), for a cluster admin; and
 //! `shards keep`: which are not merged, for the tenant's admin. `shards bounds`: with how many a
 //! bucket begins that the admin of a tenant makes (`I-L10`, ADR-033 §1a).
+//! `kiseki-admin shard`: one of them, for a cluster admin.
+
+use std::fmt::Write as _;
 
 use kiseki_proto::v1 as pb;
 use pb::control_service_client::ControlServiceClient;
 use pb::storage_admin_service_client::StorageAdminServiceClient as Client;
 
-use super::{namespace_of, on_control_leader, quota, ServerFlags, ServerTarget, RESET, YELLOW};
+use serde_json::{json, Value};
+
+use super::{
+    namespace_of, on_control_leader, on_leader, on_one_node, quota, said, Asked, ServerFlags,
+    ServerTarget, A_NODE, BOLD, RESET, YELLOW,
+};
 
 const TAKES: &str = "shards takes nothing, `by-itself show|on|off`, \
                      `limits objects=N bytes=<size> writes=<size> floor-from=N`, \
                      `merges below=PCT after=HOURS`, `keep <bucket> show|on|PCT|off`, \
                      `bounds show` or `bounds <tenant> show|min=N max=N|off`";
+
+const ONE_TAKES: &str = "shard takes `list [--tenant ID]`, `show <id>`, `split <id>` or \
+                         `merge <id> <id>`";
 
 /// Rows of a shard above which a split stops the reads of its namespace for longer than a client
 /// is kept waiting (measured, ADR-033 §3b).
@@ -32,6 +43,39 @@ pub enum Step {
     Bounds(Option<pb::OrgId>),
     /// `None`: the admin of the tenant makes no buckets.
     SetBounds(pb::OrgId, Option<pb::ShardBounds>),
+    /// What one node holds, of a tenant if one is named.
+    Held(Option<String>),
+    /// One of them.
+    HeldOne(String),
+    /// In the middle of its range.
+    Split(String),
+    /// Two neighbours, in any order.
+    Merge(String, String),
+}
+
+/// The words after `shard`.
+pub fn parse_one(rest: &[String]) -> Result<(Step, ServerTarget), String> {
+    const TENANT: &str = "--tenant";
+    let (words, mut options, flags) = said("shard", rest, &[TENANT])?;
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    let is_id = |id: &&str| uuid::Uuid::parse_str(id).is_ok();
+    let no_id = words.iter().skip(1).find(|id| !is_id(id));
+    if let Some(no_id) = no_id {
+        return Err(format!("`{no_id}` is no shard id; {ONE_TAKES}"));
+    }
+    let tenant = options.remove(TENANT);
+    let step = match (words[..].as_ref(), tenant) {
+        (["list"], tenant) => Step::Held(tenant),
+        (["show", id], None) => Step::HeldOne((*id).into()),
+        (["split", id], None) => Step::Split((*id).into()),
+        (["merge", one, other], None) => Step::Merge((*one).into(), (*other).into()),
+        _ => return Err(ONE_TAKES.into()),
+    };
+    let target = match step {
+        Step::Held(_) | Step::HeldOne(_) => flags.one_node("shard")?,
+        _ => flags.target("shard")?,
+    };
+    Ok((step, target))
 }
 
 /// The words after `bounds`.
@@ -97,7 +141,7 @@ fn keep(bucket: &str, what: &str) -> Result<Step, String> {
 
 /// The words after `shards`, of which there is one at least.
 pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
-    let mut flags = ServerFlags::from_env("--control", "KISEKI_CONTROL");
+    let mut flags = ServerFlags::control();
     let mut words = Vec::new();
     let mut i = 0;
     while i < rest.len() {
@@ -199,6 +243,80 @@ fn shown_bounds(bounds: Option<pb::ShardBounds>, json: bool) -> String {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+fn held_as_json(shard: &pb::AdminShardInfo) -> Value {
+    json!({
+        "shard_id": shard.shard_id,
+        "tenant_id": shard.tenant_id,
+        "leader": shard.leader_node,
+        "members": shard.members,
+        "last_applied_log_index": shard.last_applied_log_index,
+        "maintenance": shard.maintenance,
+        "entry_count": shard.entry_count,
+        "range_start": hex(&shard.range_start),
+        "range_end": hex(&shard.range_end),
+    })
+}
+
+fn held(all: &[pb::AdminShardInfo]) -> String {
+    if all.is_empty() {
+        return "the node holds no such shard\n".into();
+    }
+    let mut out = format!(
+        "{BOLD}{:<36} {:<36} {:<8} {}{RESET}\n",
+        "SHARD", "TENANT", "LEADER", "MEMBERS"
+    );
+    for shard in all {
+        let _ = writeln!(
+            out,
+            "{:<36} {:<36} {:<8} {}{}",
+            shard.shard_id,
+            shard.tenant_id,
+            shard.leader_node,
+            shard.members.join(" "),
+            if shard.maintenance {
+                "  in maintenance"
+            } else {
+                ""
+            },
+        );
+    }
+    out
+}
+
+fn held_one(shard: &pb::AdminShardInfo) -> String {
+    let (start, end) = (hex(&shard.range_start), hex(&shard.range_end));
+    format!(
+        "{}  keys from {start}\n       to {end}\n  {} entries, applied up to {}\n",
+        held(std::slice::from_ref(shard)),
+        shard.entry_count,
+        shard.last_applied_log_index
+    )
+}
+
+/// Run `call` on the first of the nodes that is there and holds `shard`. One that does not hold it
+/// has attempted nothing.
+fn on_a_holder<T, F>(
+    nodes: &ServerTarget,
+    shard: &str,
+    call: impl Fn(tonic::transport::Channel) -> F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, tonic::Status>>,
+{
+    let asked = Asked {
+        not_leader: &format!("shard {shard} not found"),
+        ..A_NODE
+    };
+    on_leader(nodes, &asked, call)
+}
+
 /// `text`, or that it is set.
 fn is_set(text: String, json: bool) -> String {
     if json {
@@ -283,6 +401,62 @@ pub fn run(step: Step, control: &ServerTarget, json: bool) -> Result<String, Str
             })?;
             let text = "set; the buckets that were made stay as they are\n";
             Ok(is_set(text.into(), json))
+        }
+        Step::Held(tenant) => {
+            let (at, got) = on_one_node(control, |channel| {
+                let tenant_id = tenant.clone().unwrap_or_default();
+                async move {
+                    let ask = pb::ListShardsRequest { tenant_id };
+                    Ok(Client::new(channel).list_shards(ask).await?.into_inner())
+                }
+            })?;
+            let all: Vec<_> = got.shards.iter().map(held_as_json).collect();
+            Ok(at.said(&held(&got.shards), json!({ "shards": all }), json))
+        }
+        Step::HeldOne(id) => {
+            let (at, got) = on_one_node(control, |channel| {
+                let shard_id = id.clone();
+                async move {
+                    let ask = pb::GetShardRequest { shard_id };
+                    Ok(Client::new(channel).get_shard(ask).await?.into_inner())
+                }
+            })?;
+            Ok(at.said(&held_one(&got), held_as_json(&got), json))
+        }
+        Step::Split(id) => {
+            let made = on_a_holder(control, &id, |channel| {
+                let shard_id = id.clone();
+                async move {
+                    let pivot_key = String::new();
+                    let ask = pb::SplitShardRequest {
+                        shard_id,
+                        pivot_key,
+                    };
+                    Ok(Client::new(channel).split_shard(ask).await?.into_inner())
+                }
+            })?;
+            let (left, right) = (made.left_shard_id, made.right_shard_id);
+            Ok(if json {
+                let value = json!({ "left_shard_id": left, "right_shard_id": right });
+                format!("{value}\n")
+            } else {
+                format!("the lower half of the keys is in {left}, the upper one in {right}\n")
+            })
+        }
+        Step::Merge(one, other) => {
+            let made = on_leader(control, &A_NODE, |channel| {
+                let ask = pb::MergeShardsRequest {
+                    left_shard_id: one.clone(),
+                    right_shard_id: other.clone(),
+                };
+                async move { Ok(Client::new(channel).merge_shards(ask).await?.into_inner()) }
+            })?;
+            let merged = made.merged_shard_id;
+            Ok(if json {
+                format!("{}\n", json!({ "merged_shard_id": merged }))
+            } else {
+                format!("the keys of both are in {merged}; the other one is closed\n")
+            })
         }
         Step::Keep(bucket, below_pct) => {
             let namespace_id = Some(namespace_of(&bucket));
@@ -428,6 +602,60 @@ mod tests {
         assert_eq!(said, [r#"{"min":2,"max":9}"#, r#"{"min":null,"max":null}"#]);
         let said = [Some(set), None].map(|bounds| shown_bounds(bounds, false));
         assert!(said[0].contains("2 to 9") && said[1].contains("no bounds"));
+    }
+
+    #[test]
+    fn the_words_about_one_shard() {
+        const A: &str = "00000000-0000-0000-0000-00000000000a";
+        const B: &str = "00000000-0000-0000-0000-00000000000b";
+        let asked_at = |at: &str, words: &[&str]| {
+            let all = ["--control", at, "--no-tls"];
+            let all = words.iter().chain(&all).map(|w| (*w).to_owned());
+            parse_one(&all.collect::<Vec<_>>()).map(|(step, _)| step)
+        };
+        let (a, b) = (|| A.to_owned(), || B.to_owned());
+        for (words, step, is_of_one_node) in [
+            (&["list"][..], Step::Held(None), true),
+            (&["list", "--tenant", B], Step::Held(Some(b())), true),
+            (&["show", A], Step::HeldOne(a()), true),
+            (&["split", A], Step::Split(a()), false),
+            (&["merge", A, B], Step::Merge(a(), b()), false),
+        ] {
+            assert_eq!(asked_at("h:1", words), Ok(step));
+            let several = asked_at("h:1,h:2", words);
+            assert_eq!(several.is_err(), is_of_one_node, "{words:?}");
+        }
+        for wrong in [
+            &[][..],
+            &["list", A],
+            &["show"],
+            &["show", "s1"],
+            &["split"],
+            &["split", A, B],
+            // The server splits in the middle, whatever it is told.
+            &["split", A, "--pivot", "7f"],
+            &["merge", A],
+            &["merge", A, B, A],
+            &["merge", A, B, "--tenant", B],
+            &["rebalance", A],
+        ] {
+            assert!(asked_at("h:1", wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_shard_is_shown_with_its_range() {
+        let shard = pb::AdminShardInfo {
+            shard_id: "s1".into(),
+            range_start: vec![0; 2],
+            range_end: vec![0x80, 0],
+            maintenance: true,
+            ..Default::default()
+        };
+        let text = held_one(&shard);
+        assert!(text.contains("to 8000"), "{text}");
+        assert!(text.contains("in maintenance"), "{text}");
+        assert_eq!(held_as_json(&shard)["range_end"], "8000");
     }
 
     #[test]

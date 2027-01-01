@@ -33,6 +33,7 @@ use tonic::{Code, Request, Response, Status};
 use crate::devices::Devices;
 
 mod devices;
+mod drains;
 
 /// Handler for `StorageAdminService`. Holds `Arc` deps each RPC
 /// needs. Optional fields cover the W4-W7 surfaces — left `None`
@@ -466,30 +467,10 @@ impl StorageAdminGrpc {
     ///
     /// The timestamp is left at epoch zero: `AuditOps::append` fills it
     /// centrally (ADR-057 §4).
-    fn audit_admin_action(&self, description: AuditText) {
-        let Some(audit) = self.audit.as_ref() else {
-            return;
-        };
-        audit.append(kiseki_audit::event::AuditEvent {
-            sequence: kiseki_common::ids::SequenceNumber(0),
-            timestamp: kiseki_common::time::DeltaTimestamp {
-                hlc: kiseki_common::time::HybridLogicalClock {
-                    physical_ms: 0,
-                    logical: 0,
-                    node_id: kiseki_common::ids::NodeId(self.self_node_id),
-                },
-                wall: kiseki_common::time::WallTime {
-                    millis_since_epoch: 0,
-                    timezone: "UTC".into(),
-                },
-                quality: kiseki_common::time::ClockQuality::Ntp,
-            },
-            event_type: kiseki_audit::event::AuditEventType::AdminAction,
-            tenant_id: None,
-            actor: "storage-admin-rpc".into(),
-            description,
-            origin_node: None,
-        });
+    fn audit_admin_action(&self, admin: &str, description: AuditText) {
+        if let Some(audit) = self.audit.as_ref() {
+            audit.append(self.admin_record(admin, None, description));
+        }
     }
 
     /// Builder: attach the cluster audit log so admin actions that change
@@ -1727,6 +1708,31 @@ impl StorageAdminService for StorageAdminGrpc {
         .await
     }
 
+    async fn drain_node(
+        &self,
+        req: Request<pb::DrainNodeRequest>,
+    ) -> Result<Response<pb::DrainNodeResponse>, Status> {
+        self.with_obs("StorageAdminService.DrainNode", || async move {
+            let admin = caller_identity(&req);
+            self.begin_drain(&admin, req.into_inner().node_id).await?;
+            Ok(Response::new(pb::DrainNodeResponse {}))
+        })
+        .await
+    }
+
+    async fn cancel_drain(
+        &self,
+        req: Request<pb::CancelDrainRequest>,
+    ) -> Result<Response<pb::CancelDrainResponse>, Status> {
+        self.with_obs("StorageAdminService.CancelDrain", || async move {
+            let admin = caller_identity(&req);
+            let node = req.into_inner().node_id;
+            self.cancel_drain_of(&admin, node).await?;
+            Ok(Response::new(pb::CancelDrainResponse {}))
+        })
+        .await
+    }
+
     async fn propose_forced_removal(
         &self,
         req: Request<pb::ProposeForcedRemovalRequest>,
@@ -2099,6 +2105,7 @@ impl StorageAdminService for StorageAdminGrpc {
                      (single-node cluster — no fabric peers to scrub against)",
                 )
             })?;
+            let admin = caller_identity(&req);
             let pool_filter = req.into_inner().pool_name;
             let scrub_id = uuid::Uuid::new_v4().to_string();
             // Record the trigger in the repair tracker so
@@ -2143,6 +2150,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 // scrub task continues running detached.
                 drop(Arc::clone(scrub).trigger_now());
             }
+            self.audit_admin_action(&admin, audit_text!["scrub ", Named(&scrub_id), " begun"]);
             Ok(Response::new(pb::TriggerScrubResponse { scrub_id }))
         })
         .await
@@ -2159,6 +2167,7 @@ impl StorageAdminService for StorageAdminGrpc {
                      (single-node cluster — no fabric peers to repair from)",
                 )
             })?;
+            let admin = caller_identity(&req);
             let chunk_id_hex = req.into_inner().chunk_id_hex;
             let chunk_id = parse_chunk_id_hex(&chunk_id_hex)?;
             let repair_id = if let Some(t) = self.repair_tracker.as_ref() {
@@ -2182,14 +2191,15 @@ impl StorageAdminService for StorageAdminGrpc {
                 if let Some(t) = self.repair_tracker.as_ref() {
                     t.update_state(&repair_id, RepairState::Failed, Some(e.clone()));
                 }
-                self.audit_admin_action(audit_text![
+                let failed = audit_text![
                     "chunk repair of ",
                     chunk_id,
                     " failed (repair_id ",
                     Named(&repair_id),
                     "): ",
                     Reported(&e)
-                ]);
+                ];
+                self.audit_admin_action(&admin, failed);
                 if e.contains("not found") {
                     Status::not_found(e)
                 } else {
@@ -2204,14 +2214,15 @@ impl StorageAdminService for StorageAdminGrpc {
             if let Some(t) = self.repair_tracker.as_ref() {
                 t.update_state(&repair_id, RepairState::Succeeded, Some(outcome.to_owned()));
             }
-            self.audit_admin_action(audit_text![
+            let accepted = audit_text![
                 "chunk repair of ",
                 chunk_id,
                 " accepted (repair_id ",
                 Named(&repair_id),
                 "): ",
                 outcome
-            ]);
+            ];
+            self.audit_admin_action(&admin, accepted);
             Ok(Response::new(pb::RepairChunkResponse {
                 repair_id,
                 already_healthy,
@@ -4070,6 +4081,12 @@ mod tests {
                 "AnswerForcedRemoval",
             ),
             (&node, "DrainNode"),
+            (&node, "CancelDrain"),
+            (&role_cert("ops-carol", "sre-on-call"), "DrainNode"),
+            (
+                &role_cert("ops-carol", "sre-incident-response"),
+                "CancelDrain",
+            ),
             (&node, "ClusterStatus"),
         ] {
             assert_eq!(
@@ -5016,7 +5033,7 @@ mod tests {
         let svc = StorageAdminGrpc::for_tests()
             .with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
 
-        svc.audit_admin_action("chunk repair of deadbeef accepted".into());
+        svc.audit_admin_action("CN=alice", "chunk repair of deadbeef accepted".into());
 
         let events = audit.query(&AuditQuery {
             tenant_id: None,
@@ -5029,7 +5046,7 @@ mod tests {
             events[0].event_type,
             kiseki_audit::event::AuditEventType::AdminAction
         );
-        assert_eq!(events[0].actor, "storage-admin-rpc");
+        assert_eq!(events[0].actor, "CN=alice");
         assert!(
             events[0].description.contains("chunk repair of deadbeef"),
             "description should name the chunk: {}",
@@ -5050,7 +5067,7 @@ mod tests {
         // `for_tests()` attaches no audit log. Emission must be skipped
         // rather than panicking or fabricating a sink, so a runtime that
         // has not wired one still serves admin RPCs.
-        StorageAdminGrpc::for_tests().audit_admin_action("no sink attached".into());
+        StorageAdminGrpc::for_tests().audit_admin_action("CN=alice", "no sink attached".into());
     }
 
     #[tokio::test]
@@ -7364,9 +7381,10 @@ mod tests {
     /// internal `HasShard` and `RoomForAShard`, and `GetSplitsByItself` and
     /// `SetSplitsByItself` (42); ADR-034 §2b the internal `LetsGoOf` (43); I-O6
     /// `GetMaintenanceMode` and the internal `MarksMaintenance` (45); I-L13
-    /// `SetMergesByItself` (46); I-K5 the internal `SystemKeysLeft` (47).
+    /// `SetMergesByItself` (46); I-K5 the internal `SystemKeysLeft` (47); ADR-035
+    /// `DrainNode` and `CancelDrain` (49).
     #[test]
-    fn proto_declares_exactly_47_rpcs() {
+    fn proto_declares_exactly_49_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7380,8 +7398,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 47,
-            "storage_admin.proto must declare exactly 47 RPCs; found {rpc_count}",
+            rpc_count, 49,
+            "storage_admin.proto must declare exactly 49 RPCs; found {rpc_count}",
         );
     }
 

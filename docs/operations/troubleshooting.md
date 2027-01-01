@@ -7,10 +7,9 @@
 > where this page disagrees with them, they win.
 
 This guide covers common issues, diagnostic tools, and resolution
-procedures for Kiseki clusters. Commands use the two shipped operator
-CLIs: `kiseki-admin` (HTTP, metrics port `:9090`) and `kiseki-storage`
-(gRPC `StorageAdminService`, served on the data port — always pass
-`--endpoint http://<node>:9100`). The `kiseki-server` binary's own
+procedures for Kiseki clusters. Commands use `kiseki-admin`. Those with
+`--control` also need `--ca`, `--cert` and `--key`, or their variables
+([CLI](../api/cli.md#kiseki-admin)). The `kiseki-server` binary's own
 subcommands are placeholders; where an earlier version of this page
 used one, the shipped equivalent is given, or the absence of one is
 stated.
@@ -57,7 +56,6 @@ curl 'http://node1:9090/ui/api/events?severity=warning&hours=24'
 kiseki-admin status                        # cluster summary
 kiseki-admin nodes                         # per-node metrics and health
 kiseki-admin shards                        # per-shard leader map
-kiseki-storage --endpoint http://node1:9100 cluster status
 ```
 
 ### Logs
@@ -158,7 +156,7 @@ returns HTTP 507. NFS writes return EIO or ENOSPC.
 # kiseki_pool_capacity_* are not)
 curl -s http://node1:9090/metrics | grep -E 'kiseki_storage_device_(used|total)_bytes|kiseki_pool_device_capacity_bytes'
 kiseki-admin capacity
-kiseki-storage --endpoint http://node1:9100 pools status <pool>
+kiseki-admin pool status <pool> --control node1:9100
 
 # Check system disk usage
 df -h /var/lib/kiseki
@@ -245,7 +243,7 @@ plus `raft/cluster_control/`), so size it per shard with
 ```bash
 # Per-shard leaders
 kiseki-admin shards
-kiseki-storage --endpoint http://node1:9100 shards get <shard-id>
+kiseki-admin shard show <shard-id> --control node1:9100
 
 # Raft lines in the log
 journalctl -u kiseki-server | grep -i -E 'election|leader|vote'
@@ -305,9 +303,7 @@ that will grow is better given more shards when it is created. On a single node
 a shard with data is refused with `FAILED_PRECONDITION` (issue #223).
 
 ```bash
-kiseki-admin shard split <shard-id> [--pivot <64-hex-char key>]
-# or
-kiseki-storage --endpoint http://node1:9100 shards split <shard-id>
+kiseki-admin shard split <shard-id> --control node1:9100,node2:9100,node3:9100
 ```
 
 If the split RPC fails, check that the shard has a leader
@@ -324,10 +320,10 @@ shard got no leader; nothing has changed, so try again.
 ```bash
 # Cross-node scrub (multi-node clusters only; single-node returns
 # FailedPrecondition "no fabric peers to scrub against")
-kiseki-storage --endpoint http://node1:9100 scrub [--pool <name>]
+kiseki-admin scrub --control node1:9100
 
 # Progress / results
-kiseki-storage --endpoint http://node1:9100 repairs list
+kiseki-admin repairs --control node1:9100
 ```
 
 What runs on its own: the cross-node scrub every 600 s on multi-node
@@ -338,7 +334,7 @@ nothing reads it, and a change of it is refused.
 
 ```bash
 smartctl -a /dev/nvme0n1     # on the node itself
-kiseki-storage --endpoint http://node1:9100 devices get <device-id>
+kiseki-admin device show <device-id> --control node1:9100
 ```
 
 I-D3 specifies automatic evacuation when an SSD reports SMART wear
@@ -356,7 +352,7 @@ get on, `kiseki-admin device show <id>` on the node that has the device says why
 | `rebalance_rate_mb_s is 0` | Set it, or cancel and begin again with `--throughput` |
 | `which chunks are in use cannot be told` | A shard has no leader, or this node cannot catch up with it. It goes on by itself when that is over |
 | `the audit log does not take that the device is empty` | The audit group has no majority. It goes on by itself |
-| `waits_for_repair` above 0 | Other nodes have to answer first. See the node's log and `repairs list` |
+| `waits_for_repair` above 0 | Other nodes have to answer first. See the node's log and `kiseki-admin repairs` |
 | `lost` above 0 | No node that answers has these chunks. Bring back the nodes that are down. If there are none, the data is lost, and the device is not given up. A part of an upload that is not complete counts too, if too few other nodes have it |
 | `held` above 0 | Nothing uses these chunks, but a retention hold covers them. They go when it is released |
 | `not_asked_for` above 0 | No object uses these chunks. They were deleted just now, or are of an upload. They go by themselves after a day, if other nodes have the chunk too and no retention hold is on. A restart of the node begins the day again |
