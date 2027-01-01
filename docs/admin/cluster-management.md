@@ -64,7 +64,6 @@ kiseki-admin tenant create-workload <project-id> "trainer"
 kiseki-admin tenant create-namespace <workload-id> "ns-a"
 kiseki-admin tenant describe <id> [--access-request <request-id>]
                                           # auto-detects org/project/workload/namespace
-kiseki-admin tenant delete <id> [--yes]    # requires typed-id confirmation
 ```
 
 Projects, workloads and namespaces are the tenant's. Reading them needs an
@@ -74,27 +73,8 @@ tenant's audit trail
 
 Create verbs hit `POST /admin/tenants/{projects,workloads,namespaces}`.
 `tenant describe` resolves the id against each store in order and
-returns the matching record. `tenant delete` is currently HTTP-side
-501 (the gRPC ControlService is the canonical lifecycle source) — the
-CLI surface is in place so a future delete endpoint becomes a one-line
-change.
-
-## Snapshots (ADR-016)
-
-```bash
-kiseki-admin snapshot create [--note "pre-upgrade"]
-kiseki-admin snapshot list
-kiseki-admin snapshot restore <snapshot-id>
-```
-
-Backups are only available when `KISEKI_BACKUP_BACKEND=fs|s3` is set
-on the target node; otherwise the CLI receives `503 Service Unavailable`
-with a message naming the missing env var.
-
-> **Warning — snapshots contain no data.** `snapshot create` builds the
-> archive from an empty shard list and `snapshot restore` applies
-> nothing to the running cluster. A "pre-upgrade" snapshot cannot roll
-> an upgrade back. See [Backup & Recovery](backup-recovery.md).
+returns the matching record. A tenant cannot be deleted yet. Its admin can
+destroy its key ([crypto-shred](key-management.md#crypto-shred)).
 
 ## Drain (ADR-035 §5)
 
@@ -500,16 +480,9 @@ existing chunks (`ReencodePool`) is **specified, not built**.
 
 ### Rebalancing a pool
 
-```bash
-kiseki-storage --endpoint http://node1:9100 pools rebalance fast-nvme [--throughput <mb/s>]
-kiseki-admin pool rebalance <pool>        # HTTP equivalent
-```
-
-**What ships:** the RPC records a rebalance id and returns it. No
-rebalance worker exists (`storage_admin.rs`: "Real rebalance worker
-isn't implemented"), so no data moves. There is no cancel-rebalance
-command. Recorded in §2 of
-[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+Not built. `RebalancePool` answers `UNIMPLEMENTED`, and no command asks for
+it. Data that is there stays on its device unless you
+[evacuate](#devices-and-evacuation) that.
 
 ### Devices and evacuation
 
@@ -560,18 +533,13 @@ or `Failed`.
 
 ### Pool capacity thresholds
 
-```bash
-kiseki-storage --endpoint http://node1:9100 pools set-thresholds fast-nvme \
-  [--warn N] [--critical N] [--readonly N] [--target N]
-kiseki-admin pool set-threshold <pool> --warning N --critical N --readonly N
-```
+**What ships:** a write is refused (ENOSPC, HTTP 507) when there is no room
+for it, and not before. `pools status` names the state of a pool: `warning`
+from 70 %, `critical` from 85 % and `readonly` from 95 %, for every kind of
+device. These are names only: nothing stops or moves data because of them.
+They cannot be changed: `SetPoolThresholds` answers `UNIMPLEMENTED`.
 
-**What ships (checked):** the chunk store rejects a write with
-`PoolFull` (→ ENOSPC / HTTP 507) when the pool has fewer free bytes
-than the write needs (`has_capacity`). Whether the write path applies
-the percentage states below was **not verified** for this page.
-
-**Specified (I-C5)** — thresholds by device class, to account for
+**Specified (I-C5), not built** — thresholds by device class, to account for
 SSD/NVMe GC pressure at high fill levels:
 
 | State | NVMe/SSD | HDD | Behavior |
@@ -633,10 +601,10 @@ upgrade must be done with **all nodes stopped**:
    release requires migration.
 2. **Stop client traffic**, with `kiseki-admin maintenance on` or at the
    source.
-3. **Take a cold copy** of each node's stores — the snapshot command
-   captures no data. See
-   [Backup & Recovery](backup-recovery.md#manual-cold-copy-the-only-backup-that-captures-data).
-4. **Stop all nodes** in the cluster.
+3. **Stop all nodes** in the cluster.
+4. **Copy each node's stores**: there is no backup that could bring the old
+   state back. See
+   [Backup & Recovery](backup-recovery.md#copying-the-disks-of-a-stopped-node).
 5. **Upgrade the binaries** on all nodes (`kiseki-server`, and
    `kiseki-admin`, `kiseki-storage`, `kiseki-client` where installed).
 6. **Start nodes one at a time** and read each node's log before

@@ -277,14 +277,13 @@ export, use the OTLP endpoint above.
 The following parameters are set at runtime via the `StorageAdminService`
 gRPC API (`SetTuningParams` / `GetTuningParams`; CLI:
 `kiseki-storage --endpoint http://<node>:9100 tuning get` and
-`tuning set KEY=VALUE`), not via environment variables.
+`tuning set rebalance_rate_mb_s=MB/S`), not via environment variables.
 
-> **What ships:** the values are range-checked and stored in the node's
-> local `tuning/` store, and a change is written to the server log
-> (`tuning: SetTuningParams applied`). **No subsystem consumes them
-> yet** (`runtime.rs`, the ADR-025 W3 observer, which only logs). They
-> are not Raft-replicated (`committed_at_log_index` is always 0, "Raft
-> replication lands in W5") and no audit event is emitted. The live
+> **What ships:** only `rebalance_rate_mb_s` does something: an evacuation of
+> a device keeps to it. `SetTuningParams` refuses a change of any other
+> parameter with `UNIMPLEMENTED`, names it, and changes nothing. What is set
+> is range-checked, recorded in the audit log with the admin's name (I-A6), and
+> stored on the node that was asked. It is not replicated: set it on each node. The
 > cadences are fixed or env-driven instead: chunk GC every
 > `KISEKI_CHUNK_GC_INTERVAL_S` (default 60 s), which frees a chunk
 > `KISEKI_CHUNK_RECLAIM_GRACE_S` (default 300 s, at least 60 s)
@@ -295,8 +294,8 @@ gRPC API (`SetTuningParams` / `GetTuningParams`; CLI:
 > gives up what it has `KISEKI_REPLACED_KEEP_S` later (default and minimum: the grace period); until then the tenant's
 > admin can bring it back with `kiseki-admin unnamed name`. Where HIPAA applies it stays [for six years](key-management.md#what-hipaa-keeps). A chunk that no object ever had (its write failed,
 > or its upload was given up) goes after `KISEKI_ORPHAN_TTL_S` (default 86400 s), which must be the same on every node. A multipart upload
-> is given up when its client aborts it, when the node that has it restarts, or after `KISEKI_UPLOAD_IDLE_S` (default 604800 s) without a new part or a completion. The table below is the ADR-025 specification —
-> **specified, not built**.
+> is given up when its client aborts it, when the node that has it restarts, or after `KISEKI_UPLOAD_IDLE_S` (default 604800 s) without a new part or a completion. The table below is the ADR-025 specification;
+> all of it but `rebalance_rate_mb_s` is **not built**.
 
 ### Cluster-wide tuning
 
@@ -304,7 +303,7 @@ gRPC API (`SetTuningParams` / `GetTuningParams`; CLI:
 |-----------|---------|-------|-------------|
 | `compaction_rate_mb_s` | 100 | 10-1000 | Background compaction throughput cap (MB/s). |
 | `gc_interval_s` | 300 | 60-3600 | Interval between GC scans for reclaimable chunks. |
-| `rebalance_rate_mb_s` | 50 | 0-500 | Background rebalance/evacuation throughput (MB/s). |
+| `rebalance_rate_mb_s` | 50 | 0-500 | Throughput of an evacuation of a device (MB/s). At 0 nothing is moved. |
 | `scrub_interval_h` | 168 (7 days) | 24-720 | Interval between integrity scrub runs. |
 | `max_concurrent_repairs` | 4 | 1-32 | Maximum parallel EC repair jobs. |
 | `stream_proc_poll_ms` | 100 | 10-1000 | View materialization polling interval (ms). |
@@ -312,6 +311,9 @@ gRPC API (`SetTuningParams` / `GetTuningParams`; CLI:
 | `raft_snapshot_interval` | 10000 | 1000-100000 | Entries between Raft snapshots. |
 
 ### Per-pool tuning
+
+The four percentages are **specified, not built**: they cannot be set, and nothing acts on them
+([what ships](cluster-management.md#pool-capacity-thresholds)).
 
 | Parameter | Default | Range | Description |
 |-----------|---------|-------|-------------|
@@ -323,7 +325,7 @@ gRPC API (`SetTuningParams` / `GetTuningParams`; CLI:
 | `readonly_threshold_pct` | Per device class | 70-99 | Read-only level. In-flight writes drain. |
 | `target_fill_pct` | 70 (SSD) / 80 (HDD) | 50-90 | Rebalance target fill level. |
 
-Default capacity thresholds by device class:
+Default capacity thresholds by device class (specified):
 
 | State | NVMe/SSD | HDD |
 |-------|----------|-----|
@@ -333,10 +335,9 @@ Default capacity thresholds by device class:
 | ReadOnly | 92-97% | 97-99% |
 | Full | 97-100% | 99-100% |
 
-I-A6 specifies that every `SetTuningParams` change is recorded in the
-cluster audit shard with parameter name, old value, new value,
-timestamp and admin identity. **Not enforced:** `set_tuning_params`
-(`storage_admin.rs`) emits no audit event.
+Every change is recorded in the cluster's audit log before it is made, with
+the parameter, the old and the new value, the time and the admin (I-A6). If it
+cannot be recorded it is not made.
 
 ---
 

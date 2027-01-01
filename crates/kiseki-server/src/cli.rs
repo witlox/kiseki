@@ -1,62 +1,40 @@
-//! Admin CLI command parsing.
-//!
-//! Provides lightweight argument parsing for admin subcommands.
-//! No external CLI framework dependency — the server binary is small
-//! enough that manual parsing suffices.
+//! What `kiseki-server` says to words on its command line. It takes none.
 
-/// Admin CLI subcommands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AdminCommand {
-    /// Show cluster status.
-    Status,
-    /// List storage pools.
-    PoolList,
-    /// List devices.
-    DeviceList,
-    /// List shards.
-    ShardList,
-}
-
-/// Parse an admin command from CLI arguments.
-///
-/// Expects `args[1]` to be the primary verb and `args[2]` to be the
-/// sub-verb where applicable (e.g., `pool list`).
-///
-/// Returns `None` if the arguments do not match any known command.
+/// Why the server does not start with `args`, the words after its name.
 #[must_use]
-pub fn parse_admin_args(args: &[String]) -> Option<AdminCommand> {
-    match args.get(1)?.as_str() {
-        "status" => Some(AdminCommand::Status),
-        "pool" if args.get(2).map(String::as_str) == Some("list") => Some(AdminCommand::PoolList),
-        "device" if args.get(2).map(String::as_str) == Some("list") => {
-            Some(AdminCommand::DeviceList)
-        }
-        "shard" if args.get(2).map(String::as_str) == Some("list") => Some(AdminCommand::ShardList),
-        _ => None,
-    }
+pub fn refusal(args: &[String]) -> Option<String> {
+    let first = args.first()?;
+    Some(format!(
+        "kiseki-server takes no arguments, and got `{first}`. It starts a server, which is set up \
+         by KISEKI_* variables. To ask a running one: kiseki-admin status"
+    ))
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn args(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|s| (*s).to_owned()).collect()
+    #[test]
+    fn any_word_is_refused() {
+        for words in [
+            &["status"][..],
+            &["pool", "list"],
+            &["device", "list"],
+            &["shard", "list"],
+            &["frobnicate"],
+            &["--version"],
+            &["--help"],
+            &[""],
+        ] {
+            let args: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+            let why = refusal(&args).expect("refused");
+            assert!(why.contains(&format!("`{}`", words[0])), "{why}");
+            assert!(why.contains("kiseki-admin status"), "{why}");
+        }
     }
 
     #[test]
-    fn parse_status() {
-        let result = parse_admin_args(&args(&["kiseki-admin", "status"]));
-        assert_eq!(result, Some(AdminCommand::Status));
-    }
-
-    #[test]
-    fn unknown_returns_none() {
-        let result = parse_admin_args(&args(&["kiseki-admin", "frobnicate"]));
-        assert_eq!(result, None);
+    fn a_server_without_words_starts() {
+        assert_eq!(refusal(&[]), None);
     }
 }

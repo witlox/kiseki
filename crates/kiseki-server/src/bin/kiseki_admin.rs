@@ -719,8 +719,6 @@ enum Command {
         step: maintenance::Step,
         control: ServerTarget,
     },
-    Backup,
-    Scrub,
     Help,
     /// `--version` short-circuit.
     Version,
@@ -808,13 +806,6 @@ enum Command {
     DeviceList {
         pool: Option<String>,
     },
-    /// `device add <id> --pool <name> [--capacity <size>] [--class <c>]`.
-    DeviceAdd {
-        device_id: String,
-        pool: String,
-        capacity: u64,
-        class: String,
-    },
     /// `device remove <id>` — ADR-025 `RemoveDevice`.
     DeviceRemove {
         device_id: String,
@@ -823,19 +814,6 @@ enum Command {
     DeviceEvacuate {
         device_id: String,
         throughput: u64,
-    },
-    /// `pool rebalance <name> [--throughput <mb/s>]` — ADR-025 `RebalancePool`.
-    PoolRebalance {
-        pool: String,
-        throughput: u64,
-    },
-    /// `pool set-threshold <name> [--warning N] [--critical N] [--readonly N] [--target N]`.
-    PoolSetThreshold {
-        pool: String,
-        warning: u32,
-        critical: u32,
-        readonly: u32,
-        target: u32,
     },
     /// `pool list` — show every pool with role, durability strategy,
     /// device class, capacity, and the ADR-024 amendment's size-band
@@ -910,21 +888,9 @@ enum Command {
         id: String,
         access: TenantAccess,
     },
-    TenantDelete {
-        id: String,
-        yes: bool,
-    },
     TenantList {
         kind: String,
         access: TenantAccess,
-    },
-    /// `snapshot {create|list|restore}`
-    SnapshotCreate {
-        note: Option<String>,
-    },
-    SnapshotList,
-    SnapshotRestore {
-        snapshot_id: String,
     },
     /// `drain <node-id>`
     Drain {
@@ -1162,15 +1128,11 @@ fn print_usage() {
          \x20 device evacuate <id> [--throughput MB]  Move all that is on it to the others\n\
          \x20 device cancel <id>             Stop that; the device takes data again\n\
          \x20 device remove <id>             Ask whether it is empty and may be taken out\n\
-         \x20 pool rebalance <name> [--throughput MB]  Rebalance a pool\n\
-         \x20 pool set-threshold <name> [--warning N] [--critical N] [--readonly N]\n\
          \x20 events [--severity S] [--hours N]  Event log\n\
          \x20 history [--hours N]            Metric history time series\n\
          \x20 maintenance on|off [--shard ID] --control HOST:PORT --ca --cert --key\n\
          \x20                                Take no new writes, in the cluster or one shard\n\
          \x20 maintenance show --control ...  What is in maintenance, and whether every node is done\n\
-         \x20 backup                         Trigger a backup\n\
-         \x20 scrub                          Trigger an integrity scrub\n\
          \x20 shards                         Per-shard leader map (ADR-008 rev 2)\n\
          \x20 shard split <id> [--pivot HEX]  Split a shard (ADR-033 §4)\n\
          \x20 shard merge <left> <right>      Merge two adjacent shards\n\
@@ -1182,14 +1144,10 @@ fn print_usage() {
          \x20 tenant create-workload <project-id> <name>\n\
          \x20 tenant create-namespace <workload-id> <name>\n\
          \x20 tenant describe <id> [--access-request ID]\n\
-         \x20 tenant delete <id> [--yes]\n\
          \x20 audit query [--tenant T] [--type X] [--limit N] [--from S] [--local-only]\n\
          \x20   (--tenant needs KISEKI_AUDIT_CROSS_TENANT_READ=true on the server:\n\
          \x20    a tenant-scoped read from the admin surface is a documented\n\
          \x20    downgrade per I-A3 and is logged in that tenant's audit shard)\n\
-         \x20 snapshot create [--note T]     Create a snapshot\n\
-         \x20 snapshot list                  List snapshots\n\
-         \x20 snapshot restore <id>          Restore a snapshot\n\
          \x20 drain <node-id>                Initiate drain\n\
          \x20 drain status                   Show drain progress\n\
          \x20 drain cancel <node-id>         Cancel a drain\n\
@@ -1349,6 +1307,11 @@ fn parse_globals(args: &[String]) -> (String, bool, usize) {
     (endpoint.unwrap_or_else(default_endpoint), json, i)
 }
 
+/// Said for `backup` and `snapshot`: who types them counts on a copy of the data.
+const NO_BACKUP: &str =
+    "Kiseki has no backup of a cluster's data yet. What protects the data, and \
+                         how to copy it out, is in docs/admin/backup-recovery.md";
+
 /// Parse the subcommand and its options from remaining args.
 fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
     if start >= args.len() {
@@ -1409,8 +1372,7 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
             let asked = maintenance::parse(&args[i..]);
             asked.map(|(step, control)| Command::Maintenance { step, control })
         }
-        "backup" => Ok(Command::Backup),
-        "scrub" => Ok(Command::Scrub),
+        "backup" | "snapshot" => Err(NO_BACKUP.to_owned()),
         "shards" if args.get(i).is_none() => Ok(Command::Shards),
         "shards" => {
             let asked = shards::parse(&args[i..]);
@@ -1428,7 +1390,6 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "metadata-capacity" | "meta-capacity" => Ok(Command::MetadataCapacity),
         "audit" => parse_audit(&args[i..]),
         "tenant" => parse_tenant(&args[i..]),
-        "snapshot" => parse_snapshot(&args[i..]),
         "drain" => parse_drain(&args[i..]),
         "keys" => parse_keys(&args[i..]),
         "access-key" => parse_access_key(&args[i..]),
@@ -1504,41 +1465,6 @@ fn parse_device(rest: &[String]) -> Result<Command, String> {
             }
             Ok(Command::DeviceList { pool })
         }
-        "add" => {
-            let device_id = rest
-                .get(1)
-                .cloned()
-                .ok_or("device add requires <device-id>")?;
-            let mut pool = None;
-            let mut capacity = 0u64;
-            let mut class = String::new();
-            let mut i = 2;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--pool" => {
-                        pool = rest.get(i + 1).cloned();
-                        i += 2;
-                    }
-                    "--capacity" => {
-                        capacity =
-                            parse_size(rest.get(i + 1).ok_or("--capacity requires a size")?)?;
-                        i += 2;
-                    }
-                    "--class" => {
-                        class = rest.get(i + 1).cloned().unwrap_or_default();
-                        i += 2;
-                    }
-                    other => return Err(format!("unknown device add flag: {other}")),
-                }
-            }
-            let pool = pool.ok_or("device add requires --pool <name>")?;
-            Ok(Command::DeviceAdd {
-                device_id,
-                pool,
-                capacity,
-                class,
-            })
-        }
         "show" | "cancel" | "remove" => {
             let device_id = rest.get(1).cloned();
             let device_id = device_id.ok_or(format!("device {sub} requires <device-id>"))?;
@@ -1574,46 +1500,8 @@ fn parse_pool(rest: &[String]) -> Result<Command, String> {
     let sub = rest
         .first()
         .map(String::as_str)
-        .ok_or("pool requires a subcommand (list|describe|create|rebalance|set-threshold)")?;
+        .ok_or("pool requires a subcommand (list|describe|create)")?;
     match sub {
-        "rebalance" => {
-            let pool = rest
-                .get(1)
-                .cloned()
-                .ok_or("pool rebalance requires <pool-name>")?;
-            let mut throughput = 0u64;
-            if let Some(p) = rest.iter().position(|a| a == "--throughput") {
-                throughput = rest
-                    .get(p + 1)
-                    .ok_or("--throughput requires a value (MB/s)")?
-                    .parse()
-                    .map_err(|e| format!("--throughput: {e}"))?;
-            }
-            Ok(Command::PoolRebalance { pool, throughput })
-        }
-        "set-threshold" => {
-            let pool = rest
-                .get(1)
-                .cloned()
-                .ok_or("pool set-threshold requires <pool-name>")?;
-            let pct = |flag: &str| -> Result<u32, String> {
-                match rest.iter().position(|a| a == flag) {
-                    Some(p) => rest
-                        .get(p + 1)
-                        .ok_or_else(|| format!("{flag} requires a percentage"))?
-                        .parse()
-                        .map_err(|e| format!("{flag}: {e}")),
-                    None => Ok(0),
-                }
-            };
-            Ok(Command::PoolSetThreshold {
-                pool,
-                warning: pct("--warning")?,
-                critical: pct("--critical")?,
-                readonly: pct("--readonly")?,
-                target: pct("--target")?,
-            })
-        }
         "list" => Ok(Command::PoolList),
         "describe" => {
             let pool = rest
@@ -2128,49 +2016,7 @@ fn parse_tenant(rest: &[String]) -> Result<Command, String> {
             }
             Ok(Command::TenantDescribe { id, access })
         }
-        "delete" => {
-            let id = rest.get(1).ok_or("delete requires <id>")?.clone();
-            let mut yes = false;
-            let mut i = 2;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--yes" => yes = true,
-                    other => return Err(format!("unknown tenant delete option: {other}")),
-                }
-                i += 1;
-            }
-            Ok(Command::TenantDelete { id, yes })
-        }
         other => Err(format!("unknown tenant subcommand: {other}")),
-    }
-}
-
-fn parse_snapshot(rest: &[String]) -> Result<Command, String> {
-    let sub = rest
-        .first()
-        .ok_or("snapshot requires a subcommand (create, list, restore)")?;
-    match sub.as_str() {
-        "create" => {
-            let mut note = None;
-            let mut i = 1;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--note" => {
-                        i += 1;
-                        note = Some(rest.get(i).ok_or("--note requires a value")?.clone());
-                    }
-                    other => return Err(format!("unknown snapshot create option: {other}")),
-                }
-                i += 1;
-            }
-            Ok(Command::SnapshotCreate { note })
-        }
-        "list" => Ok(Command::SnapshotList),
-        "restore" => {
-            let id = rest.get(1).ok_or("restore requires <snapshot-id>")?.clone();
-            Ok(Command::SnapshotRestore { snapshot_id: id })
-        }
-        other => Err(format!("unknown snapshot subcommand: {other}")),
     }
 }
 
@@ -3252,20 +3098,6 @@ fn main() {
             http_get(&args.endpoint, &path).map(|b| if json { b } else { format_history(&b) })
         }
         Command::Maintenance { step, control } => maintenance::run(&step, &control, json),
-        Command::Backup => http_post(&args.endpoint, "/ui/api/ops/backup", "{}").map(|b| {
-            if json {
-                b
-            } else {
-                format_ops_response(&b)
-            }
-        }),
-        Command::Scrub => http_post(&args.endpoint, "/ui/api/ops/scrub", "{}").map(|b| {
-            if json {
-                b
-            } else {
-                format_ops_response(&b)
-            }
-        }),
         Command::Shards => http_get(&args.endpoint, "/admin/topology/shards").map(|b| {
             if json {
                 b
@@ -3329,20 +3161,6 @@ fn main() {
             };
             http_get(&args.endpoint, &path)
         }
-        Command::DeviceAdd {
-            device_id,
-            pool,
-            capacity,
-            class,
-        } => {
-            let body = format!(
-                "{{\"device_id\":\"{}\",\"pool_name\":\"{}\",\"capacity_bytes\":{capacity},\"device_class\":\"{}\"}}",
-                json_escape(&device_id),
-                json_escape(&pool),
-                json_escape(&class),
-            );
-            http_post(&args.endpoint, "/admin/storage/devices/add", &body)
-        }
         Command::DeviceShow { device_id } => {
             let id: String = device_id
                 .chars()
@@ -3370,26 +3188,6 @@ fn main() {
                 json_escape(&device_id),
             );
             http_post(&args.endpoint, "/admin/storage/devices/evacuate", &body)
-        }
-        Command::PoolRebalance { pool, throughput } => {
-            let body = format!(
-                "{{\"pool_name\":\"{}\",\"throughput_mb_s\":{throughput}}}",
-                json_escape(&pool),
-            );
-            http_post(&args.endpoint, "/admin/storage/pools/rebalance", &body)
-        }
-        Command::PoolSetThreshold {
-            pool,
-            warning,
-            critical,
-            readonly,
-            target,
-        } => {
-            let body = format!(
-                "{{\"pool_name\":\"{}\",\"warning_pct\":{warning},\"critical_pct\":{critical},\"readonly_pct\":{readonly},\"target_fill_pct\":{target}}}",
-                json_escape(&pool),
-            );
-            http_post(&args.endpoint, "/admin/storage/pools/thresholds", &body)
         }
         Command::PoolList => http_get(&args.endpoint, "/admin/storage/pools"),
         Command::PoolDescribe { pool } => http_get(
@@ -3634,51 +3432,6 @@ fn main() {
             let path = format!("/admin/tenants/describe?id={}", url_encode(&id));
             http_get(&args.endpoint, &access.on(&path))
                 .map(|b| if json { b } else { format!("{b}\n") })
-        }
-        Command::TenantDelete { id, yes } => {
-            if !yes
-                && !confirm_destructive(&format!("This permanently removes tenant `{id}`."), &id)
-            {
-                Ok(format!("{YELLOW}cancelled{RESET}\n"))
-            } else {
-                let body = format!(r#"{{"id":"{}"}}"#, json_escape(&id));
-                http_post(&args.endpoint, "/admin/tenants/delete", &body).map(|b| {
-                    if json {
-                        b
-                    } else {
-                        format_ops_response(&b)
-                    }
-                })
-            }
-        }
-        Command::SnapshotCreate { note } => {
-            let body = note
-                .map(|n| format!(r#"{{"note":"{}"}}"#, json_escape(&n)))
-                .unwrap_or_else(|| "{}".to_string());
-            http_post(&args.endpoint, "/admin/snapshots", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format_ops_response(&b)
-                }
-            })
-        }
-        Command::SnapshotList => http_get(&args.endpoint, "/admin/snapshots").map(|b| {
-            if json {
-                b
-            } else {
-                format_snapshots(&b)
-            }
-        }),
-        Command::SnapshotRestore { snapshot_id } => {
-            let body = format!(r#"{{"snapshot_id":"{}"}}"#, json_escape(&snapshot_id));
-            http_post(&args.endpoint, "/admin/snapshots/restore", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format_ops_response(&b)
-                }
-            })
         }
         Command::Drain { node_id } => {
             let body = format!(r#"{{"node_id":{node_id}}}"#);
@@ -4126,29 +3879,6 @@ fn format_tenants(body: &str, kind: &str) -> String {
             "{:<40} {}",
             json_str(it, "id").unwrap_or("?"),
             json_str(it, "name").unwrap_or(""),
-        );
-    }
-    out
-}
-
-fn format_snapshots(body: &str) -> String {
-    let arr = json_array_value(body, "snapshots").unwrap_or("[]");
-    let snaps = json_array_elements(arr);
-    if snaps.is_empty() {
-        return "No snapshots.\n".to_string();
-    }
-    let mut out = format!(
-        "\n{BOLD}{:<40} {:>12} {:>12} {}{RESET}\n",
-        "SNAPSHOT-ID", "META-BYTES", "DATA-BYTES", "CREATED-AT"
-    );
-    for s in &snaps {
-        let _ = writeln!(
-            out,
-            "{:<40} {:>12} {:>12} {}",
-            json_str(s, "snapshot_id").unwrap_or("?"),
-            json_u64(s, "metadata_bytes").unwrap_or(0),
-            json_u64(s, "data_bytes").unwrap_or(0),
-            json_str(s, "created_at").unwrap_or(""),
         );
     }
     out
@@ -4880,25 +4610,29 @@ mod tests {
         assert!(parse(&["tenant", "describe", "x", "--nope"]).is_err());
     }
 
+    /// What did nothing and said "done" is gone.
     #[test]
-    fn tenant_delete_supports_yes_flag() {
-        let cmd = parse(&["tenant", "delete", "ORG-1"]).unwrap();
-        match cmd {
-            Command::TenantDelete { id, yes } => {
-                assert_eq!(id, "ORG-1");
-                assert!(!yes);
-            }
-            _ => panic!("expected TenantDelete"),
+    fn words_that_did_nothing_are_refused() {
+        for words in [
+            &["scrub"][..],
+            &["pool", "rebalance", "fast"],
+            &["pool", "set-threshold", "fast", "--warning", "75"],
+            &["device", "add", "d", "--pool", "fast"],
+            &["tenant", "delete", "ORG-1", "--yes"],
+        ] {
+            let why = parse(words).err().expect("refused");
+            assert!(why.starts_with("unknown "), "{words:?}: {why}");
         }
-        let cmd_yes = parse(&["tenant", "delete", "ORG-1", "--yes"]).unwrap();
-        match cmd_yes {
-            Command::TenantDelete { id, yes } => {
-                assert_eq!(id, "ORG-1");
-                assert!(yes);
-            }
-            _ => panic!("expected TenantDelete with --yes"),
+        for words in [
+            &["backup"][..],
+            &["snapshot", "create"],
+            &["snapshot", "list"],
+            &["snapshot", "restore", "x"],
+        ] {
+            let why = parse(words).err().expect("refused");
+            assert!(why.contains("no backup"), "{words:?}: {why}");
+            assert!(why.contains("docs/admin/backup-recovery.md"), "{why}");
         }
-        assert!(parse(&["tenant", "delete"]).is_err());
     }
 
     // --- D4: keys shred ------------------------------------------------

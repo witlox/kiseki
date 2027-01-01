@@ -12,7 +12,7 @@ Kiseki ships four binaries (plus the test-only `kiseki-profile`):
 |---|---|---|
 | `kiseki-server` | `kiseki-server` | Storage node daemon. No subcommands — configuration is via environment variables (see [Environment Variables](environment.md)). |
 | `kiseki-admin` | `kiseki-server` | Lightweight HTTP-based admin CLI. Connects to any node's metrics/admin port (default `:9090`). Zero external dependencies — safe to run from a workstation. |
-| `kiseki-storage` | `kiseki-server` | Full `StorageAdminService` gRPC client (ADR-025). 26 verbs covering every storage admin RPC: pools, devices, shards, tuning, repair, scrub, streaming events. |
+| `kiseki-storage` | `kiseki-server` | Full `StorageAdminService` gRPC client (ADR-025). Pools, devices, shards, tuning, repair, scrub. |
 | `kiseki-client` | `kiseki-client` | Compute-node client: FUSE mount, staging bookkeeping, cache management, diagnostics. Documented at the end. |
 
 ---
@@ -23,7 +23,7 @@ Kiseki ships four binaries (plus the test-only `kiseki-profile`):
 kiseki-server
 ```
 
-Starts the storage node. All configuration is via environment variables — there are no positional arguments or subcommands. Run with `KISEKI_DATA_DIR=/var/lib/kiseki` (or unset for in-memory mode), `KISEKI_DATA_ADDR=0.0.0.0:9100` (the default), etc. Full list in [Environment Variables](environment.md).
+Starts the storage node. All configuration is via environment variables — there are no positional arguments or subcommands. With any word on its command line, `--help` and `--version` too, it starts nothing, says so and exits with 2. Run with `KISEKI_DATA_DIR=/var/lib/kiseki` (or unset for in-memory mode), `KISEKI_DATA_ADDR=0.0.0.0:9100` (the default), etc. Full list in [Environment Variables](environment.md).
 
 ---
 
@@ -35,7 +35,7 @@ Default endpoint: `KISEKI_ENDPOINT` env var, or `http://localhost:9090`.
 
 **Authentication:** the server's admin tier requires `Authorization: Bearer <KISEKI_ADMIN_TOKEN>` by default (see [REST API](rest.md#authentication-tiers)), and `kiseki-admin` sends the token that it finds in its own `KISEKI_ADMIN_TOKEN`. There is no option for it, as other users of the machine can see a command's options. A wrong token gets 403, none 401, and a server without a token configured answers 503. The connection is plain HTTP, so the token can be read on the way: use a trusted network or a tunnel.
 
-`kiseki-admin help` prints the authoritative command list. Besides the commands below it has `capacity` (alias `df`), `metadata-capacity`, `device list|show|evacuate|cancel|remove`, `pool rebalance|set-threshold`, and `shard split|merge`.
+`kiseki-admin help` prints the authoritative command list. Besides the commands below it has `capacity` (alias `df`), `metadata-capacity`, `device list|show|evacuate|cancel|remove`, `pool list|describe|create`, and `shard split|merge`.
 
 ### status
 
@@ -91,26 +91,10 @@ The cluster, or one shard, takes no new writes until it is turned off (I-O6). `o
 what it took before, says what is left, and ends with an error if the setting is not in force at every node by then. `on` and `off` take a cluster admin's certificate, `show` also one of the on-call roles. See
 [Cluster Management](../admin/cluster-management.md#maintenance-mode).
 
-### backup / scrub
+### backup, snapshot
 
-```
-kiseki-admin backup
-kiseki-admin scrub
-```
-
-> **Warning** — these two commands are **no-ops**. They POST to
-> `/ui/api/ops/{backup,scrub}`, which only record an event in
-> the dashboard log and return `"status":"ok"`. No
-> backup or scrub runs. Recorded in
-> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
-
-Specified behaviour (not built): an immediate backup
-snapshot (ADR-016), and an integrity scrub.
-
-Working equivalents:
-
-- Scrub: `kiseki-storage scrub [--pool <name>]`.
-- Snapshot: `kiseki-admin snapshot create`.
+There is no backup of a cluster's data yet. Both words end with an error that says so, and nothing is done. What protects
+data, and how to copy it out, is in [Backup & Recovery](../admin/backup-recovery.md).
 
 ### shards / forwarding
 
@@ -173,16 +157,6 @@ Reads the responding node's replica of the replicated audit log (D29a). `--tenan
 `KeyRotation`, `KEYROTATION`). Old events leave the log (`operation-records limits events`); the last line then says before when
 (`removed_before_ms` in JSON), also if nothing is found.
 
-### snapshot
-
-```
-kiseki-admin snapshot create [--note "pre-upgrade"]
-kiseki-admin snapshot list
-kiseki-admin snapshot restore <snapshot-id>
-```
-
-Requires `KISEKI_BACKUP_BACKEND=fs|s3` on the node.
-
 ### drain
 
 ```
@@ -220,8 +194,7 @@ below. It prints
 the new epoch. If it fails with anything but "not the key group's leader",
 "was not attempted" or a refusal, the key may have been rotated: look in
 the audit log before you ask again, not at `keys status`, which follows
-later. `POST /admin/keys/rotate` on
-a node answers 501.
+later.
 
 `keys status` shows the epochs with which the node seals (the current one)
 and opens data. After a rotation a node follows at its next check
@@ -254,7 +227,6 @@ kiseki-admin retention-hold release <hold-id>
 `retention-hold` keeps data on the disks until the hold is released, whatever is
 deleted, as a cluster admin and with the options of `access-key`. It takes a
 bucket's name or the id of its namespace.
-`POST /admin/keys/shred` on a node answers 501.
 
 The break-glass RPCs are reachable through `keys break-glass`, which
 talks to the keyserver over mTLS with the caller's own certificate:
@@ -866,7 +838,6 @@ kiseki-admin tenant create-project <org-id> <name>
 kiseki-admin tenant create-workload <project-id> <name>
 kiseki-admin tenant create-namespace <workload-id> <name>
 kiseki-admin tenant describe <id> [--access-request <request-id>]
-kiseki-admin tenant delete <id> [--yes]
 ```
 
 Everything below the organization is the tenant's: reading it needs an access
@@ -894,7 +865,7 @@ kiseki-admin config show --all            # every peer
 
 ## kiseki-storage (gRPC StorageAdminService)
 
-Full client for the `StorageAdminService` defined in ADR-025. 26 verbs — one per RPC. Connects via tonic gRPC (mTLS-aware once the server is configured for it). Exhaustive coverage of pool / device / shard / tuning / repair / scrub admin surface.
+Client for the `StorageAdminService` defined in ADR-025: pools, devices, shards, tuning, repair, scrub. Connects via tonic gRPC (mTLS-aware once the server is configured for it).
 
 Default endpoint: `KISEKI_STORAGE_ENDPOINT` env var, or `http://localhost:50051`. **That default does not match the server**: `StorageAdminService` is served on the data-path listener, default `0.0.0.0:9100` (`KISEKI_DATA_ADDR`). Pass `--endpoint http://<node>:9100` or set `KISEKI_STORAGE_ENDPOINT`.
 
@@ -908,7 +879,7 @@ kiseki-storage devices evacuate <device-id> [--throughput <mb/s>]
 kiseki-storage devices cancel-evacuation <device-id>
 ```
 
-These are the data devices of the node at the endpoint. See [Devices and evacuation](../admin/cluster-management.md#devices-and-evacuation). `devices add` answers that it is not supported: a node gets its devices by `KISEKI_RAW_DEVICES` when it starts.
+These are the data devices of the node at the endpoint. See [Devices and evacuation](../admin/cluster-management.md#devices-and-evacuation). There is no command that adds one: a node gets its devices by `KISEKI_RAW_DEVICES` when it starts.
 
 ### Pools
 
@@ -920,34 +891,30 @@ kiseki-storage pools create <name> --class <kind> --durability {replication|eras
                                    [--copies N | --data-shards N --parity-shards N] \
                                    [--capacity <bytes>]
 kiseki-storage pools set-durability <name> --durability <kind> [--copies N | --data-shards N --parity-shards N]
-kiseki-storage pools set-thresholds <name> [--warn N] [--critical N] [--readonly N] [--target N]
-kiseki-storage pools rebalance <name> [--throughput <mb/s>]
 ```
 
 `create` / `set-durability` validate per ADR-005: replication copies in `[2, 5]`, EC data shards `[2, 16]`, EC parity shards `[1, 8]`. `set-durability` rejects when the pool is non-empty (`used_bytes > 0`) — durability change while data exists requires a separate migration plan.
 
-`set-thresholds` validates per ADR-024: warning ∈ `[50, 95]`, critical ∈ `[60, 98]`, readonly ∈ `[70, 99]`, target_fill ∈ `[50, 90]`, with cross-field ordering `warning < critical < readonly`. Zero is treated as "unset" (uses ADR-024 defaults).
+`status` calls a pool `warning` from 70 % full, `critical` from 85 % and `readonly` from 95 %. These are names: nothing acts on them, and they cannot be changed ([pool capacity thresholds](../admin/cluster-management.md#pool-capacity-thresholds)).
 
 ### Tuning
 
 ```
 kiseki-storage tuning get
-kiseki-storage tuning set KEY=VALUE [KEY=VALUE...]
+kiseki-storage tuning set rebalance_rate_mb_s=<0..500>
 ```
 
-`tuning get` returns the 8 cluster-wide parameters from ADR-025 §"Cluster-wide tuning". `tuning set` accepts one or more `KEY=VALUE` overrides; the rest of the params keep their current values. Recognised keys: `compaction_rate_mb_s` (10..=1000), `gc_interval_s` (60..=3600), `rebalance_rate_mb_s` (0..=500), `scrub_interval_h` (24..=720), `max_concurrent_repairs` (1..=32), `stream_proc_poll_ms` (10..=1000), `inline_threshold_bytes` (512..=65536), `raft_snapshot_interval` (1000..=100000).
+`tuning get` returns the 8 parameters from ADR-025 §"Cluster-wide tuning", as the node that is asked has them. Only `rebalance_rate_mb_s` does something: an evacuation of a device keeps to it. `tuning set` takes the other keys too, but a change of one is refused (`UNIMPLEMENTED`) and changes nothing, because nothing reads them yet: `compaction_rate_mb_s`, `gc_interval_s`, `scrub_interval_h`, `max_concurrent_repairs`, `stream_proc_poll_ms`, `inline_threshold_bytes`, `raft_snapshot_interval`.
 
 Persisted to `<KISEKI_DATA_DIR>/tuning/` (a fjall database; ADR-022 rev-7) when the data dir is set; in-memory otherwise. Survives server restart.
 
-### Cluster + observability
+### Cluster
 
 ```
 kiseki-storage cluster status
-kiseki-storage device-health [--device <id>]
-kiseki-storage io-stats [--pool <name>]
 ```
 
-`cluster status` returns aggregated node count, total/used capacity, leader node, and a sampled-at timestamp. `device-health` and `io-stats` are server-streaming RPCs — they consume one event per invocation today (a `--watch` mode lands once the data-path producers ship). The producers (chunk-store device-state observer, chunk-cluster IOStats sampler) are wired in follow-on PRs; until then both streams hold open subscriptions but emit nothing.
+`cluster status` returns aggregated node count, total/used capacity, leader node, and a sampled-at timestamp.
 
 ### Shards
 
@@ -973,7 +940,7 @@ kiseki-storage repairs list [--limit N]
 
 ### Observability
 
-Every `kiseki-storage` RPC emits an OpenTelemetry span named `StorageAdminService.<RpcName>` and bumps the Prometheus counter `kiseki_storage_admin_calls_total{rpc, outcome}` where `outcome` is one of `ok`, `client_error`, `server_error`, `unimplemented`. Operator audit log: every `tuning set` is also logged at `tracing::info` with the full parameter set.
+Every `kiseki-storage` RPC emits an OpenTelemetry span named `StorageAdminService.<RpcName>` and bumps the Prometheus counter `kiseki_storage_admin_calls_total{rpc, outcome}` where `outcome` is one of `ok`, `client_error`, `server_error`, `unimplemented`. Every `tuning set` that changes something is in the audit log, and in the log of the server.
 
 ---
 

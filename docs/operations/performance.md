@@ -226,12 +226,9 @@ The threshold follows the room on the system disks of the shard's
 members by itself (I-SF1, I-SF2); see
 [Capacity](capacity.md#dynamic-inline-threshold-adr-030).
 
-The `inline_threshold_bytes` tuning parameter can be set
-(`kiseki-storage --endpoint http://node1:9100 tuning set inline_threshold_bytes=8192`),
-but tuning parameters are **stored and logged only — no subsystem
-consumes them yet**, and they are not replicated (see
-[Configuration](../admin/configuration.md#tuning-parameters-runtime)). Setting
-it has no effect on placement today.
+It cannot be set by hand: nothing reads the `inline_threshold_bytes` tuning
+parameter, and `tuning set` refuses a change of it (see
+[Configuration](../admin/configuration.md#tuning-parameters-runtime)).
 
 ### Trade-offs
 
@@ -294,39 +291,11 @@ No figures have been measured yet.
 
 ## Raft tuning
 
-> **These parameters are stored, not applied.** `kiseki-storage tuning
-> set KEY=VALUE` range-checks and stores the value on the addressed node
-> and logs it; no subsystem consumes tuning parameters yet, and they are
-> not replicated. The commands below record intent only. See
-> [Configuration](../admin/configuration.md#tuning-parameters-runtime).
-
-### Snapshot interval
-
-```bash
-kiseki-storage --endpoint http://node1:9100 tuning set raft_snapshot_interval=10000
-```
-
-- **Lower values** (1000-5000): More frequent snapshots. Faster
-  catch-up for new nodes. More I/O.
-- **Higher values** (50000-100000): Less snapshot overhead. Slower
-  catch-up.
-
-### Compaction rate
-
-```bash
-kiseki-storage --endpoint http://node1:9100 tuning set compaction_rate_mb_s=200
-```
-
-Higher compaction rate reduces Raft log size faster but consumes more
-I/O bandwidth.
-
-### View materialization poll interval
-
-```bash
-kiseki-storage --endpoint http://node1:9100 tuning set stream_proc_poll_ms=50
-```
-
-Lower poll interval reduces view staleness but increases CPU usage.
+The snapshot interval, the compaction rate and the poll interval of the views
+cannot be changed at run time. ADR-025 names tuning parameters for them
+(`raft_snapshot_interval`, `compaction_rate_mb_s`, `stream_proc_poll_ms`), but
+nothing reads them yet, and `kiseki-storage tuning set` refuses a change. See
+[Configuration](../admin/configuration.md#tuning-parameters-runtime).
 
 ---
 

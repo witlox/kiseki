@@ -5,11 +5,8 @@
 //! repair / scrub. Disjoint from `AdminService` (snapshots, ADR-016)
 //! and `ControlService` (tenant-facing).
 //!
-//! Workstream tracking: every RPC body either implements its W2-W7
-//! behavior or returns `Status::unimplemented` with a message naming
-//! the workstream that will land it. The inline `tests` module has
-//! one test per RPC — real-impl tests for landed RPCs and
-//! `_unimplemented_until_w*` tests for pending ones. See
+//! What is not built answers `Status::unimplemented` and says so: pool
+//! thresholds, rebalancing, and the two streams. See
 //! `specs/implementation/adr-025-storage-admin-api.md`.
 
 use kiseki_audit::{audit_text, AuditText, Named, Principal, Reported, Typed};
@@ -34,7 +31,6 @@ use tonic::codegen::tokio_stream::Stream;
 use tonic::{Code, Request, Response, Status};
 
 use crate::devices::Devices;
-use crate::pool_overrides::{PoolMutationDeps, PoolThresholds};
 
 mod devices;
 
@@ -101,10 +97,6 @@ pub struct StorageAdminGrpc {
     /// (which is what a single-node cluster sees today since the
     /// scrub scheduler is wired only when fabric peers exist).
     scrub: Option<Arc<ScrubScheduler>>,
-    /// Per-pool overrides + rebalance tracker (ADR-025 W5).
-    /// `None` = `SetPoolThresholds` / `RebalancePool` return
-    /// `FailedPrecondition`.
-    pool_mutations: Option<PoolMutationDeps>,
     /// Log store handle for `SplitShard` / `MergeShards`
     /// (ADR-025 W5). `None` = those RPCs return
     /// `FailedPrecondition`.
@@ -139,10 +131,6 @@ pub struct StorageAdminGrpc {
     /// node-to-node admin calls when the data port runs mTLS. `None` on a
     /// plaintext cluster.
     peer_tls: Option<tonic::transport::ClientTlsConfig>,
-    /// Event broker channels for `DeviceHealth` / `IOStats`
-    /// (ADR-025 W7). `None` = both streaming RPCs return
-    /// `FailedPrecondition`.
-    event_streams: Option<crate::event_streams::EventStreams>,
     /// `kiseki_storage_admin_calls_total{rpc, outcome}` counter,
     /// shared with the global Prometheus registry. `None` in unit
     /// tests — RPC handlers no-op the counter bump in that case.
@@ -195,7 +183,6 @@ impl StorageAdminGrpc {
             counted: None,
             production: false,
             scrub: None,
-            pool_mutations: None,
             log_store: None,
             cluster_control: None,
             audit_forward: None,
@@ -205,7 +192,6 @@ impl StorageAdminGrpc {
             admin_peers: Vec::new(),
             cluster_control_metrics: None,
             peer_tls: None,
-            event_streams: None,
             calls_total: None,
         }
     }
@@ -514,15 +500,6 @@ impl StorageAdminGrpc {
         self
     }
 
-    /// Builder: attach the per-pool overrides + rebalance tracker
-    /// (ADR-025 W5). Required for `SetPoolThresholds` and
-    /// `RebalancePool`.
-    #[must_use]
-    pub fn with_pool_mutations(mut self, deps: PoolMutationDeps) -> Self {
-        self.pool_mutations = Some(deps);
-        self
-    }
-
     /// Builder: attach the log store handle for shard split /
     /// merge (ADR-025 W5). Required for `SplitShard` and
     /// `MergeShards`.
@@ -701,18 +678,6 @@ impl StorageAdminGrpc {
         self
     }
 
-    /// Builder: attach the event broker channels for the
-    /// streaming RPCs (ADR-025 W7). The same `EventStreams`
-    /// handle is given to data-path producers
-    /// (chunk-cluster's `IOStats` sampler, chunk's device-state
-    /// observer) so events fan out to every connected admin
-    /// client.
-    #[must_use]
-    pub fn with_event_streams(mut self, streams: crate::event_streams::EventStreams) -> Self {
-        self.event_streams = Some(streams);
-        self
-    }
-
     /// Builder: attach the global
     /// `kiseki_storage_admin_calls_total{rpc, outcome}` counter so
     /// every RPC bump is visible on `/metrics`. Skip in unit tests.
@@ -777,18 +742,6 @@ impl StorageAdminGrpc {
     /// `with_obs` span/metric labels emitted by the implemented
     /// handlers — keeps the `(rpc, outcome)` label cardinality
     /// uniform across implemented and pending RPCs.
-    /// Post-W7 every RPC has a real implementation. The helper
-    /// stays on the surface for future stubs (`#[allow(dead_code)]`
-    /// to keep production clippy clean) and is exercised by the
-    /// `metrics_increment_on_unimplemented_outcome_via_unimpl_helper`
-    /// test which calls it directly.
-    #[allow(dead_code)]
-    fn unimpl(&self, rpc: &'static str, workstream: &str, what: &str) -> Status {
-        let _span = kiseki_tracing::span(rpc);
-        self.record_outcome(rpc, "unimplemented");
-        Status::unimplemented(format!("{rpc}: ADR-025 {workstream} — {what}"))
-    }
-
     fn now_iso() -> String {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -800,15 +753,22 @@ impl StorageAdminGrpc {
     }
 }
 
+/// From how many percent on [`PoolStatus`] calls a pool `warning`, `critical` or `readonly`.
+/// They are names and no limits: a pool takes data until it is full.
+///
+/// [`PoolStatus`]: StorageAdminService::pool_status
+const WARNING_PCT: u32 = 70;
+const CRITICAL_PCT: u32 = 85;
+const READONLY_PCT: u32 = 95;
+
+/// What `rpc` answers if nothing is built behind it: what that is, and what there is instead.
+fn not_built(rpc: &str, what: &str) -> Status {
+    Status::unimplemented(format!("{rpc}: {what}"))
+}
+
 // Map an `AffinityPool` to the wire-level `PoolInfo`. Pure / total
 // fn so the per-pool RPCs share the encoding with `ClusterStatus`.
-// `overrides` (W5) merges admin-set per-pool thresholds; pass
-// `None` for callers that don't have access to the overrides
-// store (`ClusterStatus`, BDD harnesses).
-fn pool_to_proto_with_overrides(
-    pool: &kiseki_chunk::pool::AffinityPool,
-    overrides: Option<PoolThresholds>,
-) -> pb::PoolInfo {
+fn pool_to_proto(pool: &kiseki_chunk::pool::AffinityPool) -> pb::PoolInfo {
     let (durability_kind, replication_copies, ec_data_shards, ec_parity_shards) =
         match pool.durability {
             DurabilityStrategy::Replication { copies } => {
@@ -829,7 +789,6 @@ fn pool_to_proto_with_overrides(
             // Raft topology providing replication.
             DurabilityStrategy::Inline => ("inline".to_owned(), 0, 0, 0),
         };
-    let o = overrides.unwrap_or_default();
     // ADR-024 amendment: surface the size-band tags so admin tooling
     // can show which writes route through which pool.
     let role = match pool.role {
@@ -847,12 +806,10 @@ fn pool_to_proto_with_overrides(
         capacity_bytes: pool.capacity_bytes,
         used_bytes: pool.used_bytes,
         device_count: u32::try_from(pool.devices.len()).unwrap_or(u32::MAX),
-        // ADR-024 defaults when no override is set; admin override
-        // wins via the `overrides` arg.
-        warning_threshold_pct: o.warning_pct.filter(|v| *v != 0).unwrap_or(70),
-        critical_threshold_pct: o.critical_pct.filter(|v| *v != 0).unwrap_or(85),
-        readonly_threshold_pct: o.readonly_pct.filter(|v| *v != 0).unwrap_or(95),
-        target_fill_pct: o.target_fill_pct.filter(|v| *v != 0).unwrap_or(70),
+        warning_threshold_pct: WARNING_PCT,
+        critical_threshold_pct: CRITICAL_PCT,
+        readonly_threshold_pct: READONLY_PCT,
+        target_fill_pct: 0, // Nothing moves data to fill devices alike.
         role,
         inline_threshold_bytes: pool.inline_threshold_bytes,
         replication_ceiling_bytes: pool.replication_ceiling_bytes,
@@ -961,7 +918,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 .snapshot_pools()
                 .await
                 .iter()
-                .map(|pool| self.pool_info(pool, None))
+                .map(|pool| self.pool_info(pool))
                 .collect();
             Ok(Response::new(pb::ListPoolsResponse { pools }))
         })
@@ -988,12 +945,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 .into_iter()
                 .find(|p| p.name == name)
                 .ok_or_else(|| Status::not_found(format!("pool {name} not found")))?;
-            // Merge ADR-025 W5 admin-set per-pool thresholds.
-            let overrides = self
-                .pool_mutations
-                .as_ref()
-                .and_then(|d| d.thresholds.get(&name));
-            Ok(Response::new(self.pool_info(&pool, overrides)))
+            Ok(Response::new(self.pool_info(&pool)))
         })
         .await
     }
@@ -1128,119 +1080,30 @@ impl StorageAdminService for StorageAdminGrpc {
 
     async fn set_pool_thresholds(
         &self,
-        req: Request<pb::SetPoolThresholdsRequest>,
+        _req: Request<pb::SetPoolThresholdsRequest>,
     ) -> Result<Response<pb::SetPoolThresholdsResponse>, Status> {
-        self.with_obs("StorageAdminService.SetPoolThresholds", || async move {
-            let deps = self.pool_mutations.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.SetPoolThresholds: pool_mutations dep not wired",
-                )
-            })?;
-            let store = self.chunk_store.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.SetPoolThresholds: chunk_store dep not wired",
-                )
-            })?;
-            let admin = caller_identity(&req);
-            let r = req.into_inner();
-            if r.pool_name.is_empty() {
-                return Err(Status::invalid_argument("pool_name is required"));
-            }
-            // Confirm the pool exists before storing overrides —
-            // operators expect an explicit NotFound rather than
-            // silently creating a record for a missing pool.
-            if store
-                .snapshot_pools()
-                .await
-                .iter()
-                .all(|p| p.name != r.pool_name)
-            {
-                return Err(Status::not_found(format!("pool {} not found", r.pool_name)));
-            }
-            let thresholds = PoolThresholds {
-                warning_pct: Some(r.warning_threshold_pct),
-                critical_pct: Some(r.critical_threshold_pct),
-                readonly_pct: Some(r.readonly_threshold_pct),
-                target_fill_pct: Some(r.target_fill_pct),
-            };
-            self.audit_pool_modification(
-                &admin,
-                audit_text![
-                    "SetPoolThresholds ",
-                    Named(&r.pool_name),
-                    ": warning ",
-                    r.warning_threshold_pct,
-                    "% critical ",
-                    r.critical_threshold_pct,
-                    "% readonly ",
-                    r.readonly_threshold_pct,
-                    "% target ",
-                    r.target_fill_pct,
-                    "%"
-                ],
-                async {
-                    deps.thresholds
-                        .set(&r.pool_name, thresholds)
-                        .map_err(Status::invalid_argument)
-                },
-                |()| AuditText::default(),
-            )
-            .await?;
-            Ok(Response::new(pb::SetPoolThresholdsResponse {
-                committed_at_log_index: 0,
-            }))
+        const RPC: &str = "StorageAdminService.SetPoolThresholds";
+        self.with_obs(RPC, || async move {
+            Err(not_built(
+                RPC,
+                "nothing acts on the thresholds of a pool yet, so they cannot be set; \
+                 PoolStatus says how full a pool is",
+            ))
         })
         .await
     }
 
     async fn rebalance_pool(
         &self,
-        req: Request<pb::RebalancePoolRequest>,
+        _req: Request<pb::RebalancePoolRequest>,
     ) -> Result<Response<pb::RebalancePoolResponse>, Status> {
-        self.with_obs("StorageAdminService.RebalancePool", || async move {
-            let deps = self.pool_mutations.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.RebalancePool: pool_mutations dep not wired",
-                )
-            })?;
-            let store = self.chunk_store.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.RebalancePool: chunk_store dep not wired",
-                )
-            })?;
-            let admin = caller_identity(&req);
-            let r = req.into_inner();
-            if r.pool_name.is_empty() {
-                return Err(Status::invalid_argument("pool_name is required"));
-            }
-            if store
-                .snapshot_pools()
-                .await
-                .iter()
-                .all(|p| p.name != r.pool_name)
-            {
-                return Err(Status::not_found(format!("pool {} not found", r.pool_name)));
-            }
-            // Real rebalance worker isn't implemented in this
-            // crate; the tracker hands back a stable id so
-            // operators can correlate logs and a future
-            // ListRebalances RPC has a backing store.
-            let description = audit_text![
-                "RebalancePool ",
-                Named(&r.pool_name),
-                " at ",
-                r.throughput_mb_s,
-                " MB/s"
-            ];
-            let rebalance_id = self
-                .audit_pool_modification(
-                    &admin,
-                    description,
-                    async { Ok(deps.rebalance.record(r.pool_name, r.throughput_mb_s)) },
-                    |id| audit_text!["id ", Named(id)],
-                )
-                .await?;
-            Ok(Response::new(pb::RebalancePoolResponse { rebalance_id }))
+        const RPC: &str = "StorageAdminService.RebalancePool";
+        self.with_obs(RPC, || async move {
+            Err(not_built(
+                RPC,
+                "data is not spread over the devices of a pool again yet; \
+                 EvacuateDevice moves what is on one device to the others",
+            ))
         })
         .await
     }
@@ -1281,14 +1144,14 @@ impl StorageAdminService for StorageAdminGrpc {
             // `set` runs validate() first; bounds errors map to
             // InvalidArgument naming the offending field.
             params.validate()?;
+            let stored = tuning.get().await;
+            stored.refuse_unread(&params)?;
             // I-A6: one audit record per changed parameter (ADR-057 §2),
             // committed before the change (route (a), D29d(d)).
             let change = |name: &'static str, before: u32, after: u32| {
                 audit_text!["SetTuningParams ", name, ": ", before, " -> ", after]
             };
-            let planned: Vec<AuditText> = tuning
-                .get()
-                .await
+            let planned: Vec<AuditText> = stored
                 .changes_to(&params)
                 .into_iter()
                 .map(|(name, before, after)| change(name, before, after))
@@ -1393,12 +1256,6 @@ impl StorageAdminService for StorageAdminGrpc {
         &self,
         req: Request<pb::PoolStatusRequest>,
     ) -> Result<Response<pb::AdminPoolStatus>, Status> {
-        // Without per-pool overrides (W5), use ADR-024 defaults to
-        // compute capacity_state.
-        const WARN: u64 = 70;
-        const CRIT: u64 = 85;
-        const RO: u64 = 95;
-
         self.with_obs("StorageAdminService.PoolStatus", || async move {
             let store = self.chunk_store.as_ref().ok_or_else(|| {
                 Status::failed_precondition(
@@ -1415,21 +1272,17 @@ impl StorageAdminService for StorageAdminGrpc {
                 .into_iter()
                 .find(|p| p.name == name)
                 .ok_or_else(|| Status::not_found(format!("pool {name} not found")))?;
-            let overrides = self
-                .pool_mutations
-                .as_ref()
-                .and_then(|d| d.thresholds.get(&name));
-            let pool_proto = self.pool_info(&pool, overrides);
+            let pool_proto = self.pool_info(&pool);
             let fill_pct = pool
                 .used_bytes
                 .saturating_mul(100)
                 .checked_div(pool.capacity_bytes)
                 .unwrap_or(0);
-            let capacity_state = if fill_pct >= RO {
+            let capacity_state = if fill_pct >= u64::from(READONLY_PCT) {
                 "readonly"
-            } else if fill_pct >= CRIT {
+            } else if fill_pct >= u64::from(CRITICAL_PCT) {
                 "critical"
-            } else if fill_pct >= WARN {
+            } else if fill_pct >= u64::from(WARNING_PCT) {
                 "warning"
             } else {
                 "ok"
@@ -1453,23 +1306,17 @@ impl StorageAdminService for StorageAdminGrpc {
 
     async fn device_health(
         &self,
-        req: Request<pb::DeviceHealthRequest>,
+        _req: Request<pb::DeviceHealthRequest>,
     ) -> Result<Response<Self::DeviceHealthStream>, Status> {
         const RPC: &str = "StorageAdminService.DeviceHealth";
-        let _span = kiseki_tracing::span(RPC);
-        let Some(streams) = self.event_streams.as_ref() else {
-            self.record_outcome(RPC, "client_error");
-            return Err(Status::failed_precondition(
-                "StorageAdminService.DeviceHealth: event_streams dep not wired",
-            ));
-        };
-        let device_filter = req.into_inner().device_id;
-        let rx = streams.device_health.subscribe();
-        let stream = broadcast_to_stream_filtered(rx, move |ev: &pb::DeviceHealthEvent| {
-            device_filter.is_empty() || ev.device_id == device_filter
-        });
-        self.record_outcome(RPC, "ok");
-        Ok(Response::new(Box::pin(stream)))
+        self.with_obs(RPC, || async move {
+            Err(not_built(
+                RPC,
+                "no node reports it yet when the health of a device changes; \
+                 ListDevices says the state of each device of the node that is asked",
+            ))
+        })
+        .await
     }
 
     async fn io_stats(
@@ -1477,17 +1324,14 @@ impl StorageAdminService for StorageAdminGrpc {
         _req: Request<pb::IoStatsRequest>,
     ) -> Result<Response<Self::IOStatsStream>, Status> {
         const RPC: &str = "StorageAdminService.IOStats";
-        let _span = kiseki_tracing::span(RPC);
-        let Some(streams) = self.event_streams.as_ref() else {
-            self.record_outcome(RPC, "client_error");
-            return Err(Status::failed_precondition(
-                "StorageAdminService.IOStats: event_streams dep not wired",
-            ));
-        };
-        let rx = streams.io_stats.subscribe();
-        let stream = broadcast_to_stream_filtered(rx, |_: &pb::IoStatsEvent| true);
-        self.record_outcome(RPC, "ok");
-        Ok(Response::new(Box::pin(stream)))
+        self.with_obs(RPC, || async move {
+            Err(not_built(
+                RPC,
+                "no node samples its reads and writes yet; \
+                 /metrics of each node counts requests and bytes",
+            ))
+        })
+        .await
     }
 
     // --- Shard management ---
@@ -3363,36 +3207,6 @@ fn parse_pool_role(s: &str) -> Result<kiseki_chunk::pool::PoolRole, Status> {
 /// Wall-clock now in Unix-millis. Shared with `RepairTracker` —
 /// keep the function here so `RepairChunk` can stamp records
 /// without pulling in another crate's helper.
-/// Wrap a `broadcast::Receiver<T>` into a tonic-compatible
-/// `Stream<Item = Result<T, Status>>`. Filtered: items for which
-/// `keep` returns `false` are silently skipped. On `Lagged`, the
-/// stream emits one `ResourceExhausted` and closes (operator
-/// reconnects to resume). On `Closed`, the stream ends.
-fn broadcast_to_stream_filtered<T, F>(
-    rx: tokio::sync::broadcast::Receiver<T>,
-    keep: F,
-) -> impl tokio_stream::Stream<Item = Result<T, Status>> + Send
-where
-    T: Clone + Send + 'static,
-    F: Fn(&T) -> bool + Send + 'static,
-{
-    use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-    use tokio_stream::wrappers::BroadcastStream;
-    use tokio_stream::StreamExt as _;
-    BroadcastStream::new(rx).filter_map(move |r| match r {
-        Ok(v) => {
-            if keep(&v) {
-                Some(Ok(v))
-            } else {
-                None
-            }
-        }
-        Err(BroadcastStreamRecvError::Lagged(n)) => Some(Err(Status::resource_exhausted(format!(
-            "subscriber lagged by {n} events; reconnect"
-        )))),
-    })
-}
-
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4491,39 +4305,6 @@ mod tests {
         StorageAdminGrpc::for_tests()
     }
 
-    /// Post-W7 every RPC is implemented; this helper is kept on
-    /// the test surface so future stubs can plug in without
-    /// rewriting the assertion shape.
-    #[allow(dead_code)]
-    fn assert_unimplemented_with_workstream<T>(
-        label: &str,
-        workstream: &str,
-        result: Result<tonic::Response<T>, tonic::Status>,
-    ) {
-        let err = result
-            .map(|_| ())
-            .err()
-            .unwrap_or_else(|| panic!("{label}: should be Unimplemented, got Ok"));
-        assert_eq!(
-            err.code(),
-            Code::Unimplemented,
-            "{label}: code should be Unimplemented; got {err:?}",
-        );
-        let msg = err.message();
-        assert!(
-            msg.contains(workstream),
-            "{label}: message should reference workstream {workstream}; got: {msg}",
-        );
-        assert!(
-            msg.contains("ADR-025"),
-            "{label}: message should reference ADR-025; got: {msg}",
-        );
-        assert!(
-            msg.contains(label),
-            "{label}: message should name the RPC; got: {msg}",
-        );
-    }
-
     // ====================================================================
     // W2 — read-only RPCs (real-impl tests)
     // ====================================================================
@@ -4821,20 +4602,22 @@ mod tests {
         let audit = Arc::new(AuditLog::new());
         let (grpc, _) = fixture_for_w5();
         let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
-        let thresholds = |warning| {
-            let mut req = Request::new(pb::SetPoolThresholdsRequest {
-                pool_name: "primary".into(),
-                warning_threshold_pct: warning,
-                critical_threshold_pct: 80,
-                readonly_threshold_pct: 90,
-                target_fill_pct: 75,
+        let durability = |pool: &str| {
+            let mut req = Request::new(pb::SetPoolDurabilityRequest {
+                pool_name: pool.into(),
+                durability_kind: "replication".into(),
+                replication_copies: 2,
+                ec_data_shards: 0,
+                ec_parity_shards: 0,
             });
             req.extensions_mut()
                 .insert(AdminIdentity("CN=ops-alice".into()));
             req
         };
-        grpc.set_pool_thresholds(thresholds(60)).await.expect("ok");
-        assert!(grpc.set_pool_thresholds(thresholds(95)).await.is_err());
+        grpc.set_pool_durability(durability("primary"))
+            .await
+            .expect("ok");
+        assert!(grpc.set_pool_durability(durability("none")).await.is_err());
         let events = audit.query(&AuditQuery {
             tenant_id: None,
             from: kiseki_common::ids::SequenceNumber(0),
@@ -4845,8 +4628,8 @@ mod tests {
             .iter()
             .map(|e| (e.actor.to_string(), e.description.to_string()))
             .collect();
-        let ok = "SetPoolThresholds primary: warning 60% critical 80% readonly 90% target 75%";
-        let refused = "SetPoolThresholds primary: warning 95% critical 80% readonly 90% target 75%";
+        let ok = "SetPoolDurability primary: Replication { copies: 2 }";
+        let refused = "SetPoolDurability none: Replication { copies: 2 }";
         let alice = |d: String| ("CN=ops-alice".to_owned(), d);
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert_eq!(lines[0], alice(format!("{ok}: requested")));
@@ -4868,7 +4651,7 @@ mod tests {
         let grpc = fixture_with_tuning()
             .with_audit(Arc::new(RefusingAudit) as Arc<dyn AuditOps + Send + Sync>);
         let mut p = crate::tuning::TuningParams::default().to_proto();
-        p.gc_interval_s += 60;
+        p.rebalance_rate_mb_s += 60;
         let mut req = Request::new(pb::SetTuningParamsRequest { params: Some(p) });
         req.extensions_mut()
             .insert(AdminIdentity("CN=ops-alice".into()));
@@ -4880,8 +4663,8 @@ mod tests {
             .expect("get")
             .into_inner();
         assert_eq!(
-            now.gc_interval_s,
-            crate::tuning::TuningParams::default().gc_interval_s,
+            now.rebalance_rate_mb_s,
+            crate::tuning::TuningParams::default().rebalance_rate_mb_s,
             "the unrecorded change took effect"
         );
     }
@@ -4891,23 +4674,24 @@ mod tests {
     #[tokio::test]
     async fn a_pool_change_the_audit_log_cannot_record_is_not_made() {
         use kiseki_audit::store::AuditOps;
-        let (grpc, _) = fixture_for_w5();
+        let (grpc, store) = fixture_for_w5();
         let grpc = grpc.with_audit(Arc::new(RefusingAudit) as Arc<dyn AuditOps + Send + Sync>);
-        let mut req = Request::new(pb::SetPoolThresholdsRequest {
+        let mut req = Request::new(pb::SetPoolDurabilityRequest {
             pool_name: "primary".into(),
-            warning_threshold_pct: 61,
-            critical_threshold_pct: 80,
-            readonly_threshold_pct: 90,
-            target_fill_pct: 75,
+            durability_kind: "replication".into(),
+            replication_copies: 2,
+            ec_data_shards: 0,
+            ec_parity_shards: 0,
         });
         req.extensions_mut()
             .insert(AdminIdentity("CN=ops-alice".into()));
-        let err = grpc.set_pool_thresholds(req).await.expect_err("refused");
+        let err = grpc.set_pool_durability(req).await.expect_err("refused");
         assert_eq!(err.code(), tonic::Code::Unavailable);
-        let deps = grpc.pool_mutations.as_ref().expect("deps");
-        assert_ne!(
-            deps.thresholds.get("primary").and_then(|t| t.warning_pct),
-            Some(61),
+        let pools = store.snapshot_pools().await;
+        let primary = pools.iter().find(|p| p.name == "primary").expect("pool");
+        assert_eq!(
+            primary.durability,
+            DurabilityStrategy::Replication { copies: 3 },
             "the unrecorded change took effect"
         );
     }
@@ -4919,8 +4703,7 @@ mod tests {
         let grpc =
             fixture_with_tuning().with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
         let mut p = crate::tuning::TuningParams::default().to_proto();
-        p.gc_interval_s += 60;
-        p.scrub_interval_h += 24;
+        p.rebalance_rate_mb_s += 60;
         let mut req = Request::new(pb::SetTuningParamsRequest { params: Some(p) });
         req.extensions_mut()
             .insert(AdminIdentity("CN=ops-alice".into()));
@@ -4942,33 +4725,17 @@ mod tests {
                 (
                     "CN=ops-alice".to_owned(),
                     format!(
-                        "SetTuningParams gc_interval_s: {} -> {}: requested",
-                        d.gc_interval_s,
-                        d.gc_interval_s + 60
+                        "SetTuningParams rebalance_rate_mb_s: {} -> {}: requested",
+                        d.rebalance_rate_mb_s,
+                        d.rebalance_rate_mb_s + 60
                     )
                 ),
                 (
                     "CN=ops-alice".to_owned(),
                     format!(
-                        "SetTuningParams scrub_interval_h: {} -> {}: requested",
-                        d.scrub_interval_h,
-                        d.scrub_interval_h + 24
-                    )
-                ),
-                (
-                    "CN=ops-alice".to_owned(),
-                    format!(
-                        "SetTuningParams gc_interval_s: {} -> {}: applied",
-                        d.gc_interval_s,
-                        d.gc_interval_s + 60
-                    )
-                ),
-                (
-                    "CN=ops-alice".to_owned(),
-                    format!(
-                        "SetTuningParams scrub_interval_h: {} -> {}: applied",
-                        d.scrub_interval_h,
-                        d.scrub_interval_h + 24
+                        "SetTuningParams rebalance_rate_mb_s: {} -> {}: applied",
+                        d.rebalance_rate_mb_s,
+                        d.rebalance_rate_mb_s + 60
                     )
                 ),
             ],
@@ -4986,14 +4753,8 @@ mod tests {
     async fn set_tuning_params_round_trips_through_get() {
         let grpc = fixture_with_tuning();
         let new_params = pb::TuningParams {
-            compaction_rate_mb_s: 250,
-            gc_interval_s: 600,
             rebalance_rate_mb_s: 100,
-            scrub_interval_h: 48,
-            max_concurrent_repairs: 8,
-            stream_proc_poll_ms: 50,
-            inline_threshold_bytes: 8192,
-            raft_snapshot_interval: 25_000,
+            ..crate::tuning::TuningParams::default().to_proto()
         };
         grpc.set_tuning_params(Request::new(pb::SetTuningParamsRequest {
             params: Some(new_params),
@@ -5006,6 +4767,46 @@ mod tests {
             .expect("ok")
             .into_inner();
         assert_eq!(g, new_params);
+    }
+
+    /// A change that would have no effect is refused, with all that was asked for beside it:
+    /// nothing is stored, and the audit log does not say that anything was applied.
+    #[tokio::test]
+    async fn set_tuning_params_refuses_what_nothing_reads() {
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+        let stored = crate::tuning::TuningParams {
+            gc_interval_s: 600,
+            ..Default::default()
+        };
+        let store = crate::tuning::TuningStore::in_memory();
+        store.set(stored).await.expect("stored by an older version");
+        let audit = Arc::new(AuditLog::new());
+        let grpc = StorageAdminGrpc::for_tests()
+            .with_tuning_store(store.clone())
+            .with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        let set = |gc, rate| {
+            let mut p = stored.to_proto();
+            (p.gc_interval_s, p.rebalance_rate_mb_s) = (gc, rate);
+            grpc.set_tuning_params(Request::new(pb::SetTuningParamsRequest { params: Some(p) }))
+        };
+        let records = || {
+            let all = AuditQuery {
+                tenant_id: None,
+                from: kiseki_common::ids::SequenceNumber(0),
+                limit: 100,
+                event_type: None,
+            };
+            audit.query(&all).len()
+        };
+        let err = set(900, 70).await.expect_err("nothing reads gc_interval_s");
+        assert_eq!(err.code(), Code::Unimplemented);
+        assert!(err.message().contains("gc_interval_s"), "{err:?}");
+        assert_eq!(store.get().await, stored);
+        assert_eq!(records(), 0);
+        // What is stored, sent again, is no change.
+        set(600, 70).await.expect("only the rate changes");
+        assert_eq!(store.get().await.rebalance_rate_mb_s, 70);
+        assert_eq!(records(), 2, "requested, applied");
     }
 
     #[tokio::test]
@@ -5286,10 +5087,8 @@ mod tests {
 
     // -- W5 (Pool / device / shard mutations) — landed --
 
-    /// Build a fixture with `chunk_store` +
-    /// `pool_mutations` all wired (W5 needs all three for the
-    /// full surface). Returns the chunk store handle for tests
-    /// that want to inspect post-RPC state.
+    /// With a chunk store that has one empty pool. Returns the store too, for tests that
+    /// look at it afterwards.
     fn fixture_for_w5() -> (StorageAdminGrpc, Arc<dyn kiseki_chunk::AsyncChunkOps>) {
         let store = ChunkStore::new();
         store.add_pool(AffinityPool {
@@ -5306,9 +5105,7 @@ mod tests {
             ..Default::default()
         });
         let chunk_store: Arc<dyn kiseki_chunk::AsyncChunkOps> = Arc::new(SyncBridge::new(store));
-        let grpc = StorageAdminGrpc::for_tests()
-            .with_chunk_store(Arc::clone(&chunk_store))
-            .with_pool_mutations(crate::pool_overrides::PoolMutationDeps::new());
+        let grpc = StorageAdminGrpc::for_tests().with_chunk_store(Arc::clone(&chunk_store));
         (grpc, chunk_store)
     }
 
@@ -5545,78 +5342,73 @@ mod tests {
         assert_eq!(r.ec_parity_shards, 2);
     }
 
+    /// What did nothing says so, and what there is instead. The metrics count it as such.
     #[tokio::test]
-    async fn set_pool_thresholds_writes_through_to_get_pool() {
-        let (grpc, _) = fixture_for_w5();
-        grpc.set_pool_thresholds(Request::new(pb::SetPoolThresholdsRequest {
-            pool_name: "primary".into(),
+    async fn what_is_not_built_is_unimplemented() {
+        fn why<T>(answer: Result<Response<T>, Status>) -> Status {
+            answer.map(|_| ()).expect_err("nothing is built")
+        }
+        let (grpc, counter) = fixture_with_counter();
+        let thresholds = pb::SetPoolThresholdsRequest {
+            pool_name: "fast-nvme".into(),
             warning_threshold_pct: 60,
-            critical_threshold_pct: 80,
-            readonly_threshold_pct: 90,
-            target_fill_pct: 75,
-        }))
-        .await
-        .expect("ok");
-        let r = grpc
-            .get_pool(Request::new(pb::GetPoolRequest {
-                pool_name: "primary".into(),
-            }))
-            .await
-            .expect("ok")
-            .into_inner();
-        assert_eq!(r.warning_threshold_pct, 60);
-        assert_eq!(r.critical_threshold_pct, 80);
-        assert_eq!(r.readonly_threshold_pct, 90);
-        assert_eq!(r.target_fill_pct, 75);
+            ..Default::default()
+        };
+        let rebalance = pb::RebalancePoolRequest {
+            pool_name: "fast-nvme".into(),
+            throughput_mb_s: 50,
+        };
+        let health = pb::DeviceHealthRequest::default();
+        let stats = pb::IoStatsRequest::default();
+        let set = why(grpc.set_pool_thresholds(Request::new(thresholds)).await);
+        let moved = why(grpc.rebalance_pool(Request::new(rebalance)).await);
+        let health = why(grpc.device_health(Request::new(health)).await);
+        let stats = why(grpc.io_stats(Request::new(stats)).await);
+        for (rpc, status, instead) in [
+            ("SetPoolThresholds", set, "PoolStatus"),
+            ("RebalancePool", moved, "EvacuateDevice"),
+            ("DeviceHealth", health, "ListDevices"),
+            ("IOStats", stats, "/metrics"),
+        ] {
+            let rpc = format!("StorageAdminService.{rpc}");
+            assert_eq!(status.code(), Code::Unimplemented, "{rpc}");
+            assert!(status.message().starts_with(&rpc), "{status:?}");
+            assert!(status.message().contains(instead), "{status:?}");
+            assert_eq!(counter_value(&counter, &rpc, "unimplemented"), 1, "{rpc}");
+        }
     }
 
+    /// What a pool is said to have as thresholds is what its state is named by.
     #[tokio::test]
-    async fn set_pool_thresholds_validates_ordering() {
-        let (grpc, _) = fixture_for_w5();
-        let r = grpc
-            .set_pool_thresholds(Request::new(pb::SetPoolThresholdsRequest {
-                pool_name: "primary".into(),
-                warning_threshold_pct: 90,
-                critical_threshold_pct: 80, // less than warning — invalid
-                readonly_threshold_pct: 95,
-                target_fill_pct: 70,
-            }))
-            .await;
-        assert_eq!(r.expect_err("err").code(), Code::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn rebalance_pool_returns_unique_id_per_call() {
-        let (grpc, _) = fixture_for_w5();
-        let a = grpc
-            .rebalance_pool(Request::new(pb::RebalancePoolRequest {
-                pool_name: "primary".into(),
-                throughput_mb_s: 0,
-            }))
-            .await
-            .expect("ok")
-            .into_inner();
-        let b = grpc
-            .rebalance_pool(Request::new(pb::RebalancePoolRequest {
-                pool_name: "primary".into(),
-                throughput_mb_s: 50,
-            }))
-            .await
-            .expect("ok")
-            .into_inner();
-        assert_ne!(a.rebalance_id, b.rebalance_id);
-    }
-
-    #[tokio::test]
-    async fn rebalance_pool_unknown_returns_not_found() {
-        let (grpc, _) = fixture_for_w5();
-        let r = grpc
-            .rebalance_pool(Request::new(pb::RebalancePoolRequest {
-                pool_name: "no-such".into(),
-                throughput_mb_s: 0,
-            }))
-            .await;
-        assert_eq!(r.expect_err("err").code(), Code::NotFound);
+    async fn pool_status_names_the_state_by_the_thresholds_it_shows() {
+        let store = ChunkStore::new();
+        for used in 0..=100 {
+            store.add_pool(AffinityPool {
+                name: used.to_string(),
+                capacity_bytes: 100,
+                used_bytes: used,
+                ..Default::default()
+            });
+        }
+        let grpc = StorageAdminGrpc::for_tests().with_chunk_store(Arc::new(SyncBridge::new(store)));
+        for used in 0..=100u32 {
+            let ask = pb::PoolStatusRequest {
+                pool_name: used.to_string(),
+            };
+            let told = grpc.pool_status(Request::new(ask)).await.expect("status");
+            let told = told.into_inner();
+            let pool = told.pool.expect("the pool");
+            let state = if used >= pool.readonly_threshold_pct {
+                "readonly"
+            } else if used >= pool.critical_threshold_pct {
+                "critical"
+            } else if used >= pool.warning_threshold_pct {
+                "warning"
+            } else {
+                "ok"
+            };
+            assert_eq!(told.capacity_state, state, "{used} %");
+        }
     }
 
     /// Spin a `MemShardStore` and wire it into the admin handler;
@@ -7558,134 +7350,6 @@ mod tests {
         std::mem::forget(store);
     }
 
-    // -- W7 (Streaming) — landed --
-
-    use tokio_stream::StreamExt as _;
-
-    fn fixture_with_streams() -> (StorageAdminGrpc, crate::event_streams::EventStreams) {
-        let streams = crate::event_streams::EventStreams::new();
-        let grpc = StorageAdminGrpc::for_tests().with_event_streams(streams.clone());
-        (grpc, streams)
-    }
-
-    #[tokio::test]
-    async fn device_health_subscribers_see_published_event() {
-        let (grpc, streams) = fixture_with_streams();
-        let resp = grpc
-            .device_health(Request::new(pb::DeviceHealthRequest {
-                device_id: String::new(),
-            }))
-            .await
-            .expect("ok");
-        let mut s = resp.into_inner();
-        // Publish on a background task so the receive doesn't
-        // race the subscribe — broadcast subscribers only see
-        // events published AFTER subscribe.
-        let publisher = streams.device_health.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            publisher.publish(pb::DeviceHealthEvent {
-                device_id: "dev-x".into(),
-                event: "io_error".into(),
-                detail: "bad sector".into(),
-                at: "ms:0".into(),
-            });
-        });
-        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), s.next())
-            .await
-            .expect("timeout")
-            .expect("end of stream")
-            .expect("err");
-        assert_eq!(ev.device_id, "dev-x");
-    }
-
-    #[tokio::test]
-    async fn device_health_filter_drops_other_devices() {
-        let (grpc, streams) = fixture_with_streams();
-        let resp = grpc
-            .device_health(Request::new(pb::DeviceHealthRequest {
-                device_id: "dev-target".into(),
-            }))
-            .await
-            .expect("ok");
-        let mut s = resp.into_inner();
-        let publisher = streams.device_health.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            publisher.publish(pb::DeviceHealthEvent {
-                device_id: "dev-other".into(),
-                event: "online".into(),
-                detail: String::new(),
-                at: "ms:0".into(),
-            });
-            publisher.publish(pb::DeviceHealthEvent {
-                device_id: "dev-target".into(),
-                event: "offline".into(),
-                detail: String::new(),
-                at: "ms:0".into(),
-            });
-        });
-        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), s.next())
-            .await
-            .expect("timeout")
-            .expect("end of stream")
-            .expect("err");
-        // Filter should have dropped dev-other; the next event is
-        // the dev-target one.
-        assert_eq!(ev.device_id, "dev-target");
-    }
-
-    #[tokio::test]
-    async fn device_health_without_dep_returns_failed_precondition() {
-        let r = fixture_empty()
-            .device_health(Request::new(pb::DeviceHealthRequest::default()))
-            .await;
-        // Stream Response doesn't implement Debug; map err early
-        // so assert_eq has something to format.
-        let err = r.map(|_| ()).expect_err("err");
-        assert_eq!(err.code(), Code::FailedPrecondition);
-    }
-
-    #[tokio::test]
-    async fn io_stats_subscribers_see_published_event() {
-        let (grpc, streams) = fixture_with_streams();
-        let resp = grpc
-            .io_stats(Request::new(pb::IoStatsRequest {
-                sample_interval_ms: 1000,
-            }))
-            .await
-            .expect("ok");
-        let mut s = resp.into_inner();
-        let publisher = streams.io_stats.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            publisher.publish(pb::IoStatsEvent {
-                sampled_at: "1970-01-01T00:00:00Z".into(),
-                reads_per_sec: 100,
-                writes_per_sec: 200,
-                read_bytes_per_sec: 1024 * 100,
-                write_bytes_per_sec: 1024 * 200,
-                pool_stats: vec![],
-            });
-        });
-        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), s.next())
-            .await
-            .expect("timeout")
-            .expect("end of stream")
-            .expect("err");
-        assert_eq!(ev.reads_per_sec, 100);
-        assert_eq!(ev.writes_per_sec, 200);
-    }
-
-    #[tokio::test]
-    async fn io_stats_without_dep_returns_failed_precondition() {
-        let r = fixture_empty()
-            .io_stats(Request::new(pb::IoStatsRequest::default()))
-            .await;
-        let err = r.map(|_| ()).expect_err("err");
-        assert_eq!(err.code(), Code::FailedPrecondition);
-    }
-
     // -- Cardinality cross-checks --
 
     /// Mechanical guard: `storage_admin.proto` must declare exactly
@@ -7721,20 +7385,12 @@ mod tests {
         );
     }
 
-    /// Mechanical guard: total RPC test coverage in this module
-    /// must equal 27 (one test per RPC, regardless of whether the
-    /// test asserts a real impl or `_unimplemented_until_w*`).
-    /// Catches the case where a workstream lands an impl but its
-    /// scaffolding test is removed without a real-impl test
-    /// taking its place.
+    /// Mechanical guard: each of these RPCs has a test in this module. Those that are not
+    /// built have theirs together, in `what_is_not_built_is_unimplemented`.
     #[test]
     fn rpc_test_coverage_is_complete() {
         let this_file = include_str!("storage_admin.rs");
-        // Count tests that target an RPC. RPC tests live in functions
-        // whose names match an RPC name (snake_case) followed by
-        // either `_unimplemented_until_w*` OR a real-behavior suffix.
-        // The registry of which suffix corresponds to which RPC
-        // lives below — when adding an RPC test, add its name here.
+        // The name of a test has that of its RPC in it.
         let rpc_name_substrings: &[&str] = &[
             "list_devices",
             "get_device",
@@ -7746,14 +7402,10 @@ mod tests {
             "get_pool",
             "create_pool",
             "set_pool_durability",
-            "set_pool_thresholds",
-            "rebalance_pool",
             "get_tuning_params",
             "set_tuning_params",
             "cluster_status",
             "pool_status",
-            "device_health",
-            "io_stats",
             "list_shards",
             "get_shard",
             "split_shard",
@@ -7766,8 +7418,8 @@ mod tests {
         ];
         assert_eq!(
             rpc_name_substrings.len(),
-            27,
-            "RPC name list must enumerate exactly 27",
+            23,
+            "RPC name list must enumerate exactly 23",
         );
         for rpc in rpc_name_substrings {
             let covered = this_file
@@ -7845,32 +7497,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn metrics_increment_on_unimplemented_outcome_via_unimpl_helper() {
-        // Post-W7 every RPC is implemented, so no live RPC routes
-        // through `unimpl()`. Test the helper directly to keep
-        // coverage of the `unimplemented` outcome bucket — future
-        // PRs that re-introduce a stub will fail this guard if
-        // they don't go through `self.unimpl(...)`.
-        let counter = Arc::new(
-            IntCounterVec::new(
-                prometheus::Opts::new("kiseki_storage_admin_unimpl_test", "test"),
-                &["rpc", "outcome"],
-            )
-            .expect("metric"),
-        );
-        let grpc = StorageAdminGrpc::for_tests().with_metrics(Arc::clone(&counter));
-        let _ = grpc.unimpl("StorageAdminService.SomeFutureRpc", "WX", "not yet");
-        assert_eq!(
-            counter_value(
-                &counter,
-                "StorageAdminService.SomeFutureRpc",
-                "unimplemented",
-            ),
-            1,
-        );
-    }
-
     #[tokio::test]
     async fn metrics_increment_on_failed_precondition_outcome() {
         // chunk_store dep not wired → FailedPrecondition → client_error.
@@ -7930,13 +7556,8 @@ mod tests {
             .expect("ok");
     }
 
-    /// Mechanical guard: every implemented (non-`unimpl`) RPC body
-    /// must invoke either `with_obs(...)` (unary RPCs) or call
-    /// `kiseki_tracing::span(...)` + `record_outcome(...)` inline
-    /// (streaming RPCs, where the closure pattern doesn't compose
-    /// with the `Response<Stream>` return type). The unimplemented
-    /// stubs go through `self.unimpl(...)` which bumps the counter
-    /// itself, so they're covered without either.
+    /// Mechanical guard: the body of each of these RPCs is run by `with_obs(...)`, which
+    /// makes the span and counts the outcome.
     #[test]
     fn every_implemented_rpc_uses_with_obs() {
         let src = include_str!("storage_admin.rs");
@@ -7969,15 +7590,11 @@ mod tests {
             "rebalance_pool",
             "split_shard",
             "merge_shards",
-            // ADR-025 W7 — streaming (uses inline pattern).
+            // ADR-025 W7 — streaming.
             "device_health",
             "io_stats",
         ];
         for rpc in implemented {
-            // Locate the `async fn <rpc>` line, then look ahead a
-            // bounded number of lines for either the `with_obs`
-            // pattern OR the inline `kiseki_tracing::span` +
-            // `record_outcome` pattern.
             let lines: Vec<&str> = src.lines().collect();
             let idx = lines
                 .iter()
@@ -7985,13 +7602,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("no `async fn {rpc}(` in storage_admin.rs"));
             let window = &lines[idx..(idx + 30).min(lines.len())];
             let uses_with_obs = window.iter().any(|l| l.contains("self.with_obs("));
-            let uses_inline = window.iter().any(|l| l.contains("kiseki_tracing::span"))
-                && window.iter().any(|l| l.contains("record_outcome"));
             assert!(
-                uses_with_obs || uses_inline,
-                "RPC `{rpc}` body must invoke `self.with_obs(...)` OR \
-                 `kiseki_tracing::span(...)` + `record_outcome(...)` \
-                 for tracing + metrics",
+                uses_with_obs,
+                "RPC `{rpc}` body must invoke `self.with_obs(...)`"
             );
         }
     }

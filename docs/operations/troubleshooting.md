@@ -36,9 +36,8 @@ curl http://node1:9090/health
 ### Event log
 
 The event log holds categorized diagnostic events in memory (lost on
-restart). Today only two producers write to it: `admin` events from the
-backup/scrub buttons, and a `node` warning "N of M nodes
-unreachable". Queries for other categories (`device`, `raft`,
+restart). Today one thing is written to it: a `node` warning "N of M
+nodes not healthy". Queries for other categories (`device`, `raft`,
 `security`, …) are accepted and return nothing. See
 [Monitoring](../admin/monitoring.md#event-store).
 
@@ -47,7 +46,7 @@ unreachable". Queries for other categories (`device`, `raft`,
 kiseki-admin events
 curl http://node1:9090/ui/api/events
 
-# Warnings from the last 24 hours (e.g. unreachable peers)
+# Warnings from the last 24 hours (e.g. nodes that are not healthy)
 kiseki-admin events --severity warning --hours 24
 curl 'http://node1:9090/ui/api/events?severity=warning&hours=24'
 ```
@@ -168,8 +167,8 @@ df -h /var/lib/kiseki
 **Resolution**:
 
 1. **Add a device**: add its path to `KISEKI_RAW_DEVICES` and restart the node.
-2. **Rebalance** — not available: `pools rebalance` records an id and
-   moves no data (no rebalance worker ships).
+2. **Rebalance**: not built. Nothing spreads the data that is there over the
+   devices again.
 3. **Add a node**: new data goes to it too.
 4. **Delete data**: Remove compositions/objects to free space. Chunk GC
    runs every `KISEKI_CHUNK_GC_INTERVAL_S` seconds (default 60) and frees
@@ -187,15 +186,9 @@ df -h /var/lib/kiseki
    Chunks of writes that failed and of uploads that were given up leave after a day (`KISEKI_ORPHAN_TTL_S`, default 86400, the same on
    every node; a restart begins the day anew). An upload that its client does not abort is given up after 7 days without a new part
    (`KISEKI_UPLOAD_IDLE_S`, default 604800). `kiseki_orphan_chunks_freed_total` counts them. A server alone does not free them.
-5. **Adjust thresholds** if the defaults are too conservative for your
-   deployment:
-   ```bash
-   kiseki-storage --endpoint http://node1:9100 pools set-thresholds fast-nvme \
-     --warn 80 --critical 90
-   ```
-   Whether the write path applies the percentage thresholds was not
-   verified for this page; the always-applied check is "pool has fewer
-   free bytes than the write".
+
+There is no threshold to adjust: a write is refused only when there is no room for it
+([pool capacity thresholds](../admin/cluster-management.md#pool-capacity-thresholds)).
 
 ### Metadata disk full (system partition)
 
@@ -337,24 +330,20 @@ kiseki-storage --endpoint http://node1:9100 scrub [--pool <name>]
 kiseki-storage --endpoint http://node1:9100 repairs list
 ```
 
-What runs on its own: the cross-node scrub scheduler every 600 s on
-multi-node clusters, and a device bitmap-vs-chunk-metadata consistency
-check every 60 s when the persistent chunk store is active. The
-`scrub_interval_h` tuning parameter is stored but not consumed.
-
-`kiseki-admin scrub`, `POST /ui/api/ops/scrub` and the dashboard Scrub
-button only log an event; they start nothing.
+What runs on its own: the cross-node scrub every 600 s on multi-node
+clusters. The `scrub_interval_h` tuning parameter does not change that:
+nothing reads it, and a change of it is refused.
 
 ### SMART warnings
 
 ```bash
-kiseki-storage --endpoint http://node1:9100 device-health [--device <id>]
+smartctl -a /dev/nvme0n1     # on the node itself
 kiseki-storage --endpoint http://node1:9100 devices get <device-id>
 ```
 
 I-D3 specifies automatic evacuation when an SSD reports SMART wear
-> 90 % or an HDD reports > 100 bad sectors. **Not wired**: the
-predicate exists but has no caller. Act on SMART warnings yourself.
+> 90 % or an HDD reports > 100 bad sectors. **Not built**: Kiseki reads
+no SMART values. Watch them yourself, and evacuate the device.
 
 ### Device evacuation
 

@@ -3,9 +3,10 @@
 //! lives elsewhere).
 //!
 //! Backs `StorageAdminService.GetTuningParams` /
-//! `SetTuningParams`. The 8 parameters here govern long-running
-//! background activity (compaction, GC, scrub, rebalance) plus a
-//! few hot-path knobs (inline threshold, snapshot interval).
+//! `SetTuningParams`. Of the 8 parameters only those in [`READ`] do
+//! anything yet. A change of another one is refused
+//! ([`TuningParams::refuse_unread`]), so that nobody is told that it
+//! was applied.
 //!
 //! ## State model
 //!
@@ -23,30 +24,19 @@
 //!    last-set values.
 //! 3. Swaps the in-memory snapshot.
 //!
-//! ## Raft replication (deferred to W5)
+//! ## One node
 //!
-//! Today `set()` lands the value on this node only. W5 will wrap
-//! `set()` in a `TuningParamsSet` Raft delta on the cluster
-//! control shard so followers converge. The `TuningStore` API
-//! is shaped to support that without churn — followers will call
-//! the same `set()` from their hydrator step.
-//!
-//! ## Live hooks (W3 minimum, expand incrementally)
-//!
-//! Every tuning param exists to influence a subsystem's behavior.
-//! The `TuningStore::subscribe()` channel hands subsystems a
-//! `watch::Receiver<TuningParams>` so they can react to changes
-//! without polling. W3 wires `raft_snapshot_interval` (consumed
-//! by the next snapshot) and `scrub_interval_h` (consumed by the
-//! scrub scheduler on its next tick). Other params are stored
-//! and observable via the API but their hooks land in W4/W5
-//! alongside their owning subsystems.
+//! `set()` changes the value on this node only. It is not replicated.
 
 use std::sync::Arc;
 
 use kiseki_proto::v1 as pb;
 use tokio::sync::{watch, RwLock};
 use tonic::Status;
+
+/// The parameters that something in the server reads: a move of data off a device keeps to
+/// `rebalance_rate_mb_s`. Whoever builds the reader of another one adds it here.
+const READ: [&str; 1] = ["rebalance_rate_mb_s"];
 
 /// All 8 cluster-wide tuning parameters from ADR-025. Defaults
 /// match the proto comments verbatim.
@@ -117,6 +107,21 @@ impl TuningParams {
         .into_iter()
         .filter(|(_, old, new)| old != new)
         .collect()
+    }
+
+    /// `UNIMPLEMENTED` if `new` changes a parameter that nothing reads.
+    pub fn refuse_unread(&self, new: &Self) -> Result<(), Status> {
+        let changed = self.changes_to(new).into_iter().map(|(name, ..)| name);
+        let unread: Vec<_> = changed.filter(|name| !READ.contains(name)).collect();
+        if unread.is_empty() {
+            return Ok(());
+        }
+        Err(Status::unimplemented(format!(
+            "SetTuningParams: nothing reads {} yet, so a change would have no effect, and \
+             nothing was changed. What can be changed: {}",
+            unread.join(", "),
+            READ.join(", "),
+        )))
     }
 }
 
@@ -445,8 +450,8 @@ impl FjallTuningPersistence {
     /// Pre-1.0 (ADR-004) no migration tool ships. The resolution is
     /// the operator's and it is cheap here: `GetTuningParams` on the
     /// old binary prints the eight values, `SetTuningParams` on the
-    /// new one restores them. The refusal exists so that choice is
-    /// made rather than skipped.
+    /// new one restores those that are read. The refusal exists so that
+    /// choice is made rather than skipped.
     fn reject_legacy_redb_store(dir: &std::path::Path) -> Result<(), TuningStoreError> {
         let legacy = dir.join(Self::LEGACY_REDB_FILE_NAME);
         if !legacy.is_file() {
@@ -457,11 +462,12 @@ impl FjallTuningPersistence {
              fjall tuning store (rev-7) cannot read it, and opening beside \
              it would silently revert every ADR-025 tuning parameter to its \
              server default while the operator's values sit unread on disk. \
-             Pre-1.0: no migration tool ships (ADR-004) — read the eight \
+             Pre-1.0: no migration tool ships (ADR-004) — read the \
              values off the old binary with GetTuningParams, delete {}, then \
-             re-apply them with SetTuningParams.",
+             re-apply {} with SetTuningParams (nothing reads the others yet).",
             legacy.display(),
             legacy.display(),
+            READ.join(", "),
         )))
     }
 }
@@ -515,6 +521,36 @@ mod tests {
         assert_eq!(d.stream_proc_poll_ms, 100);
         assert_eq!(d.inline_threshold_bytes, 4096);
         assert_eq!(d.raft_snapshot_interval, 10_000);
+    }
+
+    /// Each parameter on its own: what is read may change, the others may not.
+    #[test]
+    fn only_what_is_read_may_change() {
+        let stored = TuningParams::default();
+        stored.refuse_unread(&stored).expect("no change");
+        let other = TuningParams {
+            compaction_rate_mb_s: 101,
+            gc_interval_s: 301,
+            rebalance_rate_mb_s: 51,
+            scrub_interval_h: 169,
+            max_concurrent_repairs: 5,
+            stream_proc_poll_ms: 101,
+            inline_threshold_bytes: 4097,
+            raft_snapshot_interval: 10_001,
+        };
+        let why = stored.refuse_unread(&other).expect_err("seven of them");
+        assert_eq!(why.code(), tonic::Code::Unimplemented);
+        let (unread, read) = why.message().split_once("What can be").expect("both");
+        for (name, ..) in stored.changes_to(&other) {
+            let may = name == "rebalance_rate_mb_s";
+            assert_eq!(read.contains(name), may, "{why:?}");
+            assert_eq!(unread.contains(name), !may, "{why:?}");
+        }
+        let rate = TuningParams {
+            rebalance_rate_mb_s: 51,
+            ..stored
+        };
+        stored.refuse_unread(&rate).expect("the one that is read");
     }
 
     #[test]

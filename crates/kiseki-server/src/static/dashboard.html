@@ -48,9 +48,6 @@
         .alert-row .dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
         .dot.green{background:var(--green)}.dot.yellow{background:var(--yellow)}.dot.red{background:var(--red)}.dot.blue{background:var(--blue)}
         .alert-row .msg{flex:1;color:var(--text)}.alert-row .time{color:var(--dim);font-size:11px;font-family:monospace}
-        .ops-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
-        .ops-btn{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:14px;cursor:pointer;transition:all .2s;color:var(--text);font-size:12px;text-align:left}
-        .ops-btn:hover{border-color:var(--accent)}.ops-btn h4{font-size:11px;color:var(--accent);margin-bottom:3px}.ops-btn p{font-size:10px;color:var(--dim)}
         footer{text-align:center;padding:16px;color:var(--dim);font-size:10px}
         @media(max-width:900px){.grid-2,.grid-3{grid-template-columns:1fr}main{padding:12px}}
     </style>
@@ -128,7 +125,7 @@
     </div>
     <div class="section">
         <div class="section-head"><h2>Per-Device Health</h2></div>
-        <div class="chart-box"><p style="color:var(--dim);font-size:11px">Per-device + repair-queue health is available via <code>kiseki-storage device-health</code> / <code>kiseki-storage repairs list</code> (gRPC). The web UI does not surface them today — see <code>specs/findings/2026-05-15-ui-cli-followups.md</code>.</p></div>
+        <div class="chart-box"><p style="color:var(--dim);font-size:11px">The state of each device of a node: <code>kiseki-storage devices list</code> or <code>kiseki-admin device list</code>. This page does not show it.</p></div>
     </div>
 </div>
 
@@ -162,14 +159,9 @@
 <!-- =============== OPERATIONS =============== -->
 <div id="tab-operations" style="display:none">
     <div class="section">
-        <div class="section-head"><h2>Cluster Operations</h2></div>
-        <div class="ops-grid">
-            <button class="ops-btn" onclick="doOp('/ui/api/ops/backup',{},this)"><h4>Create Backup</h4><p>Snapshot cluster state</p></button>
-            <button class="ops-btn" onclick="alert('Wire to rotation_monitor')"><h4>Rotate Keys</h4><p>Trigger key epoch rotation</p></button>
-            <button class="ops-btn" onclick="doOp('/ui/api/ops/scrub',{},this)"><h4>Run Scrub</h4><p>Verify data integrity</p></button>
-            <button class="ops-btn" onclick="alert('Wire to rebalance')"><h4>Rebalance Pools</h4><p>Redistribute chunks</p></button>
-            <button class="ops-btn" onclick="window.open('/metrics','_blank')"><h4>Raw Metrics</h4><p>Prometheus /metrics</p></button>
-        </div>
+        <div class="section-head"><h2>Events (3 hours)</h2></div>
+        <div hx-get="/ui/fragment/events-table" hx-trigger="load,every 5s" hx-swap="innerHTML"></div>
+        <p style="color:var(--dim);font-size:11px;margin-top:8px">What this node noted. Its metrics as text: <a href="/metrics" target="_blank" style="color:var(--accent)">/metrics</a></p>
     </div>
 </div>
 
@@ -191,20 +183,6 @@
 <footer>Kiseki Distributed Storage</footer>
 
 <script>
-// --- Operations ---
-async function doOp(url, body, btn) {
-    btn.disabled = true;
-    btn.style.opacity = '0.5';
-    try {
-        const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{})});
-        const d = await r.json();
-        btn.querySelector('p').textContent = d.message || 'Done';
-    } catch(e) {
-        btn.querySelector('p').textContent = 'Failed: ' + e.message;
-    }
-    setTimeout(() => { btn.disabled = false; btn.style.opacity = '1'; }, 2000);
-}
-
 // --- Tabs ---
 function showTab(id, el) {
     document.querySelectorAll('[id^="tab-"]').forEach(t => t.style.display = 'none');
@@ -353,7 +331,7 @@ function openNodeDetail(addr) {
     if(!n) return;
     document.getElementById('ndTitle').textContent = 'Node: ' + addr;
     document.getElementById('ndCards').innerHTML = `
-        <div class="card ${n.healthy?'healthy':'down'}"><h3>Status</h3><div class="num">${n.healthy?'Healthy':'Down'}</div></div>
+        <div class="card ${n.healthy?'healthy':'down'}"><h3>Status</h3><div class="num">${n.healthy?'Healthy':'Not healthy'}</div></div>
         <div class="card"><h3>Raft Entries</h3><div class="num">${fmtN(n.summary.raft_entries)}</div></div>
         <div class="card"><h3>Requests</h3><div class="num">${fmtN(n.summary.gateway_requests)}</div></div>
         <div class="card"><h3>Written</h3><div class="num">${fmtB(n.summary.chunk_write_bytes)}</div></div>

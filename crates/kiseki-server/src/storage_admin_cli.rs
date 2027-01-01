@@ -1,7 +1,6 @@
 //! `kiseki-storage` admin CLI argument parsing (ADR-025 W6).
 //!
-//! 26 verbs covering every `StorageAdminService` RPC. Parsing is
-//! free-standing (no clap dep) so the parser stays unit-testable
+//! Parsing is free-standing (no clap dep) so the parser stays unit-testable
 //! and the dispatch binary stays slim.
 //!
 //! Wire surface (every verb is at the top level):
@@ -9,7 +8,6 @@
 //! ```text
 //! kiseki-storage devices list [--pool <name>]
 //! kiseki-storage devices get <device-id>
-//! kiseki-storage devices add <pool> <device-id> [--capacity <bytes>] [--class <kind>]
 //! kiseki-storage devices remove <device-id>
 //! kiseki-storage devices evacuate <device-id> [--throughput <mb/s>]
 //! kiseki-storage devices cancel-evacuation <evac-id>
@@ -17,14 +15,10 @@
 //! kiseki-storage pools get <name>
 //! kiseki-storage pools create <name> --class <kind> --durability <kind> [...]
 //! kiseki-storage pools set-durability <name> --durability <kind> [...]
-//! kiseki-storage pools set-thresholds <name> [--warn N] [--critical N] [--readonly N] [--target N]
-//! kiseki-storage pools rebalance <name> [--throughput <mb/s>]
 //! kiseki-storage pools status <name>
 //! kiseki-storage tuning get
 //! kiseki-storage tuning set <key>=<value> [<key>=<value>...]
 //! kiseki-storage cluster status
-//! kiseki-storage device-health [--device <id>]
-//! kiseki-storage io-stats [--pool <name>]
 //! kiseki-storage shards list [--tenant <id>]
 //! kiseki-storage shards get <id>
 //! kiseki-storage shards split <id>
@@ -37,7 +31,7 @@
 
 use std::collections::HashMap;
 
-/// Every parsed verb. One variant per RPC. Field shapes mirror the
+/// Every parsed verb. Field shapes mirror the
 /// proto messages (with sensible defaults for optional fields).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)] // dispatch enum, not stored hot
@@ -46,13 +40,6 @@ pub enum StorageAdminCmd {
     ListDevices { pool_name: String },
     /// `devices get <device-id>`
     GetDevice { device_id: String },
-    /// `devices add <pool> <device-id> [--capacity <bytes>] [--class <kind>]`
-    AddDevice {
-        pool_name: String,
-        device_id: String,
-        capacity_bytes: u64,
-        device_class: String,
-    },
     /// `devices remove <device-id>`
     RemoveDevice { device_id: String },
     /// `devices evacuate <device-id> [--throughput <mb/s>]`
@@ -84,19 +71,6 @@ pub enum StorageAdminCmd {
         ec_data_shards: u32,
         ec_parity_shards: u32,
     },
-    /// `pools set-thresholds <name> [--warn N] [--critical N] [--readonly N] [--target N]`
-    SetPoolThresholds {
-        pool_name: String,
-        warning_threshold_pct: u32,
-        critical_threshold_pct: u32,
-        readonly_threshold_pct: u32,
-        target_fill_pct: u32,
-    },
-    /// `pools rebalance <name> [--throughput <mb/s>]`
-    RebalancePool {
-        pool_name: String,
-        throughput_mb_s: u64,
-    },
     /// `pools status <name>`
     PoolStatus { pool_name: String },
     /// `tuning get`
@@ -105,10 +79,6 @@ pub enum StorageAdminCmd {
     SetTuningParams { kv: HashMap<String, u32> },
     /// `cluster status`
     ClusterStatus,
-    /// `device-health [--device <id>]`
-    DeviceHealth { device_id: String },
-    /// `io-stats [--pool <name>]`
-    IoStats { pool_name: String },
     /// `shards list [--tenant <id>]`
     ListShards { tenant_id: String },
     /// `shards get <id>`
@@ -144,8 +114,6 @@ pub fn parse_storage_admin_args(args: &[String]) -> Result<Option<StorageAdminCm
         "pools" => parse_pools(rest),
         "tuning" => parse_tuning(rest),
         "cluster" => parse_cluster(rest),
-        "device-health" => Ok(Some(parse_device_health(rest))),
-        "io-stats" => Ok(Some(parse_io_stats(rest))),
         "shards" => parse_shards(rest),
         "scrub" => Ok(Some(StorageAdminCmd::TriggerScrub {
             pool_name: parse_named_string(rest, "pool"),
@@ -175,17 +143,6 @@ fn parse_devices(rest: &[String]) -> Result<Option<StorageAdminCmd>, String> {
         "get" => Ok(Some(StorageAdminCmd::GetDevice {
             device_id: positional(tail, 0, "<device-id>")?,
         })),
-        "add" => {
-            let pool_name = positional(tail, 0, "<pool>")?;
-            let device_id = positional(tail, 1, "<device-id>")?;
-            let flags = &tail[2.min(tail.len())..];
-            Ok(Some(StorageAdminCmd::AddDevice {
-                pool_name,
-                device_id,
-                capacity_bytes: parse_named_u64(flags, "capacity"),
-                device_class: parse_named_string(flags, "class"),
-            }))
-        }
         "remove" => Ok(Some(StorageAdminCmd::RemoveDevice {
             device_id: positional(tail, 0, "<device-id>")?,
         })),
@@ -238,24 +195,6 @@ fn parse_pools(rest: &[String]) -> Result<Option<StorageAdminCmd>, String> {
                 ec_parity_shards: parse_named_u32(flags, "parity-shards"),
             }))
         }
-        "set-thresholds" => {
-            let pool_name = positional(tail, 0, "<name>")?;
-            let flags = &tail[1.min(tail.len())..];
-            Ok(Some(StorageAdminCmd::SetPoolThresholds {
-                pool_name,
-                warning_threshold_pct: parse_named_u32(flags, "warn"),
-                critical_threshold_pct: parse_named_u32(flags, "critical"),
-                readonly_threshold_pct: parse_named_u32(flags, "readonly"),
-                target_fill_pct: parse_named_u32(flags, "target"),
-            }))
-        }
-        "rebalance" => {
-            let pool_name = positional(tail, 0, "<name>")?;
-            Ok(Some(StorageAdminCmd::RebalancePool {
-                pool_name,
-                throughput_mb_s: parse_named_u64(&tail[1.min(tail.len())..], "throughput"),
-            }))
-        }
         other => Err(format!("unknown pools subcommand `{other}`")),
     }
 }
@@ -293,18 +232,6 @@ fn parse_cluster(rest: &[String]) -> Result<Option<StorageAdminCmd>, String> {
     match sub {
         "status" => Ok(Some(StorageAdminCmd::ClusterStatus)),
         other => Err(format!("unknown cluster subcommand `{other}`")),
-    }
-}
-
-fn parse_device_health(rest: &[String]) -> StorageAdminCmd {
-    StorageAdminCmd::DeviceHealth {
-        device_id: parse_named_string(rest, "device"),
-    }
-}
-
-fn parse_io_stats(rest: &[String]) -> StorageAdminCmd {
-    StorageAdminCmd::IoStats {
-        pool_name: parse_named_string(rest, "pool"),
     }
 }
 
@@ -452,31 +379,6 @@ mod tests {
     }
 
     #[test]
-    fn devices_add_extracts_positional_and_flags() {
-        let r = parse_storage_admin_args(&args(&[
-            "devices",
-            "add",
-            "hot",
-            "dev-7",
-            "--capacity",
-            "1024",
-            "--class",
-            "nvme",
-        ]))
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            r,
-            StorageAdminCmd::AddDevice {
-                pool_name: "hot".into(),
-                device_id: "dev-7".into(),
-                capacity_bytes: 1024,
-                device_class: "nvme".into(),
-            },
-        );
-    }
-
-    #[test]
     fn devices_get_requires_id() {
         assert!(parse_storage_admin_args(&args(&["devices", "get"])).is_err());
     }
@@ -557,49 +459,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pools_set_thresholds() {
-        let r = parse_storage_admin_args(&args(&[
-            "pools",
-            "set-thresholds",
-            "hot",
-            "--warn",
-            "60",
-            "--critical",
-            "80",
-            "--readonly",
-            "90",
-            "--target",
-            "70",
-        ]))
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            r,
-            StorageAdminCmd::SetPoolThresholds {
-                pool_name: "hot".into(),
-                warning_threshold_pct: 60,
-                critical_threshold_pct: 80,
-                readonly_threshold_pct: 90,
-                target_fill_pct: 70,
-            },
-        );
-    }
-
-    #[test]
-    fn pools_rebalance_default_throughput() {
-        let r = parse_storage_admin_args(&args(&["pools", "rebalance", "hot"]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            r,
-            StorageAdminCmd::RebalancePool {
-                pool_name: "hot".into(),
-                throughput_mb_s: 0,
-            },
-        );
-    }
-
     // --- Tuning ---
 
     #[test]
@@ -649,30 +508,19 @@ mod tests {
         assert_eq!(r, StorageAdminCmd::ClusterStatus);
     }
 
+    /// What did nothing is no verb any more.
     #[test]
-    fn device_health_no_filter() {
-        let r = parse_storage_admin_args(&args(&["device-health"]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            r,
-            StorageAdminCmd::DeviceHealth {
-                device_id: String::new(),
-            },
-        );
-    }
-
-    #[test]
-    fn io_stats_with_pool_filter() {
-        let r = parse_storage_admin_args(&args(&["io-stats", "--pool", "hot"]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            r,
-            StorageAdminCmd::IoStats {
-                pool_name: "hot".into(),
-            },
-        );
+    fn verbs_that_did_nothing_are_refused() {
+        for words in [
+            &["devices", "add", "p", "d"][..],
+            &["pools", "set-thresholds", "x"],
+            &["pools", "rebalance", "x"],
+            &["device-health"],
+            &["io-stats"],
+        ] {
+            let why = parse_storage_admin_args(&args(words)).unwrap_err();
+            assert!(why.starts_with("unknown "), "{words:?}: {why}");
+        }
     }
 
     // --- Shards ---
@@ -791,16 +639,12 @@ mod tests {
 
     // --- Cardinality cross-check ---
 
-    /// Mechanical guard: the parser must produce a distinct
-    /// `StorageAdminCmd` variant for each of the 26 RPCs.
+    /// Each verb of the usage text can be parsed.
     #[test]
-    fn cli_covers_all_26_rpcs() {
-        // Map each RPC verb to a parseable invocation and assert
-        // we produce a valid variant for it.
+    fn every_verb_is_parsed() {
         let invocations: &[&[&str]] = &[
             &["devices", "list"],
             &["devices", "get", "x"],
-            &["devices", "add", "p", "d"],
             &["devices", "remove", "x"],
             &["devices", "evacuate", "x"],
             &["devices", "cancel-evacuation", "x"],
@@ -808,14 +652,10 @@ mod tests {
             &["pools", "get", "x"],
             &["pools", "create", "x"],
             &["pools", "set-durability", "x"],
-            &["pools", "set-thresholds", "x"],
-            &["pools", "rebalance", "x"],
             &["pools", "status", "x"],
             &["tuning", "get"],
             &["tuning", "set", "k=1"],
             &["cluster", "status"],
-            &["device-health"],
-            &["io-stats"],
             &["shards", "list"],
             &["shards", "get", "x"],
             &["shards", "split", "x"],
@@ -825,11 +665,7 @@ mod tests {
             &["repair-chunk", "x"],
             &["repairs", "list"],
         ];
-        assert_eq!(
-            invocations.len(),
-            26,
-            "must enumerate exactly 26 RPC invocations",
-        );
+        assert_eq!(invocations.len(), 21, "one for each verb");
         for parts in invocations {
             let v = args(parts);
             let parsed = parse_storage_admin_args(&v);

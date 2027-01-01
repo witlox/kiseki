@@ -4,6 +4,20 @@
 **Date**: 2026-04-20.
 **Deciders**: Architect + domain expert.
 
+> **Not built (2027-01-01).** These answer `UNIMPLEMENTED` and say what there is
+> instead; until today they answered as if they had done something:
+> - `SetPoolThresholds`: nothing acts on a threshold. `PoolStatus` names a
+>   pool's state at 70, 85 and 95 % for every class of device, not at the values
+>   of ADR-024, and a pool takes data until it is full.
+> - `RebalancePool`: nothing moves data to fill devices alike.
+> - `DeviceHealth` and `IOStats`: nothing produces an event.
+> - `SetTuningParams`, if it changes a parameter that nothing reads. Only
+>   `rebalance_rate_mb_s` is read, by an evacuation. Nothing is stored or
+>   recorded as applied then. To send a stored value again is no change.
+>
+> The role check comes first, so a caller without the role still gets
+> `PERMISSION_DENIED`. The decision below stands.
+
 ## Context
 
 Storage administrators need to performance-tune the system similar to

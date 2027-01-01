@@ -257,8 +257,6 @@ lag, else false MISMATCH).
 ### Operational resize drills (ADR-025, IAM-independent)
 ```bash
 kiseki-admin --endpoint http://10.0.0.10:9090 device list
-kiseki-admin --endpoint http://10.0.0.10:9090 pool rebalance fast
-kiseki-admin --endpoint http://10.0.0.10:9090 pool set-threshold fast --warning 75 --critical 85
 kiseki-admin --endpoint http://10.0.0.10:9090 device evacuate <device-id>
 ```
 (Per-tenant **quota** enforcement is deferred on the IAM milestone — see

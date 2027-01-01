@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 //! `kiseki-storage` — gRPC client for the `StorageAdminService`
-//! (ADR-025 W6). 26 verbs covering every RPC.
+//! (ADR-025 W6).
 //!
 //! Endpoint defaults to `KISEKI_STORAGE_ENDPOINT` env var, or
 //! `http://localhost:50051` (the standard data-path gRPC port).
@@ -29,12 +29,11 @@ fn print_usage() {
          Usage:\n\
          \x20 kiseki-storage [--endpoint URL] <verb> [args...]\n\
          \n\
-         Verbs (26 total — one per StorageAdminService RPC):\n\
+         Verbs:\n\
          \n\
          Devices:\n\
          \x20 devices list [--pool NAME]\n\
          \x20 devices get DEVICE_ID\n\
-         \x20 devices add POOL DEVICE_ID [--capacity BYTES] [--class KIND]\n\
          \x20 devices remove DEVICE_ID\n\
          \x20 devices evacuate DEVICE_ID [--throughput MB/S]\n\
          \x20 devices cancel-evacuation EVAC_ID\n\
@@ -45,17 +44,11 @@ fn print_usage() {
          \x20 pools status NAME\n\
          \x20 pools create NAME --class KIND --durability KIND [--copies N | --data-shards N --parity-shards N] [--capacity BYTES]\n\
          \x20 pools set-durability NAME --durability KIND [--copies N | --data-shards N --parity-shards N]\n\
-         \x20 pools set-thresholds NAME [--warn N] [--critical N] [--readonly N] [--target N]\n\
-         \x20 pools rebalance NAME [--throughput MB/S]\n\
          \n\
          Tuning + cluster:\n\
          \x20 tuning get\n\
-         \x20 tuning set KEY=VALUE [KEY=VALUE...]\n\
+         \x20 tuning set rebalance_rate_mb_s=MB/S   (the others cannot be changed yet)\n\
          \x20 cluster status\n\
-         \n\
-         Observability streams:\n\
-         \x20 device-health [--device ID]\n\
-         \x20 io-stats [--pool NAME]\n\
          \n\
          Shards:\n\
          \x20 shards list [--tenant ID]\n\
@@ -151,7 +144,7 @@ async fn run(endpoint: String, cmd: StorageAdminCmd) -> Result<String, String> {
     dispatch(&mut client, cmd).await
 }
 
-#[allow(clippy::too_many_lines)] // 26 RPC arms — each is small but additive
+#[allow(clippy::too_many_lines)] // One small arm for each verb
 async fn dispatch(
     client: &mut StorageAdminServiceClient<Channel>,
     cmd: StorageAdminCmd,
@@ -186,27 +179,6 @@ async fn dispatch(
                 .map_err(format_status)?
                 .into_inner();
             Ok(format!("{r:#?}\n"))
-        }
-        StorageAdminCmd::AddDevice {
-            pool_name,
-            device_id,
-            capacity_bytes,
-            device_class,
-        } => {
-            let r = client
-                .add_device(pb::AddDeviceRequest {
-                    pool_name,
-                    device_id,
-                    capacity_bytes,
-                    device_class,
-                })
-                .await
-                .map_err(format_status)?
-                .into_inner();
-            Ok(format!(
-                "device added (committed at log index {})\n",
-                r.committed_at_log_index,
-            ))
         }
         StorageAdminCmd::RemoveDevice { device_id } => {
             let r = client
@@ -350,43 +322,6 @@ async fn dispatch(
                 r.committed_at_log_index,
             ))
         }
-        StorageAdminCmd::SetPoolThresholds {
-            pool_name,
-            warning_threshold_pct,
-            critical_threshold_pct,
-            readonly_threshold_pct,
-            target_fill_pct,
-        } => {
-            let r = client
-                .set_pool_thresholds(pb::SetPoolThresholdsRequest {
-                    pool_name,
-                    warning_threshold_pct,
-                    critical_threshold_pct,
-                    readonly_threshold_pct,
-                    target_fill_pct,
-                })
-                .await
-                .map_err(format_status)?
-                .into_inner();
-            Ok(format!(
-                "pool thresholds updated (committed at log index {})\n",
-                r.committed_at_log_index,
-            ))
-        }
-        StorageAdminCmd::RebalancePool {
-            pool_name,
-            throughput_mb_s,
-        } => {
-            let r = client
-                .rebalance_pool(pb::RebalancePoolRequest {
-                    pool_name,
-                    throughput_mb_s,
-                })
-                .await
-                .map_err(format_status)?
-                .into_inner();
-            Ok(format!("rebalance triggered: id={}\n", r.rebalance_id))
-        }
         StorageAdminCmd::GetTuningParams => {
             let r = client
                 .get_tuning_params(pb::GetTuningParamsRequest {})
@@ -436,38 +371,6 @@ async fn dispatch(
                 .map_err(format_status)?
                 .into_inner();
             Ok(format!("{r:#?}\n"))
-        }
-        StorageAdminCmd::DeviceHealth { device_id } => {
-            // Streaming RPC; consume the first event then stop —
-            // operators can re-run for the next event. A `tail`
-            // mode lands when the stream is multi-shot.
-            let mut stream = client
-                .device_health(pb::DeviceHealthRequest { device_id })
-                .await
-                .map_err(format_status)?
-                .into_inner();
-            match stream.message().await.map_err(format_status)? {
-                Some(ev) => Ok(format!("{ev:#?}\n")),
-                None => Ok("(no events)\n".to_owned()),
-            }
-        }
-        StorageAdminCmd::IoStats { pool_name } => {
-            // The proto's IOStatsRequest only carries
-            // `sample_interval_ms`; the CLI's `--pool` filter is
-            // accepted today but ignored at the wire (server-side
-            // filtering lands with W7's full streaming impl).
-            let _ = pool_name;
-            let mut stream = client
-                .io_stats(pb::IoStatsRequest {
-                    sample_interval_ms: 1000,
-                })
-                .await
-                .map_err(format_status)?
-                .into_inner();
-            match stream.message().await.map_err(format_status)? {
-                Some(ev) => Ok(format!("{ev:#?}\n")),
-                None => Ok("(no events)\n".to_owned()),
-            }
         }
         StorageAdminCmd::ListShards { tenant_id } => {
             let r = client

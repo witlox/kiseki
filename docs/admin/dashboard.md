@@ -31,7 +31,7 @@ The metrics HTTP server also serves:
 | `/metrics` | Prometheus text exposition format. | open |
 | `/ui/logo` | Kiseki logo image. | open |
 | `/ui`, `/ui/api/*`, `/ui/fragment/*` | Admin dashboard. | **admin** |
-| `/admin/*` | Admin REST API (topology, tenants, audit, keys, snapshots, drains). | **admin** |
+| `/admin/*` | Admin REST API (topology, tenants, audit, keys, drains). | **admin** |
 | `/cluster/info` | Bootstrap topology (ADR-008 rev 2). | **client / admin** |
 | `/cluster/shards/{id}/leader` | Per-shard leader probe. | **client / admin** |
 
@@ -214,12 +214,9 @@ The same data is reachable via:
 
 - `GET /admin/pools` → `{pools: [...], devices: [...]}`
 
-The full per-device health stream (latency histograms, repair queue)
-still lives behind the `StorageAdminService` gRPC handler — see
-`kiseki-storage device-health` and `kiseki-storage repairs list`.
-The Pools tab links to those commands for the deep view; the gauges
-covered here are the always-on Prometheus surface so alert rules can
-target individual devices without scraping gRPC.
+The state of each device (`kiseki-storage devices list`) and the list of
+repairs (`kiseki-storage repairs list`) are not on this tab. Latencies of
+single devices are not measured.
 
 ---
 
@@ -248,8 +245,9 @@ Create + describe verbs (D3) are now available over HTTP:
 - `POST /admin/tenants/workloads` — body `{project_id, name}`
 - `POST /admin/tenants/namespaces` — body `{workload_id, name}`
 - `GET /admin/tenants/describe?id=<id>` — auto-detects type
-- `POST /admin/tenants/delete` — currently `501`; gRPC ControlService
-  remains canonical for lifecycle deletes
+
+A tenant cannot be deleted yet. Its admin can destroy its key
+([crypto-shred](key-management.md#crypto-shred)).
 
 CLI equivalents:
 
@@ -258,7 +256,6 @@ kiseki-admin tenant create-project <org-id> <name>
 kiseki-admin tenant create-workload <project-id> <name>
 kiseki-admin tenant create-namespace <workload-id> <name>
 kiseki-admin tenant describe <id>
-kiseki-admin tenant delete <id> [--yes]
 ```
 
 ---
@@ -306,7 +303,7 @@ timestamp.
 | Dot | Meaning | Example |
 |-----|---------|---------|
 | Green | All clear | "All 3 nodes healthy" |
-| Red | Critical | "Node node2:9100 unreachable" |
+| Red | Critical | "Node node2:9100 not healthy" |
 | Blue | Informational | "Capacity monitoring active (3 nodes reporting)" |
 | Green | Activity | "node1:9100: 1.2K gateway requests served" |
 
@@ -322,34 +319,21 @@ curl http://node1:9090/ui/fragment/alerts
 
 ## Operations tab
 
-The operations tab provides buttons for common administrative actions.
+The Operations tab shows what the node that serves the page has noted in the
+last three hours, the newest first: time (UTC), severity, category, source and
+message. It is the same as `kiseki-admin events` and `/ui/api/events`, at most
+50 lines. Below it is a link to the node's `/metrics`.
 
-> **Warning — these buttons only record an event.** The handlers
-> (`kiseki-server/src/web/api.rs` `ops_backup`,
-> `ops_scrub`) write an `admin` event to the diagnostic store and return
-> `{"status": "ok", "message": "… initiated (background)"}`. **Nothing
-> else happens**: no backup is
-> taken, no scrub is started. `kiseki-admin backup|scrub`
-> call the same endpoints. The "Rotate Keys" and "Rebalance Pools"
-> buttons are placeholders that show a browser alert. Recorded in §2 of
-> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+The tab starts nothing. Its buttons for a backup, a scrub, a rotation of keys
+and a rebalance did nothing and are gone (2027-01-01), and so are the routes
+`/ui/api/ops/*`. To do something:
 
-### Available operations
-
-| Operation | Endpoint | Method | What it does today | Real alternative |
-|-----------|----------|--------|--------------------|------------------|
-| Backup | `/ui/api/ops/backup` | POST | logs an event | none that captures data — see [Backup & Recovery](backup-recovery.md) |
-| Scrub | `/ui/api/ops/scrub` | POST | logs an event | `kiseki-storage scrub [--pool NAME]` (multi-node only) |
-
-Example:
-
-```bash
-# Trigger a scrub
-curl -X POST http://node1:9090/ui/api/ops/scrub
-```
-
-All operations return `{"status": "ok", "message": "..."}` — including
-when they did nothing.
+| What | How |
+|------|-----|
+| Scrub | `kiseki-storage scrub [--pool NAME]`, in a cluster of several nodes |
+| New system key | `kiseki-admin keys rotate` ([Key Management](key-management.md#system-key-rotation)) |
+| Move data off a device | `kiseki-admin device evacuate` ([Devices and evacuation](cluster-management.md#devices-and-evacuation)) |
+| Backup | There is none: see [Backup & Recovery](backup-recovery.md) |
 
 ---
 
@@ -361,7 +345,7 @@ Click a node in the node table to open a node tab. It shows:
 - Node-specific data I/O and request charts (last 5 minutes)
 
 Per-node device health, shard assignments and per-shard Raft role are
-not shown; use `kiseki-storage device-health`, `kiseki-storage shards
+not shown; use `kiseki-storage devices list`, `kiseki-storage shards
 list` and `kiseki-admin shards`.
 
 ---
@@ -383,7 +367,7 @@ integration:
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `severity` | string | (all) | Filter by severity: `info`, `warning`, `error`, `critical`. |
-| `category` | string | (all) | Filter by category: `node`, `shard`, `device`, `tenant`, `security`, `admin`, `gateway`, `raft`. Only `admin` and `node` events are produced today — see [Monitoring](monitoring.md#event-store). |
+| `category` | string | (all) | Filter by category: `node`, `shard`, `device`, `tenant`, `security`, `admin`, `gateway`, `raft`. Only `node` events are produced today — see [Monitoring](monitoring.md#event-store). |
 | `hours` | float | 3 | Hours to look back. |
 | `limit` | integer | 100 | Maximum events to return. |
 
@@ -405,7 +389,7 @@ Response format (newest first):
       "severity": "warning",
       "category": "node",
       "source": "cluster",
-      "message": "1 of 3 nodes unreachable",
+      "message": "1 of 3 nodes not healthy",
       "details": null
     }
   ]
@@ -417,19 +401,20 @@ Response format (newest first):
 ## Cluster-wide view architecture
 
 Every node in the cluster runs the same dashboard. The cluster-wide
-view is assembled by scraping `/metrics` from peer nodes:
+view is assembled by asking the other nodes:
 
 1. Each node knows its peers from `KISEKI_RAFT_PEERS`.
-2. A background task scrapes each peer's `/metrics` endpoint at a
-   configurable interval (default 10 seconds).
+2. A background task asks each peer for `/health` and `/metrics`, every
+   10 seconds. A node is healthy only if `/health` answers 200: one that
+   has no system master key yet answers 503.
 3. Scraped metrics are cached locally in a `MetricsAggregator`.
 4. Dashboard requests aggregate local + cached peer metrics.
 
 This means:
 
 - **No single point of failure.** Any node serves the dashboard.
-- **Stale data tolerance.** If a peer is unreachable, the dashboard
-  shows the last known state and marks the node as "Unreachable."
+- **A node that does not answer stays in the list**, as "Not healthy" and
+  with figures of 0.
 - **No additional infrastructure.** No dedicated monitoring server is
   needed for basic cluster visibility.
 

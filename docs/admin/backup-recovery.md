@@ -1,171 +1,154 @@
 # Backup & Recovery
 
-> **Implementation reference (ist), not verified against the code.** This page describes
-> how the current build is run: its names, paths, ports, flags and figures were taken from the
-> code when the page was written and have not been re-checked since. What the system must
-> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
-> where this page disagrees with them, they win.
+**Kiseki has no backup of a cluster's data today.** No command, button or
+setting makes one, and nothing can be put back from one. If the data matters,
+keep a copy of it outside the cluster: [this is how](#copying-data-out-over-s3).
 
-This page states what ships today, then what is specified but not
-built. Read the warnings before relying on any of it.
+- `kiseki-admin backup` and `kiseki-admin snapshot` end with an error that says so.
+- The gRPC calls `CreateSnapshot`, `RestoreSnapshot` and `ListSnapshots` answer
+  `UNIMPLEMENTED`.
+- The `KISEKI_BACKUP_*` variables do nothing. If `KISEKI_BACKUP_BACKEND` is set,
+  the server logs an error when it starts, and goes on.
 
-> **Warning — backups capture no data.** Both snapshot paths build the
-> archive from an empty shard list: the gRPC `AdminService.CreateSnapshot`
-> uses `EmptyShardProvider` (`kiseki-server/src/admin_grpc.rs`), and the
-> HTTP path behind `kiseki-admin snapshot create` calls
-> `create_snapshot(&[])` (`kiseki-server/src/web/admin_extra.rs`). A
-> snapshot "succeeds" and contains a manifest and an empty tarball.
-> `kiseki-admin backup` and the dashboard **Backup** button do even
-> less: they only log an event. Recorded as #8 in
-> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+Until 2027-01-01 these commands said that they had made a snapshot. It had no
+data in it. **Do not count on a snapshot that an older version made.**
 
-> **Warning — there is no cross-site disaster recovery.** Federated
-> async replication (ADR-016) is specified, not implemented: the
-> replication types in `kiseki-control/src/replication.rs` have no
-> caller, and nothing in `kiseki-server` starts a federation stream.
-> Within one cluster, Raft and chunk replication are the only
-> redundancy.
+There is no second site either: nothing copies data from one cluster to another.
 
 ---
 
-## What ships today
+## What protects the data instead
 
-### Backup manager configuration
+Each piece of data is on several nodes of the cluster. How, depends on the
+number of nodes the server is set up with (`KISEKI_RAFT_PEERS`):
 
-The backup manager is enabled only when `KISEKI_BACKUP_BACKEND` is set
-(`kiseki-server/src/config.rs`):
+| Nodes | Content (chunks) | May be lost without losing content |
+|-------|------------------|------------------------------------|
+| 1 | one copy | nothing |
+| 2 | two copies | one node |
+| 3 to 5 | three copies | two nodes |
+| 6 and more | erasure coding, 4 parts and 2 to spare | two nodes |
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `KISEKI_BACKUP_BACKEND` | (unset — backups disabled) | `fs` or `s3`. Any other value is ignored with a warning. |
-| `KISEKI_BACKUP_DIR` | — | Target directory; required for `fs`. |
-| `KISEKI_BACKUP_S3_ENDPOINT`, `_REGION`, `_BUCKET`, `_ACCESS_KEY`, `_SECRET_KEY` | — | All five required for `s3`. |
-| `KISEKI_BACKUP_RETENTION_DAYS` | `7` | Snapshots older than this are deleted by the cleanup task. |
-| `KISEKI_BACKUP_INCLUDE_DATA` | `false` | Include per-shard data blobs, not only metadata. |
-| `KISEKI_BACKUP_CLEANUP_INTERVAL_SECS` | `86400` | How often the cleanup task runs. |
+That is for content that has all its copies or parts. A write is answered
+earlier: after two copies, or four of the six parts. The rest follows. If a node is away, the
+scrub that runs every 10 minutes stores what it misses when it is back.
 
-There is no automatic backup schedule and no maximum-count limit; the
-only automatic action is age-based cleanup.
+The log of a shard, with the names of the files and the content of small ones,
+is on each of the shard's voters. It goes on as long as most of them are there:
+three nodes of which two are lost still have the content, but serve nothing.
 
-### Commands
+**This does not protect against:**
 
-```bash
-kiseki-admin snapshot create [--note "pre-upgrade"]   # POST /admin/snapshots
-kiseki-admin snapshot list                            # GET  /admin/snapshots
-kiseki-admin snapshot restore <snapshot-id>           # POST /admin/snapshots/restore
-```
+- **Deleting and overwriting.** It happens to all copies. What an overwrite
+  replaced can be brought back for a few minutes, with
+  [`kiseki-admin unnamed`](../api/cli.md#unnamed).
+- **Mistakes of a person or a program** that may write: encrypted, truncated or
+  wrong content is stored as safely as any other.
+- **The loss of the whole cluster or site**: fire, theft, a power surge.
+- **The loss of more nodes than the table says**, at the same time.
+- **The loss of the keys.** All content is encrypted. If all keyservers lose
+  their data, or a tenant loses [its own key](key-management.md#external-kms-providers-adr-028),
+  nobody can read it any more (I-K11). Back up the keyservers' data and that key
+  apart from the cluster.
+- **A fault of Kiseki** that damages data on all nodes.
 
-Without `KISEKI_BACKUP_BACKEND` the HTTP endpoints return
-`503` (`backups not configured`) for create and restore, and list returns
-`{"available": false}`.
+---
 
-- **create** — writes `<snapshot_id>/manifest.json` and
-  `<snapshot_id>/snapshot.tar` to the backend. Today the tarball holds
-  no shards (see the warning).
-- **list** — lists snapshots in the backend.
-- **restore** — reads and unpacks the archive and reports
-  `shards_restored`. It does **not** write anything back into the
-  running cluster.
+## Copying data out over S3
 
-There is no `kiseki-server backup …` subcommand.
+Take a tool that speaks S3, and a place outside the cluster. `rclone` has been
+tried with Kiseki ([S3 API](../guide/s3-api.md#multipart-upload)). Each tenant
+copies its own data: nobody else can read it.
 
-### Manual cold copy (the only backup that captures data)
+1. Make an access key with the certificate of the tenant's admin, and let it
+   read the buckets ([`access-key`](../api/cli.md#access-key),
+   [`rights`](../api/cli.md#rights)).
+2. Tell `rclone` about it, here under the name `kiseki`: type `s3`, provider
+   `Other`, endpoint `https://node1:9000`, and the key. If the nodes' certificates
+   come from a CA of your own, add `--ca-cert ca.pem` to each command.
+3. Copy each bucket, and compare:
 
-Until snapshots capture shard state, the only way to back up a node's
-data is an offline copy of its stores:
+   ```bash
+   rclone copy  --use-server-modtime --update kiseki:my-bucket /backup/my-bucket
+   rclone check --size-only kiseki:my-bucket /backup/my-bucket
+   ```
 
-1. Stop `kiseki-server` on the node (`systemctl stop kiseki-server`), so
-   no fjall database has a concurrent writer.
-2. Copy `$KISEKI_DATA_DIR` **and** every path listed in
-   `$KISEKI_DATA_DIR/kiseki-tier-paths.json` — the ADR-049 resolver may
-   have placed the small-object, intent, composition and chunk-metadata
-   stores outside the data directory. Each store is a fjall database (a
-   directory tree); copy it recursively (`tar` / `rsync -a`), never a
-   single file.
-3. If chunks live on a file-backed device, `chunks/data.dev` is inside
-   the data directory; raw block devices (`KISEKI_RAW_DEVICES`) must be
-   imaged separately.
+To put data back, copy it the other way.
+
+What to know:
+
+- A list of buckets over S3 has those that were made over S3. The files of the
+  NFS export are in the bucket `default`.
+- **Use `copy`, not `sync`**: `sync` deletes in the copy what was deleted in
+  Kiseki.
+- The copy is not of one moment: what is written meanwhile may be in it or not.
+  Stop the writers, or turn on [maintenance](cluster-management.md#maintenance-mode),
+  if files belong together.
+- It has the names and the content. It does not have rights, owners, policies,
+  tags, quotas or keys: note these elsewhere. User metadata (`x-amz-meta-*`) is not stored in Kiseki in
+  the first place.
+- **The copy is not encrypted** unless you do that, with `rclone crypt` for
+  example.
+- Try to read the copy now and then.
+
+---
+
+## Copying the disks of a stopped node
+
+This is for one node, before an upgrade for instance. **Nobody has tested to
+bring a cluster back from it**, and it does not replace a copy of the data.
+
+1. Stop `kiseki-server` on the node, so that nothing writes.
+2. Copy `$KISEKI_DATA_DIR`, and each path that is in
+   `$KISEKI_DATA_DIR/kiseki-tier-paths.json`: some stores may be on other disks
+   (ADR-049). Each store is a directory; copy it as a whole (`rsync -a`, `tar`).
+3. The chunks are in `chunks/data.dev` in the data directory, or on the devices
+   in `KISEKI_RAW_DEVICES`. Copy those as images.
 4. Start the node again.
 
-This copy is node-local and crash-consistent only for that node. It has
-not been tested as a restore path for a cluster; treat restoring it as
-an expert procedure.
+If you ever put such a copy back, delete the file `starts` in it before the
+first start ([why](../operations/durability.md)). What is in it is older than what the
+other nodes have, so a [lost disk](cluster-management.md#a-node-that-lost-its-disk)
+is better handled with an empty one.
 
 ---
 
 ## Recovery procedures
 
-### Single node failure (multi-node cluster)
+### One node is lost
 
-1. The Raft groups the node belonged to elect a new leader if it led
-   any of them.
-2. The cross-node scrub scheduler (`kiseki-chunk-cluster`, started only
-   on multi-node clusters, every 600 s) re-fetches chunk fragments a
-   node is missing from its peers.
-3. Committed metadata is on a majority of voters.
+1. Shards that it led get another leader.
+2. The other nodes store again what was on it, if they are told that it does not
+   come back: [drain it](cluster-management.md#removing-a-node).
 
-Monitor with `kiseki-admin shards` (leaders) and
-`kiseki-storage --endpoint http://<node>:9100 repairs list`.
+`kiseki-admin shards` shows the leaders, and
+`kiseki-storage --endpoint http://<node>:9100 repairs list` the repairs of the node
+that is asked.
 
-To replace the node, drain it first: see
-[Cluster Management](cluster-management.md#removing-a-node).
+### Several nodes are lost, and most voters are left
 
-### Multiple node failure, quorum held
-
-Raft continues with the surviving majority. Bring replacement nodes up
-with the same `KISEKI_RAFT_PEERS` list. Note that learner catch-up
-before promotion (I-SF3) is **not enforced** — see
-[Cluster Management](cluster-management.md#adding-a-node).
+Shards go on. Drain the lost nodes one after the other. If a drain waits for
+ever because another node is away too, two cluster admins can
+[force the dead node out](cluster-management.md#forcing-a-dead-node-out). Writes
+that only the missing nodes had are lost by that.
 
 ### Multiple node failure, quorum lost
 
-Raft cannot make progress. Recovery means forcing a new voter set from
-the surviving node(s) with the most recent committed state. **No
-shipped tool does this** — there is no `kiseki-admin` or
-`kiseki-storage` verb for forced reconfiguration. Deltas committed on
-the lost majority but not replicated to the survivors are lost.
+A shard that has lost most of its voters stops. Bring nodes back with their
+disks: that is the only way. No command makes a shard go on with a minority of
+its voters.
 
-### Tenant KMS loss
+### A tenant's own key is lost
 
-**Unrecoverable** by design (I-K11). If a tenant loses
-[its own key](key-management.md#external-kms-providers-adr-028) and has no backup of it, data encrypted under those keys is
-permanently unreadable. Kiseki provides no system-side escrow.
+Nothing can be done (I-K11). Kiseki has no copy of it.
 
 ---
 
 ## Specified, not built
 
-The following is the ADR-016 design. None of it ships; it is kept here
-so the gap is visible.
-
-- **Federation as primary DR**: async replication of ciphertext chunks,
-  committed log deltas, control-plane config and per-tenant audit shards
-  to a secondary site; RPO bounded by replication lag; failover by
-  redirecting clients, with the tenant KMS reachable from both sites.
-- **Snapshot contents**: per-shard Raft log snapshots, the
-  `chunks/meta/` extent index, inline content (`small/objects/` or its
-  resolved tier path), control-plane state (tenants, namespaces, quotas,
-  compliance tags, federation peers) and key-epoch metadata (never key
-  material). Chunk ciphertext referenced by extent, not copied.
-- **Retention policy**: a maximum snapshot count and a scheduled
-  (e.g. daily) backup, enforced by a task on the Raft leader with
-  deletions recorded in the cluster audit log.
-- **Full-site restore**: deploy a new cluster, restore a snapshot,
-  generate new system master keys, re-point tenant KMS and re-wrap
-  envelopes.
-
----
-
-## Limitations (shipped)
-
-- Snapshots contain no shard data today.
-- No point-in-time restore, and restore does not apply anything.
-- No cross-site replication.
-- Backup never includes key material; system master keys and tenant
-  KEKs are the responsibility of their key managers.
-- The audit log is in memory and lost on restart (#4 in the escalation
-  above), so backup and restore actions leave no durable audit trail.
-
-The durability guarantees Kiseki is designed to meet are stated in
-[the theorem](../architecture/theorem.md); this page describes how far
-the shipped backup surface is from them.
+[ADR-016](../decisions/adr/016-backup-and-dr.md) wants a second site that gets
+all data while it is written, and, beside it, snapshots on an S3 store: the encrypted
+chunks, the logs, and the state of the control plane. The crate
+`kiseki-backup` can write, list and read archives on a disk or an S3 store. No
+server uses it, because nothing collects what would have to be in them and
+nothing puts it back.

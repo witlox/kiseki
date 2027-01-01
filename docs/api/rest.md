@@ -91,25 +91,15 @@ Filtered event log.
 
 ---
 
-## Operations endpoints (admin tier)
+## Operations (admin tier)
 
-> **Warning** — these three endpoints are **no-ops**. Each one records an
-> "admin" event in the dashboard event log and returns
-> `{"status":"ok","message":…}`. Nothing else happens: no backup or scrub runs. Recorded in
-> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
-
-| Endpoint | Body | What ships | Specified behaviour |
-|---|---|---|---|
-| `POST /ui/api/ops/backup` | ignored | Logs "Backup requested" | Backup per ADR-016 |
-| `POST /ui/api/ops/scrub` | ignored | Logs "Scrub requested" | Integrity scrub with automatic repair |
-
-Working equivalents:
+There are no endpoints under `/ui/api/ops`: those for a backup and a scrub
+did nothing and are gone (2027-01-01).
 
 - Maintenance: `kiseki-admin maintenance on|off [--shard ID]` (gRPC
   `SetMaintenanceMode` and `SetShardMaintenance`; there is no HTTP way).
 - Scrub: `kiseki-storage scrub` (gRPC `TriggerScrub`).
-- Snapshots: `kiseki-admin snapshot create`, which uses
-  `/admin/snapshots` and requires `KISEKI_BACKUP_BACKEND`.
+- Backup: there is none, see [Backup & Recovery](../admin/backup-recovery.md).
 
 ---
 
@@ -124,6 +114,7 @@ Working equivalents:
 | `GET /ui/fragment/pools-table` | Pools table |
 | `GET /ui/fragment/tenants-table` | Tenants table |
 | `GET /ui/fragment/audit-table` | Audit events table |
+| `GET /ui/fragment/events-table` | The last 50 events of `/ui/api/events`, of the last 3 hours |
 
 ---
 
@@ -145,13 +136,11 @@ are not documented here.
   - `/admin/audit/query`
   - `/admin/composition/{composition_id}`
   - `/admin/drains`, `/admin/drains/cancel`
-  - `/admin/keys/status`, `/admin/keys/rotate`, `/admin/keys/shred`
-    (the last two answer 501 and do nothing; #367, D26a-iii)
+  - `/admin/keys/status`
   - `/admin/pools`, `/admin/probe`
-  - `/admin/snapshots`, `/admin/snapshots/restore`
   - `/admin/storage/compactor`, `/admin/storage/devices[/evacuate|/cancel|/remove]`,
-    `/admin/storage/pools[/create|/rebalance|/{pool}]`
-  - `/admin/tenants/orgs|projects|workloads|namespaces|describe|delete`
+    `/admin/storage/pools[/create|/{pool}]`
+  - `/admin/tenants/orgs|projects|workloads|namespaces|describe`
   - `/admin/topology/shards[/split|/merge]`, `/admin/topology/forwarding`
   - `/admin/topology/namespaces` (with `compliance_tags`), `/admin/topology/namespaces/{ns}/read-staleness` (`max_age_ms`: 2000 to 10000, or `null`)
 - Test-only knobs under `/admin/test/*`, active only with
