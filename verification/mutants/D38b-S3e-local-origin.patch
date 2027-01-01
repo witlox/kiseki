@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -1221,7 +1221,7 @@
-                         .admit(self.origin.raft_id, std::time::Instant::now())
+@@ -1538,7 +1538,7 @@
+                         .admit(self.origin.rate_key(), std::time::Instant::now())
                      {
                          let append = self.sink.append_from(
 -                            self.origin.clone(),
