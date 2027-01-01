@@ -183,7 +183,8 @@ table is the specification (I-C5); what the write path was checked to
 enforce is narrower — a write is rejected with `PoolFull` when the pool
 has fewer free bytes than the write (see
 [Cluster Management](../admin/cluster-management.md#pool-capacity-thresholds)).
-"Background rebalance" does not ship (no rebalance worker).
+"Background rebalance" is not built, and none of the states below stops a
+write before the pool is full.
 
 | State | NVMe/SSD | HDD | Behavior |
 |-------|----------|-----|----------|
@@ -386,5 +387,5 @@ they become critical:
   fills it. Add nodes or upgrade system disks.
 - **Pool above Warning threshold**: Monitor growth. Plan for device
   additions.
-- **Pool above Critical threshold**: Writes are being rejected. Add
-  devices immediately or evacuate data to another pool.
+- **Pool above Critical threshold**: Writes go on until it is full, and are
+  refused then. Add devices or nodes immediately, or delete data.

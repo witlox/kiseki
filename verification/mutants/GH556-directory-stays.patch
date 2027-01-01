@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -3404,7 +3404,7 @@
+         view: None,
+         fileid: number(fh),
+         version: number(fh),
+-        change: u64::try_from(now.as_nanos()).unwrap_or(u64::MAX),
++        change: number(fh),
+         modified: now,
+     }
+ }

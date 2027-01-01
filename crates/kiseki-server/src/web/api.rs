@@ -203,8 +203,7 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         .route("/ui/fragment/node-table", get(fragment_node_table))
         .route("/ui/fragment/chart-data", get(fragment_chart_data))
         .route("/ui/fragment/alerts", get(fragment_alerts))
-        .route("/ui/api/ops/backup", post(ops_backup))
-        .route("/ui/api/ops/scrub", post(ops_scrub))
+        .route("/ui/fragment/events-table", get(fragment_events_table))
         .route(
             "/admin/composition/{composition_id}",
             get(admin_inspect_composition),
@@ -430,7 +429,7 @@ async fn fragment_node_table(State(state): State<UiState>) -> Html<String> {
         let badge = if node.healthy {
             r#"<span class="badge healthy">Healthy</span>"#
         } else {
-            r#"<span class="badge down">Unreachable</span>"#
+            r#"<span class="badge down">Not healthy</span>"#
         };
         let _ = write!(
             html,
@@ -487,7 +486,7 @@ async fn fragment_alerts(State(state): State<UiState>) -> Html<String> {
         for n in &unhealthy {
             let _ = write!(
                 html,
-                r#"<div class="alert-row"><span class="dot red"></span><span class="msg">Node <b>{}</b> unreachable</span><span class="time">{now}</span></div>"#,
+                r#"<div class="alert-row"><span class="dot red"></span><span class="msg">Node <b>{}</b> not healthy</span><span class="time">{now}</span></div>"#,
                 n.address
             );
         }
@@ -517,26 +516,32 @@ async fn fragment_alerts(State(state): State<UiState>) -> Html<String> {
     Html(html)
 }
 
-// --- Operations endpoints ---
-
-async fn ops_backup(State(state): State<UiState>) -> impl IntoResponse {
-    let mut diag = state.diagnostics.write().await;
-    diag.events.info(
-        super::events::Category::Admin,
-        "admin-ui",
-        "Backup requested",
+/// What this node noted in the last three hours, the newest first.
+#[allow(clippy::items_after_statements)]
+async fn fragment_events_table(State(state): State<UiState>) -> Html<String> {
+    use super::admin_extra::html_escape;
+    use std::fmt::Write;
+    let diag = state.diagnostics.read().await;
+    let mut html = String::from(
+        "<table><thead><tr><th>Time (UTC)</th><th>Severity</th><th>Category</th><th>Source</th><th>Message</th></tr></thead><tbody>",
     );
-    axum::Json(serde_json::json!({"status": "ok", "message": "Backup initiated (background)"}))
-}
-
-async fn ops_scrub(State(state): State<UiState>) -> impl IntoResponse {
-    let mut diag = state.diagnostics.write().await;
-    diag.events.info(
-        super::events::Category::Admin,
-        "admin-ui",
-        "Scrub requested",
-    );
-    axum::Json(serde_json::json!({"status": "ok", "message": "Scrub initiated (background)"}))
+    let events = diag.events.query(None, None, 3.0);
+    if events.is_empty() {
+        html.push_str("<tr><td colspan=\"5\" style=\"color:var(--dim)\">No events</td></tr>");
+    }
+    for e in events.into_iter().rev().take(50) {
+        let _ = write!(
+            html,
+            "<tr><td>{}</td><td>{:?}</td><td>{:?}</td><td>{}</td><td>{}</td></tr>",
+            time_of_day(e.timestamp_ms / 1000),
+            e.severity,
+            e.category,
+            html_escape(&e.source),
+            html_escape(&e.message),
+        );
+    }
+    html.push_str("</tbody></table>");
+    Html(html)
 }
 
 /// Cluster info: this node's identity, leader, and peer map.
@@ -999,10 +1004,12 @@ fn hex_chunk_id(id: &kiseki_common::ids::ChunkId) -> String {
 }
 
 fn chrono_lite() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    time_of_day(now.unwrap_or_default().as_secs())
+}
+
+/// In UTC, from the seconds since 1970.
+fn time_of_day(secs: u64) -> String {
     let h = (secs % 86400) / 3600;
     let m = (secs % 3600) / 60;
     let s = secs % 60;
@@ -1604,6 +1611,80 @@ mod ui_router_auth_tests {
         AuthConfig {
             admin_auth_disabled: true,
             ..AuthConfig::default()
+        }
+    }
+
+    async fn body_of(router: Router, uri: &str) -> String {
+        let answer = router.oneshot(get_req(uri, None)).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK, "{uri}");
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+        String::from_utf8(body.unwrap().to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_operations_tab_shows_the_events_as_text() {
+        use crate::web::events::Category;
+        let st = minimal_ui_state();
+        let events = "/ui/fragment/events-table";
+        let none = body_of(ui_router(st.clone(), auth_tier_open()), events).await;
+        assert!(none.contains("No events"), "{none}");
+        {
+            let mut diag = st.diagnostics.write().await;
+            diag.events
+                .warn(Category::Node, "first", "<script>x</script>");
+            diag.events.error(Category::Raft, "<b>second", "a & b");
+        }
+        let html = body_of(ui_router(st.clone(), auth_tier_open()), events).await;
+        assert!(
+            !html.contains("<script>") && !html.contains("<b>"),
+            "{html}"
+        );
+        for told in [
+            "&lt;script&gt;x",
+            "&lt;b&gt;second",
+            "a &amp; b",
+            "Warning",
+            "Raft",
+        ] {
+            assert!(html.contains(told), "{told}: {html}");
+        }
+        assert!(html.find("second") < html.find("first"), "newest first");
+        let page = body_of(ui_router(st, auth_tier_open()), "/ui").await;
+        assert!(page.contains(&format!("hx-get=\"{events}\"")), "{page}");
+    }
+
+    /// A button or a script that counts on one of these is told that there is none.
+    #[tokio::test]
+    async fn routes_that_did_nothing_are_gone() {
+        // Without this an unknown path is refused before it is looked up.
+        let auth = AuthConfig {
+            cluster_info_public: true,
+            ..auth_tier_open()
+        };
+        let page = body_of(ui_router(minimal_ui_state(), auth.clone()), "/ui").await;
+        // `GET /admin/storage/pools/{pool}` takes these two for the name of a pool.
+        let a_pool = StatusCode::METHOD_NOT_ALLOWED;
+        for (uri, status) in [
+            ("/ui/api/ops/backup", StatusCode::NOT_FOUND),
+            ("/ui/api/ops/scrub", StatusCode::NOT_FOUND),
+            ("/admin/storage/pools/rebalance", a_pool),
+            ("/admin/storage/pools/thresholds", a_pool),
+            ("/admin/storage/devices/add", StatusCode::NOT_FOUND),
+            ("/admin/tenants/delete", StatusCode::NOT_FOUND),
+            ("/admin/snapshots", StatusCode::NOT_FOUND),
+            ("/admin/snapshots/restore", StatusCode::NOT_FOUND),
+            ("/admin/keys/rotate", StatusCode::NOT_FOUND),
+            ("/admin/keys/shred", StatusCode::NOT_FOUND),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let router = ui_router(minimal_ui_state(), auth.clone());
+            assert_eq!(status_of(router, req).await, status, "{uri}");
+            assert!(!page.contains(uri), "{uri}");
         }
     }
 

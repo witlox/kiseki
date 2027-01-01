@@ -1194,7 +1194,6 @@ async fn reply_pathconf<G: GatewayOps>(
     w.write_bool(true);
     let attrs = attrs.unwrap_or(crate::nfs_ops::NfsAttrs {
         fileid: 1,
-        change: 1,
         ..crate::nfs_ops::directory_attrs(&ctx.handles.root_handle())
     });
     write_fattr3(&mut w, ctx, &attrs);

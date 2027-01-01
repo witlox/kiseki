@@ -2533,7 +2533,6 @@ dependencies = [
  "hyper-util",
  "kiseki-advisory",
  "kiseki-audit",
- "kiseki-backup",
  "kiseki-block",
  "kiseki-chunk",
  "kiseki-chunk-cluster",
@@ -4775,7 +4774,6 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]

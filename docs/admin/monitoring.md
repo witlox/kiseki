@@ -30,7 +30,6 @@ HTTP port. Every command supports `--json` for machine consumption.
 | `kiseki-admin keys status` | System key epochs the node holds |
 | `kiseki-admin config show [--node N | --all]` | Runtime env-var knobs |
 | `kiseki-admin drain status` | Drains in progress |
-| `kiseki-admin snapshot list` | Stored snapshots |
 
 The dashboard at `/ui` mirrors all of the above in browser-friendly form.
 
@@ -261,12 +260,9 @@ Traces respect the zero-trust boundary:
 The admin dashboard maintains an in-memory event store for diagnostic
 events (lost on restart). Events are categorized and severity-tagged.
 
-**What is emitted today** (`kiseki-server/src/web/`): only two sources
-write to the store —
-
-- `admin` — the dashboard / `kiseki-admin` backup and scrub
-  buttons (which do nothing else).
-- `node` — a warning "N of M nodes unreachable" from the peer scraper.
+**What is emitted today** (`kiseki-server/src/web/`): one thing, in the
+category `node`, a warning "N of M nodes not healthy", each time the other
+nodes were asked and not all were healthy.
 
 Every other category below is accepted by the query API but has no
 producer, so queries for it return nothing.
@@ -280,7 +276,7 @@ producer, so queries for it return nothing.
 | `device` | Device added, device failed, SMART warning, evacuation started/completed. |
 | `tenant` | Tenant created, tenant deleted, quota changed. |
 | `security` | Auth failure, cert revocation, crypto-shred. |
-| `admin` | Maintenance mode toggle, backup requested, scrub requested, tuning parameter change. |
+| `admin` | Maintenance mode toggle, tuning parameter change. |
 | `gateway` | Protocol errors, connection surge, rate limiting. |
 | `raft` | Leader election, membership change, snapshot transfer. |
 

@@ -93,10 +93,6 @@ kiseki-admin --endpoint http://localhost:9090 status
 ## CLI Overview
 
 ```bash
-# Server admin (embedded in kiseki-server binary)
-kiseki-server status                    # Cluster health summary
-kiseki-server shard list                # List all shards
-
 # Remote admin (from workstation)
 kiseki-admin maintenance on             # No new writes on any node, until "off"
 kiseki-admin --endpoint http://node:9090 status

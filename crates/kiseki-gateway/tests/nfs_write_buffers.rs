@@ -1253,6 +1253,23 @@ mod directories {
         [0, 1].map(|_| gateway_on(&log, Arc::clone(&chunks)))
     }
 
+    /// GH #556: an `NFSv4` client keeps a listing for as long as the directory's
+    /// change attribute stays what it was. The names may come from another node.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_directory_says_that_it_may_have_changed() {
+        let [here, there] = two_servers().map(|gw| node(&gw));
+        let (here, there) = (&Client::both(&here)[1], &Client::both(&there)[1]);
+        let root = here.root();
+        let dir = here.mkdir(&root, "d").await.unwrap();
+        for dir in [root, dir] {
+            let before = here.ctx().getattr(&dir).await.unwrap();
+            there.file(&dir, "x", b"data").await.unwrap();
+            let now = here.ctx().getattr(&dir).await.unwrap();
+            assert!(now.change > before.change);
+            assert_eq!(now.fileid, before.fileid);
+        }
+    }
+
     /// I-V2: directories and symlinks are in the log. Another node has them,
     /// and a handle from one server means the same on another, as it does
     /// after a restart.

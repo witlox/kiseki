@@ -15,13 +15,11 @@
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
-pub(crate) mod admin;
 pub(crate) mod admin_grpc;
 pub(crate) mod audit_forward;
-pub(crate) mod backup;
 mod bucket_maker;
 mod by_itself;
-pub(crate) mod cli;
+mod cli;
 mod clock_watch;
 mod closing;
 pub(crate) mod cluster_control;
@@ -31,7 +29,6 @@ pub(crate) mod devices;
 pub(crate) mod drain_driver;
 pub(crate) mod drain_queue;
 mod ds_certificate;
-pub(crate) mod event_streams;
 pub(crate) mod first_touch;
 mod idp_fetch;
 mod inline_threshold;
@@ -44,7 +41,6 @@ pub(crate) mod migration;
 pub(crate) mod native_audit;
 pub(crate) mod operation_records;
 pub(crate) mod payload_repair;
-pub(crate) mod pool_overrides;
 pub(crate) mod replicated_audit;
 mod runtime;
 pub(crate) mod split_driver;
@@ -72,6 +68,12 @@ pub(crate) mod web;
 
 #[allow(clippy::too_many_lines)]
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(why) = cli::refusal(&args) {
+        eprintln!("error: {why}");
+        std::process::exit(2);
+    }
+
     // Heap-profile guard. When `--features dhat` AND the binary is
     // run normally, this writes `dhat-heap.json` to CWD on exit.
     // The instrumented allocator slows the data path by ~5×; only
@@ -105,15 +107,6 @@ fn main() {
         },
         None => None,
     };
-
-    // Check for admin subcommand before starting the server runtime.
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 && args[1] != "--help" {
-        if let Some(cmd) = cli::parse_admin_args(&args) {
-            run_admin_command(&cmd);
-            return;
-        }
-    }
 
     // Install the rustls CryptoProvider once, very early. Without this
     // the first thread to use rustls (which is `kiseki-advisory` in
@@ -287,15 +280,4 @@ fn main() {
 
     tracing::info!("kiseki-server shut down");
     telemetry::shutdown_tracing(otel_provider);
-}
-
-/// Run an admin CLI command and exit.
-fn run_admin_command(cmd: &cli::AdminCommand) {
-    match cmd {
-        cli::AdminCommand::Status => {
-            let status = admin::cluster_status();
-            println!("{}", status.to_table());
-        }
-        _ => println!("Command recognized but not yet wired to gRPC"),
-    }
 }

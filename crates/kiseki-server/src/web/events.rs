@@ -279,7 +279,7 @@ impl DiagnosticStore {
             self.events.warn(
                 Category::Node,
                 "cluster",
-                &format!("{down} of {total_nodes} nodes unreachable"),
+                &format!("{down} of {total_nodes} nodes not healthy"),
             );
         }
     }

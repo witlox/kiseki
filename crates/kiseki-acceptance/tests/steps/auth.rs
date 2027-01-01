@@ -1270,7 +1270,7 @@ async fn then_tenant_cannot_tune(w: &mut KisekiWorld) {
         .mint_kiseki_tenant_cert("00000000-0000-0000-0000-000000000001");
     let mut c = storage_admin_tls(w, &tenant.cert_pem, &tenant.key_pem).await;
     let mut p = kiseki_proto::v1::TuningParams::default();
-    p.gc_interval_s = 900;
+    p.rebalance_rate_mb_s = 90;
     let r = c
         .set_tuning_params(kiseki_proto::v1::SetTuningParamsRequest { params: Some(p) })
         .await;
@@ -1299,7 +1299,7 @@ async fn storage_admin_as(
 
 fn tune_request() -> kiseki_proto::v1::SetTuningParamsRequest {
     let mut p = kiseki_proto::v1::TuningParams::default();
-    p.gc_interval_s = 900;
+    p.rebalance_rate_mb_s = 90;
     kiseki_proto::v1::SetTuningParamsRequest { params: Some(p) }
 }
 
@@ -1349,7 +1349,7 @@ async fn then_incident_cannot_tune(w: &mut KisekiWorld) {
     assert!(denied(&tune), "sre-incident-response set tuning: {tune:?}");
 }
 
-#[when(regex = r#"^cluster admin "([^"]+)" raises gc_interval_s by (\d+) over mTLS$"#)]
+#[when(regex = r#"^cluster admin "([^"]+)" raises rebalance_rate_mb_s by (\d+) over mTLS$"#)]
 async fn when_admin_tunes(w: &mut KisekiWorld, cn: String, by: u32) {
     let admin = w
         .auth1_certs
@@ -1362,14 +1362,14 @@ async fn when_admin_tunes(w: &mut KisekiWorld, cn: String, by: u32) {
         .await
         .expect("an admin certificate reads tuning")
         .into_inner();
-    let old = p.gc_interval_s;
-    p.gc_interval_s = old + by;
+    let old = p.rebalance_rate_mb_s;
+    p.rebalance_rate_mb_s = old + by;
     c.set_tuning_params(kiseki_proto::v1::SetTuningParamsRequest { params: Some(p) })
         .await
         .expect("an admin certificate sets tuning");
     w.cluster.name_index_state.insert(
         "ia6-expected".into(),
-        format!("SetTuningParams gc_interval_s: {old} -> {}", old + by),
+        format!("SetTuningParams rebalance_rate_mb_s: {old} -> {}", old + by),
     );
 }
 

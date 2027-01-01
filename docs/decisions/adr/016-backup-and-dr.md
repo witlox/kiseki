@@ -4,6 +4,15 @@
 **Date**: 2026-04-17
 **Context**: A-ADV-8 (backup and DR)
 
+> **Not built (2027-01-01).** There is neither a second site nor an external
+> backup. The crate `kiseki-backup` writes, lists and reads archives, but
+> nothing collects a cluster's data for it and nothing puts data back, so no
+> server uses it. Until today `CreateSnapshot` and two commands made an empty
+> archive and said that it was a snapshot. Now `AdminService` answers
+> `UNIMPLEMENTED`, `kiseki-admin backup` and `snapshot` end with an error, and a
+> server that finds `KISEKI_BACKUP_BACKEND` set logs an error. The decision
+> below stands.
+
 ## Decision
 
 Federation is the primary DR mechanism. External backup is additive

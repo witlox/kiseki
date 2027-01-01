@@ -60,7 +60,6 @@ kiseki-log = { workspace = true }
 kiseki-raft = { workspace = true }
 kiseki-keymanager = { workspace = true }
 kiseki-audit = { workspace = true }
-kiseki-backup = { workspace = true }
 kiseki-block = { workspace = true }
 kiseki-tracing = { workspace = true }
 kiseki-chunk = { workspace = true }
@@ -99,7 +98,7 @@ tokio-rustls = { workspace = true }
 # (D38b S3e-2), as the keyserver client does.
 tower = { version = "0.5", features = ["util"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 tonic = { workspace = true }
 thiserror = { workspace = true }

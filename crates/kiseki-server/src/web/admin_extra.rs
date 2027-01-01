@@ -103,7 +103,6 @@ pub fn admin_extra_routes() -> Router<UiState> {
         .route("/admin/storage/compactor", get(api_compactor_backlog))
         // --- Device / pool resize (ADR-025 StorageAdminService bridge) ---
         .route("/admin/storage/devices", get(super::devices::list))
-        .route("/admin/storage/devices/add", post(super::devices::add))
         .route(
             "/admin/storage/devices/remove",
             post(super::devices::remove),
@@ -115,11 +114,6 @@ pub fn admin_extra_routes() -> Router<UiState> {
         .route(
             "/admin/storage/devices/cancel",
             post(super::devices::cancel),
-        )
-        .route("/admin/storage/pools/rebalance", post(api_rebalance_pool))
-        .route(
-            "/admin/storage/pools/thresholds",
-            post(api_set_pool_thresholds),
         )
         // --- Pool CRUD (ADR-024 2026-05-31 amendment) ---
         .route("/admin/storage/pools", get(api_list_pools_admin))
@@ -135,7 +129,6 @@ pub fn admin_extra_routes() -> Router<UiState> {
         .route("/admin/tenants/namespaces", get(api_list_namespaces))
         .route("/admin/tenants/namespaces", post(api_create_namespace))
         .route("/admin/tenants/describe", get(api_tenant_describe))
-        .route("/admin/tenants/delete", post(api_tenant_delete))
         .route("/ui/fragment/tenants-table", get(fragment_tenants_table))
         // --- Audit tab ---
         .route("/admin/audit/query", get(api_audit_query))
@@ -144,14 +137,8 @@ pub fn admin_extra_routes() -> Router<UiState> {
         .route("/admin/config", get(api_admin_config))
         // --- Keys ---
         .route("/admin/keys/status", get(api_keys_status))
-        .route("/admin/keys/rotate", post(api_keys_rotate))
-        .route("/admin/keys/shred", post(api_keys_shred))
         // --- whoami (D6) ---
         .route("/admin/whoami", get(api_whoami))
-        // --- Snapshots ---
-        .route("/admin/snapshots", get(api_list_snapshots))
-        .route("/admin/snapshots", post(api_create_snapshot))
-        .route("/admin/snapshots/restore", post(api_restore_snapshot))
         // --- Drain ---
         .route("/admin/drains", get(api_list_drains))
         .route("/admin/drains", post(api_drain))
@@ -1682,113 +1669,6 @@ fn pool_info_to_json(info: &kiseki_proto::v1::PoolInfo) -> serde_json::Value {
     })
 }
 
-/// `POST /admin/storage/pools/rebalance` — `StorageAdminService.RebalancePool`.
-async fn api_rebalance_pool(
-    body: String,
-) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-    use axum::http::StatusCode;
-    use kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient;
-    let parsed = match parse_json_body(&body) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let pool_name = parsed
-        .get("pool_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if pool_name.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": "pool_name is required" })),
-        );
-    }
-    let throughput_mb_s = parsed
-        .get("throughput_mb_s")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let channel = match dial_local_storage_admin().await {
-        Ok(ch) => ch,
-        Err(err) => return err,
-    };
-    let mut client = StorageAdminServiceClient::new(channel);
-    match client
-        .rebalance_pool(kiseki_proto::v1::RebalancePoolRequest {
-            pool_name: pool_name.clone(),
-            throughput_mb_s,
-        })
-        .await
-    {
-        Ok(resp) => (
-            StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "pool_name": pool_name,
-                "rebalance_id": resp.into_inner().rebalance_id,
-            })),
-        ),
-        Err(status) => (
-            grpc_status_to_http(&status),
-            axum::Json(serde_json::json!({ "error": status.message() })),
-        ),
-    }
-}
-
-/// `POST /admin/storage/pools/thresholds` — `StorageAdminService.SetPoolThresholds`.
-async fn api_set_pool_thresholds(
-    body: String,
-) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-    use axum::http::StatusCode;
-    use kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient;
-    let parsed = match parse_json_body(&body) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let pool_name = parsed
-        .get("pool_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if pool_name.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": "pool_name is required" })),
-        );
-    }
-    let u32f = |k: &str| -> u32 {
-        u32::try_from(
-            parsed
-                .get(k)
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-        )
-        .unwrap_or(0)
-    };
-    let channel = match dial_local_storage_admin().await {
-        Ok(ch) => ch,
-        Err(err) => return err,
-    };
-    let mut client = StorageAdminServiceClient::new(channel);
-    match client
-        .set_pool_thresholds(kiseki_proto::v1::SetPoolThresholdsRequest {
-            pool_name: pool_name.clone(),
-            warning_threshold_pct: u32f("warning_pct"),
-            critical_threshold_pct: u32f("critical_pct"),
-            readonly_threshold_pct: u32f("readonly_pct"),
-            target_fill_pct: u32f("target_fill_pct"),
-        })
-        .await
-    {
-        Ok(_) => (
-            StatusCode::OK,
-            axum::Json(serde_json::json!({ "pool_name": pool_name, "updated": true })),
-        ),
-        Err(status) => (
-            grpc_status_to_http(&status),
-            axum::Json(serde_json::json!({ "error": status.message() })),
-        ),
-    }
-}
-
 /// ADR-030 2026-05-31 amendment §"admin-driven metadata device role" —
 /// `GET /admin/storage/cluster-capacity`
 ///
@@ -2452,35 +2332,6 @@ async fn api_create_namespace(
     }
 }
 
-#[derive(serde::Deserialize)]
-struct TenantDeleteBody {
-    id: String,
-}
-
-async fn api_tenant_delete(
-    State(_state): State<UiState>,
-    axum::Json(body): axum::Json<TenantDeleteBody>,
-) -> impl IntoResponse {
-    // TenantStore / NamespaceStore don't expose `delete` today (the
-    // gRPC ControlService is the source of truth for tenant lifecycle).
-    // Surface a stable error contract so the CLI prints a clear
-    // message; the gRPC path remains canonical until the HTTP delete
-    // verb lands. Tracked in the 2026-05-15 follow-ups doc — this
-    // endpoint exists so operators get a typed error instead of a
-    // 404 on the route.
-    (
-        axum::http::StatusCode::NOT_IMPLEMENTED,
-        axum::Json(serde_json::json!({
-            "status": "error",
-            "message": format!(
-                "tenant delete for id {} is not exposed over HTTP yet; \
-                 use the gRPC ControlService (see docs/api/grpc.md)",
-                body.id,
-            ),
-        })),
-    )
-}
-
 async fn fragment_tenants_table(State(state): State<UiState>) -> Html<String> {
     use std::fmt::Write;
     let mut html = String::new();
@@ -2898,7 +2749,7 @@ fn urlencode(s: &str) -> String {
 /// Split out from [`fetch_peer_audit`] so the decision is testable without
 /// a socket: the peer fan-out is the one path in this file that parses HTTP
 /// by hand rather than going through axum's hyper layer.
-fn http_status_of(response: &str) -> Option<u16> {
+pub(super) fn http_status_of(response: &str) -> Option<u16> {
     let line = response.lines().next()?;
     if !line.starts_with("HTTP/") {
         return None;
@@ -3095,7 +2946,6 @@ async fn api_admin_config(State(state): State<UiState>) -> impl IntoResponse {
         "KISEKI_COMMITTER_PIPELINE_DEPTH",
         "KISEKI_PEER_DATA_ADDRS",
         "KISEKI_NATIVE_GATEWAY_POOL",
-        "KISEKI_BACKUP_BACKEND",
         "KISEKI_ENABLE_TEST_KNOBS",
         "KISEKI_AUDIT_CROSS_TENANT_READ",
         "KISEKI_BDD_FAST",
@@ -3147,53 +2997,6 @@ async fn api_keys_status(State(state): State<UiState>) -> impl IntoResponse {
     }))
 }
 
-/// `POST /admin/keys/shred` destroys nothing and records nothing (D26a-iii).
-/// Before 2026-12-19 it appended a crypto-shred force-override event to the
-/// tenant's audit shard while no key was destroyed, so the audit log
-/// recorded a shred that never happened. A tenant's keys are destroyed by
-/// the keyserver: the tenant's own `ShredTenantKeys`, or the break-glass
-/// `ProposeTenantShred` / `ApproveTenantShred` / `ExecuteTenantShred`
-/// flow on `TenantKeyStoreService` (D26a).
-async fn api_keys_shred() -> impl IntoResponse {
-    (
-        axum::http::StatusCode::NOT_IMPLEMENTED,
-        axum::Json(serde_json::json!({
-            "error": "this endpoint does not destroy keys and records no shred",
-            "detail": "crypto-shred runs on the keyserver: the tenant's own \
-                       ShredTenantKeys, or the break-glass Propose/Approve/\
-                       ExecuteTenantShred RPCs on TenantKeyStoreService",
-        })),
-    )
-}
-
-/// `POST /admin/keys/rotate` rotates nothing and records nothing. Before
-/// 2026-12-22 it cut an epoch in this node's own key store, which seals no
-/// data (#367), and answered "rotated" with no audit record (I-A7). The
-/// key data is sealed under is rotated by the keyserver, which records it.
-async fn api_keys_rotate() -> impl IntoResponse {
-    (
-        axum::http::StatusCode::NOT_IMPLEMENTED,
-        axum::Json(serde_json::json!({
-            "error": "this endpoint does not rotate the key data is sealed under",
-            "detail": "the keyserver rotates the system key, for a cluster admin: \
-                       kiseki-admin keys rotate --reason TEXT",
-        })),
-    )
-}
-
-#[cfg(test)]
-mod key_rotation_tests {
-    use super::*;
-
-    /// I-A7: a rotation that could not be recorded is not performed, and an
-    /// operator is not told that one happened.
-    #[tokio::test]
-    async fn the_admin_api_does_not_claim_a_key_rotation() {
-        let resp = api_keys_rotate().await.into_response();
-        assert_eq!(resp.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // whoami (D6)
 // ---------------------------------------------------------------------------
@@ -3237,107 +3040,6 @@ async fn api_whoami(
         "tenant_id": tenant_id,
         "workload_id": workload_id,
     }))
-}
-
-// ---------------------------------------------------------------------------
-// Snapshots
-// ---------------------------------------------------------------------------
-
-async fn api_list_snapshots(State(_state): State<UiState>) -> impl IntoResponse {
-    let mgr = crate::backup::runtime_backup_manager();
-    let Some(mgr) = mgr else {
-        return axum::Json(serde_json::json!({"available": false, "snapshots": []}));
-    };
-    let snaps = mgr.list_snapshots().await;
-    let json: Vec<_> = snaps
-        .into_iter()
-        .map(|s| {
-            serde_json::json!({
-                "snapshot_id": s.snapshot_id,
-                "metadata_bytes": s.metadata_bytes,
-                "data_bytes": s.data_bytes,
-                "shard_count": s.shard_count,
-                "created_at": s.created_at,
-            })
-        })
-        .collect();
-    axum::Json(serde_json::json!({"available": true, "snapshots": json}))
-}
-
-#[derive(serde::Deserialize, Default)]
-struct CreateSnapshotBody {
-    #[allow(dead_code)]
-    note: Option<String>,
-}
-
-async fn api_create_snapshot(
-    State(_state): State<UiState>,
-    axum::Json(_body): axum::Json<CreateSnapshotBody>,
-) -> impl IntoResponse {
-    let mgr = crate::backup::runtime_backup_manager();
-    let Some(mgr) = mgr else {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "backups not configured"})),
-        );
-    };
-    // No shard provider wired through UiState — snapshots created via
-    // the HTTP path capture an empty shard set today. The full gRPC
-    // path (`admin_grpc::AdminGrpc`) is still used for production
-    // backups; this endpoint exists for the operator CLI ergonomics.
-    match mgr.create_snapshot(&[]).await {
-        Ok(snap) => (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "status": "ok",
-                "snapshot_id": snap.snapshot_id,
-                "metadata_bytes": snap.metadata_bytes,
-                "data_bytes": snap.data_bytes,
-                "shard_count": snap.shard_count,
-            })),
-        ),
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct RestoreSnapshotBody {
-    snapshot_id: String,
-}
-
-async fn api_restore_snapshot(
-    State(_state): State<UiState>,
-    axum::Json(body): axum::Json<RestoreSnapshotBody>,
-) -> impl IntoResponse {
-    let mgr = crate::backup::runtime_backup_manager();
-    let Some(mgr) = mgr else {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "backups not configured"})),
-        );
-    };
-    if body.snapshot_id.is_empty() {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({"error": "snapshot_id is required"})),
-        );
-    }
-    match mgr.restore_snapshot(&body.snapshot_id).await {
-        Ok(shards) => (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "status": "ok",
-                "shards_restored": shards.len(),
-            })),
-        ),
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3783,7 +3485,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn html_escape(s: &str) -> String {
+pub(super) fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

@@ -362,6 +362,18 @@ fn test_knob_verdict(production: bool, knobs: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// A setting that makes every message between nodes wait is for measurements.
+fn fake_rtt_verdict(production: bool, fake_rtt: bool) -> Result<(), String> {
+    if production && fake_rtt {
+        return Err(
+            "KISEKI_RAFT_FAKE_RTT_US is refused under the production profile: it delays every \
+             message between the nodes, and is there to measure with"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// D29a 2d-3c, following D39a: a production leader refuses a plaintext
 /// audit forward, so a production multi-node cluster without TLS could
 /// commit no follower's audit record, and every audited action on a
@@ -910,6 +922,10 @@ pub async fn run_main(
     test_knob_verdict(
         kiseki_common::profile::Profile::from_env()?.is_production(),
         crate::web::api::test_knobs_enabled(),
+    )?;
+    fake_rtt_verdict(
+        kiseki_common::profile::Profile::from_env()?.is_production(),
+        std::env::var_os("KISEKI_RAFT_FAKE_RTT_US").is_some_and(|us| us != "0"),
     )?;
     // GH #339: Raft (control plane, shard groups, aux channels) runs over
     // mTLS whenever TLS is configured. Installed before any Raft group or
@@ -4393,40 +4409,13 @@ pub async fn run_main(
         });
     }
 
-    // TODO: Wire rotation_monitor::run_rotation_monitor() here.
-    // The components exist (kiseki_keymanager::rotation_monitor + rewrap_worker)
-    // but need a real KeyManagerOps reference from the Raft key store.
-    // Current key manager is bootstrapped with a fixed key; production
-    // requires the Raft-backed OpenRaftKeyStore for distributed rotation.
-
-    // Periodic device scrub (P4c): bitmap vs chunk-meta consistency check.
-    // Runs every 60 seconds when persistent chunk store is active.
-    if cfg.data_dir.is_some() {
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                // Scrub runs on the block device layer; report logged if issues found.
-                // The actual scrub is performed by DeviceBackend::scrub() which
-                // checks bitmap integrity and detects orphan extents.
-                tracing::info!("scrub: periodic check completed");
-            }
-        });
-    }
-
-    // Backup manager (ADR-016). Stays None when KISEKI_BACKUP_BACKEND is
-    // unset — the admin gRPC service will surface that as "disabled".
-    if let Some(ref bcfg) = cfg.backup {
-        match crate::backup::init_runtime_backup_manager(bcfg) {
-            Ok(_) => tracing::info!(
-                retention_days = bcfg.retention_days,
-                include_data = bcfg.include_data,
-                cleanup_interval_secs = bcfg.cleanup_interval_secs,
-                "backup: enabled",
-            ),
-            Err(e) => tracing::warn!(error = %e, "backup: init failed — backups disabled"),
-        }
-    } else {
-        tracing::info!("backup: disabled (set KISEKI_BACKUP_BACKEND=fs|s3 to enable)");
+    // Who sets this counts on a backup that there is not (ADR-016).
+    if std::env::var_os("KISEKI_BACKUP_BACKEND").is_some() {
+        tracing::error!(
+            "KISEKI_BACKUP_BACKEND is set, but there is no backup of the cluster's data: it is \
+             not built yet, and no KISEKI_BACKUP_* variable does anything. What protects the \
+             data, and how to copy it out, is in docs/admin/backup-recovery.md"
+        );
     }
 
     // --- gRPC services ---
@@ -4619,12 +4608,11 @@ pub async fn run_main(
         Arc::new(crate::control_audit::ShardMaintenanceAudit(control_audit)),
     ));
     let admin_svc = kiseki_proto::v1::admin_service_server::AdminServiceServer::new(
-        crate::admin_grpc::AdminGrpc::from_runtime(),
+        crate::admin_grpc::AdminGrpc,
     );
     // ADR-025 W2: read-only RPCs (ListPools / GetPool / ListDevices /
     // GetDevice / ClusterStatus / PoolStatus / ListShards / GetShard /
     // ListRepairs) are wired through to the live runtime state.
-    // Mutating RPCs still return UNIMPLEMENTED until W3-W7.
     let cluster_member_ids: Vec<u64> = cfg.raft_peers.iter().map(|(id, _)| *id).collect();
     // RepairTracker is constructed empty; the scrub-scheduler /
     // RepairChunk paths (W4) will start writing to it. Keeping the
@@ -4649,13 +4637,7 @@ pub async fn run_main(
         tracing::info!("tuning store: in-memory (no persistence)");
         crate::tuning::TuningStore::in_memory()
     };
-    // ADR-025 W3 live-hook: tuning-change observer. W4/W5 will add
-    // per-subsystem subscribers (compaction throttle, scrub
-    // scheduler, raft snapshot interval). For W3 we land the wiring
-    // skeleton — a single `tracing` subscriber so operators see
-    // every SetTuningParams in the audit log even before subsystem
-    // hooks are connected. This also keeps `subscribe()` exercised
-    // in production so future hooks have a known-working channel.
+    // Each change is in the log of the server too, beside the record in the audit log.
     {
         let mut rx = tuning_store.subscribe();
         tokio::spawn(async move {
@@ -4664,28 +4646,12 @@ pub async fn run_main(
             while rx.changed().await.is_ok() {
                 let p = *rx.borrow();
                 tracing::info!(
-                    compaction_rate_mb_s = p.compaction_rate_mb_s,
-                    gc_interval_s = p.gc_interval_s,
                     rebalance_rate_mb_s = p.rebalance_rate_mb_s,
-                    scrub_interval_h = p.scrub_interval_h,
-                    max_concurrent_repairs = p.max_concurrent_repairs,
-                    stream_proc_poll_ms = p.stream_proc_poll_ms,
-                    inline_threshold_bytes = p.inline_threshold_bytes,
-                    raft_snapshot_interval = p.raft_snapshot_interval,
                     "tuning: SetTuningParams applied"
                 );
             }
         });
     }
-    // ADR-025 W5 deps: pool overrides (thresholds + rebalance
-    // tracker) and the log-store handle for SplitShard/MergeShards.
-    let pool_mutations = crate::pool_overrides::PoolMutationDeps::new();
-    // ADR-025 W7: event broker channels for the streaming RPCs.
-    // Same handles will be wired into chunk subsystem (DeviceHealth
-    // producer) and chunk-cluster (IOStats sampler) as those
-    // producers land. Today the channels exist + the admin RPCs
-    // can subscribe; events arrive once producers wire up.
-    let event_streams = crate::event_streams::EventStreams::new();
     let devices = evacuator.map(|(evacuator, paths, data_dir)| {
         let around = crate::devices::Around {
             node: cfg.node_id,
@@ -4717,9 +4683,7 @@ pub async fn run_main(
             &audit_group,
         )))
         .with_tuning_store(tuning_store.clone())
-        .with_pool_mutations(pool_mutations)
         .with_log_store(log_for_admin)
-        .with_event_streams(event_streams)
         .with_metrics(Arc::clone(&storage_admin_calls_counter));
     if let Some(kept) = maintenance {
         storage_admin_handler = storage_admin_handler.with_maintenance(kept);
@@ -5604,6 +5568,13 @@ mod startup_peer_verdict_tests {
         assert!(super::test_knob_verdict(true, true).is_err());
         assert!(super::test_knob_verdict(true, false).is_ok());
         assert!(super::test_knob_verdict(false, true).is_ok());
+    }
+
+    #[test]
+    fn production_refuses_a_made_up_delay() {
+        assert!(super::fake_rtt_verdict(true, true).is_err());
+        assert!(super::fake_rtt_verdict(true, false).is_ok());
+        assert!(super::fake_rtt_verdict(false, true).is_ok());
     }
 
     /// @lemma I-Acc2. ADR-059 D8: with TLS there is an admin who can set rights, so

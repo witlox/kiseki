@@ -174,9 +174,6 @@ but the server does not use it.
   One rotation runs at a time.
 - Each rotation is recorded in the storage cluster's audit log before it
   runs; see [Audit records](#audit-records-of-key-operations).
-- `POST /admin/keys/rotate` on a storage node answers 501 (2026-12-22).
-  It used to rotate the node's in-process key store, which seals and opens
-  no data, and recorded nothing (#367).
 - Each storage node asks the keyserver for its epochs every
   `KISEKI_MASTER_KEY_POLL_SECS` (default 30). A new current epoch seals
   from then on, and every retained epoch keeps opening, live and after
@@ -509,8 +506,7 @@ kiseki-admin keys shred <tenant-id> [--yes] [--without-hold-check --reason TEXT]
 It calls the keyserver's `ShredTenantKeys` with the tenant admin's own
 certificate (the tenant SAN plus `OU=tenant-admin`; a workload certificate
 of the tenant is refused, D26a-ii), and asks for the tenant id again unless
-`--yes`. It cannot be undone. `POST /admin/keys/shred` on a node answers
-501.
+`--yes`. It cannot be undone.
 
 **What has to be retained keeps the keys** (ADR-010). Before it destroys them
 the keyserver asks the storage cluster about the tenant's namespaces. A HIPAA,

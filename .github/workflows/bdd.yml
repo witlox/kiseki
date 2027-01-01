@@ -10,9 +10,11 @@ on:
       - "*.md"
       - "infra/**"
   workflow_dispatch:
+  # `release.yml` runs it too.
+  workflow_call:
 
 concurrency:
-  group: slow-${{ github.ref }}
+  group: slow-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:

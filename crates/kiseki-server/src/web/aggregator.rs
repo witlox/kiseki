@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use kiseki_common::FjallStoreTier;
 use tokio::sync::RwLock;
 
+use super::admin_extra::http_status_of;
+
 /// Cached metrics snapshot from a single node.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct NodeSnapshot {
@@ -124,7 +126,7 @@ impl MetricsAggregator {
         let metrics_url = format!("http://{peer_addr}/metrics");
         let health_url = format!("http://{peer_addr}/health");
 
-        let healthy = reqwest_get_ok(&health_url).await;
+        let healthy = answers_200(&health_url).await;
         let metrics_text = reqwest_get_body(&metrics_url).await.unwrap_or_default();
         let summary = parse_summary(&metrics_text);
 
@@ -270,11 +272,11 @@ fn parse_summary(text: &str) -> NodeSummary {
     summary
 }
 
-/// Simple HTTP GET that returns true if response contains "OK" or HTTP 200.
-async fn reqwest_get_ok(url: &str) -> bool {
-    reqwest_get_body(url)
-        .await
-        .is_some_and(|body| body.contains("OK") || !body.is_empty())
+/// Whether a GET of `url` is answered with 200. What the body says does not count.
+async fn answers_200(url: &str) -> bool {
+    let answer = tokio::time::timeout(ANSWER_WITHIN, get(url)).await;
+    let status = answer.ok().flatten().as_deref().and_then(http_status_of);
+    status == Some(200)
 }
 
 /// How long a node may take for its whole answer. One whose process hangs still takes
@@ -283,12 +285,16 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// Simple HTTP GET that returns the body as a string.
 pub(crate) async fn reqwest_get_body(url: &str) -> Option<String> {
-    let answer = tokio::time::timeout(ANSWER_WITHIN, get_body(url));
-    answer.await.ok().flatten()
+    let answer = tokio::time::timeout(ANSWER_WITHIN, get(url));
+    let text = answer.await.ok().flatten()?;
+    // Skip HTTP headers.
+    let body_start = text.find("\r\n\r\n").map(|i| i + 4)?;
+    Some(text[body_start..].to_string())
 }
 
+/// The whole answer: status line, headers and body.
 #[allow(clippy::items_after_statements)]
-async fn get_body(url: &str) -> Option<String> {
+async fn get(url: &str) -> Option<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let stream = tokio::time::timeout(
@@ -310,10 +316,7 @@ async fn get_body(url: &str) -> Option<String> {
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.ok()?;
 
-    let text = String::from_utf8_lossy(&buf);
-    // Skip HTTP headers.
-    let body_start = text.find("\r\n\r\n").map(|i| i + 4)?;
-    Some(text[body_start..].to_string())
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn extract_host_port(url: &str) -> Option<String> {
@@ -354,6 +357,35 @@ kiseki_shard_delta_count{shard="shard-2"} 200
         assert_eq!(s.transport_connections, 5);
         assert_eq!(s.gateway_requests, 30);
         assert_eq!(s.shard_deltas, 300);
+    }
+
+    /// A node that says itself that it is not ready has a body too.
+    #[tokio::test]
+    async fn a_node_is_healthy_only_if_its_health_answers_200() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, healthy) in [
+            ("200 OK", true),
+            ("503 Service Unavailable", false),
+            ("404 Not Found", false),
+            ("500 Internal Server Error", false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = listener.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut asked = [0; 1024];
+                    let _ = stream.read(&mut asked).await;
+                    let body = "OK or 200, whatever it says";
+                    let length = body.len();
+                    let answer =
+                        format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n{body}");
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                }
+            });
+            let agg = MetricsAggregator::new("127.0.0.1:9090".into(), 10);
+            agg.scrape_peer(&peer).await;
+            assert_eq!(agg.all_snapshots().await[0].healthy, healthy, "{status}");
+        }
     }
 
     #[test]

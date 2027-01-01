@@ -9,7 +9,6 @@ use tonic::Status;
 
 use super::StorageAdminGrpc;
 use crate::devices::{state_of, written, Devices, NotBegun};
-use crate::pool_overrides::PoolThresholds;
 
 /// As the pools name them.
 fn class(medium: DetectedMedium) -> &'static str {
@@ -90,12 +89,8 @@ fn refusal(e: &DeviceError) -> Status {
 
 impl StorageAdminGrpc {
     /// The pool, with the number of this node's devices that its data can go to.
-    pub(super) fn pool_info(
-        &self,
-        pool: &AffinityPool,
-        overrides: Option<PoolThresholds>,
-    ) -> pb::PoolInfo {
-        let mut told = super::pool_to_proto_with_overrides(pool, overrides);
+    pub(super) fn pool_info(&self, pool: &AffinityPool) -> pb::PoolInfo {
+        let mut told = super::pool_to_proto(pool);
         if let Some(devices) = &self.devices {
             let tier = match pool.device_class {
                 DeviceClass::NvmeSsd => Some(StorageTier::Fast),

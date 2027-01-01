@@ -339,7 +339,7 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
   Scenario: Tuning is for cluster admins, and each change is audited with the admin's identity (I-A6)
     Given a 1-node mTLS cluster started for this scenario
     Then SetTuningParams with a tenant certificate is refused as PERMISSION_DENIED
-    When cluster admin "ops-alice" raises gc_interval_s by 60 over mTLS
+    When cluster admin "ops-alice" raises rebalance_rate_mb_s by 60 over mTLS
     Then node-1's audit log records that change by "CN=ops-alice"
 
   # ADR-025 §H5, D29f (owner, 2026-12-18): the SRE roles' OU strings are

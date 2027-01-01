@@ -1,0 +1,135 @@
+name: End to end
+
+# The servers in containers, and the protocols spoken to them from outside.
+# `release.yml` calls it, and no release is made without it. To run it for a
+# branch that has no release: push to `e2e/<name>`, or start it by hand.
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: ["e2e/**"]
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-Dwarnings"
+
+jobs:
+  e2e:
+    name: E2E Integration
+    runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 45
+    env:
+      # Release run 27322282644: FUSE-in-docker and kernel NFS/pNFS
+      # mounts are infrastructure-infeasible on standard 2-vCPU runners
+      # (180 s docker timeouts, fixture-setup ERRORs). conftest.py's
+      # skip_on_ci_small gates exactly those tests here; they remain
+      # required on dev boxes (the suite's ground truth). Client-side
+      # time budgets are separately scaled ×6 via helpers/budgets.py,
+      # keyed off the CI=true env GitHub Actions already sets.
+      E2E_RUNNER_CLASS: ci-small
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install protoc
+        uses: ./.github/actions/install-deps
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build kiseki-server
+        run: cargo build --bin kiseki-server --locked
+
+      - name: Build Docker image
+        run: docker compose build
+
+      - name: Start server
+        run: docker compose up -d
+
+      - name: Wait for health
+        run: |
+          for i in $(seq 1 30); do
+            if docker compose exec -T kiseki-server timeout 1 bash -c 'echo > /dev/tcp/127.0.0.1/9100' 2>/dev/null; then
+              echo "Server healthy after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Install Python deps
+        # Install from the e2e crate's pyproject.toml so dep updates
+        # (e.g. the `requests` add for S3 / Vault / Keycloak / tracing
+        # tests) land here automatically. Fallback list mirrors current
+        # pyproject.toml so a transient project-install failure still
+        # gives a working test environment.
+        run: |
+          pip install --quiet ./tests/e2e \
+            || pip install --quiet grpcio grpcio-tools protobuf pytest \
+                                   tenacity pydantic structlog requests
+
+      - name: Run single-node e2e tests
+        working-directory: tests/e2e
+        # Ignore the 3-node test files. They use the `cluster` fixture,
+        # which calls `docker compose down -v` to clear any single-node
+        # stack before bringing up the 3-node one — that wipes the
+        # kiseki-server container + volume mid-run, and every subsequent
+        # single-node test fails connection-refused. Keep this list in
+        # sync with the multi-node phase below.
+        run: |
+          pytest -ra --tb=short \
+            --ignore=test_multi_node.py \
+            --ignore=test_multi_node_resilience.py \
+            --ignore=test_cross_node_replication.py
+
+      - name: Teardown single-node
+        run: docker compose down -v
+
+      - name: Run multi-node e2e tests
+        working-directory: tests/e2e
+        env:
+          # helpers/cluster.py:stop_cluster dumps `docker compose logs` here
+          # *before* `down -v` runs. Without that the post-pytest "Collect
+          # logs" step sees an empty `docker ps -a` because the per-module
+          # fixture has already torn down the cluster.
+          KISEKI_E2E_LOG_DUMP_DIR: /tmp/kiseki-e2e-logs
+        run: |
+          mkdir -p /tmp/kiseki-e2e-logs
+          pytest -ra --tb=short \
+            test_multi_node.py \
+            test_multi_node_resilience.py \
+            test_cross_node_replication.py
+
+      - name: Collect logs on failure
+        if: failure()
+        # Two sources of logs: the in-test dumps from KISEKI_E2E_LOG_DUMP_DIR
+        # (captured *before* fixture teardown), and the post-hoc compose logs
+        # if anything is still alive at this point.
+        run: |
+          set +e
+          echo "=== docker ps -a ==="
+          docker ps -a
+          echo "=== in-test log dumps ==="
+          ls -la /tmp/kiseki-e2e-logs/ 2>/dev/null || echo "(no dumps written)"
+          for f in /tmp/kiseki-e2e-logs/*.log; do
+            [ -f "$f" ] || continue
+            echo "--- $f ---"
+            cat "$f"
+          done
+          echo "=== single-node compose logs (post-hoc) ==="
+          docker compose logs --no-color || true
+          echo "=== 3-node compose logs (post-hoc) ==="
+          docker compose -f docker-compose.3node.yml logs --no-color || true
+
+      - name: Upload e2e log dumps
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-cluster-logs
+          path: /tmp/kiseki-e2e-logs/
+          if-no-files-found: warn
+
+      - name: Teardown
+        if: always()
+        run: docker compose -f docker-compose.3node.yml down -v 2>/dev/null; docker compose down -v 2>/dev/null; true

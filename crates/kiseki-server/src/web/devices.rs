@@ -112,16 +112,6 @@ pub(super) async fn list(Query(q): Query<HashMap<String, String>>) -> Answer {
     either(ask.await)
 }
 
-/// `POST /admin/storage/devices/add`: refused, with what to do instead.
-pub(super) async fn add() -> Answer {
-    let ask = async {
-        let ask = pb::AddDeviceRequest::default();
-        node().await?.add_device(ask).await.map_err(refused)?;
-        Ok(json!({}))
-    };
-    either(ask.await)
-}
-
 /// `POST /admin/storage/devices/remove` with `{"device_id"}`.
 pub(super) async fn remove(body: String) -> Answer {
     let ask = async {

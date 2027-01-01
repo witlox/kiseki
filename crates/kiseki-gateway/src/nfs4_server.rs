@@ -1214,7 +1214,6 @@ async fn op_getattr<G: GatewayOps>(
         crate::nfs_ops::NfsAttrs {
             size: 0,
             fileid: 1,
-            change: 1,
             ..crate::nfs_ops::directory_attrs(&fh)
         }
     } else {

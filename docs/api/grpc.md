@@ -219,7 +219,7 @@ A hint is counted and answered. No storage decision uses one yet.
 `KISEKI_STORAGE_ENDPOINT`.
 **Provider**: `kiseki-server`
 **Consumers**: cluster admin via the `kiseki-storage` CLI; programmatic admin tooling
-**Status**: 42 RPCs defined in `storage_admin.proto`, all handled by `kiseki-server`. The table has the main ones
+**Status**: 47 RPCs defined in `storage_admin.proto`, served by `kiseki-server`. Five are not built and answer `UNIMPLEMENTED` with the reason: `AddDevice`, `SetPoolThresholds`, `RebalancePool`, `DeviceHealth` and `IOStats`. The table has the main ones
 
 | RPC | Type | Description |
 |---|---|---|
@@ -230,10 +230,10 @@ A hint is counted and answered. No storage decision uses one yet.
 | `AddDevice` | Unary | `UNIMPLEMENTED`: a node gets its devices by `KISEKI_RAW_DEVICES` |
 | `RemoveDevice` | Unary | Whether a device may be taken out, and which disk it is. Refused unless it was evacuated and nothing is on it (I-D5) |
 | `EvacuateDevice` / `CancelEvacuation` | Unary | Move all that is on a device to the others of the node, or stop that |
-| `ListPools` / `GetPool` / `PoolStatus` | Unary | Query affinity pools (PoolStatus also returns capacity_state ∈ ok/warning/critical/readonly) |
+| `ListPools` / `GetPool` / `PoolStatus` | Unary | Query affinity pools (PoolStatus also returns capacity_state ∈ ok/warning/critical/readonly, from 70, 85 and 95 %; nothing acts on it) |
 | `CreatePool` / `SetPoolDurability` | Unary | Pool lifecycle (durability change rejected when pool is non-empty) |
-| `SetPoolThresholds` | Unary | Per-pool capacity thresholds; ADR-024 defaults when unset |
-| `RebalancePool` | Unary | Trigger pool rebalance; returns rebalance_id |
+| `SetPoolThresholds` | Unary | `UNIMPLEMENTED`: nothing acts on thresholds |
+| `RebalancePool` | Unary | `UNIMPLEMENTED`: use `EvacuateDevice` to move data off a device |
 | `ListShards` / `GetShard` | Unary | Query shard state (members, leader, last_applied) |
 | `SplitShard` | Unary | Shard split per ADR-033 |
 | `MergeShards` | Unary | Merges two adjacent shards, named in either order (ADR-034 §2a). The upper one takes the keys of both and is the answer; the lower one stays listed with an empty range. Refused if it would leave fewer than 1.5 shards per node (I-L11), or without a control plane |
@@ -241,10 +241,10 @@ A hint is counted and answered. No storage decision uses one yet.
 | `SetMergesByItself` | Unary | When two shards are merged by themselves (ADR-034 §4a). `GetSplitsByItself` shows it |
 | `SetShardMaintenance` | Unary | One shard takes no new writes until it is turned off (I-O6; ADR-025). For the leader of the control plane; `ControlService.SetMaintenanceMode` is for the whole cluster |
 | `GetMaintenanceMode` | Unary | What is in maintenance, and what each node says of it. Any node answers |
-| `GetTuningParams` / `SetTuningParams` | Unary | Cluster-wide tuning (8 parameters; persisted to fjall when KISEKI_DATA_DIR is set) |
+| `GetTuningParams` / `SetTuningParams` | Unary | 8 parameters of the node that is asked, stored there. Only `rebalance_rate_mb_s` can be changed; a change of another one is `UNIMPLEMENTED`, as nothing reads it |
 | `TriggerScrub` / `RepairChunk` / `ListRepairs` | Unary | On-demand integrity ops + history ring (4096 records) |
-| `DeviceHealth` | Server streaming | Live device-state-transition events (broadcast(1024)) |
-| `IOStats` | Server streaming | Periodic I/O stats samples (broadcast(1024)) |
+| `DeviceHealth` | Server streaming | `UNIMPLEMENTED`: use `ListDevices` |
+| `IOStats` | Server streaming | `UNIMPLEMENTED`: use `/metrics` of each node |
 
 **Observability**: every RPC emits `StorageAdminService.<RpcName>` OTEL span and bumps `kiseki_storage_admin_calls_total{rpc, outcome}` (outcome ∈ ok / client_error / server_error / unimplemented).
 
@@ -253,16 +253,13 @@ responses carry `committed_at_log_index = 0`. Raft replication of these
 mutations through the cluster control shard is a follow-up documented in
 `specs/implementation/adr-025-storage-admin-api.md`.
 
-**Producer wiring**: the `DeviceHealth` and `IOStats` channels exist and
-admin clients can subscribe, but no production code publishes to them.
-The streams hold open subscriptions and emit nothing.
-
 ---
 
 ## Other services
 
 - **AdminService** (`admin.proto`, served on 9100): `CreateSnapshot`,
-  `RestoreSnapshot`, `ListSnapshots`.
+  `RestoreSnapshot`, `ListSnapshots`. All three answer `UNIMPLEMENTED`:
+  there is [no backup](../admin/backup-recovery.md) yet.
 - **ClusterChunkService** (`cluster_chunks.proto`, served on 9100):
   node-to-node fragment RPCs `PutFragment`, `GetFragment`,
   `DeleteFragment`, `HasFragment`, `Reseal`. When a TLS bundle is configured the

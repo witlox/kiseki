@@ -22372,4 +22372,74 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
 - *Steps (3) and (4) above are built*, and not moved to the backlog.
 
 **Phase 31, cleaning up (owner, 2027-01-01), once the steps above are done:** (1) each function that the servers offer can be called from the command line tools; (2) the same for the UI, which grows; (3) stale tests go; (4) issues that are fixed are closed; (5) the docs are put in order: what is missing is added, and what is stale, outdated or misleading goes. Then the whole suite, the end-to-end tests among it, has to pass. Then a release (owner, 2027-01-01): `release.yml` makes the tag, and `scripts/set-version.sh` counts the commits. What is set by hand is the base version in `Cargo.toml`, the year and the number of the latest ADR: 2027.60, unless another ADR comes before that.
-- *For the release (looked up 2027-01-01):* the end-to-end suite last ran on 2026-06-15, in the run that made v2026.43.931 (27543655150, its job passed), and not in May as `CLAUDE.md` says. The first job of `release.yml` may take 20 minutes, and the full suite of scenarios alone takes longer now.
+- *For the release (looked up 2027-01-01, corrected the same night):* the end-to-end suite last ran on 2026-12-16, locally, with 34 passed and 1 failed (#375, Phase 24 above); the last run in `release.yml` that passed is of 2026-06-15 (27543655150), and the three weekly runs after it failed. I had written here that June was the last run, from a list of CI runs alone. So the suite has to be run early in Phase 31 and not at its end. The first job of `release.yml` may take 20 minutes, and the full suite of scenarios alone takes longer now.
+
+### The programme is closed (2027-01-01, 23:30)
+
+**Merged last:** #704 (a retired key is destroyed, `ffe8f921`), #706 (the keyserver that never slept, `059606f4`; 481 of 481 scenarios), #705 (holds that follow from a HIPAA tag, `5e3b98a3`; 483 of 483), #707 (an audit receiver of its own, and the pipeline of a tenant that is gone, `267bcc84`; 484 of 484).
+
+**Where it ends:**
+- 52 safety lemmas: 30 ENFORCED, 22 WIRED, 0 UNBUILT. The 22 are those whose decision is not in our code, or is the act of recording (D42).
+- All 161 proven functions are in a shipped program, and CI asks the linker on every PR.
+- Every feature that had a proof and no use was built; only proofs that others had superseded were retired.
+- *Not reached, and said so:* (P) is stated and not proved; the lemmas are hypotheses of the theorem; 71 of 232 invariants are claimed by no unit or module.
+
+**Defaults that the owner has not been asked about yet** (each can be reversed):
+- A tenant tagged only HIPAA can have its key destroyed without a hold, an override or a reason, as ADR-010 §3 says.
+- Kept objects over 256 MiB are kept, and cannot be given a name again (`NAMED_AGAIN_MAX`).
+- A tenant is "gone" when its key is destroyed and nothing was confirmed for 7 days.
+
+#### Backlog
+
+One list, in the order of what it may cost. The details are in the entries of the PRs named in this file, under "owed" and "known limits".
+1. *Safety and availability:* an evicted node keeps its seat in the control plane (planned after step 3 below); writes that the log refuses leak chunk references; a revoked certificate does not end a stream that is open, and a changed revocation list is read at start only; gRPC listeners and S3 have no limit of connections; a node that was down gets what it missed with the next scrub only; a snapshot is encoded while the state is locked.
+2. *Missing features:* a backup of a cluster's data; rename across shards, which `mv` does by copying and so loses the list of rights and the owner; conditional DELETE and copy, DeleteBucket; placement on part of the nodes only (D28g, stage 2); quotas per tier, project and workload; precise reclaim under a hold set by hand; the cluster's own event stream to a receiver (#336); leases in the client library; moving data between the devices of a pool.
+3. *S3 and NFS details:* user metadata is dropped without a word; a PUT of 5 GiB is held in memory; `Content-MD5` is not looked at; an upload across a key rotation (D35b); an NFSv4 lock outlives a `write` right that was withdrawn; no reply cache for NFSv3.
+4. *Cost with many objects:* lists of a namespace read all rows of a shard; pages of the native `ListObjects`.
+5. *Never run:* CXI hardware, RDMA, nodes of two versions, tlshd and rpc.gssd, real load on real machines since 2026-05.
+6. *Open issues on GitHub:* 53, each checked on 2027-01-01 (see below).
+
+### Phase 31: what was found, and the order of work (2027-01-01)
+
+**Found by reading the command line tools and the UI** (a review of all 210 RPCs and all HTTP routes; nothing was run; what is marked † I looked up again in the code myself):
+- † *Commands that say "done" and do nothing.* `kiseki-admin backup` and `scrub` write an event and answer "initiated". `snapshot create` makes a snapshot of no shards, over HTTP and over gRPC. So nobody has a backup who thinks so. By the review also: `pool rebalance` records the request and no worker exists; `pool set-threshold` and 7 of 8 tuning parameters keep a number that nothing reads; `kiseki-server status` prints zeros.
+- † *On a cluster with TLS no shipped tool can manage devices, pools, splits and merges by hand.* `kiseki-storage` has no TLS and is in no release, and the HTTP bridge behind `kiseki-admin` calls its own node without TLS (F2 above).
+- † *Organizations, projects and workloads are kept in the memory of one node.* They are gone after a restart, and the other nodes don't know them.
+- *Access requests* (I-T4) cannot be made, approved or refused with any tool, though the refusal says to make one.
+- † *The UI loads its scripts from two other hosts.* By the review also: nobody can sign in with a browser, its four buttons do nothing, and a node that answers "not healthy" is shown as healthy.
+
+**Order, by what hurts an operator most** (architect defaults; the owner may reverse any):
+1. *Nothing says "done" that did nothing.* Commands, routes and buttons without an effect go, and the docs say what there is no tool for, backups first. To build a backup is a feature of its own and goes to the backlog.
+2. *One tool, with certificates.* The verbs of `kiseki-storage` go into `kiseki-admin` over mTLS, so that the audit log names who did it. `kiseki-storage` and the HTTP bridge are retired. What is about one node (devices, tuning) is asked of that node.
+3. *Tenants are in the control plane*, the same on every node, and there after a restart. Then `tenant` goes over mTLS too.
+4. *`access request|approve|deny|list`, and `retention-hold list`.* Two new RPCs.
+5. *The UI:* its scripts come from the server itself; it is served over TLS and one signs in with a certificate; then panels that only show: health, drains, devices, quotas, keys, audit pipeline, holds, shards. Keys, break-glass, forced removal, access and holds are not offered in a browser.
+6. *RPCs that nothing serves* go out of the protos, `AuditExportService` and `TenantKeyService`, after a look at the ADRs that name them. What is specified and has nothing in its place stays, and is marked as not built.
+7. Stale tests, fixed issues, docs, release.
+
+No commands for flavors, federation peers and compliance tags set later: there is nothing behind them, and a command would say that there is.
+
+**Issues and escalations, checked against the code (2027-01-01).** Two readers judged all 65 open issues and the 37 escalations that are not plainly closed; I looked up each function, test and scenario that they name as evidence before closing anything.
+- *Closed as done:* #223, #248, #337, #339, #543, #545, #546, #549, #552, #554, #562. *Closed as built in another way:* #173. That leaves 53.
+- *Cannot be judged without a run:* #64, #65, #125, #131, #139, #163, #230, #231, #261, #375, #548. #64, #65, #131 and #139 need a mount by a real kernel, which the end-to-end suite has.
+- *15 escalations are fixed, and their Status lines are out of date.* They are corrected with the docs (step 7).
+
+**Found on the way, and added to the work:**
+- *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.
+- *The release leaves the keyserver out.* `release.yml` builds `kiseki-keyserver` and does not package it. Without it there is no production cluster. Part of the release step.
+- *The install in the docs makes no production cluster:* its unit files and examples have no keyservers, and most have no TLS. Rewritten in step 7.
+- *48 of the 4,731 patches with planted bugs do not apply any more*, and no gate says so. They are made again or removed, and a gate then keeps it at none (step 7).
+- *An evicted node keeps its seat in the control plane* (escalation 2026-12-28): with three seats, one more failure stops it. After step 3, which works in the same place.
+- *`KISEKI_RAFT_FAKE_RTT_US`*, a setting for tests, is read by a server under `production` too. Step 1b: refused there, as the other settings for tests are.
+
+**Step 3, design (architect, 2027-01-01; read, not built).** What the order above says about tenants is corrected by it:
+- *A tenant exists by its certificate.* No path to data and no other setting asks for a record of it, so none may be demanded. A record gives a tenant a name in lists and the tags it begins with.
+- *One new command, `CreateOrganization`* (id, name, tags), at the end of the list of commands. The tags go into `tenant_tags`, where they are already. A name is unique and has at most 128 bytes; there are at most 4,096 records. An older node stops its control plane when it meets the command, so all nodes are upgraded first.
+- *Projects and workloads* (default O1): nothing names one, and their quotas and tags are refused already (G62). To make one answers UNIMPLEMENTED until a credential can name one. They are not kept for show.
+- *The name of an organization* (O2) is in clear in the control plane, as its id is, and never in audit records, logs or errors (owner: ids only).
+- *No delete and no new name* (O3): a deleted record would stop nothing. What ends a tenant is the destruction of its key.
+- *A single node* refuses (FAILED_PRECONDITION), as it does for quotas and compression.
+- *`tenant create-namespace` makes no bucket*, only a row in the memory of one node; it goes, and `tenant namespaces` reads the replicated map.
+- `access …` (step 4) comes in the same piece of work, because reads inside a tenant need an approval that no tool can give today.
+
+**The release workflow in parts (2027-01-01).** The slow unit tests, all scenarios and the end-to-end suite are workflows of their own, which `release.yml` calls and waits for. The keyserver is in the package. The end-to-end suite can be run for a branch now (`e2e/<name>`); first run 53207593184. Locally it cannot run before the machine is started again: the modules of the running kernel (7.3.9) are gone since an update, and Docker needs one of them. The six places that skip tests of kernel mounts on GitHub make that local run necessary too.
