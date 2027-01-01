@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -255,7 +255,6 @@
+             match self.holds(sent, tenant).await {
+                 Ok(until) => until,
+                 Err(why) => {
+-                    attempt.failed();
+                     return Err(self.does_not_hold(&why, peer));
+                 }
+             }

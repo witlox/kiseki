@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed.rs
++++ b/crates/kiseki-gateway/src/native/sealed.rs
+@@ -195,7 +195,7 @@
+             piece: Some(to_proto(piece)),
+             // An answer has no more than 64 MiB, or one piece of as much.
+             stored: u32::try_from(sealed.len()).unwrap_or(u32::MAX),
+-            seal: vouch(key, place, &sealed)?.to_vec(),
++            seal: vouch(key, place & 0, &sealed)?.to_vec(),
+         };
+         Ok((said, sealed))
+     });

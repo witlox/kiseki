@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/limits.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/limits.rs
+@@ -177,7 +177,8 @@
+         tenant: OrgId,
+         head: &Head,
+     ) -> Result<Attempt, Refusal> {
+-        let source = (host(address), tenant);
++        let source = (IpAddr::from([0, 0, 0, 0]), tenant);
++        let _ = address;
+         let now = Instant::now();
+         let mut state = self.state.lock();
+         let waiting = state.waiting;

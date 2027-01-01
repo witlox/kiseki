@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/sealed_link.rs
++++ b/crates/kiseki-client/src/sealed_link.rs
+@@ -116,7 +116,7 @@
+                 // One file may be replaced, and the other not yet. That does not take long, and
+                 // with files that stay wrong there is no use in more keys.
+                 Err(why) if Instant::now() + AGAIN_AFTER >= until => {
+-                    return Err(Ends::ForGood(why))
++                    return Err(Ends::AskAnew(why))
+                 }
+                 Err(_) => {
+                     tokio::time::sleep(AGAIN_AFTER).await;

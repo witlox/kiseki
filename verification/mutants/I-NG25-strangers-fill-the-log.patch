@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/check.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/check.rs
+@@ -39,7 +39,7 @@
+     /// fill the log.
+     pub(crate) const fn on_record(&self) -> Option<&'static str> {
+         match self {
+-            Self::Chain => None,
++            Self::Chain => Some("ATTESTATION_CHAIN"),
+             Self::Certificate(tag) => Some(tag),
+             Self::Name => Some("ATTESTATION_SAN_MISMATCH"),
+             Self::OthersTicket => Some("TICKET_OF_ANOTHER_TENANT"),

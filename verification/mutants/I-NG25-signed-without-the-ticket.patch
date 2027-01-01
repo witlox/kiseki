@@ -1,0 +1,11 @@
+--- a/crates/kiseki-proto/src/attestation.rs
++++ b/crates/kiseki-proto/src/attestation.rs
+@@ -143,7 +143,7 @@
+         bytes.push(CXI_ATTESTATION_VERSION);
+         bytes.extend(name.as_bytes());
+         bytes.extend(issued_at_ms.to_be_bytes());
+-        bytes.extend(nonce);
++        let _ = nonce;
+         bytes
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/sealed_link.rs
++++ b/crates/kiseki-client/src/sealed_link.rs
+@@ -147,7 +147,7 @@
+                 Err(why) => why.to_string(),
+             };
+             let why = format!("the sealed link at {address}: {why}");
+-            if Instant::now() + AGAIN_AFTER >= until {
++            if Instant::now() + AGAIN_AFTER >= until || true {
+                 return Err(Ends::AskAnew(why));
+             }
+             tokio::time::sleep(AGAIN_AFTER).await;

@@ -27,6 +27,36 @@ pub fn random_key() -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     Ok(key)
 }
 
+/// What shows that `sealed` is, byte for byte, what the holder of `key` sent as the piece at `place`
+/// of an answer (ADR-056 L3): the tag of AES-256-GCM over no content, with the piece as the data
+/// that goes along. Who knows the piece's own key can make another ciphertext that opens; without
+/// this key they cannot make this. The key is random, and for one answer.
+///
+/// # Errors
+/// The library cannot do it.
+pub fn vouch(
+    key: &Zeroizing<[u8; 32]>,
+    place: u32,
+    sealed: &[u8],
+) -> Result<[u8; 16], CryptoError> {
+    let tag = Aead::new().seal_with_nonce(key, at(place), &[], sealed)?;
+    tag.try_into()
+        .map_err(|_| CryptoError::AuthenticationFailed)
+}
+
+/// Whether `tag` is what [`vouch`] made for it.
+#[must_use]
+pub fn is_vouched(key: &Zeroizing<[u8; 32]>, place: u32, sealed: &[u8], tag: &[u8; 16]) -> bool {
+    Aead::new().open(key, &at(place), tag, sealed).is_ok()
+}
+
+/// Both sides know it, so it is not sent, and a piece in another's place does not pass.
+fn at(place: u32) -> [u8; GCM_NONCE_LEN] {
+    let mut nonce = [0; GCM_NONCE_LEN];
+    nonce[GCM_NONCE_LEN - 4..].copy_from_slice(&place.to_be_bytes());
+    nonce
+}
+
 /// AEAD wrapper around `aws-lc-rs` AES-256-GCM.
 pub struct Aead {
     _private: (),
@@ -124,5 +154,35 @@ impl Aead {
 impl Default for Aead {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another ciphertext, place, key or seal does not pass.
+    #[test]
+    fn only_what_was_vouched_for_passes() {
+        let (key, other) = (random_key().unwrap(), random_key().unwrap());
+        for piece in [&b""[..], b"some ciphertext"] {
+            let seal = vouch(&key, 1, piece).unwrap();
+            assert!(is_vouched(&key, 1, piece, &seal));
+            assert!(!is_vouched(&other, 1, piece, &seal));
+            assert!(!is_vouched(&key, 1 << 24, piece, &seal));
+            assert!(!is_vouched(&key, 1, &[piece, b"x"].concat(), &seal));
+            let mut changed = seal;
+            changed[15] ^= 1;
+            assert!(!is_vouched(&key, 1, piece, &changed));
+        }
+    }
+
+    /// Another program has to make the same (ADR-056 L3).
+    #[test]
+    fn a_seal_is_the_tag_over_no_content() {
+        let key = Zeroizing::new([7; 32]);
+        let at = [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4];
+        let tag = Aead::new().seal_with_nonce(&key, at, &[], b"piece");
+        assert_eq!(vouch(&key, 0x0102_0304, b"piece").unwrap(), *tag.unwrap());
     }
 }

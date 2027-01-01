@@ -16,12 +16,12 @@ use super::s3_keys::{admin, admin_with, rights_file, OPEN};
 use crate::KisekiWorld;
 
 const PATIENCE: Duration = Duration::from_secs(60);
-const NODES: [u64; 3] = [1, 2, 3];
-const NAME: &str = "in/parts";
+pub(super) const NODES: [u64; 3] = [1, 2, 3];
+pub(super) const NAME: &str = "in/parts";
 const WITHOUT: &str = "clients get no keys in this bucket";
 
 /// Two parts, of which each is a chunk, and a last one that is kept inline.
-fn parts() -> [Vec<u8>; 3] {
+pub(super) fn parts() -> [Vec<u8>; 3] {
     [5_300_000, 5_250_000, 700].map(|len: u32| {
         let byte = |n: u32| u8::try_from((n ^ (n >> 7) ^ len) % 251).unwrap();
         (0..len).map(byte).collect()
@@ -51,7 +51,7 @@ fn get(w: &KisekiWorld, node: u64, options: &[&str]) -> Result<Vec<u8>, String> 
 }
 
 /// Until `node` answers as `is` says.
-async fn until(
+pub(super) async fn until(
     w: &KisekiWorld,
     node: u64,
     options: &[&str],
@@ -69,7 +69,7 @@ async fn until(
     }
 }
 
-fn is_whole(got: &Result<Vec<u8>, String>) -> bool {
+pub(super) fn is_whole(got: &Result<Vec<u8>, String>) -> bool {
     got.as_ref()
         .is_ok_and(|content| *content == parts().concat())
 }
@@ -134,6 +134,10 @@ async fn when_too_early(w: &mut KisekiWorld) {
 
 #[when("the tenant's admin accepts it, and the cluster admin turns it on")]
 async fn when_allowed(w: &mut KisekiWorld) {
+    allow(w);
+}
+
+pub(super) fn allow(w: &KisekiWorld) {
     let (tenant, bucket) = (w.bounded.tenant.to_string(), w.bounded.bucket.clone());
     admin(w, &tenant, 0, &["client-keys", "accept", &bucket]).expect("accepted");
     as_cluster_admin(w, &["client-keys", "on", &bucket]).expect("turned on");

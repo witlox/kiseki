@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/limits.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/limits.rs
+@@ -285,7 +285,6 @@
+ impl Drop for Attempt {
+     fn drop(&mut self) {
+         self.seen(|seen| {
+-            seen.links -= 1;
+             seen.last = Instant::now();
+         });
+     }

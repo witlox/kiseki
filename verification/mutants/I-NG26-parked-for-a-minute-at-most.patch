@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/limits.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/limits.rs
+@@ -216,7 +216,7 @@
+         if sources.len() < self.most {
+             return Ok(());
+         }
+-        let keep = WINDOW.max(self.limits.cooldown);
++        let keep = WINDOW;
+         sources.retain(|_, seen| seen.links > 0 || now - seen.last < keep);
+         if sources.len() < self.most {
+             return Ok(());

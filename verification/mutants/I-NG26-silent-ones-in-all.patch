@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -163,7 +163,7 @@
+             let oldest = silent.connected.iter().position(of_host);
+             oldest.map(|at| silent.connected.remove(at));
+         }
+-        if silent.connected.len() >= SILENT {
++        if false {
+             silent.connected.pop_front();
+         }
+         let id = silent.next;

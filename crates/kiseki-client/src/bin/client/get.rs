@@ -4,7 +4,9 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use kiseki_client::object_reader::ObjectReader;
+use kiseki_client::object_reader::{By, ObjectReader};
+use kiseki_client::sealed_link::Fetcher;
+use kiseki_client::tls_files::TlsFiles;
 use kiseki_common::ids::NamespaceId;
 
 use super::Cluster;
@@ -15,16 +17,20 @@ struct Get {
     name: String,
     file: Option<PathBuf>,
     opens_here: bool,
+    /// The content comes over the nodes' sealed links.
+    by_link: bool,
 }
 
 impl Get {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut cluster = Cluster::of_the_environment();
-        let (mut words, mut opens_here) = (Vec::new(), false);
+        let (mut words, mut opens_here, mut by_link) = (Vec::new(), false, false);
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             if arg == "--decrypt-here" {
                 opens_here = true;
+            } else if arg == "--sealed-link" {
+                by_link = true;
             } else if arg.starts_with("--") {
                 let value = args.next().ok_or_else(|| format!("{arg} takes a value"))?;
                 if !cluster.takes(arg, value) {
@@ -33,6 +39,11 @@ impl Get {
             } else {
                 words.push(arg);
             }
+        }
+        if by_link && !opens_here {
+            return Err(
+                "--sealed-link needs --decrypt-here: only sealed content goes over it".into(),
+            );
         }
         let (object, file) = match words[..] {
             [object] => (object, None),
@@ -48,6 +59,7 @@ impl Get {
             name: name.to_owned(),
             file,
             opens_here,
+            by_link,
         })
     }
 }
@@ -56,11 +68,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let get = Get::parse(args)?;
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     runtime.block_on(async {
+        let Cluster { ca, cert, key, .. } = &get.cluster;
+        let files = TlsFiles::of(ca.clone(), cert.clone(), key.clone())?;
         let (server, tenant) = get.cluster.connected().await?;
+        let by = match (get.opens_here, get.by_link) {
+            (false, _) => By::Nodes,
+            (true, false) => By::Keys,
+            (true, true) => {
+                let files = files.ok_or("--sealed-link needs --ca, --cert and --key")?;
+                By::Link(Fetcher::new(files, tenant).await?)
+            }
+        };
         // The rule by which the S3 gateway names a bucket.
         let bucket = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, get.bucket.as_bytes());
         let of = (tenant, NamespaceId(bucket));
-        let mut object = ObjectReader::new(server, of, &get.name, get.opens_here);
+        let mut object = ObjectReader::new(server, of, &get.name, by);
         let Some(file) = get.file else {
             return all_of(&mut object, &mut std::io::stdout().lock()).await;
         };
@@ -174,7 +196,9 @@ mod tests {
         let get = parsed("b/a/c f --decrypt-here --endpoint kiseki://h:1").unwrap();
         assert_eq!((get.bucket.as_str(), get.name.as_str()), ("b", "a/c"));
         assert_eq!(get.file.as_deref(), Some(Path::new("f")));
-        assert!(get.opens_here);
+        assert!(get.opens_here && !get.by_link);
+        let get = parsed("b/a --sealed-link --decrypt-here").unwrap();
+        assert!(get.opens_here && get.by_link);
         let get = parsed("b/a").unwrap();
         assert!(get.file.is_none() && !get.opens_here);
         for wrong in [
@@ -184,6 +208,7 @@ mod tests {
             "/a",
             "b/a f g",
             "b/a --sideways x",
+            "b/a --sealed-link",
             "b/a --ca",
         ] {
             assert!(parsed(wrong).is_err(), "{wrong}");

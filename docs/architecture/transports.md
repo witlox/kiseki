@@ -102,24 +102,33 @@ The tenant identity is the certificate's SAN URI
 - Each binding extracts the SAN at its own connection hook, and handlers
   read it through one interface (ADR-042 §5.1).
 
-**cxi.** Slingshot/Cassini auth-keys prove that a peer is a cluster
-member, not which tenant it acts for. Every libfabric/cxi connection
-therefore opens with a `CxiAttestationEnvelope`, checked before any
-other frame (I-NG25, glossary: *CXI attestation envelope*). The envelope
-carries:
+**Links without TLS.** Slingshot/Cassini auth-keys prove that a peer is a
+cluster member, not which tenant it acts for, and cxi has no TLS. ADR-056
+builds what such a link needs apart from the card: the *sealed link*.
+Tested over TCP, never run on CXI.
+
+A client that decrypts itself (`TrustedCompute`) asks over TLS for the
+keys of what it reads. With them it gets a seal over each ciphertext and
+a ticket. It opens the sealed link with a `CxiAttestationEnvelope`,
+checked before anything is served (I-NG25, glossary: *CXI attestation
+envelope*), which has:
 
 - the certificate chain;
 - the canonical SAN;
-- a timestamp and a nonce, for replay protection;
-- a signature over the message.
+- the time;
+- the ticket as its nonce, so that it is good once and at one node;
+- a signature over them.
 
-Four DoS controls run before the envelope is decoded (I-NG26):
-per-source rate limiting, size caps, a failure cooldown, and a bounded
-pool for signature verification.
+Then the ciphertext comes, and nothing else. The client takes no piece
+that its seal does not fit, so who can write to the link can only keep
+it from its content. Who shows no good ticket is turned away at once.
+Four limits run before the envelope is read (I-NG26): attempts of a
+source, lengths, a pause after failures, and a bounded pool for the
+checks. A source is an address and the ticket's tenant.
 
 **What the RDMA bindings carry (I-NG29).** Attestation authenticates a
 cxi link; it does not encrypt it, and neither binding encrypts its
-channel. So the ibverbs and libfabric/cxi bindings carry tenant data only
+channel, and nor does a sealed link over TCP. So they carry tenant data only
 as sealed envelopes: the sealed pieces of `TrustedCompute` reads and
 server-to-server chunk traffic, never the keys of such pieces. A `ServerOnly` response carries plaintext, so it is served
 only over gRPC/h2 or TCP-framed, both over TLS; a `ServerOnly` client on

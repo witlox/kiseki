@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/sealed_link.rs
++++ b/crates/kiseki-server/src/sealed_link.rs
+@@ -55,7 +55,7 @@
+                 }
+                 address
+             }
+-            None if is_nobodys || port == 0 => {
++            None if port == 0 && !is_nobodys => {
+                 return Err(format!(
+                     "{ADDR} is {at}, which no client can connect to: {ADVERTISE} has to say where \
+                      they find it"

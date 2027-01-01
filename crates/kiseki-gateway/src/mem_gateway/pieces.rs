@@ -24,6 +24,14 @@ pub(super) struct PieceAt {
     pub(super) len: usize,
 }
 
+impl PieceAt {
+    /// How long its ciphertext is.
+    fn stored(&self) -> u64 {
+        let packed = packed_len(&self.chunk.wrapped_secret);
+        packed.map_or(self.len as u64, u64::from)
+    }
+}
+
 /// The pieces of `comp` that have anything of `[start, end)`. That is not empty, and within the
 /// object.
 pub(super) fn pieces_at(comp: &Composition, start: usize, end: usize) -> Vec<PieceAt> {
@@ -84,6 +92,10 @@ pub struct SealedPart {
     pub pieces: Vec<SealedPiece>,
 }
 
+/// Whether there is room for so many bytes of ciphertext. It is asked before any is read, and again
+/// if the object has to be looked up again.
+pub type HasRoom<'a> = &'a (dyn Fn(u64) -> bool + Send + Sync);
+
 /// An answer has no more than this, unless it is one piece. That fits into a message of either
 /// binding.
 const IN_ONE_ANSWER: usize = 64 * 1024 * 1024;
@@ -127,9 +139,13 @@ impl InMemoryGateway {
     ///
     /// # Errors
     /// As a read. `PreconditionFailed`: the namespace is not one whose clients get keys.
-    /// `ServiceUnavailable`: this node cannot tell whether it is.
+    /// `ServiceUnavailable`: this node cannot tell whether it is, or has no room.
     /// `FileTooLarge`: a piece of it does not fit into an answer.
-    pub(super) async fn sealed_part(&self, req: &ReadRequest) -> Result<SealedPart, GatewayError> {
+    pub(super) async fn sealed_part(
+        &self,
+        req: &ReadRequest,
+        has_room: HasRoom<'_>,
+    ) -> Result<SealedPart, GatewayError> {
         let comp = self.readable(req).await?;
         let tenant = req.who.tenant();
         // After the read floor, so the control plane was asked as lately as for any read.
@@ -151,8 +167,14 @@ impl InMemoryGateway {
         }
         let size = usize::try_from(comp.size).unwrap_or(usize::MAX);
         let start = usize::try_from(req.offset).unwrap_or(usize::MAX);
+        let wanted = that_fit(pieces_at(&comp, start, size));
+        if !wanted.is_empty() && !has_room(wanted.iter().map(PieceAt::stored).sum()) {
+            return Err(GatewayError::ServiceUnavailable(
+                "this node keeps too much that is not fetched yet; try again".into(),
+            ));
+        }
         let mut pieces = Vec::new();
-        for at in that_fit(pieces_at(&comp, start, size)) {
+        for at in wanted {
             pieces.push(self.with_its_key(tenant, &comp, at).await?);
         }
         self.count_read(pieces.iter().map(|piece: &SealedPiece| piece.len).sum());
@@ -212,9 +234,7 @@ impl InMemoryGateway {
         }
         // The exact length: an EC stripe is filled up with zeros, and a ciphertext can end in
         // some (GH #107).
-        let stored = packed_len(&at.chunk.wrapped_secret);
-        let stored = stored.map_or(u64::try_from(at.len).ok(), |len| Some(u64::from(len)));
-        match self.chunks.read_chunk(chunk_id, stored).await {
+        match self.chunks.read_chunk(chunk_id, Some(at.stored())).await {
             Ok(sealed) => Ok(sealed),
             Err(e) => {
                 let shard = self.shard_of(comp)?;

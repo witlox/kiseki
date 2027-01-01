@@ -1,0 +1,17 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -192,13 +192,13 @@
+         // What has come counts, also if the connection was pushed out before this began.
+         let begun = tokio::select! {
+             biased;
+-            begun = begins => begun,
+             _ = ended => {
+                 if !is_counted {
+                     self.count_refused("pushed_out");
+                 }
+                 None
+             }
++            begun = begins => begun,
+         };
+         self.silent.lock().connected.retain(|(of, ..)| *of != id);
+         if let Some((head, tenant, attempt)) = begun {

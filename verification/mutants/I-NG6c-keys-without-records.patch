@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/native/sealed.rs
 +++ b/crates/kiseki-gateway/src/native/sealed.rs
-@@ -46,7 +46,7 @@
-             let ns = ns_from_proto(req.namespace_id.as_ref())?;
-             let against = if principal.valid_until_ms().is_none() {
-                 Some("keys are given only over a connection whose client certificate was checked")
--            } else if self.recording.is_none() {
-+            } else if false {
-                 Some("this server keeps no records of operations, and gives no keys")
-             } else {
-                 None
+@@ -138,7 +138,7 @@
+         let ns = ns_from_proto(req.namespace_id.as_ref())?;
+         let against = if by.principal.valid_until_ms().is_none() {
+             Some("keys are given only over a connection whose client certificate was checked")
+-        } else if self.recording.is_none() {
++        } else if false {
+             Some("this server keeps no records of operations, and gives no keys")
+         } else {
+             None

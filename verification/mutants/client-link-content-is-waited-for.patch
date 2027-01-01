@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/sealed_link.rs
++++ b/crates/kiseki-client/src/sealed_link.rs
+@@ -170,7 +170,7 @@
+             }
+             Ok::<_, std::io::Error>(pieces)
+         };
+-        let pieces = tokio::time::timeout(sent_within(bytes), pieces).await;
++        let pieces = tokio::time::timeout(sent_within(bytes) * 100, pieces).await;
+         let pieces = pieces.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+         let pieces =
+             pieces.map_err(|e| Ends::AskAnew(format!("the sealed link at {address}: {e}")))?;

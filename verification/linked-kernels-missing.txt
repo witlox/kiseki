@@ -1,8 +1,0 @@
-# Proven functions that no finished program contains yet (`linked-kernels.py`).
-# The owner's rule (2026-12-29): a proven function is called by the running
-# system, or it is not among the proofs. Each of these waits for the feature
-# that it decides; `specs/implementation/enforcement-parity.md`, Phase 30, has
-# the order. Lines only leave this file, and with the last one the file goes.
-
-# CXI and trusted compute (I-NG26, I-NG6c)
-kiseki_proto::native_gateway_kernel::cxi_pre_decode_dos_admitted

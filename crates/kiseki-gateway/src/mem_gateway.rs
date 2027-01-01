@@ -190,7 +190,7 @@ use kiseki_crypto::envelope;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_view::view::{ViewOps, ViewStore};
 
-use self::pieces::{pieces_at, SealedPart};
+use self::pieces::{pieces_at, HasRoom, SealedPart};
 use crate::error::GatewayError;
 use crate::ops::{
     ByPin, Directory, FileNow, FileRef, GatewayOps, ListedFile, ListedObject, ListedPart, MadePin,
@@ -4776,8 +4776,12 @@ impl GatewayOps for InMemoryGateway {
         self.content_of(&req, comp).await
     }
 
-    async fn read_sealed(&self, req: ReadRequest) -> Result<SealedPart, GatewayError> {
-        self.sealed_part(&req).await
+    async fn read_sealed(
+        &self,
+        req: ReadRequest,
+        has_room: HasRoom<'_>,
+    ) -> Result<SealedPart, GatewayError> {
+        self.sealed_part(&req, has_room).await
     }
 
     // tracing::instrument removed from hot path (B3). Same rationale

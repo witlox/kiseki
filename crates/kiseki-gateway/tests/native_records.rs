@@ -352,7 +352,9 @@ async fn each_verb_leaves_one_record() {
         from: 0,
     };
     // What is given is in `sealed_read.rs`.
-    let (_, is, _) = ask!(there, asked, read_sealed, sealed);
+    let (_, is, _) = ask!(there, asked, read_sealed, sealed.clone());
+    assert_eq!(is, (Op::ReadSealed, Outcome::NotPermitted, 0));
+    let (_, is, _) = ask!(there, asked, read_sealed_keys, sealed);
     assert_eq!(is, (Op::ReadSealed, Outcome::NotPermitted, 0));
     let head = np::HeadObjectRequest {
         control: control(),

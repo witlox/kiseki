@@ -120,6 +120,7 @@
   - [ADR-049: Cluster Device Inventory & Metadata Placement](decisions/adr/049-cluster-device-inventory-and-metadata-placement.md)
   - [ADR-050: Device Lifecycle State & Safe Removal](decisions/adr/050-device-lifecycle-state-and-safe-removal.md)
   - [ADR-051: Chunk Namespace Attribution for Retention Holds](decisions/adr/051-chunk-namespace-attribution-for-retention-holds.md)
+  - [ADR-056: The Sealed Link](decisions/adr/056-sealed-link.md)
   - [ADR-057: Audit Emission & Operator Alerting](decisions/adr/057-audit-emission-and-operator-alerting.md)
   - [ADR-058: S3 Access Keys](decisions/adr/058-s3-access-keys.md)
   - [ADR-059: Identities and Rights Inside a Tenant](decisions/adr/059-identities-and-rights-inside-a-tenant.md)

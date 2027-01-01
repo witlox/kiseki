@@ -902,7 +902,7 @@ or not.
 
 | Operation | S3 | POSIX, native | Needs | Policy is asked |
 |---|---|---|---|---|
-| read content | GET | READ, SEEK, READLINK, GetObject, ReadSealed (with the keys of what is read, ADR-042 §10.1), ReadVersion, a layout for reading | `read` on the object | `read` on its name |
+| read content | GET | READ, SEEK, READLINK, GetObject, ReadSealed and ReadSealedKeys (with the keys of what is read, ADR-042 §10.1, ADR-056), ReadVersion, a layout for reading | `read` on the object | `read` on its name |
 | attributes | HEAD | GETATTR, LOOKUP, SECINFO, ACCESS, HeadObject, LookupByName, PathLookup | `read` on the object, or `list` on its dir; **of a directory, the root included, also `pass` on it** | the same right, on the name or the dir; for `pass` nothing |
 | names | ListObjects, ListUploads | READDIR, ListObjects | `list` on each dir whose names are shown, **and `pass` on it if sizes and times are shown too**, as over S3 and in the native ListObjects; what is in a dir that does not let the requester is left out **before the page is made up**, so that neither its size nor the mark for the next page tells of it | `list` on the name of **every** directory between what is listed and the name shown, by the names alone; for a common prefix, on that prefix, which is shown only if something below it is |
 | new object | PUT, start and complete an upload | CREATE, OPEN with create, SYMLINK, PutObject | `add` on dir | `add` on the new name |
@@ -934,7 +934,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 
 | Row | GatewayOps | S3 | native | NFSv4 | NFSv3 |
 |---|---|---|---|---|---|
-| read content | `read` `read_pinned` `read_sealed` | `get_object` | `GetObject` `ReadSealed` `GetObjectStream` `GetObjectByPin` `Readlink` `Read` `ReadVersion` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
+| read content | `read` `read_pinned` `read_sealed` | `get_object` | `GetObject` `ReadSealed` `ReadSealedKeys` `GetObjectStream` `GetObjectByPin` `Readlink` `Read` `ReadVersion` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
 | attributes | `attributes` `attributes_pinned` `current_name` `lookup_object_by_name` `file_now` `file_rights` | `head_object` | `HeadObject` `HeadObjectByPin` `LookupByName` `PathLookup` `Getattr` `Access` | `GETATTR` `LOOKUP` `SECINFO` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
 | names | `list` `list_named` `list_pinned` `list_files` `list_directory` | `list_objects` | `ListObjects` `ListObjectsByPin` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
 | new object | `write` `write_with_forwarding` `create_node` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/check.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/check.rs
+@@ -77,7 +77,7 @@
+     valid.map_err(|_| Fault::Chain)?;
+     let named = named_by(leaf);
+     let (name, shown) = named.map_err(|e: InterceptError| Fault::Certificate(e.reason_tag()))?;
+-    if name.as_str() != sent.canonical_san {
++    if false {
+         return Err(Fault::Name);
+     }
+     if uuid::Uuid::parse_str(name.tenant_id()) != Ok(tenant.0) {

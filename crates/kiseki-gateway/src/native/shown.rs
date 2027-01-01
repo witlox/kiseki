@@ -13,6 +13,8 @@ pub struct Shown {
     admin: Option<Arc<str>>,
     /// The certificate's.
     valid_until_ms: Option<u64>,
+    /// The digest of the certificate.
+    certificate: Option<[u8; 32]>,
 }
 
 impl fmt::Debug for Shown {
@@ -21,7 +23,7 @@ impl fmt::Debug for Shown {
             .field("token", &self.token.is_some())
             .field("admin", &self.admin)
             .field("valid_until_ms", &self.valid_until_ms)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -35,6 +37,7 @@ impl Shown {
             admin: tenant_admin_name(certificate).map(Arc::from),
             // One that does not say it is over.
             valid_until_ms: Some(valid_until_ms(certificate).unwrap_or(0)),
+            certificate: Some(kiseki_crypto::chunk_id::digest_of(certificate)),
         }
     }
 
@@ -57,6 +60,12 @@ impl Shown {
     #[must_use]
     pub fn valid_until_ms(&self) -> Option<u64> {
         self.valid_until_ms
+    }
+
+    /// What tells the certificate from any other.
+    #[must_use]
+    pub fn certificate(&self) -> Option<[u8; 32]> {
+        self.certificate
     }
 
     /// The name of the tenant's admin.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed.rs
++++ b/crates/kiseki-gateway/src/native/sealed.rs
+@@ -85,7 +85,7 @@
+         let by = self.asks(principal, cf, Operation::ReadSealed).await?;
+         let act = Box::pin(async {
+             let link = self.sealed_link.as_ref();
+-            let no = if principal.binding_id() == BindingId::Grpc {
++            let no = if principal.binding_id() == BindingId::Grpc && false {
+                 Some(Status::unimplemented("only the framed binding has this"))
+             } else if link.is_none() {
+                 Some(Status::failed_precondition("this node has no sealed link"))

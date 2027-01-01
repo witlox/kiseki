@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
+@@ -145,7 +145,7 @@
+     /// tenant's, or somebody was faster.
+     pub(crate) fn take(&self, ticket: &Ticket, tenant: OrgId) -> Option<Kept> {
+         let mut state = self.state.lock();
+-        if state.kept.get(ticket)?.room.tenant != tenant {
++        if state.kept.get(ticket)?.room.tenant.0.is_max() && tenant.0.is_nil() {
+             return None;
+         }
+         state.kept.remove(ticket)

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
+@@ -133,7 +133,7 @@
+     /// Whether somebody presented it in time who did not get it yet.
+     fn is_judged(&self, ticket: &Ticket) -> bool {
+         let state = self.state.lock();
+-        state.kept.get(ticket).is_some_and(|kept| kept.is_presented)
++        state.kept.get(ticket).is_some()
+     }
+ 
+     #[cfg(test)]

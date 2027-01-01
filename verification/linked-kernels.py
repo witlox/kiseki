@@ -10,9 +10,8 @@ with the answer is what tests and mutants are for.)
 The programs are built first; see `make linked-kernels`. The gate fails if one
 of them is missing, if it is not a debug build, or if nothing is found in it.
 
-`linked-kernels-missing.txt` lists the functions that no program contains yet.
-A function that is missing and not listed fails, and so does one that is listed
-and there: the list only gets shorter. When it is empty it goes.
+There is no list of exceptions. Until 2027-01-01 there was one, for functions
+whose feature was not built yet, and it only got shorter.
 
     python3 verification/linked-kernels.py [target/debug]
     python3 verification/linked-kernels.py --self-test
@@ -25,7 +24,6 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-MISSING = HERE / "linked-kernels-missing.txt"
 PROGRAMS = [
     "kiseki-server",
     "kiseki-admin",
@@ -63,16 +61,9 @@ def contained(text):
     return set(SYMBOL.findall(text)) | set(PLAIN.findall(text))
 
 
-def verdict(functions, there, listed):
-    """What is wrong, as lines."""
-    missing = {full for full, symbol in functions.items() if symbol not in there}
-    wrong = [f"NOT IN ANY PROGRAM  {f}" for f in sorted(missing - listed)]
-    wrong += [
-        f"LISTED, BUT THERE   {f}: take it off {MISSING.name}"
-        for f in sorted(listed & set(functions) - missing)
-    ]
-    wrong += [f"LISTED, NOT PROVEN  {f}" for f in sorted(listed - set(functions))]
-    return wrong
+def verdict(functions, there):
+    """The proven functions that no program contains."""
+    return sorted(full for full, symbol in functions.items() if symbol not in there)
 
 
 def self_test():
@@ -92,11 +83,9 @@ def self_test():
     names = ["called", "called_too", "never"]
     functions = {f"kiseki_a::x_kernel::{n}": f"kiseki_a::x_kernel::{n}" for n in names}
     never = "kiseki_a::x_kernel::never"
-    assert verdict(functions, there, {never}) == []
-    assert [w.split()[-1] for w in verdict(functions, there, set())] == [never]
-    assert len(verdict(functions, there, {never, "kiseki_a::x_kernel::called"})) == 1
-    assert len(verdict(functions, there, {never, "kiseki_a::x_kernel::gone"})) == 1
-    assert len(verdict(functions, set(), {never})) == 2
+    assert verdict(functions, there) == [never]
+    assert verdict(functions, there | {never}) == []
+    assert len(verdict(functions, set())) == 3
     # The real functions are found, each once.
     assert len(proven()) > 100
     print("linked-kernels self-test: OK")
@@ -123,14 +112,12 @@ def main():
             sys.exit(f"linked-kernels: no proven function in {path}: stripped, or optimised?")
         print(f"{len(of_this):4} in {program}")
         there |= of_this
-    text = MISSING.read_text() if MISSING.exists() else ""
-    listed = {line for line in text.split("\n") if line and not line.startswith("#")}
-    wrong = verdict(functions, there, listed)
+    missing = verdict(functions, there)
     reached = sum(symbol in there for symbol in functions.values())
     print(f"linked kernels: {reached} of {len(functions)} proven functions are in the programs")
-    for line in wrong:
-        print(line)
-    if wrong:
+    for function in missing:
+        print(f"NOT IN ANY PROGRAM  {function}")
+    if missing:
         sys.exit("\nA proven function is called by a program, or it is not among the proofs.")
     return None
 

@@ -29,7 +29,7 @@ selects the best available transport, but manual override is possible.
 
 | Transport | Typical bandwidth | Latency | Feature flag | Notes |
 |-----------|------------------|---------|--------------|-------|
-| CXI (HPE Slingshot) | 200 Gbps | <1 us | `kiseki-transport/cxi` | Requires libfabric with CXI provider. CSCS/Alps native. |
+| CXI (HPE Slingshot) | 200 Gbps | <1 us | `kiseki-transport/cxi` | Requires libfabric with CXI provider. CSCS/Alps native. No program uses it yet; what a client link over it needs is built and tested over TCP ([sealed link](../admin/configuration.md#sealed-link)), and never run on CXI. |
 | InfiniBand verbs | 100-400 Gbps | 1-2 us | `kiseki-transport/verbs` | Requires RDMA-capable NICs and verbs libraries. |
 | RoCE v2 | 25-100 Gbps | 2-5 us | `kiseki-transport/verbs` | RDMA over Converged Ethernet. Requires lossless fabric (PFC/ECN). |
 | TCP | 10-100 Gbps | 50-200 us | (always available) | Fallback. Kernel TCP; the FUSE client's native path has TLS if it is given a certificate. |

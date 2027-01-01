@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/sealed_link.rs
++++ b/crates/kiseki-server/src/sealed_link.rs
+@@ -108,7 +108,7 @@
+         audit: Arc<dyn AuditSink>,
+         counters: Counters,
+     ) -> Result<Arc<SealedLink>, String> {
+-        let tls = tls.ok_or_else(|| format!("{ADDR} needs a cluster with TLS"))?;
++        let tls = tls.ok_or_else(|| format!("{ADDR}"))?;
+         let read = |path: &std::path::Path| {
+             std::fs::read(path).map_err(|e| format!("sealed link: {}: {e}", path.display()))
+         };

@@ -283,6 +283,13 @@ pub async fn dispatch_verb(
         "read_sealed" => unary_verb!("read_sealed", req_meta, |req: np::ReadSealedRequest| {
             server.read_sealed(principal, req)
         }),
+        "read_sealed_keys" => {
+            unary_verb!(
+                "read_sealed_keys",
+                req_meta,
+                |req: np::ReadSealedRequest| { server.read_sealed_keys(principal, req) }
+            )
+        }
         // ---------------- Key state ----------------
         "get_tenant_key_state" => unary_verb!(
             "get_tenant_key_state",

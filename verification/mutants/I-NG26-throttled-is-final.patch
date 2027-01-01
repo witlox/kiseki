@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -320,7 +320,7 @@
+         Ends::With(if why == Refusal::Oversize {
+             Answer::Refused
+         } else {
+-            Answer::NotNow
++            Answer::Refused
+         })
+     }
+ 

@@ -602,7 +602,7 @@ Whether clients of a bucket may have the keys of what they read, and decrypt it 
 ([`kiseki-client get --decrypt-here`](#get)). It is off until the tenant's admin has accepted that a key which
 a client keeps may outlive a crypto-shred, and after that a cluster admin has turned it on. Either can end it
 alone: `withdraw` turns it off too, and after a new `accept` a cluster admin has to turn it on again. Whoever has
-a key keeps it. A node that is cut off from the others can go on giving keys for up to a minute.
+a key keeps it, and who recorded a sealed link can open what they have with it. A node that is cut off from the others can go on giving keys for up to a minute.
 
 It is refused, and has no effect where it was on, while HIPAA applies to the tenant or to any of its buckets,
 and for a tenant with [a key of its own](#own-key). `show` says so. A cluster of one node cannot turn it on.
@@ -1029,7 +1029,7 @@ open.
 ### get
 
 ```
-kiseki-client get <bucket>/<name> [<file>] [--decrypt-here]
+kiseki-client get <bucket>/<name> [<file>] [--decrypt-here [--sealed-link]]
                   <--endpoint, --ca, --cert, --key and --token-file as for mount>
 ```
 
@@ -1038,6 +1038,12 @@ that name stays until then. With `--decrypt-here` the nodes send the object as i
 pieces, and this program decrypts it. That relieves the nodes, and makes a single client no faster, since it does
 the work that they save. It needs TLS, and a bucket for which [two admins allow it](#client-keys). If it is
 refused the command fails; it does not read the object in another way.
+
+With `--sealed-link` only the keys come over TLS, and the sealed content over the node's
+[sealed link](../admin/configuration.md#sealed-link), a connection without TLS. Each piece is checked against what
+came over TLS, so nobody on the way can read or change it. It needs a certificate with an ECDSA key on P-256. Tested
+over TCP, never run on CXI; without such a card it is not worth the trouble. If the node has no sealed link, or it
+refuses this client, the command fails.
 
 The command ends with an error if the object is replaced while it is read, or if an answer of up to 64 MiB takes
 longer than a minute.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
+@@ -82,7 +82,7 @@
+         let has = state.of.get(&tenant).copied().unwrap_or(0) + bytes;
+         let before = state.of_asker.get(&(tenant, asker.clone())).copied();
+         let asker_has = before.unwrap_or(0) + bytes;
+-        if has > free || (before.is_some() && asker_has > free / 2) {
++        if used > self.all || (before.is_some() && asker_has > free / 2) {
+             return None;
+         }
+         state.used = used;

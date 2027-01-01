@@ -517,15 +517,19 @@ inductive Binding where
   | tcpFramed
   | ibverbs
   | cxi
+  /-- A sealed link over TCP, without TLS (ADR-056). -/
+  | sealedTcp
   deriving DecidableEq, Repr
 
 /-- Whether a binding's channel is encrypted. gRPC/h2 and TCP-framed run over
-    TLS; the RDMA bindings authenticate (`I-NG25`) but do not encrypt. -/
+    TLS; the RDMA bindings and the sealed link authenticate (`I-NG25`) but do
+    not encrypt. -/
 def channelEncrypted : Binding → Bool
   | Binding.grpc => true
   | Binding.tcpFramed => true
   | Binding.ibverbs => false
   | Binding.cxi => false
+  | Binding.sealedTcp => false
 
 /-- What an answer to a read has in it (ADR-042 §10, §10.1). -/
 inductive Answer where
@@ -578,6 +582,10 @@ theorem keys_leave_rdma :
 /-- Sealed pieces alone still use RDMA. -/
 theorem sealed_response_stays_on_rdma :
     serveOn Answer.sealedOnly Binding.cxi Binding.grpc = some Binding.cxi := rfl
+
+/-- And so they do over a sealed link that is TCP (ADR-056 L1). -/
+theorem sealed_response_stays_on_sealed_tcp :
+    serveOn Answer.sealedOnly Binding.sealedTcp Binding.tcpFramed = some Binding.sealedTcp := rfl
 
 /-- With no encrypted fallback, a ServerOnly request on RDMA is refused. -/
 theorem serverOnly_refused_without_encrypted_fallback :

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/sealed_link.rs
++++ b/crates/kiseki-client/src/sealed_link.rs
+@@ -126,7 +126,7 @@
+             let why = match connect(address, &sent, until).await {
+                 Ok((link, Some(Answer::Taken))) => return self.takes(address, link, lens).await,
+                 Ok((_, Some(Answer::Unknown))) => {
+-                    return Err(Ends::AskAnew("the ticket is not good any more".into()))
++                    return Err(Ends::ForGood("the ticket is not good any more".into()))
+                 }
+                 Ok((_, Some(Answer::Refused))) => {
+                     return Err(Ends::ForGood(format!(

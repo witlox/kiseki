@@ -7,9 +7,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiseki_common::ids::OrgId;
+use kiseki_gateway::native::canonical_san::CanonicalSanUri;
 use kiseki_gateway::native::san_interceptor::extract_canonical_tenant_san;
 use kiseki_transport::config::TlsConfig;
 use kiseki_transport::roles::ROLE_FABRIC;
+use zeroize::Zeroizing;
+
+use crate::sealed_link::Proof;
 
 /// Where the cluster's CA, the tenant's certificate and its key are.
 ///
@@ -70,6 +74,11 @@ impl TlsFiles {
     }
 
     fn tenant_in(&self, pem: &[u8]) -> std::io::Result<OrgId> {
+        self.named_in(pem).map(|(_, tenant)| tenant)
+    }
+
+    /// What the certificate calls the tenant, and which one that is.
+    fn named_in(&self, pem: &[u8]) -> std::io::Result<(CanonicalSanUri, OrgId)> {
         // What is wrong with it is not said in the parser's words: they quote
         // the file, and somebody may have given the key's.
         let leaf = rustls_pemfile::certs(&mut &*pem).next();
@@ -78,7 +87,33 @@ impl TlsFiles {
         };
         let san = extract_canonical_tenant_san(&leaf).map_err(|e| self.useless(e))?;
         let tenant = uuid::Uuid::parse_str(san.tenant_id()).map_err(|e| self.useless(e))?;
-        Ok(OrgId(tenant))
+        Ok((san, OrgId(tenant)))
+    }
+
+    /// What proves at a sealed link that this client is `tenant`'s (ADR-056 L4).
+    fn proof(&self, tenant: OrgId) -> std::io::Result<Proof> {
+        let (cert, key) = (read(&self.cert)?, Zeroizing::new(read(&self.key)?));
+        let (name, of) = self.named_in(&cert)?;
+        if of != tenant {
+            return Err(self.useless("it is of another tenant than before"));
+        }
+        let mut pem = &*cert;
+        let chain = rustls_pemfile::certs(&mut pem).map(|der| der.map(|der| der.to_vec()));
+        let chain = chain.collect::<Result<Vec<Vec<u8>>, _>>();
+        let chain = chain.map_err(|_| self.useless("there is no certificate in it"))?;
+        let wrong = |why: &str| std::io::Error::other(format!("{}: {why}", self.key.display()));
+        let key = rustls_pemfile::private_key(&mut &**key).ok().flatten();
+        let key = key.ok_or_else(|| wrong("there is no key in it"))?;
+        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key);
+        let key = key.map_err(|_| wrong("there is no key in it that can be used"))?;
+        let signed = chain.iter().map(|der| der.clone().into());
+        let both = rustls::sign::CertifiedKey::new(signed.collect(), key);
+        // One file may be replaced, and the other not yet.
+        if both.keys_match().is_err() {
+            return Err(wrong("it is not the key of the certificate"));
+        }
+        Proof::of(chain, name.as_str().to_owned(), &*both.key)
+            .ok_or_else(|| wrong("a sealed link needs a certificate with an ECDSA key on P-256"))
     }
 
     fn useless(&self, why: impl std::fmt::Display) -> std::io::Error {
@@ -155,11 +190,22 @@ impl Reader {
     }
 
     pub(crate) async fn config(self) -> std::io::Result<Credential> {
+        self.read(TlsFiles::config).await
+    }
+
+    pub(crate) async fn proof(self) -> std::io::Result<Proof> {
+        self.read(TlsFiles::proof).await
+    }
+
+    async fn read<T: Send + 'static>(
+        self,
+        read: fn(&TlsFiles, OrgId) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let read = async {
             let alone = self.one.lock_owned().await;
             let read = move || {
                 let _alone = alone;
-                self.files.config(self.tenant)
+                read(&self.files, self.tenant)
             };
             tokio::task::spawn_blocking(read).await
         };

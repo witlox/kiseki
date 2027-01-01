@@ -394,6 +394,12 @@ Providers in `Available` outcome are ranked: cxi > verbs > sockets/tcp. Operator
 
 #### §2.4.2 cxi attestation envelope
 
+**Amended 2027-01-01 by ADR-056 (the sealed link), which is what is built, over TCP.** Where the two differ, ADR-056 holds:
+- The message has a fixed layout with its lengths in front, and is not postcard, which gives no length before it is parsed.
+- The nonce is a ticket that the node gave out over TLS. It is good once and at one node, so there is no filter of nonces, and an envelope cannot be used at another node either. The paragraphs on both below are history.
+- The answer is one byte and not a status. An audit event is made for a refusal that shows a certificate of the cluster's CA, as on the other listeners, and none for a success.
+- After the envelope sealed pieces are served, and no other verb.
+
 The cxi provider's auth-key layer establishes that a connection comes from a known cluster member; it doesn't carry per-tenant identity. `CxiAttestationEnvelope` is a one-shot application-layer attestation sent as the first message on every cxi connection, providing the tenant-identity layer that matches I-NG1.
 
 ```rust
@@ -446,6 +452,8 @@ A cluster-wide nonce store (Raft-replicated seen-nonces, one round-trip per cxi 
 **Audit**: every cxi connection emits an audit event with the canonical SAN + connection_id + cert serial number on attestation success or failure (security-failure event on failure).
 
 #### §2.4.2.1 cxi handshake DoS mitigations (resolves R2-H1)
+
+**Amended 2027-01-01 by ADR-056 L5 (built over TCP).** A source is an address and the tenant of the ticket that it shows; on cxi the address is the card's. Who shows no good ticket is turned away before the four limits are asked. No metric has a label for the source: an address is never in one. What is refused for another reason than a limit is counted in `kiseki_native_sealed_link_refused_total{reason}`.
 
 The `CxiAttestationEnvelope` validation flow runs ECDSA-P256 verify (~50 µs) + X.509 path validation (100 µs–10 ms) **pre-auth** — before the connection has been authenticated to a tenant. cxi's auth-key layer authenticates connections at the libfabric provider as cluster members, but **a compromised peer node IS a cluster member** by construction. That's exactly the threat model per-tenant attestation is supposed to bound.
 
@@ -994,13 +1002,13 @@ If the tenant's admin sets the policy back to `enforced`, the boundary goes back
 
 To turn either setting on where one of these stands against it is refused. If one comes later, the mode is `ServerOnly` from then on, whatever is set: none of them can be taken away again today, and whoever builds that turns the boundary off with it. Whoever builds the removal of a bucket drops both settings, because its id is made from its name. It is also `ServerOnly` on a server that has no control plane. A node that cannot tell, because it has not heard from the control plane for a minute, gives no keys and says `UNAVAILABLE`.
 
-**B3. The sealed read.** One new verb of the native service, `ReadSealed`, over gRPC and framed TCP, answers sealed pieces and their keys together. It takes a bucket, an object by name or id, and where to begin. It finds the object and judges it by the same code as `GetObject`: the floor, the name that must lead to it, `read` in its rights. After the floor, so by a copy of the control plane that is as young as the floor demands, and right before the keys are made, it judges the mode. If that is `ServerOnly`, it is refused with `FAILED_PRECONDITION`, and the same where the client's certificate was not checked by TLS.
+**B3. The sealed read.** One new verb of the native service, `ReadSealed`, over gRPC and framed TCP, answers sealed pieces and their keys together. (`ReadSealedKeys` of ADR-056 answers the same without the ciphertext, which then comes over a sealed link.) It takes a bucket, an object by name or id, and where to begin. It finds the object and judges it by the same code as `GetObject`: the floor, the name that must lead to it, `read` in its rights. After the floor, so by a copy of the control plane that is as young as the floor demands, and right before the keys are made, it judges the mode. If that is `ServerOnly`, it is refused with `FAILED_PRECONDITION`, and the same where the client's certificate was not checked by TLS.
 
 The answer has the object's id and size, and whole pieces with content, from the one in which the beginning lies, as many as fit: at most 64 MiB over either binding, a piece counted as its content and 256 bytes more, and at least one. Each says where its content begins in the object and how long it is; then the chunk's id, whether its content is compressed, nonce, tag, ciphertext, and its DEK. At or behind the end, and for an empty object, there are no pieces. An object with a piece of more than 64 MiB, which only a part of an upload can be, is refused with `OUT_OF_RANGE`.
 
 `GetObject` stays as it is in both modes. An older client would take an answer without `data` for an empty object.
 
-**B4. No ticket.** Until this revision a read was to answer a ticket for each chunk, and a second request the key. Whoever presents a ticket must be judged again at that moment, and who passes that could ask for a new ticket: it protects nothing, and costs a second lookup, a signing key and a window in which the object is replaced. `FetchDek`, `BatchFetchDek` and the tickets are removed. They never answered a key. A binding over RDMA (`I-NG29`) will need the keys apart from the pieces: it asks for them over an encrypted binding, by object and place, and is judged there as here.
+**B4. No ticket.** Until this revision a read was to answer a ticket for each chunk, and a second request the key. Whoever presents a ticket must be judged again at that moment, and who passes that could ask for a new ticket: it protects nothing, and costs a second lookup, a signing key and a window in which the object is replaced. `FetchDek`, `BatchFetchDek` and the tickets are removed. They never answered a key. A link without TLS (`I-NG29`) needs the keys apart from the pieces: ADR-056 gives them first, over TLS, by object and place, judged as here (`ReadSealedKeys`), and then the pieces for a ticket. That ticket is no right to a key. It holds a place in a node's memory, and shows that who connects was served.
 
 **B5. The key.** The DEK is the only key that leaves a node: not `sys_key`, the chunk's secret, the KEK or the master key. It opens one content under one epoch of the system key. Nothing can be stored with it over any interface, because the server seals every write. No answer says under which epoch a piece is sealed: that would tell that somebody in the tenant had this content before. The DEK is left out of everything that prints a message.
 
@@ -1010,9 +1018,9 @@ The answer has the object's id and size, and whole pieces with content, from the
 
 Only framed TCP has such a client. Over gRPC the verb is there for others.
 
-**B8. What it costs.** Who was given a key was given the content, and could have kept that as well. The key is shorter, though: whoever keeps it, or takes it from a client, opens the chunk wherever a copy is, on a stolen disk too, after the right was withdrawn, after the setting was turned back, after HIPAA came to apply, also where a new bucket with the tag holds equal content, and after the tenant's keys were shredded, until the chunk is sealed again under a new epoch or gone. Who can also write to a disk or to an unencrypted fabric could make a chunk that others take for the real one. The theorem does not speak of a client that keeps a key (`theorem.md` §8). That is what `best_effort` says, and `kiseki-admin` says it when the policy is set.
+**B8. What it costs.** Who was given a key was given the content, and could have kept that as well. The key is shorter, though: whoever keeps it, or takes it from a client, opens the chunk wherever a copy is, on a stolen disk too, after the right was withdrawn, after the setting was turned back, after HIPAA came to apply, also where a new bucket with the tag holds equal content, and after the tenant's keys were shredded, until the chunk is sealed again under a new epoch or gone. Who can also write to a disk or to an unencrypted fabric could make a chunk that others take for the real one; on a sealed link they cannot, because of the seal (ADR-056 L3). But who records such a link opens what they recorded whenever they have the key, also after the chunk was sealed again, deleted or shredded. The theorem does not speak of a client that keeps a key (`theorem.md` §8). That is what `best_effort` says, and `kiseki-admin` says it when the policy is set.
 
-The server saves the work of opening what it sends, and gains nothing over its cache of opened chunks. Measured in memory on one machine (release build, 2027-01-01, one part of 64 MiB, median of 15, without the time of the message and the network): a node needs 7.9 ms for it sealed, 52 ms if it opens it, and 7.2 ms from its cache; the client then needs 45 ms. Of a part of one repeated byte, compressed, it is 0.1, 17, 6.3 and 17 ms. So the nodes are relieved where many clients read what is in no cache, and a single client is no faster. The gain that the mode is meant for is a binding over RDMA.
+The server saves the work of opening what it sends, and gains nothing over its cache of opened chunks. Measured in memory on one machine (release build, 2027-01-01, one part of 64 MiB, median of 15, without the time of the message and the network): a node needs 7.9 ms for it sealed, 52 ms if it opens it, and 7.2 ms from its cache; the client then needs 45 ms. Of a part of one repeated byte, compressed, it is 0.1, 17, 6.3 and 17 ms. So the nodes are relieved where many clients read what is in no cache, and a single client is no faster. The gain that the mode is meant for is a binding over RDMA (ADR-056; tested over TCP, never run on CXI).
 
 **B9. Not built with this.** The POSIX verbs, a mount, S3 and NFS read as before; `I-NG6b` needs handle tokens (§11). C and Python have no sealed read. All nodes are upgraded before the first setting, as with every new entry of the control plane.
 
@@ -1074,6 +1082,8 @@ Per I-NG7:
 - **Lease writes**: every successful lease-bound `write` records `lease_fencing_token` alongside principal and workflow_ref (I-NG12).
 
 ### §12.1 Per-binding observability
+
+*Amended 2027-01-01:* the sealed link (ADR-056) does not use the `cxi_attestation_*` reasons below. It has `kiseki_native_sealed_link_refused_total{reason}`, where an envelope that was used before shows as `unknown_ticket`, and the throttled counter of §2.4.2.1.
 
 Contract-level metrics (workflow_ref counters, lease-renewal counters, audit events) ride the existing pipeline regardless of binding. **Per-binding** metrics are additionally required so dashboards can attribute connection-layer issues correctly:
 

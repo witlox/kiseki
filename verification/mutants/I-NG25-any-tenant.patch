@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/check.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/check.rs
+@@ -80,7 +80,7 @@
+     if name.as_str() != sent.canonical_san {
+         return Err(Fault::Name);
+     }
+-    if uuid::Uuid::parse_str(name.tenant_id()) != Ok(tenant.0) {
++    if tenant.0.is_nil() {
+         return Err(Fault::OthersTicket);
+     }
+     let made = Duration::from_millis(sent.issued_at_ms);

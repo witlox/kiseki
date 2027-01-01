@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/sealed_link.rs
++++ b/crates/kiseki-client/src/sealed_link.rs
+@@ -98,7 +98,7 @@
+         lens: &[usize],
+     ) -> Result<Vec<Vec<u8>>, Ends> {
+         let until = Instant::now() + GOOD_FOR;
+-        let same = self.open.take().filter(|(at, _)| at == address);
++        let same = self.open.take().filter(|(at, _)| at == address || !at.is_empty());
+         if let Some((_, mut link)) = same {
+             // The node may have closed it, or the certificate is over: then a new one, which
+             // also gets a better answer.

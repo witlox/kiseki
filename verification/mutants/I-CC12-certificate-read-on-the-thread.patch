@@ -1,8 +1,8 @@
 --- a/crates/kiseki-client/src/tls_files.rs
 +++ b/crates/kiseki-client/src/tls_files.rs
-@@ -115,7 +115,7 @@
+@@ -207,7 +207,7 @@
                  let _alone = alone;
-                 self.files.config(self.tenant)
+                 read(&self.files, self.tenant)
              };
 -            tokio::task::spawn_blocking(read).await
 +            std::io::Result::Ok(read())

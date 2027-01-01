@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/native/sealed.rs
++++ b/crates/kiseki-gateway/src/native/sealed.rs
+@@ -190,7 +190,8 @@
+     key: &zeroize::Zeroizing<[u8; 32]>,
+ ) -> Result<(Vec<np::SealedKey>, Vec<Vec<u8>>), kiseki_crypto::error::CryptoError> {
+     let parts = (0..).zip(pieces).map(|(place, mut piece)| {
+-        let sealed = std::mem::take(&mut piece.ciphertext);
++        let sealed = piece.ciphertext.clone();
++        let _ = &mut piece;
+         let said = np::SealedKey {
+             piece: Some(to_proto(piece)),
+             // An answer has no more than 64 MiB, or one piece of as much.

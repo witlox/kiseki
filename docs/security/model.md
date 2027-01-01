@@ -143,7 +143,7 @@ service has two modes:
 
 - `crypto_boundary = ServerOnly`, the default: the server decrypts and
   returns plaintext over an encrypted binding (gRPC/h2 or TCP-framed over
-  TLS; never over RDMA, I-NG29);
+  TLS; never over RDMA or a sealed link, I-NG29);
 - `crypto_boundary = TrustedCompute`: a client that asks for it is given
   the sealed pieces of an object that it may read, and the key of each
   piece, and decrypts them. It is never given the tenant's key.
@@ -157,7 +157,9 @@ What is given up is this: a client that keeps the key of a chunk can open
 that chunk wherever it finds it stored. That stays so after its right was
 withdrawn, after the mode was turned off, and after the tenant's keys were
 shredded, until the chunk is sealed again under a new system key or is
-gone. Each read that answered with keys is in the operation records, as
+gone. Where nodes have a [sealed link](../admin/configuration.md#sealed-link), whoever
+recorded it can open a chunk in their recording as soon as they get its
+key, whatever became of the chunk. Each read that answered with keys is in the operation records, as
 `read-sealed`, also where reads are not recorded. After a shred these
 records no longer say who it was. So export them before you shred the keys
 of a tenant that had the mode on. See

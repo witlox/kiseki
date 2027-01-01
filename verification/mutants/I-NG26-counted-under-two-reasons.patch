@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -194,7 +194,7 @@
+             biased;
+             begun = begins => begun,
+             _ = ended => {
+-                if !is_counted {
++                if !is_counted || true {
+                     self.count_refused("pushed_out");
+                 }
+                 None

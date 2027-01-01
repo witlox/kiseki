@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
+@@ -126,7 +126,6 @@
+         if kept.made.elapsed() >= GOOD_FOR {
+             return None;
+         }
+-        kept.is_presented = true;
+         Some(kept.room.tenant)
+     }
+ 

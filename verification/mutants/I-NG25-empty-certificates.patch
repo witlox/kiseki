@@ -1,0 +1,12 @@
+--- a/crates/kiseki-proto/src/attestation.rs
++++ b/crates/kiseki-proto/src/attestation.rs
+@@ -185,9 +185,6 @@
+             let (len, after) = chain.split_first_chunk()?;
+             let len = u32::from_be_bytes(*len) as usize;
+             // Else many of them cost more to look at than their bytes.
+-            if len == 0 {
+-                return None;
+-            }
+             let (certificate, after) = after.split_at_checked(len)?;
+             cert_chain_der.push(certificate.to_vec());
+             chain = after;

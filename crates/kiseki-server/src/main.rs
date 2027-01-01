@@ -59,6 +59,7 @@ mod orphan_chunks;
 mod own_keys;
 mod quota_counts;
 mod reseal;
+mod sealed_link;
 mod shared_disk;
 mod small_reclaim;
 #[allow(dead_code)]

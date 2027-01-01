@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -183,6 +183,7 @@
+         let mut is_counted = false;
+         let begins = async {
+             let begun = self.begins(&mut stream, peer).await;
++            self.silent.lock().connected.retain(|(of, ..)| *of != id);
+             if let Err(Ends::With(answer)) = begun {
+                 is_counted = true;
+                 tell(&mut stream, answer).await;

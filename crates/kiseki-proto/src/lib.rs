@@ -16,6 +16,7 @@
 /// Transport-agnostic contract types for the native gateway data
 /// service (ADR-042 §1.7 / §1.8). Carried verbatim by every binding
 /// (gRPC, TCP-framed-postcard, ibverbs, libfabric).
+pub mod attestation;
 pub mod native_contract;
 pub mod native_gateway_kernel;
 
@@ -41,6 +42,12 @@ pub mod v1 {
         impl std::fmt::Debug for SealedPiece {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 write!(f, "SealedPiece({}+{})", self.start, self.length)
+            }
+        }
+
+        impl std::fmt::Debug for ReadSealedKeysResponse {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "ReadSealedKeysResponse({:?})", self.pieces)
             }
         }
     }

@@ -227,6 +227,18 @@ impl TlsConfig {
         Ok(config)
     }
 
+    /// How a listener without TLS checks a client's certificate (ADR-056 L4): by the same CA and
+    /// revocation list, and the same rules, as a TLS listener of [`Self::server_config_with_crl`].
+    ///
+    /// # Errors
+    /// The CA or the list cannot be used.
+    pub fn client_cert_verifier(
+        ca_pem: &[u8],
+        crl_pem: Option<&[u8]>,
+    ) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, TransportError> {
+        Self::verifier_for(ca_pem, crl_pem, ClientCheck::None)
+    }
+
     fn server_config_for(
         ca_pem: &[u8],
         cert_pem: &[u8],
@@ -234,6 +246,47 @@ impl TlsConfig {
         crl_pem: Option<&[u8]>,
         check: ClientCheck,
     ) -> Result<rustls::ServerConfig, TransportError> {
+        let client_verifier = Self::verifier_for(ca_pem, crl_pem, check)?;
+
+        // Parse server cert chain and key.
+        let server_certs: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(cert_pem))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| unreadable("cert"))?;
+
+        let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_pem))
+            .map_err(|_| unreadable("key"))?
+            .ok_or_else(|| TransportError::ConfigError("no private key found".into()))?;
+
+        // ADR-038 §D4.1 / RFC 8446 §B.4 — restrict to TLS 1.3 only.
+        // The mainline NFS-over-TLS path targets kernel 6.5+ which
+        // negotiates TLS 1.3 exclusively; allowing TLS 1.2 would
+        // expose us to the legacy cipher-suite surface (CBC-mode
+        // suites etc.) for no compatibility benefit.
+        //
+        // Belt and suspenders: filter the CryptoProvider's
+        // `cipher_suites` to TLS 1.3 only AND pass `&[TLS13]` to
+        // `with_protocol_versions`. The provider filter is the
+        // load-bearing one (it removes the suites entirely so a
+        // misconfigured peer can't even propose them); the version
+        // filter pins the ClientHello supported_versions extension.
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider
+            .cipher_suites
+            .retain(|cs| cs.version() == &rustls::version::TLS13);
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| TransportError::ConfigError(format!("tls 1.3-only: {e}")))?
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(server_certs, key)
+            .map_err(|e| TransportError::ConfigError(format!("server config: {e}")))
+    }
+
+    fn verifier_for(
+        ca_pem: &[u8],
+        crl_pem: Option<&[u8]>,
+        check: ClientCheck,
+    ) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, TransportError> {
         use rustls::pki_types::CertificateRevocationListDer;
 
         // Parse CA for client cert verification.
@@ -271,7 +324,7 @@ impl TlsConfig {
         let client_verifier = verifier_builder
             .build()
             .map_err(|e| TransportError::ConfigError(format!("client verifier: {e}")))?;
-        let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> = match check {
+        Ok(match check {
             ClientCheck::Role(role) => {
                 Arc::new(crate::roles::RoleClientVerifier::new(client_verifier, role))
             }
@@ -283,40 +336,7 @@ impl TlsConfig {
                 Arc::new(crate::roles::TenantClientVerifier::every(client_verifier))
             }
             ClientCheck::None => client_verifier,
-        };
-
-        // Parse server cert chain and key.
-        let server_certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(cert_pem))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| unreadable("cert"))?;
-
-        let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_pem))
-            .map_err(|_| unreadable("key"))?
-            .ok_or_else(|| TransportError::ConfigError("no private key found".into()))?;
-
-        // ADR-038 §D4.1 / RFC 8446 §B.4 — restrict to TLS 1.3 only.
-        // The mainline NFS-over-TLS path targets kernel 6.5+ which
-        // negotiates TLS 1.3 exclusively; allowing TLS 1.2 would
-        // expose us to the legacy cipher-suite surface (CBC-mode
-        // suites etc.) for no compatibility benefit.
-        //
-        // Belt and suspenders: filter the CryptoProvider's
-        // `cipher_suites` to TLS 1.3 only AND pass `&[TLS13]` to
-        // `with_protocol_versions`. The provider filter is the
-        // load-bearing one (it removes the suites entirely so a
-        // misconfigured peer can't even propose them); the version
-        // filter pins the ClientHello supported_versions extension.
-        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        provider
-            .cipher_suites
-            .retain(|cs| cs.version() == &rustls::version::TLS13);
-        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| TransportError::ConfigError(format!("tls 1.3-only: {e}")))?
-            .with_client_cert_verifier(client_verifier)
-            .with_single_cert(server_certs, key)
-            .map_err(|e| TransportError::ConfigError(format!("server config: {e}")))
+        })
     }
 
     /// Get the TLS connector for outbound connections.

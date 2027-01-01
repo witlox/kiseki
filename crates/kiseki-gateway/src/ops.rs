@@ -18,7 +18,7 @@ use kiseki_composition::node::{NamedChange, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
 pub use crate::mem_gateway::judge::Wants;
-use crate::mem_gateway::pieces::SealedPart;
+use crate::mem_gateway::pieces::{HasRoom, SealedPart};
 use crate::mem_gateway::rights::AskedPolicy;
 
 /// What has a name now, for NFS: a file, a directory or a symlink. The other
@@ -681,13 +681,18 @@ pub trait GatewayOps: Send + Sync {
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError>;
 
     /// Whole pieces of an object from `req.offset` on, sealed as they are stored, each with its
-    /// key (`I-NG6c`). It needs the same right as [`Self::read`].
+    /// key (`I-NG6c`). It needs the same right as [`Self::read`]. Nothing is read if there is no
+    /// room for it.
     ///
     /// # Errors
     /// As [`Self::read`]. `PreconditionFailed`: clients get no keys in this namespace.
-    /// `FileTooLarge`: a piece is too long for an answer.
-    async fn read_sealed(&self, req: ReadRequest) -> Result<SealedPart, GatewayError> {
-        let _ = req;
+    /// `FileTooLarge`: a piece is too long for an answer. `ServiceUnavailable`: there is no room.
+    async fn read_sealed(
+        &self,
+        req: ReadRequest,
+        has_room: HasRoom<'_>,
+    ) -> Result<SealedPart, GatewayError> {
+        let _ = (req, has_room);
         Err(GatewayError::PreconditionFailed(
             kiseki_common::tenancy::SERVER_ONLY.into(),
         ))
@@ -1457,8 +1462,12 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
         (**self).read(req).await
     }
-    async fn read_sealed(&self, req: ReadRequest) -> Result<SealedPart, GatewayError> {
-        (**self).read_sealed(req).await
+    async fn read_sealed(
+        &self,
+        req: ReadRequest,
+        has_room: HasRoom<'_>,
+    ) -> Result<SealedPart, GatewayError> {
+        (**self).read_sealed(req, has_room).await
     }
     async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
         (**self).write(req).await

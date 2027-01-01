@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
+@@ -165,7 +165,6 @@
+ impl Drop for Room {
+     fn drop(&mut self) {
+         let mut state = self.of.state.lock();
+-        state.used -= self.bytes;
+         less(&mut state.of, &self.tenant, self.bytes);
+         let asker = (self.tenant, self.asker.clone());
+         less(&mut state.of_asker, &asker, self.bytes);

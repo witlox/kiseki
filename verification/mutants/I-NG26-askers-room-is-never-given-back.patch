@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
+@@ -168,7 +168,7 @@
+         state.used -= self.bytes;
+         less(&mut state.of, &self.tenant, self.bytes);
+         let asker = (self.tenant, self.asker.clone());
+-        less(&mut state.of_asker, &asker, self.bytes);
++        let _ = asker;
+     }
+ }
+ 

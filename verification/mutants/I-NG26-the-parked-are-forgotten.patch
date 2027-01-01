@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/limits.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/limits.rs
+@@ -222,7 +222,7 @@
+             return Ok(());
+         }
+         let may_go = sources.iter().filter(|(_, seen)| {
+-            seen.links == 0 && seen.parked_until.is_none_or(|until| until <= now)
++            seen.links == 0
+         });
+         let oldest = may_go.min_by_key(|(_, seen)| seen.last);
+         let oldest = oldest.map(|(source, _)| *source);

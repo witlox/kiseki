@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/limits.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/limits.rs
+@@ -197,7 +197,7 @@
+         let before = u32::try_from(seen.attempts.len()).unwrap_or(u32::MAX);
+         let is_parked = seen.parked_until.is_some_and(|until| until > now);
+         self.admits(before, is_parked, waiting, head)?;
+-        if seen.links >= self.limits.links {
++        if false {
+             return Err(Refusal::TooManyLinks);
+         }
+         seen.attempts.push_back(now);

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
+@@ -66,7 +66,7 @@
+     #[must_use]
+     pub fn new(all: u64) -> Arc<Self> {
+         Arc::new(Self {
+-            all: all.max(LEAST_ROOM),
++            all,
+             state: Mutex::default(),
+         })
+     }

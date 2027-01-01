@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -267,7 +267,7 @@
+             // Another link was faster, or the check took too long.
+             let kept = kept.ok_or_else(|| self.refused("unknown_ticket", Answer::Unknown))?;
+             send(stream, kept).await?;
+-            timeout(GOOD_FOR, stream.read_exact(&mut ticket)).await??;
++            timeout(GOOD_FOR * 10_000, stream.read_exact(&mut ticket)).await??;
+             if valid_until <= now_ms() {
+                 return Err(self.refused("expired", Answer::Refused));
+             }
