@@ -1,9 +1,9 @@
 --- a/crates/kiseki-server/src/bucket_maker.rs
 +++ b/crates/kiseki-server/src/bucket_maker.rs
-@@ -97,7 +97,7 @@
-             ));
-         }
-         let (tenant, namespace) = (asked.tenant, namespace_from_bucket(&asked.name));
+@@ -107,7 +107,7 @@
+         // the others would wait for it.
+         let key = self.keys.name_key(tenant).await;
+         let key = key.map_err(|_| unread())?;
 -        let one = Arc::clone(&self.making).lock_owned().await;
 +        let one = ();
          self.catch_up().await?;

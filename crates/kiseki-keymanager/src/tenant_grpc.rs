@@ -7,7 +7,10 @@
 //! one: `ShredTenantKeys` admits only the tenant's own certificate, and a
 //! cluster admin shreds only through the break-glass RPCs
 //! ([`crate::break_glass`]). Every other certificate gets
-//! `PERMISSION_DENIED`.
+//! `PERMISSION_DENIED`. The steps towards a key of a tenant's own are in
+//! [`own`].
+
+mod own;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -15,6 +18,10 @@ use std::sync::Arc;
 use kiseki_audit::{audit_text, AuditText, Principal, Typed};
 use kiseki_common::ids::OrgId;
 use kiseki_proto::v1::tenant_key_store_service_server::TenantKeyStoreService;
+use kiseki_proto::v1::{
+    AdoptOwnKeyRequest, DropOwnKeyRequest, FillOwnKeyRequest, GetOwnKeyResponse, MarkOwnKeyRequest,
+    OwnKeyHalves, OwnKeyStepResponse, ProposeOwnKeyRequest, ProposeOwnKeyResponse,
+};
 use kiseki_proto::v1::{
     ExecuteTenantShredResponse, ProposeTenantShredRequest, ProposeTenantShredResponse,
     RespondTenantShredRequest, ShredTenantKeysRequest, ShredTenantKeysResponse, TenantKek,
@@ -373,24 +380,38 @@ fn tenant_of(req: &TenantKeysRequest) -> Result<OrgId, Status> {
 fn to_status(e: &KeyManagerError) -> Status {
     match e {
         KeyManagerError::TenantNotFound => Status::not_found(e.to_string()),
-        KeyManagerError::TenantShredded | KeyManagerError::ShredRefused(_) => {
-            Status::failed_precondition(e.to_string())
+        KeyManagerError::TenantShredded
+        | KeyManagerError::ShredRefused(_)
+        | KeyManagerError::OwnKeyRefused(_) => Status::failed_precondition(e.to_string()),
+        // Not FAILED_PRECONDITION: a storage node takes that for a shred.
+        KeyManagerError::Unavailable | KeyManagerError::OwnKeyAwaited => {
+            Status::unavailable(e.to_string())
         }
-        KeyManagerError::Unavailable => Status::unavailable(e.to_string()),
         _ => Status::internal(e.to_string()),
     }
 }
 
-fn to_response(keys: &TenantKeys) -> TenantKeysResponse {
-    TenantKeysResponse {
-        keks: keys
-            .keks()
-            .map(|(epoch, k)| TenantKek {
-                epoch,
-                key_material: k.to_vec(),
-            })
-            .collect(),
-        wrapped_root: keys.wrapped_root().to_vec(),
+fn to_response(of: &TenantKeys) -> TenantKeysResponse {
+    let all = of.keks().map(|(epoch, k)| TenantKek {
+        epoch,
+        key_material: k.to_vec(),
+    });
+    let (keks, wrapped_root) = (all.collect(), of.wrapped_root().to_vec());
+    match of.own() {
+        None => TenantKeysResponse {
+            keks,
+            wrapped_root,
+            own: None,
+        },
+        Some(in_force) => TenantKeysResponse {
+            keks: Vec::new(),
+            wrapped_root: Vec::new(),
+            own: Some(OwnKeyHalves {
+                keks,
+                wrapped_root,
+                in_force: Some(in_force.into()),
+            }),
+        },
     }
 }
 
@@ -551,6 +572,48 @@ impl TenantKeyStoreService for TenantKeyStoreGrpc {
         let admin = require_admin(&request)?;
         let acknowledged = self.run_shred(&admin, request.get_ref().request_id).await?;
         Ok(Response::new(ExecuteTenantShredResponse { acknowledged }))
+    }
+
+    async fn mark_own_key(
+        &self,
+        request: Request<MarkOwnKeyRequest>,
+    ) -> Result<Response<OwnKeyStepResponse>, Status> {
+        self.mark(request).await.map(Response::new)
+    }
+
+    async fn propose_own_key(
+        &self,
+        request: Request<ProposeOwnKeyRequest>,
+    ) -> Result<Response<ProposeOwnKeyResponse>, Status> {
+        self.propose(request).await.map(Response::new)
+    }
+
+    async fn fill_own_key(
+        &self,
+        request: Request<FillOwnKeyRequest>,
+    ) -> Result<Response<OwnKeyStepResponse>, Status> {
+        self.fill(request).await.map(Response::new)
+    }
+
+    async fn adopt_own_key(
+        &self,
+        request: Request<AdoptOwnKeyRequest>,
+    ) -> Result<Response<OwnKeyStepResponse>, Status> {
+        self.adopt(request).await.map(Response::new)
+    }
+
+    async fn drop_own_key(
+        &self,
+        request: Request<DropOwnKeyRequest>,
+    ) -> Result<Response<OwnKeyStepResponse>, Status> {
+        self.let_go(request).await.map(Response::new)
+    }
+
+    async fn get_own_key(
+        &self,
+        request: Request<TenantKeysRequest>,
+    ) -> Result<Response<GetOwnKeyResponse>, Status> {
+        self.told(request).await.map(Response::new)
     }
 }
 

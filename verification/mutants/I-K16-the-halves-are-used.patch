@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/tenant_keys.rs
++++ b/crates/kiseki-server/src/tenant_keys.rs
+@@ -91,7 +91,7 @@
+         if !self.is_known(keys).await {
+             return Err(DeltaCodecError::KeyUnavailable);
+         }
+-        if keys.own().is_some() {
++        if false && keys.own().is_some() {
+             // What there is are halves of keys.
+             let Some(own) = &self.own else {
+                 tracing::warn!(tenant = %keys.tenant().0, "the tenant has a key of its own, and KISEKI_KMS_HOSTS permits no host");

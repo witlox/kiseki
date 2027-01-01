@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/own.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/own.rs
+@@ -75,7 +75,7 @@
+         let own = request.get_ref().own;
+         let tenant = of(request.get_ref().tenant_id.clone())?;
+         let caller = match admin {
+-            Ok((of, caller)) if of == tenant => caller,
++            Ok((_, caller)) => caller,
+             Ok(_) => return Err(Status::permission_denied("it is another tenant's admin")),
+             // Who could take it back would decide against the tenant for good: the next request
+             // that needs a key makes one.

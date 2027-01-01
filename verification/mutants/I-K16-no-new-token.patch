@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/own_keys/vault.rs
++++ b/crates/kiseki-server/src/own_keys/vault.rs
+@@ -309,9 +309,7 @@
+             let has = has.text.read();
+             let answer = self.ask(&session, config, &path, Some(&has), body).await;
+             // It may have been withdrawn.
+-            if !matches!(answer, Err(Failure::Status(403))) {
+-                return answer;
+-            }
++            return answer;
+         }
+         *token = None;
+         let new = self.log_in(&session, config).await?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/tenant_key_cache.rs
++++ b/crates/kiseki-gateway/src/tenant_key_cache.rs
+@@ -154,7 +154,7 @@
+ 
+     /// For how long they may be used if that is `ttl` by the configuration.
+     fn ttl(&self, ttl: Duration) -> Duration {
+-        self.own_key.map_or(ttl, |_| ttl.max(MIN_TTL_OWN_KEY))
++        self.own_key.map_or(ttl, |_| ttl)
+     }
+ 
+     /// When the oldest answer that they come from was asked for, if they were fetched at `at`.

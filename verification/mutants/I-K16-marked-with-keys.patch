@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/own_key.rs
++++ b/crates/kiseki-keymanager/src/own_key.rs
+@@ -428,7 +428,7 @@
+     let has = "the tenant has keys already, and what is stored is under them";
+     match step {
+         Step::Mark { .. } if now.is_marked => {}
+-        Step::Mark { .. } if has_keys => return Err(has.into()),
++        Step::Mark { .. } if false => return Err(has.into()),
+         Step::Mark { at_ms } => {
+             now.ask(*at_ms)?;
+             now.is_marked = true;

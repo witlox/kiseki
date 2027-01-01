@@ -2,6 +2,7 @@
 
 use std::sync::Mutex;
 
+use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_control::control_audit::{AuditPhase, ControlAuditRecorder};
 use tonic::Code;
 
@@ -364,6 +365,27 @@ async fn a_bucket_gets_the_list_of_an_operators() {
     assert!(list.is_some(), "without what the settings give");
 }
 
+/// `I-K16`, ADR-028 P8. What the tenant's settings give is sealed too: nobody waits for the key
+/// once it is its turn, when others wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bucket_asks_for_the_key_once() {
+    let mut there = Maker::new().await.bounds(1, 4).await;
+    let key = there.by.keys.name_key(TENANT).await.unwrap();
+    let shut = kiseki_common::rights::TenantRights::default();
+    let shut = SealedRecord::of_tenant(TENANT, &shut, Uuid::from_u128(5), key.as_ref()).unwrap();
+    let set = ControlCommand::SetTenantRights {
+        tenant_id: TENANT,
+        replaces: None,
+        rights: shut,
+    };
+    there.submit(set).await;
+    let none = Arc::new(NoAnswer(tokio::sync::Semaphore::new(0)));
+    let copy = Current::watch(Arc::clone(&there.by.control));
+    there.by.rights = Arc::new(KeptRights::new(copy, none, None));
+    let made = tokio::time::timeout(Duration::from_secs(40), there.make("trials", 1)).await;
+    made.expect("it asked again").unwrap();
+}
+
 /// A node refuses writes until its copy of the control plane has been confirmed. What it catches up
 /// with here is confirmed.
 #[tokio::test(flavor = "multi_thread")]
@@ -529,4 +551,40 @@ async fn shards_without_a_leader_are_named() {
     there.by.wait = Duration::ZERO;
     let nowhere = ShardId(Uuid::from_u128(77));
     assert_eq!(there.by.without_leader(vec![nowhere]).await, [nowhere]);
+}
+
+/// A key that does not come, as from a provider of the tenant's own.
+struct NoAnswer(tokio::sync::Semaphore);
+
+#[tonic::async_trait]
+impl NameKeySource for NoAnswer {
+    async fn name_key(&self, _: OrgId) -> Result<Arc<dyn NameKey>, DeltaCodecError> {
+        self.0.add_permits(1);
+        std::future::pending().await
+    }
+}
+
+/// `I-K16`, ADR-028 P7. Nobody waits for the provider of another tenant.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_does_not_come_holds_up_nobody_else() {
+    let there = Maker::new().await.bounds(1, 4).await;
+    let asked = Arc::new(NoAnswer(tokio::sync::Semaphore::new(0)));
+    let mut stuck = there.by.clone();
+    stuck.keys = Arc::clone(&asked) as _;
+    let stuck = tokio::spawn(async move {
+        let recorder = Arc::<Trail>::default();
+        let (name, actor) = ("theirs".to_owned(), "CN=bob".to_owned());
+        let asked = Asked {
+            tenant: OTHER,
+            name,
+            shards: 1,
+            actor,
+            recorder,
+        };
+        stuck.make(asked).await
+    });
+    let _ = asked.0.acquire().await.unwrap();
+    let made = tokio::time::timeout(Duration::from_secs(40), there.make("ours", 1)).await;
+    made.expect("it waits for the other").unwrap();
+    stuck.abort();
 }

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/own_keys/filling.rs
++++ b/crates/kiseki-server/src/own_keys/filling.rs
+@@ -200,7 +200,6 @@
+     async fn check(&self, tenant: OrgId, id: Uuid, digest: [u8; 32]) -> Result<Opened, Status> {
+         let there = self.group.there(tenant).await?;
+         let (proposal, config) = meant(&there, id, &digest)?;
+-        self.permitted(&config)?;
+         let check = check_in(&proposal)?;
+         let share = Share {
+             wrapped: proposal.wrapped_share,

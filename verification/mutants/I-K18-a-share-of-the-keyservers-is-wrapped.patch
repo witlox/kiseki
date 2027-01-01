@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/filling.rs
++++ b/crates/kiseki-server/src/own_keys/filling.rs
+@@ -130,7 +130,7 @@
+         })?;
+         let is_known = |of: &Adopted| {
+             let known = known.as_ref();
+-            known.is_none_or(|known| known.contains(&of.share.check))
++            known.is_none_or(|known| !known.is_empty() || of.share.check.len() == 32)
+         };
+         // The last is in force. An earlier one helps if that one does not open any more.
+         let all = there.adopted.iter().rev().cloned();

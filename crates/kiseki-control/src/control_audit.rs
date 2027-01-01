@@ -265,6 +265,14 @@ pub enum ControlAuditAction {
         /// What is changed.
         change: Vec<crate::cache_policy::Setting>,
     },
+    /// `RecordKeyShare` (a policy change: the nodes take the tenant's keys with this share;
+    /// ADR-028).
+    RecordKeyShare {
+        /// The tenant.
+        tenant: OrgId,
+        /// The proposal that it is in.
+        proposal: uuid::Uuid,
+    },
     /// `SetRecordLimits` (a policy change of the cluster: how long records are kept; `I-A8`).
     ChangeRecordLimits(crate::operation_records::RecordLimits),
     /// `SetRecordHold` (a policy change: whether a tenant's records may leave; `I-A8`).

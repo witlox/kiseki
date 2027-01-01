@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -393,7 +393,7 @@
+                 } else {
+                     // Rounded up, so that it is never less than the whole time.
+                     let at = began.elapsed().as_secs() + 1;
+-                    here.breaker.record_failure(at);
++                    let _ = at;
+                 }
+                 here.last = Some(Last {
+                     asked,

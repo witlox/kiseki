@@ -213,6 +213,11 @@ impl ControlRaftRegistry {
         crate::storage_admin::open_admin_channel(addr, self.peer_tls.as_ref()).await
     }
 
+    /// This node's copy.
+    pub(crate) fn state(&self) -> super::ControlStateMachine {
+        self.store.state()
+    }
+
     /// Commit `cmd` if this node leads the control plane. It is not one that
     /// a node may forward for another.
     ///
@@ -326,6 +331,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "SetShardBounds"
                     | "SetAdvisoryPolicy"
                     | "SetCachePolicy"
+                    | "RecordKeyShare"
                     | "RecordKeyCount"
             ) =>
         {

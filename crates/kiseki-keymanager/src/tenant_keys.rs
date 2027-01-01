@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::error::KeyManagerError;
 use crate::internal_provider::InternalProvider;
+use crate::own_key::{Adopted, OwnKey, Step};
 use crate::provider::TenantKmsProvider;
 use crate::raft::openraft_store::GroupKind;
 use crate::raft::types::KeyResponse;
@@ -64,6 +65,9 @@ pub struct TenantKeys {
     /// Ascending by epoch; never empty.
     keks: Vec<(u64, Zeroizing<[u8; 32]>)>,
     wrapped_root: Vec<u8>,
+    /// The tenant has a key of its own, and what is above is only half of each key
+    /// (ADR-028, "As built", P1).
+    own: Option<Adopted>,
 }
 
 impl std::fmt::Debug for TenantKeys {
@@ -85,6 +89,7 @@ impl TenantKeys {
         tenant: OrgId,
         keks: impl IntoIterator<Item = (u64, Vec<u8>)>,
         wrapped_root: Vec<u8>,
+        own: Option<Adopted>,
     ) -> Result<Self, KeyManagerError> {
         let mut out = Vec::new();
         for (epoch, k) in keks {
@@ -103,6 +108,7 @@ impl TenantKeys {
             tenant,
             keks: out,
             wrapped_root,
+            own,
         })
     }
 
@@ -110,6 +116,13 @@ impl TenantKeys {
     #[must_use]
     pub fn tenant(&self) -> OrgId {
         self.tenant
+    }
+
+    /// What opens the other half of each key, if these are halves. Nothing may be
+    /// sealed or opened with them then.
+    #[must_use]
+    pub fn own(&self) -> Option<&Adopted> {
+        self.own.as_ref()
     }
 
     /// The newest KEK epoch.
@@ -243,7 +256,56 @@ impl TenantKeyGroup {
                 .map(|(e, k)| (*e, Zeroizing::new(**k)))
                 .collect(),
             wrapped_root: entry.wrapped_root.clone(),
+            own: (inner.own_keys.get(&tenant.0))
+                .and_then(OwnKey::in_force)
+                .cloned(),
         })
+    }
+
+    /// What the group has committed about a key of the tenant's own. `None`: it is not marked.
+    /// Whether it has keys.
+    ///
+    /// # Errors
+    /// `TenantShredded`; `Unavailable` if this member does not lead or has no quorum.
+    pub async fn own_key(&self, tenant: OrgId) -> Result<(Option<OwnKey>, bool), KeyManagerError> {
+        self.confirm_leadership().await?;
+        let inner = self.store.state.lock().await;
+        if inner.shredded.contains(&tenant.0) {
+            return Err(KeyManagerError::TenantShredded);
+        }
+        let has_keys = inner.tenants.contains_key(&tenant.0);
+        let own = inner.own_keys.get(&tenant.0).filter(|own| own.is_marked);
+        Ok((own.cloned(), has_keys))
+    }
+
+    /// A step towards a key of the tenant's own (ADR-028, "As built").
+    ///
+    /// # Errors
+    /// `OwnKeyRefused`, `TenantShredded`; `Unavailable` off the leader or without quorum.
+    pub async fn take_step(&self, tenant: OrgId, step: Step) -> Result<(), KeyManagerError> {
+        let taken = |answer| match answer {
+            KeyResponse::Shredded => Err(KeyManagerError::TenantShredded),
+            KeyResponse::OwnKeyRefused(why) => Err(KeyManagerError::OwnKeyRefused(why)),
+            _ => Ok(()),
+        };
+        // The log only grows, so what changes nothing does not go into it: a tenant could fill
+        // the disks of all with steps that are refused. It is judged again when it is applied.
+        self.confirm_leadership().await?;
+        {
+            let inner = self.store.state.lock().await;
+            let now = inner.own_keys.get(&tenant.0).cloned().unwrap_or_default();
+            match inner.after(tenant.0, &step) {
+                Err(not) => return taken(not),
+                Ok(own) if own == now => return Ok(()),
+                Ok(_) => {}
+            }
+        }
+        let step = KeyCommand::OwnKey {
+            tenant: tenant.0,
+            step,
+        };
+        let done = self.store.raft.client_write(step).await;
+        taken(done.map_err(|_| KeyManagerError::Unavailable)?.data)
     }
 
     /// The tenant's keys, creating them if it has none: a fresh KEK
@@ -270,8 +332,10 @@ impl TenantKeyGroup {
             })
             .await
             .map_err(|_| KeyManagerError::Unavailable)?;
-        if matches!(resp.data, KeyResponse::Shredded) {
-            return Err(KeyManagerError::TenantShredded);
+        match resp.data {
+            KeyResponse::Shredded => return Err(KeyManagerError::TenantShredded),
+            KeyResponse::OwnKeyAwaited => return Err(KeyManagerError::OwnKeyAwaited),
+            _ => {}
         }
         self.fetch(tenant).await
     }
@@ -471,5 +535,49 @@ impl TenantKeyGroup {
     /// Stop this member.
     pub async fn shutdown(self) {
         self.store.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The log of this group is kept for ever, and each tenant's admin may ask for steps.
+    #[tokio::test]
+    async fn a_step_that_changes_nothing_is_no_entry() {
+        let alone = BTreeMap::new();
+        let g = TenantKeyGroup::start(1, &alone, None, None, None);
+        let g = g.await.unwrap();
+        let t = OrgId(uuid::Uuid::from_u128(7));
+        let propose = |address: &str| Step::Propose {
+            id: uuid::Uuid::from_u128(70),
+            config: crate::own_key::Config {
+                address: address.into(),
+                login: "cert".into(),
+                role: "kiseki".into(),
+                mount: "transit".into(),
+                key: "a".into(),
+                ..Default::default()
+            },
+            secret_hash: [5; 32],
+            at_ms: 1,
+        };
+        let entries = || async { g.store.state.lock().await.last_applied_log };
+        let before = entries().await;
+        assert!(g.take_step(t, propose("https://vault")).await.is_err());
+        g.take_step(t, Step::Unmark).await.unwrap();
+        assert_eq!(entries().await, before, "nobody marked it");
+
+        g.take_step(t, Step::Mark { at_ms: 1 }).await.unwrap();
+        let marked = entries().await;
+        assert_ne!(marked, before);
+        g.take_step(t, Step::Mark { at_ms: 2 }).await.unwrap();
+        for _ in 0..3 {
+            assert!(g.take_step(t, propose("http://vault")).await.is_err());
+        }
+        assert_eq!(entries().await, marked);
+        g.take_step(t, propose("https://vault")).await.unwrap();
+        assert_ne!(entries().await, marked);
+        g.shutdown().await;
     }
 }

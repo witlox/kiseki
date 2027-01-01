@@ -83,6 +83,29 @@ service TenantKeyStoreService {
   // without an answer (a force override); FAILED_PRECONDITION otherwise.
   // The retention check of ShredTenantKeys applies to it too.
   rpc ExecuteTenantShred(TenantShredRequestRef) returns (ExecuteTenantShredResponse);
+
+  // ADR-028 "As built": a key of the tenant's own.
+  //
+  // The tenant takes one, before it has any keys. A cluster admin says so when
+  // the tenant is made, or the tenant's admin. Only the latter takes it back.
+  rpc MarkOwnKey(MarkOwnKeyRequest) returns (OwnKeyStepResponse);
+
+  // The tenant's admin: where that key is. Nothing is in force by this.
+  rpc ProposeOwnKey(ProposeOwnKeyRequest) returns (ProposeOwnKeyResponse);
+
+  // A storage node: the tenant's share, wrapped by the provider. Needs the
+  // secret that the tenant's admin gave to that node.
+  rpc FillOwnKey(FillOwnKeyRequest) returns (OwnKeyStepResponse);
+
+  // The tenant's admin: puts a proposal into force.
+  rpc AdoptOwnKey(AdoptOwnKeyRequest) returns (OwnKeyStepResponse);
+
+  // The tenant's admin: one that was in force is not needed any more.
+  rpc DropOwnKey(DropOwnKeyRequest) returns (OwnKeyStepResponse);
+
+  // What there is, for a storage node, or for the tenant's admin without the
+  // wrapped shares.
+  rpc GetOwnKey(TenantKeysRequest) returns (GetOwnKeyResponse);
 }
 
 // --- Tenant KMS integration (called by server processes, not keyserver) ---
@@ -246,6 +269,86 @@ message TenantKek {
 message TenantKeysResponse {
   repeated TenantKek keks = 1; // ascending by epoch
   bytes wrapped_root = 2;      // tenant root under the newest KEK
+  // Instead of the two above, for a tenant with a key of its own.
+  OwnKeyHalves own = 3;
+}
+
+// The key group's half of each key. A node derives the keys from them and the
+// share (ADR-028 "As built", P1). They have a message of their own so that an
+// older node does not take a half for a key.
+message OwnKeyHalves {
+  repeated TenantKek keks = 1; // ascending by epoch
+  bytes wrapped_root = 2;      // the half of the root, under the newest half above
+  OwnKeyInForce in_force = 3;
+}
+
+// Where a tenant's key is: in the Transit engine of a Vault.
+message OwnKeyConfig {
+  string address = 1;   // https://host[:port]
+  string namespace = 2; // Vault's; empty: none
+  string login = 3;     // where its `cert` login is mounted
+  string role = 4;
+  string mount = 5;     // where the Transit engine is mounted
+  string key = 6;
+  string authority = 7; // PEM; empty: a public one
+}
+
+message OwnKeyInForce {
+  bytes id = 1; // 16 bytes
+  OwnKeyConfig config = 2;
+  bytes wrapped_share = 3;
+  bytes check = 4; // 32 bytes, tells the share from any other
+  uint64 since_ms = 5;
+}
+
+message OwnKeyProposal {
+  bytes id = 1; // 16 bytes
+  OwnKeyConfig config = 2;
+  uint64 at_ms = 3;
+  // Once a node has filled it.
+  bytes wrapped_share = 4;
+  bytes check = 5;
+  string filled_by = 6; // that node, by the name in its certificate
+}
+
+message MarkOwnKeyRequest {
+  OrgId tenant_id = 1;
+  bool own = 2; // false: take it back
+}
+
+message OwnKeyStepResponse {}
+
+message ProposeOwnKeyRequest {
+  OwnKeyConfig config = 1;
+  bytes secret_hash = 2; // SHA-256 of 32 random bytes
+}
+
+message ProposeOwnKeyResponse {
+  bytes id = 1; // 16 bytes
+}
+
+message FillOwnKeyRequest {
+  OrgId tenant_id = 1;
+  bytes id = 2;
+  bytes secret = 3; // 32 bytes
+  bytes wrapped_share = 4;
+  bytes check = 5;
+}
+
+message AdoptOwnKeyRequest {
+  bytes id = 1;
+  bytes digest = 2; // of the configuration that the admin means
+}
+
+message DropOwnKeyRequest {
+  bytes id = 1;
+}
+
+message GetOwnKeyResponse {
+  bool marked = 1;   // the tenant takes a key of its own
+  bool has_keys = 2; // the key group has made keys for it
+  OwnKeyProposal proposal = 3;
+  repeated OwnKeyInForce adopted = 4; // the last one is in force
 }
 
 // Field 1 is that of TenantKeysRequest, which this RPC took before.

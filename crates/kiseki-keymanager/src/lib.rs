@@ -28,6 +28,7 @@ pub mod keyserver;
 pub mod keyserver_client;
 pub mod metrics;
 pub mod node_identity;
+pub mod own_key;
 pub mod persistent_store;
 pub mod provider;
 pub mod raft;
@@ -39,15 +40,6 @@ pub mod rotation_monitor;
 pub mod store;
 pub mod tenant_grpc;
 pub mod tenant_keys;
-
-#[cfg(feature = "kms-aws")]
-pub mod aws_provider;
-#[cfg(feature = "kms-azure")]
-pub mod azure_provider;
-#[cfg(feature = "kms-gcp")]
-pub mod gcp_provider;
-#[cfg(feature = "kms-vault")]
-pub mod vault_provider;
 
 pub use epoch::{EpochInfo, KeyManagerOps};
 pub use error::KeyManagerError;

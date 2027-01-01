@@ -30,6 +30,8 @@ struct Fetcher {
     verdict: Mutex<Option<DeltaCodecError>>,
     /// How far the test's clock moves while an answer is on its way.
     slow: Mutex<Option<(Duration, Arc<Clock>)>>,
+    /// The tenant has a key of its own, and its provider was asked so long before.
+    own_key: Mutex<Option<Duration>>,
 }
 
 #[async_trait::async_trait]
@@ -49,7 +51,11 @@ impl TenantKeyFetcher for Fetcher {
         let keks: BTreeMap<u64, [u8; 32]> = (1..=newest)
             .map(|e| (e, [u8::try_from(e).unwrap(); 32]))
             .collect();
-        Ok(TenantKeyMaterial::new(keks, [0x77; 32]).unwrap())
+        let all = TenantKeyMaterial::new(keks, [0x77; 32]).unwrap();
+        Ok(match *self.own_key.lock().unwrap() {
+            Some(before) => all.of_own_key(before),
+            None => all,
+        })
     }
 }
 
@@ -282,6 +288,81 @@ async fn the_ttl_counts_from_the_question() {
     let asked = *clock.0.lock().unwrap();
     let (_, until) = cache.tenant_until(T).await.unwrap();
     assert_eq!(until, asked + Duration::from_secs(60));
+}
+
+/// `I-K15`: an answer that took longer than it is good for opens nothing.
+#[tokio::test]
+async fn an_answer_that_comes_too_late_is_none() {
+    let (fetcher, clock, cache) = cache(Duration::from_secs(60));
+    *fetcher.slow.lock().unwrap() = Some((Duration::from_secs(60), Arc::clone(&clock)));
+    let late = cache.tenant_until(T).await.err();
+    assert_eq!(late, Some(DeltaCodecError::KeyUnavailable));
+    assert!(!cache.is_resident(T));
+}
+
+/// ADR-028 P8: the provider's answer may be older than the key group's, and the tenant may have
+/// destroyed its key since.
+#[tokio::test]
+async fn keys_from_a_provider_count_from_the_older_question() {
+    let (fetcher, clock, cache) = cache(Duration::from_secs(60));
+    *fetcher.own_key.lock().unwrap() = Some(Duration::from_secs(4));
+    let asked = *clock.0.lock().unwrap();
+    let (_, until) = cache.tenant_until(T).await.unwrap();
+    assert_eq!(until, asked + Duration::from_secs(56));
+    assert_eq!(cache.key_age(T).await, Ok(Duration::from_secs(4)));
+}
+
+/// At 5 s an answer that took as long would be over when it comes.
+#[tokio::test(start_paused = true)]
+async fn keys_from_a_provider_are_held_for_15_s_at_least() {
+    for (set, held) in [(5, 15), (20, 20)] {
+        let (fetcher, clock, cache) = cache(Duration::from_secs(set));
+        *fetcher.own_key.lock().unwrap() = Some(Duration::ZERO);
+        let asked = *clock.0.lock().unwrap();
+        let (_, until) = cache.tenant_until(T).await.unwrap();
+        assert_eq!(until, asked + Duration::from_secs(held));
+        tokio::time::sleep(Duration::from_millis(held * 1000 - 100)).await;
+        assert!(cache.is_resident(T));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!cache.is_resident(T));
+    }
+}
+
+/// A delta under a newer epoch makes the node ask. If nobody answers, the keys that it has are
+/// as good as before.
+#[tokio::test]
+async fn no_answer_takes_no_keys_before_their_time() {
+    let (fetcher, clock, cache) = cache(Duration::from_secs(60));
+    cache.tenant(T).await.unwrap();
+    *fetcher.verdict.lock().unwrap() = Some(DeltaCodecError::KeyUnavailable);
+    let newer = cache.kek_until(T, Some(KeyEpoch(2))).await;
+    assert_eq!(newer.err(), Some(DeltaCodecError::KeyUnavailable));
+    cache.tenant(T).await.expect("the keys are still good");
+    clock.advance(Duration::from_secs(60));
+    assert!(cache.tenant(T).await.is_err());
+    assert!(!cache.is_resident(T));
+
+    *fetcher.verdict.lock().unwrap() = None;
+    cache.tenant(T).await.unwrap();
+    *fetcher.verdict.lock().unwrap() = Some(DeltaCodecError::TenantShredded);
+    let newer = cache.kek_until(T, Some(KeyEpoch(2))).await;
+    assert_eq!(newer.err(), Some(DeltaCodecError::TenantShredded));
+    assert!(!cache.is_resident(T), "a shred is an answer");
+}
+
+/// A mount asks every few seconds whether the keys are still there. That is the same question.
+#[tokio::test]
+async fn the_answer_for_a_mount_renews_the_keys_that_are_here() {
+    let (fetcher, clock, cache) = cache(Duration::from_secs(60));
+    cache.key_age(T).await.unwrap();
+    assert!(!cache.is_resident(T), "nobody uses them");
+    cache.tenant(T).await.unwrap();
+    clock.advance(Duration::from_secs(50));
+    cache.key_age(T).await.unwrap();
+    let asked = fetcher.calls.load(Ordering::SeqCst);
+    clock.advance(Duration::from_secs(50));
+    cache.tenant(T).await.unwrap();
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), asked);
 }
 
 /// ADR-058 D1: the secret of an S3 access key comes from the root, so that

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -494,7 +494,7 @@
+@@ -511,7 +511,7 @@
              maintenance: self.maintenance.clone(),
              merging: self.merging.clone(),
              shard_bounds: self.shard_bounds.clone(),
 -            cache: self.cache.clone(),
 +            cache: CachePolicies::default(),
+             key_shares: self.key_shares.clone(),
          }
      }
- 

@@ -84,8 +84,6 @@ services:
         condition: service_healthy
       jaeger:
         condition: service_started
-      vault:
-        condition: service_healthy
     healthcheck:
       # GH #109: /health is 200 only once the node holds its system
       # master key from the keyserver (503 before), so `--wait` means
@@ -102,21 +100,6 @@ services:
       - "16686:16686" # Jaeger UI
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
-
-  vault:
-    image: hashicorp/vault:1.19
-    ports:
-      - "8200:8200"
-    environment:
-      VAULT_DEV_ROOT_TOKEN_ID: "kiseki-e2e-token"
-      VAULT_DEV_LISTEN_ADDRESS: "0.0.0.0:8200"
-    cap_add:
-      - IPC_LOCK
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8200/v1/sys/health || exit 1"]
-      interval: 2s
-      timeout: 2s
-      retries: 10
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.0

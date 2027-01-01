@@ -4,9 +4,6 @@
 # that it decides; `specs/implementation/enforcement-parity.md`, Phase 30, has
 # the order. Lines only leave this file, and with the last one the file goes.
 
-# An external KMS (I-K16)
-kiseki_crypto::key_epoch_dedup_kernel::circuit_breaker_allows_request
-
 # CXI and trusted compute (I-NG26, I-NG6c)
 kiseki_proto::native_gateway_kernel::cxi_pre_decode_dos_admitted
 kiseki_proto::native_gateway_kernel::trusted_compute_config_admissible

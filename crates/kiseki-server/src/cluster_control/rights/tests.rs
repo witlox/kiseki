@@ -160,7 +160,11 @@ async fn an_operators_namespace_has_what_the_tenant_gives_a_new_one() {
     let roots = Arc::default();
     let admin = admin(&roots, None).await;
     let ns = NamespaceId(Uuid::new_v4());
-    let list_of = || admin.kept.list_of_an_operators(TENANT, ns, Uuid::new_v4());
+    let list_of = || {
+        admin
+            .kept
+            .list_of_an_operators(TENANT, ns, Uuid::new_v4(), None)
+    };
     assert_eq!(list_of().await, Ok(None), "nobody set anything");
     for new_namespace in [Vec::new(), list(&[Right::Read])] {
         let settings = TenantRights {
@@ -176,7 +180,7 @@ async fn an_operators_namespace_has_what_the_tenant_gives_a_new_one() {
     assert_eq!(
         admin
             .kept
-            .list_of_an_operators(OTHER, ns, Uuid::new_v4())
+            .list_of_an_operators(OTHER, ns, Uuid::new_v4(), None)
             .await,
         Ok(None)
     );

@@ -109,6 +109,7 @@ tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
+zeroize = { workspace = true }
 
 pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 dhat = { version = "0.3", optional = true }

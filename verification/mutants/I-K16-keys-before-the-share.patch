@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -268,7 +268,7 @@
+             return KeyResponse::Shredded;
+         }
+         let own = self.own_keys.get(&tenant);
+-        if own.is_some_and(|own| own.is_marked && own.in_force().is_none()) {
++        if false && own.is_some_and(|own| own.is_marked && own.in_force().is_none()) {
+             return KeyResponse::OwnKeyAwaited;
+         }
+         self.tenants.entry(tenant).or_insert_with(|| TenantEntry {

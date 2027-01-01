@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/vault.rs
++++ b/crates/kiseki-server/src/own_keys/vault.rs
+@@ -182,7 +182,7 @@
+         let me = Identity::from_pem(&pem).map_err(|_| Failure::NoCertificate)?;
+         let mut http = Client::builder()
+             .https_only(true)
+-            .redirect(Policy::none())
++            .redirect(Policy::limited(3))
+             .connect_timeout(CONNECT)
+             // The certificate of who logs in is encrypted only from there on.
+             .min_tls_version(Version::TLS_1_3)

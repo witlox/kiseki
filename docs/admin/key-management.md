@@ -303,9 +303,8 @@ Tenant key rotation creates a new epoch for the tenant's KEK:
 4. Old wrapped material remains valid until background re-wrapping
    completes.
 
-Tenant key rotation is **specified, not built**: no shipped tenant KMS
-provider is constructed outside tests (see
-[External KMS providers](#external-kms-providers-adr-028)).
+Tenant key rotation is **specified, not built**. A tenant with
+[a key of its own](#external-kms-providers-adr-028) can change that one.
 
 ### Background re-encryption (specified, not wired)
 
@@ -388,7 +387,7 @@ Kiseki: destroying the tenant KEK renders all tenant data unreadable.
 > `kiseki-admin keys shred`, a cluster admin with `kiseki-admin keys
 > break-glass` (D26a).
 > The destroyed key is not erased from the keyserver's disk (#362).
-> For keys in a KMS of the tenant's own, destroy them there. Treat cache wipe and
+> A tenant with [a key of its own](#external-kms-providers-adr-028) destroys that one, too. Treat cache wipe and
 > gateway decrypt-cache invalidation as unverified
 > ([`2026-12-13-comments-that-claim-wiring-that-does-not-exist.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-comments-that-claim-wiring-that-does-not-exist.md) §1).
 
@@ -474,94 +473,145 @@ each run with the caller's own mTLS certificate (see
 [CLI](../api/cli.md)). The check above applies to them too. Going without it is
 part of the proposal, and who approves or acknowledges it has to say
 `--without-hold-check` as well. `propose` says at once if the shred would be
-refused as things are. A request can be run for 30 days after its window. For keys held in the tenant's own KMS, Kiseki cannot
-delete material it does not hold: use the provider's destroy verb (e.g.
-`vault delete transit/keys/<name>`, `aws kms schedule-key-deletion`).
+refused as things are. A request can be run for 30 days after its window. Kiseki does not delete the key of a tenant that
+has [its own](#external-kms-providers-adr-028): do that at the provider
+(`vault delete transit/keys/<name>`).
 
 ---
 
-## External KMS providers (ADR-028)
+## A tenant's own key at its provider (ADR-028) {#external-kms-providers-adr-028}
 
-### What ships
+A tenant can keep a key of its own in a HashiCorp Vault, in the Transit engine.
+Without that key nobody reads the tenant's data from the disks of the cluster, the
+keyservers' included. [What it does not protect from](#what-it-does-not-protect-from)
+is below. OpenBao has the same interface.
+It was tested with Vault 1.19; `tests/vault/run.sh` tests another version.
+KMIP, PKCS#11 and the key services of clouds are not built.
 
-The `TenantKmsProvider` trait and five implementations exist in
-`kiseki-keymanager`: `internal_provider.rs`, `vault_provider.rs`,
-`aws_provider.rs`, `gcp_provider.rs`, `azure_provider.rs`. **None is
-constructed by `kiseki-server`** — the trait is referenced only inside
-the `kiseki-keymanager` crate and its tests — and there is no
-configuration surface to select a provider per tenant. KMIP and PKCS#11
-providers do not exist. Recorded in §2 of
-[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+Each tenant starts with keys that the cluster makes. To have a key of its own a
+tenant has to say so **before its first key is made**, that is before anything
+is stored for it. There is no way from the one to the other for a tenant that has
+data, and no way back.
 
-Everything below is the ADR-028 design: **specified, not built** as an
-operator-selectable feature.
+### What the tenant sets up in its Vault
 
-### Provider comparison (specified)
+1. **Let in the storage nodes, and nobody else.** Nodes log in with their own
+   certificates. The same authority signs the certificates of keyservers, admins
+   and tenants' clients, so the role has to name the nodes:
+   `allowed_uri_sans="spiffe://cluster/fabric/*"`. Without it a stolen disk of a
+   keyserver has everything that is needed to open the data.
 
-| # | Backend | Transport | Material model | Key material location | Code |
-|---|---------|-----------|----------------|----------------------|------|
-| 1 | Kiseki Internal | In-process | Local | Separate Raft group in Kiseki | implementation exists, unwired |
-| 2 | HashiCorp Vault | HTTPS | Local (cached) | Vault Transit engine | implementation exists, unwired |
-| 3 | KMIP 2.1 | mTLS (TTLV) | Remote or local | KMIP server / HSM | does not exist |
-| 4 | AWS KMS | HTTPS | Remote only | AWS KMS | implementation exists, unwired |
-| 5 | PKCS#11 v3.0 | Local (FFI) | Remote only (HSM) | Hardware Security Module | does not exist |
+   ```bash
+   vault auth enable cert
+   vault secrets enable transit
+   vault write -f transit/keys/kiseki type=aes256-gcm96
+   vault policy write kiseki - <<'POLICY'
+   path "transit/encrypt/kiseki" { capabilities = ["update"] }
+   path "transit/decrypt/kiseki" { capabilities = ["update"] }
+   POLICY
+   vault write auth/cert/certs/kiseki certificate=@cluster-ca.pem \
+     allowed_uri_sans="spiffe://cluster/fabric/*" token_policies=kiseki token_ttl=10m
+   ```
 
-GCP and Azure implementations also exist (unwired) but are not in the
-ADR-028 table.
+   `update` is enough. With `create` a mistyped name makes a new key.
+2. **Give it the cluster's revocation list**, and each new one
+   (`vault write auth/cert/crls/kiseki crl=@crl.pem`). Without it a node that
+   was evicted is still let in. One that has logged in goes on with its token for
+   up to 10 minutes, also when you withdraw the role. To end that at once, take the
+   tokens of the nodes back; the others log in again by themselves:
+   `vault lease revoke -prefix auth/cert/login`.
+3. The key has to be of a type that takes associated data, such as
+   `aes256-gcm96` or `chacha20-poly1305`. Others are refused.
+4. **Keep a backup of the key.** There is no other copy. If it is lost, the data
+   is lost.
 
-### Provider invariants (specified)
+### What the operator sets
 
-- I-K16: Provider abstraction is opaque to callers. No correctness
-  decision depends on which backend is selected.
-- I-K17: Wrap/unwrap operations include AAD (chunk_id) binding. A
-  wrapped blob cannot be spliced from one envelope to another.
-- I-K18: Provider is validated on configuration: connectivity test,
-  wrap/unwrap round-trip, certificate chain. Validation failure prevents
-  tenant activation.
-- I-K19: Internal provider stores tenant KEKs in a separate Raft group
-  from system master keys.
-- I-K20: Provider migration (e.g., Internal to Vault) requires
-  re-wrapping all existing envelopes. Migration is background, audited,
-  and preserves data availability throughout.
+`KISEKI_KMS_HOSTS` on every storage node: the hosts that nodes may ask, as
+`vault.example.org` or `vault.example.org:8200`. A port other than 443 has to be
+named. Without it no tenant can have a key of its own. Set it on all nodes
+alike: one without it believes a keyserver for a moment after its start.
 
-### Provider 1: Kiseki Internal (default)
+**Upgrade all keyservers and storage nodes before the first `mark`.** An older
+keyserver cannot read that entry of its log, and stops, and so does the control
+plane of an older node.
 
-Zero-configuration default. Kiseki manages tenant KEKs internally in a
-Raft group separate from system master keys. Suitable for
-single-operator deployments.
+### To put it into force
 
-**Security trade-off**: Internal mode does not provide the full
-two-layer security guarantee. Compromise of both the system key store
-and the tenant key store yields full access. Compliance-sensitive
-tenants should use an external provider.
+```bash
+# A cluster admin, before the tenant stores anything. The tenant's admin can, too.
+kiseki-admin own-key mark <tenant-id>
+# The tenant's admin.
+kiseki-admin own-key use --address https://vault.example.org:8200 \
+  --vault-key kiseki --authority vault-ca.pem
+kiseki-admin own-key show
+```
 
-### Provider 2: HashiCorp Vault
+Between the two nothing can be stored for the tenant; a client is told to try
+again. **Do not have anything stored for it before `use` has ended well**: until
+then the nodes cannot tell a dishonest keyserver from an honest one. `use` has one
+node try the key and another one open what the first wrapped, records in the
+control plane what tells the share, waits until no node works with keys that it got
+before (about two minutes the first time, and `KISEKI_TENANT_KEY_TTL_SECS` has to be
+the same on all nodes), and only then puts it into force. Name the
+keyservers (`--keyserver`) and **all storage nodes** (`--control`), since the one
+that leads the control plane has to be among them: see the
+[CLI](../api/cli.md#own-key). Only the tenant's admin can say which key it is, or
+take the mark back, and the latter only until a node has wrapped a share.
 
-Uses Vault's Transit secrets engine for encryption-as-a-service:
+`use` again changes the address, the version or the key. Nothing that is stored is sealed
+again. Keep the old key until `show` says that every node has opened the new one.
+A node opens it when it next needs the tenant's keys, so one that nobody asks for
+the tenant's data says nothing new; a read there makes it ask.
 
-| Kiseki operation | Vault API |
-|-----------------|-----------|
-| `wrap` | `POST /transit/encrypt/:name` (with `context` = AAD) |
-| `unwrap` | `POST /transit/decrypt/:name` (with `context` = AAD) |
-| `rotate` | `POST /transit/keys/:name/rotate` |
-| `rewrap` | `POST /transit/rewrap/:name` (server-side, no plaintext exposure) |
-| `destroy` | `DELETE /transit/keys/:name` |
+### When the provider does not answer
 
-### Provider 3: KMIP 2.1 (not implemented)
+- Nodes go on with the keys that they have until `KISEKI_TENANT_KEY_TTL_SECS` is
+  over (60 s by default, for such a tenant at least 15 s). After that requests of
+  that tenant fail and can be tried again. Other tenants do not notice.
+- After five failures in a row a node leaves the provider alone for 30 s and then asks
+  once. So service can come back up to half a minute after the provider does.
+- A mount shows what it has for up to 300 s.
+- A provider that takes connections and does not answer costs a request up to 5 s,
+  until the node leaves it alone.
+- A node that cannot open a tenant's keys frees no small object and no orphan, of
+  any tenant, and no system key can be retired. `kiseki_own_key_failing_seconds`
+  says for how long it has been so, and the node's log names the tenant.
+- A node that starts waits up to 30 s for all providers together.
+- With `KISEKI_KMS_HOSTS` a node that is cut off from the control plane for more than
+  a minute gets no tenant's keys, until it is back.
 
-Standards-based integration with enterprise KMS and HSM appliances,
-using mTLS over the TTLV binary protocol. No code exists.
+### When the tenant destroys its key
 
-### Provider 4: AWS KMS
+Within the same time no node reads or stores anything of that tenant any more. A
+client is told to try again, not that the data is gone, because a node cannot tell
+a deleted key from a withdrawn right or a mistake.
 
-Cloud-native KMS integration. Key material never leaves AWS. All
-wrap/unwrap operations are remote HTTPS calls. Suitable for hybrid
-cloud deployments.
+- **A shred in Kiseki has to follow**: `kiseki-admin keys shred`, or as
+  break-glass. Until then the cleaning up that is named above stands still.
+- No retention hold stops a tenant at its own provider, and Kiseki has no record
+  of it. `keys shred` does ask for holds.
+- After a shred in Kiseki destroy the key at the provider, too: the keyservers'
+  half stays on their disks ([#362](https://github.com/witlox/kiseki/issues/362)).
 
-### Provider 5: PKCS#11 v3.0 (not implemented)
+### What it does not protect from
 
-Direct HSM integration via the PKCS#11 C API (FFI), with key material
-staying in the HSM. No code exists.
+- A storage node has the keys in memory while it serves the tenant. Who takes
+  them out of there can open what they get of that tenant's data, also later. What
+  the node has opened with them, such as the secrets of S3 keys, can stay in its
+  memory for a while after the key is gone.
+- A node that was taken over and leads the control plane can keep any tenant from
+  its data, by recording a share for it that nobody has.
+- Who has the cluster's certificate authority can make itself a node. The tenant
+  sees each use of its key in its Vault's audit log, and there only.
+- What goes over the connection passes through the buffers of the HTTP library,
+  which are not overwritten.
+
+### Internal keys
+
+Without the above Kiseki keeps a tenant's keys in a Raft group of its own, apart
+from the system's (I-K19). Who has both groups has everything: the two run in the
+same keyservers.
 
 ---
 
@@ -588,7 +638,7 @@ testing.
 | Key type | Recommended interval | Enforcement |
 |----------|---------------------|-------------|
 | System master key | Quarterly | `kiseki-admin keys rotate`, by a cluster admin; then `keys retire` for the chunks of old data |
-| Tenant KEK | Per tenant policy | At the tenant's own KMS; no Kiseki integration ships |
+| Tenant KEK | Per tenant policy | Nothing rotates it by itself. A tenant with [its own key](#external-kms-providers-adr-028) rotates that at its provider |
 | TLS certificates | Annual | Cluster CA renewal. Revocation via `KISEKI_CRL_PATH` is checked by the storage node's and the keyserver's TLS listeners (#339) |
 
 ### Monitoring key health
@@ -603,8 +653,8 @@ for n in node1 node2 node3; do
 done
 ```
 
-There is no `kiseki-server keymanager …` subcommand and no tenant-KMS
-connectivity check. `kiseki_key_rotation_total` and
+There is no `kiseki-server keymanager …` subcommand. For a tenant with a key of
+its own `kiseki-admin own-key show` says how each node fares with the provider. `kiseki_key_rotation_total` and
 `kiseki_crypto_shred_total` are registered but never incremented; do
 not monitor them.
 

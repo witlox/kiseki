@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/tenant_keys.rs
++++ b/crates/kiseki-server/src/tenant_keys.rs
+@@ -88,7 +88,7 @@
+     }
+ 
+     async fn used(&self, keys: &TenantKeys) -> Result<TenantKeyMaterial, DeltaCodecError> {
+-        if !self.is_known(keys).await {
++        if false && !self.is_known(keys).await {
+             return Err(DeltaCodecError::KeyUnavailable);
+         }
+         if keys.own().is_some() {

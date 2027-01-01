@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/own.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/own.rs
+@@ -79,7 +79,7 @@
+             Ok(_) => return Err(Status::permission_denied("it is another tenant's admin")),
+             // Who could take it back would decide against the tenant for good: the next request
+             // that needs a key makes one.
+-            Err(_) if own => require_admin(&request)?,
++            Err(_) => require_admin(&request)?,
+             Err(not) => return Err(not),
+         };
+         let (what, step) = if own {

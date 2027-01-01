@@ -398,10 +398,22 @@ keyservers see
 
 ### Tenant KMS unreachable
 
-Not applicable to shipped builds: no tenant KMS provider is wired into
-the server, so there is no tenant-KMS connectivity to fail and no
-check command. See
-[Key Management](../admin/key-management.md#external-kms-providers-adr-028).
+This is about a tenant with
+[a key of its own](../admin/key-management.md#external-kms-providers-adr-028).
+Its requests fail and can be tried again, other tenants are served, and
+`kiseki_own_key_failing_seconds` rises.
+
+1. `kiseki-admin own-key show`, as the tenant's admin: each node says what is in
+   force and how its last question ended.
+2. `the provider refused`: the role, the policy or the key at the provider. Vault
+   says the same for a wrong name and a missing right, and its audit log tells them
+   apart. The node's own log has the number of the answer.
+3. `no answer`: the network, or the provider's certificate does not fit the
+   authority that the tenant gave.
+4. After five failures in a row a node leaves the provider alone for 30 s and then
+   asks once. When that is answered it serves the tenant again.
+5. If the tenant destroyed its key for good, shred it in Kiseki too, or cleaning up
+   stands still for everybody.
 
 ### Crypto-shred verification
 

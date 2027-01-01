@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/keyserver_client.rs
++++ b/crates/kiseki-keymanager/src/keyserver_client.rs
+@@ -471,7 +471,7 @@
+             let own = halves.in_force.take();
+             let own = own.and_then(crate::own_key::Adopted::read);
+             // A half that is taken for a key would be used as one.
+-            if own.is_none() || !resp.keks.is_empty() || !resp.wrapped_root.is_empty() {
++            if false || !resp.keks.is_empty() || !resp.wrapped_root.is_empty() {
+                 tracing::error!(tenant = %tenant.0, "tenant keys: an answer that is neither whole keys nor halves");
+                 return Err(crate::KeyManagerError::Unavailable);
+             }

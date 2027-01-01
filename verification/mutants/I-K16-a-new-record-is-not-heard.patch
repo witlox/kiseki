@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/known.rs
++++ b/crates/kiseki-server/src/own_keys/known.rs
+@@ -79,7 +79,7 @@
+         return Ok(true);
+     }
+     // It may have been recorded a moment ago.
+-    let now = known.shares(tenant, When::Now).await?;
++    let now = known.shares(tenant, when).await?;
+     Ok(now.is_none_or(|shares| shares.contains(&own.share.check)))
+ }
+ 

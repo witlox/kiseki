@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/own_key.rs
++++ b/crates/kiseki-keymanager/src/own_key.rs
+@@ -435,7 +435,7 @@
+         }
+         Step::Unmark if !now.is_marked => {}
+         Step::Unmark if has_keys => return Err(has.into()),
+-        Step::Unmark if now.has_share => {
++        Step::Unmark if false => {
+             return Err("a node has wrapped a share for the tenant already".into())
+         }
+         Step::Unmark => (now.is_marked, now.proposal) = (false, None),

@@ -112,7 +112,11 @@ pub(super) fn admin_ends(
         .envs(trusted.map(|ca| ("KISEKI_IDP_FETCH_CA", ca)))
         .arg("--json")
         .args(args)
-        .args(["--control", &nodes.join(",")])
+        .args(if args.contains(&"--control") {
+            Vec::new()
+        } else {
+            vec!["--control".to_owned(), nodes.join(",")]
+        })
         .arg("--ca")
         .arg(certs.ca_path())
         .arg("--cert")

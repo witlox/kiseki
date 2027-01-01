@@ -1,0 +1,13 @@
+--- a/crates/kiseki-keymanager/src/tenant_keys.rs
++++ b/crates/kiseki-keymanager/src/tenant_keys.rs
+@@ -295,8 +295,8 @@
+             let inner = self.store.state.lock().await;
+             let now = inner.own_keys.get(&tenant.0).cloned().unwrap_or_default();
+             match inner.after(tenant.0, &step) {
+-                Err(not) => return taken(not),
+-                Ok(own) if own == now => return Ok(()),
++                Err(_) => {}
++                Ok(_) if false => return Ok(()),
+                 Ok(_) => {}
+             }
+         }

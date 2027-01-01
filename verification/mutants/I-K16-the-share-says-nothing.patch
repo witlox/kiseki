@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/own_key.rs
++++ b/crates/kiseki-crypto/src/own_key.rs
+@@ -19,7 +19,7 @@
+     // Both have a fixed width, so no two pairs are one text.
+     let mut both = Zeroizing::new([0u8; 64]);
+     both[..32].copy_from_slice(half);
+-    both[32..].copy_from_slice(share);
++    let _ = share;
+     hkdf32(&*both, &[], info)
+ }
+ 

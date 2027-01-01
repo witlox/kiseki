@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -403,7 +403,7 @@
+             }
+             drop(now);
+             if answer.is_ok() {
+-                forget_soon(&told.asked, answered);
++                /* */
+             }
+             answer.map(|share| (share, asked))
+         });

@@ -423,6 +423,16 @@ pub enum ControlCommand {
         /// What is changed.
         change: Vec<kiseki_control::cache_policy::Setting>,
     },
+    /// ADR-028, "As built", P3: the nodes take the tenant's keys with this share from now on, or
+    /// with one that was recorded before, and no others.
+    RecordKeyShare {
+        /// The tenant.
+        tenant_id: OrgId,
+        /// What tells the share.
+        check: [u8; 32],
+        /// When, ms since the epoch, by the clock of the node that leads.
+        at_ms: u64,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -699,6 +709,9 @@ impl std::fmt::Display for ControlCommand {
             Self::SetCachePolicy { tenant, change } => {
                 let whose = tenant.map_or_else(|| "cluster".into(), |of| of.0.to_string());
                 write!(f, "SetCachePolicy(of={whose}, {change:?})")
+            }
+            Self::RecordKeyShare { tenant_id, .. } => {
+                write!(f, "RecordKeyShare(tenant={})", tenant_id.0)
             }
             Self::SetReadStaleness {
                 namespace_id,

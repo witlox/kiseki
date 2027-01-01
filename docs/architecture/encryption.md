@@ -263,28 +263,25 @@ crypto-shred (corollary C3). Kiseki provides no system-side escrow
 
 ## Tenant KMS providers (ADR-028)
 
-Tenant KEKs are sourced through the `TenantKmsProvider` abstraction,
-chosen per tenant at onboarding:
+A tenant's keys come from one of two places, chosen before its first key is made:
 
-| Provider | Key location | Material model |
-|---|---|---|
-| Kiseki-Internal (default) | On-cluster, in a separate Raft group from system master keys (I-K19) | Local |
-| HashiCorp Vault (Transit) | External | Local (cached) |
-| KMIP 2.1 | External | Remote or local |
-| AWS KMS | External | Remote only |
-| PKCS#11 v3.0 | External (HSM) | Remote only |
+| Keys | What it takes to open the tenant's data |
+|---|---|
+| The cluster's (default) | The system's master key and the tenant key group, which are two Raft groups of the keyservers (I-K19) |
+| And one of the tenant's own, in a HashiCorp Vault | Those, and the tenant's key: each key that a node works with is derived from the group's half and a share that only that key opens |
 
-- **Opaque to callers.** No access-control, correctness or crypto
-  decision depends on which provider is selected (I-K16).
-- **AAD binding.** Wrap and unwrap bind the wrapped object's ID as AAD,
-  so a wrapped blob cannot be spliced into another envelope (I-K17).
-- **Validated before use.** A provider is checked on configuration:
-  connectivity, a wrap/unwrap round trip, and the certificate chain if
-  mTLS. Failure prevents tenant activation (I-K18).
+- **Opaque to callers.** What is done with the derived keys is the same code for
+  both (I-K16).
+- **Bound to the tenant.** The share is wrapped with the tenant's id as associated
+  data, so that it opens for no other (I-K17).
+- **Validated before use.** One node wraps and opens the share, another one opens
+  it, and then the tenant's admin puts the key into force (I-K18).
+- KMIP, PKCS#11 and the key services of clouds are not built. How to set it up:
+  [Key management](../admin/key-management.md#external-kms-providers-adr-028).
 - **Internal provider trade-off.** Internal mode does not give the full
   two-layer guarantee of ADR-002. An operator with access to both the
   system key manager and the tenant key store has full access (I-K19).
-  Compliance-sensitive tenants should use an external provider.
+  Tenants that cannot accept that keep a key of their own.
 
 ---
 

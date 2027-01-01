@@ -38,6 +38,7 @@ pub mod name_seal;
 pub mod nfs_pass;
 mod note;
 pub mod object_key;
+pub mod own_key;
 pub mod s3_session;
 pub mod shred;
 

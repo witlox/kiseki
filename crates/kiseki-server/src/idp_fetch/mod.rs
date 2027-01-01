@@ -82,6 +82,13 @@ impl Hosts {
         matches!(self, Self::These(hosts) if hosts.is_empty())
     }
 
+    /// Whether it may be asked.
+    #[must_use]
+    #[allow(dead_code)] // `kiseki-admin` asks no key provider
+    pub fn permits(&self, url: &Url) -> bool {
+        self.permit(url).is_ok()
+    }
+
     /// `Ok`: it may be asked. The number is its place in the list, if there is one.
     fn permit(&self, url: &Url) -> Result<Option<usize>, NotFetched> {
         let nobody = url.username().is_empty() && url.password().is_none();

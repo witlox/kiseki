@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/vault.rs
++++ b/crates/kiseki-server/src/own_keys/vault.rs
+@@ -195,7 +195,7 @@
+                 return Err(Failure::Authority);
+             }
+             // Only that one.
+-            http = http.tls_built_in_root_certs(false);
++            http = http.danger_accept_invalid_certs(true);
+             for authority in authorities {
+                 http = http.add_root_certificate(authority);
+             }

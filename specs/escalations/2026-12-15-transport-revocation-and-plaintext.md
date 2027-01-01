@@ -76,3 +76,6 @@ enabled before it speaks TLS. Found while checking that external KMS
 providers do not touch #109: ADR-028 externalizes only the tenant KEK
 layer and leaves the system key manager (ADR-007) unchanged. GH #345;
 the providers having no production caller is GH #346.
+
+**Closed 2027-01-01.** That client is gone. The one that the server has now asks over TLS 1.3
+only, and only who the authority vouches for that the tenant gave (ADR-028, P5).

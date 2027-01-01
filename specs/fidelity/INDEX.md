@@ -533,45 +533,13 @@ step", they did not run by default, and the prior INDEX nevertheless
 claimed 14/14 pass. Durability invariants I-L1, I-L4, I-K6, I-V3, I-SF5
 were unenforced at integration tier.
 
-### 2. external-kms.feature is local-AEAD round-trips, not provider tests — **HALF CLOSED (2026-12-13)**
+### 2. external-kms.feature is local-AEAD round-trips, not provider tests — **CLOSED (2027-01-01)**
 
-**File**: `crates/kiseki-acceptance/tests/steps/kms.rs` (1737 lines).
-
-14 of 18 scenarios construct `TenantKek::new([byte; 32], …)` inside
-the test body, seal/unwrap an envelope, and assert the round-trip.
-~~No `TenantKmsProvider` trait or implementation exists.~~ **It exists —
-see the dated update below; the April sentence is wrong and is struck
-rather than deleted so nobody re-derives it.** ADR-028's
-provider-validated, audit-logged, in-hardware unwrap claims are
-non-falsifiable.
-
-> **Update 2026-12-13 — half resolved, and the gap moved up a level.**
-> The trait exists (`kiseki-keymanager/src/provider.rs:26`) and **five**
-> implementations ship (re-counted 2026-12-13,
-> `grep -rn 'impl TenantKmsProvider' crates/`): `InternalProvider` plus the
-> four cloud backends feature-gated in `release.yml:170` (`kms-vault`,
-> `kms-aws`, `kms-azure`, `kms-gcp`), so
-> (a) and (b) below are done. But the only registry holding them is
-> `crates/kiseki-acceptance/tests/world/kms.rs:11` — **test-only** — and
-> `kiseki-server` contains no reference to `vault` at all. **No tenant can
-> select a KMS provider through the product**, so ADR-028 is built at the
-> provider layer with no configuration surface. Decided in scope
-> 2026-12-13; see
-> `specs/escalations/2026-12-13-adr-057-enforcement-points-verified.md`
-> claim 4 and the decision recorded in `enforcement-parity.md`. Needs no
-> new ADR — ADR-028 owns this.
-
-**Implementer action**:
-(a) ~~Implement at least a stub `TenantKmsProvider` trait with one
-in-process backend~~ — done, `InternalProvider`
-(`kiseki-keymanager/src/internal_provider.rs:62`).
-(b) ~~Add `httptest`-based Vault stub for the Vault scenarios~~ — done,
-`VaultProvider` (`vault_provider.rs:201`) + `tests/e2e/test_vault_kms.py`
-(5 tests, real Vault in compose).
-(c) **Still open**: replace each Then-body local roundtrip with a call
-through the provider; assert the provider observed the operation.
-(d) **New, and the bigger half**: give the product a configuration
-surface. `grep -rni vault crates/kiseki-server/src/` returns **0**.
+The steps of `kms.rs` and the provider clients that nothing called are gone. A tenant can have a
+key of its own in a HashiCorp Vault (ADR-028 rev 3). Two scenarios drive three servers and a
+stand-in for the Vault over TLS; `tests/vault/run.sh` asks a real Vault 1.19 with the client that
+the server has. KMIP, PKCS#11 and the key services of clouds are not built, and
+their scenarios say so (`@deferred-feature`).
 
 ### 3. multi-node-raft membership/snapshot/TLS scenarios are `todo!()` — **PARTLY CLOSED (2026-12-13)**
 

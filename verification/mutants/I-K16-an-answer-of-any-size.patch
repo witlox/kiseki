@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/vault.rs
++++ b/crates/kiseki-server/src/own_keys/vault.rs
+@@ -267,7 +267,7 @@
+         // Of its full size from the start: a buffer that grows leaves copies.
+         let mut all = Zeroizing::new(Vec::with_capacity(MAX_ANSWER));
+         while let Some(part) = answer.chunk().await.map_err(no_answer)? {
+-            if all.len() + part.len() > MAX_ANSWER {
++            if false {
+                 return Err(Failure::TooLong);
+             }
+             all.extend_from_slice(&part);

@@ -156,6 +156,16 @@ impl NamespaceShardMapSnapshot {
     }
 }
 
+/// What tells a share, and when it was recorded, ms since the epoch.
+type KeyShare = ([u8; 32], u64);
+
+/// By tenant.
+type KeyShares = std::collections::BTreeMap<uuid::Uuid, Vec<KeyShare>>;
+
+/// Each was drawn by a node for a configuration that the tenant's admin named, and a tenant that
+/// has keys gets no new one.
+const SHARES_KNOWN: usize = 64;
+
 /// One snapshot of the entire control-plane state — used both for
 /// openraft's snapshot install/build path and for unit tests that
 /// want to deterministically inspect the post-apply state.
@@ -259,6 +269,10 @@ pub struct ControlSnapshot {
     /// `I-CC9`: what clients may keep on their disks.
     #[serde(default, skip_serializing_if = "CachePolicies::is_unset")]
     pub cache: CachePolicies,
+    /// What tells the shares that the nodes take a tenant's keys with (ADR-028, P3). A tenant that
+    /// has any does not get Internal keys.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub key_shares: KeyShares,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -412,6 +426,8 @@ pub(crate) struct StateMachineInner {
     shard_bounds: std::collections::BTreeMap<uuid::Uuid, Bounds>,
     /// See [`ControlSnapshot::cache`].
     cache: CachePolicies,
+    /// See [`ControlSnapshot::key_shares`].
+    key_shares: KeyShares,
     /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
     pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
@@ -459,6 +475,7 @@ impl StateMachineInner {
             merging: Merging::default(),
             shard_bounds: std::collections::BTreeMap::new(),
             cache: CachePolicies::default(),
+            key_shares: KeyShares::new(),
             capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -495,6 +512,7 @@ impl StateMachineInner {
             merging: self.merging.clone(),
             shard_bounds: self.shard_bounds.clone(),
             cache: self.cache.clone(),
+            key_shares: self.key_shares.clone(),
         }
     }
 
@@ -995,6 +1013,22 @@ impl StateMachineInner {
                     },
                 }
             }
+            ControlCommand::RecordKeyShare {
+                tenant_id,
+                check,
+                at_ms,
+            } => {
+                let known = self.key_shares.entry(tenant_id.0).or_default();
+                if !known.iter().any(|(there, _)| there == check) {
+                    if known.len() >= SHARES_KNOWN {
+                        return ControlResponse::AccessRejected {
+                            reason: format!("the tenant has {SHARES_KNOWN} shares already"),
+                        };
+                    }
+                    known.push((*check, *at_ms));
+                }
+                ControlResponse::Applied
+            }
             ControlCommand::SetCachePolicy { tenant, change } => {
                 match self.cache.change(*tenant, change) {
                     Ok(()) => ControlResponse::Applied,
@@ -1447,6 +1481,7 @@ impl ControlStateMachine {
             | ControlCommand::KeepShards { .. }
             | ControlCommand::SetShardBounds { .. }
             | ControlCommand::SetCachePolicy { .. }
+            | ControlCommand::RecordKeyShare { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1734,6 +1769,12 @@ impl ControlStateMachine {
             inner.compressing.contains(&tenant.0),
             inner.has_hipaa(tenant),
         )
+    }
+
+    /// See [`ControlSnapshot::key_shares`].
+    pub(crate) async fn key_shares(&self, tenant: OrgId) -> Vec<KeyShare> {
+        let inner = self.inner.read().await;
+        inner.key_shares.get(&tenant.0).cloned().unwrap_or_default()
     }
 
     /// `I-CC9`: what clients may keep on their disks.
@@ -2225,6 +2266,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.closed_shards = snap.closed_shards;
             inner.maintenance.clone_from(&snap.maintenance);
             inner.merging = snap.merging;
+            inner.key_shares = snap.key_shares;
             inner.shard_bounds = snap.shard_bounds;
             inner.cache = snap.cache;
             inner.capacity_kept.get_mut().clear();
@@ -2767,6 +2809,7 @@ pub(super) mod tests {
             merging: Merging::default(),
             shard_bounds: std::collections::BTreeMap::new(),
             cache: CachePolicies::default(),
+            key_shares: KeyShares::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -3042,6 +3085,7 @@ pub(super) mod tests {
             merging: Merging::default(),
             shard_bounds: std::collections::BTreeMap::new(),
             cache: CachePolicies::default(),
+            key_shares: KeyShares::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

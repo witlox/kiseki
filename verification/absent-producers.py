@@ -67,7 +67,6 @@ CALLS.append(
     ("read-only flag on a namespace", "set_read_only", "crates/kiseki-control/src/namespace.rs")
 )
 
-EXTERNAL = r"(?:VaultProvider|AwsKmsProvider|AzureKvProvider|GcpKmsProvider|Pkcs11Provider|KmipProvider)"
 CC = "crates/kiseki-server/src/cluster_control/"
 # Where a control-plane command is declared, matched and applied, not proposed.
 COMMAND_HANDLERS = {
@@ -101,14 +100,6 @@ READ_ONLY_FINE = (
 # (class, forbidden line, file that must define what it is about, its
 # definition, planted lines, files or functions where the line is no producer)
 LINES = [
-    (
-        "provider configuration or migration",
-        re.compile(rf"\b{EXTERNAL}\s*(?:::|\{{)"),
-        KM + "vault_provider.rs",
-        re.compile(r"^pub struct VaultProvider\b"),
-        ["    let p = VaultProvider::new(cfg);", "    let p = AwsKmsProvider::from_env()?;"],
-        set(),
-    ),
     (
         "blocked replication",
         re.compile(r"\bDataResidencyViolation\b(?!.*=>)|\bReplicationBlocked\b"),

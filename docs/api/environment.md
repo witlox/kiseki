@@ -82,6 +82,7 @@ settings a tenant's admin enters them, with
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `KISEKI_IDP_FETCH_HOSTS` | `String` | (empty) | From which hosts the cluster may fetch signing keys: `host` or `host:port`, with commas, without patterns. Port 443 if none is named. A tenant's admin says which provider it is, so permit only hosts that every tenant may have your storage nodes ask. The same on every node. |
+| `KISEKI_KMS_HOSTS` | `String` | (empty) | Which key providers the nodes may ask for the keys of tenants that [have one of their own](../admin/key-management.md#external-kms-providers-adr-028): `host` or `host:port`, with commas, without patterns. Port 443 if none is named. Empty: no tenant can have one. The same on every node. |
 | `KISEKI_IDP_FETCH_CA` | `PathBuf` | (none) | PEM file with authorities that these hosts' certificates may be of, beside the public ones. |
 
 The node that leads the control plane fetches, every hour and when a token has an unknown key,

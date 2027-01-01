@@ -97,7 +97,7 @@ impl Current {
 
     /// Bring the copy up to now. This goes on to the end also if the client hangs
     /// up: others wait for the same answer.
-    pub(super) async fn confirm_now(self: &Arc<Self>) -> Result<(), Outdated> {
+    pub(crate) async fn confirm_now(self: &Arc<Self>) -> Result<(), Outdated> {
         let (current, now) = (Arc::clone(self), Instant::now());
         let asked = tokio::spawn(async move { current.confirm(now).await });
         matches!(asked.await, Ok(true))

@@ -37,6 +37,8 @@ pub enum KeyEventKind {
     Rotation,
     /// A crypto-shred, or a break-glass step towards one.
     Destruction,
+    /// A step towards a key of a tenant's own, at its external provider (ADR-028).
+    Provider,
 }
 
 /// One record.
@@ -312,6 +314,7 @@ impl ForwardedKeyAudit {
             event_type: match record.kind {
                 KeyEventKind::Rotation => pb::ForwardedAuditEventType::KeyRotation,
                 KeyEventKind::Destruction => pb::ForwardedAuditEventType::KeyDestruction,
+                KeyEventKind::Provider => pb::ForwardedAuditEventType::PolicyChange,
             }
             .into(),
             tenant_id: record

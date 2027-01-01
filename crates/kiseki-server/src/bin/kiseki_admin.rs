@@ -33,6 +33,8 @@ mod idp_fetch;
 mod maintenance;
 #[path = "admin/operation_records.rs"]
 mod operation_records;
+#[path = "admin/own_key.rs"]
+mod own_key;
 #[path = "admin/providers.rs"]
 mod providers;
 #[path = "admin/quota.rs"]
@@ -1010,6 +1012,11 @@ enum Command {
         step: cache::Step,
         control: ServerTarget,
     },
+    /// `own-key …`: a key that only the tenant has (ADR-028).
+    OwnKey {
+        step: own_key::Step,
+        servers: own_key::Servers,
+    },
     /// `quota …`: how much a tenant and its buckets may take (`I-T2`).
     Quota {
         step: quota::Step,
@@ -1192,6 +1199,15 @@ fn print_usage() {
          \x20     rotate, retire, shred and break-glass each with --keyserver HOST:PORT[,HOST:PORT...]\n\
          \x20     --ca PEM --cert PEM --key PEM\n\
          \x20     (or KISEKI_KEYSERVER, KISEKI_ADMIN_CA/_CERT/_KEY)\n\
+         \x20 own-key mark <tenant-id>       The tenant takes a key of its own, in its Vault; before\n\
+         \x20                                anything is stored for it. unmark <tenant-id> takes it back\n\
+         \x20 own-key use --address URL --vault-key NAME [--role NAME] [--mount PATH] [--login PATH]\n\
+         \x20     [--namespace NAME] [--authority PEM-FILE] [--one-node]\n\
+         \x20                                Have two storage nodes try that key, and put it into force\n\
+         \x20 own-key show                   What is in force, and how each node fares with it\n\
+         \x20 own-key drop <id>              One that was in force is not needed any more\n\
+         \x20     mark, unmark and drop with --keyserver, show with --control HOST:PORT[,HOST:PORT...],\n\
+         \x20     and use with both, naming all storage nodes\n\
          \x20 access-key create              New S3 access key for your tenant, as its admin\n\
          \x20 access-key list                Your tenant's S3 access keys\n\
          \x20 access-key revoke <id>         Revoke one of them\n\
@@ -1398,6 +1414,10 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "retention-hold" => {
             let asked = retention_hold::parse(&args[i..]);
             asked.map(|(step, control)| Command::RetentionHold { step, control })
+        }
+        "own-key" => {
+            let asked = own_key::parse(&args[i..]);
+            asked.map(|(step, servers)| Command::OwnKey { step, servers })
         }
         "cache" => {
             let asked = cache::parse(&args[i..]);
@@ -2577,6 +2597,19 @@ fn on_leader<T, F>(
 where
     F: std::future::Future<Output = Result<T, tonic::Status>>,
 {
+    on_named_leader(servers, asked, |channel, _| call(channel))
+}
+
+/// As [`on_leader`]; `call` also gets the name in the server's certificate. What a server says of
+/// itself is no proof of who it is.
+fn on_named_leader<T, F>(
+    servers: &ServerTarget,
+    asked: &Asked,
+    call: impl Fn(tonic::transport::Channel, String) -> F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, tonic::Status>>,
+{
     use kiseki_keymanager::keyserver_client as client;
     let what = asked.what;
     let cfg = client::KeyserverClientConfig {
@@ -2592,15 +2625,16 @@ where
     rt.block_on(async {
         let mut passed = Vec::new();
         for addr in &servers.addrs {
-            let channel = client::mtls_channel(&cfg, addr, asked.role, asked.limit);
-            let channel = match channel.await {
-                Ok(channel) => channel,
+            let channel = client::mtls_channel_to(&cfg, addr, asked.role, asked.limit);
+            let (channel, leaf) = match channel.await {
+                Ok(there) => there,
                 Err(e) => {
                     passed.push(format!("{what} {e}"));
                     continue;
                 }
             };
-            match call(channel).await {
+            let name = kiseki_transport::roles::unique_cluster_role_id(&leaf, asked.role);
+            match call(channel, name.unwrap_or_default()).await {
                 Ok(answer) => return Ok(answer),
                 Err(s) if s.message() == asked.not_leader => {
                     passed.push(format!("{what} {addr}: {}", asked.not_leader));
@@ -2896,7 +2930,8 @@ fn run_keys_shred(
     } else {
         format!(
             "destroyed tenant {tenant_id}'s keys. A storage node that holds them in memory \
-             drops them at its next check.\n"
+             drops them at its next check.\nIf the tenant has a key of its own at a provider, \
+             destroy that one there, too.\n"
         )
     })
 }
@@ -3592,6 +3627,7 @@ fn main() {
         Command::RetentionHold { step, control } => retention_hold::run(&step, &control, json),
         Command::Quota { step, control } => quota::run(step, &control, json),
         Command::Advisory { step, control } => advisory::run(&step, &control, json),
+        Command::OwnKey { step, servers } => own_key::run(&step, &servers, json),
         Command::Cache { step, control } => cache::run(&step, &control, json),
         Command::Compression { step, control } => compression::run(step, &control, json),
         Command::ShardsByItself { step, control } => shards::run(step, &control, json),

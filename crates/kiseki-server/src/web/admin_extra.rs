@@ -428,7 +428,8 @@ async fn list_of_new_namespace(
     match &state.rights {
         Some(kept) => {
             let change = uuid::Uuid::new_v4();
-            kept.list_of_an_operators(tenant, namespace, change).await
+            kept.list_of_an_operators(tenant, namespace, change, None)
+                .await
         }
         None => Ok(None),
     }

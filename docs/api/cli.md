@@ -289,6 +289,43 @@ the nodes are asked in turn for the one that leads the control plane. If
 `create` fails with anything but "not the leader" or a refusal, look at `list`
 before you ask again: a key may be there whose secret nobody has. Revoke it.
 
+### own-key
+
+For a tenant that keeps [a key of its own](../admin/key-management.md#external-kms-providers-adr-028)
+in a HashiCorp Vault.
+
+```
+kiseki-admin own-key mark <tenant-id>
+kiseki-admin own-key unmark <tenant-id>
+kiseki-admin own-key use --address URL --vault-key NAME [--role NAME] [--mount PATH]
+                         [--login PATH] [--namespace NAME] [--authority PEM-FILE] [--one-node]
+kiseki-admin own-key show
+kiseki-admin own-key drop <id>
+```
+
+| Command | Who | Asks |
+|---|---|---|
+| `mark` | a cluster admin or the tenant's admin | the keyservers |
+| `unmark` | the tenant's admin, until a node has wrapped a share for the tenant | the keyservers |
+| `use` | the tenant's admin | both |
+| `show` | the tenant's admin | the nodes |
+| `drop` | the tenant's admin | the keyservers |
+
+- `--keyserver` and `--control` name the addresses, `--ca`, `--cert` and `--key` are
+  for  both. Name all storage nodes after `--control` for `use`: two of them try the key,
+  and the one that leads the control plane records it. In a cluster of one node say
+  `--one-node`.
+- `--role` is `kiseki`, `--mount` is `transit` and `--login` (where the `cert` method
+  is mounted) is `cert` unless you say otherwise. `--authority` checks the provider's
+  certificate; without it the public authorities do.
+- The first `use` for a tenant waits about two minutes before it puts the key into
+  force, and says so. If you stop it meanwhile, begin again.
+- `use` either puts the key into force or changes nothing. If its last step is not
+  answered, `show` says what is in force.
+- `drop` forgets an earlier configuration, by the id that `show` prints. At most
+  eight are kept.
+- With `--json` `show` prints a row for each node.
+
 ### unnamed
 
 ```

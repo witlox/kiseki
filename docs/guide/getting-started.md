@@ -34,13 +34,10 @@ single-node Kiseki server with supporting services:
 | `kiseki-server` | 9101 | Advisory gRPC |
 | `jaeger` | 16686 | Tracing UI |
 | `jaeger` | 4317 | OTLP gRPC receiver |
-| `vault` | 8200 | HashiCorp Vault (dev mode) |
 | `keycloak` | 8080 | Keycloak (OIDC identity provider) |
 
-Vault and Keycloak are exercised by the e2e suite
-(`tests/e2e/test_vault_kms.py`, `tests/e2e/test_oidc_keycloak.py`). The
-`kiseki-server` service in this compose file is not configured to use
-either of them.
+Keycloak is exercised by the e2e suite (`tests/e2e/test_oidc_keycloak.py`). The
+`kiseki-server` service in this compose file is not configured to use it.
 
 Start the stack:
 
@@ -85,14 +82,6 @@ curl -s http://localhost:9090/metrics | head -20
 Open [http://localhost:16686](http://localhost:16686) in a browser to
 view distributed traces. The server exports traces via OTLP to Jaeger
 automatically.
-
-### Vault (Dev Mode)
-
-Vault runs in dev mode with root token `kiseki-e2e-token`:
-
-```bash
-curl -s http://localhost:8200/v1/sys/health | python3 -m json.tool
-```
 
 ### Keycloak
 

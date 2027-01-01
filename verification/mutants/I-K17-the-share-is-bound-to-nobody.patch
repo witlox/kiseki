@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/vault.rs
++++ b/crates/kiseki-server/src/own_keys/vault.rs
+@@ -157,7 +157,7 @@
+ }
+ 
+ fn bound_to(tenant: OrgId) -> String {
+-    STANDARD.encode(format!("{BOUND_TO}{}", tenant.0))
++    { let _ = tenant; STANDARD.encode(BOUND_TO) }
+ }
+ 
+ impl Vault {

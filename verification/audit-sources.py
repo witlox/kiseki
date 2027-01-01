@@ -149,6 +149,10 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Typed(requester)": 1,
         "Typed(site)": 1,
     },
+    # The name in a storage node's certificate.
+    "crates/kiseki-keymanager/src/tenant_grpc/own.rs": {
+        "Principal(&name)": 1,
+    },
     "crates/kiseki-server/src/drain_driver.rs": {
         "Reported(e)": 1,
     },

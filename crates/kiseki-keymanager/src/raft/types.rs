@@ -35,6 +35,11 @@ pub enum KeyResponse {
     },
     /// Epochs are not retired, or a retirement is not cancelled, and why.
     RetirementRefused(String),
+    /// ADR-028: a step towards a key of the tenant's own was refused, and why.
+    OwnKeyRefused(String),
+    /// ADR-028: the tenant is to take a key of its own, and has none in force: no
+    /// keys were made.
+    OwnKeyAwaited,
 }
 
 impl std::fmt::Display for KeyResponse {
@@ -50,6 +55,8 @@ impl std::fmt::Display for KeyResponse {
                 write!(f, "ShredExecuted(acknowledged={acknowledged})")
             }
             Self::RetirementRefused(why) => write!(f, "RetirementRefused({why})"),
+            Self::OwnKeyRefused(why) => write!(f, "OwnKeyRefused({why})"),
+            Self::OwnKeyAwaited => write!(f, "OwnKeyAwaited"),
         }
     }
 }

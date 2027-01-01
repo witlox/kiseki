@@ -270,3 +270,124 @@ async fn a_member_cut_off_from_its_group_hands_out_no_keys() {
     );
     c.shutdown().await;
 }
+
+mod own_key {
+    use super::*;
+    use kiseki_crypto::chunk_id::digest_of;
+    use kiseki_keymanager::own_key::{Config, Share, Step};
+    use uuid::Uuid;
+
+    const SECRET: [u8; 32] = [5; 32];
+
+    fn config() -> Config {
+        let text = str::to_owned;
+        Config {
+            address: text("https://vault"),
+            login: text("cert"),
+            role: text("kiseki"),
+            mount: text("transit"),
+            key: text("a"),
+            ..Config::default()
+        }
+    }
+
+    /// Everything from the mark to a configuration in force.
+    async fn take_one(g: &TenantKeyGroup, t: OrgId, id: Uuid) -> Result<(), KeyManagerError> {
+        let at_ms = 1;
+        for step in [
+            Step::Mark { at_ms: 1 },
+            Step::Propose {
+                id,
+                config: config(),
+                secret_hash: digest_of(&SECRET),
+                at_ms,
+            },
+            Step::Fill {
+                id,
+                secret: SECRET,
+                share: Share {
+                    wrapped: b"vault:v1:x".to_vec(),
+                    check: [3; 32],
+                },
+                by: "node-1".into(),
+                at_ms,
+            },
+            Step::Adopt {
+                id,
+                digest: config().digest(),
+                at_ms,
+            },
+        ] {
+            g.take_step(t, step).await?;
+        }
+        Ok(())
+    }
+
+    /// The request of a mount must not decide that the tenant has Internal keys.
+    #[tokio::test]
+    async fn a_tenant_that_takes_its_own_key_has_none_before_it_is_in_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = TestIdentitySource::new(vec![5u8; 32]);
+        let storage = || KeyGroupStorage {
+            data_dir: dir.path(),
+            identity: &identity,
+        };
+        let nobody = BTreeMap::new();
+        let start = || TenantKeyGroup::start(1, &nobody, Some(storage()), None, None);
+        let (t, id) = (tenant(7), Uuid::from_u128(70));
+        let g = start().await.unwrap();
+        g.take_step(t, Step::Mark { at_ms: 1 }).await.unwrap();
+        let none = |e| matches!(e, Err(KeyManagerError::OwnKeyAwaited));
+        assert!(none(g.ensure(t).await));
+        assert!(none(g.ensure(t).await));
+        let (own, has_keys) = g.own_key(t).await.unwrap();
+        assert!(own.is_some() && !has_keys);
+
+        take_one(&g, t, id).await.unwrap();
+        let halves = g.ensure(t).await.unwrap();
+        assert_eq!(halves.own().map(|own| own.id), Some(id));
+        g.shutdown().await;
+
+        let g = start().await.unwrap();
+        let back = g.fetch(t).await.unwrap();
+        assert_eq!(back.own(), halves.own());
+        assert_eq!(back.current_kek(), halves.current_kek());
+        // Names and credentials come from the root, so it stays at a rotation.
+        g.rotate_kek(t).await.unwrap();
+        let rotated = g.fetch(t).await.unwrap();
+        assert_eq!(rotated.own(), halves.own());
+        assert_eq!(
+            *rotated.unwrap_root().unwrap(),
+            *halves.unwrap_root().unwrap()
+        );
+        g.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn who_has_keys_or_lost_them_takes_none() {
+        let nobody = BTreeMap::new();
+        let g = TenantKeyGroup::start(1, &nobody, None, None, None);
+        let g = g.await.unwrap();
+        g.ensure(tenant(7)).await.unwrap();
+        for t in [tenant(7), OrgId::CLUSTER, OrgId::BOOTSTRAP] {
+            let refused = g.take_step(t, Step::Mark { at_ms: 1 }).await;
+            assert!(
+                matches!(refused, Err(KeyManagerError::OwnKeyRefused(_))),
+                "{t:?}"
+            );
+            assert!(g.ensure(t).await.unwrap().own().is_none());
+        }
+
+        let t = tenant(8);
+        take_one(&g, t, Uuid::from_u128(80)).await.unwrap();
+        g.ensure(t).await.unwrap();
+        g.shred(t).await.unwrap();
+        let gone = |e: KeyManagerError| matches!(e, KeyManagerError::TenantShredded);
+        assert!(gone(g.own_key(t).await.map(drop).unwrap_err()));
+        assert!(gone(
+            take_one(&g, t, Uuid::from_u128(81)).await.unwrap_err()
+        ));
+        assert!(gone(g.ensure(t).await.map(drop).unwrap_err()));
+        g.shutdown().await;
+    }
+}

@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -299,9 +299,8 @@
+             return Ok(IN_ALL);
+         };
+         let left = until.saturating_duration_since(Instant::now());
+-        (left > Duration::ZERO)
+-            .then_some(left.min(IN_ALL))
+-            .ok_or(Failure::Starting)
++        let _ = left;
++        Ok(IN_ALL)
+     }
+ 
+     fn of(&self, tenant: OrgId) -> Arc<OfTenant> {

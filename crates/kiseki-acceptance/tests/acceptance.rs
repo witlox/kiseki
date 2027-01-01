@@ -109,6 +109,8 @@ pub struct KisekiWorld {
     pub by_itself: steps::by_itself::ByItself,
     pub first_shards: steps::first_shards::FirstShards,
     pub maintained: steps::maintenance::Maintained,
+    /// A tenant with a key of its own (ADR-028).
+    pub own_key: steps::own_key::OwnKey,
     /// ADR-059: who a scenario has shown by tokens.
     pub people: steps::identity::People,
     pub telemetry: steps::telemetry::Telemetry,
@@ -205,6 +207,7 @@ impl KisekiWorld {
             by_itself: steps::by_itself::ByItself::default(),
             first_shards: steps::first_shards::FirstShards::default(),
             maintained: steps::maintenance::Maintained::default(),
+            own_key: steps::own_key::OwnKey::default(),
             people: Default::default(),
             telemetry: Default::default(),
             last_error: None,

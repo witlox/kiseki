@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1020,7 +1020,7 @@
+             } => {
+                 let known = self.key_shares.entry(tenant_id.0).or_default();
+                 if !known.iter().any(|(there, _)| there == check) {
+-                    if known.len() >= SHARES_KNOWN {
++                    if false {
+                         return ControlResponse::AccessRejected {
+                             reason: format!("the tenant has {SHARES_KNOWN} shares already"),
+                         };

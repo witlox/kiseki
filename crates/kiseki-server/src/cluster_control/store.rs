@@ -1400,6 +1400,8 @@ impl OpenRaftControlStore {
             | ControlCommand::KeepShards { .. }
             | ControlCommand::SetShardBounds { .. }
             | ControlCommand::SetCachePolicy { .. }
+            // At every fetch of a tenant's keys.
+            | ControlCommand::RecordKeyShare { .. }
             // The advisory service looks at what holds with each call and hint.
             | ControlCommand::SetAdvisoryPolicy { .. }
             // The leader asks the state machine each hour.

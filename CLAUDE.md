@@ -122,12 +122,13 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-**158 of 161** proven functions are in the finished programs (2027-01-01: `nm` on
+**159 of 161** proven functions are in the finished programs (2027-01-01: `nm` on
 debug builds of the server, the keyserver, the admin tools, the client with all its features and the C library,
 where the linker has dropped what no entry point leads to). This is the figure to quote. `verification/linked-kernels.py` counts it (`make linked-kernels`, and CI on every PR) and fails for a function that is in no program and not in `linked-kernels-missing.txt`, which only gets shorter.
 `kernel-coverage.py` counts by names and one step deep, and is too kind:
 it says **159/161** referenced from production (2 orphaned,
 2 allowlisted, 0 wrapper-only, 1 test-only, which would be 158 reached), re-measured 2027-01-01, after
+`circuit_breaker_allows_request` came into the server with the client of a tenant's own Vault (its name had been found before), and before that
 `staging_within_bounds` gained its caller in `kiseki-client stage` (its caller before was in no program), and before that
 five of `client_cache_kernel` gained their callers in the mount's disk cache (four of their names had been found before), and before that
 `resolve_tenant_requested_shards` came into the server with `kiseki_control::first_shards` (a tenant's admin makes a bucket with several shards; its name had been found before), and before that

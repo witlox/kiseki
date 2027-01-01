@@ -128,7 +128,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Blast radius** | One tenant — all operations for that tenant |
 | **Detection** | KMS connection failure, unwrap timeout |
 | **Degradation** | Cached KEK sustains operations within TTL. After TTL: reads and writes fail for that tenant. Other tenants unaffected. |
-| **Recovery** | Restore KMS connectivity. Operations resume automatically when KMS is reachable. |
+| **Recovery** | Restore KMS connectivity. Operations resume automatically when KMS is reachable, within 30 s. Meanwhile a node that has not opened all of the tenant's log frees no space of small objects and no orphans, of any tenant, and no system key can be retired (ADR-028, "As built", P9). |
 | **Severity** | **P1** (tenant-scoped) after cache TTL |
 
 ### F-K2: Tenant KMS permanently lost
@@ -139,7 +139,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Blast radius** | Total data loss for that tenant — all data is unreadable |
 | **Detection** | Prolonged KMS unreachability, tenant admin reports |
 | **Degradation** | None. This is unrecoverable by design (I-K11). |
-| **Recovery** | None. Tenant is responsible for KMS backups. System-encrypted ciphertext remains on disk (under retention holds) but is permanently unreadable without tenant KEK. |
+| **Recovery** | None. Tenant is responsible for KMS backups. System-encrypted ciphertext remains on disk (under retention holds) but is permanently unreadable without tenant KEK. The tenant has to be shredded in Kiseki afterwards, by its admin or as break-glass (`I-K22`): until then the nodes free less, as under F-K1. |
 | **Severity** | **P1** (tenant data loss — permanent) |
 
 ### F-K3: Key compromise — tenant KEK exposed
@@ -150,7 +150,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Blast radius** | All data encrypted under that KEK is potentially compromised |
 | **Detection** | Out-of-band (audit, threat intel, tenant report) |
 | **Degradation** | Immediate key rotation (epoch-based). Tenant admin triggers full re-encryption as admin action. Old KEK invalidated. |
-| **Recovery** | Full re-encryption with new KEK. Incident response: audit log review, scope assessment. Crypto-shred old epoch keys after re-encryption completes. |
+| **Recovery** | Full re-encryption with new KEK. Incident response: audit log review, scope assessment. Crypto-shred old epoch keys after re-encryption completes. Where the tenant has a key of its own, its share cannot be renewed (ADR-028, "As built", P1): after a node was taken over, the tenant key group's half is what still protects the data. |
 | **Severity** | **P1** (security incident) |
 
 ### F-K4: Key compromise — system master key exposed
@@ -171,7 +171,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Description** | Vault is sealed, storage backend offline, or auth token expired |
 | **Blast radius** | One tenant using Vault provider |
 | **Detection** | Wrap/unwrap returns 503 (sealed) or 403 (token expired) |
-| **Degradation** | Cached KEK sustains reads within TTL. Circuit breaker opens after 5 failures. |
+| **Degradation** | Cached keys sustain reads and writes within the TTL. Circuit breaker opens after 5 failures. |
 | **Recovery** | Unseal Vault or refresh auth token. Circuit breaker half-open probe resumes. |
 | **Severity** | **P1** (tenant-scoped) |
 

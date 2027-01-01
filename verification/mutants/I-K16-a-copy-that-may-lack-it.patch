@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/known.rs
++++ b/crates/kiseki-server/src/own_keys/known.rs
+@@ -50,7 +50,7 @@
+         match when {
+             When::AsItIs => {}
+             When::Recent if copy.is_recent() => {}
+-            When::Recent => return Err(CannotTell),
++            When::Recent => {}
+             When::Now => copy.confirm_now().await.map_err(|_| CannotTell)?,
+         }
+         let shares = copy.store().state().key_shares(tenant).await;
