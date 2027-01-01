@@ -564,8 +564,9 @@ impl OpenRaftKeyStore {
     /// Returns when the group's core has ended, and why. Nothing is destroyed here any more, and
     /// what is answered is from the last state.
     pub async fn has_ended(&self) -> String {
+        // Taken once: a new one has always changed, and the loop would never sleep.
+        let mut metrics = self.raft.metrics();
         loop {
-            let mut metrics = self.raft.metrics();
             if let Err(e) = metrics.borrow_watched().running_state.clone() {
                 return e.to_string();
             }
@@ -810,9 +811,16 @@ mod tests {
     async fn a_group_that_stops_says_so() {
         let alone = BTreeMap::new();
         let store = OpenRaftKeyStore::new(1, &alone, None, None).await.unwrap();
-        let limit = std::time::Duration::from_millis(300);
-        let runs = tokio::time::timeout(limit, store.has_ended()).await;
+        // While it runs, who waits sleeps: the keyserver waits for this all its life.
+        let limit = std::time::Duration::from_secs(1);
+        let (mut waits, mut woken) = (std::pin::pin!(store.has_ended()), 0);
+        let counted = std::future::poll_fn(|cx| {
+            woken += 1;
+            std::future::Future::poll(waits.as_mut(), cx)
+        });
+        let runs = tokio::time::timeout(limit, counted).await;
         assert!(runs.is_err(), "{runs:?}");
+        assert!(woken < 100, "woken {woken} times in a second");
         store.raft.shutdown().await.unwrap();
         let limit = std::time::Duration::from_secs(5);
         let ended = tokio::time::timeout(limit, store.has_ended()).await;
