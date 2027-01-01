@@ -38,6 +38,22 @@ fn a_disk_at_its_soft_limit_takes_no_more_of_them() {
     assert_eq!(of(&voters, 1, 0), (128, Reason::SoftLimit));
 }
 
+/// Small objects are kept by every member, and one that has left keeps none.
+#[test]
+fn a_member_without_a_vote_has_a_disk_too() {
+    let view = MembershipView {
+        voters: [1, 2, 3].into(),
+        learners: [4, 5].into(),
+        ..MembershipView::default()
+    };
+    let now = Instant::now();
+    let full = [(1, 10), (2, 20), (3, 30), (4, 80), (6, 90)];
+    let disks = full.map(|(node, full)| (NodeId(node), (disk(full), now)));
+    let of_shard = of_members(&view, &disks.into());
+    assert_eq!(of_shard, [10, 20, 30, 80].map(disk));
+    assert_eq!(of(&of_shard, 1, 0), (128, Reason::HardLimit));
+}
+
 #[test]
 fn a_disk_over_its_hard_limit_is_an_alert() {
     assert_eq!(of(&[disk(10), disk(75)], 1, 0), (128, Reason::SoftLimit));

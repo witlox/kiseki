@@ -22298,3 +22298,10 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
 - *Without a test:* that room is given back when the request for keys is broken off half way (it is by `Drop`). One user who asks with a token and then without one counts as two.
 - *Known limits:* all nodes are upgraded before the setting is used. A program on a shared host can park its own tenant there with ten false proofs a minute. Only `kiseki-client get` uses the link.
 
+**#700 merged (2027-01-01, 13:48, `11fe68e6`).** The full suite passed on its last commit (run 53135947333: 479 scenarios). `main` has all 161 proven functions in its programs now, and `make linked-kernels` in CI keeps it so.
+
+**Found while reading for the moves (2027-01-01): a full disk of a node without a vote slowed nothing down (G72).** `I-SF1`, `I-SF2`; no lemma, no proven function.
+- *What was wrong:* how large an object may be that a shard keeps in its log was decided by the disks of its voters. Every node has every shard and keeps those objects, but only three of them vote. So from the fourth node on a system disk could fill up, past the hard limit too, without the limit for small objects falling.
+- *Now:* the disks of all members count. *For an operator:* the smallest system disk of the cluster decides for all shards.
+- *Shown by* a unit test. Not on a cluster: in the harness a leader knows only its own disk.
+

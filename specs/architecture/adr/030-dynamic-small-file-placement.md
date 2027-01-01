@@ -138,7 +138,7 @@ machine determinism).
 minimum small-file budget across all nodes hosting that shard:
 
 ```
-available = min(node.small_file_budget_bytes for node in shard.voters)
+available = min(node.small_file_budget_bytes for node in shard.members)
 projected_files = shard.file_count_estimate (from delta count heuristic)
 raw_threshold = available / max(projected_files, 1)
 shard_threshold = clamp(raw_threshold, INLINE_FLOOR, INLINE_CEILING)
@@ -185,7 +185,7 @@ but this is optional and not automatic.
 **Emergency override** (SF-ADV-4): Capacity alerts use **out-of-band
 gRPC health reports**, not Raft. Each node periodically reports its
 `NodeMetadataCapacity` to the shard leader (or control plane) via the
-data-path gRPC channel. If any voter reports hard-limit breach, the
+data-path gRPC channel. If any member reports hard-limit breach, the
 leader commits a threshold reduction via Raft. This works because:
 - The full-disk node doesn't need to write Raft entries for the signal
 - The leader commits the threshold change with 2/3 majority (the
@@ -386,7 +386,7 @@ change.
 
 | ID | Invariant |
 |----|-----------|
-| I-SF1 | The inline threshold for a shard is the minimum affordable threshold across all nodes hosting that shard's voter set. Threshold stored in ShardConfig, replicated via Raft. |
+| I-SF1 | The inline threshold for a shard is the minimum affordable threshold across all nodes that host the shard (amended 2027-01-01, G72). Threshold stored in ShardConfig, replicated via Raft. |
 | I-SF2 | System disk metadata usage must not exceed `hard_limit_pct` of system partition capacity. Exceeding soft limit triggers threshold reduction; exceeding hard limit forces threshold to floor and emits alert. Alert uses out-of-band gRPC, not Raft. |
 | I-SF3 | Shard migration via Raft membership change must not proceed until the target node has fully caught up (learner state matches leader's committed index). |
 | I-SF4 | Placement change rate per shard follows exponential backoff (2h floor, 24h cap). Backoff resets never go below 2h floor. Cluster-wide concurrent migrations bounded by `max(1, num_nodes / 10)`. |
@@ -496,7 +496,8 @@ never measured, so a full system disk changed the threshold only by what its own
 
 - **Room.** `small_file_budget` is what is still free below the soft limit, not the soft limit. At the soft limit it is
   0, so the threshold is at the floor from there on. Between 0 and the soft limit it falls as room and files demand (§3).
-- **Whose disks.** Those of the shard's voters. Every node says in its metrics how full its own is; the leader asks each once a
+- **Whose disks.** Those of the shard's members, whether they vote or not (amended 2027-01-01, G72; it was the voters). Each of them keeps what small objects the log has, so a full disk without a vote
+  would get fuller with nothing to stop it. Every node says in its metrics how full its own is; the leader asks each once a
   minute (`KISEKI_INLINE_THRESHOLD_RECOMPUTE_S`), also those that joined later. This is the way beside Raft that `I-SF2` asks for. A
   node that does not answer within 5 s counts as it was for three rounds, and is then left out: it takes no writes either. The leader's log says
   which node is silent. The others are asked at the port of `KISEKI_METRICS_ADDR` of the asking node, or at `KISEKI_METRICS_PORT` where that differs.

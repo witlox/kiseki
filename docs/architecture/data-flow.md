@@ -205,11 +205,11 @@ Inline content is sealed exactly like a chunk and keyed by `chunk_id`
 floor are the same intent (ADR-047 §7).
 
 **Threshold.** The inline threshold is per shard: the minimum
-affordable threshold across the nodes hosting the shard's voters
+affordable threshold across all nodes that host the shard
 (I-SF1):
 
 ```
-clamp(min(voter_budgets) / file_count_estimate, INLINE_FLOOR, INLINE_CEILING)
+clamp(min(member_budgets) / file_count_estimate, INLINE_FLOOR, INLINE_CEILING)
 ```
 
 **Key invariants**:

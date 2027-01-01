@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/inline_threshold.rs
++++ b/crates/kiseki-server/src/inline_threshold.rs
+@@ -400,7 +400,7 @@
+ /// The disks that are known of the nodes that have the shard. One that does not vote keeps what
+ /// is in the log as the others do (`I-SF5`).
+ fn of_members(view: &MembershipView, disks: &BTreeMap<NodeId, (Disk, Instant)>) -> Vec<Disk> {
+-    let members = view.voters.union(&view.learners);
++    let members = view.voters.iter();
+     members
+         .filter_map(|id| disks.get(&NodeId(*id)).map(|(d, _)| *d))
+         .collect()

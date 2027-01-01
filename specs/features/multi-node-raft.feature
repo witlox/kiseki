@@ -873,8 +873,9 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And it says that it lacks none of their bytes
 
   # I-SF1, I-SF2. The leader reads its own node's limits here; that another
-  # voter's disk counts as much is the unit test
-  # `the_log_has_what_the_disk_of_a_voter_affords`. In every other scenario the limits
+  # member's disk counts as much are the unit tests
+  # `the_log_has_what_the_disk_of_a_voter_affords` and
+  # `a_member_without_a_vote_has_a_disk_too`. In every other scenario the limits
   # are at 100 %.
   @integration @multi-node @cross-node
   Scenario: Small objects are not kept in the log if the system disks are full (I-SF2)
