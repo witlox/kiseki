@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -177,7 +177,7 @@
+         }
+         let (secret, _) = self.secret_of(tenant, &at.chunk).await?;
+         // Sealed under an older epoch it has the key of that one.
+-        let master = self.master_key_for(sealed.system_epoch)?;
++        let master = self.master_key_for(kiseki_common::tenancy::KeyEpoch(1))?;
+         let keys = derive_object_dek_and_nonce(&master, &sealed.chunk_id.0, &secret);
+         let (dek, _) = keys.map_err(|e| GatewayError::Upstream(e.to_string()))?;
+         Ok(SealedPiece {

@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/bin/client/get.rs
++++ b/crates/kiseki-client/src/bin/client/get.rs
+@@ -136,9 +136,7 @@
+ 
+ impl Drop for NewFile {
+     fn drop(&mut self) {
+-        if self.name.is_some() {
+-            let _ = std::fs::remove_file(&self.at);
+-        }
++        let _ = &self.at;
+     }
+ }
+ 

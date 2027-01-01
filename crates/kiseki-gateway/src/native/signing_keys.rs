@@ -1,12 +1,11 @@
 //! HMAC signing keys derived from the system master key (ADR-042 §9.1).
 //!
-//! Three named keys are derived once at startup via HKDF-SHA256:
+//! Two named keys are derived once at startup via HKDF-SHA256:
 //!
 //! - `handle_token_signing_key` — POSIX file handle tokens (§9, I-NG10).
-//! - `dek_fetch_ticket_signing_key` — `TrustedCompute` DEK-fetch tickets (§8).
 //! - `multipart_upload_id_signing_key` — multipart upload IDs (gate-1 N4).
 //!
-//! All three are scoped to the master-key epoch. On master-key rotation
+//! Both are scoped to the master-key epoch. On master-key rotation
 //! the previous epoch's keys remain valid for `master_key_rotation_grace_ms`
 //! (default 5 min) so in-flight tokens minted under the old epoch are
 //! still accepted while clients migrate. Keys live in `Zeroizing<[u8; 32]>`
@@ -27,7 +26,6 @@ use zeroize::Zeroizing;
 
 const SALT: &[u8] = b"kiseki-native-signing-keys-v1";
 const INFO_HANDLE_TOKEN: &[u8] = b"kiseki-handle-token-v1";
-const INFO_DEK_TICKET: &[u8] = b"kiseki-dek-fetch-ticket-v1";
 const INFO_MULTIPART: &[u8] = b"kiseki-multipart-upload-id-v1";
 
 struct OutputLen32;
@@ -43,14 +41,12 @@ pub struct EpochKeys {
     pub epoch: KeyEpoch,
     /// HMAC-SHA256 key for POSIX `HandleToken`s.
     pub handle_token: Zeroizing<[u8; 32]>,
-    /// HMAC-SHA256 key for `DekFetchTicket`s.
-    pub dek_fetch_ticket: Zeroizing<[u8; 32]>,
     /// HMAC-SHA256 key for multipart upload IDs.
     pub multipart_upload_id: Zeroizing<[u8; 32]>,
 }
 
 impl EpochKeys {
-    /// Derive the four signing keys from a master key via HKDF-SHA256.
+    /// Derive the signing keys from a master key via HKDF-SHA256.
     #[must_use]
     pub fn derive(master: &SystemMasterKey) -> Self {
         let salt = Salt::new(HKDF_SHA256, SALT);
@@ -61,11 +57,6 @@ impl EpochKeys {
             .and_then(|okm| okm.fill(&mut *handle))
             .expect("HKDF expand handle_token_signing_key");
 
-        let mut dek = Zeroizing::new([0u8; 32]);
-        prk.expand(&[INFO_DEK_TICKET], OutputLen32)
-            .and_then(|okm| okm.fill(&mut *dek))
-            .expect("HKDF expand dek_fetch_ticket_signing_key");
-
         let mut multipart = Zeroizing::new([0u8; 32]);
         prk.expand(&[INFO_MULTIPART], OutputLen32)
             .and_then(|okm| okm.fill(&mut *multipart))
@@ -74,7 +65,6 @@ impl EpochKeys {
         Self {
             epoch: master.epoch,
             handle_token: handle,
-            dek_fetch_ticket: dek,
             multipart_upload_id: multipart,
         }
     }
@@ -161,13 +151,6 @@ impl SigningKeys {
         self.live(&g, epoch).map(|k| k.handle_token.to_vec())
     }
 
-    /// Look up the DEK-fetch-ticket signing key for an epoch.
-    #[must_use]
-    pub fn dek_fetch_ticket_key(&self, epoch: KeyEpoch) -> Option<Vec<u8>> {
-        let g = self.inner.read();
-        self.live(&g, epoch).map(|k| k.dek_fetch_ticket.to_vec())
-    }
-
     /// Look up the multipart upload-id signing key for an epoch.
     #[must_use]
     pub fn multipart_upload_id_key(&self, epoch: KeyEpoch) -> Option<Vec<u8>> {
@@ -247,17 +230,14 @@ mod tests {
         let k1 = EpochKeys::derive(&m1);
         let k2 = EpochKeys::derive(&m2);
         assert_eq!(*k1.handle_token, *k2.handle_token);
-        assert_eq!(*k1.dek_fetch_ticket, *k2.dek_fetch_ticket);
         assert_eq!(*k1.multipart_upload_id, *k2.multipart_upload_id);
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn three_keys_are_distinct() {
+    async fn the_keys_are_distinct() {
         let m = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
         let k = EpochKeys::derive(&m);
-        assert_ne!(*k.handle_token, *k.dek_fetch_ticket);
         assert_ne!(*k.handle_token, *k.multipart_upload_id);
-        assert_ne!(*k.dek_fetch_ticket, *k.multipart_upload_id);
     }
 
     /// ADR-042 §11.1: a retired epoch validates during grace and fails
@@ -279,11 +259,9 @@ mod tests {
             store.handle_token_key(KeyEpoch(1)).is_some(),
             "inside grace"
         );
-        assert!(store.dek_fetch_ticket_key(KeyEpoch(1)).is_some());
         assert!(store.multipart_upload_id_key(KeyEpoch(1)).is_some());
         set(61_000);
         assert!(store.handle_token_key(KeyEpoch(1)).is_none(), "grace ended");
-        assert!(store.dek_fetch_ticket_key(KeyEpoch(1)).is_none());
         assert!(store.multipart_upload_id_key(KeyEpoch(1)).is_none());
         assert!(
             store.handle_token_key(KeyEpoch(2)).is_some(),

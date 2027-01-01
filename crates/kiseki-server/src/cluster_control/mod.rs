@@ -33,6 +33,7 @@ pub mod closed;
 #[allow(missing_docs)] // internal Raft plumbing
 pub mod commands;
 pub(crate) mod compression;
+pub(crate) mod crypto_boundary;
 pub mod current;
 pub(crate) mod forced;
 pub mod hold_registry;

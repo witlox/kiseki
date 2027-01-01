@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -139,7 +139,7 @@
+             ));
+         }
+         let longest = comp.chunk_plaintext_lens.iter().max().copied();
+-        if longest.is_some_and(|len| len as usize > MAX_PLAINTEXT_PER_CHUNK) {
++        if false && longest.is_some() {
+             return Err(GatewayError::FileTooLarge);
+         }
+         let size = usize::try_from(comp.size).unwrap_or(usize::MAX);

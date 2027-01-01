@@ -23,6 +23,8 @@ mod advisory;
 mod bucket;
 #[path = "admin/cache.rs"]
 mod cache;
+#[path = "admin/client_keys.rs"]
+mod client_keys;
 #[path = "admin/compression.rs"]
 mod compression;
 #[path = "admin/forced.rs"]
@@ -1022,6 +1024,12 @@ enum Command {
         step: quota::Step,
         control: ServerTarget,
     },
+    /// `client-keys …`: whether the clients of a bucket decrypt what they read (`I-NG6c`).
+    ClientKeys {
+        step: client_keys::Step,
+        bucket: String,
+        control: ServerTarget,
+    },
     /// `compression …`: whether the tenant's data is compressed (`I-K14`).
     Compression {
         step: compression::Step,
@@ -1253,6 +1261,9 @@ fn print_usage() {
          \x20 bucket make <name> shards=N [keep]        A bucket that begins with N shards; keep: never merged\n\
          \x20 shards keep <bucket> show|on|PCT|off      Which of your bucket's shards are not merged\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
+         \x20 client-keys show BUCKET       Whether clients of the bucket get keys, and decrypt\n\
+         \x20 client-keys accept|withdraw BUCKET   As the tenant's admin: such a key may outlive a shred\n\
+         \x20 client-keys on|off BUCKET     As a cluster admin, once the tenant's has accepted it\n\
          \x20 compression show|on|off      Whether what your tenant writes is compressed\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 quota show [<bucket>]       How much your tenant may store, and stores\n\
@@ -1430,6 +1441,14 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "quota" => {
             let asked = quota::parse(&args[i..]);
             asked.map(|(step, control)| Command::Quota { step, control })
+        }
+        "client-keys" => {
+            let asked = client_keys::parse(&args[i..]);
+            asked.map(|(step, bucket, control)| Command::ClientKeys {
+                step,
+                bucket,
+                control,
+            })
         }
         "compression" => {
             let asked = compression::parse(&args[i..]);
@@ -3629,6 +3648,11 @@ fn main() {
         Command::Advisory { step, control } => advisory::run(&step, &control, json),
         Command::OwnKey { step, servers } => own_key::run(&step, &servers, json),
         Command::Cache { step, control } => cache::run(&step, &control, json),
+        Command::ClientKeys {
+            step,
+            bucket,
+            control,
+        } => client_keys::run(step, &bucket, &control, json),
         Command::Compression { step, control } => compression::run(step, &control, json),
         Command::ShardsByItself { step, control } => shards::run(step, &control, json),
         Command::MakeBucket { make, control } => bucket::run(&make, &control, json),

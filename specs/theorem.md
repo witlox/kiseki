@@ -737,7 +737,11 @@ modelling choice stated here.
   name it was given, whatever happens to the key. `I-CC12` covers the
   client's cache: the mount's memory and what the kernel keeps for it. The
   kernel frees pages and names without overwriting them. The same goes for
-  the client's stack and for copies that a C library makes.
+  the client's stack and for copies that a C library makes. The same goes
+  for the key of a chunk that a client was given (ADR-042 §10.1). A client
+  that keeps it is outside the theorem: `I_K15` and `I_T3` are assumed of
+  it, and do not hold. Unlike content, the key also opens what the nodes
+  still hold.
 - **Media remanence and backups are out of scope** (G41a). After a shred,
   (N) covers what live nodes and rejoining nodes hold. Data recovered from
   physical media, or from a backup taken before the shred, is not

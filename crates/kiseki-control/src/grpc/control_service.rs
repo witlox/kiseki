@@ -46,6 +46,8 @@ pub struct ControlGrpc {
     pub(super) first_shards: Option<Arc<dyn crate::first_shards::FirstShards>>,
     /// `I-K14`: whose data is compressed. `None` refuses to turn it on.
     pub(super) compression: Option<Arc<dyn crate::compression::Compression>>,
+    /// `I-NG6c`: in which buckets clients get keys. `None` refuses to set any.
+    pub(super) crypto_boundaries: Option<Arc<dyn crate::crypto_boundary::CryptoBoundaries>>,
     /// `I-T2`: how much each tenant may take. `None` refuses to set a limit.
     pub(super) quotas: Option<Arc<dyn crate::quotas::Quotas>>,
     pub(super) advisory_policies: Option<Arc<dyn crate::advisory_policy::AdvisoryPolicies>>,
@@ -93,6 +95,7 @@ impl ControlGrpc {
             kept_shards: None,
             first_shards: None,
             compression: None,
+            crypto_boundaries: None,
             quotas: None,
             advisory_policies: None,
             cache_policies: None,
@@ -190,6 +193,16 @@ impl ControlGrpc {
     #[must_use]
     pub fn with_compression(mut self, kept: Arc<dyn crate::compression::Compression>) -> Self {
         self.compression = Some(kept);
+        self
+    }
+
+    /// `I-NG6c`: keep in `kept` (the control-plane Raft) in which buckets clients get keys.
+    #[must_use]
+    pub fn with_crypto_boundaries(
+        mut self,
+        kept: Arc<dyn crate::crypto_boundary::CryptoBoundaries>,
+    ) -> Self {
+        self.crypto_boundaries = Some(kept);
         self
     }
 
@@ -1251,6 +1264,22 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::SetCompressionResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetCompression");
         self.turn_compression(request).await
+    }
+
+    async fn get_crypto_boundary(
+        &self,
+        request: Request<pb::GetCryptoBoundaryRequest>,
+    ) -> Result<Response<pb::GetCryptoBoundaryResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetCryptoBoundary");
+        self.crypto_boundary_of(request).await
+    }
+
+    async fn set_crypto_boundary(
+        &self,
+        request: Request<pb::SetCryptoBoundaryRequest>,
+    ) -> Result<Response<pb::SetCryptoBoundaryResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetCryptoBoundary");
+        self.change_crypto_boundary(request).await
     }
 
     async fn get_advisory_policy(

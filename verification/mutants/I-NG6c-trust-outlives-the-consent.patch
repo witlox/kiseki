@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/crypto_boundary.rs
++++ b/crates/kiseki-control/src/crypto_boundary.rs
+@@ -46,7 +46,7 @@
+         match change {
+             Change::BestEffort(best_effort) => Ok(Self {
+                 best_effort,
+-                trusted: self.trusted && best_effort,
++                trusted: self.trusted,
+             }),
+             Change::Trusted(trusted) => {
+                 if trusted_compute_config_admissible(trusted, self.best_effort) {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/crypto_boundary.rs
++++ b/crates/kiseki-control/src/grpc/crypto_boundary.rs
+@@ -15,7 +15,7 @@
+ /// One thing at a time, so that a record says one thing.
+ fn asked_change(ask: &pb::SetCryptoBoundaryRequest) -> Result<Change, Status> {
+     match (ask.best_effort_shred, ask.trusted_compute) {
+-        (Some(on), None) => Ok(Change::BestEffort(on)),
++        (Some(on), _) => Ok(Change::BestEffort(on)),
+         (None, Some(on)) => Ok(Change::Trusted(on)),
+         _ => Err(Status::invalid_argument(
+             "name one of best_effort_shred and trusted_compute",

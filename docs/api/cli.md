@@ -590,6 +590,30 @@ is compressed: a bucket with that tag is left out, and a tenant that has the tag
 
 These commands take the same options as `access-key`.
 
+### client-keys
+
+```
+kiseki-admin client-keys show <bucket>
+kiseki-admin client-keys accept|withdraw <bucket>     # the tenant's admin
+kiseki-admin client-keys on|off <bucket>              # a cluster admin
+```
+
+Whether clients of a bucket may have the keys of what they read, and decrypt it themselves
+([`kiseki-client get --decrypt-here`](#get)). It is off until the tenant's admin has accepted that a key which
+a client keeps may outlive a crypto-shred, and after that a cluster admin has turned it on. Either can end it
+alone: `withdraw` turns it off too, and after a new `accept` a cluster admin has to turn it on again. Whoever has
+a key keeps it. A node that is cut off from the others can go on giving keys for up to a minute.
+
+It is refused, and has no effect where it was on, while HIPAA applies to the tenant or to any of its buckets,
+and for a tenant with [a key of its own](#own-key). `show` says so. A cluster of one node cannot turn it on.
+All nodes have to be upgraded before the first `accept`.
+
+Each answer with keys is on record as `read-sealed`, also where reads are not recorded. Once the tenant's keys
+are shredded, these records do not say any more who it was: export them before. See the
+[security model](../security/model.md#native-client-encryption).
+
+These commands take the same options as `access-key`.
+
 ### quota
 
 ```
@@ -1001,6 +1025,22 @@ The client sends no token. `whoami`, `namespaces` and `topology` hit
 admin-tier routes and work only against servers running with
 `KISEKI_ADMIN_AUTH_DISABLED=true`. `quota` scrapes `/metrics`, which is
 open.
+
+### get
+
+```
+kiseki-client get <bucket>/<name> [<file>] [--decrypt-here]
+                  <--endpoint, --ca, --cert, --key and --token-file as for mount>
+```
+
+Reads one object, into a file or to the output. The file is there when all of the object is, and an older one of
+that name stays until then. With `--decrypt-here` the nodes send the object as it is stored, with the keys of its
+pieces, and this program decrypts it. That relieves the nodes, and makes a single client no faster, since it does
+the work that they save. It needs TLS, and a bucket for which [two admins allow it](#client-keys). If it is
+refused the command fails; it does not read the object in another way.
+
+The command ends with an error if the object is replaced while it is read, or if an answer of up to 64 MiB takes
+longer than a minute.
 
 ### stage
 

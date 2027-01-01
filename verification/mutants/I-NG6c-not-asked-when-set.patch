@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1062,7 +1062,7 @@
+                 {
+                     return reject("the tenant has no such namespace");
+                 }
+-                if let Some(against) = self.against_keys(*tenant_id).filter(|_| change.is_on()) {
++                if let Some(against) = self.against_keys(*tenant_id).filter(|_| false) {
+                     return reject(against.why());
+                 }
+                 let had = self.crypto_boundaries.get(&namespace.0);

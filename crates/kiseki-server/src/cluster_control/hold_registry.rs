@@ -323,6 +323,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
                     | "SetOperationRecords"
                     | "SetLongestPin"
                     | "SetCompression"
+                    | "SetCryptoBoundary"
                     | "SetQuota"
                     | "SetSplitsByItself"
                     | "SetMaintenance"

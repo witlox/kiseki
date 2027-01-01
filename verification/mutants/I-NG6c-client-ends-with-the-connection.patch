@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/object_reader.rs
++++ b/crates/kiseki-client/src/object_reader.rs
+@@ -162,8 +162,8 @@
+                 TcpFramedClientError::ServerError { status, reason } => (status, reason),
+                 why @ TcpFramedClientError::WireDecode(_) => return Err(why.to_string()),
+                 // Nothing is changed by it, so it can be asked of another connection.
+-                TcpFramedClientError::Io(_)
+-                | TcpFramedClientError::ConnectionClosed
++                why @ (TcpFramedClientError::Io(_)
++                | TcpFramedClientError::ConnectionClosed) => return Err(why.to_string()),
+                 | TcpFramedClientError::NotSent => (WireStatus::Unavailable, why.to_string()),
+             };
+             let has_begun = self.is.is_some();

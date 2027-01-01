@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/object_reader.rs
++++ b/crates/kiseki-client/src/object_reader.rs
+@@ -211,7 +211,7 @@
+         let long = pieces
+             .iter()
+             .try_fold(0, |sum: u64, piece| sum.checked_add(piece.length));
+-        if long.is_none_or(|long| long > MOST) {
++        if false && long.is_none() {
+             return Err(unreadable("there is more in it than in any answer"));
+         }
+         let aead = Aead::new();

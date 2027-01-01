@@ -419,6 +419,27 @@ pub(crate) fn describe(
             let text = audit_text![what, outcome];
             (AuditEventType::PolicyChange, Some(*tenant), text)
         }
+        ControlAuditAction::ChangeCryptoBoundary {
+            tenant,
+            namespace,
+            change,
+        } => {
+            use kiseki_control::crypto_boundary::Change;
+            let what = match change {
+                Change::BestEffort(true) => "crypto_shred_policy to best_effort: ",
+                Change::BestEffort(false) => "crypto_shred_policy to enforced: ",
+                Change::Trusted(true) => "crypto_boundary to TrustedCompute: ",
+                Change::Trusted(false) => "crypto_boundary to ServerOnly: ",
+            };
+            let text = audit_text![
+                "SetCryptoBoundary, bucket ",
+                *namespace,
+                ", ",
+                what,
+                outcome
+            ];
+            (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
         ControlAuditAction::ChangeAdvisoryPolicy { tenant, change } => {
             let whose = if tenant.is_some() {
                 "the tenant"
@@ -979,6 +1000,7 @@ mod tests {
     use super::*;
     use kiseki_audit::store::{AuditLog, AuditQuery};
     use kiseki_common::ids::{CompositionId, NamespaceId};
+    use kiseki_control::crypto_boundary::Change as Boundary;
     use kiseki_control::retention::DurableHold;
 
     /// I-A7: a namespace creation is a topology change in its owner's
@@ -1366,6 +1388,28 @@ mod tests {
                 AuditEventType::PolicyChange,
                 Some(t),
                 "SetCompression, off: applied",
+            ),
+            (
+                ControlAuditAction::ChangeCryptoBoundary {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    change: Boundary::BestEffort(true),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetCryptoBoundary, bucket 00000000-0000-0000-0000-000000000008, \
+                 crypto_shred_policy to best_effort: applied",
+            ),
+            (
+                ControlAuditAction::ChangeCryptoBoundary {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    change: Boundary::Trusted(true),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetCryptoBoundary, bucket 00000000-0000-0000-0000-000000000008, \
+                 crypto_boundary to TrustedCompute: applied",
             ),
             (
                 ControlAuditAction::ChangeCachePolicy {

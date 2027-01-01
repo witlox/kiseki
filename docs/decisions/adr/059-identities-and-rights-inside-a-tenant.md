@@ -902,7 +902,7 @@ or not.
 
 | Operation | S3 | POSIX, native | Needs | Policy is asked |
 |---|---|---|---|---|
-| read content | GET | READ, SEEK, READLINK, GetObject, ReadVersion, a layout for reading | `read` on the object | `read` on its name |
+| read content | GET | READ, SEEK, READLINK, GetObject, ReadSealed (with the keys of what is read, ADR-042 §10.1), ReadVersion, a layout for reading | `read` on the object | `read` on its name |
 | attributes | HEAD | GETATTR, LOOKUP, SECINFO, ACCESS, HeadObject, LookupByName, PathLookup | `read` on the object, or `list` on its dir; **of a directory, the root included, also `pass` on it** | the same right, on the name or the dir; for `pass` nothing |
 | names | ListObjects, ListUploads | READDIR, ListObjects | `list` on each dir whose names are shown, **and `pass` on it if sizes and times are shown too**, as over S3 and in the native ListObjects; what is in a dir that does not let the requester is left out **before the page is made up**, so that neither its size nor the mark for the next page tells of it | `list` on the name of **every** directory between what is listed and the name shown, by the names alone; for a common prefix, on that prefix, which is shown only if something below it is |
 | new object | PUT, start and complete an upload | CREATE, OPEN with create, SYMLINK, PutObject | `add` on dir | `add` on the new name |
@@ -928,14 +928,13 @@ or not.
 | what a client may keep (ADR-031 §12) | | GetCachePolicy | a credential of the tenant. It names a namespace, and one that is not there or is another tenant's is answered as one where nothing may be kept. It touches no data, so it leaves no record and counts against no limit, as `GetTenantKeyState` | nothing |
 | where the root is, what the server can do, which data servers there are | | mount, PUTROOTFH, FSSTAT, FSINFO, PATHCONF, GETDEVICEINFO | a credential of the tenant: the answers are the same for every namespace and tell of no file | nothing |
 | a pass for NFS | | GetNfsPass | a token that holds, beside a certificate of the tenant that is not an admin's: the pass is for whom the token names, and names no file | nothing |
-| a key for client-side decryption | | FetchDek, BatchFetchDek | refused for everybody. Who builds it asks for `read` on the object | nothing |
 | workflows and hints | | the advisory calls | a credential of the tenant, as today: they are told of no object's name, and `I-WA3` answers for them | nothing |
 
 The names that the code has for them. COPY, LINK and MKNOD are refused for everybody.
 
 | Row | GatewayOps | S3 | native | NFSv4 | NFSv3 |
 |---|---|---|---|---|---|
-| read content | `read` `read_pinned` | `get_object` | `GetObject` `GetObjectStream` `GetObjectByPin` `Readlink` `Read` `ReadVersion` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
+| read content | `read` `read_pinned` `read_sealed` | `get_object` | `GetObject` `ReadSealed` `GetObjectStream` `GetObjectByPin` `Readlink` `Read` `ReadVersion` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
 | attributes | `attributes` `attributes_pinned` `current_name` `lookup_object_by_name` `file_now` `file_rights` | `head_object` | `HeadObject` `HeadObjectByPin` `LookupByName` `PathLookup` `Getattr` `Access` | `GETATTR` `LOOKUP` `SECINFO` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
 | names | `list` `list_named` `list_pinned` `list_files` `list_directory` | `list_objects` | `ListObjects` `ListObjectsByPin` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
 | new object | `write` `write_with_forwarding` `create_node` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
@@ -961,7 +960,6 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | what a client may keep (ADR-031 §12) | `cache_owner` | | `GetCachePolicy` | | |
 | where the root is, what the server can do, which data servers there are | | | | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
 | a pass for NFS | | | `GetNfsPass` | | |
-| a key for client-side decryption | | | `FetchDek` `BatchFetchDek` | | |
 | says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `room_for_file` `take_edit` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` `identity` | | | `EXCHANGE_ID` `TEST_STATEID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
 
 - **A namespace is made with its first list and its name in one command**, so there is

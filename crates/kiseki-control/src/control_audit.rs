@@ -241,6 +241,16 @@ pub enum ControlAuditAction {
         /// Whether it is.
         on: bool,
     },
+    /// `SetCryptoBoundary` (a policy change: whether clients get the keys of a bucket's chunks;
+    /// `I-NG6c`).
+    ChangeCryptoBoundary {
+        /// Whose bucket it is.
+        tenant: OrgId,
+        /// The bucket.
+        namespace: kiseki_common::ids::NamespaceId,
+        /// What is set.
+        change: crate::crypto_boundary::Change,
+    },
     /// `SetQuota` (a policy change: how much a tenant may take; `I-T2`).
     ChangeQuota {
         /// Whose limits.

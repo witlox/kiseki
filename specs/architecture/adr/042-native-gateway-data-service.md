@@ -973,14 +973,48 @@ Per I-NG6a/b/c + A-NG7 (resolves F-C1, F-H5):
 
 - **`crypto_boundary = ServerOnly` (default)**: every read returns plaintext, so it is served only over a binding whose channel is encrypted: gRPC/h2 or TCP-framed, over mTLS. The RDMA bindings carry tenant data only as sealed envelopes (`I-NG29`, Phase 23e); a ServerOnly client on an RDMA binding is moved to an encrypted binding or refused. No plaintext escapes the server's TLS context.
 - **Writes, in both modes**: the server seals every write (chunk ID, object secret, DEK, AEAD). `crypto_boundary` changes reads only (Phase 23e, `theorem.md` G39c).
-- **`crypto_boundary = TrustedCompute`**: requires the namespace to ALSO declare `crypto_shred_policy = best_effort` (I-NG6c). Server returns sealed envelopes (`ciphertext + nonce + tag`) plus a `dek_fetch_ticket` per chunk. Client calls `fetch_dek(ticket)` (or `batch_fetch_dek` for multi-chunk reads) to obtain the per-chunk **system-layer key** `sys_key = HKDF(master[epoch], chunk_id)` (ADR-003 Rev 2), unwraps the chunk's object secret under the tenant KEK it already holds, derives the DEK locally and decrypts. The keymanager never sees the object secret, and `sys_key` alone yields no DEK. Unlocks GPU-direct + zero-copy paths.
-- **DEK-fetch ticket**: HMAC-SHA256-signed under the `dek_fetch_ticket_signing_key` (see §11.1); commits to `(tenant_id, namespace_id, composition_id, chunk_id, namespace crypto_boundary at Read time, master_key_epoch, expires_at)`. Keymanager re-derives the signing key, validates HMAC, validates at-Read-time mode against namespace's current policy, validates master_key_epoch ± grace. On mismatch returns `NamespaceModeChanged` or `Unauthenticated{ticket_epoch_stale}`.
-- **Mode flip on object verbs (I-NG6a)**: object reads commit the at-Read-time mode into the ticket. A flip from `TrustedCompute` → `ServerOnly` between Read and `fetch_dek` does NOT break in-flight reads — the keymanager honors the ticket's at-Read-time mode.
-- **Multi-chunk reads (resolves F-H2)**: a single read whose response contains N sealed chunks returns N tickets. Clients MUST call `batch_fetch_dek(tickets)` instead of N separate `fetch_dek` calls. Per-Read latency stays O(1) keymanager calls.
+- **`crypto_boundary = TrustedCompute`**: a client that asks for it gets whole sealed pieces and the key of each, see §10.1. Until 2027-01-01 this section had a ticket for each chunk, `fetch_dek`, `batch_fetch_dek` and a client that holds the tenant's KEK. None of it was ever in use.
 - **Mode flip on POSIX verbs (I-NG6b)**: handled by handle tokens (see §11).
-- **Crypto-shred under TrustedCompute**: tenant-issued shred destroys the **tenant KEK** (`I-K5`), not the system master key. Future unwraps of the tenant's object secrets fail, so a `fetch_dek` result is useless for new reads. Already-fetched DEKs in client RAM are NOT retroactively revocable — operators acknowledge by setting `crypto_shred_policy = best_effort` (I-NG6c).
-- **`crypto_boundary` flag mutation auth (resolves F-M6)**: setting `crypto_boundary = TrustedCompute` requires **cluster-admin** authentication, NOT tenant admin. Tenant admins request the change via a separate admin RPC; cluster admin reviews + applies.
 - **DEK cache (out of scope)**: ADR-042 explicitly does NOT introduce a DEK cache. Captured in `docs/performance/optimization-backlog.md` (B5) and as a future ADR-04X amending ADR-002 / ADR-011.
+
+### §10.1 Rev 6, 2027-01-01: who gets a chunk's key (G70, built)
+
+The owner decided on 2026-12-30: a client gets the key of each chunk that it may read, and never the tenant's key; not where HIPAA applies; a cluster admin turns it on, and only with `crypto_shred_policy = best_effort`. This section replaces what §10 says of `TrustedCompute`, of tickets, of `sys_key` and of "the tenant KEK it already holds": no client holds one, and since ADR-059 two users of one tenant do not have the same rights.
+
+**B1. Two settings, two admins.** A bucket has two settings, one entry in the control plane:
+- `crypto_shred_policy` is the tenant's: only the tenant's admin sets it to `best_effort`, because what is given up is the tenant's (`I-K5`);
+- `crypto_boundary` is the cluster's: only a cluster admin sets it to `TrustedCompute`, and is refused unless the policy is `best_effort` (`trusted_compute_config_admissible`, `I-NG6c`).
+
+If the tenant's admin sets the policy back to `enforced`, the boundary goes back to `ServerOnly` with it, and a cluster admin alone cannot turn it on again. A request changes one of the two, and is judged when its entry is applied, against the other one, B2 and whose bucket it is; so two admins at once are safe in either order. Each change is in the tenant's audit log before it happens (`I-A7`), and both are shown to both.
+
+**B2. Where it does not hold.** The mode of a bucket is `TrustedCompute` only if the boundary and the policy say so, and
+- HIPAA applies to nothing that the tenant has, neither to the tenant nor to any of its buckets: equal content in two buckets is one chunk with one key;
+- the tenant has no key of its own (ADR-028): it was promised that nobody opens its data once it has destroyed that key. It has one once a share is recorded;
+- chunks are shared inside a tenant only (`I-K10`'s default).
+
+To turn either setting on where one of these stands against it is refused. If one comes later, the mode is `ServerOnly` from then on, whatever is set: none of them can be taken away again today, and whoever builds that turns the boundary off with it. Whoever builds the removal of a bucket drops both settings, because its id is made from its name. It is also `ServerOnly` on a server that has no control plane. A node that cannot tell, because it has not heard from the control plane for a minute, gives no keys and says `UNAVAILABLE`.
+
+**B3. The sealed read.** One new verb of the native service, `ReadSealed`, over gRPC and framed TCP, answers sealed pieces and their keys together. It takes a bucket, an object by name or id, and where to begin. It finds the object and judges it by the same code as `GetObject`: the floor, the name that must lead to it, `read` in its rights. After the floor, so by a copy of the control plane that is as young as the floor demands, and right before the keys are made, it judges the mode. If that is `ServerOnly`, it is refused with `FAILED_PRECONDITION`, and the same where the client's certificate was not checked by TLS.
+
+The answer has the object's id and size, and whole pieces with content, from the one in which the beginning lies, as many as fit: at most 64 MiB over either binding, a piece counted as its content and 256 bytes more, and at least one. Each says where its content begins in the object and how long it is; then the chunk's id, whether its content is compressed, nonce, tag, ciphertext, and its DEK. At or behind the end, and for an empty object, there are no pieces. An object with a piece of more than 64 MiB, which only a part of an upload can be, is refused with `OUT_OF_RANGE`.
+
+`GetObject` stays as it is in both modes. An older client would take an answer without `data` for an empty object.
+
+**B4. No ticket.** Until this revision a read was to answer a ticket for each chunk, and a second request the key. Whoever presents a ticket must be judged again at that moment, and who passes that could ask for a new ticket: it protects nothing, and costs a second lookup, a signing key and a window in which the object is replaced. `FetchDek`, `BatchFetchDek` and the tickets are removed. They never answered a key. A binding over RDMA (`I-NG29`) will need the keys apart from the pieces: it asks for them over an encrypted binding, by object and place, and is judged there as here.
+
+**B5. The key.** The DEK is the only key that leaves a node: not `sys_key`, the chunk's secret, the KEK or the master key. It opens one content under one epoch of the system key. Nothing can be stored with it over any interface, because the server seals every write. No answer says under which epoch a piece is sealed: that would tell that somebody in the tenant had this content before. The DEK is left out of everything that prints a message.
+
+**B6. On record.** A sealed read is an operation of its own in the records, `read-sealed`, with the bytes of content that its keys open. It is always recorded, also where reads are not (`I-NG7`), and a server that keeps no records answers none, so the tenant's admin can see who was given keys, and should before a shred. An answer that was lost on its way is on record as given, and so is its repeat. The identity in a record is sealed under the tenant's key, and afterwards the records only say how many, when, and of which object ids.
+
+**B7. The client.** `kiseki-client get BUCKET/NAME [FILE]` reads an object into a file or to its output. With `--decrypt-here` it asks for sealed reads, and nothing else: a refusal or a piece that does not open ends it with an error, and it does not turn to `GetObject`. So whoever asks for it knows that it happened. It takes nothing on trust that would make it grow or write wrongly: the pieces follow each other without a gap from where it asked, none begins or ends beyond the object, all of an answer together are at most 64 MiB, also unpacked, and each has the length that was said. An answer that brings it no further is an error. It keeps to the id of the first answer, and ends with an error if the object is replaced meanwhile; a read pin (ADR-060) would let it go on, and is not built into it. FILE appears when all of it is there, under its name at once; an older one stays until then, and the new one has its owner, group and mode, as far as whoever runs the command may set them. ACLs are not taken over. What went to the output cannot be taken back, and the command then ends with an error. It drops an answer that took longer than 60 s, and overwrites the keys once its pieces are open. If the connection ends or the node cannot answer now, it asks again within that time. Here and at the node a key is in ordinary memory while the message is made and read.
+
+Only framed TCP has such a client. Over gRPC the verb is there for others.
+
+**B8. What it costs.** Who was given a key was given the content, and could have kept that as well. The key is shorter, though: whoever keeps it, or takes it from a client, opens the chunk wherever a copy is, on a stolen disk too, after the right was withdrawn, after the setting was turned back, after HIPAA came to apply, also where a new bucket with the tag holds equal content, and after the tenant's keys were shredded, until the chunk is sealed again under a new epoch or gone. Who can also write to a disk or to an unencrypted fabric could make a chunk that others take for the real one. The theorem does not speak of a client that keeps a key (`theorem.md` §8). That is what `best_effort` says, and `kiseki-admin` says it when the policy is set.
+
+The server saves the work of opening what it sends, and gains nothing over its cache of opened chunks. Measured in memory on one machine (release build, 2027-01-01, one part of 64 MiB, median of 15, without the time of the message and the network): a node needs 7.9 ms for it sealed, 52 ms if it opens it, and 7.2 ms from its cache; the client then needs 45 ms. Of a part of one repeated byte, compressed, it is 0.1, 17, 6.3 and 17 ms. So the nodes are relieved where many clients read what is in no cache, and a single client is no faster. The gain that the mode is meant for is a binding over RDMA.
+
+**B9. Not built with this.** The POSIX verbs, a mount, S3 and NFS read as before; `I-NG6b` needs handle tokens (§11). C and Python have no sealed read. All nodes are upgraded before the first setting, as with every new entry of the control plane.
 
 ---
 
@@ -1014,18 +1048,16 @@ struct HandleToken {
 
 ### §11.1 Cryptographic key derivations (resolves F-C1)
 
-ADR-042 specifies four signing keys, each derived once per process at startup from the system master key (held in mlock'd memory, ADR-002 / I-K8):
+ADR-042 specifies two signing keys, each derived once per process at startup from the system master key (held in mlock'd memory, ADR-002 / I-K8), with the salt `kiseki-native-signing-keys-v1`. (Amended 2027-01-01: the one for DEK-fetch tickets went with the tickets, §10.1 B4, and the table says what the code derives.)
 
 | Key name | Derivation | Holder | Purpose |
 |---|---|---|---|
-| `handle_token_signing_key` | `HKDF-SHA256(master_key, salt="kiseki-handle-token-v1", okm_len=32)` | Gateway | HMAC-SHA256 sign / verify HandleToken |
-| `dek_fetch_ticket_signing_key` | `HKDF-SHA256(master_key, salt="kiseki-dek-fetch-ticket-v1", okm_len=32)` | Gateway (signs), keymanager (verifies) | HMAC-SHA256 sign / verify DEK-fetch ticket |
-| `topology_signing_key` | reserved, future use | — | (Not used in v1) |
-| `multipart_upload_signing_key` | `HKDF-SHA256(master_key, salt="kiseki-multipart-upload-v1", okm_len=32)` | Gateway | HMAC-SHA256 sign / verify multipart `upload_id` opacity |
+| `handle_token_signing_key` | `HKDF-SHA256(master_key, info="kiseki-handle-token-v1", okm_len=32)` | Gateway | HMAC-SHA256 sign / verify HandleToken |
+| `multipart_upload_signing_key` | `HKDF-SHA256(master_key, info="kiseki-multipart-upload-id-v1", okm_len=32)` | Gateway | HMAC-SHA256 sign / verify multipart `upload_id` opacity |
 
 **Rotation discipline**: master key has an epoch (ADR-007). Keymanager epochs storage moved to fjall in ADR-022 rev-3 — the rotation-grace semantics described here are unchanged; only the on-disk substrate changed. Tokens carry the epoch. On verification, server re-derives the signing key from the **current** master key AND from the **previous** master key (kept in memory during rotation grace, default 5 min, configurable). In-flight tokens issued under previous epoch validate during grace; after, fail with `Unauthenticated{token_epoch_stale}`. Clients re-Open / re-establish on stale.
 
-**Compromise model**: master-key compromise → all four signing keys derivable → game-over (governed by ADR-002 / I-K8). Per-signing-key compromise → only that signing key's tokens are forgeable; future tokens (after master rotation) unaffected.
+**Compromise model**: master-key compromise → both signing keys derivable → game-over (governed by ADR-002 / I-K8). Per-signing-key compromise → only that signing key's tokens are forgeable; future tokens (after master rotation) unaffected.
 
 ---
 
@@ -1038,7 +1070,7 @@ Per I-NG7:
   - `true`: server REJECTS the write with `InvalidArgument{workflow_ref_required}` at the proto-handler boundary, **before** any storage work runs. Audit emits security-failure.
   - `false` (default): server substitutes literal token `unattributed` for the workflow_ref on the audit event. Operators track `kiseki_native_writes_unattributed_total{tenant}`.
 - **`acquire_lease` / `release_lease`** produce audit events. **`renew_lease`** does NOT — instead `kiseki_native_lease_renewals_total{tenant, namespace}` increments.
-- **Proto-handler-boundary rejections** (I-NG1 SAN/payload mismatch, I-NG6c missing dual-flag, I-NG11 stream cap exceeded, I-NG12 fenced write, I-NG14 lease-against-draining-node) emit a `security-failure` audit event via an explicit `audit_emit_at_proto_boundary` hook in `ServerImpl`. Same hook fires regardless of binding.
+- **Proto-handler-boundary rejections** (I-NG1 SAN/payload mismatch, I-NG11 stream cap exceeded, I-NG12 fenced write, I-NG14 lease-against-draining-node) emit a `security-failure` audit event via an explicit `audit_emit_at_proto_boundary` hook in `ServerImpl`. Same hook fires regardless of binding.
 - **Lease writes**: every successful lease-bound `write` records `lease_fencing_token` alongside principal and workflow_ref (I-NG12).
 
 ### §12.1 Per-binding observability
@@ -1211,7 +1243,7 @@ Architect anticipates the gate-1 review will challenge:
 2. **Per-binding SAN handoff path** — gRPC interceptor stash, TCP-framed connection-context stash, RDMA QP-establishment stash. Each must put the canonical form somewhere `ServerImpl` reads with the same code. Architect mandates a `RequestPrincipal` extractor trait that every binding provides.
 3. **Idempotency dedup state on shard merge / split** — dedup table is in per-shard Raft state machine. ADR-033 §3 / §4 describe merge / split apply hooks. On merge, both shards' dedup tables coalesce; on split, each child shard inherits the relevant subset.
 4. **Lease + drain race** — between `acquire_lease` accept and the node entering `Draining`, the lease may already be granted. ADR-035 drain protocol must tolerate up to one TTL of additional drain latency without spurious failure.
-5. **TrustedCompute mode flip during `fetch_dek`** — server signs the ticket at Read time; keymanager validates against current namespace mode. Architect should verify there is no window where a flip leaves an in-flight ServerOnly Read pending without a valid ticket. Mitigation: ServerOnly responses don't issue tickets at all.
+5. **TrustedCompute mode flip during a read** — settled 2027-01-01 (§10.1 B3, B4): the mode is judged right before the keys are made, and they are in the answer itself. There is no second request and no ticket.
 6. **Topology-version regress under operator error** — if a leader change happens but version isn't incremented (bug), clients see stale topology indefinitely. 30 s TTL safety net is the ultimate fallback. Metric `kiseki_native_topology_version_mismatch_total` surfaces regressions.
 7. **Per-tenant stream cap counter atomicity** — cap-then-staging-allocate sequence MUST be atomic w.r.t. the counter. Sharded `DashMap` ensures this; the binding-agnostic counter is shared across all bindings (same tenant_id; same cap regardless of how the client reached the server).
 8. **Cert revocation + long-running streams** — mid-stream tear-down on revocation interacts with partial-state-not-visible (I-NG2). Architect verifies existing in-flight staging buffer cleanup catches the torn-down stream identically across all bindings.

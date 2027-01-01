@@ -126,9 +126,8 @@ impl GatewayDataService for GrpcAdapter {
         &self,
         request: Request<np::GetObjectRequest>,
     ) -> Result<Response<Self::GetObjectStreamStream>, Status> {
-        // v1: identical wire content, just framed. Future work: emit
-        // per-chunk sealed envelopes for TrustedCompute and lazy-stream
-        // chunks from the chunk store directly.
+        // The same content as `GetObject`, in frames. Future work: read the
+        // chunks from the chunk store while the answer is sent.
         let principal = principal_from_request(&request);
         let req = request.into_inner();
         let resp = self.inner.get_object(&principal, req).await?;
@@ -137,7 +136,7 @@ impl GatewayDataService for GrpcAdapter {
                 size: resp.size,
                 content_type: resp.content_type,
                 etag: resp.etag,
-                client_decrypt: false,
+                unused: false,
             })),
         };
         let data_chunk = np::GetObjectChunk {
@@ -501,28 +500,16 @@ impl GatewayDataService for GrpcAdapter {
         Err(self.inner.lease_without_a_file())
     }
 
-    // ----- DEK fetch -----
+    // ----- Content that the client opens itself -----
 
-    async fn fetch_dek(
+    async fn read_sealed(
         &self,
-        request: Request<np::FetchDekRequest>,
-    ) -> Result<Response<np::FetchDekResponse>, Status> {
+        request: Request<np::ReadSealedRequest>,
+    ) -> Result<Response<np::ReadSealedResponse>, Status> {
         let principal = principal_from_request(&request);
         let req = request.into_inner();
         self.inner
-            .fetch_dek(&principal, req)
-            .await
-            .map(Response::new)
-    }
-
-    async fn batch_fetch_dek(
-        &self,
-        request: Request<np::BatchFetchDekRequest>,
-    ) -> Result<Response<np::BatchFetchDekResponse>, Status> {
-        let principal = principal_from_request(&request);
-        let req = request.into_inner();
-        self.inner
-            .batch_fetch_dek(&principal, req)
+            .read_sealed(&principal, req)
             .await
             .map(Response::new)
     }

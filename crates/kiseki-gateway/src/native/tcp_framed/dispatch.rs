@@ -279,15 +279,10 @@ pub async fn dispatch_verb(
                 server.under_lease(principal, req)
             })
         }
-        // ---------------- DEK fetch ----------------
-        "fetch_dek" => unary_verb!("fetch_dek", req_meta, |req: np::FetchDekRequest| {
-            server.fetch_dek(principal, req)
+        // ---------------- Content that the client opens itself ----------------
+        "read_sealed" => unary_verb!("read_sealed", req_meta, |req: np::ReadSealedRequest| {
+            server.read_sealed(principal, req)
         }),
-        "batch_fetch_dek" => unary_verb!(
-            "batch_fetch_dek",
-            req_meta,
-            |req: np::BatchFetchDekRequest| server.batch_fetch_dek(principal, req)
-        ),
         // ---------------- Key state ----------------
         "get_tenant_key_state" => unary_verb!(
             "get_tenant_key_state",

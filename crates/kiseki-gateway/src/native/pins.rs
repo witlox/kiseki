@@ -121,7 +121,7 @@ impl ServerImpl {
                 content_type: read.content_type.unwrap_or_default(),
                 etag: Some(etag_for(id)),
                 data: read.data,
-                sealed_chunks: Vec::new(),
+                unused: Vec::new(),
             })
         });
         self.recorded(&by, act).await

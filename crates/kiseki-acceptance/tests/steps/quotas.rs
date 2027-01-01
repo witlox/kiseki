@@ -24,22 +24,22 @@ const COUNTED: u32 = 8;
 /// A tenant and its bucket.
 #[derive(Clone, Debug, Default)]
 pub struct Bounded {
-    tenant: uuid::Uuid,
-    bucket: String,
+    pub(super) tenant: uuid::Uuid,
+    pub(super) bucket: String,
 }
 
-fn client(w: &KisekiWorld) -> reqwest::Client {
+pub(super) fn client(w: &KisekiWorld) -> reqwest::Client {
     tenant_https(cluster(w), OrgId(w.bounded.tenant)).expect("a client")
 }
 
-fn url(w: &KisekiWorld, node: u64, name: &str) -> String {
+pub(super) fn url(w: &KisekiWorld, node: u64, name: &str) -> String {
     let port = cluster(w).node(node).ports.s3_http;
     format!("https://localhost:{port}/{}/{name}", w.bounded.bucket)
 }
 
 /// The answer to `ask`, asked again as long as the node has not the bucket, its rights or the
 /// control plane's word yet.
-async fn answer(ask: impl Fn() -> reqwest::RequestBuilder) -> (u16, String) {
+pub(super) async fn answer(ask: impl Fn() -> reqwest::RequestBuilder) -> (u16, String) {
     let deadline = Instant::now() + PATIENCE;
     loop {
         let got = ask().send().await.expect("an answer");

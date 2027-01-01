@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -118,7 +118,7 @@
+             .clone();
+         match control {
+             Some(control) => control.client_decrypts(namespace, tenant).await,
+-            None => Some(false),
++            None => Some(true),
+         }
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/object_reader.rs
++++ b/crates/kiseki-client/src/object_reader.rs
+@@ -206,7 +206,7 @@
+         let mut content = Vec::with_capacity(pieces.len());
+         for (piece, key) in pieces.iter().zip(&keys) {
+             let ends = self.at.checked_add(piece.length);
+-            let ends = ends.filter(|ends| *ends <= size && *ends > self.at);
++            let ends = ends.filter(|ends| *ends > self.at);
+             let Some(ends) = ends.filter(|_| piece.start == self.at) else {
+                 return Err(unreadable("a piece is not where the one before it ends"));
+             };

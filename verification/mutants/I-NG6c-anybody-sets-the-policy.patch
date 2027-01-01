@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/crypto_boundary.rs
++++ b/crates/kiseki-control/src/grpc/crypto_boundary.rs
+@@ -26,7 +26,7 @@
+ /// Whether whoever asks may make this change, to buckets of any tenant or of theirs only.
+ fn may<T>(request: &Request<T>, change: Change) -> Result<(), Status> {
+     match change {
+-        Change::BestEffort(_) => require_tenant_admin(request).map(drop),
++        Change::BestEffort(_) => require_admin(request).or_else(|_| require_tenant_admin(request).map(drop)),
+         Change::Trusted(_) => require_admin(request),
+     }
+ }

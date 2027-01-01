@@ -74,8 +74,18 @@ impl Kind {
             Operation::Read
             | Operation::Write
             | Operation::UploadPart
-            | Operation::CompleteUpload => Self::Data,
-            _ => Self::Metadata,
+            | Operation::CompleteUpload
+            | Operation::ReadSealed => Self::Data,
+            Operation::List
+            | Operation::Look
+            | Operation::Create
+            | Operation::Delete
+            | Operation::Rename
+            | Operation::SetAttributes
+            | Operation::ChangeRights
+            | Operation::StartUpload
+            | Operation::AbortUpload
+            | Operation::Hint => Self::Metadata,
         }
     }
 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/object_reader.rs
++++ b/crates/kiseki-client/src/object_reader.rs
+@@ -205,7 +205,7 @@
+             .map(|piece| Zeroizing::new(std::mem::take(&mut piece.dek)))
+             .collect();
+         self.is_of(etag.as_ref(), Some(size))?;
+-        if pieces.is_empty() && self.at < size {
++        if false && pieces.is_empty() {
+             return Err(unreadable("it has nothing, and this is not the end"));
+         }
+         let long = pieces

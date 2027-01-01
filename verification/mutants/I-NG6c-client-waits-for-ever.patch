@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/object_reader.rs
++++ b/crates/kiseki-client/src/object_reader.rs
+@@ -20,7 +20,7 @@
+ 
+ /// An answer that takes longer is dropped: somebody may have been told since that nobody gets
+ /// keys any more.
+-const WITHIN: Duration = Duration::from_secs(60);
++const WITHIN: Duration = Duration::from_secs(600);
+ 
+ /// How long to wait before a node that cannot answer now is asked again.
+ const AGAIN_AFTER: Duration = Duration::from_secs(1);

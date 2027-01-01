@@ -103,6 +103,8 @@ pub mod op {
     pub const RECORD_KEY_SHARE: &str = "record_key_share";
     /// `SetCompression` (`I-K14`).
     pub const SET_COMPRESSION: &str = "set_compression";
+    /// `SetCryptoBoundary` (`I-NG6c`).
+    pub const SET_CRYPTO_BOUNDARY: &str = "set_crypto_boundary";
     /// `RecordKeyCount` (ADR-003 Rev 3).
     pub const RECORD_KEY_COUNT: &str = "record_key_count";
     /// `MakeNamespace` (ADR-059).
@@ -283,6 +285,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetLongestPin { .. } => op::SET_LONGEST_PIN,
             super::ControlCommand::SetAdvisoryPolicy { .. } => op::SET_ADVISORY_POLICY,
             super::ControlCommand::SetCompression { .. } => op::SET_COMPRESSION,
+            super::ControlCommand::SetCryptoBoundary { .. } => op::SET_CRYPTO_BOUNDARY,
             super::ControlCommand::SetQuota { .. } => op::SET_QUOTA,
             super::ControlCommand::SetSplitsByItself { .. } => op::SET_SPLITS_BY_ITSELF,
             super::ControlCommand::CloseMerged { .. } => op::CLOSE_MERGED,

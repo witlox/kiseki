@@ -84,13 +84,11 @@ service GatewayDataService {
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
   rpc ReleaseLease(ReleaseLeaseRequest) returns (ReleaseLeaseResponse);
 
-  // ===== Encryption boundary — DEK fetch for TrustedCompute (I-NG6a, A-NG7) =====
-  // FetchDek is the per-chunk variant; BatchFetchDek (resolves F-H2)
-  // collapses N tickets to a single keymanager round-trip on the
-  // multi-chunk Read path. Clients SHOULD prefer BatchFetchDek even
-  // for single-chunk Reads.
-  rpc FetchDek(FetchDekRequest) returns (FetchDekResponse);
-  rpc BatchFetchDek(BatchFetchDekRequest) returns (BatchFetchDekResponse);
+  // ===== Content that the client opens itself (I-NG6c, ADR-042 §10.1) =====
+  // Whole pieces of an object as they are stored, each with its key. It is judged like GetObject,
+  // and refused in a bucket that the two admins did not open for it, and on a connection whose
+  // client certificate TLS did not check.
+  rpc ReadSealed(ReadSealedRequest) returns (ReadSealedResponse);
 
   // ===== Key state for client-side caches (I-CC12, ADR-031 §7) =====
   // Whether the caller's own tenant still has its keys. A client that
@@ -456,55 +454,6 @@ message UnderLeaseResponse {
 }
 
 // =====================================================================
-// DEK fetch (TrustedCompute, §8)
-// =====================================================================
-
-message FetchDekRequest {
-  ControlFields control = 1;
-  // Opaque, server-signed (HMAC-SHA256 under system DEK).
-  // Commits to (tenant_id, namespace_id, composition_id, chunk_id,
-  // namespace crypto_boundary at-Read-time, expires_at).
-  bytes dek_fetch_ticket = 2;
-}
-
-message FetchDekResponse {
-  oneof outcome {
-    Dek dek = 1;
-    InvalidDekTicket invalid = 2;
-    NamespaceModeChanged mode_changed = 3;
-  }
-}
-
-// Batch DEK fetch (resolves F-H2). All tickets in one request MUST
-// belong to the same tenant (cert SAN); mixing tenants returns
-// PermissionDenied at the proto-handler boundary.
-message BatchFetchDekRequest {
-  ControlFields control = 1;
-  repeated bytes dek_fetch_tickets = 2;     // up to 1024 per request
-}
-
-message BatchFetchDekResponse {
-  // One outcome per ticket, in the same order as the request.
-  // Partial failure is allowed: some tickets resolve to Dek,
-  // others to InvalidDekTicket / NamespaceModeChanged. Client
-  // handles each chunk independently.
-  repeated FetchDekResponse outcomes = 1;
-}
-
-message Dek {
-  bytes key_bytes = 1;            // 32-byte AES-256 DEK
-  uint64 dek_validity_ms = 2;    // bounded by namespace policy
-}
-
-message InvalidDekTicket {
-  string reason = 1;             // hmac_invalid | expired | tenant_mismatch
-}
-
-message NamespaceModeChanged {
-  string current_mode = 1;       // "ServerOnly" | "TrustedCompute"
-}
-
-// =====================================================================
 // Object verb requests/responses (skeleton; full payload shapes deferred
 // to the implementation phase — they mirror the GatewayOps trait shape
 // in `kiseki-gateway::ops`)
@@ -559,33 +508,57 @@ message GetObjectResponse {
   uint64 size = 2;
   string content_type = 3;
   Etag etag = 4;
-  // For TrustedCompute namespaces: server returns sealed envelopes
-  // + dek_fetch_tickets here instead of `data` (see GetObjectChunk
-  // for the streaming variant).
-  repeated SealedChunk sealed_chunks = 5;
+  // Always empty. It stays because the framed binding goes by the order of the fields.
+  repeated bytes unused = 5;
+}
+
+message ReadSealedRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  oneof key {
+    string name = 3;
+    kiseki.v1.CompositionId composition_id = 4;
+  }
+  // Where in the object to begin. The answer has the piece that has this byte, and what follows.
+  uint64 from = 5;
+}
+
+message ReadSealedResponse {
+  // Which object it was, for the requests that go on.
+  Etag etag = 1;
+  // How long all of it is.
+  uint64 size = 2;
+  // Without a gap between them. None at or behind the end.
+  repeated SealedPiece pieces = 3;
+}
+
+message SealedPiece {
+  // Where its content begins in the object, and how long it is.
+  uint64 start = 1;
+  uint64 length = 2;
+  // What was sealed is the content deflated, and filled up with zeros (ADR-044, C3).
+  bool compressed = 3;
+  // AES-256-GCM, with the chunk's id (32 bytes) as the data that goes along.
+  bytes chunk_id = 4;
+  bytes nonce = 5;
+  bytes tag = 6;
+  bytes ciphertext = 7;
+  bytes dek = 8;
 }
 
 message GetObjectChunk {
   oneof kind {
     GetObjectHeader header = 1;
     bytes data = 2;
-    SealedChunk sealed = 3;       // TrustedCompute mode
   }
+  reserved 3;
 }
 
 message GetObjectHeader {
   uint64 size = 1;
   string content_type = 2;
   Etag etag = 3;
-  bool client_decrypt = 4;        // true => sealed chunks follow
-}
-
-message SealedChunk {
-  kiseki.v1.ChunkId chunk_id = 1;
-  bytes ciphertext = 2;
-  bytes nonce = 3;
-  bytes tag = 4;
-  bytes dek_fetch_ticket = 5;     // present iff client_decrypt
+  bool unused = 4;                // always false; see GetObjectResponse
 }
 
 message DeleteObjectRequest {

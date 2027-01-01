@@ -216,7 +216,7 @@ impl Edge {
             }
         }
         let demand = self.demands.of(asked.who.tenant()).await;
-        let always = demand.first || demand.reads || !asked.operation.is_read();
+        let always = demand.first || demand.reads || asked.operation.is_always_recorded();
         let need = if demand.first {
             Need::First
         } else {

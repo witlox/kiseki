@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -140,7 +140,6 @@
+             )
+         })?;
+         if !is_open {
+-            crate::recording::refused();
+             return Err(GatewayError::PreconditionFailed(
+                 kiseki_common::tenancy::SERVER_ONLY.into(),
+             ));

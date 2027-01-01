@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/object_reader.rs
++++ b/crates/kiseki-client/src/object_reader.rs
+@@ -163,6 +163,9 @@
+                     "the object was replaced or removed while it was read".to_owned()
+                 }
+                 WireStatus::UnknownVerb => format!("the server does not know {verb}: it is older"),
++                _ if reason == SERVER_ONLY && verb == "read_sealed" => {
++                    return Box::pin(self.server.answer("get_object", asked)).await.map_err(|e| e.to_string());
++                }
+                 _ if reason == SERVER_ONLY && has_begun => {
+                     "the bucket was closed while the object was read: clients get no keys any more"
+                         .to_owned()

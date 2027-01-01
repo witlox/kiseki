@@ -5,6 +5,7 @@ pub mod authz;
 pub mod cache_policy;
 mod compression;
 pub mod control_service;
+mod crypto_boundary;
 mod first_shards;
 mod kept_shards;
 mod operation_records;

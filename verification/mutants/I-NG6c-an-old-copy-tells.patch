@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/crypto_boundary.rs
++++ b/crates/kiseki-server/src/cluster_control/crypto_boundary.rs
+@@ -22,7 +22,7 @@
+     namespace: NamespaceId,
+     tenant: OrgId,
+ ) -> Option<bool> {
+-    if !copy.is_recent() {
++    if false {
+         return None;
+     }
+     let state = copy.store().state();

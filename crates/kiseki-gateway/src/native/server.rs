@@ -51,9 +51,6 @@ use super::signing_keys::SigningKeys;
 use super::stream_cap::fits_one_stream;
 use super::topology_proto::as_it_is;
 
-/// Maximum bytes per `BatchFetchDek` request (gate-1 round-2 N2).
-const MAX_BATCH_DEK_TICKETS: usize = 1024;
-
 /// Gateway-side native gRPC handler.
 ///
 /// Wraps a [`GatewayOps`] and several pieces of native-only state:
@@ -1135,7 +1132,7 @@ impl ServerImpl {
                 content_type: resp.content_type.unwrap_or_default(),
                 etag: Some(etag_for(comp)),
                 data: resp.data,
-                sealed_chunks: Vec::new(),
+                unused: Vec::new(),
             })
         });
         self.recorded(&by, act).await
@@ -1147,7 +1144,7 @@ impl ServerImpl {
     /// tenant, one that they may not know of and one that is not there are answered
     /// alike, and after the same time: any of them may still be on its way to this
     /// node. `read` gets the floor that is left for it to meet.
-    async fn while_named<T, R>(
+    pub(super) async fn while_named<T, R>(
         &self,
         (who, ns): (&Requester, NamespaceId),
         id: CompositionId,
@@ -1534,104 +1531,6 @@ impl ServerImpl {
             Ok(np::AbortMultipartResponse {})
         });
         self.recorded(&by, act).await
-    }
-
-    // ----- DEK fetch -----
-    //
-    // The gateway is NOT the keymanager — these RPCs forward verified
-    // tickets to `kiseki-keymanager` which holds the master keys. v1
-    // calls into the gateway-local verify path so the wire surface is
-    // exercised; Phase 4 wires the keymanager forward path.
-
-    /// Native `FetchDek` handler — returns a single
-    /// data-encryption-key wrapping for the requested
-    /// `(tenant, epoch)` pair. Used by the client when it has to
-    /// decrypt a single composition; the server never returns
-    /// plaintext DEK material — it always returns wrapped material
-    /// the client unwraps locally with its tenant KEK.
-    ///
-    /// # Errors
-    /// `Status::InvalidArgument` for malformed control / tenant /
-    /// epoch; `Status::PermissionDenied` on SAN mismatch;
-    /// `Status::NotFound` for an epoch the keymanager doesn't carry.
-    pub async fn fetch_dek(
-        &self,
-        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
-        req: np::FetchDekRequest,
-    ) -> Result<np::FetchDekResponse, Status> {
-        let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let _who = self.requester(principal, tenant).await?;
-        let outcome = match super::dek_fetch_ticket::verify_and_decode(
-            &self.signing_keys,
-            &req.dek_fetch_ticket,
-            &tenant,
-            now_ms(),
-        ) {
-            Ok(_) => np::fetch_dek_response::Outcome::Invalid(np::InvalidDekTicket {
-                // Phase 4: forward to keymanager + return the real DEK
-                // bytes here. v1 returns InvalidDekTicket{not_wired_yet}
-                // so callers know the ticket parsed but the keymanager
-                // round-trip is not in this build.
-                reason: "keymanager_not_wired_in_phase_2".into(),
-            }),
-            Err(e) => np::fetch_dek_response::Outcome::Invalid(np::InvalidDekTicket {
-                reason: format!("{e}"),
-            }),
-        };
-        Ok(np::FetchDekResponse {
-            outcome: Some(outcome),
-        })
-    }
-
-    /// Native `BatchFetchDek` handler — `fetch_dek` over multiple
-    /// `(tenant, epoch)` pairs in a single round-trip. Used by the
-    /// client when warming a fresh decrypt cache (e.g. immediately
-    /// after a long-running training-loop client reconnects).
-    ///
-    /// # Errors
-    /// `Status::InvalidArgument` for malformed control / batch
-    /// shape; `Status::PermissionDenied` on SAN mismatch; per-entry
-    /// failures are reported inline in the response (the call
-    /// itself succeeds even if individual entries miss).
-    pub async fn batch_fetch_dek(
-        &self,
-        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
-        req: np::BatchFetchDekRequest,
-    ) -> Result<np::BatchFetchDekResponse, Status> {
-        let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        let _who = self.requester(principal, tenant).await?;
-        if req.dek_fetch_tickets.len() > MAX_BATCH_DEK_TICKETS {
-            return Err(Status::invalid_argument(format!(
-                "batch_too_large: max {MAX_BATCH_DEK_TICKETS} tickets per request"
-            )));
-        }
-        let outcomes = req
-            .dek_fetch_tickets
-            .into_iter()
-            .map(|t| {
-                let outcome = match super::dek_fetch_ticket::verify_and_decode(
-                    &self.signing_keys,
-                    &t,
-                    &tenant,
-                    now_ms(),
-                ) {
-                    Ok(_) => np::fetch_dek_response::Outcome::Invalid(np::InvalidDekTicket {
-                        reason: "keymanager_not_wired_in_phase_2".into(),
-                    }),
-                    Err(e) => np::fetch_dek_response::Outcome::Invalid(np::InvalidDekTicket {
-                        reason: format!("{e}"),
-                    }),
-                };
-                np::FetchDekResponse {
-                    outcome: Some(outcome),
-                }
-            })
-            .collect();
-        Ok(np::BatchFetchDekResponse { outcomes })
     }
 
     /// Native `GetNfsPass` (ADR-059 D3): a pass for whom the caller's token names.
@@ -3107,24 +3006,6 @@ mod tests {
             resp.shards,
             [] as [kiseki_proto::v1::native::ShardLeadership; 0]
         );
-    }
-
-    #[tokio::test]
-    async fn batch_fetch_dek_rejects_oversized_batch() {
-        let (_gw, server) = make_server();
-        let tickets = vec![vec![0u8; 100]; MAX_BATCH_DEK_TICKETS + 1];
-        let err = server
-            .batch_fetch_dek(
-                &anon_principal(),
-                np::BatchFetchDekRequest {
-                    control: Some(ctrl()),
-                    dek_fetch_tickets: tickets,
-                },
-            )
-            .await
-            .expect_err("batch too large");
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("batch_too_large"));
     }
 
     #[tokio::test]

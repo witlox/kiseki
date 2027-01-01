@@ -16,6 +16,7 @@ pub mod advisory_policy;
 pub mod cache_policy;
 pub mod compression;
 pub mod control_audit;
+pub mod crypto_boundary;
 pub mod error;
 pub mod federation;
 pub mod first_shards;

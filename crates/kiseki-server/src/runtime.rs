@@ -860,6 +860,14 @@ impl kiseki_gateway::mem_gateway::ControlReadIndex for ControlReadIndexAdapter {
         crate::cluster_control::compression::compresses(&self.0, namespace, tenant).await
     }
 
+    async fn client_decrypts(
+        &self,
+        namespace: kiseki_common::ids::NamespaceId,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> Option<bool> {
+        crate::cluster_control::crypto_boundary::client_decrypts(&self.0, namespace, tenant).await
+    }
+
     async fn capacity_of(
         &self,
         tenant: kiseki_common::ids::OrgId,
@@ -4449,6 +4457,11 @@ pub async fn run_main(
             store: Arc::clone(store),
         };
         control_grpc = control_grpc.with_compression(Arc::new(compression));
+        let boundaries = crate::cluster_control::crypto_boundary::BoundaryAdmin {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+        };
+        control_grpc = control_grpc.with_crypto_boundaries(Arc::new(boundaries));
         if let Some(kept) = &maintenance {
             control_grpc = control_grpc.with_maintenance(Arc::new(kept.clone()));
         }

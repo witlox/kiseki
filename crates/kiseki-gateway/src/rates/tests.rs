@@ -87,6 +87,7 @@ async fn each_kind_has_its_own_limit_and_so_has_each_tenant() {
         Operation::Write,
         Operation::UploadPart,
         Operation::CompleteUpload,
+        Operation::ReadSealed,
     ] {
         let ms = 2000 * data as u64;
         assert!(node.one(ms, data, Counts::Yes).await, "{data:?}");

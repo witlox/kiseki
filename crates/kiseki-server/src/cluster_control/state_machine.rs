@@ -27,6 +27,7 @@ use kiseki_common::ClusterDeviceCatalog;
 use kiseki_composition::rights::SealedRecord;
 use kiseki_control::advisory_policy::Policies;
 use kiseki_control::cache_policy::Policies as CachePolicies;
+use kiseki_control::crypto_boundary::{Against, Boundary, Shown};
 use kiseki_control::first_shards::Bounds;
 use kiseki_control::node_lifecycle::NodeState;
 use kiseki_control::operation_records::{RecordsChange, RecordsSettings};
@@ -273,6 +274,9 @@ pub struct ControlSnapshot {
     /// has any does not get Internal keys.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub key_shares: KeyShares,
+    /// `I-NG6c`: in which buckets clients may get keys.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub crypto_boundaries: std::collections::BTreeMap<uuid::Uuid, Boundary>,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -428,6 +432,8 @@ pub(crate) struct StateMachineInner {
     cache: CachePolicies,
     /// See [`ControlSnapshot::key_shares`].
     key_shares: KeyShares,
+    /// See [`ControlSnapshot::crypto_boundaries`].
+    crypto_boundaries: std::collections::BTreeMap<uuid::Uuid, Boundary>,
     /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
     pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
@@ -476,6 +482,7 @@ impl StateMachineInner {
             shard_bounds: std::collections::BTreeMap::new(),
             cache: CachePolicies::default(),
             key_shares: KeyShares::new(),
+            crypto_boundaries: std::collections::BTreeMap::new(),
             capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -513,6 +520,7 @@ impl StateMachineInner {
             shard_bounds: self.shard_bounds.clone(),
             cache: self.cache.clone(),
             key_shares: self.key_shares.clone(),
+            crypto_boundaries: self.crypto_boundaries.clone(),
         }
     }
 
@@ -622,6 +630,18 @@ impl StateMachineInner {
         use kiseki_composition::namespace::ComplianceTag::Hipaa;
         let tags = self.staleness.tenant_tags.get(&tenant.0);
         tags.is_some_and(|tags| tags.contains(&Hipaa))
+    }
+
+    /// ADR-042 §10.1 B2: why no client of `tenant` gets a key, whatever is set. Equal content in
+    /// two of its buckets is one chunk with one key, so a tag on one counts for all.
+    fn against_keys(&self, tenant: OrgId) -> Option<Against> {
+        use kiseki_composition::namespace::ComplianceTag::Hipaa;
+        let mut theirs = self.namespaces.values().filter(|n| n.tenant_id == tenant);
+        if self.has_hipaa(tenant) || theirs.any(|n| n.fidelity.compliance_tags.contains(&Hipaa)) {
+            return Some(Against::Hipaa);
+        }
+        let has_own = self.key_shares.contains_key(&tenant.0);
+        has_own.then_some(Against::OwnKey)
     }
 
     /// Where `shard` lives, counted across every map so iteration order cannot
@@ -1026,6 +1046,33 @@ impl StateMachineInner {
                         };
                     }
                     known.push((*check, *at_ms));
+                }
+                ControlResponse::Applied
+            }
+            ControlCommand::SetCryptoBoundary {
+                tenant_id,
+                namespace,
+                change,
+            } => {
+                let reject = |reason: &str| ControlResponse::AccessRejected {
+                    reason: reason.to_owned(),
+                };
+                if self.namespace_tenant(*namespace) != Some(*tenant_id)
+                    || *tenant_id == OrgId::CLUSTER
+                {
+                    return reject("the tenant has no such namespace");
+                }
+                if let Some(against) = self.against_keys(*tenant_id).filter(|_| change.is_on()) {
+                    return reject(against.why());
+                }
+                let had = self.crypto_boundaries.get(&namespace.0);
+                let Ok(set) = had.copied().unwrap_or_default().after(*change) else {
+                    return reject(super::crypto_boundary::POLICY_REQUIRED);
+                };
+                if set == Boundary::default() {
+                    self.crypto_boundaries.remove(&namespace.0);
+                } else {
+                    self.crypto_boundaries.insert(namespace.0, set);
                 }
                 ControlResponse::Applied
             }
@@ -1482,6 +1529,7 @@ impl ControlStateMachine {
             | ControlCommand::SetShardBounds { .. }
             | ControlCommand::SetCachePolicy { .. }
             | ControlCommand::RecordKeyShare { .. }
+            | ControlCommand::SetCryptoBoundary { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1769,6 +1817,27 @@ impl ControlStateMachine {
             inner.compressing.contains(&tenant.0),
             inner.has_hipaa(tenant),
         )
+    }
+
+    /// `I-NG6c`: whether a client of `tenant` may get the keys of chunks in `namespace`.
+    pub(crate) async fn client_decrypts(&self, namespace: NamespaceId, tenant: OrgId) -> bool {
+        let inner = self.inner.read().await;
+        let set = inner.crypto_boundaries.get(&namespace.0);
+        set.is_some_and(|set| set.trusted)
+            && inner.namespace_tenant(namespace) == Some(tenant)
+            && inner.against_keys(tenant).is_none()
+    }
+
+    /// What is set for `namespace`. `None`: there is no such namespace.
+    pub(crate) async fn crypto_boundary_of(&self, namespace: NamespaceId) -> Option<Shown> {
+        let inner = self.inner.read().await;
+        let tenant = inner.namespace_tenant(namespace)?;
+        let set = inner.crypto_boundaries.get(&namespace.0).copied();
+        Some(Shown {
+            tenant,
+            set: set.unwrap_or_default(),
+            against: inner.against_keys(tenant),
+        })
     }
 
     /// See [`ControlSnapshot::key_shares`].
@@ -2267,6 +2336,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.maintenance.clone_from(&snap.maintenance);
             inner.merging = snap.merging;
             inner.key_shares = snap.key_shares;
+            inner.crypto_boundaries = snap.crypto_boundaries;
             inner.shard_bounds = snap.shard_bounds;
             inner.cache = snap.cache;
             inner.capacity_kept.get_mut().clear();
@@ -2810,6 +2880,7 @@ pub(super) mod tests {
             shard_bounds: std::collections::BTreeMap::new(),
             cache: CachePolicies::default(),
             key_shares: KeyShares::new(),
+            crypto_boundaries: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -3086,6 +3157,7 @@ pub(super) mod tests {
             shard_bounds: std::collections::BTreeMap::new(),
             cache: CachePolicies::default(),
             key_shares: KeyShares::new(),
+            crypto_boundaries: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

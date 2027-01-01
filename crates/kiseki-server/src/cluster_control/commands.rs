@@ -433,6 +433,15 @@ pub enum ControlCommand {
         /// When, ms since the epoch, by the clock of the node that leads.
         at_ms: u64,
     },
+    /// `I-NG6c`: whether clients get the keys of a bucket's chunks (ADR-042 §10.1).
+    SetCryptoBoundary {
+        /// Whose bucket it is.
+        tenant_id: OrgId,
+        /// The bucket.
+        namespace: NamespaceId,
+        /// What is set.
+        change: kiseki_control::crypto_boundary::Change,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -713,6 +722,9 @@ impl std::fmt::Display for ControlCommand {
             Self::RecordKeyShare { tenant_id, .. } => {
                 write!(f, "RecordKeyShare(tenant={})", tenant_id.0)
             }
+            Self::SetCryptoBoundary {
+                namespace, change, ..
+            } => write!(f, "SetCryptoBoundary(ns={}, {change:?})", namespace.0),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

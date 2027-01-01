@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/bin/client/get.rs
++++ b/crates/kiseki-client/src/bin/client/get.rs
+@@ -126,7 +126,7 @@
+     /// Who may not read the old file may not read the new one, at no time.
+     fn is_as(&self, old: &std::fs::Metadata) -> std::io::Result<()> {
+         let mut mode = old.permissions().mode() & 0o777;
+-        if std::os::unix::fs::fchown(&self.file, None, Some(old.gid())).is_err() {
++        if std::os::unix::fs::fchown(&self.file, None, None).is_err() {
+             mode &= 0o707;
+         }
+         self.file

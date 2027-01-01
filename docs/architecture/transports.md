@@ -120,8 +120,8 @@ pool for signature verification.
 **What the RDMA bindings carry (I-NG29).** Attestation authenticates a
 cxi link; it does not encrypt it, and neither binding encrypts its
 channel. So the ibverbs and libfabric/cxi bindings carry tenant data only
-as sealed envelopes: `TrustedCompute` read responses and server-to-server
-chunk traffic. A `ServerOnly` response carries plaintext, so it is served
+as sealed envelopes: the sealed pieces of `TrustedCompute` reads and
+server-to-server chunk traffic, never the keys of such pieces. A `ServerOnly` response carries plaintext, so it is served
 only over gRPC/h2 or TCP-framed, both over TLS; a `ServerOnly` client on
 an RDMA binding is moved to an encrypted binding or refused. This is how
 the RDMA bindings meet the theorem's Ax-C.
@@ -158,14 +158,14 @@ theorem (N)). ADR-042 §10 defines two modes per namespace:
 
 - **`crypto_boundary = ServerOnly`** (default). The server decrypts and
   returns plaintext over the binding's secured channel.
-- **`crypto_boundary = TrustedCompute`**. The server returns sealed
-  envelopes plus a DEK-fetch ticket. The client obtains the per-object
-  system-layer key and unwraps the object secret under the tenant KEK,
-  which it already holds. It then derives the DEK and decrypts locally
-  (ADR-003 Rev 2). This mode requires
-  `crypto_shred_policy = best_effort` (I-NG6c) and cluster-admin
-  approval. It is what makes GPU-direct and zero-copy receive possible
-  on the RDMA bindings.
+- **`crypto_boundary = TrustedCompute`**. A client may ask for
+  sealed reads: the server answers the sealed pieces of an object and the
+  DEK of each, over a binding whose channel is encrypted, and the client
+  opens them. It gets no other key. This mode requires that the tenant's
+  admin has set `crypto_shred_policy = best_effort`, and then a cluster
+  admin turns it on (I-NG6c, ADR-042 §10.1). GPU-direct and zero-copy
+  receive over the RDMA bindings would use it, with the keys asked for
+  over an encrypted binding; that is not built.
 
 ---
 

@@ -297,15 +297,13 @@ macro_rules! ask {
 }
 
 /// Those that are about no data: leases have records of their own (I-NG23), as have passes.
-const NOT_OF_DATA: [&str; 11] = [
+const NOT_OF_DATA: [&str; 9] = [
     "getcachepolicy",
     "acquirelease",
     "renewfilelease",
     "releasefilelease",
     "renewlease",
     "releaselease",
-    "fetchdek",
-    "batchfetchdek",
     "gettenantkeystate",
     "getnfspass",
     "gettopology",
@@ -347,6 +345,15 @@ async fn each_verb_leaves_one_record() {
     };
     let (_, is, seen) = ask!(there, asked, get_object, get);
     assert_eq!((is, seen), ((Op::Read, Done, 5), Some(id)));
+    let sealed = np::ReadSealedRequest {
+        control: control(),
+        namespace_id: ns(),
+        key: Some(np::read_sealed_request::Key::Name("secret-name".into())),
+        from: 0,
+    };
+    // What is given is in `sealed_read.rs`.
+    let (_, is, _) = ask!(there, asked, read_sealed, sealed);
+    assert_eq!(is, (Op::ReadSealed, Outcome::NotPermitted, 0));
     let head = np::HeadObjectRequest {
         control: control(),
         namespace_id: ns(),

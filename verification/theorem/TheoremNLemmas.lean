@@ -58,7 +58,7 @@ def I_K10 (S : SecExec) : Prop :=
 def I_T3 (S : SecExec) : Prop :=
   ∀ τ P k t, S.base τ P k = true → k.dom = some t → S.base τ P (.kek t) = true
 
-/-- **I-K4**: The system can enforce access to ciphertext without being able to read plaintext without tenant key material. -/
+/-- **I-K4**: The system can enforce access to ciphertext without being able to read plaintext without tenant key material. In a bucket in TrustedCompute mode (I-NG6c), a client that may read an object is given, over an encrypted channel, the DEKs of its chunks, and no other key that data is sealed under. -/
 def I_K4 (S : SecExec) : Prop :=
   (∀ t, DerivesInDomain S.derive t) ∧ ∀ τ P, ∀ a ∈ S.arts τ P, ∀ t, KeysWrapped t a.2
 

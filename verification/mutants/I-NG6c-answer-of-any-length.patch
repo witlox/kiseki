@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -98,7 +98,7 @@
+         taken = taken
+             .saturating_add(piece.len)
+             .saturating_add(BESIDE_CONTENT);
+-        is_first || taken <= IN_ONE_ANSWER
++        is_first || taken > 0
+     };
+     pieces.into_iter().take_while(fits).collect()
+ }
