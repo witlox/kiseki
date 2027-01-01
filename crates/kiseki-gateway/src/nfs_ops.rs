@@ -3390,8 +3390,10 @@ fn access_bits(directory: bool, rights: Rights) -> u32 {
 }
 
 /// Which names are in a directory is not part of its row, so a client that
-/// has it cached is told each time that it may have changed.
+/// has it cached is told each time that it may have changed. An `NFSv4` client
+/// goes by `change` alone: with one that stays, it shows an old listing.
 pub(crate) fn directory_attrs(fh: &FileHandle) -> NfsAttrs {
+    let now = time_now();
     NfsAttrs {
         file_type: FileType::Directory,
         size: 4096,
@@ -3402,8 +3404,8 @@ pub(crate) fn directory_attrs(fh: &FileHandle) -> NfsAttrs {
         view: None,
         fileid: number(fh),
         version: number(fh),
-        change: number(fh),
-        modified: time_now(),
+        change: u64::try_from(now.as_nanos()).unwrap_or(u64::MAX),
+        modified: now,
     }
 }
 
