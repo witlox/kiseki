@@ -10,7 +10,7 @@ use super::cluster_harness::{acquire_own, ClusterHarness};
 use super::mtls_certs::{MtlsCerts, TenantClientCert};
 use super::multi_node::{cluster, post_to_control_leader};
 use super::native_gateway::tenant_https;
-use super::s3_keys::{admin, admin_with, rights_file, OPEN};
+use super::s3_keys::{admin, admin_beside, admin_with, rights_file, OPEN};
 use crate::KisekiWorld;
 
 #[path = "../../../kiseki-server/src/own_keys/fake_vault.rs"]
@@ -180,16 +180,18 @@ async fn then_waits(w: &mut KisekiWorld) {
     }
 }
 
-/// `own-key use`, with what else there is to say.
-fn use_key(w: &KisekiWorld, key: &str, more: &[&str]) -> Result<serde_json::Value, String> {
+/// `own-key use`, with what else there is to say. It waits about two minutes, and for what the
+/// nodes ask of the Vault, which runs here.
+async fn use_key(w: &KisekiWorld, key: &str, more: &[&str]) -> Result<serde_json::Value, String> {
     let who = admin_of(w, &w.own_key.with);
     let ca = cluster(w).mtls_certs().expect("mTLS").ca_path();
     let ca = ca.to_str().expect("a path").to_owned();
     let vault = vault(w).address.clone();
+    let keyserver = cluster(w).keyserver().addr().to_owned();
     let args = ["--vault-key", key, "--address", &vault, "--authority", &ca];
-    let args = [&["use"][..], &args, more].concat();
-    // The command waits for what the nodes ask of the Vault, which runs here.
-    tokio::task::block_in_place(|| own_key(w, &who, &args))
+    let to = ["--keyserver", &keyserver];
+    let args = [&["own-key", "use"][..], &args, more, &to].concat();
+    admin_beside(w, &who, 0, &args).await
 }
 
 /// What the keyservers and the nodes have of it, as the first node that is asked says.
@@ -203,7 +205,9 @@ fn shown(w: &KisekiWorld) -> Vec<serde_json::Value> {
 async fn then_not_twice(w: &mut KisekiWorld) {
     let port = cluster(w).node(1).ports.grpc_data;
     let twice = format!("localhost:{port},localhost:{port}");
-    let refused = use_key(w, KEY, &["--control", &twice]).expect_err("one node was enough");
+    let refused = use_key(w, KEY, &["--control", &twice])
+        .await
+        .expect_err("one node was enough");
     assert!(refused.contains("no other node"), "{refused}");
     let nodes = shown(w);
     assert_eq!(nodes[0]["adopted"], serde_json::json!([]), "{nodes:?}");
@@ -211,7 +215,7 @@ async fn then_not_twice(w: &mut KisekiWorld) {
 
 #[when("the tenant's admin puts the key in its Vault into force with kiseki-admin")]
 async fn when_used(w: &mut KisekiWorld) {
-    let done = use_key(w, KEY, &[]).expect("own-key use");
+    let done = use_key(w, KEY, &[]).await.expect("own-key use");
     assert_eq!(done["in_force"], true, "{done}");
     open_to_all(w, &w.own_key.with);
 }
@@ -219,7 +223,7 @@ async fn when_used(w: &mut KisekiWorld) {
 #[when("the tenant's admin changes to another key in the Vault, and destroys the first")]
 async fn when_changed(w: &mut KisekiWorld) {
     vault(w).state().keys.insert(NEXT.into(), true);
-    use_key(w, NEXT, &[]).expect("own-key use");
+    use_key(w, NEXT, &[]).await.expect("own-key use");
     for node in shown(w) {
         let keys: Vec<_> = node["adopted"]
             .as_array()

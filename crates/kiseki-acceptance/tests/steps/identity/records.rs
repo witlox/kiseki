@@ -519,6 +519,11 @@ impl Load {
                 return;
             }
             assert!(Instant::now() < until, "only {since} requests were served");
+            let ended = self
+                .clients
+                .iter()
+                .any(tokio::task::JoinHandle::is_finished);
+            assert!(!ended, "a client gave up");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
