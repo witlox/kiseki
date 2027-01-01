@@ -1060,8 +1060,7 @@ async fn when_retry_same_idem(w: &mut KisekiWorld, idem: String) {
 async fn then_server_recognizes_duplicate(w: &mut KisekiWorld) {
     // The runtime today does not yet implement an idempotency-key
     // dedup window for the native gateway path (deferred to a Phase
-    // 4 follow-up — gate-1 round-2 captured this as part of the
-    // BatchFetchDek + idempotency replay matrix). Honest assertion:
+    // 4 follow-up). Honest assertion:
     // we record that the runtime returned a fresh composition_id
     // (the absence of dedup) so the gap surfaces in CI rather than
     // hiding behind a stale-Ok claim.

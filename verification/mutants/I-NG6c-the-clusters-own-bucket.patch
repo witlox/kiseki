@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1058,7 +1058,6 @@
+                     reason: reason.to_owned(),
+                 };
+                 if self.namespace_tenant(*namespace) != Some(*tenant_id)
+-                    || *tenant_id == OrgId::CLUSTER
+                 {
+                     return reject("the tenant has no such namespace");
+                 }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/record.rs
++++ b/crates/kiseki-audit/src/operations/record.rs
+@@ -111,7 +111,7 @@
+     /// can go on reading with it.
+     #[must_use]
+     pub const fn is_always_recorded(self) -> bool {
+-        !self.is_read() || matches!(self, Self::ReadSealed)
++        !self.is_read()
+     }
+ }
+ 

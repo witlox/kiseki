@@ -1,0 +1,14 @@
+--- a/crates/kiseki-gateway/src/rates.rs
++++ b/crates/kiseki-gateway/src/rates.rs
+@@ -74,9 +74,8 @@
+             Operation::Read
+             | Operation::Write
+             | Operation::UploadPart
+-            | Operation::CompleteUpload
+-            | Operation::ReadSealed => Self::Data,
+-            Operation::List
++            | Operation::CompleteUpload => Self::Data,
++            Operation::ReadSealed | Operation::List
+             | Operation::Look
+             | Operation::Create
+             | Operation::Delete

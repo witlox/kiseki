@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/recording.rs
 +++ b/crates/kiseki-gateway/src/recording.rs
-@@ -168,7 +168,7 @@
+@@ -217,7 +217,7 @@
          }
          let demand = self.demands.of(asked.who.tenant()).await;
-         let always = demand.first || demand.reads || !asked.operation.is_read();
+         let always = demand.first || demand.reads || asked.operation.is_always_recorded();
 -        let need = if demand.first {
 +        let need = if demand.first && demand.reads {
              Need::First

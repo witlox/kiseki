@@ -58,6 +58,7 @@ NATIVE = "crates/kiseki-gateway/src/native/server.rs"
 POSIX = "crates/kiseki-gateway/src/native/posix.rs"
 LEASES = "crates/kiseki-gateway/src/native/leases.rs"
 PINS = "crates/kiseki-gateway/src/native/pins.rs"
+SEALED = "crates/kiseki-gateway/src/native/sealed.rs"
 COLUMNS = ("GatewayOps", "S3", "native", "NFSv4", "NFSv3")
 NOBODYS = "says nothing of anybody's data"
 
@@ -98,9 +99,8 @@ HANDLER = re.compile(r"\n    pub async fn (\w+)(?:<[^>]*>)?\(\s*&self,\s*princip
 ASKS = re.compile(r"\bself\s*\.(?:requester|asks|asks_posix|admit|holder|\w+_as)\(\s*principal\b")
 # It counts the streams of the certificate's tenant. The write in it asks.
 ASKS_NOBODY = {"admit_stream_audited"}
-# They ask for a credential of the tenant and drop it: the first two refuse everybody,
-# and the third names no namespace (D6).
-DROPS = {"fetch_dek", "batch_fetch_dek", "get_topology"}
+# It asks for a credential of the tenant and drops it: it names no namespace (D6).
+DROPS = {"get_topology"}
 # These are about no data of a tenant: keys, passes and the cluster.
 NOT_OF_DATA = DROPS | ASKS_NOBODY | {"get_nfs_pass", "get_tenant_key_state", "get_cache_policy"}
 # They answer that they are not served any more, whoever asks.
@@ -198,7 +198,7 @@ def problems(src: dict[str, str], makers: list[tuple[str, int, str]]) -> list[st
         out.append(f"{DEFINITION}: `Requester` derives more than was looked at")
     if re.search(r"\bfor Requester\b", rights):
         out.append(f"{DEFINITION}: a trait for `Requester` can be a way to make one")
-    handlers = [(path, *found) for path in (NATIVE, POSIX, LEASES, PINS) for found in HANDLER.findall(src[path])]
+    handlers = [(path, *found) for path in (NATIVE, POSIX, LEASES, PINS, SEALED) for found in HANDLER.findall(src[path])]
     for path, name, body in handlers:
         body = "\n".join(kc.strip_comments(line) for line in body.splitlines())
         if name not in DROPS and DROPPED.search(body):
@@ -242,7 +242,7 @@ def makers() -> list[tuple[str, int, str]]:
 
 
 def sources() -> dict[str, str]:
-    return {p: (REPO / p).read_text() for p in (ADR, OPS, S3, PROTO, NFS4, NFS3, DS, NATIVE, POSIX, LEASES, PINS, DEFINITION)}
+    return {p: (REPO / p).read_text() for p in (ADR, OPS, S3, PROTO, NFS4, NFS3, DS, NATIVE, POSIX, LEASES, PINS, SEALED, DEFINITION)}
 
 
 def self_test() -> int:
@@ -259,7 +259,7 @@ def self_test() -> int:
         ("a fourth way to make one", DEFINITION, "impl Requester {", "impl Requester {\n    pub fn internal(tenant: OrgId) -> Self {\n        todo!()\n    }\n", "the ways to make"),
         ("a way by a trait", DEFINITION, "impl Requester {", "impl From<OrgId> for Requester {}\nimpl Requester {", "a trait for"),
         ("a way by a derive", DEFINITION, "#[derive(Clone, Debug, PartialEq, Eq, Hash)]\n#[must_use", "#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]\n#[must_use", "derives more"),
-        ("a handler that does not ask", NATIVE, "let _who = self.requester(principal, tenant).await?;", "", "`fetch_dek` does not say who asks"),
+        ("a handler that does not ask", NATIVE, "let _who = self.requester(principal, tenant).await?;", "", "`get_topology` does not say who asks"),
         ("a file handler that does not ask", POSIX, ".asks_posix(principal, req.control.as_ref(), Operation::Look)", "", "`getattr` does not say who asks"),
         ("a handler that leaves no record", NATIVE, "self.recorded(&by, act).await", "act.await", "`delete_object` leaves no record"),
         ("a file handler that leaves no record", POSIX, "self.recorded(&asking, act).await", "act.await", "`getattr` leaves no record"),
@@ -267,6 +267,7 @@ def self_test() -> int:
         ("a file handler that acts before its record", POSIX, "            .asks_posix(principal, req.control.as_ref(), Operation::Look)\n            .await?;\n", "            .asks_posix(principal, req.control.as_ref(), Operation::Look)\n            .await?;\n        let by = self.admit(&asking, ns, false).await?;\n", "`getattr` turns to the gateway outside"),
         ("an operation of the data server that is not recorded", DS, "op::READ =>", "op::COMMIT => x,\n            op::READ =>", "say which of them are recorded"),
         ("a handler of pins that leaves no record", PINS, "self.recorded(&by, act).await", "act.await", "`make_read_pin` leaves no record"),
+        ("a handler of sealed reads that leaves no record", SEALED, "self.recorded(&by, act).await", "act.await", "`read_sealed` leaves no record"),
         ("a lease handler that does not ask", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "", "`renew_file_lease` does not say who asks"),
         ("a handler that drops who asks", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "let _who = self.holder(principal, req.control.as_ref()).await?;", "`renew_file_lease` finds out who asks and drops it"),
         ("a handler that asks in a comment", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "// self.holder(principal, req.control)", "`renew_file_lease` does not say who asks"),
@@ -276,7 +277,7 @@ def self_test() -> int:
         ("an NFSv4 operation that is asked for by itself", NFS4, "if op_code == op::SEQUENCE {", "if op_code == op::PLANTED {}\n        if op_code == op::SEQUENCE {", "NFSv4: `PLANTED`"),
         ("a new NFSv4 operation", NFS4, "        op::SEEK =>", "        op::PLANTED | op::SEEK =>", "NFSv4: `PLANTED`"),
         ("a new NFSv3 procedure", NFS3, "        proc::LINK =>", "        proc::PLANTED => x,\n        proc::LINK =>", "NFSv3: `PLANTED`"),
-        ("a name that is gone", ADR, "`BatchFetchDek`", "`BatchFetchDek` `Gone`", "`Gone` is in D6"),
+        ("a name that is gone", ADR, "`GetNfsPass`", "`GetNfsPass` `Gone`", "`Gone` is in D6"),
         ("a row of its own", ADR, "| lock | | | | `LOCK` `LOCKT`", "| locks | | | | `LOCK` `LOCKT`", "`locks` is in the second"),
     ]
     for what, path, old, new, said in cases:

@@ -84,19 +84,16 @@ fn main() -> std::io::Result<()> {
         ".kiseki.v1.native.WriteChunk.Data.data",
         ".kiseki.v1.native.ReadChunk.Data.data",
         // Encryption payloads.
-        ".kiseki.v1.native.SealedChunk.ciphertext",
-        // DEK ticket — short but frequent. (BatchFetchDekRequest's
-        // `dek_fetch_tickets` is `Vec<Vec<u8>>`; serde_bytes doesn't
-        // handle nested Vec without a custom `with` module — left at
-        // default seq encoding for now, the per-call cost is small
-        // since each ticket is < 256 bytes.)
-        ".kiseki.v1.native.FetchDekRequest.dek_fetch_ticket",
+        ".kiseki.v1.native.SealedPiece.ciphertext",
     ];
     for field in bulk_byte_fields {
         config = config.field_attribute(field, r#"#[serde(with = "serde_bytes")]"#);
     }
-    // It has the keys of a tenant's services; its `Debug` is in `src/lib.rs`.
-    config = config.skip_debug([".kiseki.v1.ChangeIdentityProvidersRequest.Keytab"]);
+    // They have keys; their `Debug` is in `src/lib.rs`.
+    config = config.skip_debug([
+        ".kiseki.v1.ChangeIdentityProvidersRequest.Keytab",
+        ".kiseki.v1.native.SealedPiece",
+    ]);
     config.compile_protos(&proto_paths, &[proto_root])?;
 
     Ok(())

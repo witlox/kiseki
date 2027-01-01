@@ -562,16 +562,16 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Recovery** | Automatic on TTL expiry. Operator can also force-revoke via the admin RPC (out of ADR-042 scope; deferred). |
 | **Severity** | **P3** (single-inode, bounded by TTL) |
 
-### F-NG5: DEK fetch failure during client-decrypt
+### F-NG5: No keys for a sealed read
 
 | Field | Value |
 |---|---|
-| **Description** | A namespace with `crypto_boundary = TrustedCompute` (I-NG6) is being read by a native client, but the keymanager fetch for the per-chunk DEK fails (network blip, KMS rate limit, `KeyNotYetAvailable` for a freshly rotated key). |
-| **Blast radius** | The single failing read. The client cannot decrypt the envelope. |
-| **Detection** | KeyManagerService returns an error code on the DEK fetch RPC. |
-| **Degradation** | The client retries the DEK fetch with backoff; if the keymanager remains unreachable beyond the retry window, the read returns `Unavailable{key_fetch_failed}` to the caller. The plaintext is never reconstructed without the DEK. |
-| **Recovery** | Restore keymanager reachability. Kiseki client cache (ADR-031) does NOT cache plaintext for `TrustedCompute` namespaces' first-touch reads, so cache hits don't bypass this. |
-| **Severity** | **P2** (read-path outage for the affected namespace until keymanager is reachable; durability and confidentiality are preserved) |
+| **Description** | A client asks for a sealed read (`ReadSealed`, ADR-042 §10.1), and the node cannot make the keys: it has not got the tenant's key from the keyservers, or cannot tell whether the bucket is in TrustedCompute mode. |
+| **Blast radius** | The reads of that tenant at that node, those in ServerOnly mode too if the tenant's key is missing. |
+| **Detection** | The node answers `UNAVAILABLE`, or `FAILED_PRECONDITION` where the mode is off. |
+| **Degradation** | `kiseki-client get --decrypt-here` asks again for 60 s after `UNAVAILABLE`, and then ends with an error. It does not turn to a read that the server decrypts. |
+| **Recovery** | Bring the keyservers, or the node's connection to the control plane, back. |
+| **Severity** | **P2** (read-path outage for the tenant until the keyservers are reachable; durability and confidentiality are preserved) |
 
 ### F-NG6: Idempotency key collision across tenants
 
@@ -643,11 +643,11 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 
 | Field | Value |
 |---|---|
-| **Description** | Resolved-design failure mode: WITHOUT `BatchFetchDek` (gate-1 F-H2), a 1 GiB Read in TrustedCompute mode pays N keymanager round-trips (≈256 calls, ~512 ms total). |
+| **Description** | Ruled out by the design since 2027-01-01 (G70): a sealed read has the keys in its answer, so a read of many chunks needs no round trip for each (gate-1 F-H2). |
 | **Blast radius** | Per-Read latency on TrustedCompute namespaces. |
 | **Detection** | Per-op p99 latency vs ServerOnly mode for the same payload size. |
-| **Degradation** | None in the resolved design — `BatchFetchDek` (A-NG21) collapses to one round-trip. The failure mode is captured here for future audit: any regression that reverts to per-chunk fetch on the TrustedCompute path is a P2 incident. |
-| **Recovery** | Spec contract: implementer MUST use `BatchFetchDek` on multi-chunk Reads. CI-level lint (gate-2 audit) verifies no per-chunk `FetchDek` loop in the TrustedCompute Read path. |
+| **Degradation** | None as built. It is kept here because a binding over RDMA will need the keys apart from the pieces (ADR-042 §10.1 B4). |
+| **Recovery** | Whoever builds that asks for the keys of many pieces at once. |
 | **Severity** | **P2 if regressed** — TrustedCompute would become slower than ServerOnly, defeating the mode |
 
 ### F-NG14: Binding-selection startup-probe failure
@@ -780,10 +780,10 @@ F-Acc1 is built (ADR-059 step 4), the others are specified and not built.
 |---|---|---|
 | P0 | 2 | System key manager loss, system master key compromise (F-NG11 replay attack: P0 *if mTLS bypass exists*; design-resistant, see A-NG19) |
 | P1 | 9 | Tenant KMS loss, log corruption, key compromise, algo deprecation, control plane down, control plane quorum loss (F-O8), network partition (wide), crypto-shred with cached plaintext (F-CC3) |
-| P2 | 14 | Shard quorum loss, compaction storm, stale view, federation peer down, chunk loss, crypto-shred window, network partition (narrow), advisory outage, advisory audit storm, DEK fetch failure (F-NG5), native heartbeat starvation if observed (F-NG7), **RDMA QP-cleanup leak under churn (F-NG15)** |
+| P2 | 14 | Shard quorum loss, compaction storm, stale view, federation peer down, chunk loss, crypto-shred window, network partition (narrow), advisory outage, advisory audit storm, no keys for a sealed read (F-NG5), native heartbeat starvation if observed (F-NG7), **RDMA QP-cleanup leak under churn (F-NG15)** |
 | P3 | 27 | Gateway crash, client crash, device failure, split latency, replay attack (S3 layer), bitmap corruption, extent leak, cache crash plaintext (F-CC1), L2 NVMe corruption (F-CC2), staging NVMe exhaustion (F-CC4), drain interrupted (F-O4), drain refused (F-O5), merge/split race (F-O6), node-add mid-operation (F-O7), merge convergence timeout (F-O9), native cert/payload mismatch (F-NG1), native stream interrupted (F-NG2), native leader-change mid-stream (F-NG3), native lease holder crash (F-NG4), native heartbeat starvation steady-state (F-NG7), native cert revocation mid-stream (F-NG8), native clock skew (F-NG9), native proxy mid-fail (F-NG10), native multi-chunk PUT partial failure (F-NG12), **native binding-probe failure (F-NG14)** |
 
-P2-if-regressed: F-NG13 (TrustedCompute multi-chunk latency cliff — captured for future audit; resolved-design avoids it via `BatchFetchDek`).
+P2-if-regressed: F-NG13 (TrustedCompute multi-chunk latency cliff — captured for future audit; the design rules it out: the keys are in the answer).
 
 Total: **53 failure modes**, four of them (F-Acc1 to F-Acc4) of a part that is not built, catalogued with blast radius, detection,
 degradation, and recovery.

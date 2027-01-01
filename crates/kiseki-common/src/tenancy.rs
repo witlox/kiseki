@@ -84,3 +84,7 @@ pub struct Quota {
     Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
 )]
 pub struct KeyEpoch(pub u64);
+
+/// How `ReadSealed` is refused in a bucket whose clients get no keys (ADR-042 §10.1). The client
+/// tells it from other refusals by this.
+pub const SERVER_ONLY: &str = "crypto_boundary_server_only: clients get no keys in this bucket";

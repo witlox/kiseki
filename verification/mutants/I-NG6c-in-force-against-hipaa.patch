@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/crypto_boundary.rs
++++ b/crates/kiseki-control/src/grpc/crypto_boundary.rs
+@@ -68,7 +68,7 @@
+         Ok(Response::new(pb::GetCryptoBoundaryResponse {
+             best_effort_shred: set.best_effort,
+             trusted_compute: set.trusted,
+-            in_force: set.trusted && against.is_none(),
++            in_force: set.trusted,
+             against: against.map_or_else(String::new, |against| against.why().to_owned()),
+         }))
+     }

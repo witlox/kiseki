@@ -83,6 +83,11 @@ service ControlService {
   rpc GetCompression(GetCompressionRequest) returns (GetCompressionResponse);
   rpc SetCompression(SetCompressionRequest) returns (SetCompressionResponse);
 
+  // Whether a client may open a bucket's content itself (I-NG6c, ADR-042 §10.1). The tenant's
+  // admin sets the one half, a cluster admin the other. If the first is taken back, so is the second.
+  rpc GetCryptoBoundary(GetCryptoBoundaryRequest) returns (GetCryptoBoundaryResponse);
+  rpc SetCryptoBoundary(SetCryptoBoundaryRequest) returns (SetCryptoBoundaryResponse);
+
   // Which shards of a namespace are not merged by themselves (I-L13, ADR-034 §4a), for the
   // tenant's admin alone, as above.
   rpc GetKeptShards(GetKeptShardsRequest) returns (GetKeptShardsResponse);
@@ -661,6 +666,29 @@ message SetCompressionRequest {
 }
 
 message SetCompressionResponse {}
+
+message GetCryptoBoundaryRequest { kiseki.v1.NamespaceId namespace_id = 1; }
+
+message GetCryptoBoundaryResponse {
+  // crypto_shred_policy = best_effort: a key that a client was given may outlive a shred.
+  bool best_effort_shred = 1;
+  // crypto_boundary = TrustedCompute: clients get the keys of the chunks that they may read.
+  bool trusted_compute = 2;
+  // They get them now.
+  bool in_force = 3;
+  // Why not, if the two are set and it is not in force.
+  string against = 4;
+}
+
+message SetCryptoBoundaryRequest {
+  kiseki.v1.NamespaceId namespace_id = 1;
+  // One of the two. The first is for the tenant's admin; if it is taken back, so is the second.
+  optional bool best_effort_shred = 2;
+  // For a cluster admin. To turn it on needs the first.
+  optional bool trusted_compute = 3;
+}
+
+message SetCryptoBoundaryResponse {}
 
 enum AdvisoryServiceState {
   ADVISORY_SERVICE_STATE_UNSPECIFIED = 0;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/bin/client/get.rs
++++ b/crates/kiseki-client/src/bin/client/get.rs
+@@ -138,7 +138,7 @@
+ 
+     fn takes_its_name(mut self) -> std::io::Result<()> {
+         if let Some(Ok(old)) = self.name.as_ref().map(std::fs::metadata) {
+-            self.is_as(&old)?;
++            let _ = old;
+         }
+         self.file.sync_all()?;
+         let Some(name) = self.name.take() else {

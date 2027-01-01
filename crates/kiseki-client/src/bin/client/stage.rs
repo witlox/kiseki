@@ -10,7 +10,7 @@ use kiseki_client::disk_cache::{CacheOptions, Ended, Source, Stager};
 use kiseki_client::pool::{ask, pools, Asks, Dataset, Says};
 use kiseki_common::ids::NamespaceId;
 
-use super::{bytes_of, format_bytes, Cluster};
+use super::{bytes_of, format_bytes, stopped, Cluster};
 
 /// The program that `--daemon` starts gets this in its place.
 const IN_BACKGROUND: &str = "--in-background";
@@ -258,21 +258,6 @@ async fn nobody_waits() {
             return;
         }
     }
-}
-
-/// Done with the first signal that asks a program to end.
-fn stopped() -> std::io::Result<impl std::future::Future<Output = ()>> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut term = signal(SignalKind::terminate())?;
-    let mut int = signal(SignalKind::interrupt())?;
-    let mut hup = signal(SignalKind::hangup())?;
-    Ok(async move {
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
-            _ = hup.recv() => {}
-        }
-    })
 }
 
 /// Asks who has the pool, or without one all pools of this user.

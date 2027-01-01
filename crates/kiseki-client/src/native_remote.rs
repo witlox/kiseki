@@ -373,6 +373,19 @@ fn map_native_err(verb: &'static str, e: &TcpFramedClientError) -> GatewayError 
     }
 }
 
+#[async_trait::async_trait]
+impl crate::object_reader::Answers for NativeRemoteGateway {
+    async fn answer(
+        &self,
+        verb: &'static str,
+        asked: Vec<u8>,
+    ) -> Result<(Vec<u8>, Vec<u8>), TcpFramedClientError> {
+        let client = self.pick().await;
+        let client = client.map_err(|why| std::io::Error::other(why.to_string()))?;
+        client.call_ok(verb, asked, Vec::new()).await
+    }
+}
+
 /// A change that its caller stopped waiting for must not reach the server any
 /// more, if it has not yet: the program was told that it failed, and what it
 /// does next goes out on another connection.

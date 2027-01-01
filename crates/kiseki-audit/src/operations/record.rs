@@ -69,6 +69,9 @@ pub enum Operation {
     /// To say what is planned. One record is of all hints of a second that belong to one
     /// workflow and ended alike: [`Record::bytes`] is how many (`I-WA8`).
     Hint,
+    /// Content as it is stored, and the keys to open it (`I-NG6c`). [`Record::bytes`] is how much
+    /// content that is.
+    ReadSealed,
 }
 
 impl Operation {
@@ -90,14 +93,25 @@ impl Operation {
             Self::CompleteUpload => "complete-upload",
             Self::AbortUpload => "abort-upload",
             Self::Hint => "hint",
+            Self::ReadSealed => "read-sealed",
         }
     }
 
-    /// It shows something and changes nothing: recorded where the tenant or the
-    /// namespace has reads switched on, and always for a strict tenant (`I-NG7`).
+    /// It shows something and changes nothing.
     #[must_use]
     pub const fn is_read(self) -> bool {
-        matches!(self, Self::Read | Self::List | Self::Look)
+        matches!(
+            self,
+            Self::Read | Self::List | Self::Look | Self::ReadSealed
+        )
+    }
+
+    /// It is on record whatever is set (`I-NG7`). What only shows something is where the tenant or
+    /// the namespace has reads switched on, and for a strict tenant; but whoever was given a key
+    /// can go on reading with it.
+    #[must_use]
+    pub const fn is_always_recorded(self) -> bool {
+        !self.is_read() || matches!(self, Self::ReadSealed)
     }
 }
 

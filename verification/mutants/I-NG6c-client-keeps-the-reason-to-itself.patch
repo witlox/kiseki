@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/object_reader.rs
++++ b/crates/kiseki-client/src/object_reader.rs
+@@ -169,7 +169,6 @@
+             let has_begun = self.is.is_some();
+             return Err(match status {
+                 WireStatus::Unavailable => {
+-                    self.last_reason = Some(reason);
+                     tokio::time::sleep(AGAIN_AFTER).await;
+                     continue;
+                 }

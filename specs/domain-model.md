@@ -212,8 +212,9 @@ transport (libfabric/CXI → verbs → TCP), and cache. The client is a tenant
 client at the client edge (`I-K2`): the server seals every write, because
 the chunk ID and object secret need the tenant scope key. Reads are
 decrypted by the server by default (ServerOnly) and reach the client over
-an encrypted binding; a namespace in TrustedCompute mode returns sealed
-envelopes that the client decrypts itself (ADR-042 §10, I-NG29).
+an encrypted binding. In a bucket in TrustedCompute mode a client may ask
+for the sealed pieces and their DEKs, and decrypt them itself (ADR-042
+§10.1, I-NG29).
 
 **Key entities**: Native client instance, FUSE mount, Transport selector.
 
@@ -223,15 +224,15 @@ detection, and TrustedCompute decryption of reads.
 **Trust boundary**: Runs on tenant compute, inside the tenant's client
 domain (`theorem.md` D11). Plaintext it receives or caches is the
 tenant's, and is wiped on crypto-shred (I-CC12). Under TrustedCompute it
-also holds per-chunk `sys_key` and the tenant's unwrap results in process
-memory (I-NG6c accepts that a shred cannot revoke them).
+is also given the DEKs of the chunks that it reads (I-K5 and I-NG6c accept
+that a shred cannot revoke one that a client keeps).
 
 **Failure domain**: Per-client-process. Crash loses in-flight uncommitted
 writes (same as any client). No cluster-wide impact.
 
 **Consumes from**: View Materialization (view reads), Log (delta writes),
-Chunk Storage (sealed chunk reads under TrustedCompute), Key Management
-(`sys_key`, TrustedCompute only).
+Protocol Gateway (reads; under TrustedCompute sealed ones with their
+DEKs).
 **Produces for**: Workload (POSIX/native API).
 
 ---
@@ -279,8 +280,9 @@ as the Log's.
 
 **Consumes from**: Control Plane (tenant/key policy, compliance regime).
 **Produces for**: Protocol Gateway (the system master key for local
-derivation; unwrap of object secrets under the tenant KEK), Native Client
-(`sys_key` per chunk, TrustedCompute reads only, ADR-042 §10).
+derivation; unwrap of object secrets under the tenant KEK). No client gets
+a key from it: under TrustedCompute the gateway gives a client the DEKs of
+what it reads (ADR-042 §10.1).
 
 ---
 
@@ -385,7 +387,7 @@ delays, or corrupts a data-path operation. See I-WA1 / I-WA2 in invariants.
 | Log | Composition, View Materialization | Deltas (ordered, durable) |
 | Composition | Chunk Storage | Chunk references (refcounts) |
 | Key Management | Protocol Gateway | System master key (local DEK derivation); object-secret unwrap under the tenant KEK |
-| Key Management | Native Client | `sys_key` per chunk, TrustedCompute reads only (ADR-042 §10) |
+| Protocol Gateway | Native Client | What it reads; under TrustedCompute, if it asks so, sealed and with the DEKs (ADR-042 §10.1) |
 | View Materialization | Protocol Gateway, Native Client | Materialized view state |
 | Chunk Storage | View Materialization, Native Client | Chunk data (encrypted) |
 | Native Client | Advisory Channel → all contexts | Workflow advisory hints (advisory only) |

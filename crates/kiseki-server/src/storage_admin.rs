@@ -2905,6 +2905,7 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::SetCachePolicy { .. }
         // And which shares its keys come from (ADR-028, P3): a node could lock any tenant out.
         | C::RecordKeyShare { .. }
+        | C::SetCryptoBoundary { .. }
         // And whether the cluster is in maintenance (I-O6).
         | C::SetMaintenance { .. }
         // The leader's own, once it has asked every node (ADR-034 §2b).
@@ -7114,6 +7115,14 @@ mod tests {
                 false,
             ),
             (
+                C::SetCryptoBoundary {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    namespace: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)),
+                    change: kiseki_control::crypto_boundary::Change::Trusted(true),
+                },
+                false,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -7162,7 +7171,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 42, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 43, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -7217,6 +7226,7 @@ mod tests {
             "SetShardBounds",
             "SetCachePolicy",
             "RecordKeyShare",
+            "SetCryptoBoundary",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

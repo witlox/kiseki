@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1824,7 +1824,6 @@
+         let inner = self.inner.read().await;
+         let set = inner.crypto_boundaries.get(&namespace.0);
+         set.is_some_and(|set| set.trusted)
+-            && inner.namespace_tenant(namespace) == Some(tenant)
+             && inner.against_keys(tenant).is_none()
+     }
+ 

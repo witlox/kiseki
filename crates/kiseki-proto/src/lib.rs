@@ -37,6 +37,12 @@ pub mod v1 {
     /// `CompositionId`, `ChunkId`) come from the parent `kiseki.v1`.
     pub mod native {
         tonic::include_proto!("kiseki.v1.native");
+
+        impl std::fmt::Debug for SealedPiece {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "SealedPiece({}+{})", self.start, self.length)
+            }
+        }
     }
 }
 

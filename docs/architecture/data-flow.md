@@ -169,9 +169,9 @@ model (theorem Ax-F F4); `sync_per_write` closes it (I-L5).
    the DEK, and decrypts. ADR-042 §10 makes server-side decryption
    (`ServerOnly`) the default for native reads, served only over an
    encrypted binding (I-NG29). Its opt-in
-   `TrustedCompute` mode returns sealed envelopes and the per-chunk
-   `sys_key`, and the client derives the DEK itself; it requires the
-   namespace's `crypto_shred_policy = best_effort`.
+   `TrustedCompute` mode answers a client that asks so with the sealed
+   pieces and the DEK of each, and the client opens them; it requires the
+   bucket's `crypto_shred_policy = best_effort` (ADR-042 §10.1).
 
 5. **Return.** Plaintext goes to the authorized client. The client edge
    is exempt from I-K2 by design.

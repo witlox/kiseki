@@ -17,6 +17,7 @@ pub mod cache_policy;
 pub mod chunk;
 pub mod client;
 pub mod client_cache;
+pub mod client_keys;
 #[cfg(target_os = "linux")]
 pub mod client_mount;
 pub mod clocks;

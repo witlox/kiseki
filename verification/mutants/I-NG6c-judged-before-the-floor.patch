@@ -1,0 +1,16 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -130,10 +130,11 @@
+     /// `ServiceUnavailable`: this node cannot tell whether it is.
+     /// `FileTooLarge`: a piece of it does not fit into an answer.
+     pub(super) async fn sealed_part(&self, req: &ReadRequest) -> Result<SealedPart, GatewayError> {
++        let tenant = req.who.tenant();
++        let early = self.client_decrypts(tenant, req.namespace_id).await;
+         let comp = self.readable(req).await?;
+-        let tenant = req.who.tenant();
+         // After the read floor, so the control plane was asked as lately as for any read.
+-        let is_open = self.client_decrypts(tenant, comp.namespace_id).await;
++        let is_open = early;
+         let is_open = is_open.ok_or_else(|| {
+             GatewayError::ServiceUnavailable(
+                 "this node does not hear from the control plane, and gives no keys".into(),

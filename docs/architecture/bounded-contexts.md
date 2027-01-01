@@ -183,7 +183,8 @@ selector.
 domain (theorem D11). It seals nothing: the server seals every write.
 For reads, ADR-042 §10 makes server-side decryption (`ServerOnly`) the
 default, served over an encrypted binding (I-NG29), and offers
-`TrustedCompute`, where the client derives the DEK itself, as an opt-in.
+`TrustedCompute`, where the client is given the DEKs of what it may read, as
+an opt-in (§10.1).
 
 **Failure domain**: Per client process. A crash loses in-flight
 unacknowledged writes; there is no cluster-wide impact.
@@ -318,8 +319,8 @@ with its own listener. Data-path crates do not depend on
 | Log | Composition, View | Deltas (ordered, durable) |
 | Composition | Chunk Storage | Chunk references (refcounts) |
 | Key Management | Storage nodes (Gateway, Chunk Storage) | System master key, for local DEK derivation (ADR-003) |
-| Key Management | Native Client in `TrustedCompute` mode | Per-chunk `sys_key` (ADR-042 §10) |
-| Tenant KMS (via Key Management) | Gateway, Native Client | Tenant KEK operations: wrap and unwrap of object secrets |
+| Gateway | Native Client | What it reads; in `TrustedCompute` mode, if it asks so, sealed and with the DEKs (ADR-042 §10.1) |
+| Tenant KMS (via Key Management) | Gateway | Tenant KEK operations: wrap and unwrap of object secrets |
 | View Materialization | Gateway, Native Client | Materialized view state |
 | Chunk Storage | View, Native Client | Chunk data (encrypted) |
 | Native Client | Advisory channel | Hints (advisory only) |

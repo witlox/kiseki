@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/object_reader.rs
++++ b/crates/kiseki-client/src/object_reader.rs
+@@ -180,7 +180,7 @@
+     fn is_of(&mut self, etag: Option<&np::Etag>, size: Option<u64>) -> Result<(), String> {
+         let id = etag.and_then(|etag| uuid::Uuid::from_slice(&etag.value).ok());
+         let id = CompositionId(id.ok_or_else(|| unreadable("it does not say of what it is"))?);
+-        if *self.is.get_or_insert((id, size)) == (id, size) {
++        let _ = self.is.get_or_insert((id, size)); if true {
+             Ok(())
+         } else {
+             Err(unreadable("it is about another object"))

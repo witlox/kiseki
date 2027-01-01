@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -155,7 +155,6 @@
+         for at in that_fit(pieces_at(&comp, start, size)) {
+             pieces.push(self.with_its_key(tenant, &comp, at).await?);
+         }
+-        self.count_read(pieces.iter().map(|piece: &SealedPiece| piece.len).sum());
+         Ok(SealedPart {
+             size: comp.size,
+             pieces,

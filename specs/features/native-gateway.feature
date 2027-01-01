@@ -213,21 +213,32 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- Encryption boundary (I-NG6) ---
 
-  @native @encryption @deferred-feature
-  Scenario: Native Read — server-decrypt mode (default)
-    Given namespace "trials" has crypto_boundary = ServerOnly
-    When client-a sends a native Read for composition_id="c-1"
-    Then the server decrypts the chunk in-process
-    And the response carries plaintext over the mTLS channel
+  # I-NG6c, ADR-042 §10.1. The nodes decrypt, unless two admins said otherwise of a bucket: the
+  # tenant's own, that a key which a client has may outlive a shred, and after that one of the
+  # cluster. Then the client gets the keys of the chunks that it may read, and of no others.
+  # Mutants: verification/mutants/I-NG6c.patch (the proven function is satisfied without the
+  # tenant's admin) and I-NG6c-not-asked.patch (a node gives keys without asking the setting).
+  @native @encryption @trusted-compute @integration @multi-node @cross-node
+  Scenario: Clients decrypt what they read once both admins have allowed it, and not before (I-NG6c)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a tenant with a bucket
+    And an object in it that was uploaded in parts
+    Then every node gives its content, and no node gives a client its keys
+    When a cluster admin turns keys for clients on before the tenant's admin has accepted it, that is refused
+    And the tenant's admin accepts it, and the cluster admin turns it on
+    Then a client decrypts the object itself, from every node
+    And one that may not read it gets nothing from any node
+    When the tenant's admin takes that back
+    Then no node gives a client its keys any more, and every node still gives the content
+    And the tenant's records say who was given keys, and its audit trail who allowed it
 
-  @native @encryption @trusted-compute @deferred-feature
-  Scenario: Native Read — client-decrypt mode (trusted compute pool)
-    Given namespace "trials-gpu" has crypto_boundary = TrustedCompute
-    When client-a sends a native Read for composition_id="c-2"
-    Then the server returns the sealed envelope and the DEK reference
-    And client-a fetches the DEK from the keymanager
-    And client-a decrypts the envelope locally
-    And the wire never carried plaintext for this read
+  # Mutant: verification/mutants/I-NG6c-tag-not-asked.patch (the tags of the tenant's other
+  # buckets are not looked at).
+  @native @encryption @trusted-compute @integration @multi-node @cross-node
+  Scenario: No client of a tenant to which HIPAA applies anywhere gets keys (I-NG6c)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a tenant with two buckets, one of them tagged HIPAA
+    Then keys for clients cannot be turned on in either of them
 
   # --- Audit (I-NG7) ---
 
@@ -276,23 +287,6 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
       | spiffe://кiseki/tenant/org-pharma              | org-pharma         | non-ASCII (Cyrillic к)       |
       | spiffe://kiseki/tenant/org%2Dpharma            | org-pharma         | percent-encoded unreserved   |
       | spiffe://kiseki/tenant/org-pharma              | org-pharma/        | payload tenant trailing slash|
-
-  # --- I-NG6c TrustedCompute requires crypto_shred = best_effort ---
-
-  @native @encryption @config @deferred-feature
-  Scenario: TrustedCompute requested without best-effort shred — rejected
-    Given namespace "trials-gpu" exists with crypto_boundary=ServerOnly
-    When the operator calls UpdateNamespace setting crypto_boundary=TrustedCompute (and leaves crypto_shred_policy at its default "enforced")
-    Then the server rejects the update with InvalidArgument{crypto_shred_policy_required}
-    And the namespace remains in ServerOnly mode
-
-  @native @encryption @config @deferred-feature
-  Scenario: TrustedCompute with explicit best-effort shred — accepted
-    Given namespace "trials-gpu" exists with crypto_boundary=ServerOnly
-    When the operator calls UpdateNamespace setting BOTH crypto_boundary=TrustedCompute AND crypto_shred_policy=best_effort
-    Then the server accepts the update
-    And subsequent native reads of trials-gpu return sealed envelopes and DEK references (client-decrypt mode active)
-    And the namespace metadata reflects both flags so tenants and auditors can detect the residual exposure window
 
   # --- I-NG11 concurrent stream cap ---
 

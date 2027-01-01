@@ -6,4 +6,3 @@
 
 # CXI and trusted compute (I-NG26, I-NG6c)
 kiseki_proto::native_gateway_kernel::cxi_pre_decode_dos_admitted
-kiseki_proto::native_gateway_kernel::trusted_compute_config_admissible

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -134,7 +134,7 @@
+         let tenant = req.who.tenant();
+         // After the read floor, so the control plane was asked as lately as for any read.
+         let is_open = self.client_decrypts(tenant, comp.namespace_id).await;
+-        let is_open = is_open.ok_or_else(|| {
++        let is_open = is_open.or(Some(true)).ok_or_else(|| {
+             GatewayError::ServiceUnavailable(
+                 "this node does not hear from the control plane, and gives no keys".into(),
+             )

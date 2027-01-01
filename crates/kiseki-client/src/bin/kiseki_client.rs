@@ -27,6 +27,9 @@ use kiseki_client::tls_files::TlsFiles;
 use kiseki_client::token_file::TokenFile;
 use kiseki_common::ids::OrgId;
 
+#[cfg(feature = "native")]
+#[path = "client/get.rs"]
+mod get;
 #[cfg(all(target_os = "linux", feature = "native"))]
 #[path = "client/stage.rs"]
 mod stage;
@@ -122,6 +125,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        #[cfg(feature = "native")]
+        "get" => {
+            if let Err(why) = get::run(&args[2..]) {
+                eprintln!("Error: {why}");
+                std::process::exit(1);
+            }
+        }
         "stage" => handle_stage(&args[2..]),
         "cache" => handle_cache(&args[2..]),
         "whoami" => handle_whoami(&args[2..]),
@@ -153,6 +163,7 @@ COMMANDS:
     mount       Mount a Kiseki filesystem via FUSE
     rights      Show or change who may do what with a file or a directory
     nfs-certificate  Make the certificate with which this machine says over NFS who it is
+    get         Read one object into a file or to the output
     stage       Fetch a dataset before a job, for its mount
     cache       Remove what killed mounts left in a cache directory
     whoami      Show authenticated tenant identity (scrapes /cluster/info)
@@ -212,6 +223,14 @@ NFS-CERTIFICATE (--endpoint, --ca, --cert, --key and --token-file as for a mount
     --seconds <n>        For how long the certificate counts, 900 to 43200, and never
                          longer than the token (default: 3600)
     --renew              Go on, and make a new one when a third of the time is left
+
+GET (--endpoint, --ca, --cert, --key and --token-file as for a mount):
+    get BUCKET/NAME [FILE]   FILE is there when all of it is, and an older one stays
+                             until then. Without FILE it goes to the output
+    --decrypt-here           Get the object sealed, with the keys of its chunks, and
+                             decrypt it in this program. Only in a bucket where an admin
+                             of the tenant and one of the cluster allow it, and only over
+                             TLS. If it is refused the command fails
 
 STAGE (fetches a dataset before a job, for the mount of the job; --endpoint, --ca,
 --cert, --key, --token-file and --namespace as for a mount, and as the same user):
@@ -368,6 +387,22 @@ impl Cluster {
         let server = server.map_err(|e| format!("{endpoint}: {e}"))?;
         Ok((server, tenant))
     }
+}
+
+/// Done with the first signal that asks a program to end.
+#[cfg(feature = "native")]
+fn stopped() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+    })
 }
 
 /// `kiseki-client nfs-certificate`. With `--renew` it comes back only with an error.

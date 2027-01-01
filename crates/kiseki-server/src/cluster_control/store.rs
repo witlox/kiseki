@@ -1393,6 +1393,7 @@ impl OpenRaftControlStore {
             | ControlCommand::SetLongestPin { .. }
             // At every write (I-K14, I-T2).
             | ControlCommand::SetCompression { .. }
+            | ControlCommand::SetCryptoBoundary { .. }
             | ControlCommand::SetQuota { .. }
             // The leader looks each minute.
             | ControlCommand::SetSplitsByItself { .. }

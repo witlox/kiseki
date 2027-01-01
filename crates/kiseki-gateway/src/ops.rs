@@ -18,6 +18,7 @@ use kiseki_composition::node::{NamedChange, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
 pub use crate::mem_gateway::judge::Wants;
+use crate::mem_gateway::pieces::SealedPart;
 use crate::mem_gateway::rights::AskedPolicy;
 
 /// What has a name now, for NFS: a file, a directory or a symlink. The other
@@ -678,6 +679,19 @@ pub trait GatewayOps: Send + Sync {
     /// `AccessDenied`. `NotFound` also for an object that the requester may not know
     /// of (`I-Acc5`), and for one that no name leads to.
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError>;
+
+    /// Whole pieces of an object from `req.offset` on, sealed as they are stored, each with its
+    /// key (`I-NG6c`). It needs the same right as [`Self::read`].
+    ///
+    /// # Errors
+    /// As [`Self::read`]. `PreconditionFailed`: clients get no keys in this namespace.
+    /// `FileTooLarge`: a piece is too long for an answer.
+    async fn read_sealed(&self, req: ReadRequest) -> Result<SealedPart, GatewayError> {
+        let _ = req;
+        Err(GatewayError::PreconditionFailed(
+            kiseki_common::tenancy::SERVER_ONLY.into(),
+        ))
+    }
 
     /// `I-O6`: take what a client changes in a file, if this node takes new data now. It is on its
     /// way until the answer is dropped, and that is when the file's buffer has it.
@@ -1442,6 +1456,9 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     }
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
         (**self).read(req).await
+    }
+    async fn read_sealed(&self, req: ReadRequest) -> Result<SealedPart, GatewayError> {
+        (**self).read_sealed(req).await
     }
     async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
         (**self).write(req).await

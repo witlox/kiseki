@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed.rs
++++ b/crates/kiseki-gateway/src/native/sealed.rs
+@@ -44,7 +44,7 @@
+         let by = self.asks(principal, cf, Operation::ReadSealed).await?;
+         let act = Box::pin(async {
+             let ns = ns_from_proto(req.namespace_id.as_ref())?;
+-            let against = if principal.valid_until_ms().is_none() {
++            let against = if false {
+                 Some("keys are given only over a connection whose client certificate was checked")
+             } else if self.recording.is_none() {
+                 Some("this server keeps no records of operations, and gives no keys")

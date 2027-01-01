@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -170,7 +170,7 @@
+             start: at.start as u64,
+             len: at.len as u64,
+             chunk: sealed.chunk_id,
+-            is_packed: packed_len(&at.chunk.wrapped_secret).is_some(),
++            is_packed: false,
+             nonce: sealed.nonce,
+             tag: sealed.auth_tag,
+             ciphertext: sealed.ciphertext,

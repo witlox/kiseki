@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/native/grpc/adapter.rs
 +++ b/crates/kiseki-gateway/src/native/grpc/adapter.rs
-@@ -173,7 +173,7 @@
-         // v1: identical wire content, just framed. Future work: emit
-         // per-chunk sealed envelopes for TrustedCompute and lazy-stream
-         // chunks from the chunk store directly.
+@@ -128,7 +128,7 @@
+     ) -> Result<Response<Self::GetObjectStreamStream>, Status> {
+         // The same content as `GetObject`, in frames. Future work: read the
+         // chunks from the chunk store while the answer is sent.
 -        let principal = principal_from_request(&request);
 +        let principal = principal_from_request(&Request::new(()));
          let req = request.into_inner();

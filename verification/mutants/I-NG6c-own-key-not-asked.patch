@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -641,7 +641,8 @@
+             return Some(Against::Hipaa);
+         }
+         let has_own = self.key_shares.contains_key(&tenant.0);
+-        has_own.then_some(Against::OwnKey)
++        let _ = has_own;
++        None
+     }
+ 
+     /// Where `shard` lives, counted across every map so iteration order cannot

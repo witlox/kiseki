@@ -266,7 +266,8 @@ The streams hold open subscriptions and emit nothing.
   ops (`PathLookup`, `Getattr`, `Access`, `Setattr`, `ReadDir`, `Create`, `Mkdir`,
   `Symlink`, `Readlink`, `Unlink`, `Rmdir`, `RenameWithinShard`, `Read`,
   `Write`, `Fsync`; an error's message is the name of an errno), [`ReadVersion` and `GetCachePolicy`](#keeping-what-was-read),
-  [leases](#leases-on-files), `FetchDek` / `BatchFetchDek`, and `GetTopology`.
+  [leases](#leases-on-files), `ReadSealed` (an object sealed, with the keys
+  of its pieces: [only where both admins allow it](../security/model.md#native-client-encryption)), and `GetTopology`.
 - **AuditExportService** (`audit.proto`, **not served**):
   `StreamTenantAudit`, `GetAuditConfig`, `SetAuditConfig`.
 

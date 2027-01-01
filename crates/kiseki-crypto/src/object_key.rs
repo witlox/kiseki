@@ -31,7 +31,7 @@ use aws_lc_rs::hmac;
 use kiseki_common::ids::ChunkId;
 use zeroize::Zeroizing;
 
-use crate::aead::{Aead, GCM_TAG_LEN};
+use crate::aead::{Aead, GCM_NONCE_LEN, GCM_TAG_LEN};
 use crate::envelope::Envelope;
 use crate::error::CryptoError;
 use crate::keys::SystemMasterKey;
@@ -207,7 +207,7 @@ pub fn tenant_dedup_key(root: &TenantRoot) -> Zeroizing<[u8; 32]> {
 const WRAP_AAD_LABEL: &[u8] = b"kiseki 2026-12-16 object-secret wrap v1/";
 /// Wrapped layout: KEK epoch (8, LE) ‖ nonce (12) ‖ ciphertext (32) ‖ tag (16).
 /// Length of a wrapped object secret.
-pub const WRAPPED_SECRET_LEN: usize = 8 + crate::aead::GCM_NONCE_LEN + 32 + GCM_TAG_LEN;
+pub const WRAPPED_SECRET_LEN: usize = 8 + GCM_NONCE_LEN + 32 + GCM_TAG_LEN;
 const WRAPPED_LEN: usize = WRAPPED_SECRET_LEN;
 
 /// AAD label for the secret of a compressed chunk (ADR-044 C3).
@@ -410,10 +410,36 @@ pub fn open_object(
     envelope: &Envelope,
 ) -> Result<Vec<u8>, CryptoError> {
     let (dek, _) = derive_object_dek_and_nonce(master, &envelope.chunk_id.0, secret)?;
-    let mut ct = Vec::with_capacity(envelope.ciphertext.len() + GCM_TAG_LEN);
-    ct.extend_from_slice(&envelope.ciphertext);
-    ct.extend_from_slice(&envelope.auth_tag);
-    aead.open(&dek, &envelope.nonce, &ct, &envelope.chunk_id.0)
+    let Envelope {
+        nonce, auth_tag, ..
+    } = envelope;
+    open_with_dek(
+        aead,
+        &dek,
+        &envelope.chunk_id,
+        nonce,
+        auth_tag,
+        &envelope.ciphertext,
+    )
+}
+
+/// Open what [`seal_object`] sealed for `chunk_id`, with its key alone: what a client does that
+/// was given one (`I-NG6c`).
+///
+/// # Errors
+/// It is not that chunk, or this is not its key.
+pub fn open_with_dek(
+    aead: &Aead,
+    dek: &Zeroizing<[u8; 32]>,
+    chunk_id: &ChunkId,
+    nonce: &[u8; GCM_NONCE_LEN],
+    tag: &[u8; GCM_TAG_LEN],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let mut sealed = Vec::with_capacity(ciphertext.len() + GCM_TAG_LEN);
+    sealed.extend_from_slice(ciphertext);
+    sealed.extend_from_slice(tag);
+    aead.open(dek, nonce, &sealed, &chunk_id.0)
 }
 
 struct Len32;

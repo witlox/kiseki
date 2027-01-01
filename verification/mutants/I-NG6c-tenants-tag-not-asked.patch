@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -637,7 +637,7 @@
+     fn against_keys(&self, tenant: OrgId) -> Option<Against> {
+         use kiseki_composition::namespace::ComplianceTag::Hipaa;
+         let mut theirs = self.namespaces.values().filter(|n| n.tenant_id == tenant);
+-        if self.has_hipaa(tenant) || theirs.any(|n| n.fidelity.compliance_tags.contains(&Hipaa)) {
++        if theirs.any(|n| n.fidelity.compliance_tags.contains(&Hipaa)) {
+             return Some(Against::Hipaa);
+         }
+         let has_own = self.key_shares.contains_key(&tenant.0);

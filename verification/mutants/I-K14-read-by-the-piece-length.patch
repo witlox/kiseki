@@ -1,11 +1,11 @@
---- a/crates/kiseki-gateway/src/mem_gateway.rs
-+++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4441,7 +4441,7 @@
-                 // chunk length so the EC read path trims the reassembled
-                 // stripe precisely instead of stripping trailing zeros
-                 // (GH #107 — corrupts ciphertext ending in 0x00).
--                let packed = kiseki_crypto::object_key::packed_len(&chunk_ref.wrapped_secret);
-+                let packed: Option<u32> = None;
-                 let original_len = packed.map_or(u64::try_from(chunk_plaintext_len).ok(), |len| {
-                     Some(u64::from(len))
-                 });
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -198,7 +198,7 @@
+         }
+         // The exact length: an EC stripe is filled up with zeros, and a ciphertext can end in
+         // some (GH #107).
+-        let stored = packed_len(&at.chunk.wrapped_secret);
++        let stored: Option<u32> = None;
+         let stored = stored.map_or(u64::try_from(at.len).ok(), |len| Some(u64::from(len)));
+         match self.chunks.read_chunk(chunk_id, stored).await {
+             Ok(sealed) => Ok(sealed),

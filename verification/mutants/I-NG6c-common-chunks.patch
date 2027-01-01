@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -108,7 +108,7 @@
+     /// so. `None`: this node does not know what it says now.
+     async fn client_decrypts(&self, tenant: OrgId, namespace: NamespaceId) -> Option<bool> {
+         // Else a key opens what another tenant stored.
+-        if self.dedup_policy != DedupPolicy::TenantIsolated {
++        if false {
+             return Some(false);
+         }
+         let control = self
