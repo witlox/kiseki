@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/waits.rs
++++ b/crates/kiseki-server/src/by_itself/waits.rs
+@@ -112,7 +112,7 @@
+         self.of.retain(|shard, _| voters.contains_key(shard));
+         for (shard, (voters, has_all)) in voters {
+             let last = self.of.get(shard);
+-            if last.is_some_and(|(before, _)| !has_all || before == voters) {
++            if last.is_some_and(|(before, _)| before == voters) {
+                 continue;
+             }
+             let last = last.map(|(_, wait)| wait);

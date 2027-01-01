@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/drain_queue.rs
 +++ b/crates/kiseki-server/src/drain_queue.rs
-@@ -41,7 +41,7 @@
-         let waits = |view: &MembershipView| !view.voters.is_disjoint(draining);
-         self.passed_over.retain(|(shard, then)| {
-             let now = views.get(shard).filter(|view| waits(view));
--            now.is_some_and(|view| members(view) == *then)
-+            now.is_some_and(|view| view.voters.len() + then.0.len() > 0)
-         });
+@@ -107,7 +107,7 @@
+     ) -> HashSet<ShardId> {
+         let same = |shard: &ShardId, then: &Members| {
+             let now = due.get(shard);
+-            now.is_some_and(|due| due.members == *then)
++            now.is_some_and(|due| due.members.0.len() + then.0.len() > 0)
+         };
+         self.passed_over.retain(|(shard, then)| same(shard, then));
          for (shard, (then, since)) in &self.turns {
-             let same = views.get(shard).filter(|view| members(view) == *then);

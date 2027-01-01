@@ -114,7 +114,9 @@ fn next(seen: &Seen, seats: &BTreeSet<u64>) -> Option<Change> {
     }
     let missing = || seats.difference(&seen.voters);
     let add = missing().find(|n| !seen.learners.contains(n) && seen.answered.contains(n));
-    let promote = missing().find(|node| seen.caught_up.contains(node));
+    // One whose disk is not known now may have lost it: it would vote as the member it was.
+    let may_vote = |n: &u64| seen.caught_up.contains(n) && seen.answered.contains(n);
+    let promote = missing().find(|node| may_vote(node));
     if let Some(change) = add
         .map(|node| Change::Add(*node))
         .or(promote.map(|node| Change::Promote(*node)))
@@ -266,6 +268,10 @@ impl Tended {
 /// needs a majority of its old members and of its new ones. Leader only.
 /// `false`: there was nothing to finish.
 ///
+/// A voter that the change takes the vote of stays as a learner, as nobody knows here whether it
+/// was to leave (ADR-030, "votes leave slow disks"). If it was, whoever wanted that removes the
+/// learner. Until then a member that is gone can hold up the pruning of the log.
+///
 /// # Errors
 /// The change was not committed. The first step may not be yet, either.
 pub async fn finish_change<C, SM>(raft: &Raft<C, SM>) -> Result<bool, String>
@@ -278,7 +284,7 @@ where
         return Ok(false);
     }
     let nothing_more = ChangeMembers::AddVoterIds(BTreeSet::new());
-    let made = raft.change_membership(nothing_more, false).await;
+    let made = raft.change_membership(nothing_more, true).await;
     made.map(|_| true).map_err(|e| e.to_string())
 }
 
@@ -337,6 +343,9 @@ mod tests {
         seen.learners = set(&[3]);
         assert_eq!(next(&seen, &set(&[1, 2, 3])), None, "it has not caught up");
         seen.caught_up = set(&[2, 3]);
+        seen.answered = set(&[2]);
+        assert_eq!(next(&seen, &set(&[1, 2, 3])), None, "its disk is not known");
+        seen.answered = set(&[2, 3]);
         assert_eq!(next(&seen, &set(&[1, 2, 3])), Some(Change::Promote(3)));
         // It loses the new disk as well.
         seen.lost = set(&[3]);

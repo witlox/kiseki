@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -132,7 +132,7 @@
+         let staying = view
+             .learners
+             .iter()
+-            .filter(|l| takes_a_slot(draining.contains(l)) && !loss.unknown.contains(l));
++            .filter(|l| takes_a_slot(draining.contains(l)) && (!loss.unknown.contains(l) || **l > 0));
+         let mut caught_up = staying.filter(|l| {
+             let applied = view.matched.get(l).copied().unwrap_or(0);
+             can_promote_caught_up_learner(applied, view.committed)

@@ -11,6 +11,7 @@ use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::persistent::PersistentStoreError;
 use kiseki_proto::v1 as pb;
 
+use super::moves::{Here, OfVotes};
 use super::quiet::{Pair, Quiet};
 use super::Answer;
 
@@ -25,6 +26,8 @@ pub(crate) struct Says {
     pub(crate) as_files: Vec<NamespaceId>,
     /// One for each pair that was asked about.
     pub(crate) pairs: Vec<OfPair>,
+    /// What moves of votes go by. `None`: the node is of an older version.
+    pub(crate) votes: Option<OfVotes>,
 }
 
 /// What a node is asked.
@@ -36,6 +39,8 @@ pub(crate) struct Question {
     pub(crate) pairs: Vec<AskedPair>,
     /// Whether it has room for so many new shards. 0: for one.
     pub(crate) shards: u32,
+    /// Only what moves of votes go by is asked. Then nobody looks how much room there is.
+    pub(crate) only_votes: bool,
 }
 
 impl Question {
@@ -124,6 +129,7 @@ pub(crate) struct Room {
     pub(crate) soft_pct: u8,
     /// Which neighbours the node has seen quiet.
     pub(crate) quiet: Arc<Mutex<Quiet>>,
+    pub(crate) votes: Here,
 }
 
 impl Room {
@@ -141,9 +147,16 @@ impl Room {
     /// Whether the node can split a shard of the namespaces, merge the pairs, or open so many
     /// new shards.
     pub(crate) async fn says(&self, asked: Question) -> Says {
+        if asked.only_votes {
+            return Says {
+                votes: Some(self.votes.says()),
+                ..Says::default()
+            };
+        }
         let has = self.has(asked.namespaces, asked.shards);
         let (mut says, pairs) = tokio::join!(has, self.of_pairs(&asked.pairs));
         says.pairs = pairs;
+        says.votes = Some(self.votes.says());
         says
     }
 
@@ -195,7 +208,7 @@ impl Room {
             Says {
                 room: here.has_room(shards),
                 as_files: of,
-                pairs: Vec::new(),
+                ..Says::default()
             }
         });
         // No room, if it panics.
@@ -267,12 +280,27 @@ mod tests {
         assert!(!here.has_room(u32::MAX), "2^54 bytes");
     }
 
+    /// To say how full the disk is takes a process, and this is asked by every node each minute.
+    #[tokio::test]
+    async fn who_asks_about_votes_hears_of_nothing_else() {
+        let here = room(vec!["/".into()], 100);
+        let asked = |only_votes| Question {
+            only_votes,
+            ..Question::default()
+        };
+        assert!(here.says(asked(false)).await.room);
+        let says = here.says(asked(true)).await;
+        assert!(!says.room);
+        assert_eq!(says.votes, Some(here.votes.says()));
+    }
+
     fn room(dirs: Vec<PathBuf>, soft_pct: u8) -> Room {
         Room {
             compositions: Arc::new(CompositionStore::new()),
             dirs,
             soft_pct,
             quiet: Arc::new(Mutex::new(Quiet::new(Duration::MAX, Duration::ZERO))),
+            votes: Here::new(Some(true), false, 1),
         }
     }
 
@@ -368,7 +396,9 @@ mod tests {
         let of = NamespaceId(uuid::Uuid::from_u128(1));
         let says = |dirs, pct| async move { room(dirs, pct).says(of_files(of)).await };
         let here = dir.path().to_path_buf();
+        let says_it = Here::new(Some(true), false, 1).says();
         let yes = Says {
+            votes: Some(says_it),
             room: true,
             as_files: vec![],
             pairs: vec![],

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3709,7 +3709,7 @@
+         for node in sealed {
+             let (since, last) = found.entry(*node).or_insert((now, now));
+             *last = now;
+-            waits |= now.duration_since(*since) < SEAL_WAIT;
++            waits |= now.duration_since(*since) < SEAL_WAIT * 99;
+         }
+         waits
+     }

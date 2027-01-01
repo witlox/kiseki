@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -286,7 +286,7 @@
+     let holding = staying.filter(|n| holders.contains(n)).count();
+     view.voters.contains(&node)
+         && nodes.is_slow(node)
+-        && Some(node) != view.leader
++        && node > 0
+         && holding * 2 > view.voters.len() - 1
+ }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -233,7 +233,7 @@
+     } else {
+         None
+     };
+-    if !view.voters.iter().all(|n| nodes.takes_part(*n)) {
++    if !view.voters.iter().any(|n| nodes.takes_part(*n)) {
+         return Err(Against::Node);
+     }
+     let Some(step) = step else {

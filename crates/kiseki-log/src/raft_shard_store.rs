@@ -13,7 +13,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::inline_store::InlineKey;
@@ -567,6 +567,18 @@ impl RaftShardStore {
             return std::collections::BTreeSet::new();
         };
         self.peer_disks.lost(&store.members())
+    }
+
+    /// The members of `shard_id` whose disk is not known now, as they did not say. One of them may
+    /// have lost it.
+    #[must_use]
+    pub fn members_on_unknown_disks(&self, shard_id: ShardId) -> BTreeSet<u64> {
+        let members = self.membership_view(shard_id).into_iter();
+        let members = members.flat_map(|v| v.voters.into_iter().chain(v.learners));
+        let known = self.peer_disks.answered();
+        members
+            .filter(|n| *n != self.node_id && !known.contains(n))
+            .collect()
     }
 
     /// How many voters `shard_id` was made with.
@@ -2112,13 +2124,53 @@ impl RaftShardStore {
         shard_id: ShardId,
         node: u64,
     ) -> Result<(), LogError> {
+        self.seal_out(shard_id, node, Goes::Away).await
+    }
+
+    /// ADR-030, "votes leave slow disks": as [`Self::seal_and_remove_member`], but `node` goes on
+    /// as a learner. Leader only. Nothing is done if it has no vote.
+    ///
+    /// # Errors
+    /// As there; and [`LogError::Unavailable`] also when the voter does not answer, as it is not
+    /// fenced then, or when one that stays may have lost intents or is sealed itself.
+    pub async fn take_vote(&self, shard_id: ShardId, node: u64) -> Result<(), LogError> {
+        self.seal_out(shard_id, node, Goes::OnAsLearner).await
+    }
+
+    /// Whether every voter of `shard_id` beside `node` answers, may have lost nothing, and
+    /// acknowledges. Else [`Self::take_vote`] does nothing. Leader only.
+    pub async fn can_do_without(&self, shard_id: ShardId, node: u64) -> bool {
+        let (Ok(store), Some(intents)) = (self.get_shard(shard_id), self.intent_store(shard_id))
+        else {
+            return false;
+        };
+        let views = self.views_of_others(shard_id, &store, &*intents, node);
+        let ready = views
+            .await
+            .and_then(|views| crate::round::others_ready(&store.voters(), node, &views));
+        if let Err(e) = &ready {
+            tracing::debug!(shard_id = %shard_id.0, node, error = %e, "a voter keeps its vote: the others cannot do without it");
+        }
+        ready.is_ok()
+    }
+
+    async fn seal_out(&self, shard_id: ShardId, node: u64, goes: Goes) -> Result<(), LogError> {
         let store = self.get_shard(shard_id)?;
         if !store.is_leader() {
             return Err(LogError::LeaderUnavailable(shard_id));
         }
+        if goes == Goes::OnAsLearner && !store.voter_ids().contains(&node) {
+            return Ok(());
+        }
+        let leave = || async {
+            match goes {
+                Goes::Away => store.remove_member(node).await,
+                Goes::OnAsLearner => store.demote_voter(node).await,
+            }
+        };
         let recovery = read_recovery_of(&self.read_recovery, shard_id);
         let Some(recovery) = recovery.filter(|_| store.voter_ids().contains(&node)) else {
-            return store.remove_member(node).await;
+            return leave().await;
         };
         if node == self.node_id {
             // The leader is never removed; the drain hands leadership off first.
@@ -2129,13 +2181,29 @@ impl RaftShardStore {
         let intents = self
             .intent_store(shard_id)
             .ok_or(LogError::ShardNotFound(shard_id))?;
-        // A seal stays, so none for a removal that would be refused.
+        // Until it is lifted a seal costs a copy, so none for a removal that would be refused.
         store.members_may_change().await?;
+        if goes == Goes::Away {
+            let sealed = self.sealed_ones(shard_id, &store, &*intents, node).await;
+            if recovery.waits_for_seals(&sealed, Instant::now()) {
+                tracing::info!(shard_id = %shard_id.0, node, ?sealed, "drain: a voter that stays does not acknowledge yet; asking again");
+                return Err(LogError::ShardBusy {
+                    shard_id,
+                    reason: STILL_SEALED,
+                });
+            }
+        } else if !self.can_do_without(shard_id, node).await {
+            return Err(LogError::Unavailable);
+        }
         let term = store.leading_term().ok_or(LogError::Unavailable)?;
         let stamp = recovery.fence_stamp(term);
         let mut fenced_by = None;
         match crate::intent_sync::seal_and_gather(addr, shard_id, stamp).await {
             Ok(view) => recovery.keep_view(node, stamp, view),
+            Err(e) if goes == Goes::OnAsLearner => {
+                tracing::warn!(shard_id = %shard_id.0, node, error = %e, "a voter keeps its vote: it was not sealed");
+                return Err(LogError::Unavailable);
+            }
             Err(e) => {
                 tracing::warn!(shard_id = %shard_id.0, node, error = %e, "drain: voter not sealed; the others fence it");
                 let fenced = self
@@ -2153,7 +2221,7 @@ impl RaftShardStore {
             return Err(LogError::Unavailable);
         }
         still_in(term, store.leading_term(), shard_id)?;
-        let removed = store.remove_member(node).await;
+        let removed = leave().await;
         // Adversary F-A: the change can commit even when the call errs (a
         // leadership loss mid-change), so drop the parked view whenever the
         // node is no longer a voter. Rounds count a parked view only for a
@@ -2162,6 +2230,64 @@ impl RaftShardStore {
             recovery.sealed_views().remove(&NodeId(node));
         }
         removed
+    }
+
+    /// The voters beside `gone` that are sealed and do not drain. This leader lifts the seal of
+    /// one that has just got its vote back, and a removal meanwhile could leave too few that
+    /// acknowledge. One that does not answer is none of them, so nothing waits for it.
+    async fn sealed_ones(
+        &self,
+        shard_id: ShardId,
+        store: &OpenRaftLogStore,
+        intents: &dyn IntentStore,
+        gone: u64,
+    ) -> Vec<u64> {
+        let draining = self.draining_nodes();
+        let voters = store.voters();
+        let others = voters.ids.iter().copied();
+        let others = others.filter(|n| *n != gone && !draining.contains(n));
+        let sealed = futures::future::join_all(others.map(|node| async move {
+            // One that is silent does not hold up the removal, and is not waited for.
+            let view = self.view_of(shard_id, intents, node);
+            let view = tokio::time::timeout(SAYS_WHETHER_SEALED, view).await;
+            let view = view.ok().and_then(Result::ok);
+            view.is_some_and(|view| view.sealed).then_some(node)
+        }));
+        sealed.await.into_iter().flatten().collect()
+    }
+
+    /// What voter `node` holds.
+    async fn view_of(
+        &self,
+        shard_id: ShardId,
+        intents: &dyn IntentStore,
+        node: u64,
+    ) -> Result<crate::voter::VoterView, IntentError> {
+        if node == self.node_id {
+            return intents.view(None).await;
+        }
+        let addr = self.peers.get(&node).ok_or(IntentError::NotSealable)?;
+        crate::intent_sync::fetch_view(addr, shard_id, None).await
+    }
+
+    /// What every voter but `gone` holds.
+    ///
+    /// # Errors
+    /// One of them does not answer.
+    async fn views_of_others(
+        &self,
+        shard_id: ShardId,
+        store: &OpenRaftLogStore,
+        intents: &dyn IntentStore,
+        gone: u64,
+    ) -> Result<crate::round::Views, IntentError> {
+        let voters = store.voters();
+        let others = voters.ids.iter().copied().filter(|n| *n != gone);
+        let views = futures::future::try_join_all(others.map(|node| async move {
+            let view = self.view_of(shard_id, intents, node).await?;
+            Ok::<_, IntentError>((NodeId(node), view))
+        }));
+        Ok(views.await?.into_iter().collect())
     }
 
     /// ADR-047 R3-9: let no acknowledgement of `shard_id` count voter `gone`
@@ -2185,16 +2311,8 @@ impl RaftShardStore {
     ) -> Result<crate::round::Voters, IntentError> {
         let voters = store.voters();
         let others = || voters.ids.iter().copied().filter(|n| *n != gone);
-        let views = futures::future::try_join_all(others().map(|node| async move {
-            let view = if node == self.node_id {
-                intents.view(None).await?
-            } else {
-                let addr = self.peers.get(&node).ok_or(IntentError::NotSealable)?;
-                crate::intent_sync::fetch_view(addr, shard_id, None).await?
-            };
-            Ok::<_, IntentError>((NodeId(node), view))
-        }));
-        all_others_complete(&voters, gone, &views.await?.into_iter().collect())?;
+        let views = self.views_of_others(shard_id, store, intents, gone).await?;
+        all_others_complete(&voters, gone, &views)?;
         let term = store.leading_term().ok_or(IntentError::NotSealable)?;
         let order = FenceOrder {
             node: gone,
@@ -3111,6 +3229,15 @@ fn base_floor(positions: &[(String, u64)]) -> Option<u64> {
     (!positions.iter().any(short)).then(|| node_floor(positions))?
 }
 
+/// What becomes of a voter that is sealed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Goes {
+    /// It leaves the shard.
+    Away,
+    /// It loses its vote, and stays.
+    OnAsLearner,
+}
+
 /// I-V3: how long the read barrier waits for the leader's pending intents
 /// to drain before the read answers unavailable (the client retries).
 const READ_BARRIER_DRAIN_MAX: Duration = Duration::from_secs(5);
@@ -3422,7 +3549,19 @@ struct ReadRecovery {
     /// The highest sequence that a node has given up. The leader's rounds go
     /// on until the floor has passed it.
     given_up: Mutex<Option<PerspectiveSeq>>,
+    /// Since when a removal has found these voters sealed, and the last time that it did.
+    found_sealed: Mutex<BTreeMap<u64, (Instant, Instant)>>,
 }
+
+/// A removal waits so long for the seal of a voter that stays. A seal without a stamp, or on a
+/// voter of an older version, is not lifted: a drain must not wait for that for ever.
+const SEAL_WAIT: Duration = Duration::from_secs(30);
+
+/// So long a voter may take to say whether it is sealed.
+const SAYS_WHETHER_SEALED: Duration = Duration::from_secs(3);
+
+/// Why a removal waits then ([`LogError::ShardBusy`]).
+pub(crate) const STILL_SEALED: &str = "a voter that stays is sealed, which is lifted soon";
 
 /// A removal of a voter, from before it is fenced until its outcome is known.
 struct Removal<'a>(&'a ReadRecovery);
@@ -3555,6 +3694,24 @@ impl ReadRecovery {
         }
         self.sealed_views().remove(&NodeId(node));
         Some(self.fence_stamp(term))
+    }
+
+    /// Whether a removal waits, now that it has found these voters `sealed`.
+    fn waits_for_seals(&self, sealed: &[u64], now: Instant) -> bool {
+        let found = self.found_sealed.lock();
+        let mut found = found.lock_or_die("raft_shard_store.found_sealed");
+        // What was found long ago was another seal. Between two tries for one shard there can be
+        // those for many others.
+        found.retain(|node, (_, last)| {
+            sealed.contains(node) && now.duration_since(*last) < SEAL_WAIT * 20
+        });
+        let mut waits = false;
+        for node in sealed {
+            let (since, last) = found.entry(*node).or_insert((now, now));
+            *last = now;
+            waits |= now.duration_since(*since) < SEAL_WAIT;
+        }
+        waits
     }
 
     fn given_up(&self) -> std::sync::MutexGuard<'_, Option<PerspectiveSeq>> {
@@ -5587,6 +5744,24 @@ mod tests {
         assert!(recovery.remove(3).is_none());
         drop(removal);
         assert!(recovery.lift_stamp(4, 1).is_some());
+    }
+
+    /// A seal that is not lifted holds up a removal for a while only.
+    #[test]
+    fn a_removal_waits_for_a_seal_but_not_for_ever() {
+        let recovery = ReadRecovery::default();
+        let begin = Instant::now();
+        let waits = |sealed: &[u64], secs| {
+            recovery.waits_for_seals(sealed, begin + Duration::from_secs(secs))
+        };
+        assert!(!waits(&[], 0));
+        assert!(waits(&[2], 0) && waits(&[2], 15) && waits(&[2], 29));
+        assert!(!waits(&[2], 30) && !waits(&[2], 45));
+        assert!(waits(&[2, 4], 50), "another one");
+        assert!(!waits(&[], 51));
+        assert!(waits(&[2], 52), "it was lifted meanwhile");
+        assert!(!waits(&[2], 100), "it was not asked for a while");
+        assert!(waits(&[2], 100 + 700), "found long ago: another seal");
     }
 
     /// Who leads again may not go on with what it began before.

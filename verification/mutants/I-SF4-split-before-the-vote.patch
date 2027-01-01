@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mod.rs
++++ b/crates/kiseki-server/src/by_itself/mod.rs
+@@ -426,7 +426,7 @@
+             let leader = Self::may(&voters, &map);
+             let held = held
+                 .or_else(|| leader.err())
+-                .or_else(|| self.unfinished.has(shard).then_some(Held::Votes))
++                .or_else(|| (self.unfinished.has(shard) && self.off).then_some(Held::Votes))
+                 .or_else(|| self.agree(namespace, &said.says, &voters, memory));
+             if let Some(held) = held {
+                 moment.held.insert(shard, (why, held));

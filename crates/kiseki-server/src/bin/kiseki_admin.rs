@@ -1252,7 +1252,7 @@ fn print_usage() {
          \x20 read-pins show <bucket>       How long a read pin of the bucket may last\n\
          \x20 read-pins longest <bucket> <seconds>|none|default   Set it, at most 300\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
-         \x20 shards by-itself show|on|off  Whether shards are split and merged by themselves\n\
+         \x20 shards by-itself show|on|off  Whether shards are split and merged, and votes moved, by themselves\n\
          \x20 shards limits [objects=N] [bytes=<size>] [writes=<size>] [floor-from=N]\n\
          \x20 shards merges [below=PCT] [after=HOURS]   When two quiet neighbours are merged; below=0: never\n\
          \x20 shards bounds <tenant> show|min=N max=N|off   How many shards the tenant's admin may ask for\n\

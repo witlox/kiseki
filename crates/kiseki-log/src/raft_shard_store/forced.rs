@@ -200,6 +200,10 @@ impl RaftShardStore {
         let Err(refused) = self.seal_and_remove_member(shard_id, gone).await else {
             return Ok(());
         };
+        // It goes without a loss as soon as the others acknowledge.
+        if matches!(refused, LogError::ShardBusy { reason, .. } if reason == super::STILL_SEALED) {
+            return Err(refused.into());
+        }
         let store = self.get_shard(shard_id)?;
         let recovery = read_recovery_of(&self.read_recovery, shard_id);
         let (Some(recovery), Some(intents)) = (recovery, self.intent_store(shard_id)) else {

@@ -115,11 +115,13 @@ impl There {
                 dirs: vec![dir.path().to_path_buf()],
                 soft_pct: 100,
                 quiet: Pace::scaled(1, 100_000).quiet(),
+                votes: moves::Here::new(Some(true), false, 1),
             },
             node_id: 1,
             gauges: Gauges::register(&Registry::new()).unwrap(),
             pace: Pace::scaled(1, 100_000),
             off: false,
+            unfinished: mover::Unfinished::default(),
         };
         let there = Self {
             memory: Memory::new(&Topology::default(), 1),
@@ -424,6 +426,11 @@ async fn what_is_against_it_holds_it_back() {
         assert_eq!(there.held(101), Some(Held::Maintenance), "{shard_id:?}");
         there.submit(set(false)).await;
     }
+    // A vote is to be given up there first.
+    there.by.unfinished.are([sid(101)].into());
+    there.decides().await;
+    assert_eq!(there.held(101), Some(Held::Votes));
+    there.by.unfinished.are(HashSet::new());
     assert_eq!(there.records(), Vec::<String>::new());
     there.decides().await;
     assert_eq!(
@@ -475,6 +482,7 @@ async fn one_node_is_enough_to_hold_it_back() {
     };
     let says = |room, as_files| {
         Answer::Says(Says {
+            votes: None,
             room,
             as_files,
             pairs: vec![],

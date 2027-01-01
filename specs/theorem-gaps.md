@@ -559,3 +559,9 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G72 | `I-SF1`, `I-SF2`, `I-SF8` | The rows are from when a shard's members were its voters. Every node has every shard now, most without a vote (ADR-026, stage 1), and keeps the small objects that are in the log (`I-SF5`). The disk of a node that does not vote could fill up, past the hard limit too, and no threshold fell. `I-SF2` has no such exception | **Resolved 2027-01-01 (analyst).** The disks of all members count. ADR-030 §3 had it both ways: "all nodes hosting that shard" in its text, the voters in its formula |
+
+### G73 — a cancelled drain's replacements can move later (2027-01-01)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G73 | `I-N7` | It said that the replacements of a cancelled drain remain in their new placements. Read as for ever it forbids the placement changes of `I-SF4`, which ADR-030 now begins by themselves. What it is about is that the cancellation itself rolls nothing back. | Analyst: they remain **until a later placement change moves them**. `I-N7` belongs to (P), and no clause or proof uses the sentence. |

@@ -1502,6 +1502,13 @@ fn spawn_with_env(
     }
     let mut capture_to: Option<String> = None;
     for (k, v) in extra_env {
+        // `NAME@4` is set for node-4 only.
+        let (k, only) = k
+            .split_once('@')
+            .map_or((k.as_str(), None), |(k, n)| (k, Some(n)));
+        if only.is_some_and(|only| only != node_id.to_string()) {
+            continue;
+        }
         // Harness-only: capture this spawn's output to a file, so a step
         // can check why the node stopped (S3b review F4). Not passed on.
         if k == HARNESS_CAPTURE_ENV {

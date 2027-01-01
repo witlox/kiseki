@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -264,7 +264,7 @@
+     if step == Step::Lead {
+         return Ok(Some(step));
+     }
+-    if of.waits {
++    if of.waits && majority == 0 {
+         return Err(Against::Waits);
+     }
+     let mut may = view.learners.iter().filter(|n| nodes.is_fast(**n));

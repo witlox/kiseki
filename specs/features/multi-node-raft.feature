@@ -1225,6 +1225,20 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And node-3's output names the cluster profile rule
     And node-3 restarted with the cluster's profile rejoins the cluster
 
+  # ADR-030, "votes leave slow disks" (owner decision, 2026-12-30): where the nodes have different disks,
+  # a majority of each shard's voters and its leader come to be on fast ones. Nobody asks for it, and a
+  # cluster admin can turn it off. A node that gave up its vote still takes writes.
+  @integration @multi-node @cross-node
+  Scenario: Votes leave slow disks by themselves while clients write (I-SF4, I-SF3, I-A7)
+    Given a cluster of 5 nodes, of which node-4 and node-5 have fast disks, with hours that take seconds
+    And four buckets, with splits, merges and moves by themselves turned off
+    When clients write to all nodes all the time
+    Then no vote moves for longer than the first wait
+    When a cluster admin turns that on with kiseki-admin
+    Then each shard gets two voters and a leader on fast disks, one shard after the other, and never has fewer than 3 voters
+    And every object that was acknowledged is there at every node
+    And the audit log says of each vote that the cluster itself asked for it, and what came of it
+
   # ADR-035 (2026-12-13 amendment): a drain that does not complete within
   # its bound is aborted, never pushed through. With the bound at zero the
   # control-plane leader aborts before the multi-step drain can finish, so

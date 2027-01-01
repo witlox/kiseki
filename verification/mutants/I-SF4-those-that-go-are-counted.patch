@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/drain_queue.rs
 +++ b/crates/kiseki-server/src/drain_queue.rs
-@@ -60,7 +60,7 @@
-             (turn.map_or(0, |at| at + 1), !begun, shard.0)
+@@ -52,7 +52,7 @@
+             (*shard, Due { members, begun })
          });
          let nodes = views.values().flat_map(|v| v.voters.union(&v.learners));
 -        let nodes: BTreeSet<_> = nodes.filter(|n| !draining.contains(n)).collect();
 +        let nodes: BTreeSet<_> = nodes.filter(|n| **n > 0).collect();
          let nodes = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
-         let turn: HashSet<ShardId> = (1u32..)
-             .zip(order)
+         self.0.next(&due.collect(), nodes, now)
+     }

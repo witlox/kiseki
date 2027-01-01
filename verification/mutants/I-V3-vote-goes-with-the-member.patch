@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2165,7 +2165,7 @@
+         let leave = || async {
+             match goes {
+                 Goes::Away => store.remove_member(node).await,
+-                Goes::OnAsLearner => store.demote_voter(node).await,
++                Goes::OnAsLearner => store.remove_member(node).await,
+             }
+         };
+         let recovery = read_recovery_of(&self.read_recovery, shard_id);

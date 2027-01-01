@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2192,7 +2192,7 @@
+                     reason: STILL_SEALED,
+                 });
+             }
+-        } else if !self.can_do_without(shard_id, node).await {
++        } else if !self.can_do_without(shard_id, node).await && node == 0 {
+             return Err(LogError::Unavailable);
+         }
+         let term = store.leading_term().ok_or(LogError::Unavailable)?;

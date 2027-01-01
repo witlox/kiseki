@@ -233,11 +233,8 @@ The new node keeps chunk data for the others from then on. It does not join
 the existing shards, so it answers S3 and NFS requests with 503. Send clients
 to the nodes that were there before.
 
-**Specified, not enforced — learner catch-up (I-SF3):** a new member
-must catch up to the leader's committed index as a learner before
-being promoted to voter, and the old voter stays in membership until
-then. The rule is proven but has no production caller; see B4 in
-[`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md).
+**Learner catch-up (I-SF3):** in a drain, and when [votes move](#votes-that-leave-slow-disks),
+a learner gets a vote only once it has all that is committed, and the old voter keeps its vote until then.
 Add one node at a time and watch `kiseki-admin shards` until every shard
 reports a leader before adding the next.
 
@@ -372,6 +369,7 @@ It does not split a shard by itself, and says so in the log and in `kiseki_shard
 | `file_system` | The bucket is used as a file system: it had a directory, a rename, or a file written again in place. In a bucket with several shards some renames fail (`EXDEV`). | Split it by hand if you accept that. Otherwise nothing: it goes on working, but the shard grows. |
 | `node` | A node's system disk is above its soft limit, a node did not answer, or it has an older version. The log names it. | Repair, upgrade or evict that node. |
 | `voter_drains` | A voter of the shard drains. | Wait for the drain. |
+| `votes_move` | The shard has a voter too many, which [gives up its vote](#votes-that-leave-slow-disks) first. | |
 | `maintenance` | The shard is in maintenance. | |
 | `waits` | A split of it was given up, for example because a node could not open the new shard. It is tried again after 2 hours, then twice as long each time, up to 24. The log names the reason at the time. | Remove the reason, or split it by hand. |
 | `too_large` | More than four million objects: the reads of the bucket would stop for half a minute. | Split it by hand when it suits. |
@@ -414,6 +412,35 @@ There is one at a time in the whole cluster, and the next one waits until the em
 | `audit` | The audit log does not take the request, and nothing begins that is not on record. | See to the audit log. |
 | `node` | A node's system disk is above its soft limit, a node has not read the logs of both shards to their ends, has an older version, or did not answer. | Repair, upgrade or evict that node; the daily line names it. |
 | `deltas` | Small objects are kept out of the shard's log at the moment, so its bytes say little, and it has too many entries to be called quiet. | Look why: usually a system disk is nearly full ([capacity](../operations/capacity.md#dynamic-inline-threshold-adr-030)). |
+
+#### Votes that leave slow disks
+
+If the nodes have different disks, the cluster moves votes by itself (I-SF4; ADR-030). A write is committed when a majority of a shard's voters has it on disk, and its leader is one
+of them. So each shard gets a majority of voters, and a leader, whose logs are on fast disks. No data moves, as every node has every shard; clients go on meanwhile. The leader gives a fast
+node a vote, then takes that of a slow one. So a shard has one voter more for a short time, and never one less. If no disk of the cluster rotates, or all do, nothing moves.
+
+A node asks the kernel whether a disk behind `KISEKI_DATA_DIR` rotates. Virtual disks often say that they do: set `KISEKI_SYSTEM_DISK_KIND` to `fast` or `slow` there
+([configuration](configuration.md)). How much faster a cluster gets by this has not been measured.
+
+After a change a shard is left alone for 2 hours, then 4, up to 24, and one shard at a time changes its voters, or one for every ten nodes. A node takes part once it has run for 2 hours.
+Each change is in the audit log before it is made, and again with what came of it. `kiseki-admin shards by-itself off` stops it with the splits and merges, and so does
+[maintenance](#maintenance-mode). `KISEKI_SHARDS_BY_ITSELF=off` on one node keeps votes from moving to or from it, and from any shard in which it votes.
+
+`kiseki_shards_on_slow_disks{reason}` says how many shards that a node leads have not got there, and what holds them back:
+
+| `reason` | Meaning | What to do |
+|---|---|---|
+| `waits` | Its voters changed a short time ago, or this leader is new. | |
+| `turn` | Another shard is being changed. | |
+| `maintenance` | The cluster or the shard is in maintenance, or the switch is off. | |
+| `another_change` | A split, a merge, or another change of its members. | |
+| `node_drains` | A node drains. | Wait for the drain. |
+| `lost_disk` | A member has lost its disk. | Replace the disk, or evict the node. |
+| `node` | One of its voters does not answer, has an older version, does not know its disk, has run for less than 2 hours, or is switched off. | Repair or upgrade it, or set `KISEKI_SYSTEM_DISK_KIND`. |
+| `no_fast_nodes` | Too few nodes are fast. | |
+| `fast_nodes_full` | Each fast node would have more than twice the average number of votes. | Add a fast node. |
+| `behind` | The node that is to get the vote has not got everything yet, too few nodes would have the shard's base, or a voter that stays is not ready to go on without the one that leaves. It is tried again after a minute. | If it stays so: see what its nodes log. |
+| `failed` | The last try did not succeed. It is tried again; the log says why. | |
 
 ### Shard maintenance mode
 
@@ -637,7 +664,7 @@ node cannot follow the control plane beyond it, and cannot read what is stored c
 And for quotas (`kiseki-admin quota set`): upgrade all nodes and all mounts before the first one is set, and do not go back afterwards. An older
 mount takes a limit on operations for a server that is away: after 30 s it gives up, and what it has not sent is lost.
 
-And for `kiseki-admin shards by-itself`, `shards limits`, `shards merges`, `shards keep` and `shards bounds`: upgrade all nodes before the first use. Until all are upgraded no shard is split or merged by itself.
+And for `kiseki-admin shards by-itself`, `shards limits`, `shards merges`, `shards keep` and `shards bounds`: upgrade all nodes before the first use. Until all are upgraded no shard is split or merged by itself, and no vote moves in a shard in which an older node votes.
 
 1. Do not drain the node: a drain is for good. Clients are not steered
    away first, so expect their requests to that node to fail over while

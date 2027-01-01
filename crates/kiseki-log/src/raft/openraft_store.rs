@@ -628,6 +628,7 @@ impl OpenRaftLogStore {
             learners,
             matched,
             committed: m.last_applied.as_ref().map_or(0, openraft::LogId::index),
+            joint: membership.get_joint_config().len() > 1,
         }
     }
 
@@ -727,6 +728,21 @@ impl OpenRaftLogStore {
                 tracing::warn!(shard_id = %self.shard_id.0, node, error = %e, "remove_member");
                 LogError::Unavailable
             })
+    }
+
+    /// Take the vote of `node`, which goes on as a learner.
+    ///
+    /// # Errors
+    /// [`LogError::Unavailable`] when the change is refused.
+    pub(crate) async fn demote_voter(&self, node: u64) -> Result<(), LogError> {
+        self.members_may_change().await?;
+        let ids = std::collections::BTreeSet::from([node]);
+        let change = openraft::ChangeMembers::RemoveVoters(ids);
+        let made = self.raft.change_membership(change, true).await;
+        made.map(|_| ()).map_err(|e| {
+            tracing::warn!(shard_id = %self.shard_id.0, node, error = %e, "demote_voter");
+            LogError::Unavailable
+        })
     }
 
     /// #342 (I-N2): hand leadership to `to` before this node leaves.

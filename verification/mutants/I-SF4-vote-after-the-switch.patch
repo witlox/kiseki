@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mover.rs
++++ b/crates/kiseki-server/src/by_itself/mover.rs
+@@ -565,7 +565,7 @@
+     }
+     // The record can take a while, and so can it until the node is ready.
+     let goes = does.may_still(change).await && does.is_ready(change).await;
+-    if !goes || !does.is_let(change).await {
++    if !goes {
+         let not = ": not done, as things have changed since";
+         does.record(audit_text![what, not]).await;
+         return Outcome::NotNow;

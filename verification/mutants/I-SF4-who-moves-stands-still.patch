@@ -1,19 +1,10 @@
 --- a/crates/kiseki-server/src/drain_queue.rs
 +++ b/crates/kiseki-server/src/drain_queue.rs
-@@ -44,7 +44,7 @@
-             now.is_some_and(|view| members(view) == *then)
-         });
-         for (shard, (then, since)) in &self.turns {
--            let same = views.get(shard).filter(|view| members(view) == *then);
-+            let same = views.get(shard).filter(|view| waits(view));
-             if same.is_some() && now.saturating_duration_since(*since) >= STANDS_STILL {
-                 self.passed_over.retain(|(s, _)| s != shard);
-                 self.passed_over.push((*shard, then.clone()));
-@@ -69,7 +69,6 @@
+@@ -128,7 +128,6 @@
              .collect();
          self.turns.retain(|shard, (then, since)| {
              turn.contains(shard)
--                && members(&views[shard]) == *then
+-                && same(shard, then)
                  && now.saturating_duration_since(*since) < STANDS_STILL
          });
          for shard in &turn {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -115,7 +115,7 @@
+     all_others_complete(voters, gone, views)?;
+     let sealed = views
+         .iter()
+-        .filter(|(n, v)| n.0 != gone && v.sealed)
++        .filter(|(n, v)| n.0 != gone && v.sealed && v.wall_ms == 1)
+         .count();
+     let need = voters.ids.iter().filter(|n| **n != gone).count();
+     if sealed == 0 {

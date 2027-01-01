@@ -3211,6 +3211,10 @@ pub async fn run_main(
         ));
     }
 
+    // ADR-030, "votes leave slow disks". The directory is there by now.
+    let set = std::env::var("KISEKI_SYSTEM_DISK_KIND").ok();
+    let fast_disk = crate::by_itself::moves::is_fast(set.as_deref(), cfg.data_dir.as_deref())?;
+    tracing::info!(fast = ?fast_disk, is_set = set.is_some(), "the disk with this node's logs");
     // ADR-033 §3b: what this node says before a shard is split by itself.
     let room = crate::by_itself::room::Room {
         compositions: gw.compositions_handle(),
@@ -3219,9 +3223,15 @@ pub async fn run_main(
         }),
         soft_pct: cfg.meta_soft_limit_pct,
         quiet: crate::by_itself::Pace::from_env().quiet(),
+        votes: crate::by_itself::moves::Here::new(
+            fast_disk,
+            crate::by_itself::is_off_here(),
+            crate::by_itself::Pace::from_env().faster(),
+        ),
     };
 
     let splits_by_itself = metrics.splits_by_itself.clone();
+    let votes_gauges = metrics.votes.clone();
     let closing_gauges = metrics.closing.clone();
     let records_of = |surface| {
         let running = operation_records.as_ref()?;
@@ -3925,10 +3935,12 @@ pub async fn run_main(
                         audit: Arc::clone(&audit_for_ui),
                         node_id: cfg.node_id,
                     });
+            let claims = crate::drain_queue::Claims::default();
             crate::drain_driver::spawn(
                 Arc::clone(shard_store),
                 cluster_control_store.clone(),
                 forced,
+                claims.clone(),
             );
             // D28k (`I-N5`): and moves the chunk slots its rows place on a
             // draining node.
@@ -3953,6 +3965,20 @@ pub async fn run_main(
                     node_id: cfg.node_id,
                 };
                 driver.spawn();
+                let unfinished = crate::by_itself::mover::Unfinished::default();
+                let mover = crate::by_itself::mover::Mover {
+                    store: Arc::clone(shard_store),
+                    control: Arc::clone(control),
+                    registry: Arc::clone(registry),
+                    audit: Arc::clone(&audit_for_ui),
+                    node_id: cfg.node_id,
+                    gauges: votes_gauges.clone(),
+                    pace: crate::by_itself::Pace::from_env(),
+                    here: room.votes,
+                    claims,
+                    unfinished: unfinished.clone(),
+                };
+                shard_store.raft_runtime_handle().spawn(mover.run());
                 let by_itself = crate::by_itself::SplitsByItself {
                     store: Arc::clone(shard_store),
                     control: Arc::clone(control),
@@ -3963,6 +3989,7 @@ pub async fn run_main(
                     gauges: splits_by_itself.clone(),
                     pace: crate::by_itself::Pace::from_env(),
                     off: crate::by_itself::is_off_here(),
+                    unfinished,
                 };
                 tokio::spawn(by_itself.run());
                 let closing = crate::closing::Closing {

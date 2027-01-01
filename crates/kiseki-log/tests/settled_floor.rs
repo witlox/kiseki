@@ -680,6 +680,71 @@ fn a_removal_that_fails_after_the_seal_leaves_a_voter_that_counts() {
     assert!(cluster.log(leader).contains(&4), "the write is in the log");
 }
 
+/// ADR-030, "votes leave slow disks": a voter that gives up its vote stays a member, and clients
+/// write through it. What it alone had acknowledged with one that is gone is in the log. It
+/// acknowledges again when it has a vote again.
+#[test]
+#[ignore = "slow: 4-node Raft"]
+fn who_gives_up_its_vote_goes_on_as_a_learner() {
+    let mut cluster = Cluster::with_learners(3, 1);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let gives = (1..=3).find(|n| *n != leader).unwrap();
+    let view = |cluster: &Cluster| cluster.up[&leader].membership_view(SHARD).unwrap();
+    let is_sealed = |cluster: &Cluster, node: u64| {
+        let store = cluster.up[&node].intent_store(SHARD).unwrap();
+        cluster.rt.block_on(store.view(None)).unwrap().sealed
+    };
+    let take = |cluster: &Cluster| {
+        let taken = cluster.up[&leader].take_vote(SHARD, gives);
+        cluster.rt.block_on(taken)
+    };
+    eventually("the learner has a vote", || {
+        let promoted = cluster.up[&leader].promote_learner(SHARD, 4);
+        cluster.rt.block_on(promoted).is_ok()
+    });
+    let held = cluster.up[&gives].intent_store(SHARD).unwrap();
+    let put = held.submit_batch(vec![intent(now_ms(), 2)]);
+    cluster.rt.block_on(put).unwrap();
+
+    eventually("it gives up its vote", || take(&cluster).is_ok());
+    assert!(
+        cluster.log(leader).contains(&2),
+        "what it had is in the log"
+    );
+    let now = view(&cluster);
+    assert!(
+        !now.voters.contains(&gives) && now.learners.contains(&gives),
+        "{now:?}"
+    );
+    assert!(is_sealed(&cluster, gives));
+    take(&cluster).unwrap();
+    assert!(
+        view(&cluster).learners.contains(&gives),
+        "asked twice, it still is one"
+    );
+    eventually("a client writes through it", || {
+        cluster.write(gives, intent(now_ms(), 3)).is_ok()
+    });
+
+    eventually("it has a vote again", || {
+        let promoted = cluster.up[&leader].promote_learner(SHARD, gives);
+        cluster.rt.block_on(promoted).is_ok()
+    });
+    eventually("the seal is lifted", || !is_sealed(&cluster, gives));
+    cluster.stop(4);
+    let refused = take(&cluster);
+    assert!(refused.is_err(), "one that is to stay does not answer");
+    assert!(view(&cluster).voters.contains(&gives) && !is_sealed(&cluster, gives));
+    cluster.start(4);
+    cluster.stop(gives);
+    let refused = take(&cluster);
+    assert!(refused.is_err(), "it does not answer itself");
+    assert!(view(&cluster).voters.contains(&gives));
+}
+
 /// A leader that is told to stop acknowledges nothing, but the others still
 /// do, and it incorporates their writes until its process ends.
 #[test]
@@ -1282,6 +1347,127 @@ fn a_half_made_change_is_finished() {
         (1..=3).all(|node| matches!(finish(node), Ok(false)))
     });
     assert_eq!(view(&cluster).voters, (1..=3).collect());
+}
+
+/// The same when a voter was to lose its vote. Who finishes that does not know whether it was to
+/// leave, and so it stays as a learner (ADR-030, "votes leave slow disks").
+#[test]
+#[ignore = "slow: 3-node Raft with a restart"]
+fn a_half_made_removal_leaves_a_learner() {
+    let mut cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let mut others = (1..=3).filter(|node| *node != leader);
+    let (away, goes) = (others.next().unwrap(), others.next().unwrap());
+    cluster.stop(away);
+    let remove = cluster.up[&leader].seal_and_remove_member(SHARD, goes);
+    let within = Duration::from_secs(8);
+    let removed = cluster
+        .rt
+        .block_on(async { tokio::time::timeout(within, remove).await });
+    assert!(
+        !matches!(removed, Ok(Ok(()))),
+        "it needs the voter that is away"
+    );
+    cluster.start(away);
+    eventually("the change is finished", || {
+        (1..=3).any(|node| {
+            let finished = cluster.up[&node].finish_change(SHARD);
+            matches!(cluster.rt.block_on(finished), Ok(true))
+        })
+    });
+    let view = cluster.up[&cluster.leader()]
+        .membership_view(SHARD)
+        .unwrap();
+    assert!(view.learners.contains(&goes), "{view:?}");
+    assert!(!view.voters.contains(&goes), "{view:?}");
+}
+
+/// A drain removes no voter while one that stays is sealed: it has just got its vote back.
+#[test]
+#[ignore = "slow: 4-node Raft"]
+fn a_drain_waits_for_the_seal_of_who_stays() {
+    let cluster = Cluster::new(4);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let others: Vec<u64> = (1..=4).filter(|n| *n != leader).collect();
+    let (stays, goes) = (others[0], others[1]);
+    let store = cluster.up[&stays].intent_store(SHARD).unwrap();
+    let seal = || {
+        cluster
+            .rt
+            .block_on(store.seal_and_view(Some(FenceStamp::default())))
+    };
+    let remove = || {
+        let removal = cluster.up[&leader].seal_and_remove_member(SHARD, goes);
+        cluster.rt.block_on(removal)
+    };
+    seal().unwrap();
+    assert!(remove().is_err(), "the leader lifts the seal first");
+    eventually("it is removed", || remove().is_ok());
+    assert!(!cluster.rt.block_on(store.view(None)).unwrap().sealed);
+}
+
+/// A seal is lifted soon, and then the dead voter leaves without a loss. So nothing is forced.
+#[test]
+#[ignore = "slow: 4-node Raft"]
+fn nothing_is_forced_because_of_a_seal() {
+    let mut cluster = Cluster::new(4);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let others: Vec<u64> = (1..=4).filter(|n| *n != leader).collect();
+    let (dead, sealed) = (others[0], others[1]);
+    let _dead = cluster.silence(dead);
+    let store = cluster.up[&sealed].intent_store(SHARD).unwrap();
+    cluster.rt.block_on(store.seal_and_view(None)).unwrap();
+    // The admins would let it lose what the sealed one has.
+    let shown = Missing {
+        unsure: [sealed].into(),
+        silent: [].into(),
+    };
+    let refused = cluster.force_out(dead, &shown, APPROVED).unwrap_err();
+    assert!(refused.to_string().contains("sealed"), "{refused}");
+    let fenced = |node| {
+        let store = cluster.up[&node].intent_store(SHARD).unwrap();
+        store.fenced()
+    };
+    assert_eq!(
+        [leader, others[2]].map(fenced),
+        [[0; 0]; 2],
+        "nothing is begun"
+    );
+}
+
+/// Nobody lifts the seal of an older version, which has no stamp. A drain goes on all the same.
+#[test]
+#[ignore = "slow: 4-node Raft, waits for 30 s"]
+fn a_drain_does_not_wait_for_ever_for_a_seal() {
+    let cluster = Cluster::new(4);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let others: Vec<u64> = (1..=4).filter(|n| *n != leader).collect();
+    let (stays, goes) = (others[0], others[1]);
+    let store = cluster.up[&stays].intent_store(SHARD).unwrap();
+    cluster.rt.block_on(store.seal_and_view(None)).unwrap();
+    let remove = || {
+        let removal = cluster.up[&leader].seal_and_remove_member(SHARD, goes);
+        cluster.rt.block_on(removal)
+    };
+    let waits = remove().unwrap_err();
+    assert!(matches!(waits, LogError::ShardBusy { .. }), "{waits}");
+    eventually("it is removed", || remove().is_ok());
+    assert!(cluster.rt.block_on(store.view(None)).unwrap().sealed);
+    eventually("the other two take a write", || {
+        cluster.write(leader, intent(now_ms(), 2)).is_ok()
+    });
 }
 
 /// I-N2: the voter that the leader names leads next, and not the one whose election timer

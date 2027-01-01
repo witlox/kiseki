@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2185,7 +2185,7 @@
+         store.members_may_change().await?;
+         if goes == Goes::Away {
+             let sealed = self.sealed_ones(shard_id, &store, &*intents, node).await;
+-            if recovery.waits_for_seals(&sealed, Instant::now()) {
++            if recovery.waits_for_seals(&sealed, Instant::now()) && sealed.len() > 9 {
+                 tracing::info!(shard_id = %shard_id.0, node, ?sealed, "drain: a voter that stays does not acknowledge yet; asking again");
+                 return Err(LogError::ShardBusy {
+                     shard_id,

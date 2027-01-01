@@ -106,6 +106,28 @@ pub(crate) fn all_others_complete(
     }
 }
 
+/// Whether the voters beside `gone` can do without it: each answered, may have lost nothing, and
+/// acknowledges.
+///
+/// # Errors
+/// [`IntentError::InsufficientQuorum`] if one of them does not.
+pub(crate) fn others_ready(voters: &Voters, gone: u64, views: &Views) -> Result<(), IntentError> {
+    all_others_complete(voters, gone, views)?;
+    let sealed = views
+        .iter()
+        .filter(|(n, v)| n.0 != gone && v.sealed)
+        .count();
+    let need = voters.ids.iter().filter(|n| **n != gone).count();
+    if sealed == 0 {
+        Ok(())
+    } else {
+        Err(IntentError::InsufficientQuorum {
+            have: need.saturating_sub(sealed),
+            need,
+        })
+    }
+}
+
 /// The voters beside the one that goes that are missing when it is forced out
 /// (ADR-047 R3-13).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -634,6 +656,33 @@ mod tests {
         assert_eq!(settling.floor_due(&log), Some((at(5), 7)));
         assert_eq!(settling.floor_due(&log), None, "once");
         assert!(settling.is_done());
+    }
+
+    /// ADR-030: a voter gives up its vote only if each of the others answers, may have lost
+    /// nothing, and acknowledges.
+    #[test]
+    fn who_stays_must_be_ready() {
+        let sealed = || VoterView {
+            sealed: true,
+            ..view(&[])
+        };
+        let all = |ids| Voters {
+            ids,
+            index: 7,
+            joint: false,
+        };
+        let ready = |two: VoterView, four: VoterView| {
+            let views = views([(1, view(&[])), (2, two), (4, four)]);
+            others_ready(&all(voters(4)), 3, &views).is_ok()
+        };
+        assert!(ready(view(&[3]), view(&[])));
+        assert!(!ready(sealed(), view(&[])));
+        assert!(!ready(view(&[]), lost(&[])));
+        let away = views([(1, view(&[])), (2, view(&[]))]);
+        assert!(others_ready(&all(voters(4)), 3, &away).is_err());
+        assert!(others_ready(&all(voters(3)), 3, &away).is_ok());
+        let goes = views([(1, view(&[])), (2, view(&[])), (3, sealed())]);
+        assert!(others_ready(&all(voters(3)), 3, &goes).is_ok());
     }
 
     #[test]

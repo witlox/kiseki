@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/by_itself/mover.rs b/crates/kiseki-server/src/by_itself/mover.rs
+index 3d486d6d..911a0ded 100644
+--- a/crates/kiseki-server/src/by_itself/mover.rs
++++ b/crates/kiseki-server/src/by_itself/mover.rs
+@@ -295,7 +295,7 @@ impl Mover {
+             shards,
+             nodes,
+             busy: Shards::of(map).busy,
+-            off: !map.by_itself.is_on(),
++            off: false,
+         }
+     }
+ 

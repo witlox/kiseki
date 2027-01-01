@@ -67,10 +67,26 @@ impl<'a> Leaders<'a> {
         shard: ShardId,
         draining: &BTreeSet<u64>,
     ) -> Result<(), LogError> {
-        let heir = self.heir(store, shard, draining).await;
+        let to = self.hand_over_to(store, shard, draining, |_| true);
+        to.await.map(|_| ())
+    }
+
+    /// As [`Self::hand_over`], to a voter that `may` lead. This node is none of them. Returns to
+    /// whom.
+    ///
+    /// # Errors
+    /// None of them has answered lately and has the whole log.
+    pub(crate) async fn hand_over_to(
+        &mut self,
+        store: &RaftShardStore,
+        shard: ShardId,
+        draining: &BTreeSet<u64>,
+        may: impl Fn(u64) -> bool + Send + Sync,
+    ) -> Result<u64, LogError> {
+        let heir = self.heir_of(store, shard, draining, may).await;
         let to = heir.ok_or(LogError::Unavailable)?;
         self.given.insert(shard, to);
-        store.transfer_leader(shard, to).await
+        store.transfer_leader(shard, to).await.map(|()| to)
     }
 
     /// Who is to lead `shard`, which this node leads now: this node, or a voter that has
@@ -81,9 +97,19 @@ impl<'a> Leaders<'a> {
         shard: ShardId,
         draining: &BTreeSet<u64>,
     ) -> Option<u64> {
+        self.heir_of(store, shard, draining, |_| true).await
+    }
+
+    async fn heir_of(
+        &self,
+        store: &RaftShardStore,
+        shard: ShardId,
+        draining: &BTreeSet<u64>,
+        may: impl Fn(u64) -> bool + Send + Sync,
+    ) -> Option<u64> {
         let view = store.membership_view(shard)?;
         let there = store.members_that_answer(shard, ANSWERED_WITHIN);
-        let may = view.voters.iter().copied();
+        let may = view.voters.iter().copied().filter(|n| may(*n));
         let may = may.filter(|n| *n == view.local || there.contains(n) && has_all(&view, *n));
         let beside = match self.control {
             Some(control) => control.state().namespace_shards(shard).await,
@@ -193,6 +219,7 @@ mod tests {
             learners: BTreeSet::new(),
             matched: BTreeMap::from([(2, 9), (3, 10)]),
             committed: 10,
+            joint: false,
         };
         assert_eq!([2, 3, 4].map(|n| has_all(&view, n)), [false, true, false]);
     }

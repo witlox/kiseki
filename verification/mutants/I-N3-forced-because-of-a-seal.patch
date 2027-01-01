@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store/forced.rs
++++ b/crates/kiseki-log/src/raft_shard_store/forced.rs
+@@ -201,7 +201,7 @@
+             return Ok(());
+         };
+         // It goes without a loss as soon as the others acknowledge.
+-        if matches!(refused, LogError::ShardBusy { reason, .. } if reason == super::STILL_SEALED) {
++        if matches!(refused, LogError::ShardBusy { reason, .. } if reason != super::STILL_SEALED) {
+             return Err(refused.into());
+         }
+         let store = self.get_shard(shard_id)?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mover.rs
++++ b/crates/kiseki-server/src/by_itself/mover.rs
+@@ -544,7 +544,7 @@
+ /// Make the first of `changes` that can be made now. On record first (`I-A7`).
+ async fn carry_out(does: &impl Does, changes: &[Change]) -> Outcome {
+     let mut ready = None;
+-    for change in changes {
++    for change in changes.iter().take(1) {
+         if does.may_still(*change).await && does.is_ready(*change).await {
+             ready = Some(*change);
+             break;
