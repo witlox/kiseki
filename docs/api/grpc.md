@@ -61,11 +61,12 @@ Split and merge are exposed through `StorageAdminService`
 
 | RPC | Description (from `key.proto`) |
 |---|---|
-| `FetchMasterKey` | Fetch the master key for an epoch. Called at server startup and on rotation. |
+| `FetchMasterKey` | Fetch the master key for an epoch. Called at server startup and on rotation. Only the leader of the keyservers answers. |
 | `CurrentEpoch` | Current epoch, retained epochs, and the key group's deployment profile (D26c-ii; empty if not reported). Also which epochs are being retired. |
 | `RotateSystemKey` | Rotate the system key; creates a new epoch. On the keyserver, for a cluster admin (`OU=admin`) who gives a reason; recorded in the audit log first (I-A7); a storage node's own `KeyManagerService` refuses it. |
 | `RetireSystemKeys` | Have the storage nodes seal again what is sealed under an epoch or an earlier one. Destroys no key. As `RotateSystemKey`: on the keyserver, for a cluster admin who gives a reason, and recorded first. |
 | `CancelRetirement` | Take that back, by its id. The same. |
+| `DestroySystemKeys` | Destroy the epochs of a retirement that is through, for good. As `RotateSystemKey`; and every storage node has to say itself that it needs none of them. |
 | `Health` | Health check. |
 
 The key manager never sees individual chunk IDs (ADR-003). System DEK
@@ -218,6 +219,7 @@ A hint is counted and answered. No storage decision uses one yet.
 | RPC | Type | Description |
 |---|---|---|
 | `TenantRetention` | Unary | For a keyserver's certificate only: which of a tenant's namespaces have to be retained and are under a hold. A shred asks it first (ADR-010) |
+| `SystemKeysLeft` | Unary | For a keyserver's certificate only: the nodes that this node knows of, and its own last count of what it has under the system keys that are being retired. `DestroySystemKeys` asks each node (ADR-003) |
 | `ClusterStatus` | Unary | Cluster-wide status summary (node/shard/pool counts, total/used capacity, leader) |
 | `ListDevices` / `GetDevice` | Unary | The data devices of the node that is asked; `GetDevice` counts what is on it |
 | `AddDevice` | Unary | `UNIMPLEMENTED`: a node gets its devices by `KISEKI_RAW_DEVICES` |

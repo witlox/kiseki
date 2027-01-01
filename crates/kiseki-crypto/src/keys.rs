@@ -87,6 +87,14 @@ pub fn key_memory_lockable() -> bool {
     LockedSecret32::new([0u8; 32]).mlocked()
 }
 
+/// The kernel writes no core file of this process from now on, whose memory has keys in it.
+///
+/// # Errors
+/// The kernel refuses, or the platform has no such call.
+pub fn disable_core_dumps() -> std::io::Result<()> {
+    crate::mem_protect::disable_core_dumps()
+}
+
 /// Warn once per process that key material could not be locked: the D26c
 /// condition (the gateway's key cache locked in memory) then does not hold
 /// until the operator raises `RLIMIT_MEMLOCK` or grants `CAP_IPC_LOCK`.

@@ -956,6 +956,14 @@ enum Command {
         reason: String,
         keyserver: ServerTarget,
     },
+    /// `keys destroy --retirement ID --reason TEXT [--yes]`: destroy the keys
+    /// of a retirement that is through, as [`Command::KeysRotate`].
+    KeysDestroy {
+        retirement: uuid::Uuid,
+        reason: String,
+        keyserver: ServerTarget,
+        yes: bool,
+    },
     /// `keys shred <tenant-id> [--yes]`: the tenant's admin destroys its keys
     /// (D26a), over mTLS with that admin's certificate.
     KeysShred {
@@ -1196,6 +1204,9 @@ fn print_usage() {
          \x20 keys rotate --reason TEXT      New system key epoch, on the keyserver\n\
          \x20 keys retire <--up-to EPOCH | --cancel ID> --reason TEXT\n\
          \x20                                Seal again what is under old epochs, on the keyserver\n\
+         \x20 keys destroy --retirement ID --reason TEXT [--yes]\n\
+         \x20     Destroy the epochs of a retirement that is through (IRREVERSIBLE). Only once all\n\
+         \x20     keyservers run this version: an older one erases nothing\n\
          \x20 keys shred <tenant-id> [--yes] Destroy a tenant's keys, as its admin (IRREVERSIBLE)\n\
          \x20     refused while data that has to be retained is under no retention hold;\n\
          \x20     --without-hold-check --reason TEXT does it all the same, on record\n\
@@ -1204,7 +1215,7 @@ fn print_usage() {
          \x20 keys break-glass respond <request-id> --acknowledge|--object [--without-hold-check]\n\
          \x20 keys break-glass execute <request-id> [--yes]   (IRREVERSIBLE)\n\
          \x20     who approves or acknowledges says --without-hold-check if the proposal does\n\
-         \x20     rotate, retire, shred and break-glass each with --keyserver HOST:PORT[,HOST:PORT...]\n\
+         \x20     rotate, retire, destroy, shred and break-glass each with --keyserver HOST:PORT[,HOST:PORT...]\n\
          \x20     --ca PEM --cert PEM --key PEM\n\
          \x20     (or KISEKI_KEYSERVER, KISEKI_ADMIN_CA/_CERT/_KEY)\n\
          \x20 own-key mark <tenant-id>       The tenant takes a key of its own, in its Vault; before\n\
@@ -2190,13 +2201,14 @@ fn parse_drain(rest: &[String]) -> Result<Command, String> {
 }
 
 fn parse_keys(rest: &[String]) -> Result<Command, String> {
-    let sub = rest
-        .first()
-        .ok_or("keys requires a subcommand (status, rotate, retire, shred, break-glass)")?;
+    let sub = rest.first().ok_or(
+        "keys requires a subcommand (status, rotate, retire, destroy, shred, break-glass)",
+    )?;
     match sub.as_str() {
         "status" => Ok(Command::KeysStatus),
         "rotate" => parse_keys_rotate(&rest[1..]),
         "retire" => parse_keys_retire(&rest[1..]),
+        "destroy" => parse_keys_destroy(&rest[1..]),
         "break-glass" => parse_break_glass(&rest[1..]),
         "shred" => parse_keys_shred(&rest[1..]),
         other => Err(format!("unknown keys subcommand: {other}")),
@@ -2455,6 +2467,35 @@ fn parse_keys_retire(rest: &[String]) -> Result<Command, String> {
     })
 }
 
+fn parse_keys_destroy(rest: &[String]) -> Result<Command, String> {
+    let mut flags = ServerFlags::keyservers();
+    let (mut reason, mut retirement, mut yes) = (None, None, false);
+    let mut i = 0;
+    while i < rest.len() {
+        if !flags.take(rest, &mut i)? {
+            match rest[i].as_str() {
+                "--yes" => yes = true,
+                "--reason" => reason = Some(flag_value(rest, &mut i)?),
+                "--retirement" => {
+                    let id = flag_value(rest, &mut i)?;
+                    let id = id.parse::<uuid::Uuid>();
+                    retirement = Some(id.map_err(|_| "--retirement takes a retirement's id")?);
+                }
+                other => return Err(format!("unknown keys destroy option: {other}")),
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::KeysDestroy {
+        retirement: retirement.ok_or("keys destroy requires --retirement ID")?,
+        reason: reason
+            .filter(|r| !r.trim().is_empty())
+            .ok_or("keys destroy requires --reason TEXT")?,
+        keyserver: flags.target("keys destroy")?,
+        yes,
+    })
+}
+
 /// ADR-010 §4: shred although data has to be retained and is under no hold.
 const WITHOUT_HOLD_CHECK: &str = "--without-hold-check";
 
@@ -2567,8 +2608,8 @@ where
     F: std::future::Future<Output = Result<T, tonic::Status>>,
 {
     // A round to confirm the leader (5 s), two audit records (15 s each) and
-    // the change (10 s).
-    const LIMIT: std::time::Duration = std::time::Duration::from_secs(50);
+    // the change (10 s). Before keys are destroyed all nodes are asked (8 s).
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
     let asked = Asked {
         what: "keyserver",
         role: kiseki_transport::roles::ROLE_KEYSERVER,
@@ -2920,6 +2961,35 @@ fn run_keys_retire(
             })
         }
     }
+}
+
+/// Destroy the keys of a retirement, for good (#365).
+fn run_keys_destroy(
+    retirement: uuid::Uuid,
+    reason: &str,
+    ks: &ServerTarget,
+    json: bool,
+) -> Result<String, String> {
+    use kiseki_proto::v1 as pb;
+    let up_to = on_key_leader(ks, |channel| async move {
+        let request = pb::DestroySystemKeysRequest {
+            retirement: retirement.as_bytes().to_vec(),
+            reason: reason.to_owned(),
+        };
+        let done = pb::key_manager_service_client::KeyManagerServiceClient::new(channel)
+            .destroy_system_keys(request)
+            .await;
+        Ok(done?.into_inner().up_to)
+    })?;
+    Ok(if json {
+        format!(r#"{{"retirement":"{retirement}","destroyed_up_to":{up_to}}}"#)
+    } else {
+        format!(
+            "epoch {up_to} and all before it are destroyed. A storage node that holds them in \
+             memory drops them at its next check.\nBackups of the keyservers' data still have \
+             them: destroy those too.\n"
+        )
+    })
 }
 
 /// Destroy the tenant's keys, as its admin (#363).
@@ -3667,6 +3737,22 @@ fn main() {
             reason,
             keyserver,
         } => run_keys_retire(step, &reason, &keyserver, json),
+        Command::KeysDestroy {
+            retirement,
+            reason,
+            keyserver,
+            yes,
+        } => {
+            let warning = format!(
+                "{RED}IRREVERSIBLE:{RESET} whatever is still sealed under the keys of retirement \
+                 {retirement} can never be read again."
+            );
+            if yes || confirm_destructive(&warning, &retirement.to_string()) {
+                run_keys_destroy(retirement, &reason, &keyserver, json)
+            } else {
+                Ok(format!("{YELLOW}cancelled{RESET}\n"))
+            }
+        }
         Command::KeysShred {
             tenant_id,
             unchecked,
@@ -4141,7 +4227,7 @@ fn format_retirement(all: &serde_json::Value) -> String {
             number("quiet_ms") / DAY_MS,
             number("keep_ms") / DAY_MS,
             if all["through"] == true {
-                " That is enough."
+                " That is enough: `keys destroy` can destroy them."
             } else {
                 ""
             },
@@ -4867,6 +4953,49 @@ mod tests {
     }
 
     #[test]
+    fn keys_destroy_names_the_retirement_and_a_reason() {
+        let on = [
+            "--keyserver",
+            "ks",
+            "--ca",
+            "a",
+            "--cert",
+            "c",
+            "--key",
+            "k",
+        ];
+        let with = |args: &[&str]| parse(&[&["keys", "destroy"], args, &on].concat());
+        let id = "00000000-0000-0000-0000-000000000007";
+        let whole = ["--retirement", id, "--reason", "old"];
+        for (more, confirmed) in [(&[][..], false), (&["--yes"], true)] {
+            let Command::KeysDestroy {
+                retirement,
+                reason,
+                yes,
+                ..
+            } = with(&[&whole[..], more].concat()).unwrap()
+            else {
+                panic!("expected KeysDestroy");
+            };
+            assert_eq!(retirement, uuid::Uuid::from_u128(7));
+            assert_eq!((reason.as_str(), yes), ("old", confirmed));
+        }
+        for (bad, why) in [
+            (&["--reason", "old"][..], "--retirement ID"),
+            (&["--retirement", id], "--reason"),
+            (&["--retirement", id, "--reason", " "], "--reason"),
+            (
+                &["--retirement", "3", "--reason", "old"],
+                "a retirement's id",
+            ),
+            (&["--up-to", "3", "--reason", "old"], "unknown"),
+        ] {
+            let refused = with(bad).err().unwrap_or_else(|| panic!("{bad:?}"));
+            assert!(refused.contains(why), "{bad:?}: {refused}");
+        }
+    }
+
+    #[test]
     fn keys_retire_names_an_epoch_or_a_retirement() {
         let on = [
             "--keyserver",
@@ -5109,7 +5238,9 @@ mod tests {
             .replace(r#""through":false"#, r#""through":true"#);
         let text = format_keys_status(&quiet);
         assert!(
-            text.contains("since 1970-01-02T00:00:00.000Z: 8 of 7 days. That is enough."),
+            text.contains(
+                "since 1970-01-02T00:00:00.000Z: 8 of 7 days. That is enough: `keys destroy`"
+            ),
             "{text}"
         );
         assert!(

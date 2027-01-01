@@ -4,12 +4,18 @@
 //! (ADR-003 Rev 3).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cucumber::{given, then, when};
+use kiseki_common::ids::OrgId;
 
 use super::cluster_harness::{acquire_own, ClusterHarness, NodeHandle};
+use super::mtls_certs::MtlsCerts;
 use super::multi_node::{composition_chunks_any_node, inspect_chunk, scrape_metrics};
+use super::multi_node_admin::audit_events_on_node;
+use super::native_gateway::tenant_https;
+use super::s3_keys::{admin_beside, rights_file, OPEN};
 use crate::KisekiWorld;
 
 const OBJECTS: [&str; 3] = ["retired-0", "retired-1", "retired-2"];
@@ -50,18 +56,55 @@ async fn nodes_with(w: &KisekiWorld, chunk: &str, want: &[u64]) -> usize {
     with
 }
 
-#[given(regex = r"^a (\d)-node kiseki cluster that hears of new keys every second$")]
-async fn given_cluster(w: &mut KisekiWorld, nodes: u64) {
+fn env() -> Vec<(String, String)> {
     let env = [
         ("KISEKI_MASTER_KEY_POLL_SECS", "1"),
         ("KISEKI_CHUNK_RECLAIM_GRACE_S", "2"),
         // Else the harness has no log let go of anything.
         ("KISEKI_WATERMARK_ADVANCE_INTERVAL_MS", "500"),
     ];
-    let env = env.map(|(name, value)| (name.to_owned(), value.to_owned()));
-    let start = || ClusterHarness::start_with_env(nodes, env.to_vec());
+    env.map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .to_vec()
+}
+
+#[given(regex = r"^a (\d)-node kiseki cluster that hears of new keys every second$")]
+async fn given_cluster(w: &mut KisekiWorld, nodes: u64) {
+    let start = || ClusterHarness::start_with_env(nodes, env());
     let arc = acquire_own("retired keys", start).await.expect("a cluster");
     w.cluster.cluster_guard = Some(arc.lock_owned().await);
+}
+
+/// With TLS, and a keyserver that is told where the nodes are.
+#[given("a 3-node mTLS kiseki cluster whose keyserver asks the nodes before it destroys keys")]
+async fn given_asking_cluster(w: &mut KisekiWorld) {
+    let certs = Arc::new(MtlsCerts::generate(&[1, 2, 3]));
+    let of_the_cluster = Arc::clone(&certs);
+    let start = || ClusterHarness::start_mtls_with(3, of_the_cluster, env());
+    let started = acquire_own("destroyed keys", start).await;
+    let guard = started.expect("a cluster").lock_owned().await;
+    let addrs = guard.nodes().map(|n| n.ports.grpc_data);
+    let addrs: Vec<_> = addrs.map(|port| format!("127.0.0.1:{port}")).collect();
+    guard.keyserver().ask_nodes(&addrs).await.expect("restart");
+    w.cluster.cluster_guard = Some(guard);
+    // With certificates somebody is asking, and rights decide.
+    let open = rights_file(&format!("{OPEN}\n"));
+    let set = ["rights", "set", "default", open.path().to_str().unwrap()];
+    let admin = certs.mint_tenant_admin_cert(&OrgId::BOOTSTRAP.0.to_string());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(why) = admin_beside(w, &admin, 0, &set).await {
+        assert!(Instant::now() < deadline, "{why}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Who stores and reads the objects, and where a node has them.
+fn objects_at(w: &KisekiWorld, node: &NodeHandle) -> (reqwest::Client, String) {
+    if cluster(w).mtls_certs().is_none() {
+        return (node.http.clone(), format!("{}/default", node.s3_base));
+    }
+    let client = tenant_https(cluster(w), OrgId::BOOTSTRAP).expect("a client");
+    let port = node.ports.s3_http;
+    (client, format!("https://localhost:{port}/default"))
 }
 
 /// Returns the object's id.
@@ -69,8 +112,9 @@ async fn put(w: &KisekiWorld, name: &str, content: Vec<u8>, deadline: Instant) -
     loop {
         let guard = cluster(w);
         let node = guard.node(guard.leader_id().await.unwrap_or(1));
-        let url = format!("{}/default/{name}", node.s3_base);
-        let put = node.http.put(&url).body(content.clone()).send().await;
+        let (http, at) = objects_at(w, node);
+        let put = http.put(format!("{at}/{name}"));
+        let put = put.body(content.clone()).send().await;
         if let Some(put) = put.ok().filter(|r| r.status().is_success()) {
             let id = put.headers()["etag"].to_str().unwrap();
             return id.trim_matches('"').to_owned();
@@ -142,6 +186,9 @@ async fn when_retired(w: &mut KisekiWorld) {
     assert_eq!(new, 2);
     let said = keyserver.retire_system_keys(new - 1).expect("retire");
     assert_eq!(said["up_to"], new - 1, "{said}");
+    let id = said["retirement"].as_str().unwrap().to_owned();
+    let state = &mut w.cluster.name_index_state;
+    state.insert("retirement".into(), id);
 }
 
 /// The nodes that run have the new key, and the stopped one could not read
@@ -218,10 +265,10 @@ async fn then_read(w: &mut KisekiWorld) {
 async fn read_everywhere(w: &KisekiWorld, objects: &[(&str, Vec<u8>)]) {
     let deadline = Instant::now() + Duration::from_secs(30);
     for node in cluster(w).nodes() {
+        let (http, at) = objects_at(w, node);
         for (name, content) in objects {
-            let url = format!("{}/default/{name}", node.s3_base);
             loop {
-                let got = node.http.get(&url).send().await;
+                let got = http.get(format!("{at}/{name}")).send().await;
                 if let Some(got) = got.ok().filter(|r| r.status().is_success()) {
                     let got = got.bytes().await.expect("a body");
                     assert!(got == *content, "node-{}: {name}", node.node_id);
@@ -459,4 +506,83 @@ async fn then_still_quiet(w: &mut KisekiWorld, secs: u64) {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert!(asked > 100, "{asked} answers");
+}
+
+/// As an admin asks for it. The command waits for the keyserver, which asks the nodes.
+async fn destroy(w: &KisekiWorld) -> Result<serde_json::Value, String> {
+    let guard = cluster(w);
+    let id = known(w, "retirement");
+    tokio::task::block_in_place(|| guard.keyserver().destroy_system_keys(&id))
+}
+
+#[then(regex = r#"^the old key cannot be destroyed, because "(.*)"$"#)]
+async fn then_refused(w: &mut KisekiWorld, why: String) {
+    let refused = destroy(w).await.expect_err("it is still needed");
+    assert!(refused.contains(&why), "{refused}");
+    let given = cluster(w).keyserver().gives_out(1).await.unwrap();
+    assert_eq!(given, Ok(()), "the key is still there");
+}
+
+#[when("one of the nodes, not the leader, stops")]
+async fn when_one_stops(w: &mut KisekiWorld) {
+    given_one_stopped(w).await;
+}
+
+/// The node that was away has to count first.
+#[when(regex = r"^a cluster admin destroys the old key, which succeeds within (\d+) seconds$")]
+async fn when_destroyed(w: &mut KisekiWorld, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        match destroy(w).await {
+            Ok(said) => return assert_eq!(said["destroyed_up_to"], 1, "{said}"),
+            Err(e) => assert!(Instant::now() < deadline, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[then("the keyserver has the old key no more, also after it has started again")]
+async fn then_gone(w: &mut KisekiWorld) {
+    let keyserver = cluster(w).keyserver();
+    for starts in 0..2 {
+        if starts > 0 {
+            keyserver.stop_process();
+            keyserver.start_process().await.unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // It does not lead at once after a start.
+        while keyserver.gives_out(2).await.unwrap().is_err() {
+            assert!(Instant::now() < deadline, "it has no key at all");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let old = keyserver.gives_out(1).await.unwrap();
+        let why = old.expect_err("the old key is destroyed");
+        assert!(why.contains("epoch"), "{why}");
+    }
+}
+
+#[then("the audit log says who destroyed it and why")]
+async fn then_on_record(w: &mut KisekiWorld) {
+    let id = known(w, "retirement");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let events = audit_events_on_node(cluster(w).nodes().next().unwrap()).await;
+        let about: Vec<_> = events
+            .iter()
+            .filter(|e| e.to_string().contains(&id) && e.to_string().contains("destroy"))
+            .collect();
+        let has = |what: &str| about.iter().any(|e| e.to_string().contains(what));
+        if has("old") && has("ops") && has("applied, up to epoch 1") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{about:?} of {}", events.len());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[then("every node starts without the old key, and reads the three objects")]
+async fn then_read_after(w: &mut KisekiWorld) {
+    when_all_restart(w).await;
+    let objects = OBJECTS.map(|name| (name, content(name)));
+    read_everywhere(w, &objects).await;
 }

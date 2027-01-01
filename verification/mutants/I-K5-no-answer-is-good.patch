@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/destruction.rs
++++ b/crates/kiseki-keymanager/src/destruction.rs
+@@ -230,7 +230,7 @@
+         for addr in at.filter(|addr| !its.iter().any(|(own, _)| own == addr)) {
+             why.push(match self.at.get(addr) {
+                 Some(Ok(said)) => format!("node {} answers at {addr}", said.node),
+-                Some(Err(e)) => format!("no answer from {addr}: {e}"),
++                Some(Err(_)) => continue,
+                 None => format!("{addr} was not asked"),
+             });
+         }

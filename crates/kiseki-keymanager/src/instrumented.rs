@@ -48,7 +48,9 @@ impl KeyManagerOps for InstrumentedKeyManager {
         let result = self.inner.fetch_master_key(epoch).await;
         let label = match &result {
             Ok(_) => outcome::OK,
-            Err(KeyManagerError::EpochNotFound(_)) => outcome::NOT_FOUND,
+            Err(KeyManagerError::EpochNotFound(_) | KeyManagerError::EpochDestroyed(_)) => {
+                outcome::NOT_FOUND
+            }
             Err(_) => outcome::UNAVAILABLE,
         };
         self.metrics.record_fetch(label, started.elapsed());
@@ -120,6 +122,14 @@ impl KeyManagerOps for InstrumentedKeyManager {
         at_ms: u64,
     ) -> Result<(), KeyManagerError> {
         self.inner.storage_said(id, has_nothing, at_ms).await
+    }
+
+    async fn destroy_epochs(&self, id: uuid::Uuid, since_ms: u64) -> Result<u64, KeyManagerError> {
+        self.inner.destroy_epochs(id, since_ms).await
+    }
+
+    async fn destroyed(&self) -> Option<uuid::Uuid> {
+        self.inner.destroyed().await
     }
 
     async fn quiet(&self) -> Option<Quiet> {

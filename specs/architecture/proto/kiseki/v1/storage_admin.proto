@@ -96,6 +96,10 @@ service StorageAdminService {
   // under a retention hold. Any node answers, with all that was committed when it was
   // asked. Admits a keyserver certificate only.
   rpc TenantRetention(TenantRetentionRequest) returns (TenantRetentionResponse);
+  // Internal, keyserver to node (ADR-003, "Destroying the key"): before it destroys epochs of
+  // the system key the keyserver asks each node what it has under them itself, and which
+  // other nodes there are. Admits a keyserver certificate only.
+  rpc SystemKeysLeft(SystemKeysLeftRequest) returns (SystemKeysLeftResponse);
   // Internal, node to node (I-T2): what a node counts by itself of what a quota limits.
   // Asked once a second while some tenant has a quota. Admits what SubmitControlCommand
   // admits.
@@ -572,6 +576,30 @@ message OperationRecordsRequest {
 message OperationRecordsResponse {
   // The `Reply` to it.
   bytes reply = 1;
+}
+
+message SystemKeysLeftRequest {
+  // Of which retirement. Exactly 16 bytes.
+  bytes retirement = 1;
+}
+message SystemKeysLeftResponse {
+  uint64 node_id = 1;
+  // The nodes that this one is configured with and the voters of the control plane, itself
+  // included, without those that are evicted.
+  repeated KnownNode nodes = 2;
+  // This node's own last count for the retirement that said yes or no. Not set: none yet.
+  LastKeyCount last_count = 3;
+}
+message KnownNode {
+  uint64 node_id = 1;
+  // Where its management services are. Empty: this node does not know.
+  string addr = 2;
+}
+message LastKeyCount {
+  // It has nothing under the epochs of the retirement.
+  bool has_nothing = 1;
+  // How long ago the count began.
+  uint64 age_ms = 2;
 }
 
 message TenantRetentionRequest {

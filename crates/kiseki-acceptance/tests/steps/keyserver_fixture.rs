@@ -31,7 +31,7 @@ pub struct KeyserverFixture {
     /// 24 h default.
     shred_window_secs: Option<u64>,
     /// More environment for the keyserver process.
-    extra_env: Vec<(String, String)>,
+    extra_env: Mutex<Vec<(String, String)>>,
 }
 
 impl Drop for KeyserverFixture {
@@ -164,7 +164,7 @@ impl KeyserverFixture {
             issuer,
             process: Mutex::new(None),
             shred_window_secs: None,
-            extra_env: Vec::new(),
+            extra_env: Mutex::default(),
         }
     }
 
@@ -181,7 +181,7 @@ impl KeyserverFixture {
             Some(certs) => Self::prepare_under(certs.ca_pem_text(), certs.issuer()),
             None => Self::prepare(),
         };
-        f.extra_env = vec![("KISEKI_PROFILE".to_owned(), profile.to_owned())];
+        f.extra_env = Mutex::new(vec![("KISEKI_PROFILE".to_owned(), profile.to_owned())]);
         f.start_process().await?;
         Ok(f)
     }
@@ -219,7 +219,7 @@ impl KeyserverFixture {
         );
         std::fs::write(&cert_path, &cert.cert_pem).unwrap();
         std::fs::write(&key_path, &cert.key_pem).unwrap();
-        f.extra_env = [
+        let env = [
             ("KISEKI_KEYSERVER_AUDIT_ADDRS", addrs.join(",")),
             ("KISEKI_KEYSERVER_AUDIT_CA_PATH", ca.display().to_string()),
             (
@@ -231,8 +231,8 @@ impl KeyserverFixture {
                 key_path.display().to_string(),
             ),
         ]
-        .map(|(k, v)| (k.to_owned(), v))
-        .to_vec();
+        .map(|(k, v)| (k.to_owned(), v));
+        f.extra_env = Mutex::new(env.to_vec());
         f.start_process().await?;
         Ok(f)
     }
@@ -257,6 +257,20 @@ impl KeyserverFixture {
         >,
         String,
     > {
+        let channel = self.channel_as(cn, ou, spiffe).await?;
+        Ok(
+            kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(
+                channel,
+            ),
+        )
+    }
+
+    async fn channel_as(
+        &self,
+        cn: &str,
+        ou: Option<&str>,
+        spiffe: Option<&str>,
+    ) -> Result<tonic::transport::Channel, String> {
         let (cert_pem, key_pem) = self.mint_client(cn, ou, spiffe);
         let ca = std::fs::read_to_string(self.dir.path().join("ca.pem"))
             .map_err(|e| format!("read CA: {e}"))?;
@@ -264,14 +278,13 @@ impl KeyserverFixture {
             .ca_certificate(tonic::transport::Certificate::from_pem(ca))
             .identity(tonic::transport::Identity::from_pem(cert_pem, key_pem))
             .domain_name("localhost");
-        let ch = tonic::transport::Channel::from_shared(format!("https://{}", self.addr))
+        tonic::transport::Channel::from_shared(format!("https://{}", self.addr))
             .map_err(|e| e.to_string())?
             .tls_config(tls)
             .map_err(|e| e.to_string())?
             .connect()
             .await
-            .map_err(|e| format!("connect {}: {e}", self.addr))?;
-        Ok(kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(ch))
+            .map_err(|e| format!("connect {}: {e}", self.addr))
     }
 
     /// A client certificate signed by this keyserver's CA: CN `cn`, the
@@ -354,13 +367,14 @@ impl KeyserverFixture {
         cmd.env("KISEKI_PROFILE", "test");
         // It counts at once that the nodes have nothing under a retired key. The production profile
         // refuses that.
-        if !self.extra_env.iter().any(|(_, v)| v == "production") {
+        let extra = self.extra_env.lock().unwrap().clone();
+        if !extra.iter().any(|(_, v)| v == "production") {
             cmd.env("KISEKI_KEYSERVER_RETIRED_KEEP_DAYS", "0");
         }
         if let Some(secs) = self.shred_window_secs {
             cmd.env("KISEKI_KEYSERVER_SHRED_WINDOW_SECS", secs.to_string());
         }
-        cmd.envs(self.extra_env.iter().cloned());
+        cmd.envs(extra);
         // Tied to the test binary's lifetime like the server children
         // (cucumber exits without running Drop on failure).
         crate::steps::cluster_harness::install_pdeathsig(&mut cmd);
@@ -440,6 +454,45 @@ impl KeyserverFixture {
         let files = self.write_client_cert("ops", Some("admin"), None);
         let args = ["retire", "--up-to", &epoch.to_string(), "--reason", "old"];
         self.admin_keys(&args, &files)
+    }
+
+    /// Start again, with the management services of the storage nodes at `addrs`, whose CA is its
+    /// own ([`Self::start_for`]): it records there, and asks them before it destroys keys.
+    ///
+    /// # Errors
+    /// As [`Self::start_process`].
+    pub async fn ask_nodes(&self, addrs: &[String]) -> Result<(), String> {
+        self.stop_process();
+        let of_nodes = ("KISEKI_KEYSERVER_AUDIT_ADDRS".to_owned(), addrs.join(","));
+        self.extra_env.lock().unwrap().push(of_nodes);
+        self.start_process().await
+    }
+
+    /// Destroy the keys of a retirement as a cluster admin does (#365).
+    ///
+    /// # Errors
+    /// The command failed.
+    pub fn destroy_system_keys(&self, retirement: &str) -> Result<serde_json::Value, String> {
+        let files = self.write_client_cert("ops", Some("admin"), None);
+        let why = ["--reason", "old", "--yes"];
+        let args = [&["destroy", "--retirement", retirement][..], &why].concat();
+        self.admin_keys(&args, &files)
+    }
+
+    /// Whether it gives the system key of `epoch` to a storage node, or why not.
+    ///
+    /// # Errors
+    /// It does not accept the connection.
+    pub async fn gives_out(&self, epoch: u64) -> Result<Result<(), String>, String> {
+        let node = "spiffe://cluster/fabric/127.0.0.1";
+        let channel = self.channel_as("kiseki-node-1", None, Some(node)).await?;
+        let mut client =
+            kiseki_proto::v1::key_manager_service_client::KeyManagerServiceClient::new(channel);
+        let request = kiseki_proto::v1::FetchMasterKeyRequest {
+            epoch: Some(kiseki_proto::v1::KeyEpoch { value: epoch }),
+        };
+        let given = client.fetch_master_key(request).await;
+        Ok(given.map(drop).map_err(|e| e.message().to_owned()))
     }
 
     /// Crypto-shred `tenant` on this keyserver (I-K15) as its admin does

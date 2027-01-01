@@ -14,8 +14,9 @@ use kiseki_raft::{
     tcp_transport, DiskId, FjallRaftLogStore, KisekiRaftConfig, MemLogStore, StubNetworkFactory,
     TcpNetworkFactory,
 };
+use openraft::storage::{RaftLogReader as _, RaftLogStorage as _};
 use openraft::type_config::async_runtime::WatchReceiver;
-use openraft::Raft;
+use openraft::{EntryPayload, Raft};
 use uuid::Uuid;
 
 /// Constant `ShardId` for the key-manager Raft group. The group is
@@ -69,6 +70,7 @@ impl GroupKind {
 use zeroize::Zeroizing;
 
 use super::at_rest::KeyLogSealer;
+use super::slots;
 use super::state_machine::{KeyStateMachine, StateMachineInner};
 use super::types::KeyTypeConfig;
 use crate::epoch::{EpochInfo, KeyManagerOps};
@@ -193,6 +195,102 @@ async fn listen(
     Ok(Some(tokio::spawn(listener.run())))
 }
 
+/// Why a member does not start. Who starts it is told only that it did not.
+fn not_started(node_id: u64, what: &str, e: &dyn std::fmt::Display) -> KeyManagerError {
+    tracing::error!(node_id, error = %e, "key group: cannot open {what}");
+    KeyManagerError::Unavailable
+}
+
+/// Who votes in the group. A group of more than one needs TLS, and has this member in it.
+fn voters_of(
+    node_id: u64,
+    peers: &BTreeMap<u64, String>,
+    has_tls: bool,
+) -> Result<BTreeMap<u64, String>, KeyManagerError> {
+    if peers.len() < 2 {
+        let addr = peers.get(&node_id).map_or("localhost:9102", String::as_str);
+        return Ok([(node_id, addr.to_owned())].into());
+    }
+    if !has_tls {
+        return Err(KeyManagerError::Misconfigured(
+            "a multi-member key group requires mTLS",
+        ));
+    }
+    if !peers.contains_key(&node_id) {
+        return Err(KeyManagerError::Misconfigured(
+            "this member is missing from the key group's peers",
+        ));
+    }
+    Ok(peers.clone())
+}
+
+/// What seals the log of this member, and has the slots beside it.
+fn sealer_of(
+    kind: GroupKind,
+    (node_id, is_alone): (u64, bool),
+    of: &KeyGroupStorage<'_>,
+) -> Result<KeyLogSealer, KeyManagerError> {
+    let raft = of.data_dir.join("raft");
+    let slots = raft.join(format!("{}.slots", kind.log_dir()));
+    if raft.join(kind.log_dir()).exists() && !slots.exists() {
+        return Err(KeyManagerError::Misconfigured(if is_alone {
+            "the log of the key group has no key slots beside it: it is from an older version, \
+             or a copy without them. Nothing was changed: the older version can still be started. \
+             DO NOT empty the data directory: no other member has these keys, and without them \
+             nobody can read the data"
+        } else {
+            "the log of the key group has no key slots beside it: it is from an older version, \
+             or a copy without them. Nothing was changed: the older version can still be started. \
+             Only while most of the other members run: empty this member's data directory, and \
+             they take it in again. Never do that to two members at once. Wait until this one \
+             logs that it has a vote in both key groups"
+        }));
+    }
+    let sealer = KeyLogSealer::for_node_in(of.identity, node_id, kind.seal_domain(), &slots);
+    let sealer = sealer.map_err(|e| not_started(node_id, "its key slots", &e))?;
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    if let Some(kind) = slots::keeps_old_blocks(&slots, &mounts) {
+        tracing::warn!(
+            node_id,
+            file_system = kind,
+            dir = %slots.display(),
+            "key group: this file system does not write in place. A key that is destroyed stays \
+             on the disk until the block is used again. Use ext4 or XFS"
+        );
+    }
+    Ok(sealer)
+}
+
+/// Before the member joins its group: what it was destroying when it ended is destroyed, and its
+/// disk has all other secrets that its log needs.
+async fn read_once(log: &mut FjallRaftLogStore<C>, slots: &slots::Slots) -> std::io::Result<()> {
+    const AT_ONCE: usize = 256;
+    let committed = log.read_committed().await?.map(|id| id.index());
+    let end = log.get_log_state().await?.last_log_id;
+    let end = end.map_or(0, |id| id.index() + 1);
+    let mut state = StateMachineInner::new();
+    for from in (0..end).step_by(AT_ONCE) {
+        let to = end.min(from + AT_ONCE as u64);
+        for entry in log.try_get_log_entries(from..to).await? {
+            let is_committed = committed.is_some_and(|last| entry.log_id.index() <= last);
+            if let (true, EntryPayload::Normal(command)) = (is_committed, &entry.payload) {
+                state.apply_command(command);
+            }
+        }
+    }
+    slots.has_read(&state.to_erase)
+}
+
+/// The group's core has ended: nothing will come of waiting for it.
+fn still_runs(raft: &Raft<C, KeyStateMachine>) -> Result<(), KeyManagerError> {
+    let metrics = raft.metrics();
+    let state = metrics.borrow_watched().running_state.clone();
+    state.map_err(|e| {
+        tracing::error!(error = %e, "key group: it has stopped");
+        KeyManagerError::Unavailable
+    })
+}
+
 impl OpenRaftKeyStore {
     /// Start this member of the key group and return once it holds the
     /// group's current epoch.
@@ -239,29 +337,16 @@ impl OpenRaftKeyStore {
         let group = kind.group_id();
         let config = key_group_config();
         let state_inner = Arc::new(tokio::sync::Mutex::new(StateMachineInner::new()));
-        let state_machine = KeyStateMachine::new(Arc::clone(&state_inner));
+        let sealer = storage
+            .as_ref()
+            .map(|of| sealer_of(kind, (node_id, peers.len() < 2), of));
+        let sealer = sealer.transpose()?;
+        let slots = sealer.as_ref().map(KeyLogSealer::slots);
+        let state_machine = KeyStateMachine::new(Arc::clone(&state_inner), slots);
         let multi = peers.len() > 1;
 
-        let tls = match (multi, tls) {
-            (true, None) => {
-                return Err(KeyManagerError::Misconfigured(
-                    "a multi-member key group requires mTLS",
-                ))
-            }
-            (true, Some(t)) => Some(t),
-            (false, _) => None,
-        };
-        if multi && !peers.contains_key(&node_id) {
-            return Err(KeyManagerError::Misconfigured(
-                "this member is missing from the key group's peers",
-            ));
-        }
-        let voters: BTreeMap<u64, String> = if multi {
-            peers.clone()
-        } else {
-            let addr = peers.get(&node_id).map_or("localhost:9102", String::as_str);
-            [(node_id, addr.to_owned())].into()
-        };
+        let voters = voters_of(node_id, peers, tls.is_some())?;
+        let tls = tls.filter(|_| multi);
         let disk = storage.as_ref().map(|s| DiskId::of(s.data_dir)).transpose();
         let disk = disk.map_err(|e| {
             tracing::error!(node_id, error = %e, "key group: the id of this disk");
@@ -269,16 +354,21 @@ impl OpenRaftKeyStore {
         })?;
         let raft_dir = storage.as_ref().map(|s| s.data_dir.join("raft"));
 
-        let raft = if let Some(storage) = storage {
-            let raft_dir = storage.data_dir.join("raft");
-            std::fs::create_dir_all(&raft_dir).map_err(|_| KeyManagerError::Unavailable)?;
-            let sealer = KeyLogSealer::for_node_in(storage.identity, node_id, kind.seal_domain())
-                .map_err(|_| KeyManagerError::Unavailable)?;
-            let log_store = FjallRaftLogStore::<C>::open_sealed(
-                &raft_dir.join(kind.log_dir()),
-                Arc::new(sealer),
-            )
-            .map_err(|_| KeyManagerError::Unavailable)?;
+        let raft = if let Some((sealer, dir)) = sealer.zip(raft_dir.as_ref()) {
+            let slots = sealer.slots();
+            let mut log_store =
+                FjallRaftLogStore::<C>::open_sealed(&dir.join(kind.log_dir()), Arc::new(sealer))
+                    .map_err(|e| not_started(node_id, "its log", &e))?;
+            let read = read_once(&mut log_store, &slots).await;
+            read.map_err(|e| {
+                let help = if multi {
+                    "Only while most of the other members run: replace the disk, or empty the data \
+                     directory, and they take this one in again"
+                } else {
+                    "No other member has these keys. Restore a backup of the data directory"
+                };
+                not_started(node_id, "a key", &format!("{e}. {help}"))
+            })?;
             if multi {
                 let network = tls_network(tls.as_ref(), group)?;
                 kiseki_raft::open((node_id, disk), config, network, log_store, state_machine).await
@@ -296,8 +386,7 @@ impl OpenRaftKeyStore {
                 kiseki_raft::open((node_id, disk), config, network, log_store, state_machine).await
             }
         }
-        .map_err(|_e| KeyManagerError::Unavailable)?;
-
+        .map_err(|e| not_started(node_id, "its Raft group", &e))?;
         // A member that no other can reach would wait for its group for ever.
         let listener = listen(
             &raft,
@@ -338,7 +427,7 @@ impl OpenRaftKeyStore {
         };
         match kind {
             GroupKind::System => store.await_current_epoch().await?,
-            GroupKind::Tenant => store.await_leader().await,
+            GroupKind::Tenant => store.await_leader().await?,
         }
         Ok(store)
     }
@@ -360,10 +449,12 @@ impl OpenRaftKeyStore {
 
     /// Wait until the group has elected a leader (the tenant group has
     /// no epoch to bootstrap).
-    async fn await_leader(&self) {
+    async fn await_leader(&self) -> Result<(), KeyManagerError> {
         while self.raft.current_leader().await.is_none() {
+            still_runs(&self.raft)?;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        Ok(())
     }
 
     /// Wait until this member holds a current epoch. The leader creates
@@ -375,6 +466,7 @@ impl OpenRaftKeyStore {
             if self.state.lock().await.epochs.iter().any(|e| e.is_current) {
                 return Ok(());
             }
+            still_runs(&self.raft)?;
             let leader = self.raft.current_leader().await;
             if leader == Some(self.node_id)
                 && self
@@ -469,6 +561,20 @@ impl OpenRaftKeyStore {
         self
     }
 
+    /// Returns when the group's core has ended, and why. Nothing is destroyed here any more, and
+    /// what is answered is from the last state.
+    pub async fn has_ended(&self) -> String {
+        loop {
+            let mut metrics = self.raft.metrics();
+            if let Err(e) = metrics.borrow_watched().running_state.clone() {
+                return e.to_string();
+            }
+            if metrics.changed().await.is_err() {
+                return "its core is gone".into();
+            }
+        }
+    }
+
     /// Stop this member: shut its Raft core down (releasing the log
     /// store) and stop its listener. Dropping the store alone leaves
     /// the Raft core running until the runtime ends.
@@ -486,7 +592,7 @@ impl OpenRaftKeyStore {
             .epochs
             .iter()
             .find(|e| e.is_current)
-            .map(|e| e.key.epoch.0);
+            .map(|e| e.epoch.0);
         KeyManagerHealth {
             status: KeyManagerStatus::Healthy,
             epoch_count: inner.epochs.len(),
@@ -496,13 +602,19 @@ impl OpenRaftKeyStore {
 }
 
 impl OpenRaftKeyStore {
-    async fn change_retirement(&self, cmd: KeyCommand) -> Result<(), KeyManagerError> {
+    async fn change(&self, cmd: KeyCommand) -> Result<super::types::KeyResponse, KeyManagerError> {
         let answer = self.raft.client_write(cmd).await;
         match answer.map_err(|_| KeyManagerError::Unavailable)?.data {
-            super::types::KeyResponse::Ok => Ok(()),
             super::types::KeyResponse::RetirementRefused(why) => {
                 Err(KeyManagerError::RetirementRefused(why))
             }
+            answer => Ok(answer),
+        }
+    }
+
+    async fn change_retirement(&self, cmd: KeyCommand) -> Result<(), KeyManagerError> {
+        match self.change(cmd).await? {
+            super::types::KeyResponse::Ok => Ok(()),
             other => Err(KeyManagerError::RetirementRefused(other.to_string())),
         }
     }
@@ -515,11 +627,14 @@ impl KeyManagerOps for OpenRaftKeyStore {
         epoch: KeyEpoch,
     ) -> Result<Arc<SystemMasterKey>, KeyManagerError> {
         let inner = self.state.lock().await;
+        if inner.destroyed.is_some_and(|(_, up_to)| epoch.0 <= up_to) {
+            return Err(KeyManagerError::EpochDestroyed(epoch));
+        }
         inner
             .epochs
             .iter()
-            .find(|e| e.key.epoch == epoch)
-            .map(|e| Arc::clone(&e.key))
+            .find(|e| e.epoch == epoch)
+            .and_then(|e| e.key.clone())
             .ok_or(KeyManagerError::EpochNotFound(epoch))
     }
 
@@ -529,7 +644,7 @@ impl KeyManagerOps for OpenRaftKeyStore {
             .epochs
             .iter()
             .find(|e| e.is_current)
-            .map(|e| e.key.epoch)
+            .map(|e| e.epoch)
             .ok_or(KeyManagerError::Unavailable)
     }
 
@@ -551,13 +666,7 @@ impl KeyManagerOps for OpenRaftKeyStore {
             .map_err(|_| KeyManagerError::Unavailable)?;
         let next_epoch = {
             let inner = self.state.lock().await;
-            inner
-                .epochs
-                .iter()
-                .map(|e| e.key.epoch.0)
-                .max()
-                .unwrap_or(0)
-                + 1
+            inner.epochs.iter().map(|e| e.epoch.0).max().unwrap_or(0) + 1
         };
 
         let mut key_material = [0u8; 32];
@@ -582,7 +691,7 @@ impl KeyManagerOps for OpenRaftKeyStore {
     async fn mark_migration_complete(&self, epoch: KeyEpoch) -> Result<(), KeyManagerError> {
         {
             let inner = self.state.lock().await;
-            if !inner.epochs.iter().any(|e| e.key.epoch == epoch) {
+            if !inner.epochs.iter().any(|e| e.epoch == epoch) {
                 return Err(KeyManagerError::EpochNotFound(epoch));
             }
         }
@@ -601,7 +710,7 @@ impl KeyManagerOps for OpenRaftKeyStore {
             .epochs
             .iter()
             .map(|e| EpochInfo {
-                epoch: e.key.epoch,
+                epoch: e.epoch,
                 is_current: e.is_current,
                 migration_complete: e.migration_complete,
             })
@@ -644,6 +753,18 @@ impl KeyManagerOps for OpenRaftKeyStore {
         .await
     }
 
+    async fn destroy_epochs(&self, id: uuid::Uuid, since_ms: u64) -> Result<u64, KeyManagerError> {
+        let destroy = KeyCommand::DestroyEpochs { id, since_ms };
+        match self.change(destroy).await? {
+            super::types::KeyResponse::EpochsDestroyed(up_to) => Ok(up_to),
+            other => Err(KeyManagerError::RetirementRefused(other.to_string())),
+        }
+    }
+
+    async fn destroyed(&self) -> Option<uuid::Uuid> {
+        self.state.lock().await.destroyed.map(|(id, _)| id)
+    }
+
     async fn quiet(&self) -> Option<Quiet> {
         self.state.lock().await.quiet
     }
@@ -682,5 +803,88 @@ mod tests {
         assert!(store.quiet().await.is_some());
         says(wanted.id, false).await.unwrap();
         assert_eq!(store.quiet().await, None);
+    }
+
+    /// A keyserver whose group has stopped erases nothing any more, and has to end.
+    #[tokio::test]
+    async fn a_group_that_stops_says_so() {
+        let alone = BTreeMap::new();
+        let store = OpenRaftKeyStore::new(1, &alone, None, None).await.unwrap();
+        let limit = std::time::Duration::from_millis(300);
+        let runs = tokio::time::timeout(limit, store.has_ended()).await;
+        assert!(runs.is_err(), "{runs:?}");
+        store.raft.shutdown().await.unwrap();
+        let limit = std::time::Duration::from_secs(5);
+        let ended = tokio::time::timeout(limit, store.has_ended()).await;
+        assert_ne!(ended.unwrap(), "");
+    }
+
+    /// A shred behind the place up to which the member knew it committed can still be taken back.
+    /// And an entry there needs its slot like any other.
+    #[tokio::test]
+    async fn only_what_is_committed_is_erased_at_the_start() {
+        use openraft::storage::{IOFlushed, RaftLogStorage as _};
+        type Entry = <C as openraft::RaftTypeConfig>::Entry;
+        let dir = tempfile::tempdir().unwrap();
+        let identity = crate::node_identity::TestIdentitySource::new(vec![5; 32]);
+        let of = KeyGroupStorage {
+            data_dir: dir.path(),
+            identity: &identity,
+        };
+        let open = || {
+            let sealer = sealer_of(GroupKind::Tenant, (1, true), &of).unwrap();
+            let slots = sealer.slots();
+            let path = dir.path().join("raft").join(GroupKind::Tenant.log_dir());
+            let log = FjallRaftLogStore::<C>::open_sealed(&path, Arc::new(sealer));
+            (log.unwrap(), slots)
+        };
+        let id = |index| openraft::testing::log_id::<C>(1, 1, index);
+        let entry = |index, command| Entry {
+            log_id: id(index),
+            payload: EntryPayload::Normal(command),
+        };
+        let create = |tenant| KeyCommand::CreateTenant {
+            tenant,
+            kek: vec![7; 32],
+            wrapped_root: vec![8; 60],
+        };
+        let [first, second] = [1, 2].map(Uuid::from_u128);
+        let owner = slots::Owner::Tenant(first);
+        {
+            let (mut log, _) = open();
+            let shred = KeyCommand::ShredTenant { tenant: first };
+            let entries = [entry(1, create(first)), entry(2, shred)];
+            log.append(entries, IOFlushed::noop()).await.unwrap();
+            log.save_committed(Some(id(1))).await.unwrap();
+        }
+        {
+            let (mut log, slots) = open();
+            read_once(&mut log, &slots).await.unwrap();
+            assert!(slots.to_open(owner).unwrap().is_some(), "not committed");
+            log.save_committed(Some(id(2))).await.unwrap();
+        }
+        let (mut log, slots) = open();
+        read_once(&mut log, &slots).await.unwrap();
+        assert!(slots.to_open(owner).unwrap().is_none());
+
+        // The only live slot is that of the second tenant, in an entry that is not committed.
+        let last = [entry(3, create(second))];
+        log.append(last, IOFlushed::noop()).await.unwrap();
+        drop((log, slots));
+        let (mut log, slots) = open();
+        read_once(&mut log, &slots).await.unwrap();
+        drop((log, slots));
+        let files = std::fs::read_dir(dir.path().join("raft/tenantkeys.slots")).unwrap();
+        for path in files.map(|file| file.unwrap().path()) {
+            if std::fs::read(&path).unwrap()[8] == 1 {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let (mut log, slots) = open();
+        let refused = read_once(&mut log, &slots).await.unwrap_err();
+        assert!(
+            refused.to_string().contains(&second.to_string()),
+            "{refused}"
+        );
     }
 }

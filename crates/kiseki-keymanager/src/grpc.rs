@@ -10,14 +10,15 @@ use kiseki_common::tenancy::KeyEpoch as DomainKeyEpoch;
 use kiseki_proto::v1::key_manager_service_server::KeyManagerService;
 use kiseki_proto::v1::{
     CancelRetirementRequest, CancelRetirementResponse, CurrentEpochRequest, CurrentEpochResponse,
-    FetchMasterKeyRequest, FetchMasterKeyResponse, KeyManagerHealthRequest,
-    KeyManagerHealthResponse, ReportRetirementRequest, ReportRetirementResponse,
-    RetireSystemKeysRequest, RetireSystemKeysResponse, RotateSystemKeyRequest,
-    RotateSystemKeyResponse,
+    DestroySystemKeysRequest, DestroySystemKeysResponse, FetchMasterKeyRequest,
+    FetchMasterKeyResponse, KeyManagerHealthRequest, KeyManagerHealthResponse,
+    ReportRetirementRequest, ReportRetirementResponse, RetireSystemKeysRequest,
+    RetireSystemKeysResponse, RotateSystemKeyRequest, RotateSystemKeyResponse,
 };
 use kiseki_transport::roles::{ROLE_FABRIC, ROLE_KEYSERVER};
 use tonic::{Request, Response, Status};
 
+use crate::destruction::{self, Askers, Storage};
 use crate::epoch::KeyManagerOps;
 use crate::error::KeyManagerError;
 use crate::key_audit::{audited, InFlight, KeyAction, KeyAudit, KeyEventKind};
@@ -54,6 +55,9 @@ pub struct KeyManagerGrpc<T: KeyManagerOps + ?Sized> {
     retired_keep: std::time::Duration,
     /// One rotation at a time, whoever asks.
     rotating: InFlight,
+    /// Who may still need a key that is to be destroyed.
+    storage: Arc<dyn Storage>,
+    askers: Arc<Askers>,
 }
 
 impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
@@ -67,6 +71,8 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
             profile: String::new(),
             retired_keep: DEFAULT_RETIRED_KEEP,
             rotating: InFlight::default(),
+            storage: destruction::nodes_of(None),
+            askers: Arc::new(Askers::new(destruction::KNOWS_AFTER)),
         }
     }
 
@@ -84,6 +90,8 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
             profile: String::new(),
             retired_keep: DEFAULT_RETIRED_KEEP,
             rotating: InFlight::default(),
+            storage: destruction::nodes_of(None),
+            askers: Arc::new(Askers::new(destruction::KNOWS_AFTER)),
         }
     }
 
@@ -100,6 +108,21 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
     pub const fn with_retired_keep(mut self, keep: std::time::Duration) -> Self {
         self.retired_keep = keep;
         self
+    }
+
+    /// The storage nodes that are asked before keys are destroyed, and who has asked for keys.
+    #[must_use]
+    pub fn with_storage(mut self, storage: Arc<dyn Storage>, askers: Askers) -> Self {
+        (self.storage, self.askers) = (storage, Arc::new(askers));
+        self
+    }
+
+    /// Whoever asks this member may need a key. Also if it does not lead: each node asks all.
+    fn note_asker<R>(&self, request: &Request<R>) {
+        let certs = request.peer_certs();
+        if let Some(leaf) = certs.as_ref().and_then(|certs| certs.first()) {
+            self.askers.note(leaf.as_ref());
+        }
     }
 
     /// In delivering mode, require the caller's certificate to carry one
@@ -175,6 +198,69 @@ impl<T: KeyManagerOps + ?Sized + 'static> KeyManagerGrpc<T> {
         audited(audit, action, retire, |()| audit_text!["applied"]).await
     }
 
+    /// Whether the keys of the retirement `id` may be destroyed now. Gives since when nobody has
+    /// anything under them, which is what was judged.
+    async fn may_destroy(
+        ops: &T,
+        storage: &dyn Storage,
+        askers: &Askers,
+        keep: std::time::Duration,
+        id: uuid::Uuid,
+    ) -> Result<u64, Status> {
+        // Done already: it is only to be said again.
+        if ops.destroyed().await == Some(id) {
+            return Ok(0);
+        }
+        let refused = |why| Err(to_status(&KeyManagerError::RetirementRefused(why)));
+        let goes_on = ops.retirement().await.is_some_and(|r| r.id == id);
+        let keep_ms = u64::try_from(keep.as_millis()).unwrap_or(u64::MAX);
+        let now = crate::tenant_grpc::now_ms();
+        let quiet = ops.quiet().await;
+        if goes_on && !quiet.is_some_and(|quiet| quiet.is_through(keep_ms, now)) {
+            return refused(format!(
+                "retirement {id} is not through: see `kiseki-admin keys status`"
+            ));
+        }
+        let nobody = destruction::check(storage, askers, id, !goes_on).await;
+        let since_ms = quiet.map_or(0, |quiet| quiet.since_ms);
+        nobody.map(|()| since_ms).or_else(refused)
+    }
+
+    /// Destroy the keys of a retirement, recorded first (I-A7). Who needs them is asked before
+    /// that, so that what is hopeless is refused at once, and again after it.
+    async fn destroy_recorded(
+        &self,
+        audit: Arc<dyn KeyAudit>,
+        id: uuid::Uuid,
+        by: &str,
+        reason: &str,
+    ) -> Result<u64, Status> {
+        if !self.ops.leads().await {
+            return Err(not_leader());
+        }
+        let (ops, storage) = (self.ops.clone(), self.storage.clone());
+        let (askers, keep) = (self.askers.clone(), self.retired_keep);
+        Self::may_destroy(&ops, &*storage, &askers, keep, id).await?;
+        let what = audit_text![
+            "destroy the system key's epochs of the retirement ",
+            id,
+            " (",
+            Typed(reason),
+            ")"
+        ];
+        let mut action = self.of_the_system_key(by, what)?;
+        action.kind = KeyEventKind::Destruction;
+        let destroy = move || async move {
+            let since_ms = Self::may_destroy(&ops, &*storage, &askers, keep, id).await?;
+            let destroyed = ops.destroy_epochs(id, since_ms).await;
+            destroyed.map_err(|e| to_status(&e))
+        };
+        audited(audit, action, destroy, |up_to| {
+            audit_text!["applied, up to epoch ", *up_to]
+        })
+        .await
+    }
+
     async fn cancel_recorded(
         &self,
         audit: Arc<dyn KeyAudit>,
@@ -245,9 +331,9 @@ fn person_with_a_reason<R>(
 
 fn to_status(e: &KeyManagerError) -> Status {
     match e {
-        KeyManagerError::EpochNotFound(_) | KeyManagerError::TenantNotFound => {
-            Status::not_found(e.to_string())
-        }
+        KeyManagerError::EpochNotFound(_)
+        | KeyManagerError::EpochDestroyed(_)
+        | KeyManagerError::TenantNotFound => Status::not_found(e.to_string()),
         KeyManagerError::KeyGenerationFailed => Status::internal(e.to_string()),
         KeyManagerError::Unavailable | KeyManagerError::OwnKeyAwaited => {
             Status::unavailable(e.to_string())
@@ -301,6 +387,11 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
         // storage node's certificate receives key material, and only
         // from the keyserver's delivering handler.
         self.require_role(&request, &[ROLE_FABRIC])?;
+        self.note_asker(&request);
+        // Another member may not know yet that the key is destroyed.
+        if !self.ops.leads().await {
+            return Err(not_leader());
+        }
         let req = request.into_inner();
         let epoch_val = req
             .epoch
@@ -332,6 +423,7 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
     ) -> Result<Response<CurrentEpochResponse>, Status> {
         let _s = kiseki_tracing::span("KeyManagerService.CurrentEpoch");
         self.require_role(&request, &[ROLE_FABRIC, ROLE_KEYSERVER])?;
+        self.note_asker(&request);
         // A member that lags would name an earlier one (I-K6). The leader has
         // applied all that its majority has.
         if !self.ops.leads().await {
@@ -417,6 +509,21 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
             .map_err(|_| Status::invalid_argument("the id of a retirement has 16 bytes"))?;
         self.cancel_recorded(audit, id, &by, reason).await?;
         Ok(Response::new(CancelRetirementResponse {}))
+    }
+
+    async fn destroy_system_keys(
+        &self,
+        request: Request<DestroySystemKeysRequest>,
+    ) -> Result<Response<DestroySystemKeysResponse>, Status> {
+        let _s = kiseki_tracing::span("KeyManagerService.DestroySystemKeys");
+        let audit = self.only_the_keyserver("DestroySystemKeys")?;
+        let DestroySystemKeysRequest { retirement, reason } = request.get_ref();
+        let by = person_with_a_reason(&request, "the destruction of a system key", reason)?;
+        let id = uuid::Uuid::from_slice(retirement)
+            .map_err(|_| Status::invalid_argument("the id of a retirement has 16 bytes"))?;
+        let up_to = self.destroy_recorded(audit, id, &by, reason).await?;
+        tracing::warn!(retirement = %id, up_to, "the system key's epochs up to this one are destroyed");
+        Ok(Response::new(DestroySystemKeysResponse { up_to }))
     }
 
     async fn report_retirement(
@@ -526,5 +633,184 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::AlreadyExists, "{err:?}");
+    }
+
+    /// What was recorded, and what to do once the first record of an act is there.
+    #[derive(Default)]
+    struct Records {
+        said: std::sync::Mutex<Vec<String>>,
+        then: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[tonic::async_trait]
+    impl KeyAudit for Records {
+        async fn commit(&self, r: &KeyRecord) -> Result<(), String> {
+            self.said.lock().unwrap().push(format!("{r:?}"));
+            if let Some(then) = self.then.lock().unwrap().take() {
+                then();
+            }
+            Ok(())
+        }
+    }
+
+    /// One storage node, which has nothing or something.
+    struct OneNode {
+        known: Vec<String>,
+        has_something: std::sync::atomic::AtomicBool,
+        asked: std::sync::atomic::AtomicU32,
+    }
+
+    #[tonic::async_trait]
+    impl Storage for OneNode {
+        fn known(&self) -> &[String] {
+            &self.known
+        }
+
+        async fn ask(&self, _: &str, _: uuid::Uuid) -> Result<destruction::Said, String> {
+            self.asked.fetch_add(1, SeqCst);
+            Ok(destruction::Said {
+                node: 1,
+                fabric: "node-1".into(),
+                nodes: Vec::new(),
+                has: Some((self.has_something.load(SeqCst), std::time::Duration::ZERO)),
+            })
+        }
+    }
+
+    use std::sync::atomic::Ordering::SeqCst;
+
+    /// A group of one with epoch 2, whose epoch 1 is being retired.
+    struct Retiring {
+        group: Arc<crate::OpenRaftKeyStore>,
+        node: Arc<OneNode>,
+        records: Arc<Records>,
+        grpc: KeyManagerGrpc<crate::OpenRaftKeyStore>,
+        id: uuid::Uuid,
+    }
+
+    impl Retiring {
+        async fn new() -> Self {
+            let peers = std::collections::BTreeMap::new();
+            let group = crate::OpenRaftKeyStore::new(1, &peers, None, None).await;
+            let group = Arc::new(group.unwrap());
+            group.rotate().await.unwrap();
+            let wanted = Retirement {
+                id: uuid::Uuid::from_u128(5),
+                up_to: 1,
+                by: "CN=ops".into(),
+                reason: "old".into(),
+                at_ms: crate::tenant_grpc::now_ms(),
+            };
+            group.retire(wanted.clone()).await.unwrap();
+            let node = Arc::new(OneNode {
+                known: vec!["n1:9100".into()],
+                has_something: false.into(),
+                asked: 0.into(),
+            });
+            let records = Arc::new(Records::default());
+            let askers = Askers::new(std::time::Duration::ZERO);
+            let grpc = KeyManagerGrpc::delivering(group.clone(), records.clone())
+                .with_retired_keep(std::time::Duration::ZERO)
+                .with_storage(node.clone(), askers);
+            Self {
+                group,
+                node,
+                records,
+                grpc,
+                id: wanted.id,
+            }
+        }
+
+        async fn is_quiet(&self) {
+            let now = crate::tenant_grpc::now_ms();
+            self.group.storage_said(self.id, true, now).await.unwrap();
+        }
+
+        async fn destroy(&self) -> Result<u64, Status> {
+            let audit = self.records.clone();
+            self.grpc
+                .destroy_recorded(audit, self.id, "CN=ops", "old")
+                .await
+        }
+
+        async fn has_the_key(&self) -> bool {
+            let key = self.group.fetch_master_key(DomainKeyEpoch(1)).await;
+            key.is_ok()
+        }
+
+        fn said(&self) -> Vec<String> {
+            self.records.said.lock().unwrap().clone()
+        }
+    }
+
+    /// What is hopeless is refused before anything is recorded.
+    #[tokio::test]
+    async fn keys_that_are_needed_are_not_destroyed_and_nothing_is_recorded() {
+        let there = Retiring::new().await;
+        let early = there.destroy().await.unwrap_err();
+        assert!(early.message().contains("is not through"), "{early:?}");
+        assert_eq!(there.node.asked.load(SeqCst), 0);
+        there.is_quiet().await;
+        there.node.has_something.store(true, SeqCst);
+        let needed = there.destroy().await.unwrap_err();
+        assert_eq!(needed.code(), tonic::Code::FailedPrecondition);
+        assert!(needed.message().contains("has something"), "{needed:?}");
+        let other = there.grpc.destroy_recorded(
+            there.records.clone(),
+            uuid::Uuid::from_u128(6),
+            "CN=ops",
+            "old",
+        );
+        let other = other.await.unwrap_err();
+        assert!(other.message().contains("does not go on"), "{other:?}");
+        assert!(there.said().is_empty(), "{:?}", there.said());
+        assert!(there.has_the_key().await);
+    }
+
+    /// To record it takes a while. Who finds something meanwhile is heard.
+    #[tokio::test]
+    async fn the_nodes_are_asked_again_once_it_is_recorded() {
+        let there = Retiring::new().await;
+        there.is_quiet().await;
+        let node = there.node.clone();
+        let finds = move || node.has_something.store(true, SeqCst);
+        *there.records.then.lock().unwrap() = Some(Box::new(finds));
+        let needed = there.destroy().await.unwrap_err();
+        assert!(needed.message().contains("has something"), "{needed:?}");
+        assert_eq!(there.node.asked.load(SeqCst), 2);
+        assert!(there.has_the_key().await);
+        let said = there.said();
+        assert_eq!(
+            said.len(),
+            2,
+            "that it is asked for, and how it ended: {said:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn keys_that_nobody_needs_are_destroyed_on_record_and_once() {
+        let there = Retiring::new().await;
+        there.is_quiet().await;
+        assert_eq!(there.destroy().await.unwrap(), 1);
+        assert!(!there.has_the_key().await);
+        let said = there.said();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("Destruction"), "{said:?}");
+        assert!(said[1].contains("applied, up to epoch "), "{said:?}");
+        // The answer was lost, and somebody asks again. No node is needed for that.
+        let asked = there.node.asked.load(SeqCst);
+        there.node.has_something.store(true, SeqCst);
+        assert_eq!(there.destroy().await.unwrap(), 1);
+        assert_eq!(there.node.asked.load(SeqCst), asked);
+    }
+
+    /// Also for a repetition. Another member knows who asks it, and not who asks the leader.
+    #[tokio::test]
+    async fn a_follower_destroys_nothing() {
+        let audit: Arc<dyn KeyAudit> = Arc::new(NoRecord);
+        let grpc = KeyManagerGrpc::delivering(Arc::new(Follower), audit.clone());
+        let id = uuid::Uuid::from_u128(5);
+        let refused = grpc.destroy_recorded(audit, id, "CN=ops", "test").await;
+        assert_eq!(refused.unwrap_err().message(), NOT_LEADER);
     }
 }

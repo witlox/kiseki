@@ -1,0 +1,14 @@
+--- a/crates/kiseki-keymanager/src/raft/slots.rs
++++ b/crates/kiseki-keymanager/src/raft/slots.rs
+@@ -236,10 +236,7 @@
+         let path = self.path(owner);
+         // In place: another file would leave this one's block on the disk.
+         match std::fs::OpenOptions::new().write(true).open(&path) {
+-            Ok(file) => {
+-                file.write_all_at(&erased, 0)?;
+-                file.sync_all()?;
+-            }
++            Ok(_) => self.make(owner, &erased)?,
+             Err(e) if e.kind() == io::ErrorKind::NotFound => self.make(owner, &erased)?,
+             Err(e) => return Err(e),
+         }

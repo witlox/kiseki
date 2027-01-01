@@ -10,8 +10,9 @@
 //! The root is generated once and never changes. KEK rotation adds a KEK
 //! epoch and re-wraps the root (`I-K20`); earlier KEKs stay for objects
 //! wrapped under them. Crypto-shred removes a tenant's KEKs and root and
-//! leaves a tombstone, so the id cannot be re-created (`I-K5`). Shred
-//! does not yet erase the KEK from disk: GH #362.
+//! leaves a tombstone, so the id cannot be re-created (`I-K5`), and erases
+//! what they are sealed under on each member's disk (ADR-003, "Destroying
+//! the key").
 
 use std::collections::BTreeMap;
 
@@ -248,13 +249,14 @@ impl TenantKeyGroup {
             .tenants
             .get(&tenant.0)
             .ok_or(KeyManagerError::TenantNotFound)?;
+        // One without is of a tenant whose shred this member has read only in part yet.
+        let keks = entry.keks.iter();
+        let keks = keks.map(|(e, k)| Some((*e, Zeroizing::new(*k.as_ref()?.as_bytes()))));
+        let keks = keks.collect::<Option<Vec<_>>>();
+        let keks = keks.ok_or(KeyManagerError::TenantShredded)?;
         Ok(TenantKeys {
             tenant,
-            keks: entry
-                .keks
-                .iter()
-                .map(|(e, k)| (*e, Zeroizing::new(**k)))
-                .collect(),
+            keks,
             wrapped_root: entry.wrapped_root.clone(),
             own: (inner.own_keys.get(&tenant.0))
                 .and_then(OwnKey::in_force)
@@ -290,6 +292,10 @@ impl TenantKeyGroup {
         };
         // The log only grows, so what changes nothing does not go into it: a tenant could fill
         // the disks of all with steps that are refused. It is judged again when it is applied.
+        if !step.is_whole() {
+            let why = "that is no wrapped share";
+            return Err(KeyManagerError::OwnKeyRefused(why.into()));
+        }
         self.confirm_leadership().await?;
         {
             let inner = self.store.state.lock().await;
@@ -530,6 +536,17 @@ impl TenantKeyGroup {
         Self {
             store: self.store.led_by_another(),
         }
+    }
+
+    /// As [`OpenRaftKeyStore::is_voter`].
+    #[must_use]
+    pub fn is_voter(&self) -> bool {
+        self.store.is_voter()
+    }
+
+    /// As [`OpenRaftKeyStore::has_ended`].
+    pub async fn has_ended(&self) -> String {
+        self.store.has_ended().await
     }
 
     /// Stop this member.

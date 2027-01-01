@@ -16,7 +16,8 @@ option go_package = "github.com/witlox/kiseki/control/proto/kiseki/v1";
 service KeyManagerService {
   // Fetch master key for an epoch. Called at server startup and on rotation.
   // Returns key_material only to a storage node (fabric role); any other
-  // caller gets PERMISSION_DENIED.
+  // caller gets PERMISSION_DENIED. Only the key group's leader answers: another
+  // member may not know that the key is destroyed.
   rpc FetchMasterKey(FetchMasterKeyRequest) returns (FetchMasterKeyResponse);
 
   // Get current epoch.
@@ -33,6 +34,12 @@ service KeyManagerService {
 
   // Give a retirement up. What is sealed again already stays so.
   rpc CancelRetirement(CancelRetirementRequest) returns (CancelRetirementResponse);
+
+  // Destroy the keys of a retirement that is through. Irreversible. The
+  // keyserver only, for a cluster admin (OU=admin). FAILED_PRECONDITION unless
+  // each storage node says now that it has nothing under them, and no other
+  // node asks for keys. Again for the same retirement, it answers the same.
+  rpc DestroySystemKeys(DestroySystemKeysRequest) returns (DestroySystemKeysResponse);
 
   // What the storage nodes have under the epochs of a retirement, as the
   // leader of their control plane finds it. For a storage node.
@@ -186,6 +193,15 @@ message CancelRetirementRequest {
 }
 
 message CancelRetirementResponse {}
+
+message DestroySystemKeysRequest {
+  bytes retirement = 1; // 16 bytes
+  string reason = 2; // required
+}
+
+message DestroySystemKeysResponse {
+  uint64 up_to = 1; // this epoch and all before it are destroyed
+}
 
 message ReportRetirementRequest {
   bytes id = 1; // 16 bytes

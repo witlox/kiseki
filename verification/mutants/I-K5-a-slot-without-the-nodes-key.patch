@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/slots.rs
++++ b/crates/kiseki-keymanager/src/raft/slots.rs
+@@ -120,7 +120,7 @@
+     fn key_of(&self, owner: Owner, bytes: &[u8]) -> io::Result<Zeroizing<[u8; 32]>> {
+         let info = [b"kiseki-keyserver/slot/v1/".as_slice(), &owner.to_bytes()].concat();
+         let mut key = Zeroizing::new([0; 32]);
+-        hkdf::Salt::new(hkdf::HKDF_SHA256, &*self.key)
++        hkdf::Salt::new(hkdf::HKDF_SHA256, &[0; 32])
+             .extract(bytes)
+             .expand(&[&info], hkdf::HKDF_SHA256)
+             .and_then(|okm| okm.fill(&mut *key))

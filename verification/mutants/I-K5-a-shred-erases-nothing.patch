@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -225,7 +225,7 @@
+         self.tenants.remove(&tenant);
+         self.own_keys.remove(&tenant);
+         self.shredded.insert(tenant);
+-        self.to_erase.push(Owner::Tenant(tenant));
++
+     }
+ 
+     /// Destroy the epochs of a retirement. That every node has said that it has nothing is the

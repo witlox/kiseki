@@ -56,6 +56,7 @@ struct Node {
     there: There,
     said: Arc<Said>,
     files: Arc<Files>,
+    status: Arc<KeyStatus>,
     seen: watch::Sender<Option<Seen>>,
     request: Retiring,
 }
@@ -66,6 +67,7 @@ async fn node() -> Node {
     let said = Arc::new(Said::default());
     let files = Arc::new(Files(Mutex::new(Some(closed(0, 0)))));
     let (tx, seen) = watch::channel(None);
+    let status = Arc::<KeyStatus>::default();
     Counting {
         chunks: Arc::clone(&there.chunks),
         log: Arc::clone(&there.log) as _,
@@ -74,6 +76,7 @@ async fn node() -> Node {
         leftovers: Arc::clone(&files) as _,
         seen,
         counts: Arc::clone(&said) as _,
+        status: Arc::clone(&status),
         between: Duration::from_millis(5),
     }
     .spawn();
@@ -81,6 +84,7 @@ async fn node() -> Node {
         there,
         said,
         files,
+        status,
         seen: tx,
         request: retiring(1),
     }
@@ -249,6 +253,85 @@ async fn what_is_not_known_yet_is_not_something() {
     // The files of a split that was given up are being deleted.
     *node.files.0.lock().unwrap() = Some(closed(0, 2));
     node.says(failed).await;
+}
+
+/// What a keyserver hears that is to destroy the keys: this node's own last yes or no, and how old
+/// it is.
+#[tokio::test]
+async fn a_node_gives_a_keyserver_its_own_last_count() {
+    let node = node().await;
+    let id = node.request.id;
+    let last = || node.status.last_count(id);
+    assert_eq!(last(), None, "it has just started");
+    let began = wall_clock_ms() - 7_200_000;
+    node.sees(began, nothing());
+    let some = KeyCount {
+        parts: 2,
+        ..KeyCount::default()
+    };
+    node.says(some).await;
+    assert!(!last().unwrap().has_nothing);
+    for n in [1, 10] {
+        node.loses(n).await;
+    }
+    node.sees(began + 1, nothing());
+    node.says(KeyCount::default()).await;
+    let count = last().unwrap();
+    assert!(count.has_nothing);
+    assert!((7_190_000..7_290_000).contains(&count.age_ms), "{count:?}");
+    let other = uuid::Uuid::from_u128(99);
+    assert_eq!(node.status.last_count(other), None, "of another retirement");
+    // One that came to nothing leaves what was known, and that gets older.
+    node.sees(began + 3_600_000, Left::default());
+    let failed = KeyCount {
+        failed: true,
+        ..KeyCount::default()
+    };
+    node.says(failed).await;
+    let later = last().unwrap();
+    assert!(
+        later.has_nothing && later.age_ms >= count.age_ms,
+        "{later:?}"
+    );
+}
+
+/// A clock that was put back makes no count younger.
+#[test]
+fn a_count_gets_older_whatever_the_clock_says() {
+    let status = KeyStatus::default();
+    let counted = Counted {
+        retirement: uuid::Uuid::from_u128(1),
+        began_ms: wall_clock_ms() + 60_000,
+        found: KeyCount::default(),
+    };
+    status.counts(counted);
+    std::thread::sleep(Duration::from_millis(20));
+    let count = status.last_count(counted.retirement).unwrap();
+    assert!(count.age_ms >= 20, "{count:?}");
+}
+
+/// Those that hold data, each with its address where it has one, and no others.
+#[tokio::test]
+async fn a_node_gives_a_keyserver_the_nodes_that_it_knows() {
+    let status = KeyStatus::default();
+    let id = uuid::Uuid::from_u128(1);
+    let at = [(1, "n1:9100".to_owned()), (9, "gone:9100".to_owned())];
+    let alone = status.left(id, 1, &at).await;
+    assert!(alone.unwrap_err().contains("no control plane"));
+    let control = control_with(Arc::new(NoopApplyHook), None).await;
+    let (there, _) = walk(&[]).await;
+    let _ = status
+        .cluster
+        .set((Arc::clone(&control), Arc::clone(&there.keys) as _));
+    for (at, addr) in [(&at[..], "n1:9100"), (&at[1..], "")] {
+        let said = status.left(id, 4, at).await.unwrap();
+        assert_eq!((said.node_id, said.last_count), (4, None));
+        let named = said.nodes.iter().map(|n| (n.node_id, n.addr.as_str()));
+        assert_eq!(named.collect::<Vec<_>>(), [(1, addr)]);
+    }
+    // One that cannot tell whether its copy is the last word does not speak.
+    control.raft().shutdown().await.unwrap();
+    assert!(status.left(id, 4, &at).await.is_err());
 }
 
 /// Nobody can read them, with the key or without. One that a living tenant has too counts.

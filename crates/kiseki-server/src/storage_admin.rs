@@ -118,6 +118,8 @@ pub struct StorageAdminGrpc {
     /// The leader side of audit forwarding (D38b S3d). `None` until the
     /// replicated audit group runs on this node (step 2d).
     audit_forward: Option<Arc<crate::audit_forward::AuditForwardHandler>>,
+    /// See [`Self::with_key_status`].
+    key_status: Option<Arc<crate::reseal::count::KeyStatus>>,
     /// The leader's side of the records of operations.
     operation_records: Option<crate::operation_records::OperationRecords>,
     /// Concrete `RaftShardStore` handle: who leads a shard, and its
@@ -197,6 +199,7 @@ impl StorageAdminGrpc {
             log_store: None,
             cluster_control: None,
             audit_forward: None,
+            key_status: None,
             operation_records: None,
             raft_store: None,
             admin_peers: Vec::new(),
@@ -540,6 +543,13 @@ impl StorageAdminGrpc {
     #[must_use]
     pub fn with_peer_tls(mut self, tls: tonic::transport::ClientTlsConfig) -> Self {
         self.peer_tls = Some(tls);
+        self
+    }
+
+    /// Builder: what this node has under system keys that are being retired.
+    #[must_use]
+    pub(crate) fn with_key_status(mut self, status: Arc<crate::reseal::count::KeyStatus>) -> Self {
+        self.key_status = Some(status);
         self
     }
 
@@ -2156,6 +2166,23 @@ impl StorageAdminService for StorageAdminGrpc {
         .await
     }
 
+    async fn system_keys_left(
+        &self,
+        req: Request<pb::SystemKeysLeftRequest>,
+    ) -> Result<Response<pb::SystemKeysLeftResponse>, Status> {
+        self.with_obs("StorageAdminService.SystemKeysLeft", || async move {
+            authorize(peer_leaf(&req).as_deref(), SYSTEM_KEYS_LEFT)?;
+            let id = uuid::Uuid::from_slice(&req.get_ref().retirement)
+                .map_err(|_| Status::invalid_argument("retirement: 16 bytes"))?;
+            let status = self.key_status.as_ref().ok_or_else(|| {
+                Status::failed_precondition("SystemKeysLeft: this node has no control plane")
+            })?;
+            let left = status.left(id, self.self_node_id, &self.admin_peers).await;
+            left.map(Response::new).map_err(Status::unavailable)
+        })
+        .await
+    }
+
     async fn set_shard_maintenance(
         &self,
         req: Request<pb::SetShardMaintenanceRequest>,
@@ -3528,6 +3555,10 @@ pub const OPERATION_RECORDS: &str = "OperationRecords";
 /// 2026-12-29 amendment).
 pub const TENANT_RETENTION: &str = "TenantRetention";
 
+/// What a keyserver asks each node before it destroys epochs of the system key (ADR-025,
+/// 2027-01-01 amendment).
+pub const SYSTEM_KEYS_LEFT: &str = "SystemKeysLeft";
+
 /// ADR-025 §"Authorization model" and §H5 (D29f): who may call `rpc`.
 /// Returns the identity to record.
 ///
@@ -3539,12 +3570,12 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
     let leaf = leaf.ok_or_else(|| {
         Status::permission_denied("StorageAdminService: client certificate required")
     })?;
-    if rpc == TENANT_RETENTION {
+    if [TENANT_RETENTION, SYSTEM_KEYS_LEFT].contains(&rpc) {
         use kiseki_transport::roles::{unique_cluster_role_id, ROLE_KEYSERVER};
         let id = unique_cluster_role_id(leaf, ROLE_KEYSERVER).ok_or_else(|| {
-            Status::permission_denied(
-                "StorageAdminService: TenantRetention admits keyserver certificates only",
-            )
+            Status::permission_denied(format!(
+                "StorageAdminService: {rpc} admits keyserver certificates only"
+            ))
         })?;
         return Ok(format!("keyserver {id}"));
     }
@@ -7316,8 +7347,8 @@ mod tests {
     }
 
     /// ADR-025, 2026-12-22 amendment: a keyserver certificate passes the
-    /// guard for `ForwardAuditEvent`, since 2026-12-29 for `TenantRetention`,
-    /// and for no other RPC of the service. Nobody else may ask the latter.
+    /// guard for `ForwardAuditEvent`, since 2026-12-29 for `TenantRetention`, since 2027-01-01
+    /// for `SystemKeysLeft`, and for no other RPC of the service. Nobody else may ask the latter.
     #[test]
     fn a_keyserver_certificate_may_record_and_ask_what_is_retained_only() {
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -7329,7 +7360,7 @@ mod tests {
         for rpc in proto_rpcs() {
             assert_eq!(
                 authorize(Some(&ks), &rpc).is_ok(),
-                [FORWARD_AUDIT_EVENT, TENANT_RETENTION].contains(&rpc.as_str()),
+                [FORWARD_AUDIT_EVENT, TENANT_RETENTION, SYSTEM_KEYS_LEFT].contains(&rpc.as_str()),
                 "{rpc}"
             );
         }
@@ -7652,9 +7683,9 @@ mod tests {
     /// internal `HasShard` and `RoomForAShard`, and `GetSplitsByItself` and
     /// `SetSplitsByItself` (42); ADR-034 §2b the internal `LetsGoOf` (43); I-O6
     /// `GetMaintenanceMode` and the internal `MarksMaintenance` (45); I-L13
-    /// `SetMergesByItself` (46).
+    /// `SetMergesByItself` (46); I-K5 the internal `SystemKeysLeft` (47).
     #[test]
-    fn proto_declares_exactly_46_rpcs() {
+    fn proto_declares_exactly_47_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7668,8 +7699,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 46,
-            "storage_admin.proto must declare exactly 46 RPCs; found {rpc_count}",
+            rpc_count, 47,
+            "storage_admin.proto must declare exactly 47 RPCs; found {rpc_count}",
         );
     }
 

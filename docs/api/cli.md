@@ -206,6 +206,8 @@ kiseki-admin keys status                  # the system key epochs the node holds
 kiseki-admin keys rotate --reason TEXT    # a new epoch, on the keyserver
 kiseki-admin keys retire <--up-to EPOCH | --cancel ID> --reason TEXT
                                           # seal again what older epochs sealed
+kiseki-admin keys destroy --retirement ID --reason TEXT [--yes]
+                                          # destroy those epochs; IRREVERSIBLE
 kiseki-admin keys shred <tenant-id> [--yes] [--without-hold-check --reason TEXT]
                                           # the tenant's admin; IRREVERSIBLE
 ```
@@ -230,6 +232,12 @@ epoch, the chunks that are sealed under `EPOCH` or an earlier one. It destroys
 no key. The epoch must be older than the current one. It prints the retirement's
 id, which `--cancel` takes. Same certificate and options as `keys rotate`; see
 [Retiring old epochs](../admin/key-management.md#retiring-old-epochs).
+
+`keys destroy --retirement ID` destroys the keys of these epochs on the
+keyservers, once `keys status` says that the retirement is through. Every
+storage node has to confirm it. It asks the operator to retype the id unless
+`--yes`. Same certificate and options; see
+[Destroying the old keys](../admin/key-management.md#destroying-the-old-keys).
 
 `keys shred` destroys a tenant's keys on the keyserver, which makes all its
 data unreadable. Only the tenant's own admin may (a certificate with the

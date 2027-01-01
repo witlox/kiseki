@@ -1,7 +1,7 @@
 --- a/crates/kiseki-server/src/reseal/count.rs
 +++ b/crates/kiseki-server/src/reseal/count.rs
-@@ -142,7 +142,6 @@
-                 };
+@@ -146,7 +146,6 @@
+                 self.status.counts(counted);
                  let is_said = said.is_some_and(|before| {
                      (before.retirement, before.found) == (counted.retirement, counted.found)
 -                        && counted.began_ms < before.began_ms.saturating_add(SAYS_AGAIN_MS)

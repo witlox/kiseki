@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/keyserver.rs
++++ b/crates/kiseki-keymanager/src/keyserver.rs
+@@ -542,7 +542,7 @@
+     loop {
+         let has = (system.is_voter(), tenants.is_voter());
+         if told.replace(has) != Some(has) {
+-            if has == (true, true) {
++            if has == (false, false) {
+                 tracing::info!("keyserver: this member has a vote in both key groups");
+             } else {
+                 tracing::warn!(

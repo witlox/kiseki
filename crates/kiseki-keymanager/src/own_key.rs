@@ -263,6 +263,15 @@ pub enum Step {
     },
 }
 
+impl Step {
+    /// Whether it has all that it is about, as one that is not in the log yet must. In the log of
+    /// a member that has destroyed the tenant's keys a share is empty.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        !matches!(self, Self::Fill { share, .. } if share.wrapped.is_empty())
+    }
+}
+
 impl std::fmt::Display for Step {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -355,7 +364,8 @@ impl OwnKey {
             let same = has == share;
             return same.then_some(()).ok_or("it is filled already".into());
         }
-        if share.wrapped.is_empty() || share.wrapped.len() > LONGEST_SHARE {
+        // An empty one is of a tenant whose keys are destroyed: [`Step::is_whole`].
+        if share.wrapped.len() > LONGEST_SHARE {
             return Err("that is no wrapped share".into());
         }
         self.may_have(share, has_keys)?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/fjall_raft_log_store.rs
++++ b/crates/kiseki-raft/src/fjall_raft_log_store.rs
+@@ -240,7 +240,7 @@
+         // the cache for the GH #255 budget accounting.
+         let entries: Vec<(u64, C::Entry, usize)> =
+             self.inner.range_budgeted(start, end, usize::MAX)?;
+-        if !self.keeps_entries {
++        if false {
+             return Ok(entries.into_iter().map(|(_, entry, _)| entry).collect());
+         }
+         let result: Vec<C::Entry> = entries.iter().map(|(_, e, _)| e.clone()).collect();

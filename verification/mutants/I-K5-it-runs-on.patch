@@ -1,0 +1,10 @@
+--- a/crates/kiseki-keymanager/src/keyserver.rs
++++ b/crates/kiseki-keymanager/src/keyserver.rs
+@@ -514,7 +514,6 @@
+     // state. Started again, it reads the entry again.
+     let result = tokio::select! {
+         served = serving => served.map_err(|e| KeyserverError::Serve(e.to_string())),
+-        why = store.has_ended() => Err(KeyserverError::Ended("system", why)),
+         why = tenants.has_ended() => Err(KeyserverError::Ended("tenant", why)),
+         never = tells_of_its_votes(&store, &tenants) => match never {},
+     };

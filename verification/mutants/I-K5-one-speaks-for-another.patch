@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/destruction.rs
++++ b/crates/kiseki-keymanager/src/destruction.rs
+@@ -248,7 +248,7 @@
+             }
+             let is_shared = |other: &&Said| (other.node == node) != (other.fabric == said.fabric);
+             let answers = self.at.values().filter_map(|said| said.as_ref().ok());
+-            if let Some(other) = answers.into_iter().find(is_shared) {
++            if let Some(other) = answers.into_iter().find(is_shared).filter(|_| false) {
+                 why.push(format!(
+                     "{} answers as node {node}, and {} as node {}",
+                     said.fabric, other.fabric, other.node

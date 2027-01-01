@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -3562,7 +3562,7 @@
+     let leaf = leaf.ok_or_else(|| {
+         Status::permission_denied("StorageAdminService: client certificate required")
+     })?;
+-    if [TENANT_RETENTION, SYSTEM_KEYS_LEFT].contains(&rpc) {
++    if [TENANT_RETENTION].contains(&rpc) {
+         use kiseki_transport::roles::{unique_cluster_role_id, ROLE_KEYSERVER};
+         let id = unique_cluster_role_id(leaf, ROLE_KEYSERVER).ok_or_else(|| {
+             Status::permission_denied(format!(

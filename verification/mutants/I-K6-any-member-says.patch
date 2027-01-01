@@ -1,7 +1,7 @@
 --- a/crates/kiseki-keymanager/src/grpc.rs
 +++ b/crates/kiseki-keymanager/src/grpc.rs
-@@ -212,9 +212,6 @@
-         self.require_role(&request, &[ROLE_FABRIC, ROLE_KEYSERVER])?;
+@@ -426,9 +426,6 @@
+         self.note_asker(&request);
          // A member that lags would name an earlier one (I-K6). The leader has
          // applied all that its majority has.
 -        if !self.ops.leads().await {

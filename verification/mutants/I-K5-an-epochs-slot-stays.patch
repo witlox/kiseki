@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -250,7 +250,7 @@
+         self.epochs.retain(|e| e.epoch.0 > up_to);
+         let before = self.destroyed.map_or(0, |(_, up_to)| up_to);
+         // Also those of an entry that was refused.
+-        self.to_erase.extend((before + 1..=up_to).map(Owner::Epoch));
++        let _ = before;
+         self.destroyed = Some((*id, up_to));
+         self.retirement = None;
+         self.quiet = None;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/destruction.rs
++++ b/crates/kiseki-keymanager/src/destruction.rs
+@@ -234,7 +234,7 @@
+                 None => format!("{addr} was not asked"),
+             });
+         }
+-        if its.is_empty() && why.is_empty() {
++        if false {
+             why.push("nobody knows where it is: add it to KISEKI_KEYSERVER_AUDIT_ADDRS".into());
+         }
+         for (addr, said) in its {

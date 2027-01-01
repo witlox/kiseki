@@ -688,7 +688,7 @@ refuses the proposal. Nothing that is stored has to be wrapped again.
 - While the group has made no keys for the tenant, a proposal may have a new
   share. So a first configuration that turns out bad is no dead end.
 - After a change the old key still opens the old wrapped share, which stays on
-  the keyservers' disks (#362). The command says so, and that to destroy the old
+  the keyservers' disks until the tenant is shredded (ADR-003, "Destroying the key"). The command says so, and that to destroy the old
   key ends the way back; that should wait until every node has opened the new
   one.
 
@@ -790,8 +790,8 @@ put things right.
 - No retention hold stops a tenant at its own provider, and Kiseki has no record
   of it. `I-K22` and ADR-010 speak of the shred in Kiseki.
 - A shred in Kiseki works as for Internal keys. The command says that the
-  provider's key is to be destroyed too, because the group's half stays on the
-  keyservers' disks (#362). Kiseki does not do that itself, against the table
+  provider's key is to be destroyed too. The keyservers erase the group's half
+  (ADR-003, "Destroying the key"), but older backups of their data have it. Kiseki does not do that itself, against the table
   above: every storage node would need the right to, and one that was taken over
   could destroy the data of all those tenants.
 

@@ -35,6 +35,7 @@ use kiseki_transport::config::TlsConfig;
 use kiseki_transport::roles::{cluster_role_id, ROLE_KEYSERVER};
 use tonic::transport::Server;
 
+use crate::destruction;
 use crate::grpc::KeyManagerGrpc;
 use crate::key_audit::{ForwardedKeyAudit, KeyAudit, LogOnlyKeyAudit};
 use crate::keyserver_client::KeyserverClientConfig;
@@ -100,6 +101,9 @@ pub enum KeyserverError {
     /// This member's Raft address cannot be listened on.
     #[error("keyserver Raft listener: {0}")]
     Listen(String),
+    /// A group's core has ended by itself.
+    #[error("the {0} key group has stopped: {1}")]
+    Ended(&'static str, String),
     /// The gRPC server failed.
     #[error("keyserver gRPC: {0}")]
     Serve(String),
@@ -387,6 +391,39 @@ fn key_audit(config: &KeyserverConfig) -> Arc<dyn KeyAudit> {
     Arc::new(LogOnlyKeyAudit)
 }
 
+/// The TLS of the key groups, and that of the listener for everybody else.
+fn tls_of(
+    ca: &[u8],
+    cert: &[u8],
+    key: &[u8],
+    crl: Option<&[u8]>,
+) -> Result<(KeyGroupTls, rustls::ServerConfig), KeyserverError> {
+    // Key-group Raft: keyserver certificates on both ends (ADR-007
+    // amendment). A storage node cannot speak the group's Raft, and a
+    // leader never replicates keys to a peer that is not a keyserver.
+    let own_cert = rustls_pemfile_first_der(cert)?;
+    if cluster_role_id(&own_cert, ROLE_KEYSERVER).is_none() {
+        return Err(KeyserverError::Tls(
+            "this member's certificate does not carry spiffe://cluster/keyserver/<id>".into(),
+        ));
+    }
+    let client = TlsConfig::client_config_requiring_server_role(ca, cert, key, ROLE_KEYSERVER)
+        .map_err(|e| KeyserverError::Tls(e.to_string()))?;
+    let server = TlsConfig::server_config_requiring_client_role(ca, cert, key, crl, ROLE_KEYSERVER)
+        .map_err(|e| KeyserverError::Tls(e.to_string()))?;
+    // The gRPC listener checks the same CRL (I-Auth1, GH #339). tonic's
+    // `ServerTlsConfig` takes no CRL, so until now `KISEKI_CRL_PATH`
+    // reached the key-group Raft listener but not this one, which hands
+    // out tenant KEKs.
+    let grpc_server = TlsConfig::server_config_with_crl(ca, cert, key, crl)
+        .map_err(|e| KeyserverError::Tls(e.to_string()))?;
+    let group = KeyGroupTls {
+        client: Arc::new(client),
+        server: Arc::new(server),
+    };
+    Ok((group, grpc_server))
+}
+
 /// Start this member, wait until it holds the group's current epoch,
 /// then serve `KeyManagerService` over mTLS until `shutdown` resolves.
 ///
@@ -397,40 +434,17 @@ pub async fn run(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), KeyserverError> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // Buffers on the way, of the network and the decoder, are in no locked memory.
+    let dumps = kiseki_crypto::keys::disable_core_dumps();
+    let dumps = dumps.map_err(|e| e.to_string());
+    kiseki_common::profile::core_dump_verdict(config.profile, dumps)
+        .map_err(KeyserverError::Config)?;
     let ca = read(&config.ca_path)?;
     let cert = read(&config.cert_path)?;
     let key = read(&config.key_path)?;
     let crl = config.crl_path.as_ref().map(read).transpose()?;
 
-    // Key-group Raft: keyserver certificates on both ends (ADR-007
-    // amendment). A storage node cannot speak the group's Raft, and a
-    // leader never replicates keys to a peer that is not a keyserver.
-    let own_cert = rustls_pemfile_first_der(&cert)?;
-    if cluster_role_id(&own_cert, ROLE_KEYSERVER).is_none() {
-        return Err(KeyserverError::Tls(
-            "this member's certificate does not carry spiffe://cluster/keyserver/<id>".into(),
-        ));
-    }
-    let client = TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_KEYSERVER)
-        .map_err(|e| KeyserverError::Tls(e.to_string()))?;
-    let server = TlsConfig::server_config_requiring_client_role(
-        &ca,
-        &cert,
-        &key,
-        crl.as_deref(),
-        ROLE_KEYSERVER,
-    )
-    .map_err(|e| KeyserverError::Tls(e.to_string()))?;
-    // The gRPC listener checks the same CRL (I-Auth1, GH #339). tonic's
-    // `ServerTlsConfig` takes no CRL, so until now `KISEKI_CRL_PATH`
-    // reached the key-group Raft listener but not this one, which hands
-    // out tenant KEKs.
-    let grpc_server = TlsConfig::server_config_with_crl(&ca, &cert, &key, crl.as_deref())
-        .map_err(|e| KeyserverError::Tls(e.to_string()))?;
-    let tls = KeyGroupTls {
-        client: Arc::new(client),
-        server: Arc::new(server),
-    };
+    let (tls, grpc_server) = tls_of(&ca, &cert, &key, crl.as_deref())?;
 
     std::fs::create_dir_all(&config.data_dir)
         .map_err(|e| KeyserverError::Config(format!("KISEKI_DATA_DIR: {e}")))?;
@@ -478,11 +492,16 @@ pub async fn run(
         .map_err(|e| KeyserverError::Serve(format!("bind {}: {e}", config.grpc_addr)))?;
     let audit = key_audit(&config);
     let retention = crate::retention::asks(config.audit.clone());
-    let result = Server::builder()
+    // Only under the test and dev profiles the quiet days can be fewer, and then so is this.
+    let knows_after = destruction::KNOWS_AFTER.min(config.retired_keep);
+    let askers = destruction::Askers::new(knows_after);
+    let nodes = destruction::nodes_of(config.audit.clone());
+    let serving = Server::builder()
         .add_service(KeyManagerServiceServer::new(
             KeyManagerGrpc::delivering(Arc::clone(&store), Arc::clone(&audit))
                 .with_profile(config.profile.name())
-                .with_retired_keep(config.retired_keep),
+                .with_retired_keep(config.retired_keep)
+                .with_storage(nodes, askers),
         ))
         .add_service(TenantKeyStoreServiceServer::new(
             TenantKeyStoreGrpc::new(Arc::clone(&tenants), audit, retention)
@@ -495,9 +514,15 @@ pub async fn run(
                 "keyserver",
             ),
             shutdown,
-        )
-        .await
-        .map_err(|e| KeyserverError::Serve(e.to_string()));
+        );
+    // A member whose group has stopped destroys nothing any more, and would answer from its last
+    // state. Started again, it reads the entry again.
+    let result = tokio::select! {
+        served = serving => served.map_err(|e| KeyserverError::Serve(e.to_string())),
+        why = store.has_ended() => Err(KeyserverError::Ended("system", why)),
+        why = tenants.has_ended() => Err(KeyserverError::Ended("tenant", why)),
+        never = tells_of_its_votes(&store, &tenants) => match never {},
+    };
 
     if let Some(h) = raft_listener {
         h.abort();
@@ -509,6 +534,32 @@ pub async fn run(
         tenants.shutdown().await;
     }
     result
+}
+
+/// Logs whenever it changes whether this member counts for what the groups commit. One whose data
+/// directory was emptied does not for a while, and if another one is emptied meanwhile the groups
+/// are closed for good.
+async fn tells_of_its_votes(
+    system: &OpenRaftKeyStore,
+    tenants: &TenantKeyGroup,
+) -> std::convert::Infallible {
+    let mut told = None;
+    loop {
+        let has = (system.is_voter(), tenants.is_voter());
+        if told.replace(has) != Some(has) {
+            if has == (true, true) {
+                tracing::info!("keyserver: this member has a vote in both key groups");
+            } else {
+                tracing::warn!(
+                    system = has.0,
+                    tenant = has.1,
+                    "keyserver: this member has no vote in a key group. Do not stop or empty \
+                     another keyserver until it has"
+                );
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }
 
 #[cfg(test)]

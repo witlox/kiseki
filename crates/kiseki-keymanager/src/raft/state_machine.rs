@@ -8,13 +8,13 @@ use std::sync::Arc;
 use futures::TryStreamExt;
 use kiseki_common::ids::OrgId;
 use kiseki_common::tenancy::KeyEpoch;
-use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_crypto::keys::{LockedSecret32, SystemMasterKey};
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::storage::{EntryResponder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::slots::{Owner, Slots};
 use super::types::{KeyResponse, KeyTypeConfig};
 use crate::break_glass::{break_glass_shred_ready, BreakGlassShred, Readiness, TenantResponse};
 use crate::own_key::{self, OwnKey};
@@ -23,56 +23,20 @@ use crate::retirement::{may_begin, Quiet, Retirement};
 
 type C = KeyTypeConfig;
 
-#[derive(Clone, Serialize, Deserialize)]
-struct SnapshotEpoch {
-    epoch: u64,
-    key_material: Vec<u8>,
-    is_current: bool,
-    migration_complete: bool,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct SnapshotTenant {
-    tenant: uuid::Uuid,
-    keks: Vec<(u64, Vec<u8>)>,
-    wrapped_root: Vec<u8>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct KeySnapshot {
-    epochs: Vec<SnapshotEpoch>,
-    #[serde(default)]
-    tenants: Vec<SnapshotTenant>,
-    #[serde(default)]
-    shredded: Vec<uuid::Uuid>,
-    /// D26a break-glass requests.
-    #[serde(default)]
-    shred_requests: Vec<crate::break_glass::BreakGlassShred>,
-    /// D26c-ii: the group's recorded deployment profile.
-    #[serde(default)]
-    profile: Option<String>,
-    /// ADR-003 Rev 3: which epochs are being retired.
-    #[serde(default)]
-    retirement: Option<Retirement>,
-    /// Since when nobody has anything under them.
-    #[serde(default)]
-    quiet: Option<Quiet>,
-    /// ADR-028: tenants that take a key of their own.
-    #[serde(default)]
-    own_keys: Vec<(uuid::Uuid, OwnKey)>,
-}
-
 /// An epoch entry in the live state machine.
 pub(crate) struct EpochEntry {
-    pub key: Arc<SystemMasterKey>,
+    pub epoch: KeyEpoch,
+    /// `None`: the key is destroyed, and the entry that says so comes later in the log.
+    pub key: Option<Arc<SystemMasterKey>>,
     pub is_current: bool,
     pub migration_complete: bool,
 }
 
 /// A tenant's keys in the tenant key group (GH #332): every KEK epoch,
-/// newest last, and the root wrapped under the newest.
+/// newest last, and the root wrapped under the newest. Those that are destroyed are `None`, and
+/// the root is empty: the tenant's shred comes later in the log.
 pub(crate) struct TenantEntry {
-    pub keks: Vec<(u64, Zeroizing<[u8; 32]>)>,
+    pub keks: Vec<(u64, Option<LockedSecret32>)>,
     pub wrapped_root: Vec<u8>,
 }
 
@@ -94,15 +58,21 @@ pub(crate) struct StateMachineInner {
     pub quiet: Option<Quiet>,
     /// ADR-028: tenants that take a key of their own.
     pub own_keys: BTreeMap<uuid::Uuid, OwnKey>,
+    /// The last retirement whose epochs are destroyed, and up to which one they are.
+    pub destroyed: Option<(uuid::Uuid, u64)>,
+    /// Whose secrets are to be erased from the log, now that the state does not have them.
+    pub to_erase: Vec<Owner>,
     pub last_applied_log: Option<LogIdOf<C>>,
     pub last_membership: StoredMembershipOf<C>,
 }
 
-fn key32(bytes: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut k = Zeroizing::new([0u8; 32]);
-    let len = bytes.len().min(32);
-    k[..len].copy_from_slice(&bytes[..len]);
-    k
+/// A key in an entry, or `None` if it is destroyed. Who makes an entry gives 32 bytes.
+fn whole(bytes: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+    bytes.try_into().ok().map(Zeroizing::new)
+}
+
+fn locked(bytes: &[u8]) -> Option<LockedSecret32> {
+    whole(bytes).map(|key| LockedSecret32::new(*key))
 }
 
 impl StateMachineInner {
@@ -116,38 +86,10 @@ impl StateMachineInner {
             retirement: None,
             quiet: None,
             own_keys: BTreeMap::new(),
+            destroyed: None,
+            to_erase: Vec::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
-        }
-    }
-
-    fn snapshot(&self) -> KeySnapshot {
-        KeySnapshot {
-            epochs: self
-                .epochs
-                .iter()
-                .map(|e| SnapshotEpoch {
-                    epoch: e.key.epoch.0,
-                    key_material: e.key.material().to_vec(),
-                    is_current: e.is_current,
-                    migration_complete: e.migration_complete,
-                })
-                .collect(),
-            tenants: self
-                .tenants
-                .iter()
-                .map(|(t, e)| SnapshotTenant {
-                    tenant: *t,
-                    keks: e.keks.iter().map(|(n, k)| (*n, k.to_vec())).collect(),
-                    wrapped_root: e.wrapped_root.clone(),
-                })
-                .collect(),
-            shredded: self.shredded.iter().copied().collect(),
-            shred_requests: self.shred_requests.values().cloned().collect(),
-            profile: self.profile.clone(),
-            retirement: self.retirement.clone(),
-            quiet: self.quiet,
-            own_keys: self.own_keys.clone().into_iter().collect(),
         }
     }
 
@@ -156,10 +98,10 @@ impl StateMachineInner {
         self.epochs
             .iter()
             .find(|e| e.is_current)
-            .map_or(0, |e| e.key.epoch.0)
+            .map_or(0, |e| e.epoch.0)
     }
 
-    fn apply_command(&mut self, cmd: &KeyCommand) -> KeyResponse {
+    pub(crate) fn apply_command(&mut self, cmd: &KeyCommand) -> KeyResponse {
         match cmd {
             KeyCommand::CreateEpoch {
                 epoch,
@@ -169,40 +111,40 @@ impl StateMachineInner {
                 // changes, and a caller that wanted a new one must not be told
                 // it has it.
                 let current = self.current_epoch();
-                let is_there = self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch));
+                let is_there = self.epochs.iter().any(|e| e.epoch == KeyEpoch(*epoch));
                 if is_there || *epoch < current {
                     return KeyResponse::RotationRefused { current };
                 }
-                let mut material = [0u8; 32];
-                let len = key_material.len().min(32);
-                material[..len].copy_from_slice(&key_material[..len]);
+                let epoch = KeyEpoch(*epoch);
+                let key = whole(key_material).map(|key| SystemMasterKey::new(*key, epoch));
                 for entry in &mut self.epochs {
                     entry.is_current = false;
                 }
                 self.epochs.push(EpochEntry {
-                    key: Arc::new(SystemMasterKey::new(material, KeyEpoch(*epoch))),
+                    epoch,
+                    key: key.map(Arc::new),
                     is_current: true,
                     migration_complete: false,
                 });
-                KeyResponse::Epoch(*epoch)
+                KeyResponse::Epoch(epoch.0)
             }
             KeyCommand::RotateToEpoch { epoch } => {
                 // #373 item 5: an unknown epoch changes nothing. Before,
                 // every entry lost `is_current`, leaving no current epoch.
                 // An earlier one does not come back (I-K6).
                 let current = self.current_epoch();
-                let is_there = self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch));
+                let is_there = self.epochs.iter().any(|e| e.epoch == KeyEpoch(*epoch));
                 if !is_there || *epoch < current {
                     return KeyResponse::RotationRefused { current };
                 }
                 for entry in &mut self.epochs {
-                    entry.is_current = entry.key.epoch == KeyEpoch(*epoch);
+                    entry.is_current = entry.epoch == KeyEpoch(*epoch);
                 }
                 KeyResponse::Epoch(*epoch)
             }
             KeyCommand::MarkMigrationComplete { epoch } => {
                 let mut all = self.epochs.iter_mut();
-                if let Some(entry) = all.find(|e| e.key.epoch == KeyEpoch(*epoch)) {
+                if let Some(entry) = all.find(|e| e.epoch == KeyEpoch(*epoch)) {
                     entry.migration_complete = true;
                 }
                 KeyResponse::Ok
@@ -234,7 +176,7 @@ impl StateMachineInner {
                 if next <= current || *epoch != next {
                     return KeyResponse::RotationRefused { current };
                 }
-                entry.keks.push((*epoch, key32(kek)));
+                entry.keks.push((*epoch, locked(kek)));
                 entry.wrapped_root.clone_from(wrapped_root);
                 KeyResponse::Epoch(*epoch)
             }
@@ -260,6 +202,7 @@ impl StateMachineInner {
                 has_nothing,
                 at_ms,
             } => self.hear(id, *has_nothing, *at_ms),
+            KeyCommand::DestroyEpochs { id, since_ms } => self.destroy(id, *since_ms),
         }
     }
 
@@ -272,7 +215,7 @@ impl StateMachineInner {
             return KeyResponse::OwnKeyAwaited;
         }
         self.tenants.entry(tenant).or_insert_with(|| TenantEntry {
-            keks: vec![(1, key32(kek))],
+            keks: vec![(1, locked(kek))],
             wrapped_root: root.to_vec(),
         });
         KeyResponse::Epoch(1)
@@ -282,6 +225,36 @@ impl StateMachineInner {
         self.tenants.remove(&tenant);
         self.own_keys.remove(&tenant);
         self.shredded.insert(tenant);
+        self.to_erase.push(Owner::Tenant(tenant));
+    }
+
+    /// Destroy the epochs of a retirement. That every node has said that it has nothing is the
+    /// leader's to know; that the group holds so still is checked here, as one of them may have
+    /// said otherwise since.
+    fn destroy(&mut self, id: &uuid::Uuid, since_ms: u64) -> KeyResponse {
+        if let Some((_, up_to)) = self.destroyed.filter(|(done, _)| done == id) {
+            return KeyResponse::EpochsDestroyed(up_to);
+        }
+        let Some(of) = self.retirement.as_ref().filter(|r| r.id == *id) else {
+            return KeyResponse::RetirementRefused(format!("no retirement {id} goes on"));
+        };
+        if self.quiet.is_none_or(|quiet| quiet.since_ms != since_ms) {
+            let why = "a node has found something under these epochs since";
+            return KeyResponse::RetirementRefused(why.into());
+        }
+        let up_to = of.up_to;
+        if up_to >= self.current_epoch() {
+            let why = "the current epoch is one of them";
+            return KeyResponse::RetirementRefused(why.into());
+        }
+        self.epochs.retain(|e| e.epoch.0 > up_to);
+        let before = self.destroyed.map_or(0, |(_, up_to)| up_to);
+        // Also those of an entry that was refused.
+        self.to_erase.extend((before + 1..=up_to).map(Owner::Epoch));
+        self.destroyed = Some((*id, up_to));
+        self.retirement = None;
+        self.quiet = None;
+        KeyResponse::EpochsDestroyed(up_to)
     }
 
     /// What there is of `tenant` after `step`, or the answer to one that is not taken.
@@ -331,7 +304,7 @@ impl StateMachineInner {
     }
 
     fn retire(&mut self, wanted: &Retirement) -> KeyResponse {
-        let first = self.epochs.iter().map(|e| e.key.epoch.0).min();
+        let first = self.epochs.iter().map(|e| e.epoch.0).min();
         let (first, current) = (first.unwrap_or(0), self.current_epoch());
         match may_begin(wanted, self.retirement.as_ref(), first, current) {
             Ok(()) => {
@@ -457,35 +430,27 @@ impl StateMachineInner {
 #[derive(Clone)]
 pub struct KeyStateMachine {
     pub(crate) inner: Arc<tokio::sync::Mutex<StateMachineInner>>,
+    /// Where the log has its secrets' keys. `None`: the log is in memory.
+    slots: Option<Arc<Slots>>,
 }
 
 impl KeyStateMachine {
-    pub(crate) fn new(inner: Arc<tokio::sync::Mutex<StateMachineInner>>) -> Self {
-        Self { inner }
+    pub(crate) fn new(
+        inner: Arc<tokio::sync::Mutex<StateMachineInner>>,
+        slots: Option<Arc<Slots>>,
+    ) -> Self {
+        Self { inner, slots }
     }
+}
+
+/// The groups keep their whole log (`I-K21`). A snapshot would be another copy of all keys.
+fn no_snapshots() -> io::Error {
+    io::Error::other("a key group makes and takes no snapshots")
 }
 
 impl RaftSnapshotBuilder<C> for KeyStateMachine {
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<C>, io::Error> {
-        let inner = self.inner.lock().await;
-        let snap = inner.snapshot();
-        let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
-        let snapshot_id = format!(
-            "snap-{}",
-            inner
-                .last_applied_log
-                .as_ref()
-                .map_or(0, openraft::LogId::index)
-        );
-        let meta = SnapshotMetaOf::<C> {
-            last_log_id: inner.last_applied_log,
-            last_membership: inner.last_membership.clone(),
-            snapshot_id,
-        };
-        Ok(openraft::storage::Snapshot {
-            meta,
-            snapshot: Cursor::new(data),
-        })
+        Err(no_snapshots())
     }
 }
 
@@ -515,6 +480,13 @@ impl RaftStateMachine<C> for KeyStateMachine {
                     KeyResponse::Ok
                 }
             };
+            // The state has let go of them. Who asked is told when the log has too.
+            let to_erase = std::mem::take(&mut inner.to_erase);
+            if let Some(slots) = &self.slots {
+                for owner in to_erase {
+                    slots.erase(owner)?;
+                }
+            }
             if let Some(responder) = responder {
                 responder.send(response);
             }
@@ -530,68 +502,14 @@ impl RaftStateMachine<C> for KeyStateMachine {
 
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMetaOf<C>,
-        snapshot: <C as openraft::RaftTypeConfig>::SnapshotData,
+        _: &SnapshotMetaOf<C>,
+        _: <C as openraft::RaftTypeConfig>::SnapshotData,
     ) -> Result<(), io::Error> {
-        let data = snapshot.into_inner();
-        let snap: KeySnapshot = serde_json::from_slice(&data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut inner = self.inner.lock().await;
-        inner.epochs.clear();
-        for se in &snap.epochs {
-            let mut material = [0u8; 32];
-            let len = se.key_material.len().min(32);
-            material[..len].copy_from_slice(&se.key_material[..len]);
-            inner.epochs.push(EpochEntry {
-                key: Arc::new(SystemMasterKey::new(material, KeyEpoch(se.epoch))),
-                is_current: se.is_current,
-                migration_complete: se.migration_complete,
-            });
-        }
-        inner.tenants = snap
-            .tenants
-            .iter()
-            .map(|t| {
-                (
-                    t.tenant,
-                    TenantEntry {
-                        keks: t.keks.iter().map(|(n, k)| (*n, key32(k))).collect(),
-                        wrapped_root: t.wrapped_root.clone(),
-                    },
-                )
-            })
-            .collect();
-        inner.shredded = snap.shredded.iter().copied().collect();
-        inner.shred_requests = snap
-            .shred_requests
-            .iter()
-            .map(|r| (r.id, r.clone()))
-            .collect();
-        inner.profile.clone_from(&snap.profile);
-        inner.retirement.clone_from(&snap.retirement);
-        inner.quiet = snap.quiet;
-        inner.own_keys = snap.own_keys.into_iter().collect();
-        inner.last_applied_log = meta.last_log_id;
-        inner.last_membership = meta.last_membership.clone();
-        Ok(())
+        Err(no_snapshots())
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<C>>, io::Error> {
-        let inner = self.inner.lock().await;
-        let Some(ref last) = inner.last_applied_log else {
-            return Ok(None);
-        };
-        let snap = inner.snapshot();
-        let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
-        let meta = SnapshotMetaOf::<C> {
-            last_log_id: Some(*last),
-            last_membership: inner.last_membership.clone(),
-            snapshot_id: format!("snap-{}", last.index()),
-        };
-        Ok(Some(openraft::storage::Snapshot {
-            meta,
-            snapshot: Cursor::new(data),
-        }))
+        Ok(None)
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -630,31 +548,38 @@ mod tests {
         sm
     }
 
-    /// A member that is given the state instead of the log would make whole keys for a tenant
-    /// that takes its own, or hand out its halves without saying so (ADR-028).
+    /// A snapshot would have all keys in it, where no slot is over them.
     #[tokio::test]
-    async fn a_snapshot_has_what_is_said_about_a_tenants_own_key() {
-        let mut sm = StateMachineInner::new();
-        let step = own_key::Step::Mark { at_ms: 1 };
-        let _ = sm.apply_command(&KeyCommand::OwnKey {
-            tenant: tenant(),
-            step,
-        });
-        assert_eq!(sm.own_keys.len(), 1);
-        let copy = |sm| KeyStateMachine::new(Arc::new(tokio::sync::Mutex::new(sm)));
-        let taken = copy(sm).build_snapshot().await.unwrap();
-        let mut other = copy(StateMachineInner::new());
-        let installed = other.install_snapshot(&taken.meta, taken.snapshot);
-        installed.await.unwrap();
-        let made = other.inner.lock().await.apply_command(&create());
-        assert!(matches!(made, KeyResponse::OwnKeyAwaited), "{made}");
+    async fn the_group_makes_and_takes_no_snapshot() {
+        let inner = Arc::new(tokio::sync::Mutex::new(sm_with_tenant()));
+        let mut sm = KeyStateMachine::new(inner, None);
+        assert!(sm.get_current_snapshot().await.unwrap().is_none());
+        assert!(sm.build_snapshot().await.is_err());
+    }
 
-        // One of an earlier version has no such field.
-        let snap = serde_json::to_value(StateMachineInner::new().snapshot()).unwrap();
-        let mut old = snap.as_object().unwrap().clone();
-        old.remove("own_keys").unwrap();
-        let old: KeySnapshot = serde_json::from_value(old.into()).unwrap();
-        assert_eq!(old.own_keys, Vec::new());
+    /// ADR-003, "Destroying the key": in the log of a member that has erased them already the
+    /// secrets are empty. The state comes out the same but for the keys.
+    #[test]
+    fn a_key_that_is_gone_is_no_key_of_zeros() {
+        let mut sm = StateMachineInner::new();
+        for (epoch, bytes) in [(1, vec![]), (2, vec![7; 31]), (3, vec![7; 32])] {
+            let _ = sm.apply_command(&KeyCommand::CreateEpoch {
+                epoch,
+                key_material: bytes,
+            });
+        }
+        let has: Vec<bool> = sm.epochs.iter().map(|e| e.key.is_some()).collect();
+        assert_eq!((has, sm.current_epoch()), (vec![false, false, true], 3));
+        let gone = |epoch| KeyCommand::RotateTenantKek {
+            tenant: tenant(),
+            epoch,
+            kek: vec![],
+            wrapped_root: vec![],
+        };
+        let mut sm = sm_with_tenant();
+        assert!(matches!(sm.apply_command(&gone(2)), KeyResponse::Epoch(2)));
+        let keks = &sm.tenants.get(&tenant()).unwrap().keks;
+        assert!(keks[0].1.is_some() && keks[1].1.is_none());
     }
 
     /// With a tenant's keys goes what was said about its own, the wrapped share included.
@@ -686,13 +611,13 @@ mod tests {
             .epochs
             .iter()
             .filter(|e| e.is_current)
-            .map(|e| e.key.epoch.0)
+            .map(|e| e.epoch.0)
             .collect();
         assert_eq!(current, vec![1]);
     }
 
     /// ADR-003 Rev 3: the group keeps in mind what is being retired, and every
-    /// epoch stays usable. A snapshot carries it.
+    /// epoch stays usable.
     #[test]
     fn a_retirement_goes_on_until_it_is_cancelled() {
         let mut sm = StateMachineInner::new();
@@ -719,7 +644,7 @@ mod tests {
         assert!(refused(
             sm.apply_command(&KeyCommand::RetireEpochs(up_to(1)))
         ));
-        assert_eq!(sm.snapshot().retirement, Some(up_to(2)));
+        assert_eq!(sm.retirement, Some(up_to(2)));
         assert_eq!(sm.epochs.len(), 3, "no key is destroyed");
 
         let says = |of: &Retirement, has_nothing, at_ms| KeyCommand::StorageSaid {
@@ -739,7 +664,7 @@ mod tests {
             last_ms: 7,
             lasted_ms: 2,
         });
-        assert_eq!(sm.snapshot().quiet, quiet);
+        assert_eq!(sm.quiet, quiet);
 
         let another = KeyCommand::CancelRetirement { id: up_to(1).id };
         assert!(refused(sm.apply_command(&another)));
@@ -748,6 +673,93 @@ mod tests {
         assert!(matches!(sm.apply_command(&this), KeyResponse::Ok));
         assert_eq!(sm.retirement, None);
         assert_eq!(sm.quiet, None, "the next one begins anew");
+    }
+
+    /// Only what is being retired is destroyed, while the group holds that nobody has anything
+    /// under it, and only once.
+    #[test]
+    fn epochs_are_destroyed_only_when_nobody_needs_them() {
+        let mut sm = StateMachineInner::new();
+        for epoch in [1, 2, 4] {
+            let _ = sm.apply_command(&KeyCommand::CreateEpoch {
+                epoch,
+                key_material: vec![7; 32],
+            });
+        }
+        let id = uuid::Uuid::from_u128;
+        let refused = |answer| matches!(answer, KeyResponse::RetirementRefused(_));
+        let retire = |n, up_to| {
+            KeyCommand::RetireEpochs(Retirement {
+                id: id(n),
+                up_to,
+                by: "CN=ops".into(),
+                reason: "a laptop was lost".into(),
+                at_ms: 1,
+            })
+        };
+        let says = |n, has_nothing| KeyCommand::StorageSaid {
+            id: id(n),
+            has_nothing,
+            at_ms: 5,
+        };
+        let destroy_since = |n, since_ms| KeyCommand::DestroyEpochs {
+            id: id(n),
+            since_ms,
+        };
+        let destroy = |n| destroy_since(n, 5);
+        assert!(refused(sm.apply_command(&destroy(1))), "no retirement");
+        let _ = sm.apply_command(&retire(1, 2));
+        assert!(refused(sm.apply_command(&destroy(1))), "nobody has spoken");
+        let _ = sm.apply_command(&says(1, true));
+        assert!(refused(sm.apply_command(&destroy(2))), "another one");
+        let _ = sm.apply_command(&says(1, false));
+        assert!(
+            refused(sm.apply_command(&destroy(1))),
+            "a node found something"
+        );
+        assert_eq!((sm.epochs.len(), sm.to_erase.len()), (3, 0));
+
+        let _ = sm.apply_command(&says(1, true));
+        assert!(
+            refused(sm.apply_command(&destroy_since(1, 4))),
+            "the days have begun anew since it was judged"
+        );
+        for _ in 0..2 {
+            let done = sm.apply_command(&destroy(1));
+            assert!(matches!(done, KeyResponse::EpochsDestroyed(2)), "{done}");
+        }
+        let left: Vec<u64> = sm.epochs.iter().map(|e| e.epoch.0).collect();
+        assert_eq!((left, sm.current_epoch()), (vec![4], 4));
+        assert_eq!((&sm.retirement, sm.quiet), (&None, None));
+        assert_eq!(sm.to_erase, [1, 2].map(Owner::Epoch));
+
+        // The next one goes on from there, past a number that no epoch got.
+        assert!(refused(sm.apply_command(&retire(3, 2))), "gone already");
+        let _ = sm.apply_command(&KeyCommand::CreateEpoch {
+            epoch: 5,
+            key_material: vec![7; 32],
+        });
+        let _ = sm.apply_command(&retire(3, 4));
+        let _ = sm.apply_command(&says(3, true));
+        sm.to_erase.clear();
+        let _ = sm.apply_command(&destroy(3));
+        assert_eq!(sm.to_erase, [3, 4].map(Owner::Epoch));
+        assert!(
+            refused(sm.apply_command(&destroy(1))),
+            "only the last is known"
+        );
+
+        // Such a retirement is refused, so none should be there. If one is, the key stays.
+        sm.retirement = Some(Retirement {
+            id: id(4),
+            up_to: 5,
+            by: "CN=ops".into(),
+            reason: String::new(),
+            at_ms: 1,
+        });
+        let _ = sm.apply_command(&says(4, true));
+        assert!(refused(sm.apply_command(&destroy(4))), "the current one");
+        assert_eq!(sm.current_epoch(), 5);
     }
 
     /// I-K6: a rotation goes forward. What was sealed since would have to be
@@ -792,7 +804,7 @@ mod tests {
             KeyResponse::RotationRefused { current: 1 }
         ));
         assert_eq!(sm.epochs.len(), 1);
-        assert_eq!(sm.epochs[0].key.material(), &[7; 32]);
+        assert_eq!(sm.epochs[0].key.as_ref().unwrap().material(), &[7; 32]);
     }
 
     /// #373 item 4: only the next epoch rotates; a stale, repeated or

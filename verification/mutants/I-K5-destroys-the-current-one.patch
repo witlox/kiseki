@@ -1,0 +1,14 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -243,10 +243,7 @@
+             return KeyResponse::RetirementRefused(why.into());
+         }
+         let up_to = of.up_to;
+-        if up_to >= self.current_epoch() {
+-            let why = "the current epoch is one of them";
+-            return KeyResponse::RetirementRefused(why.into());
+-        }
++        /* */
+         self.epochs.retain(|e| e.epoch.0 > up_to);
+         let before = self.destroyed.map_or(0, |(_, up_to)| up_to);
+         // Also those of an entry that was refused.

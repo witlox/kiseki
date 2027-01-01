@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -68,7 +68,7 @@
+ 
+ /// A key in an entry, or `None` if it is destroyed. Who makes an entry gives 32 bytes.
+ fn whole(bytes: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+-    bytes.try_into().ok().map(Zeroizing::new)
++    Some(Zeroizing::new(bytes.try_into().unwrap_or([0; 32])))
+ }
+ 
+ fn locked(bytes: &[u8]) -> Option<LockedSecret32> {

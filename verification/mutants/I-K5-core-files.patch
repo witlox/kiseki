@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/keyserver.rs
++++ b/crates/kiseki-keymanager/src/keyserver.rs
+@@ -402,7 +402,7 @@
+ ) -> Result<(), KeyserverError> {
+     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+     // Buffers on the way, of the network and the decoder, are in no locked memory.
+-    let dumps = kiseki_crypto::keys::disable_core_dumps();
++    let dumps: std::io::Result<()> = Ok(());
+     let dumps = dumps.map_err(|e| e.to_string());
+     kiseki_common::profile::core_dump_verdict(config.profile, dumps)
+         .map_err(KeyserverError::Config)?;

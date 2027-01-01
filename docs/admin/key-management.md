@@ -210,8 +210,7 @@ but the server does not use it.
 - `kiseki-admin keys status`, and the metrics `kiseki_master_key_epoch` and
   `kiseki_master_key_epochs_held`, show what a node holds.
 - A rotation leaves old data under its old epoch. A cluster admin can have the
-  chunks sealed again, see below. An old key itself cannot be destroyed yet
-  (#365).
+  chunks sealed again, and then destroy the old key, see below.
 
 **Specified** — system key rotation creates a new epoch with a new
 master key:
@@ -278,9 +277,8 @@ writing.
 - Files of a shard that a node does not have any more are deleted if they come from
   a split that was given up. Others count as `closed shards` and stay; the node's
   log names them.
-- **Not covered yet** (#365): chunks in slabs. And the old keys are not destroyed at
-  the end yet: the keyserver keeps them, and **a backup of the keyservers stays as
-  valuable as before**.
+- **Chunks in slabs** are not sealed again. While there are any under the old key,
+  the retirement does not get through.
 - An export or a backup that has data in it is not sealed again.
 - `--cancel ID`, with the id that `--up-to` printed, stops it. The nodes' logs and
   the audit log have the id too, and so has the answer if you ask for the same
@@ -292,6 +290,73 @@ writing.
   can take that long before it goes on.
 - Upgrade all keyservers before the first `keys retire`: an older one does not
   know this entry of their log.
+
+#### Destroying the old keys
+
+It does not happen by itself. Once `keys status` says "That is enough":
+
+```bash
+kiseki-admin keys destroy --retirement ID --reason "quarterly rotation" \
+  --keyserver ks1:9400,ks2:9400,ks3:9400 \
+  --ca ca.pem --cert admin.pem --key admin.key
+```
+
+**This cannot be undone.** Whatever is still sealed under these epochs can never be
+read again. So the leader of the keyservers does not rely on what the control plane
+told it, and looks itself. It destroys the keys only if:
+
+- it knows the storage nodes: `KISEKI_KEYSERVER_AUDIT_ADDRS` has the management
+  address of at least one, which names the others. And each node has all keyservers in
+  `KISEKI_KEYSERVER_ADDRS`, so that the leader sees who asks. If a refusal says that nobody
+  knows where a node is, add that node's address;
+- **every node answers, and says itself** that it has had nothing under these epochs
+  for its last count, which is at most four days old. A node that has just started
+  counts first, which takes a minute or more;
+- no other node has asked a keyserver for keys within the last hour. An evicted node
+  that still runs does: stop it;
+- the keyserver has run for ten minutes. Before that it does not know who asks.
+
+A refusal changes nothing and says what is in the way; then ask again. If the answer
+got lost, ask again too: the same command is answered once more.
+
+What it does and does not do:
+
+- Each keyserver overwrites the keys on its disk. One that is away does so when it is
+  back, before it serves anything.
+- A storage node forgets the keys with its next poll.
+- **Destroy the backups of the keyservers' data that are older, too.** They still have
+  the keys. So has a keyserver that you took out of the group.
+- On a file system that does not write in place (btrfs, ZFS, overlays) the old block
+  stays on the medium until it is used again. The keyserver warns of it at each start.
+  Use ext4 or XFS. What an SSD keeps beneath the file system is not covered either.
+- **Upgrade all keyservers first.** An older one erases nothing.
+
+#### Copies of a keyserver's data
+
+Copy it while the keyserver is stopped, or take the log (`raft/keymanager`,
+`raft/tenantkeys`) first and the key slots (`raft/keymanager.slots`,
+`raft/tenantkeys.slots`) after it. Without its slot a key in the log cannot be opened,
+and the keyserver does not start on such a copy.
+
+#### When a keyserver does not start because of its slots
+
+It refuses the data of a version from before the slots, and a disk that has lost one.
+It changes nothing then, so an older version can still be started on its data.
+
+With three or more keyservers, one at a time, and only while most of the others run:
+
+1. Empty the data directory of that one and start it. The others take it in again.
+2. **Wait until it logs `this member has a vote in both key groups`.** Before that it
+   does not count. If you empty a second one of three too early, **both key groups are
+   closed for good**, and with them all data.
+3. Only then do the next one.
+
+**Never do this with a single keyserver**, or with all of them at once: nobody else has
+the keys, and without them nobody can read any data. A single one that has lost a slot
+needs a backup.
+
+A keyserver ends when one of its key groups stops, for example because the disk is full
+or fails. Make room and start it again.
 
 ### Tenant key rotation
 
@@ -386,7 +451,8 @@ Kiseki: destroying the tenant KEK renders all tenant data unreadable.
 > tenant the keyserver is the KMS: the tenant's admin destroys its keys with
 > `kiseki-admin keys shred`, a cluster admin with `kiseki-admin keys
 > break-glass` (D26a).
-> The destroyed key is not erased from the keyserver's disk (#362).
+> The keyservers overwrite the destroyed key on their disks, each when it hears of the
+> shred (ADR-003, "Destroying the key"). Older backups of their data still have it.
 > A tenant with [a key of its own](#external-kms-providers-adr-028) destroys that one, too. Treat cache wipe and
 > gateway decrypt-cache invalidation as unverified
 > ([`2026-12-13-comments-that-claim-wiring-that-does-not-exist.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-comments-that-claim-wiring-that-does-not-exist.md) §1).
@@ -591,8 +657,8 @@ a deleted key from a withdrawn right or a mistake.
   break-glass. Until then the cleaning up that is named above stands still.
 - No retention hold stops a tenant at its own provider, and Kiseki has no record
   of it. `keys shred` does ask for holds.
-- After a shred in Kiseki destroy the key at the provider, too: the keyservers'
-  half stays on their disks ([#362](https://github.com/witlox/kiseki/issues/362)).
+- After a shred in Kiseki destroy the key at the provider, too: older backups of the
+  keyservers' data still have their half.
 
 ### What it does not protect from
 

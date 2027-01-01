@@ -2391,6 +2391,7 @@ dependencies = [
  "kiseki-tracing",
  "kiseki-transport",
  "openraft",
+ "postcard",
  "prometheus",
  "proptest",
  "rcgen",

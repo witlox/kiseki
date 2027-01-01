@@ -164,13 +164,23 @@ fn only_the_node_that_was_asked_fills_it_and_only_once() {
     };
     assert!(there.take(&other).is_err());
     assert!(there.fill(2, share(1, "a"), 0).is_err(), "another proposal");
-    for wrapped in [Vec::new(), vec![0; LONGEST_SHARE + 1]] {
-        let none = Share {
-            wrapped,
-            check: [1; 32],
-        };
-        assert!(there.fill(1, none, 0).is_err());
-    }
+    let too_long = Share {
+        wrapped: vec![0; LONGEST_SHARE + 1],
+        check: [1; 32],
+    };
+    assert!(there.fill(1, too_long, 0).is_err());
+    let fill = |share| Step::Fill {
+        id: id(1),
+        secret: [7; 32],
+        share,
+        by: "node-1".into(),
+        at_ms: 0,
+    };
+    let gone = Share {
+        wrapped: Vec::new(),
+        check: [1; 32],
+    };
+    assert!(!fill(gone).is_whole() && fill(share(1, "a")).is_whole());
     there.fill(1, share(1, "a"), 0).unwrap();
     there.fill(1, share(1, "a"), 0).unwrap();
     assert!(there.fill(1, share(2, "a"), 0).is_err());

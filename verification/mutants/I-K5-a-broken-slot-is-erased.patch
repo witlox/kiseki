@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/slots.rs
++++ b/crates/kiseki-keymanager/src/raft/slots.rs
+@@ -191,7 +191,7 @@
+         match self.read(owner)? {
+             Slot::Live(key) => Ok(Some(key)),
+             Slot::Erased => Ok(None),
+-            Slot::Damaged => self.is_damaged(owner).map(|()| None),
++            Slot::Damaged => Ok(None),
+         }
+     }
+ 

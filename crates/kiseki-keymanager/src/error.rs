@@ -10,6 +10,10 @@ pub enum KeyManagerError {
     #[error("epoch not found: {0:?}")]
     EpochNotFound(KeyEpoch),
 
+    /// The epoch's key was destroyed by a cluster admin (ADR-003 Rev 3). Nobody has it.
+    #[error("the key of this epoch was destroyed: {0:?}")]
+    EpochDestroyed(KeyEpoch),
+
     /// Key generation failed (CSPRNG failure).
     #[error("key generation failed")]
     KeyGenerationFailed,
@@ -63,9 +67,11 @@ impl From<KeyManagerError> for KisekiError {
             | KeyManagerError::OwnKeyAwaited => {
                 KisekiError::Retriable(RetriableError::KeyManagerUnavailable)
             }
-            KeyManagerError::EpochNotFound(epoch) => KisekiError::Permanent(
-                PermanentError::InvariantViolation(format!("epoch {epoch:?} not found")),
-            ),
+            KeyManagerError::EpochNotFound(epoch) | KeyManagerError::EpochDestroyed(epoch) => {
+                KisekiError::Permanent(PermanentError::InvariantViolation(format!(
+                    "epoch {epoch:?} not found"
+                )))
+            }
             KeyManagerError::KeyGenerationFailed => KisekiError::Permanent(
                 PermanentError::InvariantViolation("key generation failed".into()),
             ),
