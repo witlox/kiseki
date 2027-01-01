@@ -289,6 +289,7 @@ verification/
 ├── unbound-steps-ceiling.txt                      # Shrink-only ceiling for the above
 ├── self-witnessing-steps.py                       # `make check` gate: no BDD Then step asserts on state it wrote itself
 ├── self-witnessing-inert-baseline.txt             # Baseline for the above
+├── mutant-patches.py                              # `make check` gate: every planted bug in mutants/ still fits the code; `--remake <base>` writes stale ones anew
 ├── inplace_shard_inline_threshold/                # Unit 1:  crates/kiseki-log/src/shard_inline_threshold.rs
 ├── inplace_pool_capacity_thresholds/              # Unit 2:  crates/kiseki-chunk/src/device.rs
 ├── inplace_format_versioning/                     # Unit 3:  crates/kiseki-common/src/versioning.rs

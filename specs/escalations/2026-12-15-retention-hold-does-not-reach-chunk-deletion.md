@@ -1,6 +1,10 @@
 # An accepted retention hold does not reach chunk deletion
 
-**Status** (2026-12-18): **resolved for the interim rule** (D28e, ADR-051
+**Status** (2027-01-02): **partly open.** Holds stop a chunk's removal (I-C2b ENFORCED).
+Left: reclaim per namespace is not built, so a hold that was set by hand stops all
+reclaim in the cluster.
+
+**Earlier status** (2026-12-18): **resolved for the interim rule** (D28e, ADR-051
 rev 2 Alternative C). An accepted hold is now recorded in the
 control-plane Raft, and every node's reclaim fence refuses physical
 reclaim while any hold exists. The owed real-cluster scenario exists and

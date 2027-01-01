@@ -1,6 +1,8 @@
 # Clause (R)/(T): shipped reads bypass views
 
-**Status** (2026-12-26): **the lemmas hold on the shipped path**; GH #337 is
+**Status** (2027-01-02): **closed.** GH #337 is closed.
+
+**Earlier status** (2026-12-26): **the lemmas hold on the shipped path**; GH #337 is
 still open. `I-V1`, `I-V2`, `I-V3`, `I-V5` and `I-L4` are ENFORCED: the view
 is the composition store with its hydrator (D27a), and it is a consumer of the
 log. Read pins (`I-V4`) are not built, by the owner's decision (GH #333).

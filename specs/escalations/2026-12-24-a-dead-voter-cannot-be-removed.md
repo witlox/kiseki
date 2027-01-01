@@ -1,6 +1,9 @@
 # A dead voter cannot be removed
 
-**Status:** the part without loss is built (ADR-047 R3-9, 2026-12-24); the part with possible loss is decided (owner, 2026-12-26: allowed, with two operators) and built (R3-13, 2026-12-28). Raised 2026-12-24, adversary gate 2 of `I-L16` slice A. **To:** owner (what a forced removal may
+**Status** (2027-01-02): **closed.** Both parts are merged: R3-9, and the forced removal
+by two admins, R3-13 (#656).
+
+**Earlier status:** the part without loss is built (ADR-047 R3-9, 2026-12-24); the part with possible loss is decided (owner, 2026-12-26: allowed, with two operators) and built (R3-13, 2026-12-28). Raised 2026-12-24, adversary gate 2 of `I-L16` slice A. **To:** owner (what a forced removal may
 lose), architect, implementer. **Severity:** high for availability; nothing acknowledged is lost.
 **Found by:** reading.
 
