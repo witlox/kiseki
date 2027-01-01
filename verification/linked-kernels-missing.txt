@@ -4,9 +4,6 @@
 # that it decides; `specs/implementation/enforcement-parity.md`, Phase 30, has
 # the order. Lines only leave this file, and with the last one the file goes.
 
-# Staging into the client's cache (I-CC11)
-kiseki_client::client_cache_kernel::staging_within_bounds
-
 # An external KMS (I-K16)
 kiseki_crypto::key_epoch_dedup_kernel::circuit_breaker_allows_request
 

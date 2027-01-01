@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -533,7 +533,7 @@
+         // What was given up meanwhile has the pool leave, too.
+         let is_late = state.is_closed || state.wipes != wipes;
+         state.pool = Some(Arc::clone(&pool));
+-        if is_late {
++        if is_late && false {
+             self.give_up(&mut state);
+             return None;
+         }

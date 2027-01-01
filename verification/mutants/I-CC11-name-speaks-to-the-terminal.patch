@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/bin/client/stage.rs
++++ b/crates/kiseki-client/src/bin/client/stage.rs
+@@ -326,7 +326,7 @@
+ 
+ /// A name can hold what a terminal would obey.
+ fn plain(path: &str) -> String {
+-    path.chars().flat_map(char::escape_debug).collect()
++    path.to_owned()
+ }
+ 
+ #[cfg(test)]

@@ -1,0 +1,17 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -380,12 +380,12 @@
+         let keep = move || {
+             // Until it is on the disk, also if nobody waits for that any more.
+             let _one = one;
+-            let sealed = pool.seal(part, &got.data, &got.sha256, true);
++            let sealed = pool.seal(part, &got.data, &got.sha256, false);
+             // What waits for the disk has no content (K11).
+             drop(got);
+             sealed.and_then(|sealed| pool.put(&sealed))?;
+             // It may be there because it was read.
+-            pool.pin(&part).then_some(()).ok_or(NotKept::NoRoom)
++            Ok(())
+         };
+         match apart(keep).await {
+             Some(Ok(())) => Ok(true),

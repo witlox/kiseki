@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -479,7 +479,7 @@
+         };
+         let told = answer(stream, &says, &[]);
+         // Nothing is staged in it any more, and nobody gets it.
+-        if self.0.hands_over && self.has_nothing(pool) {
++        if self.0.hands_over && self.has_nothing(pool) && false {
+             self.0.ended.send_if_modified(|ended| {
+                 let is_first = ended.is_none();
+                 ended.get_or_insert(Ended::Released);

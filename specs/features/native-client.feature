@@ -136,9 +136,9 @@ Feature: Native Client — Client-side library with FUSE, encryption, and transp
   # =====================================================================
 
   # @unit scenarios moved to crate-level unit tests:
-  # "Pinned mode stages a dataset" → kiseki-client/src/staging.rs::pinned_mode_stages_dataset_with_manifest
-  # "Staging handoff" → kiseki-client/src/staging.rs::staging_handoff_pool_adoption
-  # "Staging beyond capacity" → kiseki-client/src/staging.rs::staging_beyond_capacity_no_eviction
+  # "Pinned mode stages a dataset", "Staging handoff", "Staging beyond capacity"
+  #   → multi-node-raft.feature, "A dataset is fetched before a job…", and
+  #   kiseki-client/src/disk_cache/tests/staging.rs
 
   # What a client may keep: multi-node-raft.feature, "A client is told what it may keep" (I-CC9)
 

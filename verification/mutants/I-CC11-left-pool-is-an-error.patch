@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/bin/client/stage.rs
++++ b/crates/kiseki-client/src/bin/client/stage.rs
+@@ -306,7 +306,7 @@
+         }
+     }
+     // They say nothing against the one that was meant.
+-    if !is_any {
++    if !is_any || !others.is_empty() {
+         wrong.append(&mut others);
+     }
+     if wrong.is_empty() {

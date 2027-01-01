@@ -18,13 +18,17 @@ use pyo3::prelude::*;
 
 use crate::advisory::ClientAdvisory;
 use crate::cache::{CacheConfig, CacheManager, CacheMode};
-use crate::staging::{StagingConfig, StagingManager};
+
+fn no_staging() -> PyErr {
+    pyo3::exceptions::PyNotImplementedError::new_err(
+        "this library does not stage: see `kiseki-client stage`",
+    )
+}
 
 /// Python-facing Kiseki client.
 #[pyclass]
 pub struct Client {
     cache: CacheManager,
-    staging: StagingManager,
     advisory: ClientAdvisory,
 }
 
@@ -59,49 +63,30 @@ impl Client {
         };
         let cache = CacheManager::new(&config)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        let staging = StagingManager::new(None, StagingConfig::default());
         let advisory = ClientAdvisory::new();
 
-        Ok(Self {
-            cache,
-            staging,
-            advisory,
-        })
+        Ok(Self { cache, advisory })
     }
 
-    /// Stage a dataset into the local cache.
-    ///
-    /// Not built: nothing would be fetched, so it does not say that it was.
+    /// Not built, and it says so. `kiseki-client stage` fetches a dataset for a mount.
     #[allow(clippy::unused_self)] // It is a method in Python.
     fn stage(&mut self, _namespace_path: &str) -> PyResult<()> {
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
-            "staging fetches nothing yet",
-        ))
+        Err(no_staging())
     }
 
-    /// Check staging status.
-    fn stage_status(&self) -> Vec<String> {
-        self.staging
-            .list()
-            .iter()
-            .map(|d| d.namespace_path.clone())
-            .collect()
+    #[allow(clippy::unused_self)]
+    fn stage_status(&self) -> PyResult<Vec<String>> {
+        Err(no_staging())
     }
 
-    /// Release a staged dataset.
-    fn release(&mut self, namespace_path: &str) {
-        let chunks = self.staging.release(namespace_path);
-        for chunk_id in &chunks {
-            self.cache.invalidate_chunk(chunk_id);
-        }
+    #[allow(clippy::unused_self)]
+    fn release(&mut self, _namespace_path: &str) -> PyResult<()> {
+        Err(no_staging())
     }
 
-    /// Release all staged datasets.
-    fn release_all(&mut self) {
-        let chunks = self.staging.release_all();
-        for chunk_id in &chunks {
-            self.cache.invalidate_chunk(chunk_id);
-        }
+    #[allow(clippy::unused_self)]
+    fn release_all(&mut self) -> PyResult<()> {
+        Err(no_staging())
     }
 
     /// Get cache statistics.

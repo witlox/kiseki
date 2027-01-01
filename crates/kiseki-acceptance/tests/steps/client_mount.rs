@@ -241,12 +241,25 @@ pub(super) async fn mount_with(
     bucket: &str,
     options: &[&str],
 ) -> ClientMount {
+    mount_with_env(w, node, tenant, bucket, options, &[]).await
+}
+
+/// As [`mount_with`], with more in its environment.
+pub(super) async fn mount_with_env(
+    w: &KisekiWorld,
+    node: u64,
+    tenant: uuid::Uuid,
+    bucket: &str,
+    options: &[&str],
+    env: &[(&str, String)],
+) -> ClientMount {
     let (dir, [ca, cert, key]) = certificate(w, tenant);
     let args = ["--ca", &ca, "--cert", &cert, "--key", &key];
     let args = [&args[..], &["--namespace", bucket], options].concat();
     let port = tls_cluster(w).node(node).ports.native_tcp;
-    let env = [("KISEKI_KEY_HEALTH_INTERVAL_MS", "1000".to_owned())];
-    let mounted = try_mount(port, &args, &env).await;
+    let mut all = vec![("KISEKI_KEY_HEALTH_INTERVAL_MS", "1000".to_owned())];
+    all.extend_from_slice(env);
+    let mounted = try_mount(port, &args, &all).await;
     let mut mount = mounted.unwrap_or_else(|why| panic!("no mount of {bucket}: {why}"));
     mount.certs = Some(dir);
     mount

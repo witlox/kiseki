@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -272,7 +272,7 @@
+             };
+             let asked = self.0.remote.ask("read_dir", &request, &[]);
+             let (part, _): (np::ReadDirResponse, _) = asked.await?;
+-            let more = part.more && !part.entries.is_empty();
++            let more = part.more && part.entries.is_empty();
+             if let Some(last) = part.entries.last() {
+                 after.clone_from(&last.name);
+             }

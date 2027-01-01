@@ -63,7 +63,7 @@ modes the admin allows (ADR-031 §2, §5):
 
 | Mode | Behaviour | Use case |
 |---|---|---|
-| **Pinned** | Retained against eviction until explicit release; populated by staging (not built yet) | Declared datasets: training epochs, model weights |
+| **Pinned** | Retained against eviction until explicit release; populated by staging | Declared datasets: training epochs, model weights |
 | **Organic** | What was not used for longest goes first (default) | Mixed workloads |
 | **Bypass** | No caching; every read goes to canonical | Streaming ingest, one-shot scans, checkpoint writes |
 
@@ -89,34 +89,18 @@ time for which a version counts, and whether staging is allowed.
 
 ## Staging
 
-Staging pre-fetches a dataset into L2 with pinned retention (glossary:
-*Staging*; ADR-031 §6). It is used by a Slurm prolog, Lattice, or by
-hand:
+Staging fetches a dataset into a pool before a job (ADR-031 §12 K10):
 
-```
-kiseki-client stage --dataset /path/to/data
-```
+1. `kiseki-client stage` asks a node for the policy, which has to allow it.
+2. It walks the tree, ten levels and 100,000 files at most, and fetches each file at its current version.
+   Either all of it is there, or nothing is left.
+3. What is staged is never evicted. It goes when it is released, when the pool ends, or with the key.
+4. It listens on a socket in the pool's directory. The mount that has the pool's id asks there, and gets
+   the lock, the socket, the key and the list. The staging program writes nothing any more, and ends. The
+   mount seals what it keeps itself under a key of its own.
 
-1. Enumerate the compositions under a namespace path recursively. The
-   walk is bounded at `max_staging_depth` 10 and `max_staging_files`
-   100,000.
-2. Fetch every chunk from canonical and verify its content address.
-3. Store the chunks in L2 with pinned retention.
-4. Write a manifest of the staged compositions and chunk IDs.
-
-Staging is idempotent and resumable. The staged set is a
-**point-in-time snapshot**: it does not follow later changes in
-canonical. To pick up updates, release and re-stage (I-CC11).
-
-### Pool handoff
-
-The staging process and the workload may be different processes. A
-Slurm prolog stages, then the job runs (ADR-031 §6, I-CC8):
-
-1. The staging process creates the pool and holds its `flock`.
-2. The workload starts with `KISEKI_CACHE_POOL_ID=<pool_id>` and adopts
-   that pool, taking over the `flock`.
-3. The staging process sees the lock loss and exits.
+A staged file counts only while it is the current version (I-CC11 as amended, I-V3). `--refresh` fetches
+what has changed since.
 
 ---
 

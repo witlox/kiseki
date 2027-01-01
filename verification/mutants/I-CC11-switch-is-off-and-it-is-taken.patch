@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -474,7 +474,7 @@
+         if staged.is_some() && !terms.staging {
+             tracing::warn!("what was staged for this mount is not used: the policy does not allow staging any more");
+         }
+-        let staged = staged.filter(|_| terms.staging);
++        
+         let (namespace, this) = (self.0.remote.namespace.0, self.clone());
+         let begin = move || {
+             if let Some(id) = staged {

@@ -55,10 +55,7 @@ clamped to any tenant or cluster policy.
 
 | Method | What it does today |
 |--------|--------------------|
-| `stage(namespace_path) -> None` | Raises `NotImplementedError`: nothing would be fetched |
-| `stage_status() -> list[str]` | Staged paths (none, since `stage()` is not built) |
-| `release(namespace_path) -> None` | Removes a staged path |
-| `release_all() -> None` | Same, for all entries |
+| `stage`, `stage_status`, `release`, `release_all` | Raise `NotImplementedError`: use [`kiseki-client stage`](client-cache.md#staging) with a mount |
 | `cache_stats() -> CacheStatsView` | Counters of this client's cache instance |
 | `cache_mode() -> str` | `"pinned"`, `"organic"` or `"bypass"` |
 | `declare_workflow() -> int` | Returns a 128-bit workflow ID from a local `ClientAdvisory` session |
@@ -96,10 +93,7 @@ finally:
 The ADR-031 design gives the Python client the full cache and staging
 behaviour described in [Client Cache & Staging](client-cache.md):
 
-- **Staging** that resolves a namespace path to compositions, recursively
-  enumerates directories (up to depth 10 and 100,000 files), fetches and
-  verifies every chunk, and pins it in L2. Staging would be idempotent
-  and resumable.
+- **Staging** from Python. `kiseki-client stage` does it for a mount.
 - **Environment overrides** `KISEKI_CACHE_MODE`, `KISEKI_CACHE_DIR`,
   `KISEKI_CACHE_L1_MAX`, `KISEKI_CACHE_L2_MAX`, with constructor
   parameters taking priority. These variables are read today only by the
@@ -110,5 +104,3 @@ behaviour described in [Client Cache & Staging](client-cache.md):
 - **Advisory integration**: workflow IDs correlated with the server's
   `WorkflowAdvisoryService` for telemetry feedback. Today
   `declare_workflow()` makes a local ID only.
-- **Staging handoff** via a cache-pool ID (`KISEKI_CACHE_POOL_ID`). Not
-  present in code.

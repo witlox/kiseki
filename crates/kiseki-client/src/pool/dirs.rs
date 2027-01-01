@@ -3,20 +3,22 @@
 
 use std::fs::File;
 use std::io::{Error, ErrorKind, Write as _};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rustix::fs::{
-    flock, fstat, fstatvfs, mkdirat, openat, renameat, unlinkat, AtFlags, Dir, FlockOperation,
-    Mode, OFlags, CWD,
+    chmodat, flock, fstat, fstatvfs, mkdirat, openat, renameat, statat, unlinkat, AtFlags, Dir,
+    FlockOperation, Mode, OFlags, CWD,
 };
 
 const LOCK: &str = "lock";
 const SIZE: &str = "size";
 const PARTS: &str = "parts";
+const SOCKET: &str = "socket";
 /// How long a pool may be without its name or its lock before it counts as left.
 const MAKING: Duration = Duration::from_secs(600);
 const HERE: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
@@ -103,7 +105,7 @@ pub struct PoolDirs {
     pool: OwnedFd,
     parts: OwnedFd,
     size: File,
-    _lock: OwnedFd,
+    lock: OwnedFd,
 }
 
 impl PoolDirs {
@@ -141,8 +143,49 @@ impl PoolDirs {
             pool,
             parts,
             size,
-            _lock: lock,
+            lock,
         })
+    }
+
+    /// The pool `id` in `dir`, which `lock` came with.
+    pub fn take_over(dir: &Path, id: &str, lock: OwnedFd) -> std::io::Result<Self> {
+        let above = Arc::new(walk(dir, true)?);
+        let pool = open_own(&above, id)?;
+        let flags = HERE | OFlags::RDONLY | OFlags::NONBLOCK;
+        let there = fstat(openat(&pool, LOCK, flags, Mode::empty())?)?;
+        let given = fstat(&lock)?;
+        if (there.st_dev, there.st_ino) != (given.st_dev, given.st_ino) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        // It has it already, or nobody does.
+        flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+        let size = openat(&pool, SIZE, HERE | OFlags::WRONLY, Mode::empty())?;
+        let parts = open_dir(pool.as_fd(), PARTS)?;
+        Ok(Self {
+            above,
+            removed: AtomicU64::new(0),
+            id: id.to_owned(),
+            pool,
+            parts,
+            size: File::from(size),
+            lock,
+        })
+    }
+
+    pub fn lock(&self) -> BorrowedFd<'_> {
+        self.lock.as_fd()
+    }
+
+    pub fn listen(&self) -> std::io::Result<UnixListener> {
+        let door = UnixListener::bind(socket_in(&self.pool))?;
+        // Nobody else gets into the directory, whatever this is.
+        chmodat(
+            &self.pool,
+            SOCKET,
+            Mode::RUSR | Mode::WUSR,
+            AtFlags::empty(),
+        )?;
+        Ok(door)
     }
 
     pub fn id(&self) -> &str {
@@ -198,6 +241,43 @@ fn create(dir: &OwnedFd, name: &str) -> std::io::Result<OwnedFd> {
     Ok(openat(dir, name, flags, Mode::RUSR | Mode::WUSR)?)
 }
 
+/// A path to a socket is short, and one to a cache need not be.
+fn socket_in(pool: &OwnedFd) -> String {
+    format!("/proc/self/fd/{}/{SOCKET}", pool.as_raw_fd())
+}
+
+/// A pool of this user.
+fn open_own(above: &OwnedFd, id: &str) -> std::io::Result<OwnedFd> {
+    if is_pool(id) != Some(false) {
+        return Err(Error::new(ErrorKind::InvalidInput, "this is no pool's id"));
+    }
+    let pool = open_dir(above.as_fd(), id)?;
+    if fstat(&pool)?.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "another user's pool",
+        ));
+    }
+    Ok(pool)
+}
+
+/// To the program that has the pool `id` in `dir`.
+pub fn connect(dir: &Path, id: &str) -> std::io::Result<UnixStream> {
+    let pool = open_own(&walk(dir, true)?, id)?;
+    UnixStream::connect(socket_in(&pool))
+}
+
+/// The pools of this user in `dir` that have a socket.
+pub fn with_socket(dir: &Path) -> std::io::Result<Vec<String>> {
+    let above = walk(dir, true)?;
+    let mut all = names(&above, usize::MAX)?;
+    all.retain(|id| {
+        let pool = open_own(&above, id);
+        pool.is_ok_and(|pool| statat(&pool, SOCKET, AtFlags::SYMLINK_NOFOLLOW).is_ok())
+    });
+    Ok(all)
+}
+
 /// The names in a directory, without `.` and `..`, and `most` at most.
 fn names(dir: &OwnedFd, most: usize) -> std::io::Result<Vec<String>> {
     let mut all = Vec::new();
@@ -241,7 +321,7 @@ fn remove_pool(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    for file in [SIZE, LOCK] {
+    for file in [SOCKET, SIZE, LOCK] {
         match unlinkat(pool, file, AtFlags::empty()) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => {}
             Err(e) => return Err(e.into()),
@@ -252,8 +332,8 @@ fn remove_pool(
 
 /// Whether nothing is in it that a pool does not have.
 fn has_only_parts(pool: &OwnedFd) -> std::io::Result<bool> {
-    let is_ours = |name: &String| [LOCK, SIZE, PARTS].contains(&name.as_str());
-    if !names(pool, 4)?.iter().all(is_ours) {
+    let is_ours = |name: &String| [LOCK, SIZE, PARTS, SOCKET].contains(&name.as_str());
+    if !names(pool, 5)?.iter().all(is_ours) {
         return Ok(false);
     }
     let parts = match open_dir(pool.as_fd(), PARTS) {

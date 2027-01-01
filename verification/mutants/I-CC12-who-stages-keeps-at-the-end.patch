@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -724,7 +724,7 @@
+                 () = stop => None,
+             }
+         });
+-        self.cache.end();
++        std::mem::forget(self.cache.0.state.lock().pool.clone());
+         ended
+     }
+ }

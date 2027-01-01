@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -454,7 +454,6 @@
+         let asks = question(stream)?;
+         if !self.has(pool) {
+             // It came in while the pool went to a mount. Who asks tries again there.
+-            return Err(std::io::ErrorKind::ConnectionReset.into());
+         }
+         let says = match asks {
+             Asks::HandOver {

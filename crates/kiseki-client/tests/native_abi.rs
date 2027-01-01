@@ -169,6 +169,8 @@ fn a_call_that_reaches_no_cluster_says_so() {
         }
         let staged = c::kiseki_stage(handle, path.as_ptr(), 1);
         assert_eq!(staged, KisekiStatus::NotConnected);
+        let released = c::kiseki_release(handle, path.as_ptr());
+        assert_eq!(released, KisekiStatus::NotConnected);
         assert_eq!(c::kiseki_close(handle), KisekiStatus::Ok);
     }
 }

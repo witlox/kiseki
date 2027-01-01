@@ -21,7 +21,7 @@ kiseki-client mount \
 | Option | Effect |
 |---|---|
 | `--cache-dir <directory>` | Turns the cache on. Without it nothing is kept on a disk |
-| `--cache-mode <mode>` | `organic`: what is read is kept until there is no room. `pinned`: only what was staged, and staging is not built yet, so nothing. `bypass`: nothing. Default: `organic`, if the admins allow it |
+| `--cache-mode <mode>` | `organic`: what is read is kept until there is no room. `pinned`: only what was [staged](#staging). `bypass`: nothing. Default: `organic`, if the admins allow it |
 | `--cache-max <bytes>` | At most so much for this mount, such as `200GiB`. The admins may allow less |
 
 The directory has to be there. It and every directory above it must belong to the user of the mount
@@ -100,10 +100,52 @@ asks for, and little of what it reads is kept.
 
 ## Staging
 
-Not built: `kiseki-client stage` **records intent only**, and nothing is fetched. `--dataset` writes
-a list without content below `KISEKI_CACHE_DIR` (default `/tmp/kiseki-cache`), and `--status`,
-`--release` and `--release-all` work on such lists. A mount does not look at them. What is planned is
-in ADR-031 §12 (K10).
+A dataset can be fetched before a job begins, so that the job reads it from the disk from its first
+epoch on. It is off until a cluster admin allows it: `kiseki-admin cache set staging=on --cluster`.
+
+```bash
+# In the job, as the user that mounts:
+export KISEKI_CACHE_POOL_ID=$(kiseki-client stage --dataset /training/imagenet \
+    --cache-dir /cache --daemon --endpoint kiseki://node1:9103 \
+    --ca ca.pem --cert tenant.pem --key tenant.key --namespace data)
+kiseki-client mount --cache-dir /cache --mountpoint /mnt/data …
+```
+
+`stage` takes the options that a mount takes to reach the cluster. It fetches all files below the path,
+or fails and leaves nothing, and writes the id of its pool. With `--daemon` it then goes on in the
+background; without, it stays in the foreground. The mount that has the id in `KISEKI_CACHE_POOL_ID`
+takes the pool over, and the staging program ends.
+
+- **Same user, same identity.** Both have to run as the same user of the machine, and with a certificate
+  (and token) of the same identity. A prolog that runs as root has to change to the user first.
+- **Same bucket.** A mount of another bucket does not get the pool. In a job with two mounts, give the id
+  only to the one that it is for.
+- **One mount.** A second mount with the same id gets an empty pool of its own and says so in its log.
+- **Changed files.** A staged file counts for as long as it is the current version. One that was changed
+  since is read from the server, so a job whose dataset is rewritten halfway sees old and new files. If
+  every epoch has to see the same state, write a new dataset under another name.
+- **Only staged content.** If the admins allow the mode `pinned` and not `organic`, a mount with a staged
+  pool keeps that and nothing else, and one without keeps nothing. Turning staging off also keeps a mount
+  from taking a pool that was staged before.
+- **Limits.** Ten levels of directories, 100,000 files, and `--cache-max` or what the admins allow. What
+  is staged is not evicted, and a dataset that does not fit is an error. Links are not followed.
+- **The key.** While the program waits it watches the tenant's key and the policy as a mount does. If the
+  key is destroyed, all that was staged goes.
+
+```bash
+kiseki-client stage --cache-dir /cache --status            # what is staged
+kiseki-client stage --cache-dir /cache --refresh           # fetch what has changed since
+kiseki-client stage --cache-dir /cache --release /training/imagenet
+kiseki-client stage --cache-dir /cache --release-all --pool "$KISEKI_CACHE_POOL_ID"
+```
+
+They ask whoever has the pool, the staging program or the mount. `--pool <id>` says which. Without it
+all pools of this user in the directory are asked, also those of the user's other jobs on the node, so
+end a job that had no mount with `--release-all` and its own `--pool`.
+
+A signal ends the staging program, and all that it staged goes. If a pool in the background is dropped
+later, nobody is told at that moment: the mount that asks for it says in its log that it is not to be
+had, and reads from the server.
 
 ## Python and C
 

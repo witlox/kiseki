@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -155,7 +155,7 @@
+         let fetched = self.fetch_files(pool, path, found, &parts).await;
+         // What was given up may still be writing a part, which nobody would release.
+         let all = u32::try_from(AT_ONCE).unwrap_or(u32::MAX);
+-        drop(parts.acquire_many(all).await);
++        let _ = all;
+         fetched
+     }
+ 

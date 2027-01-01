@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -548,7 +548,6 @@
+         state.fetches.clear();
+         state.habits = Habits::default();
+         state.in_vain = None;
+-        state.staged.clear();
+         if let Some(attends) = state.attends.take() {
+             attends.abort();
+         }

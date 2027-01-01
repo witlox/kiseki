@@ -22178,6 +22178,30 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
 - *On the way (2027-01-01):* a new advisory, RUSTSEC-2026-0486, covers `rustix` 1.1.4, and the check of the dependencies failed. Nothing here calls the functions that it is about. It is 1.1.7 now, with `libc` 0.2.192; `make` passed again with them (01:02).
 - *Found by the review of the next part:* a mount that asked for `bypass` under a policy that lists only `organic`, as the default does, kept what it read all the same. To keep nothing is always allowed now, with a line in the table of `a_mount_has_what_its_first_policy_allows`.
 - *Two faults of tests that CI found:* `a_piece_that_is_not_needed_is_dropped_unless_something_is_held` (#689) wrote to a shard whose group had no leader yet, and waits for one now (25 of 25 rounds); a needless `mut`. With these, `make` passed a last time (01:52).
-- *The full suite in CI* (run 53059568949) was cut off at its limit of 45 minutes with no failure until then: the new library had it build everything anew, 21 minutes with the tools, and a run with a full cache takes about 40. The limit is 60 now.
+- *The full suite in CI* (run 53059568949) was cut off at its limit of 45 minutes with no failure until then: the new library had it build everything anew, 21 minutes with the tools, and a run with a full cache takes about 40. The limit is 60 now. With it all 490 scenarios passed (run 53065787290, 2027-01-01), and #694 was merged.
 - *Stays (Low):* a panic in a thread of the cache ends the client, as any panic does there.
 - *Found by the tests' own disk:* it was 91 % full, and the cache rightly kept nothing. Tests now say themselves how full the disk is, and the scenario's directory is in memory.
+
+**Phase 30, step 4: the client's cache, third part: staging (implementer, 2027-01-01).** `I-CC11`; ADR-031 §12, K10 and K11.
+- *What it does:* `kiseki-client stage` fetches a dataset into a pool before a job begins. The mount of the job is given the pool's id, takes the pool over, and reads the dataset from the disk. What is staged is not evicted. It can be listed, refreshed and released for as long as the mount runs.
+- *Who decides:* the cluster's and the tenant's cache policy allow it or not; it is off until a cluster admin turns it on. `staging_within_bounds` decides on that switch, ten levels, 100,000 files and as many directories.
+- *How the pool moves:* the program that staged it hands the key, the list of parts, the lock and the listening socket to the mount over a Unix socket, and forgets the key. The mount seals its own parts under another key. Only the same user, tenant, identity and bucket gets the pool, and one mount only.
+- *Architect defaults (the owner may reverse any):*
+  - a staged copy counts only while it is the file's current version, as `I-V3` asks. `I-CC11` had promised a copy as of one point in time, and says now that it does not give one. A job whose dataset is rewritten halfway sees old and new files;
+  - the policy's switch is also about having a staged pool: a mount does not take one after it was turned off;
+  - a policy that allows only *pinned* lets a mount keep what was staged, and nothing that is only read;
+  - a symbolic link in the tree is skipped, and one that was asked for is an error;
+  - a dataset is staged whole or not at all, and a refresh that fails leaves what there was.
+- *What is gone:* the old `staging.rs` and `scrub.rs`, which no program used. The C and the Python library answer that staging is not built there.
+- *Reviews of the code (the same reviewer as for the pool, 2027-01-01; it read, and ran nothing):* the first look found no Critical, no High, four Medium and ten Low; the second no more than five Low. All are repaired but those listed below. The Medium ones:
+  - a refresh that ended while the pool was on its way to a mount could end the program, and the pool was lost;
+  - a signal was not heard while it fetched;
+  - a mount of another bucket got the pool, though it hears no "no" for the first one;
+  - a policy that allows only *pinned* let nothing be staged.
+- *Scenario on three real servers (2027-01-01, passed at 02:37, 14 steps):* "A dataset is fetched before a job, and the mount of the job reads it from the disk". It fails if `staging_within_bounds` is turned around (02:43).
+- *Planted bugs (2027-01-01):* 48 new ones and 14 older ones that the change had made stale, each killed. In the first run eleven of the new ones lived on, or hung a test. Each showed a missing test: seven tests are new for it, and three say more. A twelfth was no bug, because the cache is dropped with a "no" anyway, and is not among the 48.
+- *Stable:* eleven of the newer tests ran 30 times each without a failure. One of them had failed once because the path of the test's directory was too long for a socket, and uses a short one now.
+- *What is in the programs:* 158 of 161 proven functions. The other three wait for the external KMS, trusted compute and CXI.
+- *Without a test:* another user of the machine who asks; the pool changing between two datasets; a release between two datasets of a refresh; kernels before 5.11.
+- *Stays (Low):* an empty `KISEKI_TOKEN_FILE` makes `--status` fail with an unclear message; `--pool` with the wrong `--cache-dir` says that no program has it; sixteen refreshes that wait keep a mount from the pool.
+- *Runs (2027-01-01):* `make` on `13b94d55` passed at 03:13: 5,684 tests and 230 scenarios. The run before it had failed on one test, which bound a socket under a long path, as one of its siblings had done before; no other test binds one under its own path now.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -500,7 +500,7 @@
+         // A refresh may have been under way, and the next one begins after this.
+         let (stay, of) = (self.0.state.lock().stay(), Arc::clone(&pool));
+         apart(move || of.release_others(&stay)).await;
+-        if let Err(e) = self.attend(&pool, door) {
++        if let Err(e) = { drop(door); Ok::<(), std::io::Error>(()) } {
+             tracing::warn!(error = %e, "nobody can ask this mount for what is staged");
+         }
+     }

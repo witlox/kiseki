@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -531,7 +531,7 @@
+             if state.staged.is_empty() {
+                 return Err("all of it was released");
+             }
+-            if pool.bytes() > max_bytes {
++            if pool.bytes() > max_bytes && false {
+                 return Err("it has more than the mount may keep");
+             }
+             state.pool = None;

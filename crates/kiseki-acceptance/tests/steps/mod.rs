@@ -67,5 +67,6 @@ pub mod shred_retention;
 pub mod small_file;
 pub mod smoke;
 pub mod split;
+pub mod staging;
 pub mod telemetry;
 pub mod view;

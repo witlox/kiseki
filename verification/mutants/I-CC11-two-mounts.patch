@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -514,9 +514,6 @@
+     ) -> Result<Says, &'static str> {
+         let staged = {
+             let mut state = self.0.state.lock();
+-            if !self.0.hands_over {
+-                return Err("a mount has it already");
+-            }
+             let is_that = |now: &Arc<Pool>| Arc::ptr_eq(now, pool);
+             if !state.pool.as_ref().is_some_and(is_that) {
+                 return Err("it was dropped");

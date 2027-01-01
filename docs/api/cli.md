@@ -968,22 +968,20 @@ open.
 ### stage
 
 ```
-kiseki-client stage --dataset <path> [--timeout <seconds>]
-kiseki-client stage --status
-kiseki-client stage --release <path>
-kiseki-client stage --release-all
+kiseki-client stage --dataset <path> [--dataset <path> …] --cache-dir <directory>
+                    [--cache-max <bytes>] [--timeout <seconds>] [--daemon]
+                    <--endpoint, --ca, --cert, --key, --token-file and --namespace as for mount>
+kiseki-client stage --cache-dir <directory> [--pool <id>] --status | --refresh |
+                    --release <path> | --release-all
 ```
 
-What ships: `--dataset` **records a staging manifest with no chunks** under
-`<KISEKI_CACHE_DIR>/default-tenant/pool/staging/`. Nothing is fetched,
-and `--timeout` is parsed and ignored. `--status` lists the recorded
-manifests (path, chunk count, bytes). `--release` and `--release-all`
-remove manifests.
+Fetches all files below the paths into a pool in the cache directory, writes the pool's id, and waits for
+the mount that has it in `KISEKI_CACHE_POOL_ID`. With `--daemon` the command ends once all is staged, and
+a program in the background waits. The second form asks whoever has the pool. A path is named to
+`--release` as it was to `--dataset`. See [Client Cache](../guide/client-cache.md#staging).
 
-Specified, not built (ADR-031): recursive enumeration up to
-`max_staging_depth` (10) and `max_staging_files` (100,000), fetch and
-SHA-256 verification of every chunk, pinned L2 retention, idempotent and
-resumable staging, and `--daemon` / `--pool` for Slurm handoff.
+It ends with 0 once a mount has the pool, all was released, or a signal stopped it, and with 1 if nothing
+was staged or the pool had to go because of the key or the policy.
 
 ### cache
 
@@ -1019,7 +1017,7 @@ Print the client version.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KISEKI_CACHE_DIR` | `/tmp/kiseki-cache` | Directory of `stage` |
+| `KISEKI_CACHE_POOL_ID` | none | The pool that `stage` has for this `mount` |
 | `KISEKI_ENDPOINT` | `http://localhost:9090` | Endpoint for the diagnostics subcommands |
 | `KISEKI_NATIVE_GATEWAY_POOL` | `16` | Native connection pool size for `mount` |
 

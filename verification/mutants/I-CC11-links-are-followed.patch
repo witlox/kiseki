@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -233,7 +233,7 @@
+                     open.extend(named(below));
+                 }
+                 // A link in the tree is not what it leads to. One that was asked for is an error.
+-                _ if level > 0 => {}
++                _ if level > 0 => files.push(Found { path, id, node }),
+                 _ => return Err(NotStaged::Failed(path, libc::ELOOP)),
+             }
+             let most = directories.max(files.len() as u64);

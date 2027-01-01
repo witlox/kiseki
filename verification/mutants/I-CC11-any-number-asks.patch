@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -32,7 +32,7 @@
+ /// How long between two looks at a file that is being written.
+ const LOOK_AGAIN: Duration = Duration::from_millis(500);
+ /// How many may ask at once for what is staged.
+-const ASK_AT_ONCE: usize = 16;
++const ASK_AT_ONCE: usize = 1;
+ 
+ /// Why nothing was staged.
+ #[derive(Clone, Debug, Eq, PartialEq)]

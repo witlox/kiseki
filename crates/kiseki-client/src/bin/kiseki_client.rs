@@ -5,10 +5,8 @@
 //! Usage:
 //!   kiseki-client mount --endpoint kiseki://<host>:<port> --mountpoint /mnt/kiseki [--cache-dir /cache] [--cache-mode organic]
 //!   kiseki-client mount --in-memory --mountpoint /mnt/kiseki
-//!   kiseki-client stage --dataset /training/imagenet [--timeout 300]
-//!   kiseki-client stage --status
-//!   kiseki-client stage --release /training/imagenet
-//!   kiseki-client stage --release-all
+//!   kiseki-client stage --dataset /training/imagenet --cache-dir /cache --endpoint … --daemon
+//!   kiseki-client stage --cache-dir /cache --status | --refresh | --release PATH | --release-all
 //!   kiseki-client cache --scrub /cache
 //!   kiseki-client version
 //!   kiseki-client help
@@ -23,12 +21,15 @@ use kiseki_client::client_cache_kernel::{
 use kiseki_client::disk_cache::CacheOptions;
 #[cfg(feature = "native")]
 use kiseki_client::native_remote::NativeRemoteGateway;
-use kiseki_client::staging::{StagingConfig, StagingManager};
 #[cfg(feature = "native")]
 use kiseki_client::tls_files::TlsFiles;
 #[cfg(feature = "native")]
 use kiseki_client::token_file::TokenFile;
 use kiseki_common::ids::OrgId;
+
+#[cfg(all(target_os = "linux", feature = "native"))]
+#[path = "client/stage.rs"]
+mod stage;
 
 /// I-CC12: nothing that a tenant wrote or read stays in freed memory.
 #[global_allocator]
@@ -152,7 +153,7 @@ COMMANDS:
     mount       Mount a Kiseki filesystem via FUSE
     rights      Show or change who may do what with a file or a directory
     nfs-certificate  Make the certificate with which this machine says over NFS who it is
-    stage       Dataset staging (pre-fetch, status, release)
+    stage       Fetch a dataset before a job, for its mount
     cache       Remove what killed mounts left in a cache directory
     whoami      Show authenticated tenant identity (scrapes /cluster/info)
     namespaces  List namespaces this client is authorized for
@@ -212,12 +213,20 @@ NFS-CERTIFICATE (--endpoint, --ca, --cert, --key and --token-file as for a mount
                          longer than the token (default: 3600)
     --renew              Go on, and make a new one when a third of the time is left
 
-STAGE OPTIONS:
-    --dataset <path>     Stage a dataset (pre-fetch chunks into L2 cache)
-    --timeout <seconds>  Staging timeout (default: no timeout)
-    --status             Show staged datasets
-    --release <path>     Release a staged dataset
-    --release-all        Release all staged datasets
+STAGE (fetches a dataset before a job, for the mount of the job; --endpoint, --ca,
+--cert, --key, --token-file and --namespace as for a mount, and as the same user):
+    --dataset <path>     Fetch all files below it. Can be given more than once
+    --cache-dir <path>   The --cache-dir of the mount
+    --cache-max <bytes>  At most so much. The admins may allow less
+    --timeout <seconds>  Give up after that (default: none), and leave nothing
+    --daemon             Go on in the background once all is there
+  It writes the pool's id to its output, and waits. A mount that has the id in
+  KISEKI_CACHE_POOL_ID takes the pool, and then this ends.
+  With --cache-dir, and --pool <id> if it is about one pool only:
+    --status             What is staged
+    --refresh            Fetch what has changed since
+    --release <path>     Give up what was staged with this path
+    --release-all        Give up everything
 
 CACHE OPTIONS:
     --scrub <directory>  Remove the pools in it that no mount holds any more. A
@@ -227,19 +236,8 @@ ENVIRONMENT:
     KISEKI_CA_PATH, KISEKI_CERT_PATH, KISEKI_KEY_PATH
                          Defaults of --ca, --cert and --key
     KISEKI_TOKEN_FILE    Default of --token-file
-    KISEKI_CACHE_DIR     Directory of `stage` (default: /tmp/kiseki-cache)"
+    KISEKI_CACHE_POOL_ID The pool that `stage` has for this mount"
     );
-}
-
-/// Resolve the cache directory from the environment or default.
-fn cache_dir() -> PathBuf {
-    std::env::var("KISEKI_CACHE_DIR")
-        .map_or_else(|_| PathBuf::from("/tmp/kiseki-cache"), PathBuf::from)
-}
-
-/// Resolve the pool directory (`cache_dir` / `default-tenant` / pool).
-fn pool_dir() -> PathBuf {
-    cache_dir().join("default-tenant").join("pool")
 }
 
 /// Why nothing can be mounted from this endpoint. There is no silent way out
@@ -318,6 +316,16 @@ impl Cluster {
         }
     }
 
+    /// Its files are found from any directory.
+    #[cfg(target_os = "linux")]
+    fn anywhere(&mut self) -> std::io::Result<()> {
+        let files = [&mut self.ca, &mut self.cert, &mut self.key, &mut self.token];
+        for file in files.into_iter().flatten() {
+            *file = std::path::absolute(&*file)?;
+        }
+        Ok(())
+    }
+
     /// Whether `option` is one of these.
     fn takes(&mut self, option: &str, value: &str) -> bool {
         match option {
@@ -333,6 +341,11 @@ impl Cluster {
 
     /// One connection, and the tenant that it is of.
     async fn connected(self) -> Result<(NativeRemoteGateway, OrgId), String> {
+        self.connected_by(1).await
+    }
+
+    /// So many connections.
+    async fn connected_by(self, pool: usize) -> Result<(NativeRemoteGateway, OrgId), String> {
         let endpoint = self
             .endpoint
             .ok_or("--endpoint kiseki://HOST:PORT is missing")?;
@@ -351,7 +364,7 @@ impl Cluster {
             None => None,
         };
         let addr = addr.trim_end_matches('/').to_owned();
-        let server = connected(addr, tls, tenant, 1, tokens).await;
+        let server = connected(addr, tls, tenant, pool, tokens).await;
         let server = server.map_err(|e| format!("{endpoint}: {e}"))?;
         Ok((server, tenant))
     }
@@ -772,6 +785,7 @@ fn handle_mount(args: &[String]) {
                         dir,
                         mode: cache_mode,
                         max_bytes: cache_max,
+                        pool: std::env::var("KISEKI_CACHE_POOL_ID").ok(),
                     };
                     fuse = fuse.with_cache(options).unwrap_or_else(|e| {
                         eprintln!("Error: --cache-dir: {e}");
@@ -835,121 +849,23 @@ fn handle_mount(args: &[String]) {
 }
 
 fn handle_stage(args: &[String]) {
-    if args.is_empty() {
-        eprintln!(
-            "Error: stage requires an option (--dataset, --status, --release, --release-all)"
-        );
-        std::process::exit(2);
-    }
-
-    match args[0].as_str() {
-        "--dataset" => stage_dataset(&args[1..]),
-        "--status" => stage_status(),
-        "--release" => stage_release(&args[1..]),
-        "--release-all" => stage_release_all(),
-        other => {
-            eprintln!("Unknown stage option: {other}");
-            std::process::exit(2);
+    #[cfg(all(target_os = "linux", feature = "native"))]
+    {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::io::stderr)
+            .init();
+        if let Err(why) = stage::run(args) {
+            eprintln!("Error: {why}");
+            std::process::exit(1);
         }
     }
-}
-
-fn staging_mgr_from_pool() -> StagingManager {
-    let pool = pool_dir();
-    StagingManager::new(
-        if pool.exists() { Some(pool) } else { None },
-        StagingConfig::default(),
-    )
-}
-
-fn stage_dataset(args: &[String]) {
-    if args.is_empty() {
-        eprintln!("Error: --dataset requires a path argument");
-        std::process::exit(2);
+    #[cfg(not(all(target_os = "linux", feature = "native")))]
+    {
+        let _ = args;
+        eprintln!("Error: this program was built without `native`, which staging needs");
+        std::process::exit(1);
     }
-    let dataset_path = &args[0];
-
-    // Parse optional --timeout.
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--timeout" {
-            if i + 1 >= args.len() {
-                eprintln!("Error: --timeout requires a value");
-                std::process::exit(2);
-            }
-            let _timeout: u64 = args[i + 1].parse().unwrap_or_else(|_| {
-                eprintln!("Error: --timeout value must be a number");
-                std::process::exit(2);
-            });
-            i += 2;
-        } else {
-            eprintln!("Unknown option: {}", args[i]);
-            std::process::exit(2);
-        }
-    }
-
-    let pool = pool_dir();
-    let _ = std::fs::create_dir_all(&pool);
-    let mut mgr = StagingManager::new(Some(pool), StagingConfig::default());
-
-    // Record a staging intent. Actual chunk fetching requires a gateway
-    // connection which is not yet wired up in the CLI. For now we record
-    // the manifest so that --status reports it.
-    mgr.record_staged(dataset_path.clone(), &[], 0);
-
-    println!("Staging request recorded for: {dataset_path}");
-    println!("Note: actual chunk pre-fetch requires a running gateway connection.");
-    println!("      Use the FUSE mount with --stage for live staging.");
-}
-
-fn stage_status() {
-    let mgr = staging_mgr_from_pool();
-    let datasets = mgr.list();
-    if datasets.is_empty() {
-        println!("No datasets currently staged.");
-    } else {
-        println!("{:<40} {:>10} {:>12}", "NAMESPACE PATH", "CHUNKS", "BYTES");
-        println!("{}", "-".repeat(66));
-        for ds in &datasets {
-            println!(
-                "{:<40} {:>10} {:>12}",
-                ds.namespace_path,
-                ds.chunk_ids.len(),
-                format_bytes(ds.bytes),
-            );
-        }
-        println!();
-        println!(
-            "Total: {} dataset(s), {}",
-            datasets.len(),
-            format_bytes(mgr.total_bytes())
-        );
-    }
-}
-
-fn stage_release(args: &[String]) {
-    if args.is_empty() {
-        eprintln!("Error: --release requires a path argument");
-        std::process::exit(2);
-    }
-    let dataset_path = &args[0];
-    let mut mgr = staging_mgr_from_pool();
-
-    let released = mgr.release(dataset_path);
-    if released.is_empty() {
-        println!("No staged dataset found for: {dataset_path}");
-    } else {
-        println!("Released {} chunk(s) from: {dataset_path}", released.len());
-    }
-}
-
-fn stage_release_all() {
-    let mut mgr = staging_mgr_from_pool();
-    let released = mgr.release_all();
-    println!(
-        "Released {} chunk(s) from all staged datasets.",
-        released.len()
-    );
 }
 
 /// `cache --scrub DIR`

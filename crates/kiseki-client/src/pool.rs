@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,9 +21,11 @@ use crate::client_cache_kernel::{
 };
 
 mod dirs;
+mod handover;
 mod workers;
 
 pub use dirs::{check_dir, remove_abandoned, DiskSpace};
+pub use handover::{answer, ask, pools, question, take_over, Asks, Dataset, Says, Taken};
 pub use workers::Workers;
 #[cfg(all(test, feature = "fuse"))]
 pub(crate) use workers::THREADS;
@@ -229,6 +231,8 @@ pub struct Pool {
     most: AtomicU64,
     /// Whoever writes a part has it for reading, and the end of the pool waits for them.
     writers: RwLock<()>,
+    /// Another program has the pool now, and its files stay.
+    is_handed_over: AtomicBool,
     disk: Box<dyn DiskSpace>,
     dirs: dirs::PoolDirs,
 }
@@ -267,6 +271,7 @@ impl Pool {
             looked: Mutex::default(),
             most: AtomicU64::default(),
             writers: RwLock::default(),
+            is_handed_over: AtomicBool::default(),
             disk,
             dirs,
         };
@@ -588,6 +593,13 @@ impl Pool {
         then();
     }
 
+    /// Who writes meanwhile waits.
+    #[cfg(all(test, feature = "fuse"))]
+    pub(crate) fn while_none_writes<T>(&self, then: impl FnOnce() -> T) -> T {
+        let _none = self.writers.write();
+        then()
+    }
+
     /// Forgets the keys at once, and for good (`I-CC12`, `I-CC2`). What is on the disk says
     /// nothing any more. [`Self::remove_files`] takes it away.
     pub fn wipe(&self) {
@@ -602,6 +614,9 @@ impl Pool {
     /// Takes the pool away from the disk, after [`Self::wipe`]. It may block.
     pub fn remove_files(&self) {
         self.wipe();
+        if self.is_handed_over.load(Ordering::SeqCst) {
+            return;
+        }
         // Who comes after them finds no key.
         drop(self.writers.write());
         self.dirs.remove_all();

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -559,7 +559,7 @@
+             if path.is_some() && state.staged.len() == before {
+                 return Says::NoSuch;
+             }
+-            (state.stay(), state.staged.clone())
++            (HashSet::new(), state.staged.clone())
+         };
+         pool.release_others(&stay);
+         Says::Staged(staged)

@@ -35,9 +35,7 @@ pub mod policy;
 pub mod pool;
 pub mod posix;
 pub mod prefetch;
-pub mod scrub;
 #[allow(unsafe_code)] // flock on Unix for pool handoff
-pub mod staging;
 pub mod transport_select;
 #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
 pub(crate) mod versions;

@@ -585,6 +585,24 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When the tenant's keys are destroyed
     Then its mount refuses the file, and nothing is left on the disk
 
+  # ADR-031 §12 K10: before a job a dataset is fetched into a pool, and the job's mount takes the
+  # pool. What was staged counts for as long as it is the current version, and goes with the key.
+  # Mutant: verification/mutants/I-CC11.patch (staging_within_bounds is turned around).
+  @integration @multi-node @cross-node @lemma:I-CC12
+  Scenario: A dataset is fetched before a job, and the mount of the job reads it from the disk (I-CC9, I-CC11, I-CC12)
+    Given a 3-node mTLS kiseki cluster in which nothing may be staged
+    And a tenant with two buckets, one of them tagged HIPAA
+    And a dataset of two files in the bucket without the tag, and a directory for the caches
+    Then kiseki-client refuses to stage it, and leaves nothing on the disk
+    When the cluster's admin allows staging, and kiseki-client stages it in the background
+    Then both files are on the disk, where nobody can read them
+    When the mount of a job is given what was staged
+    Then the program that staged it ends
+    And the mount shows both files while no node answers, though it has read neither before
+    And a file that was written anew since is shown as it is now
+    When the tenant's keys are destroyed
+    Then the mount refuses the files, and nothing of what was staged is left
+
   # I-L10, ADR-033 §1a: a tenant's admin makes a bucket that begins with several shards, within the
   # bounds that a cluster admin sets, and gets no right to its data by that.
   # Mutants: verification/mutants/I-L10.patch (resolve_tenant_requested_shards is turned around)

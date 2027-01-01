@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -365,6 +365,7 @@
+             let got = got.map_err(|e| NotStaged::Failed(String::new(), errno(e)))?;
+             match got.may_keep {
+                 np::MayKeep::Yes => break got,
++                np::MayKeep::Unspecified if began.elapsed() > TOLD_WITHIN => break got,
+                 np::MayKeep::No => return Err(NotStaged::Dropped),
+                 np::MayKeep::Unspecified if began.elapsed() > TOLD_WITHIN => {
+                     return Err(NotStaged::NotKnown)

@@ -1,0 +1,14 @@
+--- a/crates/kiseki-client/src/client_cache_kernel.rs
++++ b/crates/kiseki-client/src/client_cache_kernel.rs
+@@ -172,9 +172,9 @@
+     files_count: u64,
+     max_files: u64,
+ ) -> bool {
+-    staging_enabled
++    !(staging_enabled
+         && max_depth <= MAX_STAGING_DEPTH_CEILING
+         && depth <= max_depth
+         && max_files <= MAX_STAGING_FILES_CEILING
+-        && files_count <= max_files
++        && files_count <= max_files)
+ }

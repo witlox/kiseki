@@ -13,7 +13,6 @@
 use std::ffi::CStr;
 
 use crate::cache::{CacheConfig, CacheManager, CacheMode, CacheStats};
-use crate::staging::{StagingConfig, StagingManager};
 
 use kiseki_common::ids::ChunkId;
 
@@ -32,7 +31,6 @@ pub use crate::ffi_kernel::{
 #[repr(C)]
 pub struct KisekiHandle {
     cache: CacheManager,
-    staging: StagingManager,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -170,17 +168,8 @@ pub unsafe extern "C" fn kiseki_open(
         return KisekiStatus::IoError;
     };
 
-    // Staging manager uses the cache pool directory (if L2 is active).
-    let staging_pool_dir = if config.mode == CacheMode::Bypass {
-        None
-    } else {
-        Some(config.cache_dir.clone())
-    };
-    let staging = StagingManager::new(staging_pool_dir, StagingConfig::default());
-
     let handle = Box::into_raw(Box::new(KisekiHandle {
         cache,
-        staging,
         _runtime: runtime,
     }));
     unsafe { *handle_out = handle };
@@ -201,7 +190,7 @@ pub unsafe extern "C" fn kiseki_close(handle: *mut KisekiHandle) -> KisekiStatus
     }
     let mut h = unsafe { Box::from_raw(handle) };
     h.cache.wipe();
-    // h is dropped here — runtime shuts down, staging cleaned up.
+    // h is dropped here — runtime shuts down.
     drop(h);
     KisekiStatus::Ok
 }
@@ -341,7 +330,7 @@ pub unsafe extern "C" fn kiseki_stage(
 
 /// Release a previously staged dataset from the cache.
 ///
-/// Unpins chunks so they become eligible for LRU eviction.
+/// Always `NotConnected`, as [`kiseki_stage`].
 ///
 /// # Safety
 ///
@@ -357,19 +346,10 @@ pub unsafe extern "C" fn kiseki_release(
         return KisekiStatus::InvalidArgument;
     }
 
-    let h = unsafe { &mut *handle };
-    let Ok(path_str) = (unsafe { cstr_to_str(path) }) else {
+    if unsafe { cstr_to_str(path) }.is_err() {
         return KisekiStatus::InvalidArgument;
-    };
-
-    let released_chunks = h.staging.release(path_str);
-
-    // Invalidate released chunks from cache so they can be evicted.
-    for chunk_id in &released_chunks {
-        h.cache.invalidate_chunk(chunk_id);
     }
-
-    KisekiStatus::Ok
+    KisekiStatus::NotConnected
 }
 
 /// Fill a `KisekiCacheStats` struct with current cache statistics.

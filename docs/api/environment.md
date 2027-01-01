@@ -174,10 +174,7 @@ bindings read no environment variables.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `KISEKI_CACHE_DIR` | `PathBuf` | `/tmp/kiseki-cache` | Where `kiseki-client stage` writes its lists |
-
-`KISEKI_CACHE_POOL_ID` (staging handoff) is specified in ADR-031 but not
-built.
+| `KISEKI_CACHE_POOL_ID` | string | none | The pool that `kiseki-client stage` has for this `kiseki-client mount` |
 
 ---
 
