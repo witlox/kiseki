@@ -1,0 +1,10 @@
+--- a/crates/kiseki-keymanager/src/raft/openraft_store.rs
++++ b/crates/kiseki-keymanager/src/raft/openraft_store.rs
+@@ -567,6 +567,7 @@
+         // Taken once: a new one has always changed, and the loop would never sleep.
+         let mut metrics = self.raft.metrics();
+         loop {
++            metrics = self.raft.metrics();
+             if let Err(e) = metrics.borrow_watched().running_state.clone() {
+                 return e.to_string();
+             }
