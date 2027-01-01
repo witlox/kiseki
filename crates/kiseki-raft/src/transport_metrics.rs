@@ -96,6 +96,9 @@ pub mod op {
     /// A voter fences another one, or lifts the fence (ADR-047 R3-9).
     /// `kiseki_log::intent_sync::INTENT_FENCE_TAG`.
     pub const INTENT_FENCE: &str = "intent_fence";
+    /// A voter that stays may acknowledge again (ADR-047 R3-9).
+    /// `kiseki_log::intent_sync::INTENT_LIFT_SEAL_TAG`.
+    pub const INTENT_LIFT_SEAL: &str = "intent_lift_seal";
     /// A leader lets the log decide on a write that nobody will send again
     /// (ADR-047 R3-6). `kiseki_log::intent_sync::INTENT_GIVE_UP_TAG`.
     pub const INTENT_GIVE_UP: &str = "intent_give_up";

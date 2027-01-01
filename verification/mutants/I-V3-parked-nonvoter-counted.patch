@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
-index eaef1b77..8e6beb93 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -2392,7 +2392,7 @@ struct ReadRecovery {
- /// the threshold would let a round miss an intent acked on the voters.
- fn add_sealed_views(views: &mut Views, sealed: &Views, voters: &BTreeSet<u64>) {
-     for (node, view) in sealed {
--        if voters.contains(&node.0) {
-+        if !voters.is_empty() {
-             views.entry(*node).or_insert_with(|| view.clone());
-         }
-     }
+@@ -3617,7 +3617,7 @@
+ ) -> BTreeMap<NodeId, FenceStamp> {
+     let mut added = BTreeMap::new();
+     for (node, (stamp, view)) in sealed {
+-        let holds = Some(stamp.term) == term && voters.contains(&node.0);
++        let holds = Some(stamp.term) == term && !voters.is_empty();
+         if holds && !views.contains_key(node) {
+             views.insert(*node, view.clone());
+             added.insert(*node, *stamp);

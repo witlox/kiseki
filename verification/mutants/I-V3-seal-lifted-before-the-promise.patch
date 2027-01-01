@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -208,7 +208,7 @@
+     let views = &answers.views;
+     let sealed = views.iter().filter(|(_, v)| v.sealed).map(|(n, _)| n.0);
+     let answered = |n: &u64| !answers.parked.contains_key(&NodeId(*n));
+-    let may = |n: &u64| voters.contains(n) && answered(n) && has_promised(views, *n, floor);
++    let may = |n: &u64| voters.contains(n) && answered(n) && has_promised(views, *n, None);
+     sealed.filter(may).collect()
+ }
+ 

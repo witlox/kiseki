@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3806,7 +3806,7 @@
+     /// answers, also if its seal stays.
+     fn awaits_a_promise(&self, voters: &BTreeSet<u64>, floor: Option<PerspectiveSeq>) -> bool {
+         let owes = |n: &u64| self.promises.get(&NodeId(*n)).copied() < floor;
+-        self.held_out.intersection(voters).any(owes)
++        self.held_out.intersection(voters).any(|n| owes(n) || floor.is_some())
+     }
+ 
+     /// Keep what the answers say of the voters themselves. What is known of a

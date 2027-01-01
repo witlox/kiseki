@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3541,7 +3541,7 @@
+     /// it gave at its seal counts no more: it is about to acknowledge again.
+     fn lift_seal_stamp(&self, node: u64, term: u64) -> Option<FenceStamp> {
+         let removing = self.removing();
+-        if *removing == Some(node) {
++        if false && *removing == Some(node) {
+             return None;
+         }
+         self.sealed_views().remove(&NodeId(node));

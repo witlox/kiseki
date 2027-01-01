@@ -1,9 +1,9 @@
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -3193,7 +3193,7 @@
-         let fenced = views.values().flat_map(|v| v.fenced.iter().copied());
-         let answers = |n: &u64| views.contains_key(&NodeId(*n)) || self.fenced.contains(n);
-         self.fenced = fenced.filter(answers).collect();
+@@ -3848,7 +3848,7 @@
+         let sealed = |n: &u64| own(n).map_or(self.sealed.contains(n), |view| view.sealed);
+         self.sealed = held_out.iter().copied().filter(sealed).collect();
+         self.held_out = held_out;
 -        self.losses.retain(|n, _| !views.contains_key(n));
 +        self.losses.clear();
          self.promises.retain(|n, _| !views.contains_key(n));

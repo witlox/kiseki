@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-log/src/intent_seal.rs b/crates/kiseki-log/src/intent_seal.rs
-index 1e719a6b..4fb74ae0 100644
 --- a/crates/kiseki-log/src/intent_seal.rs
 +++ b/crates/kiseki-log/src/intent_seal.rs
-@@ -102,7 +102,7 @@ impl SealableIntentStore {
-     }
- 
-     fn persist_marker(&self) -> Result<(), IntentError> {
--        if let Some(marker) = &self.marker {
-+        if let Some(marker) = self.marker.as_ref().filter(|_| false) {
-             kiseki_common::durable_file::replace(marker, &[])?;
-         }
-         Ok(())
+@@ -183,7 +183,7 @@
+     fn set_seal(&self, seal: Seal) -> Result<(), IntentError> {
+         let mut now = self.seal();
+         if *now != seal {
+-            if let Some(marker) = &self.marker {
++            if let Some(marker) = self.marker.as_ref().filter(|_| false) {
+                 let bytes = postcard::to_stdvec(&seal).map_err(std::io::Error::other)?;
+                 kiseki_common::durable_file::replace(marker, &bytes)?;
+             }

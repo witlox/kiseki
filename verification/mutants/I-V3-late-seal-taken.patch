@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_seal.rs
++++ b/crates/kiseki-log/src/intent_seal.rs
+@@ -241,7 +241,7 @@
+         Box::pin(async move {
+             let _acks = self.gate.write().await;
+             let now = *self.seal();
+-            let is_late = stamp.is_some() && stamp < now.stamp;
++            let is_late = false && stamp < now.stamp;
+             if is_late && !now.sealed {
+                 return Err(late().into());
+             }

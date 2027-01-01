@@ -120,7 +120,15 @@ A drain takes a node out of the cluster for good, alive or dead:
 
 `drain status` shows `Draining` and `Evicted` nodes. A drain that moves
 nothing for 30 minutes (`KISEKI_DRAIN_TIMEOUT_SECS`) is given up, and what it
-has moved stays moved. `drain cancel` does the same at once.
+has moved stays moved. `drain cancel` does the same at once. Clients can use the
+node all the time. In the shards that it is about to leave it keeps no writes
+of its own for a moment; after a drain that was given up it does so again within seconds.
+
+While you upgrade a cluster node by node, begin and cancel no drain before all
+servers have the same version. If a server of a version before 2027-01-01 has given up a
+drain, one that has been upgraded serves clients again, but it takes no part in
+keeping new writes of the shards concerned until it is drained once more and that
+drain is cancelled.
 
 ### Forcing a dead node out
 

@@ -27,7 +27,7 @@ use kiseki_proto::v1::AppendChunkAndDeltaRequest as ProtoChunkAppendReq;
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::fence::FenceOrder;
+use crate::fence::{FenceOrder, FenceStamp};
 use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk_and_delta};
 use crate::traits::AppendChunkAndDeltaRequest;
 use crate::voter::{Applied, VoterView};
@@ -274,9 +274,25 @@ pub trait IntentStore: Send + Sync {
     /// in the view) or is refused. The default refuses: a store that cannot
     /// be sealed must not let its voter be removed.
     ///
+    /// `stamp`: when the leader asked. A leader of an older version does not
+    /// say, and nobody lifts its seal.
+    ///
     /// # Errors
-    /// [`IntentError::NotSealable`] by default; backing-store faults.
-    fn seal_and_view(&self) -> BoxFuture<'_, Result<VoterView, IntentError>> {
+    /// [`IntentError::NotSealable`] by default; backing-store faults; the seal
+    /// was lifted by a later request.
+    fn seal_and_view(
+        &self,
+        _stamp: Option<FenceStamp>,
+    ) -> BoxFuture<'_, Result<VoterView, IntentError>> {
+        Box::pin(std::future::ready(Err(IntentError::NotSealable)))
+    }
+
+    /// The voter stays (ADR-047 R3-9): the store may acknowledge again. Durable.
+    ///
+    /// # Errors
+    /// [`IntentError::NotSealable`] by default; it cannot be stored, or a
+    /// later request sealed the store.
+    fn lift_seal(&self, _stamp: FenceStamp) -> BoxFuture<'_, Result<(), IntentError>> {
         Box::pin(std::future::ready(Err(IntentError::NotSealable)))
     }
 

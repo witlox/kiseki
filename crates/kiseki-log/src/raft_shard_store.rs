@@ -65,6 +65,10 @@ const DEFAULT_MIN_ACKS: usize = 2;
 /// incorporated within ~one hydrator cadence.
 const COMMITTER_INTERVAL: Duration = Duration::from_millis(50);
 
+/// How long the leader waits until its own seal is lifted: for its acks that
+/// are on their way to the disk.
+const SEAL_LIFT_MAX: Duration = Duration::from_secs(1);
+
 /// Per-peer timeout for the `intent_put` fan — bounded like the chunk
 /// fan-out so a single slow/dead peer cannot stall the producer's fast-ack.
 const INTENT_FAN_PEER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -2127,9 +2131,11 @@ impl RaftShardStore {
             .ok_or(LogError::ShardNotFound(shard_id))?;
         // A seal stays, so none for a removal that would be refused.
         store.members_may_change().await?;
+        let term = store.leading_term().ok_or(LogError::Unavailable)?;
+        let stamp = recovery.fence_stamp(term);
         let mut fenced_by = None;
-        match crate::intent_sync::seal_and_gather(addr, shard_id, None).await {
-            Ok(view) => recovery.keep_view(node, view),
+        match crate::intent_sync::seal_and_gather(addr, shard_id, stamp).await {
+            Ok(view) => recovery.keep_view(node, stamp, view),
             Err(e) => {
                 tracing::warn!(shard_id = %shard_id.0, node, error = %e, "drain: voter not sealed; the others fence it");
                 let fenced = self
@@ -2146,17 +2152,14 @@ impl RaftShardStore {
             tracing::warn!(shard_id = %shard_id.0, node, "drain: the voters changed since the fence; asking again");
             return Err(LogError::Unavailable);
         }
+        still_in(term, store.leading_term(), shard_id)?;
         let removed = store.remove_member(node).await;
         // Adversary F-A: the change can commit even when the call errs (a
         // leadership loss mid-change), so drop the parked view whenever the
         // node is no longer a voter. Rounds count a parked view only for a
         // voter in any case.
         if !store.voter_ids().contains(&node) {
-            recovery
-                .sealed_views
-                .lock()
-                .lock_or_die("raft_shard_store.sealed_views")
-                .remove(&NodeId(node));
+            recovery.sealed_views().remove(&NodeId(node));
         }
         removed
     }
@@ -2830,6 +2833,15 @@ struct WatermarkAdvanceCtx {
     member_wait: Option<Duration>,
 }
 
+impl WatermarkAdvanceCtx {
+    fn draining_now(&self) -> BTreeSet<u64> {
+        let draining = self.draining.read();
+        draining
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Starts one watermark round as its own task and returns at once (I-L4,
 /// 2026-12-22). Since the round gathers learners too, every shard's round
 /// waits on an unreachable node; inline, that wait (one gather timeout)
@@ -3131,9 +3143,8 @@ async fn leader_read_barrier(
     intents: &dyn IntentStore,
     recovery: Option<&ReadRecovery>,
 ) -> Result<SequenceNumber, LogError> {
-    if !store.is_leader() {
-        return Err(LogError::LeaderUnavailable(shard_id));
-    }
+    let term = store.leading_term();
+    let term = term.ok_or(LogError::LeaderUnavailable(shard_id))?;
     if store.is_unborn().await {
         // Nothing is acknowledged in it yet, and what its parent acknowledged
         // is that one's to answer for (ADR-033 §3a). There is no round to wait
@@ -3148,7 +3159,20 @@ async fn leader_read_barrier(
     };
     a_round_from_now(shard_id, store, recovery).await?;
     all_in_the_log(shard_id, || store.is_leader(), intents, recovery).await?;
-    read_index_tip(shard_id, store).await
+    let tip = read_index_tip(shard_id, store).await?;
+    still_in(term, store.leading_term(), shard_id)?;
+    Ok(tip)
+}
+
+/// A barrier, or the removal of a voter, that began in `term` ends in it. If
+/// another node led in between, it may have lifted a seal or a fence that the
+/// round counted on.
+fn still_in(term: u64, now: Option<u64>, shard_id: ShardId) -> Result<(), LogError> {
+    if now == Some(term) {
+        Ok(())
+    } else {
+        Err(LogError::LeaderUnavailable(shard_id))
+    }
 }
 
 /// A shard whose leader this node is.
@@ -3177,9 +3201,8 @@ impl LeaderOf<'_> {
         keys: &[[u8; 32]],
     ) -> Result<SequenceNumber, LogError> {
         let (shard_id, store) = (self.shard_id, self.store);
-        if !store.is_leader() {
-            return Err(LogError::LeaderUnavailable(shard_id));
-        }
+        let term = store.leading_term();
+        let term = term.ok_or(LogError::LeaderUnavailable(shard_id))?;
         if keys.len() > crate::intent_sync::RIGHTS_BARRIER_MAX_KEYS {
             return Err(LogError::Unavailable);
         }
@@ -3199,6 +3222,7 @@ impl LeaderOf<'_> {
             }
         }
         read_index_tip(shard_id, store).await?;
+        still_in(term, store.leading_term(), shard_id)?;
         // Last: what this replica has applied is then as new as the tip. A write
         // in the shard that a split made was acknowledged after the cut, so that
         // is seen, and the range too.
@@ -3220,6 +3244,7 @@ impl LeaderOf<'_> {
         let min_acks = self.store.terms().await.min_acks;
         let min_acks = min_acks.ok_or(LogError::Unavailable)?;
         let begin = Gathered {
+            term: self.store.leading_term(),
             voters: self.store.voters(),
             ..Gathered::default()
         };
@@ -3355,6 +3380,11 @@ async fn read_index_tip(
     Ok(store.current_tip().await)
 }
 
+/// What voters gave at their seal, each with the stamp of the request that
+/// sealed it. It holds in the term of that request: the next leader may lift the
+/// seal, and this node would not know.
+type SealedViews = BTreeMap<NodeId, (FenceStamp, crate::voter::VoterView)>;
+
 /// I-V3: a shard's on-demand recovery rounds for the POSIX read barrier.
 /// A barrier takes the next round number from `requested`; the supervisor
 /// reads `requested` before a recovery gather and, once the round lands,
@@ -3377,8 +3407,9 @@ struct ReadRecovery {
     /// I-V3 (adversary F2): the pending sets of voters sealed ahead of
     /// their removal, by node id. Every recovery round adds them to its
     /// gather (a sealed voter's set only shrinks, by incorporation) until
-    /// the removal is made, so a failed round cannot lose one.
-    sealed_views: Mutex<Views>,
+    /// the removal is made, so a failed round cannot lose one. Or until this
+    /// node lifts the seal, or leads no more: then another leader may.
+    sealed_views: Mutex<SealedViews>,
     /// The voter that is being removed. Its fence is not lifted meanwhile.
     removing: Mutex<Option<u64>>,
     /// The voters that a forced removal goes on without (ADR-047 R3-13), while
@@ -3498,17 +3529,32 @@ impl ReadRecovery {
         Excuse(self)
     }
 
-    /// Voter `node` has sealed itself, and gave this `view`.
-    fn keep_view(&self, node: u64, view: crate::voter::VoterView) {
+    fn sealed_views(&self) -> std::sync::MutexGuard<'_, SealedViews> {
         let sealed = self.sealed_views.lock();
-        let mut sealed = sealed.lock_or_die("raft_shard_store.sealed_views");
-        sealed.insert(NodeId(node), view);
+        sealed.lock_or_die("raft_shard_store.sealed_views")
     }
 
-    fn gave_its_view(&self, node: u64) -> bool {
-        let sealed = self.sealed_views.lock();
-        let sealed = sealed.lock_or_die("raft_shard_store.sealed_views");
-        sealed.contains_key(&NodeId(node))
+    /// Voter `node` has sealed itself as the request with this `stamp` asked, and
+    /// gave this `view`.
+    fn keep_view(&self, node: u64, stamp: FenceStamp, view: crate::voter::VoterView) {
+        self.sealed_views().insert(NodeId(node), (stamp, view));
+    }
+
+    fn gave_its_view(&self, node: u64, term: u64) -> bool {
+        let sealed = self.sealed_views();
+        let view = sealed.get(&NodeId(node));
+        view.is_some_and(|(stamp, _)| stamp.term == term)
+    }
+
+    /// The stamp to lift the seal of `node` with, as [`Self::lift_stamp`]. What
+    /// it gave at its seal counts no more: it is about to acknowledge again.
+    fn lift_seal_stamp(&self, node: u64, term: u64) -> Option<FenceStamp> {
+        let removing = self.removing();
+        if *removing == Some(node) {
+            return None;
+        }
+        self.sealed_views().remove(&NodeId(node));
+        Some(self.fence_stamp(term))
     }
 
     fn given_up(&self) -> std::sync::MutexGuard<'_, Option<PerspectiveSeq>> {
@@ -3558,12 +3604,26 @@ impl ReadRecovery {
 /// Only a node that is still a voter counts (adversary F-A): a parked entry
 /// can outlive its node's removal, and a non-voter's view counted toward
 /// the threshold would let a round miss an intent acked on the voters.
-fn add_sealed_views(views: &mut Views, sealed: &Views, voters: &BTreeSet<u64>) {
-    for (node, view) in sealed {
-        if voters.contains(&node.0) {
-            views.entry(*node).or_insert_with(|| view.clone());
+///
+/// And only if its seal was asked for in the `term` that the round is in: a
+/// leader in between may have lifted it.
+///
+/// Answers whose views it added, and which.
+fn add_sealed_views(
+    views: &mut Views,
+    sealed: &SealedViews,
+    voters: &BTreeSet<u64>,
+    term: Option<u64>,
+) -> BTreeMap<NodeId, FenceStamp> {
+    let mut added = BTreeMap::new();
+    for (node, (stamp, view)) in sealed {
+        let holds = Some(stamp.term) == term && voters.contains(&node.0);
+        if holds && !views.contains_key(node) {
+            views.insert(*node, view.clone());
+            added.insert(*node, *stamp);
         }
     }
+    added
 }
 
 /// Ask every voter for its view, this node included, and wait for those that
@@ -3598,11 +3658,12 @@ async fn gather_views<G: PeerIntentGatherer>(
     }
     // I-V3 (adversary F2): a voter sealed for removal counts with the view
     // it gave at its seal.
-    {
-        let sealed = read_recovery.sealed_views.lock();
-        let sealed = sealed.lock_or_die("raft_shard_store.sealed_views");
-        add_sealed_views(&mut begin.views, &sealed, &begin.voters.ids);
-    }
+    begin.parked = add_sealed_views(
+        &mut begin.views,
+        &read_recovery.sealed_views(),
+        &begin.voters.ids,
+        begin.term,
+    );
     let voters = &begin.voters.ids;
     let counts = |node: &NodeId| Some(node.0) != removing;
     let covered = |peers: &Views| {
@@ -3620,6 +3681,17 @@ async fn gather_views<G: PeerIntentGatherer>(
     };
     let mut peers = gatherer.gather(ask, &covered).await?;
     peers.retain(|node, _| counts(node));
+    // Its own answer is newer. If it is not sealed, its store is another one.
+    begin.parked.retain(|node, stamp| {
+        let answer = peers.get(node);
+        if answer.is_some_and(|view| !view.sealed) {
+            let mut sealed = read_recovery.sealed_views();
+            if sealed.get(node).is_some_and(|(of, _)| of == stamp) {
+                sealed.remove(node);
+            }
+        }
+        answer.is_none()
+    });
     begin.views.extend(peers);
     Ok(begin)
 }
@@ -3668,8 +3740,10 @@ struct FloorRounds {
     clocks: BTreeMap<NodeId, u64>,
     losses: BTreeMap<NodeId, u64>,
     promises: BTreeMap<NodeId, PerspectiveSeq>,
-    /// Nodes that are fenced and have answered since.
-    fenced: BTreeSet<u64>,
+    /// The voters that said last that they are sealed.
+    sealed: BTreeSet<u64>,
+    /// Nodes that are fenced, or sealed, and have answered since.
+    held_out: BTreeSet<u64>,
     settling: Settling,
     /// The split in progress, and when this leader first saw it.
     split: Option<(u64, std::time::Instant)>,
@@ -3721,33 +3795,59 @@ impl FloorRounds {
     fn begin(&self, store: &OpenRaftLogStore, here: &SettledHere, idle: bool) -> Gathered {
         let voters = store.voters();
         let promised = self.promises.values().max().copied();
-        // A fence is lifted once the voter has promised the floor, and only a
-        // new floor asks for a promise.
-        let fenced = !voters.ids.is_disjoint(&self.fenced);
-        let work = !idle || here.above > 0 || promised > here.applied.floor || fenced;
+        let owed = self.awaits_a_promise(&voters.ids, here.applied.floor);
+        let work = !idle || here.above > 0 || promised > here.applied.floor || owed;
         let barred = barred(&self.promises, &voters.ids, here.min_acks.unwrap_or(0));
         let asked = (work && !voters.joint && self.settling.is_done())
             .then(|| next_floor(&self.clocks, &voters.ids, here.applied.floor, barred))
             .flatten();
         Gathered {
+            term: store.leading_term(),
             voters,
             asked,
             losses: self.losses.clone(),
-            views: Views::new(),
+            ..Gathered::default()
         }
+    }
+
+    /// Whether a voter has to promise the floor before its fence or seal is
+    /// lifted. Only a new floor asks for a promise. One is enough for a voter that
+    /// answers, also if its seal stays.
+    fn awaits_a_promise(&self, voters: &BTreeSet<u64>, floor: Option<PerspectiveSeq>) -> bool {
+        let owes = |n: &u64| self.promises.get(&NodeId(*n)).copied() < floor;
+        self.held_out.intersection(voters).any(owes)
     }
 
     /// Keep what the answers say of the voters themselves. What is known of a
     /// voter that did not answer stays: a round for a barrier does not wait
     /// for a slow one, and its loss is made good only if it was known before
     /// the next pull.
-    fn learn(&mut self, views: &Views) {
+    ///
+    /// `of_all`: the round waited for all. Who did not answer is not there then,
+    /// and can promise nothing.
+    fn learn(&mut self, answers: &Gathered, of_all: bool) {
+        let views = &answers.views;
         self.clocks = views.iter().map(|(n, v)| (*n, v.wall_ms)).collect();
-        // One that has answered before counts, too: a round for a barrier does
-        // not wait for a slow one.
+        let own = |n: &u64| {
+            let node = NodeId(*n);
+            let view = views.get(&node);
+            view.filter(|_| !answers.parked.contains_key(&node))
+        };
         let fenced = views.values().flat_map(|v| v.fenced.iter().copied());
-        let answers = |n: &u64| views.contains_key(&NodeId(*n)) || self.fenced.contains(n);
-        self.fenced = fenced.filter(answers).collect();
+        let fenced: BTreeSet<u64> = fenced.collect();
+        // One that has answered before counts, too, if this round did not wait.
+        let was = |n: &u64| !of_all && self.held_out.contains(n);
+        let all = fenced.iter().chain(&self.held_out).copied();
+        let all = all.chain(views.keys().map(|n| n.0));
+        let held_out = |n: &u64| match own(n) {
+            Some(view) => view.sealed || fenced.contains(n),
+            // Whether it is sealed only it can say.
+            None => was(n) && (fenced.contains(n) || self.sealed.contains(n)),
+        };
+        let held_out = all.filter(held_out).collect::<BTreeSet<u64>>();
+        let sealed = |n: &u64| own(n).map_or(self.sealed.contains(n), |view| view.sealed);
+        self.sealed = held_out.iter().copied().filter(sealed).collect();
+        self.held_out = held_out;
         self.losses.retain(|n, _| !views.contains_key(n));
         self.promises.retain(|n, _| !views.contains_key(n));
         for (node, view) in views {
@@ -3800,15 +3900,20 @@ impl FloorRounds {
     /// applied: with a promotion that is not committed the shard could go on
     /// without the node, and would miss what it acknowledges. And the node
     /// must have promised the floor, which may have moved without it.
+    ///
+    /// The same for the seal of a voter, but for one that drains: it is about to
+    /// be sealed again.
     async fn lift_fences(
         &self,
         shard_id: ShardId,
         store: &OpenRaftLogStore,
         intents: &dyn IntentStore,
         recovery: &ReadRecovery,
-        views: &Views,
+        answers: &Gathered,
+        draining: &BTreeSet<u64>,
     ) {
-        if views.values().all(|v| v.fenced.is_empty()) {
+        let views = &answers.views;
+        if views.values().all(|v| v.fenced.is_empty() && !v.sealed) {
             return;
         }
         let crate::raft::openraft_store::Terms { voters, floor, .. } = store.terms().await;
@@ -3817,6 +3922,31 @@ impl FloorRounds {
         };
         if voters.joint || voters != store.voters() {
             return;
+        }
+        for node in crate::round::sealed_and_promised(answers, &voters.ids, floor) {
+            if draining.contains(&node) {
+                continue;
+            }
+            let Some(stamp) = recovery.lift_seal_stamp(node, term) else {
+                continue;
+            };
+            // One without a stamp is refused each time.
+            let said = move |lifted: bool| {
+                if lifted {
+                    tracing::info!(shard_id = %shard_id.0, node, "lifted the seal of a voter that stays");
+                } else {
+                    tracing::debug!(shard_id = %shard_id.0, node, "seal not lifted; the next round asks again");
+                }
+            };
+            if node == self.local.0 {
+                let lifted = tokio::time::timeout(SEAL_LIFT_MAX, intents.lift_seal(stamp));
+                said(matches!(lifted.await, Ok(Ok(()))));
+            } else if let Some(addr) = self.peers.get(&node).cloned() {
+                tokio::spawn(async move {
+                    let lifted = crate::intent_sync::lift_seal(&addr, shard_id, stamp).await;
+                    said(lifted.is_ok());
+                });
+            }
         }
         for (by, node) in crate::round::liftable(views, &voters.ids, floor) {
             let Some(stamp) = recovery.lift_stamp(node, term) else {
@@ -4217,11 +4347,7 @@ async fn run_supervisor_loop<S, G, A>(
                 tracing::warn!(shard_id = %shard_id.0, floor = ?here.applied.floor, min_acks = rounds.new_min_acks,
                     "the shard has no min_acks yet; with fewer voters than KISEKI_MIN_ACKS, not counting draining ones, it takes no S3 or native writes, and refuses deletes and reads that must see the latest write");
             }
-            let draining = watermark.draining.read().map_or_else(
-                |poisoned| poisoned.into_inner().clone(),
-                |draining| draining.clone(),
-            );
-            rounds.propose_min_acks(&leadership_store, &draining);
+            rounds.propose_min_acks(&leadership_store, &watermark.draining_now());
         }
         if let (true, Some(here), Some(min_acks)) = (is_leader, here, min_acks) {
             if here.above >= ABOVE_ALARM && pace.every(200) {
@@ -4250,6 +4376,7 @@ async fn run_supervisor_loop<S, G, A>(
             let recovered = recovered_this_term || recovered_for_removal;
             if !recovered || barrier_waiting {
                 let begin = Gathered {
+                    term: leadership_store.leading_term(),
                     voters: leadership_store.voters(),
                     ..Gathered::default()
                 };
@@ -4267,7 +4394,7 @@ async fn run_supervisor_loop<S, G, A>(
                 .await
                 {
                     Ok(answers) => {
-                        rounds.learn(&answers.views);
+                        rounds.learn(&answers, false);
                         let views = unsettled(answers.views, &leadership_store).await;
                         match committer.recover(&views, &answers.voters.ids, min_acks) {
                             Ok(restored) => {
@@ -4334,13 +4461,15 @@ async fn run_supervisor_loop<S, G, A>(
                     None => None,
                 };
                 if let Some(answers) = landed {
-                    rounds.learn(&answers.views);
+                    rounds.learn(&answers, !pull_for_split);
                     if let Some(bar) = here.applied.to_cut.as_ref() {
                         rounds.cutting = Cutting::of(&answers, bar, min_acks);
                     }
                     let (store, intents) = (&leadership_store, &*prune_store);
+                    let recovery = &*read_recovery;
+                    let draining = watermark.draining_now();
                     rounds
-                        .lift_fences(shard_id, store, intents, &read_recovery, &answers.views)
+                        .lift_fences(shard_id, store, intents, recovery, &answers, &draining)
                         .await;
                     if rounds.settling.is_done() {
                         rounds.settling = Settling::of(&answers, min_acks);
@@ -4429,11 +4558,7 @@ async fn run_supervisor_loop<S, G, A>(
             // forward. Every 10 ticks (~500 ms): a new namespace's
             // non-members must learn the leader quickly.
             if pace.every(10) {
-                let draining = watermark
-                    .draining
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
+                let draining = watermark.draining_now();
                 let staying = watermark.peers.iter();
                 let staying = staying.filter(|(id, _)| !draining.contains(id));
                 let learners: BTreeMap<u64, KisekiNode> = staying
@@ -5412,14 +5537,20 @@ mod tests {
             pending,
             ..VoterView::default()
         };
-        let sealed = Views::from([(NodeId(3), view(vec![crate::intent::test_intent(7)]))]);
-        let held = |mut views: Views, voters: [u64; 3]| {
-            add_sealed_views(&mut views, &sealed, &voters.into());
+        let stamp = FenceStamp {
+            term: 4,
+            request: 1,
+        };
+        let given = view(vec![crate::intent::test_intent(7)]);
+        let sealed = SealedViews::from([(NodeId(3), (stamp, given))]);
+        let in_term = |term, mut views: Views, voters: [u64; 3]| {
+            add_sealed_views(&mut views, &sealed, &voters.into(), term);
             views
                 .iter()
                 .map(|(n, v)| (n.0, v.pending.len()))
                 .collect::<Vec<_>>()
         };
+        let held = |views, voters| in_term(Some(4), views, voters);
         let two = Views::from([(NodeId(2), view(Vec::new()))]);
         assert_eq!(held(two.clone(), [1, 2, 3]), [(2, 0), (3, 1)]);
         let reached = Views::from([(NodeId(3), view(Vec::new()))]);
@@ -5427,7 +5558,11 @@ mod tests {
         // Adversary F-A: once node 3 is no longer a voter, its parked view
         // must not count, or two views could meet the threshold while missing
         // an intent acked on the two remaining peers.
-        assert_eq!(held(two, [1, 2, 4]), [(2, 0)]);
+        assert_eq!(held(two.clone(), [1, 2, 4]), [(2, 0)]);
+        // Who led in between may have lifted the seal.
+        for term in [None, Some(3), Some(5)] {
+            assert_eq!(in_term(term, two.clone(), [1, 2, 3]), [(2, 0)]);
+        }
     }
 
     /// A drain can take a shard down to three voters, and `min_acks` stays.
@@ -5454,6 +5589,128 @@ mod tests {
         assert!(recovery.lift_stamp(4, 1).is_some());
     }
 
+    /// Who leads again may not go on with what it began before.
+    #[test]
+    fn a_barrier_ends_in_the_term_it_began_in() {
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        assert!(still_in(4, Some(4), shard).is_ok());
+        for now in [None, Some(3), Some(5)] {
+            let ended = still_in(4, now, shard);
+            assert!(matches!(ended, Err(LogError::LeaderUnavailable(_))));
+        }
+    }
+
+    /// Nor is a seal. And what the voter gave then does not count once it is: the
+    /// voter acknowledges again.
+    #[test]
+    fn a_seal_is_not_lifted_during_the_removal() {
+        let recovery = ReadRecovery::default();
+        let removal = recovery.remove(4).unwrap();
+        let seal = recovery.fence_stamp(1);
+        recovery.keep_view(4, seal, VoterView::default());
+        assert_eq!(recovery.lift_seal_stamp(4, 1), None);
+        assert!(recovery.gave_its_view(4, 1));
+        assert!(!recovery.gave_its_view(4, 2), "another may have lifted it");
+        drop(removal);
+        assert!(recovery.lift_seal_stamp(4, 1) > Some(seal));
+        assert!(!recovery.gave_its_view(4, 1));
+    }
+
+    /// A voter that is sealed and slow is asked for a promise by the next pull, and
+    /// one that is not sealed any more is not.
+    #[test]
+    fn a_round_without_a_sealed_voter_does_not_forget_it() {
+        let mut rounds = FloorRounds::default();
+        let mut learn = |answers: &[(u64, bool)], parked: &[u64], of_all| {
+            let view = |sealed| VoterView {
+                sealed,
+                ..VoterView::default()
+            };
+            let views = answers
+                .iter()
+                .map(|(n, sealed)| (NodeId(*n), view(*sealed)));
+            let parked = parked.iter().map(|n| (NodeId(*n), FenceStamp::default()));
+            let answers = Gathered {
+                views: views.collect(),
+                parked: parked.collect(),
+                ..Gathered::default()
+            };
+            rounds.learn(&answers, of_all);
+            rounds.held_out.clone()
+        };
+        let none = BTreeSet::new();
+        assert_eq!(learn(&[(1, false), (3, true)], &[], true), [3].into());
+        assert_eq!(learn(&[(1, false)], &[], false), [3].into());
+        assert_eq!(learn(&[(3, false)], &[], false), none);
+
+        // One that is gone can promise nothing. The shard would settle floors for ever.
+        assert_eq!(learn(&[(3, true)], &[], true), [3].into());
+        assert_eq!(learn(&[(1, false)], &[], true), none);
+        assert_eq!(learn(&[(3, true)], &[], true), [3].into());
+        assert_eq!(
+            learn(&[(3, true)], &[3], true),
+            none,
+            "the view of its seal"
+        );
+    }
+
+    /// The leader moves the floor of an idle shard for a voter that is held out, until
+    /// that has promised it. Not for ever: some seals stay.
+    #[test]
+    fn a_voter_that_is_held_out_is_asked_for_one_promise() {
+        let at = |ms: u64| crate::intent::test_intent(ms).perspective_seq;
+        let mut rounds = FloorRounds::default();
+        let mut awaits = |sealed, promise| {
+            let view = VoterView {
+                promise,
+                sealed,
+                ..VoterView::default()
+            };
+            let answers = Gathered {
+                views: [(NodeId(3), view)].into(),
+                ..Gathered::default()
+            };
+            rounds.learn(&answers, true);
+            [[1, 2, 3], [1, 2, 4]].map(|v| rounds.awaits_a_promise(&v.into(), Some(at(5))))
+        };
+        assert_eq!(awaits(true, Some(at(4))), [true, false]);
+        assert_eq!(awaits(true, None), [true, false]);
+        assert_eq!(awaits(true, Some(at(5))), [false, false]);
+        assert_eq!(awaits(false, Some(at(4))), [false, false]);
+    }
+
+    /// The view that a voter gave at its seal is not its own answer. One that
+    /// answers, and is not sealed, has another store: that view holds no more.
+    #[tokio::test]
+    async fn an_answer_is_newer_than_the_view_of_the_seal() {
+        let own = crate::intent::InMemIntentStore::new();
+        let recovery = ReadRecovery::default();
+        let seal = recovery.fence_stamp(1);
+        recovery.keep_view(3, seal, VoterView::default());
+        let parked = async |answer: Option<bool>| {
+            let view = |sealed| VoterView {
+                sealed,
+                ..VoterView::default()
+            };
+            let answers = answer.map(|sealed| (NodeId(3), view(sealed)));
+            let others = Answers(answers.into_iter().collect());
+            let begin = Gathered {
+                term: Some(1),
+                voters: crate::round::Voters {
+                    ids: [1, 2, 3].into(),
+                    ..Default::default()
+                },
+                ..Gathered::default()
+            };
+            let round = gather_views(&others, NodeId(1), &own, &recovery, None, None, None, begin);
+            let round = round.await.unwrap();
+            assert!(round.views.contains_key(&NodeId(3)));
+            (!round.parked.is_empty(), recovery.gave_its_view(3, 1))
+        };
+        assert_eq!(parked(None).await, (true, true));
+        assert_eq!(parked(Some(true)).await, (false, true));
+        assert_eq!(parked(Some(false)).await, (false, false));
+    }
     struct Answers(Views);
 
     impl PeerIntentGatherer for Answers {
@@ -5484,6 +5741,7 @@ mod tests {
                 None,
                 None,
                 Gathered {
+                    term: Some(1),
                     voters: crate::round::Voters {
                         ids: [1, 2, 3].into(),
                         ..Default::default()
@@ -5496,7 +5754,8 @@ mod tests {
         assert!(counted().await);
         let _removal = recovery.remove(3).unwrap();
         assert!(!counted().await);
-        recovery.sealed_views.lock().unwrap().extend(answers);
+        let stamp = recovery.fence_stamp(1);
+        recovery.keep_view(3, stamp, VoterView::default());
         assert!(counted().await);
     }
 
@@ -5529,7 +5788,11 @@ mod tests {
         };
         let mut learn = |views: &[(u64, Option<u64>)]| {
             let views = views.iter().map(|(n, loss)| (NodeId(*n), view(*loss)));
-            rounds.learn(&views.collect());
+            let answers = Gathered {
+                views: views.collect(),
+                ..Gathered::default()
+            };
+            rounds.learn(&answers, false);
             rounds.losses.clone()
         };
         assert_eq!(learn(&[(2, None), (3, Some(5))]), [(NodeId(3), 5)].into());
@@ -5547,8 +5810,12 @@ mod tests {
                 fenced: fenced.to_vec(),
                 ..VoterView::default()
             };
-            rounds.learn(&answer.iter().map(|n| (NodeId(*n), view.clone())).collect());
-            rounds.fenced.clone()
+            let answers = Gathered {
+                views: answer.iter().map(|n| (NodeId(*n), view.clone())).collect(),
+                ..Gathered::default()
+            };
+            rounds.learn(&answers, false);
+            rounds.held_out.clone()
         };
         assert_eq!(learn(&[3], &[1, 2]), BTreeSet::new());
         assert_eq!(learn(&[3], &[1, 2, 3]), [3].into());

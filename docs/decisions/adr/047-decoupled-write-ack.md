@@ -174,7 +174,8 @@ An ingress node never acknowledges with fewer than `a` copies, nor with fewer th
 applied (`intent_quorum_met`, as today), and with none as long as it has not applied the shard's `a`. So a shard with
 fewer voters than `a` acknowledges no intents, and a set `A` has `a` members however old the ingress node's view is.
 `a` is at least 2 for a shard with more than one voter; one created with `a = 1` does not grow. The view
-that a sealed voter gave counts as its answer if it was complete then: it acknowledges nothing afterwards.
+that a sealed voter gave counts as its answer if it was complete then, as long as the seal is there: it acknowledges
+nothing meanwhile. It does not stand in for the promise of step 2, because the seal of a voter that stays is lifted (R3-9).
 
 **Why it is safe.** Let `s ≤ F'` be acknowledged by a set `A` of at least `a` voters. `a + T > N`, so some complete `v` is
 in both `A` and the answers. After its promise `v` acknowledges no `s ≤ F'`, so it stored `s` before. Its answer then
@@ -336,7 +337,39 @@ others, and `(a − 1) + T > N − 1`, so it finds `s`, also if `D` stored it la
 - A voter that loses the disk of its Raft log loses its fences too. It does not vote then (R3-3, last point).
 - A fence can outlast its reason for a while: while the drain tries again and another voter is silent. While a member that
   answers is fenced, the leader moves the floor also on a shard without writes, so that the member can promise it.
-- A seal is not lifted when the removal fails. That is owed.
+
+**A sealed node still serves clients** (2027-01-01). Its own store takes no copy, so it asks the other voters, and the write
+needs enough copies there. Until then every write that came in through a sealed node was refused, also when all others were up.
+
+**A seal is lifted, too** (2027-01-01). The leader does it with its next pull, under the same conditions as for a fence:
+`D` is a voter in the applied membership, is not being removed and has promised the floor. `D` must have answered that pull
+itself, and it does not drain: the next attempt would seal it again. It works as follows:
+1. The leader drops the view that `D` gave at the seal. It no longer stands for what `D` holds.
+2. It asks `D` to lift the seal. `D` keeps the stamp of the last request (the leader's term and number, as for a fence)
+   with the seal, on the same disk as its intents. It refuses a lift that is not later than its seal, and a seal that is older
+   than its last lift.
+
+**The view of a seal holds in one term only.** It is kept with the stamp of its request, and a round counts it only if it
+began in that term: another leader may have lifted the seal since, and this one would not know. For the same reason a
+barrier is refused, and a removal stops, if the term at its end is not the one it began in. An answer of `D` itself is newer than
+that view; if it says that `D` is not sealed (another leader has lifted it, or `D` has another store), the view is dropped.
+
+*Why nothing is lost.* Within a term only its leader lifts the seal, and it drops the view first. So a round of that leader
+that counts the view began before the lift was sent. What `D` acknowledges afterwards was acknowledged after the round
+began, and the round need not have it. A leader that has been replaced and does not know it can count a view whose seal the
+next one has lifted. It can commit neither a floor nor a change of the members then. And none of its barriers ends: nobody confirms
+`ReadIndex` to it while it does not lead, and if it leads again, the term is another one. The floor is safe because a seal never counts as a promise: `D` is bound by what it has promised, or it
+is not among the `T` voters. While `D` is being removed the leader sends no lift, and one that is late has the older stamp.
+
+*Limits.*
+- A seal that a node has from an older version has no stamp, and nobody lifts it until `D` is sealed once more: drain the
+  node again and cancel that. Until then it serves clients, and only its own copies are missing. An older version reads every
+  seal file as a seal, also one that was lifted.
+- **While the versions of a cluster are mixed, drain no node, or at least cancel no drain.** A leader that has not heard of the
+  drain yet can lift a seal too. A leader of the older version keeps such a view for ever and
+  counts a seal as a promise. If a newer leader lifts the seal and the older one leads again, a barrier can miss a write.
+- The membership change is sent right after the last look at the term. A leader that loses the lead and wins it back
+  between the two is not noticed.
 
 
 ### Costs and limits

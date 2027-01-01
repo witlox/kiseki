@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_seal.rs
++++ b/crates/kiseki-log/src/intent_seal.rs
+@@ -183,7 +183,7 @@
+     fn set_seal(&self, seal: Seal) -> Result<(), IntentError> {
+         let mut now = self.seal();
+         if *now != seal {
+-            if let Some(marker) = &self.marker {
++            if let Some(marker) = self.marker.as_ref().filter(|_| seal.sealed) {
+                 let bytes = postcard::to_stdvec(&seal).map_err(std::io::Error::other)?;
+                 kiseki_common::durable_file::replace(marker, &bytes)?;
+             }

@@ -182,13 +182,34 @@ pub(crate) fn liftable(
     voters: &BTreeSet<u64>,
     floor: Option<PerspectiveSeq>,
 ) -> Vec<(NodeId, u64)> {
-    let promised = |n: &u64| views.get(&NodeId(*n)).is_some_and(|v| v.promise >= floor);
+    let promised = |n: &u64| has_promised(views, *n, floor);
     let of = |(by, view): (&NodeId, &VoterView)| {
         let nodes = view.fenced.iter().copied();
         let nodes = nodes.filter(|n| voters.contains(n) && promised(n));
         nodes.map(|n| (*by, n)).collect::<Vec<_>>()
     };
     views.iter().flat_map(of).collect()
+}
+
+fn has_promised(views: &Views, node: u64, floor: Option<PerspectiveSeq>) -> bool {
+    let view = views.get(&NodeId(node));
+    view.is_some_and(|v| v.promise >= floor)
+}
+
+/// The voters that are sealed and may acknowledge again, if they stay. As for a
+/// fence they must have promised the floor: it may have moved without them. And
+/// they must have answered themselves: the view that a voter gave at its seal is
+/// all there is of one that does not.
+pub(crate) fn sealed_and_promised(
+    answers: &Gathered,
+    voters: &BTreeSet<u64>,
+    floor: Option<PerspectiveSeq>,
+) -> Vec<u64> {
+    let views = &answers.views;
+    let sealed = views.iter().filter(|(_, v)| v.sealed).map(|(n, _)| n.0);
+    let answered = |n: &u64| !answers.parked.contains_key(&NodeId(*n));
+    let may = |n: &u64| voters.contains(n) && answered(n) && has_promised(views, *n, floor);
+    sealed.filter(may).collect()
 }
 
 /// The last sequence that a clock can stamp at `wall_ms`.
@@ -236,12 +257,16 @@ pub(crate) fn barred(
 /// One gather, and what the leader knew when it began.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Gathered {
+    /// The term that this node led in when it began.
+    pub term: Option<u64>,
     pub voters: Voters,
     /// What the voters were asked to promise.
     pub asked: Option<PerspectiveSeq>,
     /// The losses that earlier gathers had shown.
     pub losses: BTreeMap<NodeId, u64>,
     pub views: Views,
+    /// Whose view is the one it gave at its seal: it did not answer itself.
+    pub parked: BTreeMap<NodeId, crate::fence::FenceStamp>,
 }
 
 /// What a gather allows once the log has the intents it returned.
@@ -260,6 +285,7 @@ impl Settling {
             asked,
             losses,
             views,
+            ..
         } = gathered;
         let seqs = views.values().flat_map(|v| &v.pending);
         let all: BTreeSet<_> = seqs.map(|i| i.perspective_seq).collect();
@@ -268,9 +294,10 @@ impl Settling {
             return settling;
         }
         if let Some(floor) = *asked {
-            // Only an answer that promises it counts.
+            // Only an answer that promises it counts. Not a seal in place of
+            // the promise: the leader lifts it if the voter stays.
             let mut promised = views.clone();
-            promised.retain(|_, v| v.sealed || v.promise >= Some(floor));
+            promised.retain(|_, v| v.promise >= Some(floor));
             if require_overlap(&promised, &voters.ids, min_acks).is_ok() {
                 settling.floor = Some((floor, voters.index));
                 settling.below = all.range(..=floor).copied().collect();
@@ -575,8 +602,8 @@ mod tests {
                 joint: false,
             },
             asked: Some(at(asked)),
-            losses: BTreeMap::new(),
             views,
+            ..Gathered::default()
         }
     }
 
@@ -620,15 +647,36 @@ mod tests {
         )));
         let older = promised(4, view(&[]));
         assert!(!due(&gathered(5, views([(1, kept.clone()), (2, older)]))));
-        // A sealed voter acknowledges nothing any more.
+        // The seal of a voter that stays is lifted, and then only its promise binds it.
         let sealed = VoterView {
             sealed: true,
             ..view(&[])
         };
-        assert!(due(&gathered(5, views([(1, kept.clone()), (2, sealed)]))));
+        assert!(!due(&gathered(5, views([(1, kept.clone()), (2, sealed)]))));
         let mut joint = gathered(5, views([(1, kept.clone()), (2, kept)]));
         joint.voters.joint = true;
         assert!(!due(&joint));
+    }
+
+    /// ADR-047 R3-9: a seal is lifted once the voter itself has said that it is
+    /// sealed and has promised the floor.
+    #[test]
+    fn a_seal_is_lifted_after_the_promise_of_a_voter_that_answers() {
+        let sealed = |promise| VoterView {
+            sealed: true,
+            ..promised(promise, view(&[]))
+        };
+        let open = promised(5, view(&[]));
+        let mut round = gathered(5, views([(1, open), (2, sealed(5)), (3, sealed(4))]));
+        let may = |round: &Gathered, nodes: u64, floor| {
+            sealed_and_promised(round, &voters(nodes), Some(at(floor)))
+        };
+        assert_eq!(may(&round, 3, 5), [2]);
+        assert_eq!(may(&round, 3, 4), [2, 3]);
+        assert_eq!(may(&round, 2, 4), [2], "node 3 is no voter");
+        let stamp = crate::fence::FenceStamp::default();
+        round.parked.insert(NodeId(2), stamp);
+        assert_eq!(may(&round, 3, 5), [0; 0], "the view of its seal");
     }
 
     /// A loss is made good by the answers of all, once the log has all of

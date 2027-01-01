@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3675,7 +3675,7 @@
+     // Its own answer is newer. If it is not sealed, its store is another one.
+     begin.parked.retain(|node, stamp| {
+         let answer = peers.get(node);
+-        if answer.is_some_and(|view| !view.sealed) {
++        if answer.is_some_and(|view| !view.sealed && view.sealed) {
+             let mut sealed = read_recovery.sealed_views();
+             if sealed.get(node).is_some_and(|(of, _)| of == stamp) {
+                 sealed.remove(node);
