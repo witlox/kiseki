@@ -789,6 +789,19 @@ fn gaps(there: &There) -> Vec<(u64, u64)> {
     state.ledger.of(tenant(1))[0].missing_ms.clone()
 }
 
+/// Two requests ended in the same millisecond. The record of one was handed over, and the node
+/// died with that of the other.
+#[tokio::test]
+async fn a_gap_has_the_last_millisecond_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let there = There::default();
+    let (_spool, left) = files(dir.path(), 5, &[taken(vec![of(1, 1, 100)], 100)]);
+    shipper(&there).ship(&left[0]).await;
+    assert!(gone(&there, NOW).1);
+    let during = gaps(&there)[0];
+    assert!((during.0..during.1).contains(&100), "{during:?}");
+}
+
 /// It died, and what was only on its disk is lost with it. That a request was begun is not.
 #[tokio::test]
 async fn a_node_that_is_gone_leaves_a_gap_and_what_it_had_begun() {
@@ -810,7 +823,7 @@ async fn a_node_that_is_gone_leaves_a_gap_and_what_it_had_begun() {
         there.records(tenant(1)),
         [vec![of(1, 1, 90)], told].concat()
     );
-    assert_eq!(gaps(&there), [(100, NOW)]);
+    assert_eq!(gaps(&there), [(99, NOW)]);
     {
         let mut state = there.0.lock().unwrap();
         // The answer was lost.
@@ -829,8 +842,8 @@ async fn a_node_that_stopped_when_it_was_taken_out_leaves_no_gap() {
         // It is seen a little later.
         (true, 100 + SEEN_LATE_MS, vec![]),
         // It may have been started again since, and nobody heard of it.
-        (true, 101 + SEEN_LATE_MS, vec![(100, NOW)]),
-        (false, 100, vec![(100, NOW)]),
+        (true, 101 + SEEN_LATE_MS, vec![(99, NOW)]),
+        (false, 100, vec![(99, NOW)]),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let there = There::default();
@@ -871,7 +884,7 @@ async fn a_node_that_comes_back_hands_over_what_it_has() {
     assert_eq!(numbers, [1, 2]);
     // And is gone again, with nothing more missing.
     assert!(gone(&there, NOW).1);
-    assert_eq!(gaps(&there), [(100, NOW)]);
+    assert_eq!(gaps(&there), [(99, NOW)]);
 }
 
 /// The clock was ahead, and was set back while the group was away. What comes later has a later

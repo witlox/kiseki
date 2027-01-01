@@ -188,7 +188,8 @@ fn gaps_that_follow_each_other_are_one() {
         ..lost(10, 25)
     };
     assert_eq!(told.lost, [first, lost(far, far + 1)]);
-    assert_eq!(told.missing_ms, [(1, 2), (2, 3), (3, 4)]);
+    // Each from the last millisecond of which all was thought to be known.
+    assert_eq!(told.missing_ms, [(0, 2), (1, 3), (2, 4)]);
     // Everybody learns of a crash, also who has nothing there.
     assert_eq!(ledger.of(tenant(9))[0].missing_ms.len(), 3);
 }

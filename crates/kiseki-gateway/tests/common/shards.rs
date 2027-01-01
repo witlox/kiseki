@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::hydrate;
 use super::lists::{self, anybody_does_everything, person, Kept, NS, TENANT};
@@ -67,6 +67,10 @@ pub struct There {
     pub drains: Arc<Mutex<Option<u64>>>,
     _dir: tempfile::TempDir,
 }
+
+/// A cut or a merge is many writes to the disk. With 40 of these tests at once half of the merges
+/// took 3.6 s on a fast disk, and the slowest 7.8 s.
+const LONG: Duration = Duration::from_secs(60);
 
 impl There {
     /// A namespace whose keys are in several shards.
@@ -210,14 +214,13 @@ impl There {
         self.log.initialize_shard(NEW).unwrap();
         self.leads(NEW).await;
         self.log.begin_split(of, 1, NEW, key).await.unwrap();
-        for _ in 0..500 {
-            if self.log.is_born(NEW).await {
-                self.hydrators.register(NEW);
-                return (of, key);
-            }
+        let until = Instant::now() + LONG;
+        while !self.log.is_born(NEW).await {
+            assert!(Instant::now() < until, "the new shard was never born");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("the new shard was never born");
+        self.hydrators.register(NEW);
+        (of, key)
     }
 
     pub fn record(&self, of: ShardId, key: [u8; 32]) {
@@ -234,16 +237,17 @@ impl There {
     /// Merge `lower` into the next one.
     pub async fn merge_into(&self, lower: ShardId, upper: ShardId) -> ShardId {
         self.log.begin_merge(lower, 1, upper).await.unwrap();
-        for _ in 0..500 {
+        let until = Instant::now() + LONG;
+        loop {
             // It asks for what it lacks.
-            let _ = self.log.join(upper, lower).await;
+            let answer = self.log.join(upper, lower).await;
             if self.log.has_joined(upper, lower).await {
                 self.map.record_merge(lower, upper);
                 return lower;
             }
+            assert!(Instant::now() < until, "never merged: {answer:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("never merged");
     }
 
     /// The other shard counts for the merged one from now on (ADR-034 §2b).
@@ -288,11 +292,9 @@ pub fn namespace(id: NamespaceId, tenant_id: OrgId, shard_id: ShardId) -> Namesp
 }
 
 pub async fn eventually(what: &str, is_so: impl Fn() -> bool) {
-    for _ in 0..500 {
-        if is_so() {
-            return;
-        }
+    let until = Instant::now() + LONG;
+    while !is_so() {
+        assert!(Instant::now() < until, "never: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("never: {what}");
 }

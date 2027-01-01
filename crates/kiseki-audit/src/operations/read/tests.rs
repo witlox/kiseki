@@ -125,7 +125,7 @@ async fn many_records_come_in_parts() {
 async fn what_is_missing_is_told() {
     let there = There::default();
     let mut file = handed(1, Vec::new());
-    file.missing_ms = Some((3000, 4000));
+    file.missing_ms = Some((3001, 4000));
     let tenant = tenant(1);
     file.lost.push(Lost {
         tenant,
