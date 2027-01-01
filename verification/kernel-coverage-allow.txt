@@ -16,8 +16,7 @@
 # rules reachable ONLY through a wrapper nothing calls, and rules
 # reachable ONLY from test code.
 #
-# 3 entries.
+# 2 entries.
 
-client_cache_kernel::staging_within_bounds
 native_gateway_kernel::cxi_pre_decode_dos_admitted
 native_gateway_kernel::trusted_compute_config_admissible

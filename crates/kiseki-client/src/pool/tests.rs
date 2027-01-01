@@ -2,11 +2,11 @@ use std::sync::atomic::AtomicU64;
 
 use super::*;
 
-const OWNER: Owner = Owner {
+pub(super) const OWNER: Owner = Owner {
     tenant: Uuid::from_u128(1),
     whose: [7; 16],
 };
-const TAKES: u64 = 1000 + 20;
+pub(super) const TAKES: u64 = 1000 + 20;
 
 /// A disk as the test says: all bytes, free ones, and what others have. The last counts who asked.
 #[derive(Clone, Default)]
@@ -42,13 +42,13 @@ impl DiskSpace for Disk {
     }
 }
 
-struct There {
-    dir: tempfile::TempDir,
+pub(super) struct There {
+    pub(super) dir: tempfile::TempDir,
     disk: Disk,
-    pool: Pool,
+    pub(super) pool: Pool,
 }
 
-fn there(max_bytes: u64) -> There {
+pub(super) fn there(max_bytes: u64) -> There {
     let dir = tempfile::tempdir().unwrap();
     let disk = Disk::roomy();
     let dirs = dirs::PoolDirs::make(dir.path()).unwrap();
@@ -63,7 +63,7 @@ fn there(max_bytes: u64) -> There {
 }
 
 impl There {
-    fn keep(&self, part: Part, is_pinned: bool) -> bool {
+    pub(super) fn keep(&self, part: Part, is_pinned: bool) -> bool {
         let plain = content(&part);
         self.pool
             .keep(part, &plain, &digest_of(&plain), is_pinned)
@@ -71,7 +71,7 @@ impl There {
     }
 
     /// The names of what is on the disk.
-    fn files(&self) -> Vec<std::path::PathBuf> {
+    pub(super) fn files(&self) -> Vec<std::path::PathBuf> {
         let parts = self.dir.path().join(self.pool.id()).join("parts");
         let all = std::fs::read_dir(parts).unwrap();
         all.map(|entry| entry.unwrap().path()).collect()
@@ -83,7 +83,7 @@ impl There {
     }
 }
 
-fn part(file: u128, version: u64, number: u64) -> Part {
+pub(super) fn part(file: u128, version: u64, number: u64) -> Part {
     Part {
         namespace: Uuid::from_u128(9),
         file: Uuid::from_u128(file),
@@ -93,7 +93,7 @@ fn part(file: u128, version: u64, number: u64) -> Part {
 }
 
 /// 1000 bytes, others for each part.
-fn content(part: &Part) -> Vec<u8> {
+pub(super) fn content(part: &Part) -> Vec<u8> {
     let seed = u64::try_from(part.file.as_u128()).unwrap() * 31 + part.version * 7 + part.number;
     (0..1000).map(|at| ((at + seed) % 251) as u8).collect()
 }

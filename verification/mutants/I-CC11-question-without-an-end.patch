@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/handover.rs
++++ b/crates/kiseki-client/src/pool/handover.rs
+@@ -275,7 +275,7 @@
+ 
+ impl std::io::Read for Until<'_> {
+     fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+-        self.0.set_read_timeout(self.rest()?)?;
++        self.0.set_read_timeout(Some(SAYS_WITHIN))?;
+         self.0.read(into)
+     }
+ }

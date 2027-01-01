@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -470,7 +470,7 @@
+             (state.wipes, has_asked)
+         };
+         let dir = self.0.options.dir.clone();
+-        let staged = self.0.options.pool.clone().filter(|_| !has_asked);
++        let staged = self.0.options.pool.clone().filter(|_| !has_asked || true);
+         if staged.is_some() && !terms.staging {
+             tracing::warn!("what was staged for this mount is not used: the policy does not allow staging any more");
+         }

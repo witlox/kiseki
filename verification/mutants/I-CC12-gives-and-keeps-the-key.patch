@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/handover.rs
++++ b/crates/kiseki-client/src/pool/handover.rs
+@@ -156,7 +156,7 @@
+     /// Stops, for good, and says what another program needs to go on with the pool. Its files stay.
+     /// `None`: it was wiped. It may block.
+     pub fn hand_over(&self) -> Option<Handed> {
+-        let key = self.key.write().take()?;
++        let key = self.key.read().clone()?;
+         self.is_handed_over.store(true, Ordering::SeqCst);
+         // Who writes now finds no key, and takes its file away again.
+         drop(self.writers.write());

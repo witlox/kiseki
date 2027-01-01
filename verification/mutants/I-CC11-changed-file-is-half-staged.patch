@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -373,7 +373,7 @@
+             }
+         };
+         let is_that = got.version.map(|version| version.number) == Some(part.version);
+-        if !is_that || got.data.len() as u64 != range.1 {
++        if got.data.len() as u64 != range.1 {
+             return Ok(false);
+         }
+         let pool = Arc::clone(pool);

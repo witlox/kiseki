@@ -21,7 +21,7 @@ Distributed storage system for HPC/AI workloads. Kiseki (軌跡 — *trajectory*
 - **Post-quantum key exchange** — TLS 1.3 handshakes negotiate the hybrid group X25519MLKEM768 (ML-KEM-768 per FIPS 203, concatenated with classical X25519), closing the harvest-now-decrypt-later window on recorded fabric traffic.
 - **Multi-tenant isolation** — per-tenant encryption keys, zero-trust admin boundary, HMAC-keyed chunk IDs, scoped audit trail
 - **HPC fabric-first** — Slingshot CXI, InfiniBand, RoCEv2 with automatic failover to TCP+TLS. GPU-direct for NVIDIA and AMD.
-- **Client-side caching** — two-tier (L1 memory + L2 NVMe) cache with staging API for training datasets. Slurm and Lattice integration.
+- **Client-side caching** — two-tier (L1 memory + L2 NVMe) cache, and staging of training datasets before a job.
 - **Raft per shard** — independent consensus groups, dynamic membership, persistent log, automatic split at threshold
 - **Formally verified invariants** — 24 in-place [Anneal](https://github.com/google/anneal) MIR units (153 live Rust functions, zero code duplication) and 5 mechanized Lean 4 distributed protocol & crash-recovery proofs across all 19 invariant families
 
@@ -104,9 +104,8 @@ kiseki-admin --endpoint http://node:9090 nodes
 kiseki-admin --endpoint http://node:9090 events --severity error --hours 1
 
 # Client (compute nodes)
-kiseki-client stage --dataset /training/imagenet
-kiseki-client stage --status
-kiseki-client cache --stats
+kiseki-client stage --dataset /training/imagenet --cache-dir /cache --endpoint kiseki://node1:9103 --daemon
+kiseki-client stage --cache-dir /cache --status
 ```
 
 ## Key Features
@@ -117,7 +116,7 @@ kiseki-client cache --stats
 | **NFS Gateway** | NFSv3 + NFSv4.2, AUTH_SYS/Kerberos, per-export config |
 | **FUSE Mount** | POSIX read/write/mkdir/symlink, nested directories |
 | **Client Cache** | L1 (memory) + L2 (NVMe), pinned/organic/bypass modes |
-| **Staging API** | Pre-fetch datasets, Slurm prolog/epilog, Lattice integration |
+| **Staging** | `kiseki-client stage` fetches a dataset before a job and hands it to the mount |
 | **Erasure Coding** | 4+2, 8+3, degraded reads, automatic repair |
 | **Raft Consensus** | Per-shard groups, mTLS, persistent log (fjall), dynamic membership |
 | **Transports** | CXI, InfiniBand, RoCEv2, TCP+TLS with automatic failover |

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -226,7 +226,7 @@
+                         found.into_iter().map(of).collect::<Vec<_>>()
+                     };
+                     let below = self.names(&node).await.map_err(failed(&path))?;
+-                    if below.len() as u64 > MOST_NAMES {
++                    if below.len() as u64 > MOST_NAMES && false {
+                         let what = format!("more than {MOST_NAMES} names in {path:?}");
+                         return Err(NotStaged::TooLarge(what));
+                     }

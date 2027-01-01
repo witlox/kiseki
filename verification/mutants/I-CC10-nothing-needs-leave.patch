@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -106,7 +106,7 @@
+             policy.enabled,
+             wanted,
+             // To keep nothing is always allowed.
+-            wanted == CACHE_MODE_BYPASS || may(wanted),
++            may(wanted),
+             default,
+             is_pinned || organic,
+             organic,

@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-client/src/disk_cache.rs b/crates/kiseki-client/src/disk_cache.rs
 --- a/crates/kiseki-client/src/disk_cache.rs
 +++ b/crates/kiseki-client/src/disk_cache.rs
-@@ -79,7 +79,7 @@
+@@ -93,7 +93,7 @@
              )
          };
          // No mode has this number.
 -        let wanted = asked.mode.unwrap_or(u8::MAX);
 +        let wanted = asked.mode.map_or(u8::MAX, |_| CACHE_MODE_ORGANIC);
          let organic = may(CACHE_MODE_ORGANIC);
-         let mode = resolve_effective_cache_mode(
-             policy.enabled,
+         // Where only what was staged may be kept, a mount for which something was keeps that.
+         let is_pinned = is_staged && !organic && may(CACHE_MODE_PINNED);

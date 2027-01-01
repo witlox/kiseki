@@ -1,11 +1,11 @@
 --- a/crates/kiseki-client/src/disk_cache.rs
 +++ b/crates/kiseki-client/src/disk_cache.rs
-@@ -379,7 +379,7 @@
+@@ -429,7 +429,7 @@
          if policy.may_keep() != np::MayKeep::Yes {
              return true;
          }
 -        let terms = *self.0.state.lock().terms.get_or_insert_with(|| {
 +        let terms = *self.0.state.lock().terms.insert({
-             let terms = Terms::of(&policy, &self.0.options);
-             tracing::info!(?terms, "the policy of this mount's cache");
-             terms
+             let options = &self.0.options;
+             let is_staged = self.0.hands_over || options.pool.is_some();
+             let terms = Terms::of(&policy, options, is_staged);

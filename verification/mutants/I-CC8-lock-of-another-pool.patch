@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -154,9 +154,7 @@
+         let flags = HERE | OFlags::RDONLY | OFlags::NONBLOCK;
+         let there = fstat(openat(&pool, LOCK, flags, Mode::empty())?)?;
+         let given = fstat(&lock)?;
+-        if (there.st_dev, there.st_ino) != (given.st_dev, given.st_ino) {
+-            return Err(ErrorKind::InvalidData.into());
+-        }
++        let _ = (there, given);
+         // It has it already, or nobody does.
+         flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+         let size = openat(&pool, SIZE, HERE | OFlags::WRONLY, Mode::empty())?;

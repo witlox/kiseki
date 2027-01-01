@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/pool/handover.rs
++++ b/crates/kiseki-client/src/pool/handover.rs
+@@ -147,9 +147,6 @@
+             self.dirs.remove(kept.number);
+         }
+         // Another program says it now.
+-        if self.is_handed_over.load(Ordering::SeqCst) {
+-            return;
+-        }
+         self.dirs.tell_size(bytes);
+     }
+ 

@@ -50,7 +50,8 @@ KisekiStatus kiseki_open(const char *seed_addr, KisekiHandle **handle_out);
 KisekiStatus kiseki_close(KisekiHandle *handle);
 
 /* This library does not talk to a cluster yet. kiseki_read, kiseki_write,
- * kiseki_stat and kiseki_stage return KISEKI_NOT_CONNECTED (5). */
+ * kiseki_stat, kiseki_stage and kiseki_release return KISEKI_NOT_CONNECTED (5).
+ * `kiseki-client stage` fetches a dataset for a mount. */
 
 /* Read data from an object.
  * path: object path (null-terminated).

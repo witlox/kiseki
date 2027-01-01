@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -328,7 +328,7 @@
+                 version: version.number,
+                 number,
+             };
+-            if pool.pin(&part) {
++            if pool.serve(&part).is_some() {
+                 continue;
+             }
+             let one = Arc::clone(at_once).acquire_owned().await;

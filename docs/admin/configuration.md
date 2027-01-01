@@ -161,7 +161,7 @@ This is acceptable for development but must not be used in production.
 
 A mount keeps what it reads on a disk if it is started with `--cache-dir`; its options, and what the
 admins set with `kiseki-admin cache`, are in [Client Cache](../guide/client-cache.md). No variable
-turns it on. `KISEKI_CACHE_DIR` (default `/tmp/kiseki-cache`) is read by `kiseki-client stage` only.
+turns it on. `KISEKI_CACHE_POOL_ID` tells a mount which staged pool is for it.
 
 Read by `kiseki-client mount` (I-CC12). They can only shorten a limit; a
 longer value is taken as the default:

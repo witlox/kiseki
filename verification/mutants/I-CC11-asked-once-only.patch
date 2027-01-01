@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/handover.rs
++++ b/crates/kiseki-client/src/pool/handover.rs
+@@ -375,7 +375,7 @@
+     let began = Instant::now();
+     loop {
+         let e = match ask_once(dir, id, asks) {
+-            Err(e) if began.elapsed() < MOVES_WITHIN => e,
++            Err(e) if began.elapsed() < MOVES_WITHIN && false => e,
+             answer => return answer,
+         };
+         // It may be on its way from one program to another just now.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -96,7 +96,7 @@
+         let wanted = asked.mode.unwrap_or(u8::MAX);
+         let organic = may(CACHE_MODE_ORGANIC);
+         // Where only what was staged may be kept, a mount for which something was keeps that.
+-        let is_pinned = is_staged && !organic && may(CACHE_MODE_PINNED);
++        let is_pinned = is_staged && !organic && may(CACHE_MODE_PINNED) && false;
+         let default = if is_pinned {
+             CACHE_MODE_PINNED
+         } else {

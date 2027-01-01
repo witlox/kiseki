@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -234,7 +234,7 @@
+                 }
+                 // A link in the tree is not what it leads to. One that was asked for is an error.
+                 _ if level > 0 => {}
+-                _ => return Err(NotStaged::Failed(path, libc::ELOOP)),
++                _ => {}
+             }
+             let most = directories.max(files.len() as u64);
+             if !staging_within_bounds(is_allowed, level, MOST_LEVELS, most, MOST_FILES) {

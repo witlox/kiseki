@@ -325,6 +325,10 @@ session establishment, consistent with I-WA18.
 
 ### 6. Staging API
 
+*Superseded for a mount by §12 K10, which is built (2027-01-01): parts of files in place of chunks, no
+manifest, a socket for the handover, and nothing that can be resumed. The Rust, Python and C interfaces
+below are not built.*
+
 Client-local operation for pre-populating the cache with a dataset's
 chunks in pinned mode. Pull-based — the client fetches from canonical.
 
@@ -703,7 +707,20 @@ the caller goes on once all is staged. It runs as the user of the mount, not as 
 - *A staged copy counts only while it is the current version.* `I-CC11` had it serve the old version until it is released, on purpose (CC-ADV-8). On a mount that would show a file as it was before a finished write, against `I-V3`, which is a lemma of the theorem, and `I-CC11` is not. A file that was changed since is read
   from the server. *What is lost:* a job whose dataset is rewritten halfway sees old and new files. Who wants one state for all epochs writes a new dataset under another name.
 
-**K11. The wipe.** The key watch forgets the pool's keys at the moment when it closes the mount (`I-CC12`, `I-CC6`), and drops what waits to be written. What waits for the disk has neither content nor a key. No opening of a part begins after that, one under way ends without an answer, and what is on its way belongs to a pool that is gone and cannot enter the next one. The files are removed afterwards, and nothing waits for that. If the mount goes on later, it has a new pool.
+*As built (2027-01-01):*
+- Staging needs the policy's switch for it, and that one of *organic* and *pinned* is allowed. So an admin can let only what was staged be kept: then a mount that was given a pool has the mode *pinned*, and one that was not keeps nothing. The switch is also about having the pool: if it is off when the mount asks, the mount does not take it.
+- The staging program asks as a mount does. A *no* is an error at once. Without any answer it waits 60 s, also in the middle of the work.
+- Levels are the names below the path, of files and of directories, ten at most. At most 100,000 files and as many directories, and one directory may have twice as many names. Symbolic links below the path are left out, and to stage one is an error.
+- A file that is being written is looked at three times, half a second apart, and then it is an error.
+- The socket is `<pool id>/socket`. It is there once all is staged, and the listening socket goes to the mount with the lock, so whoever asks finds one of the two. Each side asks the kernel whether the other is of the same user; root is not.
+- The mount says for which tenant and for whose identity it asks, and how much it may keep. It gets nothing if one of the first two is another, if the pool holds more than that, or if a mount has the pool. It also says which bucket it mounts, and gets nothing that was staged from another: it would not hear of a *no* for that one (K4). A mount never hands a pool on. It asks once, for its first pool.
+- All files of a dataset are fetched before any of an older state of it goes, and a refresh that fails leaves what there was. One staging or refresh runs at a time, and nothing is released during it. If the pool is given to a mount meanwhile, the refresh ends and what it had fetched goes.
+- Sixteen may ask at once. What one side says has to arrive within 10 s as a whole, or it is given up.
+- A signal is heard during the work, and so is the end of whoever started a staging in the background. Both leave nothing. The program in the background has no open file and no directory of its caller.
+- If the pool is lost on its way to the mount, its files go half a minute later, when its program has ended.
+- What two datasets share stays until both are released. Once nothing is staged any more, the staging program ends and its pool goes.
+
+**K11. The wipe.** The key watch forgets the pool's keys at the moment when it closes the mount (`I-CC12`, `I-CC6`), and drops what waits to be written. What waits for the disk has neither content nor a key. No opening of a part begins after that, one under way ends without an answer, and what is on its way belongs to a pool that is gone and cannot enter the next one. A key that is just being handed over (K10) is the exception: it lives until the other side has it, at most 10 s for each side, and then the mount's own watch decides. The files are removed afterwards, and nothing waits for that. If the mount goes on later, it has a new pool.
 
 **What it costs.** One confirmation each 5 s for each file that is being read. It asks one node, which looks into its own store, and asks the shard's leader if it did not lately (`I-CS2`). Each part is hashed twice and sealed once. It is to be measured with many mounts before the defaults stand.
 

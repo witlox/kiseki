@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/pool/handover.rs
++++ b/crates/kiseki-client/src/pool/handover.rs
+@@ -211,6 +211,7 @@
+             drop(disk);
+             crate::pool::tests::Disk::roomy()
+         };
++        let own = { drop(own); Key { bytes: Zeroizing::new(handed.key), next: AtomicU64::new(handed.next) } };
+         let this = Self::with(dirs, Box::new(disk), own, owner, max_bytes);
+         let key = Arc::new(Key {
+             bytes: Zeroizing::new(handed.key),

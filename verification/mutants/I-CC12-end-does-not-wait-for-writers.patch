@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-client/src/pool.rs b/crates/kiseki-client/src/pool.rs
 --- a/crates/kiseki-client/src/pool.rs
 +++ b/crates/kiseki-client/src/pool.rs
-@@ -569,7 +569,6 @@
-     pub fn remove_files(&self) {
-         self.wipe();
+@@ -611,7 +611,6 @@
+             return;
+         }
          // Who comes after them finds no key.
 -        drop(self.writers.write());
          self.dirs.remove_all();

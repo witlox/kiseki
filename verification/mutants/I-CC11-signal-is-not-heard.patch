@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -661,7 +661,7 @@
+             tokio::select! {
+                 staged = tokio::time::timeout(within, this.stage_all(paths)) => staged
+                     .unwrap_or_else(|_| Err("it took longer than --timeout".to_owned())),
+-                () = stop => Err("it was stopped".to_owned()),
++                () = stop, if false => Err("it was stopped".to_owned()),
+             }
+         });
+         match staged {

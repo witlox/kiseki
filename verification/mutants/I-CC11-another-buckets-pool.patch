@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -525,7 +525,7 @@
+                 return Err("it was staged by another identity");
+             }
+             // The mount hears of a "no" for its own bucket only (K4).
+-            if namespace != self.0.remote.namespace.0 {
++            if namespace != self.0.remote.namespace.0 && false {
+                 return Err("it was staged from another bucket");
+             }
+             if state.staged.is_empty() {

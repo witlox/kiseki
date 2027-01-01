@@ -4,6 +4,7 @@
 //! A read that cannot be answered from here goes to the server as if there were no cache.
 
 use std::collections::HashMap;
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,13 +19,22 @@ use zeroize::Zeroizing;
 
 use crate::client_cache_kernel::{
     is_cache_mode_allowed, resolve_effective_cache_mode, CACHE_MODE_BYPASS, CACHE_MODE_ORGANIC,
+    CACHE_MODE_PINNED,
 };
-use crate::pool::{remove_abandoned, Content, NotKept, Owner, Part, Pool, Workers, PART};
+use crate::pool::{
+    remove_abandoned, take_over, Content, Dataset, NotKept, Owner, Part, Pool, Workers, PART,
+};
 use crate::posix::{NoVersion, OfVersion, Remote};
 use crate::versions::{Now, Version, Versions};
 
+mod stage;
+
+pub use stage::{Ended, NotStaged, Source, Stager};
+
 /// How often the policy is asked for (K4).
 const ASK_EVERY: Duration = Duration::from_secs(30);
+/// When to look once more for pools that nobody has, after a staged one was not to be had.
+const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 /// For how long what is there is served after the last question that got a *yes*.
 const YES_HOLDS: Duration = Duration::from_secs(300);
 /// An open file shows a change after this at most, whatever a policy says.
@@ -56,6 +66,8 @@ pub struct CacheOptions {
     pub mode: Option<u8>,
     /// At most so much, also if the policy allows more.
     pub max_bytes: Option<u64>,
+    /// The id of a pool that was staged for this mount (K10).
+    pub pool: Option<String>,
 }
 
 /// What a mount took from the first policy that let it keep something. A later one changes nothing
@@ -65,10 +77,12 @@ struct Terms {
     mode: u8,
     max_bytes: u64,
     ttl_ms: u64,
+    staging: bool,
 }
 
 impl Terms {
-    fn of(policy: &np::GetCachePolicyResponse, asked: &CacheOptions) -> Self {
+    /// `is_staged`: what is staged is for this mount, or this program stages it.
+    fn of(policy: &np::GetCachePolicyResponse, asked: &CacheOptions, is_staged: bool) -> Self {
         let has = |mode: CacheMode| policy.modes().any(|allowed| allowed == mode);
         let may = |code| {
             is_cache_mode_allowed(
@@ -81,19 +95,27 @@ impl Terms {
         // No mode has this number.
         let wanted = asked.mode.unwrap_or(u8::MAX);
         let organic = may(CACHE_MODE_ORGANIC);
+        // Where only what was staged may be kept, a mount for which something was keeps that.
+        let is_pinned = is_staged && !organic && may(CACHE_MODE_PINNED);
+        let default = if is_pinned {
+            CACHE_MODE_PINNED
+        } else {
+            CACHE_MODE_ORGANIC
+        };
         let mode = resolve_effective_cache_mode(
             policy.enabled,
             wanted,
             // To keep nothing is always allowed.
             wanted == CACHE_MODE_BYPASS || may(wanted),
-            CACHE_MODE_ORGANIC,
-            organic,
+            default,
+            is_pinned || organic,
             organic,
         );
         Self {
             mode,
             max_bytes: policy.max_bytes.min(asked.max_bytes.unwrap_or(u64::MAX)),
             ttl_ms: policy.metadata_ttl_ms.min(LONGEST_TTL_MS),
+            staging: policy.staging,
         }
     }
 }
@@ -179,8 +201,8 @@ struct State {
     is_making: bool,
     /// When the last question was asked that got an answer about keeping.
     heard: Option<Instant>,
-    /// It was a *yes*.
-    adds: bool,
+    /// What it was.
+    says: np::MayKeep,
     last_yes: Option<Instant>,
     /// Until then a server was too old.
     old_server: Option<Instant>,
@@ -191,7 +213,16 @@ struct State {
     fetches: HashMap<Part, Fetch>,
     fetched: u64,
     habits: Habits,
+    /// What is staged in the pool.
+    staged: Vec<Dataset>,
+    /// Answers those that ask for it.
+    attends: Option<tokio::task::AbortHandle>,
+    /// The staged pool of the options was asked for.
+    has_asked: bool,
 }
+
+/// A pool, and if it was staged what is in it and where others ask for it.
+type Made = std::io::Result<(Pool, Option<(Vec<Dataset>, UnixListener)>)>;
 
 /// What a read goes by.
 #[derive(Clone)]
@@ -214,6 +245,12 @@ struct Inner {
     resumed: tokio::sync::Notify,
     /// Rings when a pool has left.
     left: Condvar,
+    /// One stages at a time.
+    staging: tokio::sync::Mutex<()>,
+    /// This program stages for a mount, and gives the pool to it.
+    hands_over: bool,
+    /// How it ended with what this program staged.
+    ended: watch::Sender<Option<Ended>>,
 }
 
 /// Counts what waits while it lives.
@@ -328,6 +365,15 @@ impl DiskCache {
         rt: tokio::runtime::Handle,
         options: CacheOptions,
     ) -> std::io::Result<Self> {
+        Self::with(remote, rt, options, false)
+    }
+
+    fn with(
+        remote: Remote,
+        rt: tokio::runtime::Handle,
+        options: CacheOptions,
+        hands_over: bool,
+    ) -> std::io::Result<Self> {
         Ok(Self(Arc::new(Inner {
             remote,
             rt,
@@ -337,6 +383,9 @@ impl DiskCache {
             waiting: Arc::default(),
             resumed: tokio::sync::Notify::new(),
             left: Condvar::new(),
+            staging: tokio::sync::Mutex::default(),
+            hands_over,
+            ended: watch::Sender::new(None),
         })))
     }
 
@@ -381,7 +430,9 @@ impl DiskCache {
             return true;
         }
         let terms = *self.0.state.lock().terms.get_or_insert_with(|| {
-            let terms = Terms::of(&policy, &self.0.options);
+            let options = &self.0.options;
+            let is_staged = self.0.hands_over || options.pool.is_some();
+            let terms = Terms::of(&policy, options, is_staged);
             tracing::info!(?terms, "the policy of this mount's cache");
             terms
         });
@@ -403,7 +454,7 @@ impl DiskCache {
 
     /// Has a pool of this owner, unless all was dropped since there were as many `wipes`.
     async fn own(&self, owner: Owner, terms: Terms, wipes: u64) {
-        let wipes = {
+        let (wipes, has_asked) = {
             let mut state = self.0.state.lock();
             let pool = state.pool.as_ref();
             if state.is_closed
@@ -415,32 +466,80 @@ impl DiskCache {
             // Before there is a new one, which can fail.
             self.give_up(&mut state);
             state.is_making = true;
-            state.wipes
+            let has_asked = std::mem::replace(&mut state.has_asked, true);
+            (state.wipes, has_asked)
         };
         let dir = self.0.options.dir.clone();
-        let begin = move || Pool::make(&dir, owner, terms.max_bytes);
+        let staged = self.0.options.pool.clone().filter(|_| !has_asked);
+        if staged.is_some() && !terms.staging {
+            tracing::warn!("what was staged for this mount is not used: the policy does not allow staging any more");
+        }
+        let staged = staged.filter(|_| terms.staging);
+        let (namespace, this) = (self.0.remote.namespace.0, self.clone());
+        let begin = move || {
+            if let Some(id) = staged {
+                match take_over(&dir, &id, owner, namespace, terms.max_bytes) {
+                    Ok(taken) => return Ok((taken.pool, Some((taken.staged, taken.door)))),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "the staged cache is not to be had, and what was staged is fetched again when it is read");
+                        this.looks_again();
+                    }
+                }
+            }
+            Pool::make(&dir, owner, terms.max_bytes).map(|pool| (pool, None))
+        };
         let made = apart(begin).await;
+        let Some((pool, door)) = self.has_begun(made, wipes) else {
+            return;
+        };
+        let Some(door) = door else {
+            tracing::info!(pool = pool.id(), "a cache was made");
+            return;
+        };
+        tracing::info!(pool = pool.id(), "the staged cache is this mount's now");
+        // A refresh may have been under way, and the next one begins after this.
+        let (stay, of) = (self.0.state.lock().stay(), Arc::clone(&pool));
+        apart(move || of.release_others(&stay)).await;
+        if let Err(e) = self.attend(&pool, door) {
+            tracing::warn!(error = %e, "nobody can ask this mount for what is staged");
+        }
+    }
+
+    /// Who had the staged pool may have ended without it, and its files take up room.
+    fn looks_again(&self) {
+        let dir = self.0.options.dir.clone();
+        self.0.rt.spawn(async move {
+            tokio::time::sleep(LOOK_AGAIN_AFTER).await;
+            apart(move || remove_abandoned(&dir)).await
+        });
+    }
+
+    /// Puts the pool in use, and says where others ask for it if it was staged.
+    fn has_begun(
+        &self,
+        made: Option<Made>,
+        wipes: u64,
+    ) -> Option<(Arc<Pool>, Option<UnixListener>)> {
         let mut state = self.0.state.lock();
         state.is_making = false;
         self.0.left.notify_all();
-        let pool = match made {
-            Some(Ok(pool)) => Arc::new(pool),
-            Some(Err(e)) => {
+        let (pool, taken) = match made? {
+            Ok((pool, taken)) => (Arc::new(pool), taken),
+            Err(e) => {
                 tracing::error!(error = %e, "no cache can be made in the cache directory (I-CC7)");
-                return;
+                return None;
             }
-            None => return,
         };
-        let id = pool.id().to_owned();
         // What was given up meanwhile has the pool leave, too.
         let is_late = state.is_closed || state.wipes != wipes;
-        state.pool = Some(pool);
+        state.pool = Some(Arc::clone(&pool));
         if is_late {
             self.give_up(&mut state);
-            return;
+            return None;
         }
-        drop(state);
-        tracing::info!(pool = id, "a cache was made");
+        let (staged, door) = taken.unzip();
+        state.staged = staged.unwrap_or_default();
+        Some((pool, door))
     }
 
     /// Forgets the key of the pool at once, and all that is on its way to it. Its files go later.
@@ -449,9 +548,14 @@ impl DiskCache {
         state.fetches.clear();
         state.habits = Habits::default();
         state.in_vain = None;
+        state.staged.clear();
+        if let Some(attends) = state.attends.take() {
+            attends.abort();
+        }
         let Some(pool) = state.pool.take() else {
             return;
         };
+        self.0.ended.send_replace(Some(Ended::Dropped));
         pool.wipe();
         state.leaving.push(Arc::clone(&pool));
         let remove = || {
@@ -476,7 +580,7 @@ impl DiskCache {
             return;
         }
         state.heard = Some(asked);
-        state.adds = says == np::MayKeep::Yes;
+        state.says = says;
         match says {
             np::MayKeep::Yes => state.last_yes = Some(asked),
             np::MayKeep::Unspecified => {}
@@ -509,7 +613,7 @@ impl DiskCache {
         let mut state = self.0.state.lock();
         state.is_closed = true;
         state.last_yes = None;
-        state.adds = false;
+        state.says = np::MayKeep::Unspecified;
         self.give_up(&mut state);
     }
 
@@ -780,7 +884,7 @@ impl DiskCache {
         let is_that = |pool: &Arc<Pool>| Arc::ptr_eq(pool, &using.pool);
         let is_in_vain = is_before(state.in_vain) || is_before(*file.asking.in_vain.lock());
         // What is pinned is what was staged, and nothing else (K10).
-        let is_kept = using.terms.mode == CACHE_MODE_ORGANIC && state.adds;
+        let is_kept = using.terms.mode == CACHE_MODE_ORGANIC && state.says == np::MayKeep::Yes;
         if !is_kept || is_in_vain || !state.pool.as_ref().is_some_and(is_that) {
             return None;
         }

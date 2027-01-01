@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/handover.rs
++++ b/crates/kiseki-client/src/pool/handover.rs
+@@ -284,7 +284,7 @@
+     fn write(&mut self, from: &[u8]) -> std::io::Result<usize> {
+         self.0.set_write_timeout(self.rest()?)?;
+         // The time counts anew for each piece that the kernel makes of it.
+-        self.0.write(&from[..from.len().min(16 << 10)])
++        self.0.write(from)
+     }
+ 
+     fn flush(&mut self) -> std::io::Result<()> {

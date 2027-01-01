@@ -80,6 +80,8 @@ pub struct KisekiWorld {
     pub client_mounts: Vec<steps::client_mount::ClientMount>,
     /// ADR-031 §12: where they keep what they read.
     pub cache_dirs: Vec<tempfile::TempDir>,
+    /// The pool that `kiseki-client stage` has for a mount.
+    pub staged_pool: String,
     /// Fabric post-quantum key-exchange state (A-R2, RFC 8446 §4.2.8).
     pub pq_tls: world::pq_tls::PqTlsState,
     /// pNFS Flexible Files state (ADR-038).
@@ -189,6 +191,7 @@ impl KisekiWorld {
             #[cfg(target_os = "linux")]
             client_mounts: Vec::new(),
             cache_dirs: Vec::new(),
+            staged_pool: String::new(),
             pq_tls: world::pq_tls::PqTlsState::new(),
             pnfs: world::pnfs::PnfsState::new(),
             backup: world::backup::BackupState::new(),

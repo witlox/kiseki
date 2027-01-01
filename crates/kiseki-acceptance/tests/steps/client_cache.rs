@@ -31,7 +31,7 @@ fn file(w: &KisekiWorld, mount: usize) -> PathBuf {
 }
 
 /// Every file below it with what is in it.
-fn below(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+pub(super) fn below(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut found = Vec::new();
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
@@ -48,7 +48,7 @@ fn below(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     found
 }
 
-fn has(bytes: &[u8], word: &[u8]) -> bool {
+pub(super) fn has(bytes: &[u8], word: &[u8]) -> bool {
     bytes.windows(word.len()).any(|w| w == word)
 }
 

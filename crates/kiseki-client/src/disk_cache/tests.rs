@@ -85,6 +85,8 @@ struct Told {
     loses: Mutex<Option<(&'static str, Box<dyn FnOnce() + Send>)>>,
     is_old: AtomicBool,
     is_cut_off: AtomicBool,
+    /// A directory is read in parts of this many names, unless it is 0.
+    names: AtomicU64,
 }
 
 struct Server {
@@ -133,6 +135,13 @@ impl PosixServer for Server {
                 said.whose = whose;
                 meta = postcard::to_allocvec(&said).unwrap();
             }
+            let most = usize::try_from(told.names.load(Ordering::SeqCst)).unwrap();
+            if verb == "read_dir" && most > 0 {
+                let mut said: np::ReadDirResponse = postcard::from_bytes(&meta).unwrap();
+                said.more |= said.entries.len() > most;
+                said.entries.truncate(most);
+                meta = postcard::to_allocvec(&said).unwrap();
+            }
             return Ok((meta, bulk));
         }
         let asked: np::ReadVersionRequest = postcard::from_bytes(&meta).unwrap();
@@ -172,6 +181,22 @@ impl PosixServer for Server {
     }
 }
 
+impl Server {
+    fn of(gateway: &Arc<InMemoryGateway>, policy: InForce) -> (Self, Arc<Told>, Arc<Mutex<Says>>) {
+        let says = Arc::new(Mutex::new(Says {
+            policy: Ok(policy),
+            may_keep: Ok(true),
+        }));
+        let told = Arc::new(Told::default());
+        let rules = Arc::new(Rules(Arc::clone(&says)));
+        let server = Self {
+            inner: Embedded::new(Arc::new(Arc::clone(gateway)), TENANT).with_cache_rules(rules),
+            told: Arc::clone(&told),
+        };
+        (server, told, says)
+    }
+}
+
 /// A mount with a cache.
 struct Mount {
     fs: Arc<KisekiFuse>,
@@ -207,21 +232,13 @@ impl Mount {
         mode: Option<u8>,
         policy: InForce,
     ) -> (KisekiFuse, Arc<Told>, Arc<Mutex<Says>>, tempfile::TempDir) {
-        let says = Arc::new(Mutex::new(Says {
-            policy: Ok(policy),
-            may_keep: Ok(true),
-        }));
-        let told = Arc::new(Told::default());
-        let rules = Arc::new(Rules(Arc::clone(&says)));
-        let server = Server {
-            inner: Embedded::new(Arc::new(Arc::clone(gateway)), TENANT).with_cache_rules(rules),
-            told: Arc::clone(&told),
-        };
+        let (server, told, says) = Server::of(gateway, policy);
         let dir = tempfile::tempdir().unwrap();
         let options = CacheOptions {
             dir: dir.path().to_owned(),
             mode,
             max_bytes: None,
+            pool: None,
         };
         let fs = KisekiFuse::connected(server, TENANT, SPACE);
         (fs.with_cache(options).unwrap(), told, says, dir)
@@ -294,6 +311,8 @@ impl Mount {
         self.fs.flush(ino).unwrap();
     }
 }
+
+mod staging;
 
 /// Content of which no two parts are alike.
 fn content(seed: u8, len: u64) -> Vec<u8> {
@@ -446,7 +465,7 @@ fn the_last_question_decides_whether_something_may_be_kept() {
     let late = early + Duration::from_millis(1);
     cache.heard(late, np::MayKeep::No);
     cache.heard(early, np::MayKeep::Yes);
-    assert!(!cache.0.state.lock().adds);
+    assert_ne!(cache.0.state.lock().says, np::MayKeep::Yes);
     assert_eq!(mount.kept(), None);
     std::thread::sleep(Duration::from_millis(2));
     assert!(mount.ask_policy());
@@ -548,6 +567,7 @@ fn a_wipe_meanwhile_leaves_no_pool() {
         mode: CACHE_MODE_ORGANIC,
         max_bytes: 1 << 30,
         ttl_ms: 5000,
+        staging: false,
     };
     cache.wipe();
     mount.fs.runtime().block_on(cache.own(owner, terms, 1));
@@ -609,35 +629,49 @@ fn a_mount_has_what_its_first_policy_allows() {
     };
     use CacheMode::{Bypass, Organic, Pinned};
     let (p, o, b) = (CACHE_MODE_PINNED, CACHE_MODE_ORGANIC, CACHE_MODE_BYPASS);
-    for (modes, enabled, wanted, gets) in [
-        (&[Organic][..], true, None, o),
-        (&[Organic], true, Some(p), o),
-        (&[Organic, Pinned], true, Some(p), p),
-        (&[Organic, Bypass], true, Some(b), b),
-        (&[Organic], true, Some(b), b),
+    for (modes, enabled, is_staged, wanted, gets) in [
+        (&[Organic][..], true, false, None, o),
+        (&[Organic], true, false, Some(p), o),
+        (&[Organic, Pinned], true, false, Some(p), p),
+        (&[Organic, Bypass], true, false, Some(b), b),
+        (&[Organic], true, false, Some(b), b),
         // Nothing keeps a mount from keeping nothing.
-        (&[Pinned], true, None, b),
-        (&[Pinned], true, Some(p), p),
-        (&[Organic, Pinned], false, Some(p), b),
+        (&[Pinned], true, false, None, b),
+        (&[Pinned], true, false, Some(p), p),
+        (&[Organic, Pinned], false, false, Some(p), b),
+        // Something was staged for it.
+        (&[Pinned], true, true, None, p),
+        (&[Pinned], true, true, Some(o), p),
+        (&[Pinned], true, true, Some(b), b),
+        (&[Pinned], false, true, None, b),
+        (&[Organic, Pinned], true, true, None, o),
+        (&[Bypass], true, true, None, b),
     ] {
         let options = CacheOptions {
             dir: PathBuf::new(),
             mode: wanted,
             max_bytes: None,
+            pool: None,
         };
-        let terms = Terms::of(&policy(modes, enabled), &options);
+        let terms = Terms::of(&policy(modes, enabled), &options, is_staged);
         assert_eq!(terms.mode, gets, "{modes:?} {wanted:?}");
         assert_eq!((terms.max_bytes, terms.ttl_ms), (100, 5000));
         let options = CacheOptions {
             max_bytes: Some(7),
             ..options
         };
-        assert_eq!(Terms::of(&policy(modes, enabled), &options).max_bytes, 7);
+        assert_eq!(
+            Terms::of(&policy(modes, enabled), &options, is_staged).max_bytes,
+            7
+        );
         let options = CacheOptions {
             max_bytes: Some(101),
             ..options
         };
-        assert_eq!(Terms::of(&policy(modes, enabled), &options).max_bytes, 100);
+        assert_eq!(
+            Terms::of(&policy(modes, enabled), &options, is_staged).max_bytes,
+            100
+        );
     }
 
     let gateway = gateway();

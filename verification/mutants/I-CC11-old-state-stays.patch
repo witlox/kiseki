@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -137,7 +137,7 @@
+             }
+             state.stay()
+         };
+-        apart(move || pool.release_others(&stay)).await;
++        if result.is_err() { apart(move || pool.release_others(&stay)).await; }
+         result
+     }
+ 

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/disk_cache/stage.rs
++++ b/crates/kiseki-client/src/disk_cache/stage.rs
+@@ -493,7 +493,8 @@
+     fn has_nothing(&self, pool: &Arc<Pool>) -> bool {
+         let state = self.0.state.lock();
+         let is_that = |now: &Arc<Pool>| Arc::ptr_eq(now, pool);
+-        state.pool.as_ref().is_some_and(is_that) && state.staged.is_empty()
++        let _ = is_that;
++        state.staged.is_empty()
+     }
+ 
+     fn has(&self, pool: &Arc<Pool>) -> bool {

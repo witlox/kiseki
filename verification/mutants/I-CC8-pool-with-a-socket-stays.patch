@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool/dirs.rs
++++ b/crates/kiseki-client/src/pool/dirs.rs
+@@ -321,7 +321,7 @@
+         Err(e) if e.kind() == ErrorKind::NotFound => {}
+         Err(e) => return Err(e),
+     }
+-    for file in [SOCKET, SIZE, LOCK] {
++    for file in [SIZE, LOCK] {
+         match unlinkat(pool, file, AtFlags::empty()) {
+             Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+             Err(e) => return Err(e.into()),

@@ -1,6 +1,6 @@
 --- a/crates/kiseki-client/src/disk_cache.rs
 +++ b/crates/kiseki-client/src/disk_cache.rs
-@@ -376,7 +376,7 @@
+@@ -426,7 +426,7 @@
              Err(_) => return true,
          };
          self.heard(asked, policy.may_keep());
@@ -9,12 +9,12 @@
              return true;
          }
          let terms = *self.0.state.lock().terms.get_or_insert_with(|| {
-@@ -475,14 +475,13 @@
+@@ -580,14 +580,13 @@
              return;
          }
          state.heard = Some(asked);
--        state.adds = says == np::MayKeep::Yes;
-+        state.adds = says != np::MayKeep::Unspecified;
+-        state.says = says;
++        state.says = if says == np::MayKeep::No { np::MayKeep::Yes } else { says };
          match says {
              np::MayKeep::Yes => state.last_yes = Some(asked),
              np::MayKeep::Unspecified => {}
@@ -26,7 +26,7 @@
              }
          }
      }
-@@ -807,7 +806,7 @@
+@@ -912,7 +911,7 @@
                      if got.version.map(|version| version.number) == Some(part.version)
                          && got.data.len() as u64 == len =>
                  {

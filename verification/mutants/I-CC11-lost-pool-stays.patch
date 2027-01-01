@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/disk_cache.rs
++++ b/crates/kiseki-client/src/disk_cache.rs
+@@ -482,7 +482,7 @@
+                     Ok(taken) => return Ok((taken.pool, Some((taken.staged, taken.door)))),
+                     Err(e) => {
+                         tracing::warn!(error = %e, "the staged cache is not to be had, and what was staged is fetched again when it is read");
+-                        this.looks_again();
++                        let _ = &this;
+                     }
+                 }
+             }
