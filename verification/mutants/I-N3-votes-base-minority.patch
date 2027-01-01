@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -287,7 +287,7 @@
+     view.voters.contains(&node)
+         && nodes.is_slow(node)
+         && Some(node) != view.leader
+-        && holding * 2 > view.voters.len() - 1
++        && holding * 2 + 2 > view.voters.len() - 1
+ }
+ 
+ /// Who gives up its vote, the best one first: of those that may one that does not hold the base,

@@ -50,6 +50,8 @@ pub(super) enum Held {
     Files,
     /// A voter drains.
     Drains,
+    /// A voter on a slow disk is to give up its vote first.
+    Votes,
     /// The shard has no leader.
     NoLeader,
     /// A node has no room, or does not answer.
@@ -57,7 +59,7 @@ pub(super) enum Held {
 }
 
 impl Held {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Waits,
         Self::Maintenance,
         Self::TooLarge,
@@ -66,6 +68,7 @@ impl Held {
         Self::OfCluster,
         Self::Files,
         Self::Drains,
+        Self::Votes,
         Self::NoLeader,
         Self::Node,
     ];
@@ -80,6 +83,7 @@ impl Held {
             Self::OfCluster => "shards_of_cluster",
             Self::Files => "file_system",
             Self::Drains => "voter_drains",
+            Self::Votes => "votes_move",
             Self::NoLeader => "no_leader",
             Self::Node => "node",
         }

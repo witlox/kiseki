@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mover.rs
++++ b/crates/kiseki-server/src/by_itself/mover.rs
+@@ -535,7 +535,7 @@
+     fn rests(self, pace: &Pace) -> Option<(Duration, Against)> {
+         match self {
+             Self::Made => None,
+-            Self::NotNow => Some((pace.decide, Against::Behind)),
++            Self::NotNow => Some((pace.stuck, Against::Behind)),
+             Self::Failed => Some((pace.stuck, Against::Failed)),
+         }
+     }

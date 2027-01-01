@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mover.rs
++++ b/crates/kiseki-server/src/by_itself/mover.rs
+@@ -513,7 +513,7 @@
+             return true;
+         }
+         if Instant::now() >= until {
+-            return false;
++            return true;
+         }
+         tokio::time::sleep(Duration::from_millis(5)).await;
+     }

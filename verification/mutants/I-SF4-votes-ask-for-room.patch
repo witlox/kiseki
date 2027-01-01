@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/room.rs
++++ b/crates/kiseki-server/src/by_itself/room.rs
+@@ -147,7 +147,7 @@
+     /// Whether the node can split a shard of the namespaces, merge the pairs, or open so many
+     /// new shards.
+     pub(crate) async fn says(&self, asked: Question) -> Says {
+-        if asked.only_votes {
++        if asked.only_votes && asked.shards > 0 {
+             return Says {
+                 votes: Some(self.votes.says()),
+                 ..Says::default()

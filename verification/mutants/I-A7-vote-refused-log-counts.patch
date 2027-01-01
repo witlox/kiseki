@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mover.rs
++++ b/crates/kiseki-server/src/by_itself/mover.rs
+@@ -597,7 +597,7 @@
+         Ok(Ok(())) => true,
+         Ok(Err(e)) => {
+             tracing::warn!(error = %e, "the audit log does not take what is said of a vote");
+-            false
++            true
+         }
+         Err(_) => {
+             tracing::warn!("the audit log does not take what is said of a vote in time");

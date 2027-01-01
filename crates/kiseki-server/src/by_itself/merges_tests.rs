@@ -498,6 +498,7 @@ async fn one_node_is_enough_to_hold_a_merge_back() {
     let of = |follows, is_quiet| OfPair { follows, is_quiet };
     let says = |room, as_files: Vec<NamespaceId>, pairs| {
         Answer::Says(Says {
+            votes: None,
             room,
             as_files,
             pairs,

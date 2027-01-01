@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mover.rs
++++ b/crates/kiseki-server/src/by_itself/mover.rs
+@@ -536,7 +536,7 @@
+         match self {
+             Self::Made => None,
+             Self::NotNow => Some((pace.decide, Against::Behind)),
+-            Self::Failed => Some((pace.stuck, Against::Failed)),
++            Self::Failed => None,
+         }
+     }
+ }

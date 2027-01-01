@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/by_itself/mover.rs b/crates/kiseki-server/src/by_itself/mover.rs
+index 3d486d6d..9910631e 100644
+--- a/crates/kiseki-server/src/by_itself/mover.rs
++++ b/crates/kiseki-server/src/by_itself/mover.rs
+@@ -233,7 +233,7 @@ impl Mover {
+                     memory.tried.get(shard).map(|(_, why)| *why)
+                 }
+                 Ok(Some(Step::Lead)) => self.hand_over(memory, &seen, *shard, &mut leaders).await,
+-                Ok(Some(_)) if !turn.contains(shard) => Some(Against::Turn),
++                Ok(Some(_)) if !turn.contains(shard) && nodes == 0 => Some(Against::Turn),
+                 Ok(Some(step)) => self.begin(memory, &seen, *shard, *step).await,
+             };
+             if let Some(why) = why {

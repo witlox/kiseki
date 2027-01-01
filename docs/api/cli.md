@@ -130,7 +130,7 @@ kiseki-admin bucket make <name> shards=<number> [keep]
 A cluster splits its shards by itself ([when, and what holds it back](../admin/cluster-management.md#splits-that-begin-by-themselves)), and
 merges them ([when](../admin/cluster-management.md#merges-that-begin-by-themselves)). `by-itself`, `limits` and `merges` set that for the whole cluster. Only a cluster admin may do so; the on-call roles may `show` it.
 
-- `by-itself off` stops both. What has begun goes on, and `shard split` and `shards merge` work as before.
+- `by-itself off` stops both, and keeps [votes on the disks where they are](../admin/cluster-management.md#votes-that-leave-slow-disks). What has begun goes on, and `shard split` and `shards merge` work as before.
 - `limits` says from when on a shard is split. What is not named stays as it is, and no limit can be less than a hundredth of its default.
   - `objects` (1000000): the objects, directories and kept versions of one shard. During a split the reads of the bucket stop on each
     node, for about 0.4 s with 100000 objects and 6 s with a million; above a second clients are told to try again. The command warns if you set more than a million, and refuses more than two million.

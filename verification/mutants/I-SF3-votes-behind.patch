@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -324,7 +324,7 @@
+ /// moment to the next.
+ pub(super) fn has_all(view: &MembershipView, node: u64) -> bool {
+     let has = view.matched.get(&node).copied().unwrap_or(0);
+-    kiseki_control::node_drain_kernel::can_promote_caught_up_learner(has, view.committed)
++    has <= view.committed
+ }
+ 
+ /// Who gets a vote: of those that may one that has all now, then the one with the fewest votes,

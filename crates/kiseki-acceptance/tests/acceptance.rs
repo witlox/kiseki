@@ -107,6 +107,7 @@ pub struct KisekiWorld {
     pub compressing: steps::compression::Compressing,
     pub bounded: steps::quotas::Bounded,
     pub by_itself: steps::by_itself::ByItself,
+    pub votes: steps::votes::Votes,
     pub first_shards: steps::first_shards::FirstShards,
     pub maintained: steps::maintenance::Maintained,
     /// A tenant with a key of its own (ADR-028).
@@ -205,6 +206,7 @@ impl KisekiWorld {
             compressing: Default::default(),
             bounded: Default::default(),
             by_itself: steps::by_itself::ByItself::default(),
+            votes: steps::votes::Votes::default(),
             first_shards: steps::first_shards::FirstShards::default(),
             maintained: steps::maintenance::Maintained::default(),
             own_key: steps::own_key::OwnKey::default(),

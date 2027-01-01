@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -255,7 +255,7 @@
+     if step == Step::Take {
+         return Ok(Some(step));
+     }
+-    if nodes.is_draining {
++    if nodes.is_draining && majority == 0 {
+         return Err(Against::Drains);
+     }
+     if voting + learning < majority {

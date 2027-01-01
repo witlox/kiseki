@@ -1,6 +1,6 @@
 //! How long a shard is left alone after a split (`I-SF4`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use kiseki_common::ids::ShardId;
@@ -92,6 +92,52 @@ impl Waits {
     }
 }
 
+/// How long a shard is left alone after its voters have changed. Every node keeps this, too.
+#[derive(Debug)]
+pub(super) struct Rests {
+    /// Each with the voters that it had last when it had as many as it is to have.
+    of: HashMap<ShardId, (BTreeSet<u64>, Wait)>,
+    faster: u32,
+}
+
+impl Rests {
+    pub(super) fn new(faster: u32) -> Self {
+        let of = HashMap::new();
+        Self { of, faster }
+    }
+
+    /// `voters`: of each shard, and whether it has as many as it is to have. On the way there is
+    /// none to wait after: a move counts once, when it has ended.
+    pub(super) fn look(&mut self, voters: &HashMap<ShardId, (BTreeSet<u64>, bool)>, now: Instant) {
+        self.of.retain(|shard, _| voters.contains_key(shard));
+        for (shard, (voters, has_all)) in voters {
+            let last = self.of.get(shard);
+            if last.is_some_and(|(before, _)| !has_all || before == voters) {
+                continue;
+            }
+            let last = last.map(|(_, wait)| wait);
+            let last = last.filter(|wait| !is_forgotten(wait, self.faster, now));
+            let secs = last.map_or(0, |wait| wait.secs);
+            let secs = next_placement_backoff_secs(secs, SHORTEST_SECS, LONGEST_SECS);
+            let (since, all) = (now, true);
+            let wait = Wait { secs, since, all };
+            self.of.insert(*shard, (voters.clone(), wait));
+        }
+    }
+
+    /// One that this node has never seen waits as well.
+    pub(super) fn waits(&self, shard: ShardId, now: Instant) -> bool {
+        let of = self.of.get(&shard);
+        of.is_none_or(|(_, wait)| now.duration_since(wait.since) < lasts(wait, self.faster))
+    }
+
+    /// How long a node has to run before it takes part: until it knows of each shard what
+    /// another one knows.
+    pub(super) fn first(faster: u32) -> Duration {
+        Duration::from_secs(SHORTEST_SECS) / faster.max(1)
+    }
+}
+
 fn lasts(wait: &Wait, faster: u32) -> Duration {
     Duration::from_secs(wait.secs) / faster.max(1)
 }
@@ -120,6 +166,44 @@ mod tests {
             mapped: mapped.collect(),
             reserved: reserved.collect(),
         }
+    }
+
+    /// `I-SF4`: a move is one change, though the shard has a voter more on the way.
+    #[test]
+    fn a_change_of_the_voters_counts_when_it_has_ended() {
+        let start = Instant::now();
+        let mut rests = Rests::new(1);
+        let of = |voters: &[u64]| {
+            let voters: BTreeSet<u64> = voters.iter().copied().collect();
+            let has_all = voters.len() == 3;
+            HashMap::from([(shard(1), (voters, has_all))])
+        };
+        assert!(rests.waits(shard(1), start), "never seen");
+        rests.look(&of(&[1, 2, 3]), start);
+        assert!(rests.waits(shard(1), start + HOUR));
+        assert!(!rests.waits(shard(1), start + HOUR * 2));
+
+        let moved = start + HOUR * 3;
+        rests.look(&of(&[1, 2, 3, 4]), moved);
+        assert!(!rests.waits(shard(1), moved), "it has not ended");
+        rests.look(&of(&[1, 2, 4]), moved);
+        rests.look(&of(&[1, 2, 4]), moved + HOUR);
+        assert!(rests.waits(shard(1), moved + HOUR * 3));
+        assert!(!rests.waits(shard(1), moved + HOUR * 4));
+        // Each time twice as long, up to a day.
+        let mut at = moved + HOUR * 4;
+        for (hours, last) in [(8, 3), (16, 4), (24, 3), (24, 4)] {
+            rests.look(&of(&[1, 2, last]), at);
+            assert!(rests.waits(shard(1), at + HOUR * (hours - 1)), "{hours}");
+            at += HOUR * hours;
+            assert!(!rests.waits(shard(1), at), "{hours}");
+        }
+        // Left alone for as long again: the shortest one.
+        let later = at + HOUR * 24;
+        rests.look(&of(&[1, 2, 5]), later);
+        assert!(!rests.waits(shard(1), later + HOUR * 2));
+        rests.look(&HashMap::new(), later);
+        assert!(rests.waits(shard(1), later + HOUR * 2), "it is gone");
     }
 
     #[test]

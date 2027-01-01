@@ -1001,7 +1001,12 @@ mod tests {
         first.control.submit(drain).await.unwrap();
         for n in nodes {
             let control = Some(Arc::clone(&n.control));
-            crate::drain_driver::spawn(Arc::clone(&n.store), control, None);
+            crate::drain_driver::spawn(
+                Arc::clone(&n.store),
+                control,
+                None,
+                crate::drain_queue::Claims::default(),
+            );
         }
         let heir = leader.max(second);
         eventually("it is led by another one", || async {

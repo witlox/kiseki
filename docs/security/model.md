@@ -425,7 +425,7 @@ define no stronger NFS credential.
 | Disk exhaustion (data) | Device pools | Writes rejected at the Critical threshold; ENOSPC at Full | I-C5, ADR-024 |
 | Cache exhaustion (client) | Client NVMe | Per-process and per-node cache limits | ADR-031 |
 | Audit log backpressure | Audit | If a tenant's audit export stalls past its threshold (default 24 h), data GC proceeds with a recorded gap. Per tenant, backpressure mode throttles writes instead | I-A5 |
-| Too many shards change voters at once | Log | A drain changes the voters of one shard at a time, or of one per ten staying nodes (a policy of each leader, without a coordinator); backoff per shard is not built, because no placement happens by itself | I-SF4 |
+| Too many shards change voters at once | Log | A drain changes the voters of one shard at a time, or of one per ten staying nodes (a policy of each leader, without a coordinator). Votes that leave slow disks have a cap of the same size, and each shard is left alone for 2 to 24 hours after a change | I-SF4 |
 
 ### Elevation of privilege (authorization)
 

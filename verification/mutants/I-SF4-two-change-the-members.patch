@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_queue.rs
++++ b/crates/kiseki-server/src/drain_queue.rs
+@@ -73,7 +73,7 @@
+     /// `None`: somebody else has it.
+     pub(crate) fn claim(&self, shard: ShardId) -> Option<Claim> {
+         let is_free = self.0.lock().lock_or_die("drain.claims").insert(shard);
+-        is_free.then(|| Claim {
++        (is_free || !is_free).then(|| Claim {
+             shard,
+             of: self.clone(),
+         })

@@ -1971,6 +1971,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 namespaces: ids,
                 pairs,
                 shards,
+                only_votes: req.get_ref().only_votes,
             };
             let says = room.says(question).await;
             let as_files = says.as_files.iter();
@@ -1979,6 +1980,13 @@ impl StorageAdminService for StorageAdminGrpc {
                 used_as_files: as_files.map(|ns| ns.0.as_bytes().to_vec()).collect(),
                 pairs: says.pairs.iter().map(|of| of.to_proto()).collect(),
                 shards,
+                disk: says
+                    .votes
+                    .map_or(pb::room_for_a_shard_response::Disk::Unspecified, |v| {
+                        v.disk()
+                    })
+                    .into(),
+                moves_votes: says.votes.is_some_and(|v| v.takes_part),
             }))
         })
         .await

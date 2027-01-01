@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -219,7 +219,7 @@
+     let Some(want) = of.want else {
+         return Err(Against::Waits);
+     };
+-    let majority = want / 2 + 1;
++    let majority = want / 2;
+     let fast = |ids: &BTreeSet<u64>| ids.iter().filter(|n| nodes.is_fast(**n)).count();
+     let (voting, learning) = (fast(&view.voters), fast(&view.learners));
+     let leader = view.leader.filter(|leader| view.voters.contains(leader));

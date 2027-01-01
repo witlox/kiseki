@@ -7,6 +7,8 @@
 
 mod decide;
 mod merges;
+pub(crate) mod mover;
+pub(crate) mod moves;
 mod quiet;
 mod rate;
 pub(crate) mod room;
@@ -227,6 +229,7 @@ pub(crate) struct SplitsByItself {
     pub(crate) pace: Pace,
     /// See [`is_off_here`].
     pub(crate) off: bool,
+    pub(crate) unfinished: mover::Unfinished,
 }
 
 /// What it remembers.
@@ -423,6 +426,7 @@ impl SplitsByItself {
             let leader = Self::may(&voters, &map);
             let held = held
                 .or_else(|| leader.err())
+                .or_else(|| self.unfinished.has(shard).then_some(Held::Votes))
                 .or_else(|| self.agree(namespace, &said.says, &voters, memory));
             if let Some(held) = held {
                 moment.held.insert(shard, (why, held));
@@ -747,6 +751,7 @@ async fn ask_one(registry: &ControlRaftRegistry, node: u64, asked: &Question) ->
         namespace_ids: namespaces.map(|n| n.0.as_bytes().to_vec()).collect(),
         pairs: asked.pairs.iter().map(|pair| pair.to_proto()).collect(),
         shards: asked.shards,
+        only_votes: asked.only_votes,
     };
     let answer = match registry.connect(node).await {
         Ok(mut there) => there.room_for_a_shard(ask).await,
@@ -778,6 +783,7 @@ impl Answer {
             Ok(as_files) => Self::Says(Says {
                 room: says.room,
                 as_files,
+                votes: moves::OfVotes::from_proto(says.disk(), says.moves_votes),
                 pairs: says.pairs.into_iter().map(OfPair::from_proto).collect(),
             }),
             Err(_) => Self::Silent,

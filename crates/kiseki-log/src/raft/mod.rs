@@ -37,4 +37,6 @@ pub struct MembershipView {
     pub matched: std::collections::BTreeMap<u64, u64>,
     /// The local node's last applied log index.
     pub committed: u64,
+    /// A change of the members is half made.
+    pub joint: bool,
 }

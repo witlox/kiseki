@@ -762,6 +762,8 @@ message RoomForAShardRequest {
   repeated Pair pairs = 2;
   // How many shards there is to be room for (ADR-033 §1a). 0: one.
   uint32 shards = 3;
+  // Only `disk` and `moves_votes` are asked for. An older version answers all the same.
+  bool only_votes = 4;
 }
 message RoomForAShardResponse {
   bool room = 1;
@@ -778,6 +780,18 @@ message RoomForAShardResponse {
   repeated OfPair pairs = 3;
   // The number in the question. A node that does not know that leaves it out.
   uint32 shards = 4;
+  // On what the node has its logs (ADR-030, "votes leave slow disks").
+  enum Disk {
+    // The node is of an older version.
+    DISK_UNSPECIFIED = 0;
+    DISK_NOT_KNOWN = 1;
+    DISK_FAST = 2;
+    DISK_SLOW = 3;
+  }
+  Disk disk = 5;
+  // The node takes part in moves of votes: it knows its disk, they are not switched off there, and
+  // it has not just started.
+  bool moves_votes = 6;
 }
 
 message LetsGoOfRequest {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mover.rs
++++ b/crates/kiseki-server/src/by_itself/mover.rs
+@@ -610,7 +610,7 @@
+ fn due(shards: &Shown, next: &Nexts, running: &HashSet<ShardId>) -> HashMap<ShardId, Due> {
+     let due = next.iter().filter_map(|(shard, next)| {
+         let view = &shards.get(shard)?.0;
+-        let begun = view.joint || running.contains(shard) || *next == Ok(Some(Step::Take));
++        let begun = view.joint || *next == Ok(Some(Step::Take));
+         let members = (view.voters.clone(), view.learners.clone());
+         (begun || *next == Ok(Some(Step::Give))).then_some((*shard, Due { members, begun }))
+     });

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -242,7 +242,7 @@
+     if let Some(against) = of.against {
+         return Err(against);
+     }
+-    if view.voters.len() < want || leader.is_none() || view.joint {
++    if leader.is_none() || view.joint {
+         return Err(Against::Another);
+     }
+     let mut members = view.voters.union(&view.learners);

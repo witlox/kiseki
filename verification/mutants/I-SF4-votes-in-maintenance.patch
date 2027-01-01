@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -239,7 +239,7 @@
+     let Some(step) = step else {
+         return Ok(None);
+     };
+-    if let Some(against) = of.against {
++    if let Some(against) = of.against.filter(|a| *a != Against::Maintenance) {
+         return Err(against);
+     }
+     if view.voters.len() < want || leader.is_none() || view.joint {

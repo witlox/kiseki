@@ -1,15 +1,16 @@
 diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
-index 119c2e90..a0236ab6 100644
+index 9746c241..4ef97801 100644
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -3970,11 +3970,7 @@ pub async fn run_main(
-                         audit: Arc::clone(&audit_for_ui),
+@@ -3936,12 +3936,7 @@ pub async fn run_main(
                          node_id: cfg.node_id,
                      });
+             let claims = crate::drain_queue::Claims::default();
 -            crate::drain_driver::spawn(
 -                Arc::clone(shard_store),
 -                cluster_control_store.clone(),
 -                forced,
+-                claims.clone(),
 -            );
 +            let _ = (Arc::clone(shard_store), forced);
              // D28k (`I-N5`): and moves the chunk slots its rows place on a

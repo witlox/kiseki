@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -30,7 +30,7 @@
+     /// `None`: the node is of an older version.
+     pub(super) fn from_proto(disk: Disk, takes_part: bool) -> Option<Self> {
+         let fast = match disk {
+-            Disk::Unspecified => return None,
++            Disk::Unspecified => None,
+             Disk::NotKnown => None,
+             Disk::Fast => Some(true),
+             Disk::Slow => Some(false),

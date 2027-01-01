@@ -211,9 +211,16 @@ impl ShardOpener {
     /// If an earlier job panicked: a shard of the map that cannot be opened stops this
     /// node's control plane, as it does for a new namespace.
     pub(crate) fn push(&self, job: Job) {
+        let mut pending = self.shared.pending();
+        // The queue of a thread that has ended takes jobs for a moment still.
+        assert!(
+            !pending.dead,
+            "a shard could not be opened here (see the panic before this)"
+        );
         if let Job::Open { new, .. } = job {
-            self.shared.pending().opening.insert(new);
+            pending.opening.insert(new);
         }
+        drop(pending);
         let taken = self.jobs.send(job);
         taken.expect("a shard could not be opened here (see the panic before this)");
     }

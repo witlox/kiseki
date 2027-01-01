@@ -635,6 +635,99 @@ not of the silence, so that it could be over when a member was away for a minute
 was given as the grace period, and is 80 s less. All three are answered above. Known limits, also: a gateway that stands still for minutes between asking for its chunks and stamping the write is not covered; a client that repeats the completion of an upload in the
 instant in which that is given up can be told that there is no such upload, although its object exists.
 
+## Amendment (2027-01-01): votes leave slow disks
+
+**Status of amendment**: Accepted, rev 5 after two design reviews and one of the code, and a run on a cluster in which three shards changed at a time (architect default; the owner approved on 2026-12-30 that moves begin by themselves, only where nodes have
+different disks, with a switch, and not in maintenance). **Trigger**: `I-SF4`; §5 and §6 had no production code.
+
+**What a move can do today.** Every node has every shard (ADR-026, stage 1), also its small objects. So to move a shard gives no disk
+room, and §5's "migrate to a larger NVMe node" does nothing: what the disks afford is decided as in the amendment of 2026-12-29. What is
+left is speed. An entry is committed when a majority of the voters has it on disk, and the leader writes it to its own disk before it goes on
+with the next one. So reads that need a barrier, deletes, renames and the POSIX verbs wait for the disk of the leader and for the
+second-fastest of three voters. The acknowledgement of a plain write does not wait for it (ADR-047).
+
+**The goal** for a shard: a majority of its voters have their logs on a fast disk, and its leader is one of them. Not all of
+them: the third vote would bring nothing, and few fast nodes would carry everything.
+
+**The kind of a disk.** Each node finds the disks behind its data directory, where the logs are, by the number of the device, through partitions, volumes and arrays. If
+one of them rotates, the node is *slow*; if none does, *fast*; if the kernel does not say, its kind is not known. Virtual disks often say that they rotate, so
+`KISEKI_SYSTEM_DISK_KIND` (`fast`, `slow`) overrules it. It is not the class in the device catalog (ADR-049): that one chooses where the stores lie, and a node does not start if it changes.
+
+**What the nodes know of each other.** Each asks every other one each minute, with the question that precedes splits (ADR-033 §3b). The answer says the kind, and
+whether the node *takes part*: it knows its kind, `KISEKI_SHARDS_BY_ITSELF` is not `off` there, and it has run for 2 hours. An older version says neither. One that did not answer
+the last time, or takes no part, gets no vote and loses none, and a shard in which it votes is left as it is.
+
+**Who decides.** The leader of each shard for that shard, if no voter or learner of it drains or has lost its disk, and no removal of one is forced. It has what it needs in its own copies: the members of all shards,
+the map, the switches, and what the nodes said. It takes one step at a time, and remembers none:
+
+1. *More voters than the shard is to have:* a slow one that does not lead gives up its vote. How many it is to have is what the drain driver fills it up to: as many as it was made with, but at most
+   three, or as many as its writes need if that is more. While that is not known, nothing is done. A majority of those that stay must hold the shard's base, as in a drain. Of several slow ones first goes one that does not hold the
+   base, then the one that is furthest behind, and of such the one with
+   the highest id. This ends a move, whoever began it, and also what an aborted or cancelled drain left.
+2. *Too few fast voters*, and not more voters than there are to be: a fast learner becomes a voter. It has all that is committed (`I-SF3`) and holds the base. Of several it is the one with the
+   fewest votes in all shards, and of these the one with the lowest id.
+3. *Enough fast voters, and the leader is slow:* after it has led for ten minutes it hands over to the fast voter that leads the fewest shards
+   of the namespace (`I-L12`). No data moves, so this is no change of the placement, and `I-SF4` does not count it.
+
+So a shard has one voter more for a short time, never one less (`I-N3`).
+
+**A voter that gives up its vote** is sealed first, as in a drain (ADR-047 R3-9), and a barrier runs, so no acknowledged write is lost with it. It differs from a drain in this:
+- It stays a member, as a learner, and clients can use the node. Also if the leader is lost in the middle of the change: who finishes a change of the members that was half made keeps those
+  that lose their vote. A drain or a lost disk then removes a learner, in the next step.
+- If it does not answer, it is not fenced, and keeps its vote. To be asked twice changes nothing.
+- Before it is sealed, each voter that stays has said that it is complete and not sealed itself. One that had given up its vote earlier is sealed until its leader has lifted that; with such a
+  voter the shard could be left with too few that acknowledge.
+
+**Which shards.** Those in the map of the control plane. So not the one that every node votes in, nor one that a merge has emptied, nor a new one before its split is made.
+
+**No step is taken**
+- while a split or merge is reserved for the shard, or a change of its members is half made;
+- in maintenance, of the cluster or of the shard, and while the switch for splits and merges by themselves is off;
+- unless every voter takes part, and for step 2 the learner;
+- in a shard without a fast member: then the disks do not differ in a way that matters.
+
+Steps 2 and 3 also not while a node drains, anywhere, and is not evicted yet, nor in a shard whose fast members cannot make a majority.
+
+Step 1 ends what has begun, so a drain that does not concern the shard does not hold it up, nor does the wait below. But maintenance and the switch do: the owner's approval is for moves that they
+stop, and four voters do no harm meanwhile. With a voter away the shard keeps four too: otherwise it could lose the vote of a node that is there and keep that of one that is not.
+
+*Right before step 1 or 2* the leader asks each voter and the learner again. All must answer within 3 s and still take part. And after the audit record, which can take a while, it looks at everything above again. If that no longer
+holds, nothing is done, and this is recorded as what came of it. What counts is that the node *may* still give up its vote or get one, not that it would be chosen again: who is furthest behind changes with each write. For
+step 2 the learner must be level with the leader once more, within 10 s, for step 1 each voter that stays must be ready. If the first choice for step 1 is not ready the next one is taken. Last of all the leader looks once more at what it knows itself: the switch, maintenance, drains, lost disks, and whether it leads.
+What was not tried because of this comes up again after a minute; what was tried and not confirmed, or cannot be put on record, rests for 10 minutes.
+Step 3 goes by the last answers, which are a minute old at most: a wrong one costs a hand-over.
+
+Splits and merges do not begin by themselves in a shard in which step 1 can be taken. An admin's split can; the new shard then has four voters, and step 1 takes one.
+
+**No fast node is buried.** A node gets another vote only if it then has at most twice the average of the nodes that are not evicted, and is given another shard to lead only
+if it then leads at most three times the average; one is always allowed. In a cluster with fewer than a third of fast nodes some shards stay as they are. Two leaders that choose at the same moment
+can go over it by one.
+
+**How often** (`I-SF4`, §6). When a shard has other voters than before, and as many as it is to have, it is left alone for 2 hours, then 4, up to 24. So a move counts once, when it has ended, and a drain counts too. Each node keeps this from
+what it sees, so the next leader knows it. A shard that a node sees for the first time has to wait for 2 hours. After a start that is true of every shard, and the node takes no part for as long; of a longer wait it knows nothing any more. In
+the cluster `max(1, nodes / 10)` shards change their voters at a time because of their disks. Drains have an order and a number of their own, and step 1 goes on beside them, so for a while it can be twice as many. All leaders put the shards that are due in the same order: first those in which step 1 can be taken, whatever they have to wait,
+then those for step 2, each by id. What every node can see keeps a shard out of the order: what is listed above, a wait, or for step 2 that no fast node has room. But one whose change is half made keeps its place: it is one of those that change. So a voter that is down does not hold up the shards of others. One that
+stands still for a minute goes behind the others. The leaders do not agree on the order, so for a moment there can be one more.
+
+**Its own task.** A step can take seconds (the record, the seal, the barrier). It runs beside the drains and repairs of the other shards. Its own shard waits for it, so the answers and the record have 30 s, and the rest the limits that it has in a drain.
+
+**A drain beside it.** A node that has given up its vote is sealed until it has one again and its leader has lifted that. A drain can give it one. So a drain waits with the removal of a voter while one that stays says that it is sealed; the leader lifts
+such a seal within seconds. One that does not answer, or drains itself, does not hold it up. And it waits for 30 s at most: nobody lifts a seal that an older version has left, or one on a voter of an older version, and the drain would never end.
+A forced removal waits in the same way, and does not take the way with losses because of a seal.
+
+**On record** (`I-A7`). Before each change of the voters the leader writes to the audit log that a node gets or gives up its vote in the shard, and that the cluster itself asks for it. Without that record nothing is done. What came of it follows, unless the node ends in between or the log takes no more; who votes then says it.
+
+**To see**: `kiseki_shard_votes_moved_total{change}` (`given`, `taken`) and `kiseki_shards_on_slow_disks{reason}`: shards that this node leads and that do not meet the goal, by what holds them back.
+
+**Versions.** A seal that an older version leaves or finds is not lifted by it. So a move begins only among nodes that take part. If a cluster goes back to an older version after a move, a node that gave up its vote and
+gets it back in a drain acknowledges nothing until a node of this version leads the shard. No write is lost.
+
+**Beside other documents.** `I-N7` said that replacements of a cancelled drain stay where they are; a later move can take their vote, as `I-N7` now says. `I-L12` leaves it to an operator to
+balance leaders; step 3 does not balance, it follows the disks. ADR-049 §D2.5 gives the logs a directory of their own by `KISEKI_RAFT_LOG_DIR`; no code reads it (*ist*), and if it is built, the kind is that of its disk.
+
+**Not built:** to choose the voters of a new shard by disk (a move corrects it after 2 hours); §7's learners as read accelerators, as every node is one; a move because of the
+load of a node. That it makes a cluster faster is concluded from how the log works, **not measured**.
+
 ## Spec references
 
 - `specs/invariants.md` — I-L9, I-C5, I-C8, I-K3, I-SF8 (new)

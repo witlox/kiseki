@@ -36,8 +36,8 @@ const MOST_OBJECTS: u64 = 2_000_000;
 /// A tenant, and its buckets with the names of the objects in them.
 #[derive(Clone, Debug, Default)]
 pub struct ByItself {
-    tenant: uuid::Uuid,
-    buckets: Vec<(String, Vec<String>)>,
+    pub(super) tenant: uuid::Uuid,
+    pub(super) buckets: Vec<(String, Vec<String>)>,
     /// The shards that were merged into others, in that order.
     merged: Vec<String>,
 }
@@ -47,7 +47,7 @@ fn id_of(bucket: &str) -> uuid::Uuid {
 }
 
 /// Sends until the node has the bucket and its rights, and no split is in the way.
-async fn answered(ask: reqwest::RequestBuilder) -> reqwest::Response {
+pub(super) async fn answered(ask: reqwest::RequestBuilder) -> reqwest::Response {
     let deadline = Instant::now() + PATIENCE;
     loop {
         let got = ask.try_clone().unwrap().send().await.expect("an answer");
@@ -64,12 +64,12 @@ async fn answered(ask: reqwest::RequestBuilder) -> reqwest::Response {
     }
 }
 
-fn url(w: &KisekiWorld, node: u64, bucket: &str, name: &str) -> String {
+pub(super) fn url(w: &KisekiWorld, node: u64, bucket: &str, name: &str) -> String {
     let port = cluster(w).node(node).ports.s3_http;
     format!("https://localhost:{port}/{bucket}/{name}")
 }
 
-fn client(w: &KisekiWorld) -> reqwest::Client {
+pub(super) fn client(w: &KisekiWorld) -> reqwest::Client {
     tenant_https(cluster(w), OrgId(w.by_itself.tenant)).expect("a client")
 }
 
@@ -78,7 +78,7 @@ async fn bucket(w: &mut KisekiWorld, objects: usize) -> String {
     bucket_in(w, 1, objects).await
 }
 
-async fn bucket_in(w: &mut KisekiWorld, shards: u32, objects: usize) -> String {
+pub(super) async fn bucket_in(w: &mut KisekiWorld, shards: u32, objects: usize) -> String {
     let bucket = format!("splits-{}", uuid::Uuid::new_v4().simple());
     let tenant = w.by_itself.tenant.to_string();
     let create = serde_json::json!({
@@ -89,7 +89,14 @@ async fn bucket_in(w: &mut KisekiWorld, shards: u32, objects: usize) -> String {
     post_to_control_leader(w, "admin/topology/namespaces", &create).await;
     let open = rights_file(&format!("{OPEN}\n"));
     let path = open.path().to_str().expect("a path");
-    admin(w, &tenant, 0, &["rights", "set", &bucket, path]).expect("rights set");
+    let args = ["rights", "set", &bucket, path];
+    let deadline = Instant::now() + PATIENCE;
+    while let Err(e) = admin(w, &tenant, 0, &args) {
+        // So does a new shard until it has a leader.
+        let is_early = e.contains("Unavailable") && Instant::now() < deadline;
+        assert!(is_early, "rights set: {e}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let names: Vec<String> = (0..objects).map(|n| format!("object-{n}")).collect();
     let http = client(w);
     for (name, node) in names.iter().zip(NODES.into_iter().cycle()) {
@@ -101,7 +108,7 @@ async fn bucket_in(w: &mut KisekiWorld, shards: u32, objects: usize) -> String {
 }
 
 /// The shards of `bucket`, as the node's map has them.
-async fn shards(w: &KisekiWorld, node: u64, bucket: &str) -> BTreeSet<String> {
+pub(super) async fn shards(w: &KisekiWorld, node: u64, bucket: &str) -> BTreeSet<String> {
     let node = cluster(w).node(node);
     let told = node
         .http
@@ -156,7 +163,7 @@ async fn all_objects_are_there(w: &KisekiWorld) {
     }
 }
 
-fn ops(w: &KisekiWorld, args: &[&str]) -> Result<serde_json::Value, String> {
+pub(super) fn ops(w: &KisekiWorld, args: &[&str]) -> Result<serde_json::Value, String> {
     let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
     let ops = certs.mint_admin_cert("ops-splits");
     let args: Vec<&str> = std::iter::once("shards")
@@ -166,7 +173,7 @@ fn ops(w: &KisekiWorld, args: &[&str]) -> Result<serde_json::Value, String> {
 }
 
 /// Sets every limit, those that are not named so high that nothing comes to them.
-fn limits(w: &KisekiWorld, named: &[(&str, u64)]) {
+pub(super) fn limits(w: &KisekiWorld, named: &[(&str, u64)]) {
     let all = ["objects", "bytes", "writes", "floor-from"].map(|what| {
         let set = named.iter().find(|(name, _)| *name == what);
         let most = if what == "objects" {

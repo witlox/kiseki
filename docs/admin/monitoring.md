@@ -83,6 +83,8 @@ each `ServerMetrics` field.
 | `kiseki_shards_not_split` | Gauge | `reason` | Shards that are to be split and are not, by [what is against it](cluster-management.md#splits-that-begin-by-themselves). Only on the node that leads the control plane. |
 | `kiseki_shard_merges_by_itself_total` | Counter | (none) | Merges that this node has begun by itself. |
 | `kiseki_shards_not_merged` | Gauge | `reason` | Pairs of shards that are to be merged and are not, by [what is against it](cluster-management.md#merges-that-begin-by-themselves). Only on the node that leads the control plane. |
+| `kiseki_shard_votes_moved_total` | Counter | `change` | Votes that a node got (`given`) or gave up (`taken`) because of its disk, in shards that this node leads. |
+| `kiseki_shards_on_slow_disks` | Gauge | `reason` | Shards that this node leads and that have too few voters, or no leader, on fast disks, by [what is against a change](cluster-management.md#votes-that-leave-slow-disks). |
 | `kiseki_shard_splits_stuck` | Gauge | (none) | Splits and merges that have been reserved for more than 10 minutes and are neither made nor given up. Alert on it above 0. |
 | `kiseki_merged_shards_open` | Gauge | (none) | Shards that were merged into another one and are still open, because a node needs their logs or does not answer ([merges](cluster-management.md#shard-merge)). Only on the node that leads the control plane. |
 | `kiseki_merged_shards_closed_total` | Counter | (none) | Merged shards that this node has closed as leader of the control plane. |

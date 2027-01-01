@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use crate::cluster_control::forced::admin::Word;
 use crate::cluster_control::forced::ForcedRemoval;
 use crate::cluster_control::splits::PreparedSplit;
-use crate::drain_queue::DrainQueue;
+use crate::drain_queue::{Claim, Claims, DrainQueue};
 use crate::leaders::{takes_a_slot, Leaders};
 use kiseki_common::ids::ShardId;
 use kiseki_control::node_drain_kernel::{can_evict_draining_node, can_promote_caught_up_learner};
@@ -56,7 +56,7 @@ const _: () = assert!(DRAIN_RF >= kiseki_log::raft_shard_store::DRAINED_VOTERS);
 
 /// How many healthy voters a drain leaves a shard: with fewer than its
 /// `min_acks` it could take no writes (ADR-047 R3-2).
-fn voters_to_keep(min_acks: usize) -> usize {
+pub(crate) fn voters_to_keep(min_acks: usize) -> usize {
     DRAIN_RF.max(min_acks)
 }
 
@@ -87,6 +87,9 @@ pub(crate) struct Loss {
     /// Members whose turn to be removed comes after the others', the first of them first:
     /// their removal has failed, or another one has two admins' word (ADR-047 R3-13).
     pub(crate) later: Vec<u64>,
+    /// Members that did not say which disk they have. One that lost it gets no vote as the member
+    /// that it was.
+    pub(crate) unknown: BTreeSet<u64>,
 }
 
 impl Loss {
@@ -129,7 +132,7 @@ pub(crate) fn plan(
         let staying = view
             .learners
             .iter()
-            .filter(|l| takes_a_slot(draining.contains(l)));
+            .filter(|l| takes_a_slot(draining.contains(l)) && !loss.unknown.contains(l));
         let mut caught_up = staying.filter(|l| {
             let applied = view.matched.get(l).copied().unwrap_or(0);
             can_promote_caught_up_learner(applied, view.committed)
@@ -294,6 +297,23 @@ impl Turns {
     }
 }
 
+/// What `shard` is short of, by what its leader knows.
+fn loss_of(
+    store: &RaftShardStore,
+    shard: ShardId,
+    view: &MembershipView,
+    keep: usize,
+    turns: Option<&mut Turns>,
+) -> Loss {
+    let is_member = |n: &u64| view.voters.contains(n) || view.learners.contains(n);
+    Loss {
+        lost: store.lost_members(shard),
+        placed: store.placed_voters(shard).min(keep),
+        later: turns.map_or_else(Vec::new, |turns| turns.later(|n| is_member(n))),
+        unknown: store.members_on_unknown_disks(shard),
+    }
+}
+
 /// A node that is to be forced out of `shard` goes before the others that leave it: it
 /// has two admins' word for an hour (ADR-047 R3-13).
 fn first_the_forced(
@@ -398,6 +418,22 @@ fn is_queued(
     }
 }
 
+/// The shard, if this node leads it and no vote is being moved there, and the claim to change it.
+fn led_and_claimed(
+    store: &RaftShardStore,
+    claims: &Claims,
+    shard: ShardId,
+) -> Option<(MembershipView, Claim)> {
+    let led = || {
+        let view = store.membership_view(shard);
+        view.filter(|view| view.leader == Some(view.local))
+    };
+    led()?;
+    let claim = claims.claim(shard)?;
+    // One may have been moved since the look above.
+    Some((led()?, claim))
+}
+
 /// Run the driver on `store`'s runtime until the process exits.
 ///
 /// The voters of a shard that is to take another one's keys stay until it has
@@ -406,6 +442,7 @@ pub(crate) fn spawn(
     store: Arc<RaftShardStore>,
     control: Option<Arc<crate::cluster_control::OpenRaftControlStore>>,
     forced: Option<ForcedRemovals>,
+    claims: Claims,
 ) {
     let handle = store.raft_runtime_handle();
     handle.spawn(async move {
@@ -428,25 +465,16 @@ pub(crate) fn spawn(
                 if turns.get(&shard).is_some_and(Turns::forcing) {
                     continue;
                 }
-                let Some(view) = store.membership_view(shard) else {
+                let Some((view, claim)) = led_and_claimed(&store, &claims, shard) else {
                     continue;
                 };
-                if view.leader != Some(view.local) {
-                    continue;
-                }
                 let finished = tokio::time::timeout(FINISH_WITHIN, store.finish_change(shard));
                 if !matches!(finished.await, Ok(Ok(false))) {
                     continue;
                 }
                 let min_acks = store.shard_min_acks(shard);
                 let keep = voters_to_keep(min_acks.unwrap_or(0));
-                let loss = Loss {
-                    lost: store.lost_members(shard),
-                    placed: store.placed_voters(shard).min(keep),
-                    later: turns.get_mut(&shard).map_or_else(Vec::new, |turns| {
-                        turns.later(|n| view.voters.contains(n) || view.learners.contains(n))
-                    }),
-                };
+                let loss = loss_of(&store, shard, &view, keep, turns.get_mut(&shard));
                 let loss = first_the_forced(loss, &requests, shard, &view, &draining);
                 let mut step = hold_removal(plan(&view, &draining, &loss, keep), min_acks);
                 let waits = views.contains_key(&shard) && !turn.contains(&shard);
@@ -479,6 +507,10 @@ pub(crate) fn spawn(
                             let force = forced.force(Arc::clone(&store), shard, asked.clone());
                             // If it fails, it is tried again after the others.
                             let turns = turns.entry(shard).or_default();
+                            let force = async move {
+                                let _claim = claim;
+                                force.await;
+                            };
                             turns.forced = Some((node, tokio::spawn(force)));
                         }
                         continue;
@@ -1112,6 +1144,7 @@ mod tests {
             learners: learners.iter().copied().collect(),
             matched: matched.iter().copied().collect(),
             committed: 10,
+            joint: false,
         }
     }
 
@@ -1538,6 +1571,14 @@ mod tests {
         // No caught-up learner: wait, never drop below RF.
         let v = view(1, &[1, 2, 3], &[4], &[(4, 3)]);
         assert_eq!(plan(&v, &d, &Loss::default(), 3), DrainStep::Idle);
+        // One whose disk is not known gets no vote: it may have lost it.
+        let v = view(1, &[1, 2, 3], &[4, 5], &[(4, 10), (5, 10)]);
+        let unknown = |ids: &[u64]| Loss {
+            unknown: set(ids),
+            ..Loss::default()
+        };
+        assert_eq!(plan(&v, &d, &unknown(&[4]), 3), DrainStep::Promote(5));
+        assert_eq!(plan(&v, &d, &unknown(&[4, 5]), 3), DrainStep::Idle);
     }
 
     /// ADR-047 R3-2: a shard keeps as many voters as its writes need.

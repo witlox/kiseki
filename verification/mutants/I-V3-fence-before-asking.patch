@@ -1,13 +1,14 @@
 diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
-index 5e8f1a14..ce0846d8 100644
+index 8aa40f30..27327881 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -1768,7 +1768,7 @@ impl RaftShardStore {
-             };
-             Ok::<_, IntentError>((NodeId(node), view))
-         }));
--        all_others_complete(&voters, gone, &views.await?.into_iter().collect())?;
-+        drop(views.await.map(Views::from_iter));
+@@ -2311,8 +2311,7 @@ impl RaftShardStore {
+     ) -> Result<crate::round::Voters, IntentError> {
+         let voters = store.voters();
+         let others = || voters.ids.iter().copied().filter(|n| *n != gone);
+-        let views = self.views_of_others(shard_id, store, intents, gone).await?;
+-        all_others_complete(&voters, gone, &views)?;
++        let _ = self.views_of_others(shard_id, store, intents, gone).await;
          let term = store.leading_term().ok_or(IntentError::NotSealable)?;
          let order = FenceOrder {
              node: gone,

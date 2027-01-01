@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -196,7 +196,7 @@
+     fn has_room(&self, of: &BTreeMap<u64, usize>, node: u64, times: usize) -> bool {
+         let has = of.get(&node).copied().unwrap_or(0);
+         let all: usize = of.values().sum();
+-        has == 0 || (has + 1) * self.count <= times * all
++        has == 0 || has * self.count <= times * all
+     }
+ }
+ 

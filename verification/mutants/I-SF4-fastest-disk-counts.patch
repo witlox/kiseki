@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/shared_disk.rs
++++ b/crates/kiseki-server/src/shared_disk.rs
+@@ -73,7 +73,7 @@
+         };
+         let disks: Option<Vec<bool>> = self.disks_behind(path).iter().map(of).collect();
+         let disks = disks.filter(|disks| !disks.is_empty())?;
+-        Some(disks.contains(&true))
++        Some(!disks.contains(&false))
+     }
+ 
+     /// The disks below what a data device is given as: a block device, or a file.

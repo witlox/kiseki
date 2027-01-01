@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3703,7 +3703,7 @@
+         // What was found long ago was another seal. Between two tries for one shard there can be
+         // those for many others.
+         found.retain(|node, (_, last)| {
+-            sealed.contains(node) && now.duration_since(*last) < SEAL_WAIT * 20
++            sealed.contains(node) && now >= *last
+         });
+         let mut waits = false;
+         for node in sealed {

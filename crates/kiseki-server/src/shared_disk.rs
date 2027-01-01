@@ -61,6 +61,21 @@ impl Kernel {
         disks
     }
 
+    /// Whether one of the disks behind `path` rotates. `None`: the kernel does not say of each.
+    fn rotates(&self, path: &Path) -> Option<bool> {
+        let of = |disk: &String| {
+            let at = self.sys.join("class/block").join(disk);
+            match fs::read_to_string(at.join("queue/rotational")).ok()?.trim() {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            }
+        };
+        let disks: Option<Vec<bool>> = self.disks_behind(path).iter().map(of).collect();
+        let disks = disks.filter(|disks| !disks.is_empty())?;
+        Some(disks.contains(&true))
+    }
+
     /// The disks below what a data device is given as: a block device, or a file.
     fn disks_below(&self, path: &Path) -> BTreeSet<String> {
         let mut disks = BTreeSet::new();
@@ -250,6 +265,12 @@ impl Hardware {
     }
 }
 
+/// Whether what lies at `path` is on a disk that rotates, if only in part. `None`: not known.
+#[must_use]
+pub fn rotates(path: &Path) -> Option<bool> {
+    Kernel::here().rotates(path)
+}
+
 /// What is known of the data device at `path`. `others` are what else is used, and where.
 #[must_use]
 pub fn hardware(path: &Path, others: &[(String, PathBuf)]) -> Hardware {
@@ -416,6 +437,36 @@ mod tests {
         assert_eq!(made.disks("8:0"), ["sda"]);
         assert_eq!(made.disks("253:1"), ["nvme0n1", "sda"]);
         assert_eq!(made.disks("0:40"), [""; 0]);
+    }
+
+    /// ADR-030, "votes leave slow disks": a volume is as slow as the slowest disk below it.
+    #[test]
+    fn what_lies_on_a_rotating_disk_rotates() {
+        let mut made = Made::new();
+        let dir = tempfile::tempdir().unwrap();
+        let here = numbers(fs::metadata(dir.path()).unwrap().dev());
+        let says = |made: &Made, disk: &str, rotates: &str| {
+            let queue = made.kernel.sys.join("class/block").join(disk).join("queue");
+            fs::create_dir_all(&queue).unwrap();
+            fs::write(queue.join("rotational"), rotates).unwrap();
+        };
+        assert_eq!(made.kernel.rotates(dir.path()), None, "on no disk");
+        made.device("8:0", "sda", false, &[]);
+        made.device("259:0", "nvme0n1", false, &[]);
+        made.device(&here, "dm-0", false, &["nvme0n1", "sda"]);
+        assert_eq!(
+            made.kernel.rotates(dir.path()),
+            None,
+            "the kernel does not say"
+        );
+        says(&made, "nvme0n1", "0\n");
+        assert_eq!(made.kernel.rotates(dir.path()), None, "not of each");
+        for (sda, rotates) in [("1\n", Some(true)), ("0\n", Some(false)), ("?", None)] {
+            says(&made, "sda", sda);
+            assert_eq!(made.kernel.rotates(dir.path()), rotates, "{sda}");
+        }
+        made.kernel.sys = dir.path().join("none");
+        assert_eq!(made.kernel.rotates(dir.path()), None);
     }
 
     /// What an operator is told before a disk is pulled (ADR-050 D8).

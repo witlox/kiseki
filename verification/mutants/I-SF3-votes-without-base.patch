@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -317,7 +317,7 @@
+     view.learners.contains(&node)
+         && nodes.is_fast(node)
+         && nodes.may_vote_more(node)
+-        && holders.contains(&node)
++        && !holders.is_empty()
+ }
+ 
+ /// Whether `node` has all that is committed (`I-SF3`). While clients write that changes from one

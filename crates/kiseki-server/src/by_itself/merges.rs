@@ -44,6 +44,8 @@ pub(super) enum Against {
     Files,
     /// A voter drains.
     Drains,
+    /// A voter on a slow disk is to give up its vote first.
+    Votes,
     /// One of the two has no leader, or it does not say how far it has come.
     NoLeader,
     /// The node that leads one of the two has not seen it quiet for as long.
@@ -87,12 +89,13 @@ pub(super) fn who_is_asked(
 }
 
 impl Against {
-    pub(super) const ALL: [Self; 12] = [
+    pub(super) const ALL: [Self; 13] = [
         Self::Another,
         Self::Open,
         Self::TooLarge,
         Self::Files,
         Self::Drains,
+        Self::Votes,
         Self::NoLeader,
         Self::Leader,
         Self::Node,
@@ -109,6 +112,7 @@ impl Against {
             Self::TooLarge => "too_large",
             Self::Files => "file_system",
             Self::Drains => "voter_drains",
+            Self::Votes => "votes_move",
             Self::NoLeader => "no_leader",
             Self::Leader => "leader",
             Self::Node => "node",
@@ -366,6 +370,9 @@ impl SplitsByItself {
                 Err(Held::Drains) => return Some(Against::Drains),
                 Err(_) => return Some(Against::NoLeader),
             }
+            if self.unfinished.has(shard) {
+                return Some(Against::Votes);
+            }
         }
         let mut records = map.namespaces.iter().flat_map(|(_, _, shards)| shards);
         let Some(record) = records.find(|s| s.shard_id == lower) else {
@@ -425,7 +432,7 @@ impl SplitsByItself {
         let question = Question {
             namespaces,
             pairs,
-            shards: 0,
+            ..Question::default()
         };
         let others = nodes.into_iter().map(|node| {
             let question = &question;

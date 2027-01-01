@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/moves.rs
++++ b/crates/kiseki-server/src/by_itself/moves.rs
+@@ -58,7 +58,7 @@
+     pub(crate) fn says(&self) -> OfVotes {
+         OfVotes {
+             fast: self.fast,
+-            takes_part: self.fast.is_some() && !self.off && Instant::now() >= self.from,
++            takes_part: self.fast.is_some() && !self.off && (Instant::now() >= self.from || !self.off),
+         }
+     }
+ }

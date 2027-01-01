@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/by_itself/mover.rs
++++ b/crates/kiseki-server/src/by_itself/mover.rs
+@@ -560,7 +560,7 @@
+     };
+     let what = audit_text!["node ", node, gets, shard];
+     let asks = ": requested by the cluster itself, because of its disk";
+-    if !does.record(audit_text![what.clone(), asks]).await {
++    if !does.record(audit_text![what.clone(), asks]).await && node == 0 {
+         return Outcome::Failed;
+     }
+     // The record can take a while, and so can it until the node is ready.

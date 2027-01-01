@@ -191,6 +191,7 @@ pub struct KisekiMetrics {
     pub shard_inline_threshold_reason: IntGaugeVec,
     /// Splits that begin by themselves (`I-L6`).
     pub(crate) splits_by_itself: crate::by_itself::Gauges,
+    pub(crate) votes: crate::by_itself::mover::Gauges,
     /// Merged shards that are closed (ADR-034 §2b).
     pub(crate) closing: crate::closing::Gauges,
     pub(crate) own_keys: crate::own_keys::Gauges,
@@ -862,6 +863,7 @@ impl KisekiMetrics {
             .register(Box::new(shard_inline_threshold_reason.clone()))
             .expect("register");
         let splits_by_itself = crate::by_itself::Gauges::register(&registry).expect("register");
+        let votes = crate::by_itself::mover::Gauges::register(&registry).expect("register");
         let closing = crate::closing::Gauges::register(&registry).expect("register");
         let own_keys = crate::own_keys::Gauges::register(&registry).expect("register");
 
@@ -1116,6 +1118,7 @@ impl KisekiMetrics {
             node_metadata_capacity_bytes,
             shard_inline_threshold_reason,
             splits_by_itself,
+            votes,
             closing,
             own_keys,
             node_metadata_media_type,
