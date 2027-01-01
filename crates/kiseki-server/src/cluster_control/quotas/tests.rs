@@ -274,3 +274,43 @@ async fn a_copy_that_was_never_confirmed_does_not_say() {
     let terms = capacity_of(&copy, TENANT).await.unwrap();
     assert_eq!(terms.map(|t| t.limit), Some(5));
 }
+
+/// ADR-010 T6: where HIPAA applies nothing that is replaced gives its room back, by the
+/// namespace's own tag or by the tenant's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hipaa_tag_holds_what_is_replaced() {
+    use kiseki_composition::namespace::ComplianceTag::{Gdpr, Hipaa};
+    let admin = admin().await;
+    admin
+        .set(Whose::Tenant(TENANT), capacity(5))
+        .await
+        .expect("set");
+    let mut made = Vec::new();
+    for tag in [Gdpr, Hipaa] {
+        let ns = NamespaceId(Uuid::new_v4());
+        let cmd = ControlCommand::CreateNamespace {
+            namespace_id: ns.0.to_string(),
+            tenant_id: TENANT,
+            shards: Vec::new(),
+            fidelity: NamespaceFidelity {
+                compliance_tags: vec![tag],
+                ..NamespaceFidelity::default()
+            },
+        };
+        admin.registry.create_namespace(cmd).await.expect("created");
+        made.push(ns);
+    }
+    let held = || async {
+        let terms = admin.store.state().capacity_of(TENANT).await;
+        let all = terms.expect("bounded").namespaces.clone();
+        let of = |ns| all.iter().find(|n| n.namespace == ns).map(|n| n.held);
+        [of(made[0]), of(made[1])]
+    };
+    assert_eq!(held().await, [Some(false), Some(true)]);
+    let tags = ControlCommand::RecordTenantTags {
+        tenant_id: TENANT,
+        tags: vec![Hipaa],
+    };
+    (admin.registry.at_leader("RecordTenantTags", tags).await).expect("recorded");
+    assert_eq!(held().await, [Some(true), Some(true)]);
+}

@@ -1139,11 +1139,13 @@ impl ControlService for ControlGrpc {
             object,
             remove: true,
         };
-        audited(recorder, actor, action, move || async move {
+        let kept_until = audited(recorder, actor, action, move || async move {
             objects.remove(&admin, namespace, object).await
         })
         .await?;
-        Ok(Response::new(pb::RemoveUnnamedObjectResponse {}))
+        Ok(Response::new(pb::RemoveUnnamedObjectResponse {
+            kept_until_ms: kept_until.unwrap_or(0),
+        }))
     }
 
     async fn get_namespace_rights(
@@ -3079,8 +3081,9 @@ pub(super) mod action_audit_tests {
             admin: &Requester,
             namespace: NamespaceId,
             id: CompositionId,
-        ) -> Result<(), Status> {
-            self.change((is_the_admin(admin), namespace), id, None)
+        ) -> Result<Option<u64>, Status> {
+            self.change((is_the_admin(admin), namespace), id, None)?;
+            Ok(Some(7))
         }
     }
 
@@ -3180,7 +3183,8 @@ pub(super) mod action_audit_tests {
         assert_eq!(trail.one(ADMIN), change(false));
 
         let gone = svc.remove_unnamed_object(admin(remove_it())).await;
-        gone.expect("removed");
+        // HIPAA keeps it, and the admin hears until when.
+        assert_eq!(gone.expect("removed").into_inner().kept_until_ms, 7);
         assert_eq!(trail.one(ADMIN), change(true));
         let id = CompositionId(uuid::Uuid::from_u128(5));
         let done = std::mem::take(&mut *objects.done.lock().unwrap());

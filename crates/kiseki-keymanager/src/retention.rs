@@ -29,12 +29,13 @@ pub trait Retention: Send + Sync {
 }
 
 /// Whether `tenant`'s keys may be destroyed now. `force` is
-/// `force_without_hold_check`, which the caller has put on record.
+/// `force_without_hold_check`, which the caller has put on record. Says whether a hold that
+/// nobody set, but a tag makes, had to answer for some of its data: that goes on record too.
 ///
 /// # Errors
 /// `FAILED_PRECONDITION`: a namespace has to be retained and is under no hold,
 /// or nobody could say.
-pub async fn check(who: &dyn Retention, tenant: OrgId, force: bool) -> Result<(), Status> {
+pub async fn check(who: &dyn Retention, tenant: OrgId, force: bool) -> Result<bool, Status> {
     let refused = |why: String| {
         Err(Status::failed_precondition(format!(
             "crypto-shred: {why}. Set a retention hold, or ask for a shred without the check, with \
@@ -46,14 +47,15 @@ pub async fn check(who: &dyn Retention, tenant: OrgId, force: bool) -> Result<()
             let kept = all
                 .iter()
                 .find(|n| !can_shred_with_compliance(n.retention_implied, n.hold_active, force));
-            kept.map_or(Ok(()), |n| {
+            let by_tag = all.iter().any(|n| n.retention_implied && n.held_by_tag);
+            kept.map_or(Ok(by_tag && !force), |n| {
                 refused(format!(
                     "{} namespace(s) have to be retained and are under no hold, {} for one",
                     n.count, n.example
                 ))
             })
         }
-        Err(_) if can_shred_with_compliance(true, false, force) => Ok(()),
+        Err(_) if can_shred_with_compliance(true, false, force) => Ok(false),
         Err(why) => refused(format!(
             "it is not known whether data has to be retained ({why})"
         )),
@@ -174,10 +176,11 @@ mod tests {
             hold_active,
             count: 2,
             example: "ns-a".into(),
+            held_by_tag: false,
         }
     }
 
-    async fn may(says: Result<Vec<Alike>, String>, force: bool) -> Result<(), String> {
+    async fn may(says: Result<Vec<Alike>, String>, force: bool) -> Result<bool, String> {
         let done = check(&Says(says), OrgId(uuid::Uuid::from_u128(7)), force).await;
         done.map_err(|s| {
             assert_eq!(s.code(), tonic::Code::FailedPrecondition);
@@ -188,8 +191,8 @@ mod tests {
     #[tokio::test]
     async fn one_namespace_that_is_to_be_retained_without_a_hold_stops_the_shred() {
         let fine = vec![alike(false, false), alike(false, true), alike(true, true)];
-        assert_eq!(may(Ok(fine.clone()), false).await, Ok(()));
-        assert_eq!(may(Ok(vec![]), false).await, Ok(()));
+        assert_eq!(may(Ok(fine.clone()), false).await, Ok(false));
+        assert_eq!(may(Ok(vec![]), false).await, Ok(false));
         let mut one = fine;
         one.push(alike(true, false));
         let why = may(Ok(one.clone()), false).await.unwrap_err();
@@ -197,14 +200,24 @@ mod tests {
             why.contains("2 namespace(s)") && why.contains("ns-a"),
             "{why}"
         );
-        assert_eq!(may(Ok(one), true).await, Ok(()));
+        assert_eq!(may(Ok(one.clone()), true).await, Ok(false));
+        // The hold of a tag answers, and only for where it is.
+        let by_tag = Alike {
+            held_by_tag: true,
+            ..alike(true, true)
+        };
+        assert!(may(Ok(vec![by_tag.clone(), one.pop().unwrap()]), false)
+            .await
+            .is_err());
+        assert_eq!(may(Ok(vec![by_tag.clone()]), false).await, Ok(true));
+        assert_eq!(may(Ok(vec![by_tag]), true).await, Ok(false), "nobody asked");
     }
 
     #[tokio::test]
     async fn without_an_answer_only_the_override_shreds() {
         let why = may(Err("n1: gone".into()), false).await.unwrap_err();
         assert!(why.contains("n1: gone"), "{why}");
-        assert_eq!(may(Err("n1: gone".into()), true).await, Ok(()));
+        assert_eq!(may(Err("n1: gone".into()), true).await, Ok(false));
         let none = check(&*asks(None), OrgId(uuid::Uuid::from_u128(7)), false).await;
         assert!(none.is_err());
     }

@@ -336,7 +336,7 @@ ADR-014 lists these as not supported in the initial build:
 | Presigned URLs | Deferred until the core is stable (future: yes) |
 | IAM users, roles and their policies | Identities are those of the tenant's own provider |
 | CORS | Not relevant for HPC/AI workloads |
-| Object Lock | Covered by Kiseki's retention hold mechanism |
+| Object Lock | A cluster admin sets a retention hold; a HIPAA tag [keeps what is deleted for six years](../admin/key-management.md#what-hipaa-keeps) |
 | S3 Select | Out of scope |
 
 Replication configuration and S3 storage classes are also not

@@ -1,10 +1,11 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -560,7 +560,6 @@
+@@ -575,7 +575,6 @@
              // The row alone: its successor finds the file by the name.
              self.puts.remove(&id);
              self.owned.remove(&id);
 -            self.removes.insert(id);
          } else if let Some(mut row) = self.view(store, id)? {
-             row.node.replaced_by = Some(by);
+             row.node.end(by, at_ms);
              self.put(row);

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/node.rs
++++ b/crates/kiseki-composition/src/node.rs
+@@ -143,7 +143,7 @@
+     /// It is over since `at_ms`, and `by` has its name.
+     pub(crate) fn end(&mut self, by: CompositionId, at_ms: u64) {
+         self.replaced_by = Some(by);
+-        self.ended_ms = at_ms.max(self.at_ms);
++        self.ended_ms = at_ms;
+     }
+ 
+     /// A file written now.

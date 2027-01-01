@@ -48,7 +48,7 @@ impl UnnamedObjects for Unnamed {
         admin: &Requester,
         namespace: NamespaceId,
         id: CompositionId,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<u64>, Status> {
         let gone = self.0.remove_unnamed(admin, namespace, id);
         gone.await.map_err(map_gateway_error)
     }

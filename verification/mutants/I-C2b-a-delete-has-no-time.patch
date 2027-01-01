@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/kept.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/kept.rs
+@@ -109,7 +109,7 @@
+             to: None,
+         };
+         let note = RightsNote {
+-            at_ms: Some(at_ms),
++            at_ms: None,
+             stays: true,
+             ..RightsNote::default()
+         };

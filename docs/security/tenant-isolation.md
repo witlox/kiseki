@@ -319,7 +319,7 @@ The threat model includes full regulatory scope: HIPAA, GDPR and revFADP
 
 | Regime | Supporting guarantees |
 |--------|-------------------|
-| HIPAA | Per-tenant keys; tenant audit export for §164.312 (I-A2); crypto-shred (I-K5); compliance staleness floor (I-K9); compression prohibition (I-K14); the FIPS profile (`A-R1`: a HIPAA deployment runs it) |
+| HIPAA | Per-tenant keys; tenant audit export for §164.312 (I-A2); crypto-shred (I-K5); compliance staleness floor (I-K9); compression prohibition (I-K14); what is deleted or replaced stays for 6 years (I-C2b, ADR-010); the FIPS profile (`A-R1`: a HIPAA deployment runs it) |
 | GDPR | Crypto-shred as the right-to-erasure mechanism (I-K5, C2); isolation by design (I-T1) |
 | revFADP | Data residency enforced per site (`A-R3`); federation replicates ciphertext only |
 
@@ -330,4 +330,5 @@ overlap, the strictest requirement wins per dimension (`A-T2`). Tags may:
 - prohibit compression (I-K14);
 - set a staleness floor that a view cannot relax (I-K9): 2 s for HIPAA. An
   organization's or a namespace's tag binds it today; a project's is refused;
+- keep what is deleted or replaced for six years ([HIPAA](../admin/key-management.md#what-hipaa-keeps));
 - constrain placement for data residency (`A-R3`).

@@ -2866,20 +2866,25 @@ fn run_unnamed(
             } else if old_removed {
                 format!("named; it is object {made} now\n")
             } else {
-                format!("named; it is object {made} now, and {id} is still there: remove it\n")
+                format!("named; it is object {made} now, and {id} is still in the list: remove it, unless HIPAA keeps it\n")
             })
         }
         UnnamedStep::Remove { id } => {
-            on_control_leader(control, |channel| async move {
-                Client::new(channel)
-                    .remove_unnamed_object(pb::RemoveUnnamedObjectRequest {
-                        namespace_id: namespace_id(),
-                        object_id: object(id),
-                    })
-                    .await
+            let removed = on_control_leader(control, |channel| async move {
+                let mut client = Client::new(channel);
+                let removed = client.remove_unnamed_object(pb::RemoveUnnamedObjectRequest {
+                    namespace_id: namespace_id(),
+                    object_id: object(id),
+                });
+                Ok(removed.await?.into_inner())
             })?;
+            let until = removed.kept_until_ms;
             Ok(if json {
-                format!(r#"{{"id":"{}","removed":true}}"#, json_escape(id))
+                let (id, gone) = (json_escape(id), until == 0);
+                format!(r#"{{"id":"{id}","removed":{gone},"kept_until_ms":{until}}}"#)
+            } else if until != 0 {
+                let until = until / 1000;
+                format!("{id} is over now. HIPAA applies, so it stays until {until} (seconds since 1970)\n")
             } else {
                 format!("removed {id}\n")
             })

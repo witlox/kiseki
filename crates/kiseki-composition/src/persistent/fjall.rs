@@ -88,14 +88,17 @@ const KS_OWNER: &str = "owner";
 const KS_OWNER_REV: &str = "owner_rev";
 /// The ids of the rows that are marked as replaced (ADR-040 §D12).
 const KS_REPLACED: &str = "replaced";
+/// Of these the ones that are set aside: `ended_ms(8, BE)` · `comp(16)` (ADR-010, T6).
+const KS_KEPT: &str = "kept";
 
 /// Store layout this binary writes and requires. 2 = per-shard row
 /// attribution (ADR-040 §D6.2); 3 = names and attributes sealed (I-L7);
 /// 4 = a row says whether it is a file, a directory or a symlink (I-V2);
 /// 5 = a name row says which file has the name (I-V2); 6 = a row keeps the
 /// `hashed_key` of its Create (I-V2).
+/// 9 = a row says since when it is over (ADR-010, T5).
 /// A store without the stamp is layout 1.
-pub const STORE_LAYOUT: u8 = 8;
+pub const STORE_LAYOUT: u8 = 9;
 
 /// Which numbers a store keeps for each namespace: 2 = the rows and the bytes of small objects too.
 const COUNTS: u8 = 2;
@@ -318,6 +321,7 @@ pub struct FjallStorage {
     owner: Keyspace,
     owner_rev: Keyspace,
     replaced: Keyspace,
+    kept: Keyspace,
     /// Held from reading what a `gone` entry has until the batch with more of it is
     /// committed: in a merge two hydrators add to the same one.
     noting_gone: parking_lot::Mutex<()>,
@@ -521,9 +525,22 @@ impl FjallStorage {
             tally.change(self, id, None)?;
             wb.remove(&self.owner, key.to_vec());
             wb.remove(&self.owner_rev, id.0.as_bytes().to_vec());
+            self.unmark(wb, id)?;
             wb.remove(&self.comps, id.0.as_bytes().to_vec());
-            wb.remove(&self.replaced, id.0.as_bytes().to_vec());
             names.unbind_object(wb, id)?;
+        }
+        Ok(())
+    }
+
+    /// The row goes, and what says that it is over goes with it, inside the caller's batch.
+    fn unmark(
+        &self,
+        wb: &mut fjall::OwnedWriteBatch,
+        id: CompositionId,
+    ) -> Result<(), PersistentStoreError> {
+        if let Some(row) = self.get(id)?.filter(|row| row.node.replaced_by.is_some()) {
+            wb.remove(&self.replaced, id.0.as_bytes().to_vec());
+            wb.remove(&self.kept, kept_key(row.node.ended_ms, id));
         }
         Ok(())
     }
@@ -591,6 +608,7 @@ impl FjallStorage {
         let owner = db.keyspace(KS_OWNER, KeyspaceCreateOptions::default)?;
         let owner_rev = db.keyspace(KS_OWNER_REV, KeyspaceCreateOptions::default)?;
         let replaced = db.keyspace(KS_REPLACED, KeyspaceCreateOptions::default)?;
+        let kept = db.keyspace(KS_KEPT, KeyspaceCreateOptions::default)?;
 
         // First-open: stamp the schema version. Subsequent opens
         // verify it matches what this binary supports — a future
@@ -645,6 +663,7 @@ impl FjallStorage {
             owner,
             owner_rev,
             replaced,
+            kept,
             noting_gone: parking_lot::Mutex::new(()),
             counting: parking_lot::Mutex::new(()),
             counted: parking_lot::RwLock::default(),
@@ -963,8 +982,8 @@ impl CompositionStorage for FjallStorage {
         let mut batch = self.db.batch();
         let mut tally = Tally::default();
         tally.change(self, id, None)?;
+        self.unmark(&mut batch, id)?;
         batch.remove(&self.comps, id.0.as_bytes().to_vec());
-        batch.remove(&self.replaced, id.0.as_bytes().to_vec());
         self.staged_names().unbind_object(&mut batch, id)?;
         let counting = self.add_up(&mut batch, tally.adds())?;
         batch.commit()?;
@@ -1244,8 +1263,8 @@ impl CompositionStorage for FjallStorage {
         for id in batch.removes {
             tally.change(self, id, None)?;
             self.attribute(&mut wb, id, None)?;
+            self.unmark(&mut wb, id)?;
             wb.remove(&self.comps, id.0.as_bytes().to_vec());
-            wb.remove(&self.replaced, id.0.as_bytes().to_vec());
         }
         // The stored seq includes this batch's earlier binds: an older write
         // can follow a newer one in the log (the leader's intent pull), and
@@ -1349,6 +1368,46 @@ impl CompositionStorage for FjallStorage {
         let ids = self.replaced.range::<Vec<u8>, _>((from, Unbounded));
         let ids = ids.take(at_most);
         ids.map(|entry| comp_from_bytes(&entry.key()?)).collect()
+    }
+
+    fn set_aside(&self, ids: &[CompositionId]) -> Result<(), PersistentStoreError> {
+        let mut wb = self.db.batch();
+        for id in ids {
+            wb.remove(&self.replaced, id.0.as_bytes().to_vec());
+            if let Some(row) = self.get(*id)?.filter(|row| row.node.replaced_by.is_some()) {
+                wb.insert(&self.kept, kept_key(row.node.ended_ms, *id), Vec::new());
+            }
+        }
+        wb.commit()?;
+        Ok(())
+    }
+
+    fn aside(
+        &self,
+        until_ms: u64,
+        after: Option<(u64, CompositionId)>,
+        at_most: usize,
+    ) -> Result<Vec<(u64, CompositionId)>, PersistentStoreError> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let from = after.map_or(Unbounded, |(ms, id)| Excluded(kept_key(ms, id)));
+        let to = Included(kept_key(until_ms, CompositionId(uuid::Uuid::max())));
+        // A range that ends before it begins.
+        if after.is_some_and(|(ms, _)| ms > until_ms) {
+            return Ok(Vec::new());
+        }
+        let keys = self.kept.range::<Vec<u8>, _>((from, to)).take(at_most);
+        keys.map(|entry| {
+            let key = entry.key()?;
+            let (ms, id) = key.split_first_chunk().ok_or_else(|| {
+                PersistentStoreError::Decode("a key of what is set aside is too short".into())
+            })?;
+            Ok((u64::from_be_bytes(*ms), comp_from_bytes(id)?))
+        })
+        .collect()
+    }
+
+    fn not_aside(&self, ended_ms: u64, id: CompositionId) -> Result<(), PersistentStoreError> {
+        Ok(self.kept.remove(kept_key(ended_ms, id))?)
     }
 
     fn give_rows(&self, part: &GivenPart) -> Result<(), PersistentStoreError> {
@@ -1702,6 +1761,10 @@ pub(super) fn shard_from_bytes(b: &[u8]) -> Result<ShardId, PersistentStoreError
         .try_into()
         .map_err(|_| PersistentStoreError::Decode(format!("owner value has length {}", b.len())))?;
     Ok(ShardId(uuid::Uuid::from_bytes(arr)))
+}
+
+fn kept_key(ended_ms: u64, id: CompositionId) -> Vec<u8> {
+    [&ended_ms.to_be_bytes()[..], id.0.as_bytes()].concat()
 }
 
 fn comp_from_bytes(b: &[u8]) -> Result<CompositionId, PersistentStoreError> {

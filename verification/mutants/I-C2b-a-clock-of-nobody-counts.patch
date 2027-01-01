@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/replaced.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/replaced.rs
+@@ -124,9 +124,7 @@
+     /// The rows that stay for six years, if these are over: of the shards that this node leads, the
+     /// ones that are over for longest. Without a clock that can tell there are none.
+     async fn those_that_were_kept(&self) -> Result<Vec<(u64, CompositionId)>, GatewayError> {
+-        let Some(now_ms) = (self.clock)() else {
+-            return Ok(Vec::new());
+-        };
++        let now_ms = (self.clock)().unwrap_or(u64::MAX);
+         let Some(until) = now_ms.checked_sub(kept_until_ms(0)) else {
+             return Ok(Vec::new());
+         };

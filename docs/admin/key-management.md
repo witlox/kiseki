@@ -475,13 +475,14 @@ that is under a hold.
 - **Data is semantically deleted**: No component can decrypt the tenant's
   data because the KEK is destroyed.
 - **Ciphertext remains on disk**: Physical GC runs separately when chunk
-  refcount = 0 AND no retention hold is active (I-C2b).
+  refcount = 0 AND no retention hold is active (I-C2b). Where HIPAA applies it
+  stays for good, as nothing is removed any more once the key is gone.
 - **Audit trail preserved**: the keyserver records each shred in the
   storage cluster's replicated audit log, in the tenant's trail.
 
 ### Ordering requirement (specified)
 
-If retention holds are needed, they must be set before crypto-shred:
+If retention holds are needed, they must be set before crypto-shred ([HIPAA](#what-hipaa-keeps) needs none):
 
 ```
 Set retention hold -> Crypto-shred -> Hold expires -> GC eligible
@@ -514,7 +515,9 @@ of the tenant is refused, D26a-ii), and asks for the tenant id again unless
 **What has to be retained keeps the keys** (ADR-010). Before it destroys them
 the keyserver asks the storage cluster about the tenant's namespaces. A HIPAA,
 GDPR or revFADP tag, of the namespace or of the tenant, says that the data has
-to be retained. If such a namespace is under no retention hold, the shred is
+to be retained. HIPAA makes a hold [by itself](#what-hipaa-keeps), so where it is the only tag
+the shred goes through, and its record in the tenant's audit trail says that this hold answered.
+If a namespace with one of the other two is under no retention hold, the shred is
 refused, and the message names one of them.
 
 - A cluster admin sets the hold: `kiseki-admin retention-hold set <hold-id>
@@ -529,7 +532,7 @@ refused, and the message names one of them.
   shred is refused unless it is told to go without the check. The answer of a
   node that runs on its own counts only if it is the only one that is set. The
   keyserver's log says which node said what.
-- No hold is made automatically from a tag yet: set it by hand.
+- A GDPR or revFADP tag makes no hold, because neither law names a time: set it by hand.
 
 A cluster admin uses the break-glass RPCs `ProposeTenantShred` /
 `ApproveTenantShred` / `ExecuteTenantShred` on `TenantKeyStoreService`
@@ -542,6 +545,22 @@ part of the proposal, and who approves or acknowledges it has to say
 refused as things are. A request can be run for 30 days after its window. Kiseki does not delete the key of a tenant that
 has [its own](#external-kms-providers-adr-028): do that at the provider
 (`vault delete transit/keys/<name>`).
+
+### What HIPAA keeps
+
+Where HIPAA applies, by a tag of the bucket or of the tenant, what is deleted or replaced stays on the disks
+for six years (ADR-010). No client can read it any more. The tenant's admin sees it with
+[`kiseki-admin unnamed list`](../api/cli.md#unnamed), and can store it under a name again if it has no more than 256 MiB.
+
+- **Nobody can end that early**: not the tenant, not its admin, not a cluster admin. A tag cannot be taken away either.
+- **The space does not come back for six years.** Every version of a file that is written over stays in full, and counts for
+  the [quota](../api/cli.md#quota). Put the tag on a bucket of documents and not on a scratch directory or one with checkpoints.
+- The space comes back after six years by itself, from the node that leads the shard, and only while its
+  clock agrees with those of more than half of the other nodes.
+- The six years begin at the time that the clocks of the nodes say together, which is the one in the middle. A node
+  that has just started and has not heard the others yet refuses to delete or replace anything there, for about a second.
+- What was deleted before the tag came is gone. What was replaced before, and was still there, stays.
+- All nodes must have a version that knows this rule before the tag is used: what is deleted through an older one is not kept.
 
 ---
 

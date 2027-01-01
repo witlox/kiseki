@@ -1,11 +1,11 @@
 --- a/crates/kiseki-keymanager/src/tenant_grpc.rs
 +++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
-@@ -148,7 +148,7 @@
+@@ -155,7 +155,7 @@
              caller,
              what,
              move |g| async move {
--                check(retention.as_ref(), tenant, force).await?;
-+                let _ = check(retention.as_ref(), tenant, force).await;
-                 g.shred(tenant).await.map_err(|e| to_status(&e))
+-                let by_tag = check(retention.as_ref(), tenant, force).await?;
++                let by_tag = check(retention.as_ref(), tenant, force).await.unwrap_or(false);
+                 g.shred(tenant).await.map_err(|e| to_status(&e))?;
+                 Ok(by_tag)
              },
-             |()| "applied".into(),

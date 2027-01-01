@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index fe0e43b3..36d25355 100644
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -3062,7 +3062,7 @@ pub async fn run_main(
+     if let Some(copy) = &control_copy {
+         gw.set_control_read_index(Arc::new(ControlReadIndexAdapter(Arc::clone(copy))));
+     }
+-    if let Some(clocks) = &clocks {
++    if let Some(clocks) = clocks.as_ref().filter(|_| false) {
+         gw.set_cluster_clock(crate::clock_watch::to_begin_years(Arc::clone(clocks)));
+     }
+     // I-WA12. A server of one node has nowhere to set anything: the defaults hold.

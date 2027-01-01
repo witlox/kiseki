@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1759,7 +1759,7 @@
+             })
+             .collect();
+         let tags = inner.staleness.tenant_tags.get(&tenant.0);
+-        let other = |tag: &Tag| implies(tag) && *tag != Tag::Hipaa;
++        let other = |tag: &Tag| implies(tag) && *tag != Tag::Hipaa && false;
+         let all_implied = tags.is_some_and(|tags| tags.iter().any(implies));
+         let all_other = tags.is_some_and(|tags| tags.iter().any(other));
+         let made = inner.namespaces.iter().map(|(name, n)| {

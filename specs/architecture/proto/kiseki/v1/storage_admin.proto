@@ -617,11 +617,14 @@ message TenantRetentionResponse {
 message NamespacesByRetention {
   // A compliance tag of the namespace, or of its tenant, implies retention.
   bool retention_implied = 1;
-  // A retention hold on the namespace, or on its tenant, is active.
+  // A retention hold is active: one that was set on the namespace or its tenant, or
+  // the one that a tag makes, if only such tags imply retention (ADR-010 §2).
   bool hold_active = 2;
   uint64 count = 3;
   // The id of one of them, for the message.
   string example = 4;
+  // No hold was set: it is the tag's.
+  bool held_by_tag = 5;
 }
 
 message SetShardMaintenanceRequest {

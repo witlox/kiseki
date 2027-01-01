@@ -56,7 +56,7 @@ async fn until_seen(
     }
 }
 
-async fn set_ahead(w: &KisekiWorld, id: u64, secs: u64) {
+pub(super) async fn set_ahead(w: &KisekiWorld, id: u64, secs: u64) {
     let node = cluster(w).node(id);
     let url = node.admin_url(&format!("admin/test/clock-ahead/{}", secs * 1000));
     let answer = node.http.post(&url).send().await.expect("the node answers");

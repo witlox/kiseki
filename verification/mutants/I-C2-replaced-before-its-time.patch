@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/replaced.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/replaced.rs
-@@ -77,7 +77,7 @@
+@@ -83,7 +83,7 @@
          *seen = there.into_iter().map(since).collect();
          self.waiting
              .set(i64::try_from(seen.len()).unwrap_or(i64::MAX));
 -        let due = seen.iter().filter(|(_, since)| now - **since >= self.keep);
 +        let due = seen.iter().filter(|(_, since)| now >= **since);
-         let due: Vec<_> = due.map(|(id, _)| *id).collect();
- 
-         let chunks = tokio::sync::Semaphore::new(CHUNKS_AT_ONCE as usize);
+         let due = due.map(|(id, _)| (*id, None));
+         let kept = ended_long_ago.into_iter().map(|(ms, id)| (id, Some(ms)));
+         let due: Vec<_> = due.chain(kept).collect();

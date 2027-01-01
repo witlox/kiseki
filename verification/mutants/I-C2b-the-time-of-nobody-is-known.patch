@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/clock_watch.rs
++++ b/crates/kiseki-server/src/clock_watch.rs
+@@ -185,7 +185,7 @@
+         if agree * 2 > peers.len() || alone {
+             self.clocks.agreed.tell(at, ms);
+         }
+-        if all.len() > 1 || alone {
++        if all.len() > 0 || alone {
+             let middle = middle(all).unwrap_or(ms);
+             self.clocks.middle.tell(at, middle);
+         }

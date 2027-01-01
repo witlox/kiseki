@@ -14,7 +14,7 @@ use super::s3_keys::{admin, rights_file, OPEN};
 use crate::KisekiWorld;
 
 const PATIENCE: Duration = Duration::from_secs(60);
-const LEN: u64 = 300_000;
+pub(super) const LEN: u64 = 300_000;
 
 /// A tenant with two buckets, and what it has stored in them.
 #[derive(Clone, Debug, Default)]
@@ -44,7 +44,7 @@ fn url(w: &KisekiWorld, node: u64, bucket: &str, name: &str) -> String {
 
 /// Stores a new object, and says how many bytes of it are stored on `node`, which has a copy of
 /// every chunk.
-async fn stored(w: &mut KisekiWorld, node: u64, bucket: &str) -> u64 {
+pub(super) async fn stored(w: &mut KisekiWorld, node: u64, bucket: &str) -> u64 {
     let name = uuid::Uuid::new_v4().simple().to_string();
     let deadline = Instant::now() + PATIENCE;
     let id = loop {

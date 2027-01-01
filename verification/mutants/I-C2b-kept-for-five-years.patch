@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/kept.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/kept.rs
+@@ -15,7 +15,7 @@
+ use crate::logged_change::LoggedChange;
+ 
+ /// Six years (T1), leap days included. As long as the audit log has its own events (`I-A8`).
+-pub const KEPT: Duration = Duration::from_secs(2192 * 24 * 3600);
++pub const KEPT: Duration = Duration::from_secs(1826 * 24 * 3600);
+ 
+ /// The time that the nodes have together, in milliseconds since 1970. `None`: this one has not
+ /// heard from the others.

@@ -176,7 +176,8 @@ df -h /var/lib/kiseki
    a chunk `KISEKI_CHUNK_RECLAIM_GRACE_S` seconds (default 300) after its
    last reference is gone, or after a write last asked for it. It frees nothing while a shard has no leader,
    or while most of a shard's voters do not answer.
-   A chunk under a retention hold stays (I-C2b).
+   A chunk under a retention hold stays (I-C2b), and so does for six years what was deleted or replaced
+   where [HIPAA applies](../admin/key-management.md#what-hipaa-keeps).
    An object that was overwritten counts as deleted `KISEKI_REPLACED_KEEP_S` seconds later (default 300).
    `kiseki_replaced_objects_waiting` says how many still wait, on the leader of their shard, and
    `kiseki_replaced_objects_removed_total` how many a node has removed.

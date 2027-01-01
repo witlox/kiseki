@@ -210,6 +210,8 @@ mod asked;
 mod changes;
 mod file_rights;
 pub mod judge;
+mod kept;
+pub use kept::ClusterClock;
 mod leases;
 mod made;
 pub mod namespaces;
@@ -677,6 +679,8 @@ pub struct InMemoryGateway {
     parts_elsewhere: std::sync::OnceLock<Arc<dyn PartsElsewhere>>,
     quota_looks: quota::Looks,
     quota_waits: quota::Waits,
+    /// Unset where there are no other nodes.
+    cluster_clock: std::sync::OnceLock<ClusterClock>,
     /// Set once, when the server starts.
     changes_policies: std::sync::OnceLock<Arc<dyn rights::ChangesPolicies>>,
     /// Where a change of a file's rights is recorded before it is made.
@@ -1003,6 +1007,7 @@ impl InMemoryGateway {
             parts_elsewhere: std::sync::OnceLock::new(),
             quota_looks: quota::Looks::default(),
             quota_waits: quota::Waits::default(),
+            cluster_clock: std::sync::OnceLock::new(),
             // ADR-047: default to node 0. The runtime calls `with_node_id`
             // to wire the real id; single-node / in-memory tests keep 0.
             // Decoupled-ack is THE write path for async-eligible surfaces —
@@ -1037,8 +1042,12 @@ impl InMemoryGateway {
     /// settled floor a write would be refused, also one of a node whose clock
     /// is behind.
     fn ingress_ms(&self) -> u64 {
-        let settled = self.compositions.log().map_or(0, |log| log.settled_ms());
-        wall_clock_ms().max(settled)
+        wall_clock_ms().max(self.settled_ms())
+    }
+
+    /// What the shards have settled.
+    fn settled_ms(&self) -> u64 {
+        self.compositions.log().map_or(0, |log| log.settled_ms())
     }
 
     /// Mint the next ingress total-order [`kiseki_log::intent::PerspectiveSeq`]
@@ -1673,6 +1682,8 @@ impl InMemoryGateway {
             }
         }
         let sent = sent.and_then(|sent| sent.intent);
+        let place = (upload.namespace_id, upload.who.tenant());
+        let rights = self.with_time(place, rights).await?;
 
         let relied_since = Stopwatch::start();
         // Wherever the parts were sent: this is what the row will say.
@@ -3645,6 +3656,19 @@ impl InMemoryGateway {
         }
     }
 
+    /// Whether the row is gone, or, if it `stays`, marked. For the same callers.
+    fn is_over(
+        &self,
+        id: kiseki_common::ids::CompositionId,
+        stays: bool,
+    ) -> Result<bool, GatewayError> {
+        match self.compositions.get(id) {
+            Ok(row) => Ok(stays && row.node.replaced_by.is_some()),
+            Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => Ok(true),
+            Err(e) => Err(composition_error(&e)),
+        }
+    }
+
     /// Why the log refused `name`.
     async fn name_refused(
         &self,
@@ -4011,6 +4035,13 @@ impl InMemoryGateway {
     ) -> Result<(), GatewayError> {
         let find = || self.owned_object(tenant_id, requested_ns, composition_id, confirmed);
         let mut comp = find()?;
+        let stays = self.keeps_what_ends(comp.namespace_id, comp.tenant_id);
+        let stays = if stays.await {
+            let at_ms = self.time_of_change(comp.namespace_id, comp.tenant_id);
+            Some((uuid::Uuid::new_v4(), at_ms.await?))
+        } else {
+            None
+        };
         let Some(log) = self.compositions.log() else {
             let removed = self.compositions.delete(composition_id);
             let removed = removed.map_err(|e| composition_error(&e))?;
@@ -4023,7 +4054,10 @@ impl InMemoryGateway {
         // object, this node's too (I-V2).
         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
         loop {
-            let delete = self.delete_of(&comp)?;
+            let delete = match stays {
+                Some(change) => self.end_of(&comp, change)?,
+                None => self.delete_of(&comp)?,
+            };
             match self.log_change(&log, delete, "delete", deadline).await? {
                 // By this delete or by another one.
                 Became::Judged(Verdict::Made | Verdict::Refused | Verdict::Outdated) => {
@@ -4032,7 +4066,7 @@ impl InMemoryGateway {
                 Became::Judged(Verdict::Elsewhere) | Became::Moved => {
                     self.pause_before_again(deadline).await?;
                 }
-                _ if !self.has_row(composition_id)? => return Ok(()),
+                _ if self.is_over(composition_id, stays.is_some())? => return Ok(()),
                 Became::Unknown | Became::RuledOut => return Err(outcome_unknown()),
             }
             comp = match find() {
@@ -4891,6 +4925,7 @@ impl GatewayOps for InMemoryGateway {
         let key = self.name_key(tenant_id, namespace_id).await?;
         let key = key.ok_or_else(unknown)?;
         let rights = self.rights_to_make(who, namespace_id, name, &node).await?;
+        let rights = self.with_time((namespace_id, tenant_id), rights).await?;
         let id = kiseki_common::ids::CompositionId(uuid::Uuid::new_v4());
         let Some(log) = self.compositions.log() else {
             self.compositions
@@ -5330,6 +5365,8 @@ impl GatewayOps for InMemoryGateway {
         let mut proofs = sends.proofs().iter();
         let over = proofs.find(|p| p.file.file != change.file.0);
         rights.over = over.map(|p| CompositionId(p.file.file));
+        rights.at_ms = Some(self.time_of_change(ns, tenant_id).await?);
+        rights.stays = change.to.is_none() && self.keeps_what_ends(ns, tenant_id).await;
         let Some(log) = self.compositions.log() else {
             let comps = self.compositions.as_ref();
             if let Some(to) = &change.to {
@@ -5939,8 +5976,13 @@ impl InMemoryGateway {
                 return Err(full);
             }
         };
+        let rights = async {
+            let rights = self.rights_of_write(&req, condition, decoupled).await?;
+            let place = (req.namespace_id, req.who.tenant());
+            self.with_time(place, rights).await
+        };
         let (rights, sealed) = futures::future::join(
-            self.rights_of_write(&req, condition, decoupled),
+            rights,
             self.seal_pieces(req.who.tenant(), req.namespace_id, &req.data, may_inline),
         )
         .await;

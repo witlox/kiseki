@@ -336,6 +336,17 @@ impl Staging {
         self.puts.insert(comp.id, comp);
     }
 
+    /// The object is over, and nothing has its name. Its row stays.
+    fn end_by_itself(&mut self, mut row: Composition, at_ms: u64) {
+        // What ended before stays as it ended.
+        if row.node.replaced_by.is_some() {
+            return;
+        }
+        self.name_ops.push(NameOp::Unbind(row.id));
+        row.node.end(row.id, at_ms);
+        self.put(row);
+    }
+
     fn remove(&mut self, id: CompositionId) {
         self.puts.remove(&id);
         self.owned.remove(&id);
@@ -532,7 +543,7 @@ impl Staging {
         name: SealedName,
         id: CompositionId,
         file: CompositionId,
-        perspective_seq: Option<PerspectiveSeq>,
+        (perspective_seq, at_ms): (Option<PerspectiveSeq>, u64),
     ) -> Result<Option<CompositionId>, PersistentStoreError> {
         self.names.catch_up(store, &self.name_ops)?;
         let (there, stored) = self.names.at(store, (ns, name.token))?;
@@ -540,7 +551,7 @@ impl Staging {
             return Ok(Some(there.map_or(id, |(object, _)| object)));
         }
         if let Some((object, _)) = there.filter(|(object, _)| *object != id) {
-            self.end(store, object, id)?;
+            self.end(store, object, (id, at_ms))?;
         }
         self.name_ops.push(NameOp::Bind {
             ns,
@@ -558,7 +569,7 @@ impl Staging {
         &mut self,
         store: &CompositionStore,
         id: CompositionId,
-        by: CompositionId,
+        (by, at_ms): (CompositionId, u64),
     ) -> Result<(), PersistentStoreError> {
         if self.emptied == Some(id) {
             // The row alone: its successor finds the file by the name.
@@ -566,7 +577,7 @@ impl Staging {
             self.owned.remove(&id);
             self.removes.insert(id);
         } else if let Some(mut row) = self.view(store, id)? {
-            row.node.replaced_by = Some(by);
+            row.node.end(by, at_ms);
             self.put(row);
         }
         Ok(())
@@ -970,7 +981,7 @@ impl CompositionHydrator {
                 }
             }
         };
-        node.at_ms = written_ms;
+        node.at_ms = written_ms.max(rights.at_ms.unwrap_or(0));
         node.judged_by = rights.judged_by;
         Ok(CreateRow {
             id,
@@ -1023,6 +1034,11 @@ impl CompositionHydrator {
             (OperationType::SetAttribute, ..) => return Err(undecodable),
             _ => Change::Name { over: note.over },
         };
+        let stays = note.stays.then_some(if change.name.is_empty() {
+            Stays::ThisObject
+        } else {
+            Stays::WhatHasTheName
+        });
         let ns = change.namespace_id;
         let Some((tenant, _)) = staging.namespace(store, ns) else {
             return Err(DeltaOutcome::TransientSkip {
@@ -1041,6 +1057,8 @@ impl CompositionHydrator {
                 what,
                 rights,
                 judged_by: note.judged_by,
+                at_ms: note.at_ms.unwrap_or(0),
+                stays,
                 id: change.id,
                 ns,
                 file: change.file,
@@ -1906,12 +1924,21 @@ enum Change {
     Rights { replaces: Option<uuid::Uuid> },
 }
 
+/// Whose row stays in a removal: see [`RightsNote::stays`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stays {
+    WhatHasTheName,
+    ThisObject,
+}
+
 /// A decoded [`NamedChange`], its names already sealed.
 struct ChangeRow {
     what: Change,
     /// The file's new list, or in a rename the one for a file that has none.
     rights: Option<SealedRights>,
     judged_by: JudgedBy,
+    at_ms: u64,
+    stays: Option<Stays>,
     id: uuid::Uuid,
     ns: NamespaceId,
     file: CompositionId,
@@ -1934,14 +1961,14 @@ fn stage_again(
         CompositionId,
         CompositionId,
     ),
-    perspective_seq: Option<PerspectiveSeq>,
+    written: (Option<PerspectiveSeq>, u64),
 ) -> DeltaOutcome {
     if let Some(name) = name {
         // ADR-047 hot-path timer (hydrator.bind_name) — re-bind
         // path. Cheaper than the fresh-create bind but
         // fires on every replayed Create on a follower.
         let bound = kiseki_tracing::hot_span!("hydrator.bind_name", {
-            staging.bind_name(store, ns, name, id, file, perspective_seq)
+            staging.bind_name(store, ns, name, id, file, written)
         });
         if let Err(e) = bound {
             return lookup_failed(&e);
@@ -1976,7 +2003,6 @@ fn stage_create(
         }
         Err(e) => return lookup_failed(&e),
     };
-    let at = delta.header.sequence;
     match staging.applied_before(store, comp_id, there, condition) {
         Ok(true) => return DeltaOutcome::Applied,
         Ok(false) => {}
@@ -2008,18 +2034,12 @@ fn stage_create(
         }
         Err(e) => return lookup_failed(&e),
     };
-    // An object that was there before may have started a file that is elsewhere
-    // by now. It starts another one, under an id that no object has.
-    let file = if there {
-        CompositionId(uuid::Uuid::from_u128(
-            comp_id.0.as_u128() ^ u128::from(at.0),
-        ))
-    } else {
-        comp_id
-    };
+    // Each object starts a file. That of one that was there before is still its own: what goes on
+    // with it or takes its name replaces the object.
+    let file = comp_id;
     if there {
         let again = (namespace_id, name, comp_id, file);
-        return stage_again(store, staging, again, perspective_seq);
+        return stage_again(store, staging, again, (perspective_seq, at_ms));
     }
     // Without the namespace, skip and retry: the producer side either
     // hasn't emitted the NamespaceCreate yet (rolling upgrade), or there's
@@ -2030,19 +2050,19 @@ fn stage_create(
             reason: "namespace_not_registered",
         };
     };
-    let bound = match name {
-        // ADR-047 hot-path timer (hydrator.bind_name) — fresh-create
-        // path. Same label as the re-bind site above so the
-        // histogram aggregates both replay and fresh costs (the
-        // per-name-replication index hot path #127 closed).
-        Some(name) => kiseki_tracing::hot_span!("hydrator.bind_name", {
-            staging.bind_name(store, namespace_id, name, comp_id, file, perspective_seq)
-        }),
-        None => Ok(None),
-    };
-    match bound {
-        Ok(by) => node.replaced_by = by,
-        Err(e) => return lookup_failed(&e),
+    if let Some(name) = name {
+        let (object, written) = ((comp_id, file), (perspective_seq, at_ms));
+        let bound = bind_new(
+            store,
+            staging,
+            (namespace_id, name),
+            object,
+            written,
+            &mut node,
+        );
+        if let Err(e) = bound {
+            return lookup_failed(&e);
+        }
     }
     if condition != NameCondition::Any {
         staging
@@ -2176,6 +2196,47 @@ fn stage_change(
     }
 }
 
+/// Gives a new object its name. If a later write has that already, it ended this object.
+fn bind_new(
+    store: &CompositionStore,
+    staging: &mut Staging,
+    (ns, name): (NamespaceId, SealedName),
+    (id, file): (CompositionId, CompositionId),
+    written: (Option<PerspectiveSeq>, u64),
+    node: &mut crate::node::Node,
+) -> Result<(), PersistentStoreError> {
+    // ADR-047 hot-path timer (hydrator.bind_name) — fresh-create
+    // path. Same label as the re-bind site in `stage_again` so the
+    // histogram aggregates both replay and fresh costs (the
+    // per-name-replication index hot path #127 closed).
+    let later = kiseki_tracing::hot_span!("hydrator.bind_name", {
+        staging.bind_name(store, ns, name, id, file, written)
+    })?;
+    if let Some(by) = later {
+        let row = staging.view(store, by)?;
+        node.end(by, row.map_or(0, |row| row.node.at_ms));
+    }
+    Ok(())
+}
+
+/// The object is over, whatever its name is, and its row stays.
+fn end_object(
+    store: &CompositionStore,
+    staging: &mut Staging,
+    (ns, object): (NamespaceId, CompositionId),
+    at_ms: u64,
+) -> Result<Outcome, PersistentStoreError> {
+    let row = staging.view(store, object)?;
+    let Some(row) = row.filter(|row| row.namespace_id == ns && row.node.is_file()) else {
+        return Ok(Outcome::Refused);
+    };
+    if staging.is_elsewhere(store, object)? {
+        return Ok(Outcome::Elsewhere);
+    }
+    staging.end_by_itself(row, at_ms);
+    Ok(Outcome::Made)
+}
+
 /// What becomes of the change. Nothing is staged if it is not made.
 fn try_change(
     store: &CompositionStore,
@@ -2186,12 +2247,17 @@ fn try_change(
         what,
         rights,
         judged_by,
+        at_ms,
+        stays,
         id,
         ns,
         file,
         name,
         to,
     } = change;
+    if stays == Some(Stays::ThisObject) {
+        return end_object(store, staging, (ns, file), at_ms);
+    }
     let Some(object) = staging.has_name(store, ns, &name.token, file)? else {
         return Ok(Outcome::Refused);
     };
@@ -2222,7 +2288,11 @@ fn try_change(
                 staging.gone.and(&judged_by);
                 staging.gone.and(&row.node.judged_by);
             }
-            staging.remove_by(store, Judged::Change(id), &row);
+            if stays.is_some() && row.node.is_file() {
+                staging.end_by_itself(row, at_ms);
+            } else {
+                staging.remove_by(store, Judged::Change(id), &row);
+            }
         }
         return Ok(Outcome::Made);
     };
@@ -2261,7 +2331,7 @@ fn try_change(
         staging.gone.and(&moved.node.judged_by);
     }
     // The store drops the name the object had, and its file goes along.
-    staging.bind_name(store, ns, to, object, object, None)?;
+    staging.bind_name(store, ns, to, object, object, (None, at_ms))?;
     staging.as_files.insert(ns);
     if rights.is_some() || !judged_by.positions().is_empty() {
         moved.node.rights = moved.node.rights.or(rights);
@@ -3733,6 +3803,27 @@ mod tests {
             at_most: usize,
         ) -> Result<Vec<CompositionId>, crate::persistent::PersistentStoreError> {
             self.inner.replaced(after, at_most)
+        }
+        fn set_aside(
+            &self,
+            ids: &[CompositionId],
+        ) -> Result<(), crate::persistent::PersistentStoreError> {
+            self.inner.set_aside(ids)
+        }
+        fn aside(
+            &self,
+            until_ms: u64,
+            after: Option<(u64, CompositionId)>,
+            at_most: usize,
+        ) -> Result<Vec<(u64, CompositionId)>, crate::persistent::PersistentStoreError> {
+            self.inner.aside(until_ms, after, at_most)
+        }
+        fn not_aside(
+            &self,
+            ended_ms: u64,
+            id: CompositionId,
+        ) -> Result<(), crate::persistent::PersistentStoreError> {
+            self.inner.not_aside(ended_ms, id)
         }
         fn need_base(
             &self,

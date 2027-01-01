@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/replaced.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/replaced.rs
+@@ -166,7 +166,7 @@
+         let mut stays = HashMap::new();
+         for ns in self.gateway.compositions.list_namespaces() {
+             let keeps = self.gateway.keeps_what_ends(ns.id, ns.tenant_id).await;
+-            stays.insert(ns.id, keeps);
++            stays.insert(ns.id, keeps && false);
+         }
+         let look = move || {
+             // Nothing is known of a namespace that is not here, so it may keep versions.

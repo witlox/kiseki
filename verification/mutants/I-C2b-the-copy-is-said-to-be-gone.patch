@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+@@ -133,7 +133,7 @@
+         let gone = self.delete_confirmed(who.tenant(), namespace_id, id, true);
+         let gone = match gone.await {
+             // Where HIPAA applies it stays, and since when it is over does not change.
+-            Ok(()) => self.kept_until(namespace_id, id).await?.is_none(),
++            Ok(()) => true,
+             // Somebody else removed it.
+             Err(GatewayError::NotFound(_)) => true,
+             Err(error) => {

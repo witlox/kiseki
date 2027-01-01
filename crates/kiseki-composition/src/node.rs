@@ -128,6 +128,9 @@ pub struct Node {
     /// instead, or the object itself if nothing has. `None` for one without a name says that it
     /// never had one: that is the tenant's to end (ADR-059 D1).
     pub replaced_by: Option<CompositionId>,
+    /// Since when it is over, in milliseconds since 1970: what ended it says so, and it is never
+    /// before the object was written. 0 as long as it is not (ADR-010, T5).
+    pub ended_ms: u64,
 }
 
 /// This node's clock, in milliseconds since 1970.
@@ -137,6 +140,12 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 impl Node {
+    /// It is over since `at_ms`, and `by` has its name.
+    pub(crate) fn end(&mut self, by: CompositionId, at_ms: u64) {
+        self.replaced_by = Some(by);
+        self.ended_ms = at_ms.max(self.at_ms);
+    }
+
     /// A file written now.
     pub(crate) fn written_now() -> Self {
         Self {

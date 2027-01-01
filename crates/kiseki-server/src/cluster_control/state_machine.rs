@@ -601,6 +601,7 @@ impl StateMachineInner {
     /// is replaced in it.
     fn capacity_terms(&self, tenant: OrgId) -> Vec<NamespaceCapacity> {
         use super::commands::RetentionHoldScope as Scope;
+        use kiseki_composition::namespace::ComplianceTag::Hipaa;
         let holds = || self.retention_holds.values().map(|hold| &hold.scope);
         let all_held = holds().any(|on| matches!(on, Scope::Org(of) if *of == tenant));
         let held: std::collections::BTreeSet<_> = holds()
@@ -609,17 +610,21 @@ impl StateMachineInner {
                 Scope::Org(_) => None,
             })
             .collect();
+        // ADR-010 T6: where HIPAA applies, what is replaced stays for six years.
+        let all_held = all_held || self.has_hipaa(tenant);
         let made = self.namespaces.iter();
         let made = made.filter(|(_, n)| n.tenant_id == tenant);
-        let made = made.map(|(name, _)| namespace_uuid(name));
-        let first = (BOOTSTRAP_NAMESPACE.1 == tenant).then(|| bootstrap_namespace().0);
-        let all: std::collections::BTreeSet<_> = made.chain(first).collect();
-        let all = all.into_iter().map(|id| {
+        let tagged = |n: &NamespaceShardMapSnapshot| n.fidelity.compliance_tags.contains(&Hipaa);
+        let made = made.map(|(name, n)| (namespace_uuid(name), tagged(n)));
+        let first = (BOOTSTRAP_NAMESPACE.1 == tenant).then(|| (bootstrap_namespace().0, false));
+        // One that is there twice counts by what was made.
+        let all: std::collections::BTreeMap<_, _> = first.into_iter().chain(made).collect();
+        let all = all.into_iter().map(|(id, tagged)| {
             let namespace = NamespaceId(id);
             NamespaceCapacity {
                 namespace,
                 limit: self.quotas.of(Whose::Namespace(tenant, namespace)).capacity,
-                held: all_held || held.contains(&id),
+                held: all_held || tagged || held.contains(&id),
             }
         });
         all.collect()
@@ -1717,20 +1722,26 @@ impl ControlStateMachine {
         self.inner.read().await.quotas.ceilings()
     }
 
-    /// Whether a retention hold is on `namespace` or on its `tenant`.
+    /// Whether a retention hold is on `namespace` or on its `tenant`. Where HIPAA applies the
+    /// tag makes one (ADR-010 §2).
     pub(crate) async fn is_held(&self, tenant: OrgId, namespace: NamespaceId) -> bool {
         use super::commands::RetentionHoldScope as Scope;
+        use kiseki_composition::namespace::ComplianceTag::Hipaa;
         let inner = self.inner.read().await;
+        let own = inner.namespaces.get(&namespace.0.to_string());
+        let own = own.is_some_and(|n| n.fidelity.compliance_tags.contains(&Hipaa));
         let mut holds = inner.retention_holds.values().map(|hold| &hold.scope);
-        holds.any(|on| match on {
-            Scope::Org(of) => *of == tenant,
-            Scope::Namespace(named) => namespace_uuid(named) == namespace.0,
-        })
+        own || inner.has_hipaa(tenant)
+            || holds.any(|on| match on {
+                Scope::Org(of) => *of == tenant,
+                Scope::Namespace(named) => namespace_uuid(named) == namespace.0,
+            })
     }
 
     /// ADR-010 §3: the namespaces of `tenant`, by whether a compliance tag,
     /// its own or the tenant's, implies retention, and whether a retention hold
-    /// is on it or on the tenant. A hold lasts until it is released.
+    /// is on it or on the tenant. One that was set lasts until it is released. HIPAA makes one by
+    /// itself, which answers for HIPAA only (T1).
     pub(crate) async fn retention_of(
         &self,
         tenant: OrgId,
@@ -1748,25 +1759,37 @@ impl ControlStateMachine {
             })
             .collect();
         let tags = inner.staleness.tenant_tags.get(&tenant.0);
+        let other = |tag: &Tag| implies(tag) && *tag != Tag::Hipaa;
         let all_implied = tags.is_some_and(|tags| tags.iter().any(implies));
+        let all_other = tags.is_some_and(|tags| tags.iter().any(other));
         let made = inner.namespaces.iter().map(|(name, n)| {
-            let own = n.fidelity.compliance_tags.iter().any(implies);
+            let own = &n.fidelity.compliance_tags;
+            let own = (own.iter().any(implies), own.iter().any(other));
             (namespace_uuid(name), n.tenant_id, own)
         });
-        let first = (bootstrap_namespace().0, BOOTSTRAP_NAMESPACE.1, false);
+        let first = (
+            bootstrap_namespace().0,
+            BOOTSTRAP_NAMESPACE.1,
+            (false, false),
+        );
         let mut alike = std::collections::BTreeMap::new();
-        for (id, _, own) in made.chain([first]).filter(|(_, of, _)| *of == tenant) {
-            let kind = (own || all_implied, all_held || held.contains(&id));
+        for (id, _, (own, other)) in made.chain([first]).filter(|(_, of, _)| *of == tenant) {
+            let retained = own || all_implied;
+            let set = all_held || held.contains(&id);
+            let by_tag = !set && retained && !(other || all_other);
+            let kind = (retained, set || by_tag, by_tag);
             alike.entry(kind).or_insert((0, id)).0 += 1;
         }
-        let told = |((retention_implied, hold_active), (count, example)): (_, (u64, _))| {
-            kiseki_proto::v1::NamespacesByRetention {
-                retention_implied,
-                hold_active,
-                count,
-                example: uuid::Uuid::to_string(&example),
-            }
-        };
+        let told =
+            |((retention_implied, hold_active, held_by_tag), (count, example)): (_, (u64, _))| {
+                kiseki_proto::v1::NamespacesByRetention {
+                    retention_implied,
+                    hold_active,
+                    count,
+                    example: uuid::Uuid::to_string(&example),
+                    held_by_tag,
+                }
+            };
         alike.into_iter().map(told).collect()
     }
 
@@ -3704,6 +3727,7 @@ mod split_rule_tests {
     async fn a_tenants_namespaces_are_told_apart_by_tag_and_hold() {
         use super::super::commands::{RetentionHoldRecord, RetentionHoldScope as Scope};
         use kiseki_composition::namespace::ComplianceTag::{Custom, Gdpr, Hipaa, RevFadp};
+        const NONE: ((bool, bool, bool), u64) = ((false, false, false), 1);
         let org = |n| OrgId(uuid::Uuid::from_u128(n));
         let made = |name: &str, of, compliance_tags| ControlCommand::CreateNamespace {
             namespace_id: name.to_owned(),
@@ -3732,7 +3756,7 @@ mod split_rule_tests {
         };
         let told = |of| async move {
             let all = sm.retention_of(org(of)).await.into_iter();
-            all.map(|n| ((n.retention_implied, n.hold_active), n.count))
+            all.map(|n| ((n.retention_implied, n.hold_active, n.held_by_tag), n.count))
                 .collect::<Vec<_>>()
         };
         apply(vec![
@@ -3743,13 +3767,27 @@ mod split_rule_tests {
             made("theirs", 8, vec![Hipaa]),
         ])
         .await;
-        assert_eq!(told(7).await, [((false, false), 1), ((true, false), 3)]);
-        assert_eq!(told(9).await, []);
         assert_eq!(
-            told(1).await,
-            [((false, false), 1)],
-            "the bootstrap namespace"
+            told(7).await,
+            [NONE, ((true, false, false), 2), ((true, true, true), 1)]
         );
+        // By the tag alone. A hint that such an object may go early is refused (ADR-021 §16).
+        let id = NamespaceId(namespace_uuid("tagged"));
+        let (plain, tagged) = (uuid::Uuid::from_u128(70), id.0.to_string());
+        assert!(!sm.is_held(org(6), id).await);
+        apply(vec![
+            made(&tagged, 6, vec![Hipaa]),
+            made(&plain.to_string(), 6, vec![Gdpr]),
+        ])
+        .await;
+        assert!(sm.is_held(org(6), id).await);
+        assert!(!sm.is_held(org(6), NamespaceId(plain)).await);
+        let tags = vec![Hipaa];
+        let tenant_id = org(6);
+        apply(vec![ControlCommand::RecordTenantTags { tenant_id, tags }]).await;
+        assert!(sm.is_held(org(6), NamespaceId(plain)).await);
+        assert_eq!(told(9).await, []);
+        assert_eq!(told(1).await, [NONE], "the bootstrap namespace");
         let by_id = namespace_uuid("people").to_string();
         apply(vec![
             hold("a", Scope::Namespace("health".into())),
@@ -3757,10 +3795,13 @@ mod split_rule_tests {
             hold("c", Scope::Namespace("theirs".into())),
         ])
         .await;
-        let some = [((false, false), 1), ((true, false), 1), ((true, true), 2)];
+        let some = [NONE, ((true, false, false), 1), ((true, true, false), 2)];
         assert_eq!(told(7).await, some);
         apply(vec![hold("d", Scope::Org(org(7)))]).await;
-        assert_eq!(told(7).await, [((false, true), 1), ((true, true), 3)]);
+        assert_eq!(
+            told(7).await,
+            [((false, true, false), 1), ((true, true, false), 3)]
+        );
         apply(vec![
             ControlCommand::ReleaseRetentionHold {
                 hold_id: "d".into(),
@@ -3771,8 +3812,17 @@ mod split_rule_tests {
             },
         ])
         .await;
-        assert_eq!(told(7).await, [((true, false), 2), ((true, true), 2)]);
-        assert_eq!(told(8).await, [((true, true), 1)]);
+        // HIPAA's hold does not answer for the tenant's new tag.
+        let both = [((true, false, false), 2), ((true, true, false), 2)];
+        assert_eq!(told(7).await, both);
+        assert_eq!(told(8).await, [((true, true, false), 1)]);
+        // The tenant's tag makes one for each of its namespaces.
+        apply(vec![ControlCommand::RecordTenantTags {
+            tenant_id: org(1),
+            tags: vec![Hipaa],
+        }])
+        .await;
+        assert_eq!(told(1).await, [((true, true, true), 1)]);
     }
 
     /// Every read of an object asks these. Behind each other, they halved what a node

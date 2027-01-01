@@ -1,11 +1,11 @@
 --- a/crates/kiseki-keymanager/src/retention.rs
 +++ b/crates/kiseki-keymanager/src/retention.rs
-@@ -52,7 +52,7 @@
+@@ -55,7 +55,7 @@
                  ))
              })
          }
--        Err(_) if can_shred_with_compliance(true, false, force) => Ok(()),
-+        Err(_) if can_shred_with_compliance(true, false, true) => Ok(()),
+-        Err(_) if can_shred_with_compliance(true, false, force) => Ok(false),
++        Err(_) if can_shred_with_compliance(true, false, true) => Ok(false),
          Err(why) => refused(format!(
              "it is not known whether data has to be retained ({why})"
          )),
