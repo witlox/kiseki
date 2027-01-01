@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_seal.rs
++++ b/crates/kiseki-log/src/intent_seal.rs
+@@ -260,7 +260,7 @@
+             if !now.sealed {
+                 return Ok(());
+             }
+-            if now.stamp.is_none_or(|sealed| sealed >= stamp) {
++            if now.stamp.is_none_or(|sealed| sealed > stamp) {
+                 return Err(late().into());
+             }
+             let stamp = Some(stamp);

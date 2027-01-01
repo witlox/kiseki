@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_fan_coalescer.rs
++++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
+@@ -597,7 +597,7 @@
+         }
+         // This voter is about to go, or may go (ADR-047 R3-9): it holds
+         // nothing, and the others can. What it knows of them counts.
+-        Err(IntentError::Sealed) if needs_peers => {
++        Err(IntentError::Sealed) if needs_peers && wire.is_empty() => {
+             if let Some(local) = quorum.local {
+                 let answer = PutAnswer {
+                     held: vec![false; wire.len()],

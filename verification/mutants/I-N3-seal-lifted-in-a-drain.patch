@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3915,7 +3915,7 @@
+             return;
+         }
+         for node in crate::round::sealed_and_promised(answers, &voters.ids, floor) {
+-            if draining.contains(&node) {
++            if false && draining.contains(&node) {
+                 continue;
+             }
+             let Some(stamp) = recovery.lift_seal_stamp(node, term) else {

@@ -1,12 +1,10 @@
-diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
-index e45d902b..57953402 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -2754,7 +2754,7 @@ impl FloorRounds {
-         recovery: &ReadRecovery,
-         views: &Views,
+@@ -3913,7 +3913,7 @@
+         draining: &BTreeSet<u64>,
      ) {
--        if views.values().all(|v| v.fenced.is_empty()) {
+         let views = &answers.views;
+-        if views.values().all(|v| v.fenced.is_empty() && !v.sealed) {
 +        if !views.is_empty() {
              return;
          }

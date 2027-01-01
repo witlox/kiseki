@@ -214,7 +214,7 @@ impl RaftShardStore {
 
         let views = forced.ask(None, None).await;
         let missing = Missing::of(&forced.voters, gone, &views);
-        if recovery.gave_its_view(gone) {
+        if recovery.gave_its_view(gone, forced.term) {
             return Err(NotForced::HeldUpBy(missing));
         }
         forced.no_more_missing(&views, shown)?;
@@ -233,8 +233,9 @@ impl RaftShardStore {
         let floor = floor.await.map_err(|_| LogError::Unavailable)??;
 
         if let Some(addr) = self.peers.get(&gone) {
-            if let Ok(view) = crate::intent_sync::seal_and_gather(addr, shard_id, None).await {
-                recovery.keep_view(gone, view);
+            let stamp = recovery.fence_stamp(forced.term);
+            if let Ok(view) = crate::intent_sync::seal_and_gather(addr, shard_id, stamp).await {
+                recovery.keep_view(gone, stamp, view);
                 return Err(NotForced::Answers);
             }
         }
@@ -426,7 +427,7 @@ impl<'a> Forced<'a> {
             };
             // In full: a silent voter that is back, however slow, may have the only copy.
             let views = self.ask(Some(floor), None).await;
-            let promised = |v: &VoterView| v.sealed || v.promise >= Some(floor);
+            let promised = |v: &VoterView| v.promise >= Some(floor);
             if !covers(&views, here) || !views.values().all(promised) {
                 tokio::time::sleep(AGAIN).await;
                 continue;

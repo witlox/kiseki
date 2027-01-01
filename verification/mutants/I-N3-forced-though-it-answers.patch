@@ -1,9 +1,9 @@
 --- a/crates/kiseki-log/src/raft_shard_store/forced.rs
 +++ b/crates/kiseki-log/src/raft_shard_store/forced.rs
-@@ -170,7 +170,6 @@
-         if let Some(addr) = self.peers.get(&gone) {
-             if let Ok(view) = crate::intent_sync::seal_and_gather(addr, shard_id, None).await {
-                 recovery.keep_view(gone, view);
+@@ -236,7 +236,6 @@
+             let stamp = recovery.fence_stamp(forced.term);
+             if let Ok(view) = crate::intent_sync::seal_and_gather(addr, shard_id, stamp).await {
+                 recovery.keep_view(gone, stamp, view);
 -                return Err(NotForced::Answers);
              }
          }

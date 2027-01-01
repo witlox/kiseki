@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3918,7 +3918,7 @@
+             if draining.contains(&node) {
+                 continue;
+             }
+-            let Some(stamp) = recovery.lift_seal_stamp(node, term) else {
++            let Some(stamp) = recovery.lift_seal_stamp(node, term).filter(|_| false) else {
+                 continue;
+             };
+             // One without a stamp is refused each time.

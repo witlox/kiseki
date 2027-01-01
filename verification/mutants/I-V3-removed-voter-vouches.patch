@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -3316,7 +3316,7 @@
-         add_sealed_views(&mut begin.views, &sealed, &begin.voters.ids);
-     }
+@@ -3665,7 +3665,7 @@
+         begin.term,
+     );
      let voters = &begin.voters.ids;
 -    let counts = |node: &NodeId| Some(node.0) != removing;
 +    let counts = |node: &NodeId| Some(node.0) != removing || true;

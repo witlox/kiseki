@@ -91,7 +91,7 @@ use openraft::alias::LogIdOf;
 use tokio::sync::{oneshot, Notify};
 
 use crate::error::LogError;
-use crate::intent::{IntentStore, PerspectiveSeq, WriteIntent};
+use crate::intent::{IntentError, IntentStore, PerspectiveSeq, WriteIntent};
 use crate::intent_metrics;
 use crate::intent_sync::{PutAnswer, WireIntent, INTENT_PUT_TAG};
 use crate::raft::types::LogTypeConfig as C;
@@ -591,6 +591,18 @@ async fn walk(
                     held,
                     fenced,
                     voters,
+                };
+                count.answered(local, &answer);
+            }
+        }
+        // This voter is about to go, or may go (ADR-047 R3-9): it holds
+        // nothing, and the others can. What it knows of them counts.
+        Err(IntentError::Sealed) if needs_peers => {
+            if let Some(local) = quorum.local {
+                let answer = PutAnswer {
+                    held: vec![false; wire.len()],
+                    fenced: cfg.store.fenced(),
+                    voters: cfg.voter_changes.newest(),
                 };
                 count.answered(local, &answer);
             }

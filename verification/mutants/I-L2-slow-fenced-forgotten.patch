@@ -1,11 +1,11 @@
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -3191,7 +3191,7 @@
-         // One that has answered before counts, too: a round for a barrier does
-         // not wait for a slow one.
+@@ -3836,7 +3836,7 @@
          let fenced = views.values().flat_map(|v| v.fenced.iter().copied());
--        let answers = |n: &u64| views.contains_key(&NodeId(*n)) || self.fenced.contains(n);
-+        let answers = |n: &u64| views.contains_key(&NodeId(*n));
-         self.fenced = fenced.filter(answers).collect();
-         self.losses.retain(|n, _| !views.contains_key(n));
-         self.promises.retain(|n, _| !views.contains_key(n));
+         let fenced: BTreeSet<u64> = fenced.collect();
+         // One that has answered before counts, too, if this round did not wait.
+-        let was = |n: &u64| !of_all && self.held_out.contains(n);
++        let was = |n: &u64| !of_all && self.held_out.contains(n) && of_all;
+         let all = fenced.iter().chain(&self.held_out).copied();
+         let all = all.chain(views.keys().map(|n| n.0));
+         let held_out = |n: &u64| match own(n) {

@@ -18015,7 +18015,7 @@ real nodes; unit tests in `fence.rs`, `round.rs`, `intent_fan_coalescer.rs`, `in
 
 *Not tested:* that the removal stops when the voters changed after the fence; a leader that restarts within a term; a node
 that is removed, becomes a voter again and then counts.
-*Owed:* lifting a seal when the removal fails; one open gather per voter, because a slow voter with many pending intents now
+*Owed:* lifting a seal when the removal fails *(built 2027-01-01)*; one open gather per voter, because a slow voter with many pending intents now
 gets a request with each barrier round and answers them all.
 *Open, for the owner:* removing a dead voter while another one is away or unsure can lose acknowledged writes
 (`specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`).
@@ -18177,7 +18177,7 @@ Nothing outside tests begins such a split: rows, map and barriers are D2 and D3.
   it sees, not only the split in progress;
 - a sealed voter does not count as one that has noted the split: a seal can be lifted before the cut. The settled floor still
   takes a seal for a promise (`round.rs::Settling::of`). That is sound today, because nothing lifts a seal. Whoever
-  builds that has to change it.
+  builds that has to change it. *(Changed 2027-01-01, when seals came to be lifted.)*
 
 Tests: `split_tests.rs` (9), five in `voter.rs`, `a_cut_waits_for_the_voters_and_for_the_log`, `a_note_does_not_wait_for_ever_for_an_ack`,
 and four on three real nodes (`tests/split_keeps_the_state.rs`, slow tier), the first of them
@@ -22305,3 +22305,12 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
 - *Now:* the disks of all members count. *For an operator:* the smallest system disk of the cluster decides for all shards.
 - *Shown by* a unit test. Not on a cluster: in the harness a leader knows only its own disk.
 
+**A node that a drain had sealed served no clients any more (architect and implementer, 2027-01-01).** `I-V3` (ENFORCED, unchanged), `I-L2`, `I-L16`, `I-N3`; ADR-047 R3-2 and R3-9; no kernel, unit or bridge moved. Found while reading the write path for the moves.
+- *What was wrong:* before a shard gives up a voter, that voter seals its store of pending writes. A write that came in through such a node was refused as a whole, although the other voters could take it. A seal was never lifted. So after a drain that was given up or cancelled, the node refused the writes to these shards **for good**. The entry of 2026-12-24 had it as "owed", and a later one said that it costs the voter's acknowledgements; that was too kind. Shown by a test that failed before.
+- *Now:* (1) a sealed node passes the write on to the others. (2) The leader lifts the seal of a voter that stays: once it is a voter in the applied membership, is not being removed, does not drain, has answered the last pull itself and has promised the settled floor. Seal and lift carry the leader's term and a number, and the voter keeps the last one on disk. (3) A seal no longer stands in for a promise when the floor is settled. (4) What a voter gave at its seal counts in the term of that seal only.
+- *Review (adversary, twice):* no order of events found that loses an acknowledged write while one leader leads. F1 (a leader that lost the lead and won it back could count a view whose seal another had lifted, and a barrier could miss a write): views have a term now, and barriers and removals end in the term they began in. F2 (a lift could be decided by the old view of a dead voter), F3 (an idle shard settled floors for ever while a sealed or fenced voter was away; for fences that was so before), N1 to N3: fixed.
+- *Tests:* two on real nodes (`a_sealed_voter_that_stays_takes_writes_and_acknowledges_again`, `a_removal_that_fails_after_the_seal_leaves_a_voter_that_counts`), and eight new or wider unit tests. *Mutants:* 18 new and 14 older ones renewed, all killed.
+- *Not tested:* the look at the term in `seal_and_remove_member` and in the barriers on real nodes (only the rule itself); that a forced removal asks a sealed survivor for its promise; no scenario on real servers cancels a drain after the seal.
+- *For an operator:* begin and cancel no drain while the servers of a cluster have different versions. A seal from an older version stays until the node is drained once more and that is cancelled; it serves clients meanwhile.
+- *Runs (2027-01-01):* full `make` green (5,821 tests, 212 smoke scenarios); all 64 slow tests of the log, Raft and server crates; five scenarios on real servers (a drain that moves voters, one that is aborted past its bound, one that is cancelled, a forced removal, and servers that stop and are killed). `lemma-obligations`: 30 ENFORCED, 22 WIRED, 0 UNBUILT of 52, unchanged.
+- *Before it:* #700 (sealed link) and #701 (the smallest system disk decides, G72) are merged; all runs of `main` after #700 were green.

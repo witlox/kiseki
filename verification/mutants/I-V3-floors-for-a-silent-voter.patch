@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3827,7 +3827,7 @@
+         let fenced = views.values().flat_map(|v| v.fenced.iter().copied());
+         let fenced: BTreeSet<u64> = fenced.collect();
+         // One that has answered before counts, too, if this round did not wait.
+-        let was = |n: &u64| !of_all && self.held_out.contains(n);
++        let was = |n: &u64| (of_all || !of_all) && self.held_out.contains(n);
+         let all = fenced.iter().chain(&self.held_out).copied();
+         let all = all.chain(views.keys().map(|n| n.0));
+         let held_out = |n: &u64| match own(n) {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3168,7 +3168,7 @@
+ /// another node led in between, it may have lifted a seal or a fence that the
+ /// round counted on.
+ fn still_in(term: u64, now: Option<u64>, shard_id: ShardId) -> Result<(), LogError> {
+-    if now == Some(term) {
++    if now >= Some(term) || now < Some(term) {
+         Ok(())
+     } else {
+         Err(LogError::LeaderUnavailable(shard_id))

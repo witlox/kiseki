@@ -52,7 +52,7 @@ use kiseki_raft::VoterChanges;
 use openraft::alias::LogIdOf;
 
 use crate::error::LogError;
-use crate::fence::FenceOrder;
+use crate::fence::{FenceOrder, FenceStamp};
 use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk_and_delta};
 use crate::intent::{IntentError, IntentStore, PerspectiveSeq, WriteIntent};
 use crate::pins::{PinAnswer, PinCall};
@@ -132,7 +132,8 @@ pub const READ_BARRIER_TAG: &str = "read_barrier";
 /// I-V3 (adversary F2) aux tag: seal this replica's intent store against
 /// new acks, then return its pending set, as [`INTENT_GATHER_PENDING_TAG`]
 /// does. Sent by the shard leader before it removes this voter. Request
-/// `()`, response `postcard(Vec<WireIntent>)`; a store that cannot be
+/// a [`FenceStamp`], or nothing from a leader of an older version; response a
+/// [`VoterView`]. A store that cannot be
 /// sealed answers `NotServed`, and a peer that predates the tag answers
 /// `UnknownTag`, so the voter is not removed.
 ///
@@ -147,6 +148,12 @@ pub const INTENT_SEAL_AND_GATHER_TAG: &str = "intent_seal_and_gather";
 ///
 /// `kiseki_raft::transport_metrics::op::INTENT_FENCE` MUST equal this.
 pub const INTENT_FENCE_TAG: &str = "intent_fence";
+
+/// Tell a sealed voter that it stays: it may acknowledge again (ADR-047 R3-9).
+/// The request is a [`FenceStamp`]; the answer says whether the seal is lifted.
+///
+/// `kiseki_raft::transport_metrics::op::INTENT_LIFT_SEAL` MUST equal this.
+pub const INTENT_LIFT_SEAL_TAG: &str = "intent_lift_seal";
 
 /// I-CS2 aux tag: an object read whose node's confirmation is older than
 /// its staleness bound asks the shard leader for a tip confirmed by
@@ -411,7 +418,8 @@ pub fn build_intent_dispatcher(
             let payload = payload.to_vec();
             Box::pin(async move {
                 match tag.as_str() {
-                    INTENT_SEAL_AND_GATHER_TAG => encode_view(&tag, store.seal_and_view().await),
+                    INTENT_SEAL_AND_GATHER_TAG => serve_seal(&payload, &*store).await,
+                    INTENT_LIFT_SEAL_TAG => serve_lift(&payload, &*store).await,
                     INTENT_FENCE_TAG => serve_fence(&payload, &*store),
                     INTENT_GATHER_PENDING_TAG => {
                         match postcard::from_bytes::<Option<PerspectiveSeq>>(&payload) {
@@ -557,6 +565,26 @@ fn serve_fence(payload: &[u8], store: &dyn IntentStore) -> DispatchOutcome {
         tracing::warn!(error = %e, ?order, "fence not noted");
     }
     encode_ok(&noted.is_ok())
+}
+
+/// Serve [`INTENT_SEAL_AND_GATHER_TAG`].
+async fn serve_seal(payload: &[u8], store: &dyn IntentStore) -> DispatchOutcome {
+    // Empty from a leader of an older version.
+    let stamp = postcard::from_bytes(payload).ok();
+    let view = store.seal_and_view(stamp).await;
+    encode_view(INTENT_SEAL_AND_GATHER_TAG, view)
+}
+
+/// Serve [`INTENT_LIFT_SEAL_TAG`].
+async fn serve_lift(payload: &[u8], store: &dyn IntentStore) -> DispatchOutcome {
+    let Ok(stamp) = postcard::from_bytes(payload) else {
+        return DispatchOutcome::ParseError;
+    };
+    let lifted = store.lift_seal(stamp).await;
+    if let Err(e) = &lifted {
+        tracing::debug!(error = %e, "seal not lifted");
+    }
+    encode_ok(&lifted.is_ok())
 }
 
 /// A voter that cannot answer truthfully does not answer.
@@ -762,9 +790,9 @@ pub async fn fetch_consumer_positions(
 pub async fn seal_and_gather(
     addr: &str,
     shard_id: ShardId,
-    tls_config: Option<&Arc<rustls::ClientConfig>>,
+    stamp: FenceStamp,
 ) -> Result<VoterView, IntentError> {
-    let call = rpc_call_aux(addr, shard_id, INTENT_SEAL_AND_GATHER_TAG, tls_config, &());
+    let call = rpc_call_aux(addr, shard_id, INTENT_SEAL_AND_GATHER_TAG, None, &stamp);
     view_within(INTENT_SEAL_TIMEOUT, "seal_and_gather", addr, call).await
 }
 
@@ -799,6 +827,22 @@ pub(crate) async fn set_fence(
     match tokio::time::timeout(INTENT_GATHER_PEER_TIMEOUT, call).await {
         Ok(Ok(true)) => Ok(()),
         other => Err(IntentError::Fjall(format!("fence {addr}: {other:?}"))),
+    }
+}
+
+/// Client half of [`INTENT_LIFT_SEAL_TAG`].
+///
+/// # Errors
+/// The voter at `addr` did not answer in time, or keeps its seal.
+pub(crate) async fn lift_seal(
+    addr: &str,
+    shard_id: ShardId,
+    stamp: FenceStamp,
+) -> Result<(), IntentError> {
+    let call = rpc_call_aux::<_, bool>(addr, shard_id, INTENT_LIFT_SEAL_TAG, None, &stamp);
+    match tokio::time::timeout(INTENT_GATHER_PEER_TIMEOUT, call).await {
+        Ok(Ok(true)) => Ok(()),
+        other => Err(IntentError::Fjall(format!("lift seal {addr}: {other:?}"))),
     }
 }
 
@@ -1210,6 +1254,11 @@ mod tests {
             "intent_fence tag drift — metric label out of sync"
         );
         assert_eq!(
+            INTENT_LIFT_SEAL_TAG,
+            kiseki_raft::transport_metrics::op::INTENT_LIFT_SEAL,
+            "intent_lift_seal tag drift — metric label out of sync"
+        );
+        assert_eq!(
             INTENT_GIVE_UP_TAG,
             kiseki_raft::transport_metrics::op::INTENT_GIVE_UP,
             "intent_give_up tag drift — metric label out of sync"
@@ -1228,7 +1277,7 @@ mod tests {
         let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = hang.local_addr().unwrap().to_string();
         let shard = ShardId(uuid::Uuid::from_u128(1));
-        let asked = seal_and_gather(&addr, shard, None);
+        let asked = seal_and_gather(&addr, shard, FenceStamp::default());
         let answer = tokio::time::timeout(INTENT_SEAL_TIMEOUT * 2, asked).await;
         assert!(answer.expect("it waits").is_err());
     }
@@ -1437,6 +1486,21 @@ mod tests {
         };
         assert!(!acked, "a sealed replica acked an intent");
         assert_eq!(store.pending_len().unwrap(), 1);
+
+        // ADR-047 R3-9: sealed by a leader that says when, and told that it stays.
+        let at = |request| postcard::to_stdvec(&FenceStamp { term: 1, request }).unwrap();
+        let sealed = dispatch(INTENT_SEAL_AND_GATHER_TAG, &at(2)).await;
+        assert!(matches!(sealed, DispatchOutcome::Ok(_)));
+        for (request, lifted) in [(1, false), (3, true)] {
+            let DispatchOutcome::Ok(said) = dispatch(INTENT_LIFT_SEAL_TAG, &at(request)).await
+            else {
+                panic!("no answer");
+            };
+            assert_eq!(postcard::from_bytes::<bool>(&said).unwrap(), lifted);
+        }
+        let put = dispatch(INTENT_PUT_TAG, &put(&late)).await;
+        assert!(matches!(put, DispatchOutcome::Ok(_)));
+        assert_eq!(store.pending_len().unwrap(), 2);
 
         let plain: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
         let plain_dispatch = build_intent_dispatcher(plain, VoterChanges::default());

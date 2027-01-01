@@ -21,6 +21,7 @@ use kiseki_common::ids::{NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
+use kiseki_log::fence::FenceStamp;
 use kiseki_log::intent::{FjallIntentStore, IntentStore, PerspectiveSeq, WriteIntent};
 use kiseki_log::leases::{AskedLease, Holder, LeaseAnswer, LeaseChange, LeaseProof, LeasedFile};
 use kiseki_log::pins::{AskedPin, PinAnswer, PinCall, PinEntry, PinId};
@@ -578,6 +579,105 @@ fn a_shard_that_shrank_to_three_voters_takes_writes_with_one_down() {
     eventually("a write with one of three down", || {
         cluster.write(leader, intent(now_ms(), 2)).is_ok()
     });
+}
+
+/// ADR-047 R3-9: a drain that is given up leaves voters sealed, the leader too if it was one.
+/// Clients still write through such a node: the others hold the write. And it acknowledges again
+/// once the leader sees that it stays, not before.
+#[test]
+#[ignore = "slow: 3-node Raft"]
+fn a_sealed_voter_that_stays_takes_writes_and_acknowledges_again() {
+    let mut cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let others: Vec<u64> = (1..=3).filter(|n| *n != leader).collect();
+    let (stays, other) = (others[0], others[1]);
+    let is_sealed = |cluster: &Cluster, node: u64| {
+        let store = cluster.up[&node].intent_store(SHARD).unwrap();
+        cluster.rt.block_on(store.view(None)).unwrap().sealed
+    };
+    let drains = |cluster: &Cluster, nodes: &[u64]| {
+        for store in cluster.up.values() {
+            store.set_draining_nodes(nodes.iter().copied().collect());
+        }
+    };
+    for (key, node) in [(2, stays), (3, leader)] {
+        drains(&cluster, &[node]);
+        let store = cluster.up[&node].intent_store(SHARD).unwrap();
+        let seal = store.seal_and_view(Some(FenceStamp::default()));
+        cluster.rt.block_on(seal).unwrap();
+        cluster.write(node, intent(now_ms(), key)).unwrap();
+        // Several pulls of the leader.
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(is_sealed(&cluster, node), "it drains");
+        drains(&cluster, &[]);
+        eventually("the seal is lifted", || !is_sealed(&cluster, node));
+    }
+
+    // With the other one down each of these two is needed for every copy.
+    cluster.stop(other);
+    for (key, node) in [(4, stays), (5, leader)] {
+        eventually("a write with the two that were sealed", || {
+            cluster.write(node, intent(now_ms(), key)).is_ok()
+        });
+    }
+}
+
+/// The same after a removal that got as far as the seal: of the others one is silent and one may
+/// have lost writes. Once the seal is lifted the view that the voter gave then stands for it no more:
+/// it has a write since, and no barrier is given while nobody can say so.
+#[test]
+#[ignore = "slow: 4-node Raft with restarts"]
+fn a_removal_that_fails_after_the_seal_leaves_a_voter_that_counts() {
+    let mut cluster = Cluster::new(4);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let others: Vec<u64> = (1..=4).filter(|n| *n != leader).collect();
+    let (stays, unsure, silent) = (others[0], others[1], others[2]);
+    cluster.stop(unsure);
+    cluster.lose_intents(unsure);
+    cluster.stop(silent);
+    cluster.start(unsure);
+    eventually("the leader has them again", || {
+        cluster.write(leader, intent(now_ms(), 2)).is_ok()
+    });
+
+    let is_sealed = |cluster: &Cluster| {
+        let store = cluster.up[&stays].intent_store(SHARD).unwrap();
+        cluster.rt.block_on(store.view(None)).unwrap().sealed
+    };
+    cluster.up[&leader].set_draining_nodes([stays].into());
+    let store = &cluster.up[&leader];
+    let removal = store.seal_and_remove_member(SHARD, stays);
+    cluster.rt.block_on(removal).unwrap_err();
+    assert!(is_sealed(&cluster), "the test needs a removal that seals");
+    cluster.up[&leader].set_draining_nodes([].into());
+    eventually("the seal is lifted", || !is_sealed(&cluster));
+
+    eventually("a write through it", || {
+        cluster.write(stays, intent(now_ms(), 3)).is_ok()
+    });
+    // `unsure` may have had this one and lost it.
+    cluster.stop(stays);
+    let held = FjallIntentStore::open(&cluster.intents(stays)).unwrap();
+    held.put(intent(now_ms(), 4)).unwrap();
+    held.flush().unwrap();
+    drop(held);
+    cluster.start(silent);
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        let store = &cluster.up[&cluster.leader()];
+        let given = cluster.rt.block_on(store.posix_read_barrier(SHARD));
+        assert!(given.is_err(), "a barrier missed the write: {given:?}");
+    }
+    cluster.start(stays);
+    eventually("a barrier", || cluster.barrier().is_ok());
+    let leader = cluster.leader();
+    assert!(cluster.log(leader).contains(&4), "the write is in the log");
 }
 
 /// A leader that is told to stop acknowledges nothing, but the others still
