@@ -602,13 +602,17 @@ impl Ledger {
         nodes
             .map(|(id, node)| {
                 let there = node.tenants.get(&tenant.0).cloned().unwrap_or_default();
+                // The time up to which all is known is put past the last record that came. Another
+                // request may have ended in the same millisecond, and be lost.
+                let missing = node.missing_ms.iter();
+                let missing = missing.map(|(from, to)| (from.saturating_sub(1), *to));
                 Told {
                     node: NodeId(*id),
                     complete_to_ms: node.complete_to_ms,
                     segments: there.segments,
                     begun: there.begun.into_values().collect(),
                     lost: there.lost,
-                    missing_ms: node.missing_ms.clone(),
+                    missing_ms: missing.collect(),
                     horizon_ms: there.horizon_ms,
                     confirmed_ms: there.confirmed_ms,
                     late: node.late,

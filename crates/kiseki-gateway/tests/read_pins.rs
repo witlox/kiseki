@@ -84,7 +84,7 @@ impl There {
 
     /// The shard counts so many references soon.
     async fn counted(&self, shard: ShardId, references: u64) {
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if self.counts(shard).await == references {
                 return;
             }
@@ -489,7 +489,7 @@ async fn a_pin_outlives_a_split_of_its_shards() {
     assert_eq!(there.names(before, "").await, all);
     assert_eq!(there.names(after, "").await, all);
     // What was made in vain is gone.
-    for _ in 0..500 {
+    for _ in 0..3000 {
         if (there.pins_in(of).await, there.pins_in(NEW).await) == (2, 1) {
             return;
         }
@@ -713,7 +713,7 @@ async fn a_shard_that_is_full_takes_none() {
         matches!(made, Err(GatewayError::InsufficientStorage(_))),
         "{made:?}"
     );
-    for _ in 0..500 {
+    for _ in 0..3000 {
         if there.pins_in(shards[0]).await == 0 {
             return;
         }

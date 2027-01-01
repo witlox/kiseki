@@ -149,7 +149,7 @@ mod tests {
             round(&group, &segments, &OUT, &mut seen, now)
                 .await
                 .unwrap();
-            assert_eq!(known(&group).await, [(vec![(10, now)], before[0].1 + 1, 0)]);
+            assert_eq!(known(&group).await, [(vec![(9, now)], before[0].1 + 1, 0)]);
         }
         let stored = *told(&group).await[0].segments.last().unwrap();
         let bytes = segments.get(stored.object).await.unwrap();

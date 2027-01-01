@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/operations/ledger.rs
++++ b/crates/kiseki-audit/src/operations/ledger.rs
+@@ -605,7 +605,7 @@
+                 // The time up to which all is known is put past the last record that came. Another
+                 // request may have ended in the same millisecond, and be lost.
+                 let missing = node.missing_ms.iter();
+-                let missing = missing.map(|(from, to)| (from.saturating_sub(1), *to));
++                let missing = missing.map(|(from, to)| (*from, *to));
+                 Told {
+                     node: NodeId(*id),
+                     complete_to_ms: node.complete_to_ms,

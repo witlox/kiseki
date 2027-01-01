@@ -213,7 +213,7 @@ async fn gaps_are_told_until_they_are_confirmed() {
         removed_before_ms: 0,
         confirmed_ms: Some(confirmed_ms),
     };
-    assert_eq!(all[0], head(vec![(30, 31, 7)], vec![(10, 20)], 0));
+    assert_eq!(all[0], head(vec![(30, 31, 7)], vec![(9, 20)], 0));
     let last = *fetched(&all)[0];
     assert_eq!(last.up_to.to_ms, 50);
     let mut some = last;
