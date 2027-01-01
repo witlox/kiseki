@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/native/sealed.rs
 +++ b/crates/kiseki-gateway/src/native/sealed.rs
-@@ -77,7 +77,7 @@
-                 _ => return Err(Status::invalid_argument("name or composition_id required")),
-             };
-             let SealedPart { size, pieces } = part;
--            moved(pieces.iter().map(|piece| piece.len).sum());
-+            let _ = moved;
-             Ok(np::ReadSealedResponse {
-                 etag: Some(etag_for(id)),
-                 size,
+@@ -179,7 +179,7 @@
+             }
+             _ => return Err(Status::invalid_argument("name or composition_id required")),
+         };
+-        moved(part.pieces.iter().map(|piece| piece.len).sum());
++        let _ = moved;
+         Ok((id, part))
+     }
+ }

@@ -2,7 +2,7 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-55 ADRs (54 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 232
+56 ADRs (55 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 232
 invariants across 23 families (`I-A8` added by G48, 2026-12-28; ten added by `theorem.md` G52, 2026-12-26: rights inside a tenant, half built; before that four by `theorem.md` G34 and three by G39, Phase 23e, 2026-12-15; other counts 2026-12-13).
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
@@ -122,12 +122,13 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-**160 of 161** proven functions are in the finished programs (2027-01-01: `nm` on
+**All 161** proven functions are in the finished programs (2027-01-01: `nm` on
 debug builds of the server, the keyserver, the admin tools, the client with all its features and the C library,
-where the linker has dropped what no entry point leads to). This is the figure to quote. `verification/linked-kernels.py` counts it (`make linked-kernels`, and CI on every PR) and fails for a function that is in no program and not in `linked-kernels-missing.txt`, which only gets shorter.
+where the linker has dropped what no entry point leads to). This is the figure to quote. `verification/linked-kernels.py` counts it (`make linked-kernels`, and CI on every PR) and fails for a function that is in no program; there is no list of exceptions.
 `kernel-coverage.py` counts by names and one step deep, and is too kind:
-it says **160/161** referenced from production (1 orphaned,
-1 allowlisted, 0 wrapper-only, 0 test-only), re-measured 2027-01-01, after
+it says **161/161** referenced from production (0 orphaned,
+0 allowlisted, 0 wrapper-only, 0 test-only), re-measured 2027-01-01, after
+`cxi_pre_decode_dos_admitted` gained its caller in the sealed link (tested over TCP, never run on CXI), and before that
 `trusted_compute_config_admissible` gained its caller `kiseki_control::crypto_boundary` in the server (clients that decrypt what they read), and before that
 `circuit_breaker_allows_request` came into the server with the client of a tenant's own Vault (its name had been found before), and before that
 `staging_within_bounds` gained its caller in `kiseki-client stage` (its caller before was in no program), and before that

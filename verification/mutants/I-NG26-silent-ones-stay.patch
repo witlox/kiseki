@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -159,7 +159,7 @@
+         let (goes_on, ended) = oneshot::channel();
+         let mut silent = self.silent.lock();
+         let of_host = |(_, of, _): &(u64, IpAddr, _)| *of == address;
+-        if silent.connected.iter().filter(|one| of_host(one)).count() >= SILENT_OF_A_HOST {
++        if silent.connected.iter().filter(|one| of_host(one)).count() >= usize::MAX {
+             let oldest = silent.connected.iter().position(of_host);
+             oldest.map(|at| silent.connected.remove(at));
+         }

@@ -194,7 +194,8 @@ binary. A dedicated system key-manager service is the ADR-007 design;
 Optional feature flags:
 
 ```bash
-# Enable CXI/Slingshot transport (requires libfabric)
+# Build the CXI/Slingshot transport (requires libfabric). No program uses it
+# yet: the sealed link is tested over TCP, and was never run on CXI
 cargo build --release --features kiseki-transport/cxi
 
 # Enable RDMA verbs transport
@@ -362,7 +363,8 @@ Before starting a production cluster, verify the following:
       and a restart after each CRL update (the CRL is read at start-up only
       — see [Configuration](configuration.md#tls--mtls))
 - [ ] Certificate SANs include all node hostnames and IP addresses
-- [ ] All certificates use ECDSA P-256 or RSA 2048+ keys
+- [ ] All certificates use ECDSA P-256 or RSA 2048+ keys. Clients of a
+      [sealed link](configuration.md#sealed-link) need ECDSA P-256
 
 ### Data directories
 

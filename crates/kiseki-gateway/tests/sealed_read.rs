@@ -306,7 +306,7 @@ async fn nobody_gets_a_key_where_it_is_not_allowed() {
         length: u64::MAX,
         surface: ReadSurface::Object,
     };
-    assert!(there.gw.read_sealed(read).await.is_ok());
+    assert!(there.gw.read_sealed(read, &|_| true).await.is_ok());
     assert!(!there.says.was_asked_first.load(SeqCst));
 
     there.says.cannot_tell.store(true, SeqCst);
@@ -407,5 +407,235 @@ async fn a_part_that_fits_into_no_answer_is_refused() {
     for from in [0, (64 << 20) + 1] {
         let answer = there.sealed(ask(by_id(id), from));
         assert_eq!(answer.await.unwrap_err().code(), Code::OutOfRange);
+    }
+}
+
+/// A client with a certificate of the cluster's CA, at a server that has a sealed link.
+mod link {
+    use super::*;
+    use aws_lc_rs::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use kiseki_gateway::native::san_interceptor::NullAuditSink;
+    use kiseki_gateway::native::sealed_link::{limits::Limits, SealedLink};
+    use kiseki_gateway::native::tcp_framed::principal::TcpFramedPrincipal;
+    use kiseki_proto::attestation::CxiAttestationEnvelope;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    struct Linked {
+        there: There,
+        address: String,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+    }
+
+    fn san() -> String {
+        format!("spiffe://kiseki/tenant/{}", TENANT.0)
+    }
+
+    async fn linked() -> Linked {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut ca = rcgen::CertificateParams::new(vec![]).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let pem = ca.clone().self_signed(&ca_key).unwrap().pem();
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        let uri = rcgen::SanType::URI(san().try_into().unwrap());
+        params.subject_alt_names.push(uri);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = params.signed_by(&key, &issuer).unwrap().der().to_vec();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let verifier =
+            kiseki_transport::TlsConfig::client_cert_verifier(pem.as_bytes(), None).unwrap();
+        let (audit, limits) = (Arc::new(NullAuditSink), Limits::default());
+        let link = Arc::new(SealedLink::new(address.clone(), verifier, audit, limits, 0));
+        tokio::spawn(Arc::clone(&link).run(listener));
+        let mut there = there(DedupPolicy::TenantIsolated);
+        there.server = there.server.with_sealed_link(Some(link));
+        Linked {
+            there,
+            address,
+            certificate,
+            key: key.serialize_der(),
+        }
+    }
+
+    impl Linked {
+        fn by(&self) -> TcpFramedPrincipal {
+            TcpFramedPrincipal::new(san(), ConnectionId(1)).showing(Shown::by(&self.certificate))
+        }
+
+        async fn keys(&self, key: Key, from: u64) -> Result<np::ReadSealedKeysResponse, Status> {
+            let server = &self.there.server;
+            server.read_sealed_keys(&self.by(), ask(key, from)).await
+        }
+
+        async fn fetch(&self, answer: &np::ReadSealedKeysResponse) -> np::ReadSealedResponse {
+            let nonce = answer.ticket.as_slice().try_into().unwrap();
+            let now = std::time::SystemTime::now();
+            let now = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+            let now = u64::try_from(now.as_millis()).unwrap();
+            let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &self.key);
+            let signed = CxiAttestationEnvelope::signed(&san(), now, &nonce);
+            let random = aws_lc_rs::rand::SystemRandom::new();
+            let signature = key.unwrap().sign(&random, &signed).unwrap();
+            let envelope = CxiAttestationEnvelope {
+                cert_chain_der: vec![self.certificate.clone()],
+                canonical_san: san(),
+                issued_at_ms: now,
+                nonce,
+                signature: signature.as_ref().to_vec(),
+            };
+            assert_eq!(answer.address, self.address);
+            let mut link = tokio::net::TcpStream::connect(&answer.address)
+                .await
+                .unwrap();
+            link.write_all(&envelope.write()).await.unwrap();
+            assert_eq!(link.read_u8().await.unwrap(), 0);
+            let seal_key = answer.seal_key.as_slice().try_into().unwrap();
+            let seal_key = zeroize::Zeroizing::new(seal_key);
+            let mut pieces = Vec::new();
+            for (place, said) in (0..).zip(&answer.pieces) {
+                let mut piece = said.piece.clone().unwrap();
+                assert_eq!(piece.ciphertext, [0; 0]);
+                piece.ciphertext = vec![0; said.stored as usize];
+                link.read_exact(&mut piece.ciphertext).await.unwrap();
+                let seal = said.seal.as_slice().try_into().unwrap();
+                let sent = &piece.ciphertext;
+                assert!(kiseki_crypto::aead::is_vouched(
+                    &seal_key, place, sent, seal
+                ));
+                pieces.push(piece);
+            }
+            np::ReadSealedResponse {
+                etag: answer.etag.clone(),
+                size: answer.size,
+                pieces,
+            }
+        }
+    }
+
+    /// The keys are on record with what they open, as in an answer that has the content in it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_content_comes_apart_from_its_keys() {
+        let linked = linked().await;
+        let parts = [vec![b'a'; 100_000], noise(70_000), vec![], noise(5)];
+        let whole = parts.concat();
+        let id = upload(&linked.there.gw, "parts", &parts).await;
+        linked.there.records.take();
+        for (key, from) in [(named("parts"), 0), (by_id(id), 100_000)] {
+            let answer = linked.keys(key, from).await.unwrap();
+            let printed = format!("{answer:?}");
+            assert!(
+                !printed.contains("key") && printed.len() < 1000,
+                "{printed}"
+            );
+            let got = linked.fetch(&answer).await;
+            let begins = usize::try_from(from).unwrap();
+            assert_eq!(opened(&got), (from, whole[begins..].to_vec()));
+            assert_eq!(got.size, whole.len() as u64);
+            let [record] = &linked.there.records.take()[..] else {
+                panic!("one record: of the keys")
+            };
+            let is = (record.operation, record.outcome, record.object);
+            assert_eq!(is, (Operation::ReadSealed, Outcome::Done, Some(id)));
+            assert_eq!(record.bytes, whole.len() as u64 - from);
+        }
+        // At the end there is nothing to fetch, and it takes no place.
+        for _ in 0..3 {
+            let answer = linked.keys(by_id(id), whole.len() as u64).await.unwrap();
+            assert!(answer.pieces.is_empty() && answer.ticket.is_empty());
+            assert_eq!(answer.seal_key, [0; 0]);
+        }
+    }
+
+    /// Before anything is read. Each answer has a key and a ticket of its own. What has nothing to
+    /// be fetched takes no room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn who_does_not_fetch_gets_no_more() {
+        let linked = linked().await;
+        let noise = noise(56 << 20);
+        let id = upload(&linked.there.gw, "parts", &[noise]).await;
+        let first = linked.keys(by_id(id), 0).await.unwrap();
+        linked.there.records.take();
+        let count = || linked.there.gw.bytes_read.load(SeqCst);
+        let before = count();
+        let why = linked.keys(by_id(id), 0).await.unwrap_err();
+        assert_eq!(why.code(), Code::Unavailable, "{why}");
+        assert_eq!(count(), before);
+        assert_eq!(linked.there.records.take()[0].outcome, Outcome::Unavailable);
+        // Another client of the tenant has a share of its own.
+        let mut other = rcgen::CertificateParams::new(vec![]).unwrap();
+        let uri = rcgen::SanType::URI(san().try_into().unwrap());
+        other.subject_alt_names.push(uri);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let other = other.self_signed(&key).unwrap();
+        let other = TcpFramedPrincipal::new(san(), ConnectionId(2)).showing(Shown::by(other.der()));
+        let got = linked
+            .there
+            .server
+            .read_sealed_keys(&other, ask(by_id(id), 0));
+        linked.fetch(&got.await.unwrap()).await;
+        // As much as one may have, to less than the least that an answer counts.
+        let rest = [super::noise((29 << 20) + 330_000)];
+        let rest = upload(&linked.there.gw, "rest", &rest).await;
+        let rest = linked.keys(by_id(rest), 0).await.unwrap();
+        assert_ne!(rest.ticket, [0; 0]);
+        let end = linked.keys(by_id(id), 56 << 20).await.unwrap();
+        assert!(end.pieces.is_empty() && end.ticket.is_empty());
+        linked.fetch(&first).await;
+        let second = linked.keys(by_id(id), 0).await.unwrap();
+        assert_ne!(first.seal_key, second.seal_key);
+        assert_ne!(first.ticket, second.ticket);
+    }
+
+    /// What is stored compressed takes as much room as it has there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn room_is_for_what_is_kept() {
+        let linked = linked().await;
+        let long = [vec![b'a'; 56 << 20]];
+        let id = upload(&linked.there.gw, "parts", &long).await;
+        for _ in 0..8 {
+            linked.keys(by_id(id), 0).await.unwrap();
+        }
+    }
+
+    /// The same rules as for an answer that has the content in it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_keys_where_they_are_not_given() {
+        let linked = linked().await;
+        let id = upload(&linked.there.gw, "parts", &[noise(1000)]).await;
+        let there = &linked.there;
+        there.records.take();
+        let refused = |outcome| {
+            let [record] = &there.records.take()[..] else {
+                panic!("one record of each")
+            };
+            let is = (record.operation, record.outcome, record.namespace);
+            assert_eq!(is, (Operation::ReadSealed, outcome, Some(NS)));
+        };
+        let asked = || ask(by_id(id), 0);
+        let plain = TcpFramedPrincipal::new(san(), ConnectionId(1));
+        let why = there.server.read_sealed_keys(&plain, asked()).await;
+        assert!(why.unwrap_err().message().contains("certificate"));
+        refused(Outcome::NotPermitted);
+        there.says.gives_keys.store(false, SeqCst);
+        let why = linked.keys(by_id(id), 0).await.unwrap_err();
+        assert_eq!(why.message(), SERVER_ONLY);
+        refused(Outcome::NotPermitted);
+        there.says.gives_keys.store(true, SeqCst);
+
+        // Over gRPC there is no such answer.
+        let why = there.server.read_sealed_keys(&checked(), asked()).await;
+        assert_eq!(why.unwrap_err().code(), Code::Unimplemented);
+        refused(Outcome::Invalid);
+
+        let without = super::there(DedupPolicy::TenantIsolated);
+        let why = without.server.read_sealed_keys(&linked.by(), asked()).await;
+        let why = why.unwrap_err();
+        assert_eq!(why.code(), Code::FailedPrecondition);
+        assert!(why.message().contains("no sealed link"), "{why}");
+        assert_eq!(without.records.take()[0].namespace, Some(NS));
     }
 }

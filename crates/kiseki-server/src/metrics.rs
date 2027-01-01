@@ -85,6 +85,8 @@ pub struct KisekiMetrics {
     pub native_stream_cap_rejected_total: prometheus::IntCounter,
     /// Native requests whose token does not hold (ADR-059 D3).
     pub native_tokens_refused_total: prometheus::IntCounter,
+    /// See [`crate::sealed_link`].
+    pub sealed_link: kiseki_gateway::native::sealed_link::Counters,
     /// Operations of tenants in backpressure mode that were refused because the audit log
     /// could not have a record of them (I-NG7).
     pub audit_operations_refused_total: prometheus::IntCounter,
@@ -473,6 +475,7 @@ impl KisekiMetrics {
             .register(Box::new(stale_leader_redirects_total.clone()))
             .expect("register");
 
+        let sealed_link = crate::sealed_link::counters(&registry);
         let native_tokens_refused_total = prometheus::IntCounter::new(
             "kiseki_native_tokens_refused_total",
             "Requests on the native API whose identity token does not hold (ADR-059)",
@@ -1072,6 +1075,7 @@ impl KisekiMetrics {
             stale_leader_redirects_total,
             native_stream_cap_rejected_total,
             native_tokens_refused_total,
+            sealed_link,
             audit_operations_refused_total,
             small_objects_freed_total,
             orphan_chunks_freed_total,

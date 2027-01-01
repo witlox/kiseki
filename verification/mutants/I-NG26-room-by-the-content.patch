@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -27,8 +27,7 @@
+ impl PieceAt {
+     /// How long its ciphertext is.
+     fn stored(&self) -> u64 {
+-        let packed = packed_len(&self.chunk.wrapped_secret);
+-        packed.map_or(self.len as u64, u64::from)
++        self.len as u64
+     }
+ }
+ 

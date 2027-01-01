@@ -1,0 +1,15 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
+@@ -148,7 +148,11 @@
+         if state.kept.get(ticket)?.room.tenant != tenant {
+             return None;
+         }
+-        state.kept.remove(ticket)
++        let kept = state.kept.remove(ticket)?;
++        let room = Room { of: Arc::clone(&kept.room.of), tenant, bytes: 0, asker: kept.room.asker.clone() };
++        let again = Kept { pieces: kept.pieces.clone(), made: kept.made, is_presented: true, room };
++        state.kept.insert(*ticket, again);
++        Some(kept)
+     }
+ }
+ 

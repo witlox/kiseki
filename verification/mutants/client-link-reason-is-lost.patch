@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/object_reader.rs
++++ b/crates/kiseki-client/src/object_reader.rs
+@@ -129,7 +129,7 @@
+                 match self.fetched(answer).await {
+                     Ok(answer) => return self.opened(answer),
+                     Err(Ends::ForGood(why)) => return Err(why),
+-                    Err(Ends::AskAnew(why)) => self.link_reason = Some(why),
++                    Err(Ends::AskAnew(why)) => self.last_reason = Some(why),
+                 }
+                 tokio::time::sleep(AGAIN_AFTER).await;
+             },

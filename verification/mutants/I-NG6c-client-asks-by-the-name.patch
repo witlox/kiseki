@@ -1,11 +1,11 @@
 --- a/crates/kiseki-client/src/object_reader.rs
 +++ b/crates/kiseki-client/src/object_reader.rs
-@@ -109,7 +109,7 @@
-             let asked = np::ReadSealedRequest {
-                 control,
-                 namespace_id,
--                key: Some(id.map_or_else(|| Key::Name(name()), Key::CompositionId)),
-+                key: Some(Key::Name(name())),
-                 from: self.at,
-             };
-             let (answer, _) = self.answer("read_sealed", &asked).await?;
+@@ -167,7 +167,7 @@
+         np::ReadSealedRequest {
+             control: self.control(),
+             namespace_id: self.in_namespace(),
+-            key: Some(self.id().map_or_else(name, Key::CompositionId)),
++            key: Some(name()),
+             from: self.at,
+         }
+     }

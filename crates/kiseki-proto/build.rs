@@ -93,6 +93,7 @@ fn main() -> std::io::Result<()> {
     config = config.skip_debug([
         ".kiseki.v1.ChangeIdentityProvidersRequest.Keytab",
         ".kiseki.v1.native.SealedPiece",
+        ".kiseki.v1.native.ReadSealedKeysResponse",
     ]);
     config.compile_protos(&proto_paths, &[proto_root])?;
 

@@ -3497,6 +3497,7 @@ pub async fn run_main(
     // Phase 18g: kept for the native server, built after `metrics` moves.
     let native_stream_cap_rejected = metrics.native_stream_cap_rejected_total.clone();
     let native_tokens_refused = metrics.native_tokens_refused_total.clone();
+    let sealed_link_counters = metrics.sealed_link.clone();
     let told_of_provider_keys = (
         metrics.identity_provider_keys_age.clone(),
         metrics.identity_provider_fetch_failures.clone(),
@@ -4958,6 +4959,16 @@ pub async fn run_main(
             Arc::clone(&audit_for_ui),
             cfg.node_id,
         ));
+    // ADR-056: what clients decrypt themselves may come over a connection without TLS.
+    let sealed_link = crate::sealed_link::Settings::of(|name| std::env::var(name).ok())?;
+    let sealed_link = match sealed_link {
+        Some(settings) => {
+            let audit = std::sync::Arc::clone(&native_audit);
+            let opened = settings.open(cfg.tls.as_ref(), audit, sealed_link_counters);
+            Some(opened.await?)
+        }
+        None => None,
+    };
     let native_intercept = std::sync::Arc::new(
         kiseki_gateway::native::san_interceptor::SanInterceptor::new(
             std::sync::Arc::clone(&native_audit),
@@ -4976,6 +4987,7 @@ pub async fn run_main(
             crate::cluster_control::cache_policy::ByTheControlPlane(control_copy.clone()),
         ))
         .with_recording(records_of(Surface::Native))
+        .with_sealed_link(sealed_link)
         .with_stream_cap_rejected_counter(native_stream_cap_rejected)
         .with_tokens_refused_counter(native_tokens_refused)
         // I-NG19: the default policy counts unattributed writes. No tenant

@@ -26,6 +26,7 @@ pub mod proxy_client;
 mod recording;
 pub mod san_interceptor;
 mod sealed;
+pub mod sealed_link;
 pub mod shown;
 pub mod signing_keys;
 mod stream_cap;

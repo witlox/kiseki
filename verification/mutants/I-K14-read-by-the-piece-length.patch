@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
-@@ -198,7 +198,7 @@
-         }
-         // The exact length: an EC stripe is filled up with zeros, and a ciphertext can end in
-         // some (GH #107).
--        let stored = packed_len(&at.chunk.wrapped_secret);
-+        let stored: Option<u32> = None;
-         let stored = stored.map_or(u64::try_from(at.len).ok(), |len| Some(u64::from(len)));
-         match self.chunks.read_chunk(chunk_id, stored).await {
-             Ok(sealed) => Ok(sealed),
+@@ -27,7 +27,7 @@
+ impl PieceAt {
+     /// How long its ciphertext is.
+     fn stored(&self) -> u64 {
+-        let packed = packed_len(&self.chunk.wrapped_secret);
++        let packed: Option<u32> = None;
+         packed.map_or(self.len as u64, u64::from)
+     }
+ }

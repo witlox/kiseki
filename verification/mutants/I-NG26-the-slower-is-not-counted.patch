@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -265,7 +265,7 @@
+         loop {
+             let kept = self.tickets.take(&ticket, tenant);
+             // Another link was faster, or the check took too long.
+-            let kept = kept.ok_or_else(|| self.refused("unknown_ticket", Answer::Unknown))?;
++            let kept = kept.ok_or(Ends::With(Answer::Unknown))?;
+             send(stream, kept).await?;
+             timeout(GOOD_FOR, stream.read_exact(&mut ticket)).await??;
+             if valid_until <= now_ms() {

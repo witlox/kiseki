@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/limits.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/limits.rs
+@@ -248,7 +248,8 @@
+             let parked = seen.and_then(|seen| seen.parked_until);
+             let is_parked = parked.is_some_and(|until| until > now);
+             self.of
+-                .admits(self.before, is_parked, state.waiting, head)?;
++                .admits(seen.map_or(0, |seen| u32::try_from(seen.attempts.len()).unwrap_or(0)), is_parked, state.waiting, head)?;
++            let _ = self.before;
+             state.waiting += 1;
+             Waits(&self.of)
+         };

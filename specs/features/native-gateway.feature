@@ -398,27 +398,27 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     Then the server accepts the write (briefly) until the window closes
     And after the window, node-2 transitions to Evicted and bindings advertise empty
 
-  @native @binding-cxi @attestation @deferred-feature
-  Scenario: cxi attestation envelope replay rejected
-    Given the libfabric/cxi binding is active on node-1
-    And client-a has successfully attested with envelope E (nonce N, issued_at T)
-    When the same envelope E is replayed against node-1 within 60 seconds
-    Then the server rejects with Unauthenticated{cxi_attestation_replay}
-    And the metric kiseki_native_binding_handshake_failures_total{binding="Libfabric/Cxi", reason="cxi_attestation_replay"} increments
+  # I-NG25, I-NG26, ADR-056: what the client decrypts itself may come over a link without TLS, as
+  # CXI is one. It is sealed, and a node gives it for a ticket that it gave over TLS with the keys,
+  # once, to the tenant that asked. Tested over TCP, and never run on CXI.
+  # Mutants: verification/mutants/I-NG26.patch (the proven function is the other way round) and
+  # I-NG25-any-tenant.patch (a ticket is good for every tenant of the cluster).
+  @native @binding-cxi @attestation @encryption @trusted-compute @integration @multi-node @cross-node
+  Scenario: Sealed content comes over a link without TLS, once, to the tenant that has its keys (I-NG25)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a tenant with a bucket
+    And an object in it that was uploaded in parts
+    And both admins allow its clients to have keys
+    Then a client gets the object over the sealed link of every node
+    And a ticket gets sealed content once, and nothing for another tenant
 
-  @native @binding-cxi @attestation @deferred-feature
-  Scenario: cxi attestation rate-limited under flood
-    Given the libfabric/cxi binding is active on node-1
-    And source S has consumed its rate-limit budget (default 100 attempts / 60 s)
-    When source S issues a 101st attestation attempt within the window
-    Then the server rejects with ResourceExhausted{cxi_attestation_rate_limit}
-    And kiseki_native_cxi_attestation_throttled_total{source="S", reason="rate_limit"} increments
-    And the rejection happens before envelope decode (no ECDSA verify cost paid)
-
-  @native @binding-cxi @attestation @deferred-feature
-  Scenario: cxi attestation oversize envelope rejected
-    Given the libfabric/cxi binding is active on node-1
-    When a client sends a CxiAttestationEnvelope with cert_chain_der totalling 9 KiB (over the 8 KiB cap)
-    Then the server rejects with InvalidArgument{cxi_attestation_oversize}
-    And the connection closes immediately
-    And no postcard parsing of the envelope body is attempted
+  # Mutant: verification/mutants/I-NG26-failures-not-counted.patch.
+  @native @binding-cxi @attestation @integration @multi-node @cross-node
+  Scenario: Who cannot prove the tenant costs a node little, and shuts nobody else out (I-NG26)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a tenant with a bucket
+    And an object in it that was uploaded in parts
+    And both admins allow its clients to have keys
+    When one host shows a ticket with false signatures until it is not listened to any more
+    Then the tenant's clients on other hosts are still served, and so is that host by another node
+    And a first message that is too long is refused before it has come

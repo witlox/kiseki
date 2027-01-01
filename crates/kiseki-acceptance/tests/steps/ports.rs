@@ -29,6 +29,8 @@ pub struct ServerPorts {
     /// only by a node started with `KISEKI_MGMT_ADDR=per-node`; reserved
     /// for every node so a cluster can opt in without a second layout.
     pub grpc_mgmt: u16,
+    /// The sealed link (`KISEKI_NATIVE_SEALED_ADDR`, ADR-056). Bound on a cluster that has TLS.
+    pub sealed_link: u16,
 }
 
 impl ServerPorts {
@@ -51,8 +53,8 @@ impl ServerPorts {
 /// `fabric_tcp_port_offset`). Keep in step with the server.
 pub const FABRIC_TCP_OFFSET: u16 = 50;
 
-/// Holds 10 bound `TcpListener`s for the lifetime of the reservation,
-/// plus a 10th on the node's fabric port (`grpc_data +
+/// Holds 11 bound `TcpListener`s for the lifetime of the reservation,
+/// plus another on the node's fabric port (`grpc_data +
 /// FABRIC_TCP_OFFSET`), which the server binds but `ServerPorts` does
 /// not name. `release()` drops the listeners and hands back the port
 /// numbers for immediate child-process binding. Concurrent reservations
@@ -88,10 +90,10 @@ impl PortReservation {
     /// Exclusive upper bound, kept clear of the 32768 ephemeral floor.
     const BAND_HI: u16 = 32_700;
 
-    /// Bind 10 TCP sockets from the non-ephemeral band and hold them open.
+    /// Bind 11 TCP sockets from the non-ephemeral band and hold them open.
     pub fn allocate() -> Self {
-        let mut listeners = Vec::with_capacity(11);
-        let mut ports = Vec::with_capacity(10);
+        let mut listeners = Vec::with_capacity(12);
+        let mut ports = Vec::with_capacity(11);
         // The cursor is process-global and only moves forward. It must NOT
         // be re-seeded per call: a reservation hands its ports to a child
         // that binds them progressively over ~1 s, so a second reservation
@@ -107,7 +109,7 @@ impl PortReservation {
         // released but not yet bound. The lock is held for the whole
         // allocation, which is a few dozen `bind` calls.
         let mut cursor = Cursor::lock();
-        while ports.len() < 10 {
+        while ports.len() < 11 {
             let (port, sock) = cursor.next_free();
             if ports.is_empty() {
                 // The data port: its fabric port must be free too, and is
@@ -139,6 +141,7 @@ impl PortReservation {
                 advisory_stream: ports[7],
                 native_tcp: ports[8],
                 grpc_mgmt: ports[9],
+                sealed_link: ports[10],
             },
         }
     }

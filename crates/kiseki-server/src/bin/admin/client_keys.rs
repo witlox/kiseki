@@ -95,7 +95,8 @@ pub fn run(step: Step, bucket: &str, control: &ServerTarget, json: bool) -> Resu
     let said = match step {
         _ if json => r#"{"set":true}"#,
         Step::Accept(true) => {
-            "accepted: once a cluster admin turns it on, clients get keys that may outlive a shred\n"
+            "accepted: once a cluster admin turns it on, clients get keys that may outlive a shred, \
+             and open what was recorded of a link without TLS\n"
         }
         Step::Turn(true) => "on: clients get the keys of what they may read\n",
         _ => {

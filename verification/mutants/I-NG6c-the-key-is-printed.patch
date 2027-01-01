@@ -1,6 +1,6 @@
 --- a/crates/kiseki-proto/src/lib.rs
 +++ b/crates/kiseki-proto/src/lib.rs
-@@ -40,7 +40,7 @@
+@@ -41,7 +41,7 @@
  
          impl std::fmt::Debug for SealedPiece {
              fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -8,4 +8,4 @@
 +                write!(f, "SealedPiece(dek {:?})", self.dek)
              }
          }
-     }
+ 

@@ -117,6 +117,7 @@ fn a_lasting_port_is_not_handed_out_again() {
             p.advisory_stream,
             p.native_tcp,
             p.grpc_mgmt,
+            p.sealed_link,
         ] {
             assert!(!lasting.contains(&port), "port {port} was handed out again");
         }

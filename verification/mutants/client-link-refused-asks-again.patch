@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/sealed_link.rs
++++ b/crates/kiseki-client/src/sealed_link.rs
+@@ -129,7 +129,7 @@
+                     return Err(Ends::AskAnew("the ticket is not good any more".into()))
+                 }
+                 Ok((_, Some(Answer::Refused))) => {
+-                    return Err(Ends::ForGood(format!(
++                    return Err(Ends::AskAnew(format!(
+                         "the sealed link at {address} refuses this client: see whether its \
+                          certificate is valid now, and whether the clocks of both agree. The \
+                          node counts why in kiseki_native_sealed_link_refused_total"

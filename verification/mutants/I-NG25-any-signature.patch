@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/check.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/check.rs
+@@ -99,7 +99,7 @@
+         CxiAttestationEnvelope::signed(&sent.canonical_san, sent.issued_at_ms, &sent.nonce);
+     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &key.subject_public_key.data)
+         .verify(&signed, &sent.signature)
+-        .map_err(|_| Fault::Signature)?;
++        .unwrap_or(());
+     // One that does not say it is over.
+     Ok(shown.valid_until_ms().unwrap_or(0))
+ }

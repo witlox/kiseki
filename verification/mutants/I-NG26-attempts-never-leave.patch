@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/limits.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/limits.rs
+@@ -191,7 +191,7 @@
+             links: 0,
+             last: now,
+         });
+-        while seen.attempts.front().is_some_and(|at| now - *at >= WINDOW) {
++        while seen.attempts.front().is_some_and(|at| now - *at >= WINDOW * 1000) {
+             seen.attempts.pop_front();
+         }
+         let before = u32::try_from(seen.attempts.len()).unwrap_or(u32::MAX);

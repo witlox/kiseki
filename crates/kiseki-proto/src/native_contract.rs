@@ -11,10 +11,7 @@
 //! canonical SAN and, at request dispatch time, packages it into a
 //! `&dyn RequestPrincipal` that `ServerImpl` reads.
 //!
-//! `CxiAttestationEnvelope` (§2.4.2) is the application-layer
-//! attestation message every cxi connection sends as its first frame.
-
-use std::time::SystemTime;
+//! [`crate::attestation`] has the first message of a sealed link (§2.4.2, ADR-056).
 
 use kiseki_common::ids::NodeId;
 use serde::{Deserialize, Serialize};
@@ -214,42 +211,8 @@ pub trait RequestPrincipal: Send + Sync {
     /// Until when the client's certificate is valid, in milliseconds since 1970: a
     /// connection can outlive it. `None` without one, on a plaintext listener.
     fn valid_until_ms(&self) -> Option<u64>;
-}
-
-/// Application-layer cxi attestation message. ADR-042 §2.4.2.
-///
-/// Sent as the FIRST message on every cxi connection, before any other
-/// RPC frame. Establishes per-tenant identity (cxi auth-key only
-/// validates cluster membership). Validation flow runs in the cxi
-/// connection-acceptance hook; failure closes the connection with one
-/// of the `Unauthenticated{cxi_*}` reasons.
-///
-/// Wire format: postcard. Size caps (§2.4.2.1): total body ≤ 16 KiB,
-/// `cert_chain_der` total ≤ 8 KiB, `signature` ≤ 128 bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CxiAttestationEnvelope {
-    /// Schema version. Server rejects > 1 with
-    /// `Unauthenticated{cxi_attestation_schema_too_new}` (§2.4.2 step
-    /// 1) — fail-closed against newer clients on older binaries.
-    pub schema_version: u8,
-    /// Full x.509 chain (DER-encoded). `[0]` is the leaf used for
-    /// signature verify; rest provide chain-to-CA validation. Total
-    /// size cap 8 KiB (§2.4.2.1).
-    pub cert_chain_der: Vec<Vec<u8>>,
-    /// Canonical SAN URI from `cert_chain_der[0]`. MUST byte-equal the
-    /// server's own canonicalization of the leaf cert (§2.4.2 step 4).
-    pub canonical_san: String,
-    /// Replay-window timestamp. Validated within ±30 s of server HLC
-    /// (§2.4.2 step 5).
-    pub issued_at: SystemTime,
-    /// CSPRNG nonce, per attestation. Per-(SAN, nonce) bloom 60 s
-    /// rejects duplicates (§2.4.2 step 7).
-    pub nonce: [u8; 32],
-    /// ECDSA-P256 signature over the canonical message (§2.4.2):
-    /// `b"kiseki/cxi-attestation/v1" || schema_version ||
-    /// canonical_san_bytes || issued_at_be8 || nonce`. Size cap 128
-    /// bytes (§2.4.2.1).
-    pub signature: Vec<u8>,
+    /// What tells the client's certificate from any other. `None` without one.
+    fn certificate(&self) -> Option<[u8; 32]>;
 }
 
 /// Transport-agnostic error taxonomy for the native gateway data
@@ -363,57 +326,6 @@ impl NativeError {
             Self::NotLeader { .. } => "not_leader",
             Self::Internal { .. } => "internal",
         }
-    }
-}
-
-/// Domain-separator literal for the cxi attestation signature
-/// (§2.4.2). Stable, exported so binding code and tests share the
-/// exact bytes.
-pub const CXI_ATTESTATION_SIG_DOMAIN: &[u8] = b"kiseki/cxi-attestation/v1";
-
-/// Current `CxiAttestationEnvelope` schema version. Server rejects
-/// envelopes whose `schema_version > CXI_ATTESTATION_SCHEMA_VERSION`
-/// with `cxi_attestation_schema_too_new`.
-pub const CXI_ATTESTATION_SCHEMA_VERSION: u8 = 1;
-
-impl CxiAttestationEnvelope {
-    /// Deterministically build the canonical message bytes that the
-    /// signature covers (§2.4.2 "Canonical message signed"). Identical
-    /// on signer and verifier; any mismatch in this construction
-    /// breaks every cxi connection — high-leverage code, kept as one
-    /// callable so signer + verifier can never drift.
-    #[must_use]
-    pub fn canonical_message(&self) -> Vec<u8> {
-        Self::build_canonical_message(
-            self.schema_version,
-            self.canonical_san.as_bytes(),
-            self.issued_at,
-            &self.nonce,
-        )
-    }
-
-    /// Same construction, callable before the envelope struct exists
-    /// (signer side, where signature is the last thing computed).
-    #[must_use]
-    pub fn build_canonical_message(
-        schema_version: u8,
-        canonical_san_bytes: &[u8],
-        issued_at: SystemTime,
-        nonce: &[u8; 32],
-    ) -> Vec<u8> {
-        let issued_at_ms = issued_at
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let mut buf = Vec::with_capacity(
-            CXI_ATTESTATION_SIG_DOMAIN.len() + 1 + canonical_san_bytes.len() + 8 + 32,
-        );
-        buf.extend_from_slice(CXI_ATTESTATION_SIG_DOMAIN);
-        buf.push(schema_version);
-        buf.extend_from_slice(canonical_san_bytes);
-        buf.extend_from_slice(&issued_at_ms.to_be_bytes());
-        buf.extend_from_slice(nonce);
-        buf
     }
 }
 
@@ -691,6 +603,9 @@ mod tests {
         fn valid_until_ms(&self) -> Option<u64> {
             None
         }
+        fn certificate(&self) -> Option<[u8; 32]> {
+            None
+        }
     }
 
     fn read_via_trait(p: &dyn RequestPrincipal) -> (String, BindingId, ConnectionId) {
@@ -722,117 +637,6 @@ mod tests {
             assert_eq!(got_binding, binding);
             assert_eq!(got_conn, ConnectionId(1));
         }
-    }
-
-    #[test]
-    fn cxi_attestation_envelope_postcard_roundtrip() {
-        let env = CxiAttestationEnvelope {
-            schema_version: CXI_ATTESTATION_SCHEMA_VERSION,
-            cert_chain_der: vec![vec![0x30, 0x82], vec![0x30, 0x83]],
-            canonical_san: "spiffe://kiseki/tenant/org-perf/workload/foo".into(),
-            issued_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000),
-            nonce: [0x77; 32],
-            signature: vec![0xAB; 64],
-        };
-        let bytes = postcard::to_allocvec(&env).expect("encode");
-        let decoded: CxiAttestationEnvelope = postcard::from_bytes(&bytes).expect("decode");
-        assert_eq!(env, decoded);
-    }
-
-    /// Domain-separator drift is the highest-leverage break in cxi —
-    /// any mismatch here invalidates every legitimate connection. Pin
-    /// the literal so a refactor that reformats the string also
-    /// breaks the test.
-    #[test]
-    fn cxi_attestation_domain_separator_is_pinned() {
-        assert_eq!(CXI_ATTESTATION_SIG_DOMAIN, b"kiseki/cxi-attestation/v1");
-    }
-
-    #[test]
-    fn cxi_attestation_canonical_message_is_deterministic() {
-        let env = CxiAttestationEnvelope {
-            schema_version: 1,
-            cert_chain_der: vec![],
-            canonical_san: "spiffe://kiseki/tenant/org-test/workload/x".into(),
-            issued_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000),
-            nonce: [0x42; 32],
-            signature: vec![],
-        };
-        let a = env.canonical_message();
-        let b = env.canonical_message();
-        assert_eq!(a, b, "canonical_message must be deterministic");
-        // Builder form (signer side) must produce the same bytes.
-        let c = CxiAttestationEnvelope::build_canonical_message(
-            env.schema_version,
-            env.canonical_san.as_bytes(),
-            env.issued_at,
-            &env.nonce,
-        );
-        assert_eq!(a, c, "instance and builder forms must match");
-    }
-
-    #[test]
-    fn cxi_attestation_canonical_message_layout() {
-        let san = b"spiffe://kiseki/test";
-        let nonce = [0x11; 32];
-        let issued_at =
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(0x0102_0304_0506_0708);
-        let bytes = CxiAttestationEnvelope::build_canonical_message(1, san, issued_at, &nonce);
-        // Expected layout: domain || version || san || issued_at_be8 || nonce.
-        let mut want = Vec::new();
-        want.extend_from_slice(b"kiseki/cxi-attestation/v1");
-        want.push(1);
-        want.extend_from_slice(san);
-        want.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
-        want.extend_from_slice(&nonce);
-        assert_eq!(bytes, want);
-    }
-
-    /// Differential-fuzz-by-hand: the canonical message MUST change
-    /// when any covered field changes — otherwise an attacker can
-    /// substitute (san, version, time, nonce) without invalidating the
-    /// signature.
-    #[test]
-    fn cxi_attestation_canonical_message_changes_on_any_field() {
-        let base = CxiAttestationEnvelope::build_canonical_message(
-            1,
-            b"san-a",
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1000),
-            &[0; 32],
-        );
-        let other_version = CxiAttestationEnvelope::build_canonical_message(
-            2,
-            b"san-a",
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1000),
-            &[0; 32],
-        );
-        let other_san = CxiAttestationEnvelope::build_canonical_message(
-            1,
-            b"san-b",
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1000),
-            &[0; 32],
-        );
-        let other_time = CxiAttestationEnvelope::build_canonical_message(
-            1,
-            b"san-a",
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1001),
-            &[0; 32],
-        );
-        let other_nonce = CxiAttestationEnvelope::build_canonical_message(
-            1,
-            b"san-a",
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1000),
-            &[1; 32],
-        );
-        assert_ne!(base, other_version);
-        assert_ne!(base, other_san);
-        assert_ne!(base, other_time);
-        assert_ne!(base, other_nonce);
-    }
-
-    #[test]
-    fn schema_version_pinned_at_one() {
-        assert_eq!(CXI_ATTESTATION_SCHEMA_VERSION, 1);
     }
 
     #[test]

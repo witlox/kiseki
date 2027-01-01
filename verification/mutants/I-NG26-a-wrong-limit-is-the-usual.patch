@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/sealed_link.rs
++++ b/crates/kiseki-server/src/sealed_link.rs
+@@ -67,8 +67,7 @@
+             None => Ok(default),
+             Some(set) => {
+                 let number = set.parse().ok().filter(|number| *number >= least);
+-                number
+-                    .ok_or_else(|| format!("{name} takes a number from {least} on, and not {set}"))
++                Ok::<_, String>(number.unwrap_or(default))
+             }
+         };
+         let limit = |name: &str, default: u32| {

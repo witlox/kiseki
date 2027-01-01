@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/limits.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/limits.rs
+@@ -71,7 +71,7 @@
+ /// A peer's address, as it is counted: one host has all of an IPv6 /64.
+ #[must_use]
+ pub fn host(address: IpAddr) -> IpAddr {
+-    match address.to_canonical() {
++    match address {
+         IpAddr::V6(v6) => {
+             let net = u128::from(v6) & !u128::from(u64::MAX);
+             IpAddr::V6(Ipv6Addr::from(net))

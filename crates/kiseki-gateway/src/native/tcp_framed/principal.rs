@@ -74,6 +74,9 @@ impl RequestPrincipal for TcpFramedPrincipal {
     fn valid_until_ms(&self) -> Option<u64> {
         self.shown.valid_until_ms()
     }
+    fn certificate(&self) -> Option<[u8; 32]> {
+        self.shown.certificate()
+    }
 }
 
 #[cfg(test)]

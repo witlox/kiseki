@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/tls_files.rs
++++ b/crates/kiseki-client/src/tls_files.rs
+@@ -113,7 +113,7 @@
+             return Err(wrong("it is not the key of the certificate"));
+         }
+         Proof::of(chain, name.as_str().to_owned(), &*both.key)
+-            .ok_or_else(|| wrong("a sealed link needs a certificate with an ECDSA key on P-256"))
++            .ok_or_else(|| wrong("no"))
+     }
+ 
+     fn useless(&self, why: impl std::fmt::Display) -> std::io::Error {

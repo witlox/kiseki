@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/limits.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/limits.rs
+@@ -155,7 +155,7 @@
+             waiting,
+             limits.queue,
+         );
+-        if is_admitted {
++        if !is_admitted {
+             return Ok(());
+         }
+         Err(if is_parked {

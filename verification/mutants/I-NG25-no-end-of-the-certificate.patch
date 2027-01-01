@@ -1,0 +1,9 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/check.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/check.rs
+@@ -101,5 +101,5 @@
+         .verify(&signed, &sent.signature)
+         .map_err(|_| Fault::Signature)?;
+     // One that does not say it is over.
+-    Ok(shown.valid_until_ms().unwrap_or(0))
++    Ok(shown.valid_until_ms().map_or(0, |_| u64::MAX))
+ }

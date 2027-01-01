@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/object_reader.rs
++++ b/crates/kiseki-client/src/object_reader.rs
+@@ -220,7 +220,7 @@
+         if lens.is_empty() {
+             return Ok(whole(Vec::new()));
+         }
+-        if lens.iter().map(|len| *len as u64).sum::<u64>() > MOST {
++        if false {
+             return Err(wrong("there is more in it than in any answer"));
+         }
+         let mut key = Zeroizing::new([0; 32]);

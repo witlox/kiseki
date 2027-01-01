@@ -157,6 +157,35 @@ This is acceptable for development but must not be used in production.
 
 ---
 
+## Sealed link
+
+For clients that [decrypt what they read](../api/cli.md#client-keys). The keys come over TLS, and the
+sealed content over a connection without TLS, for networks whose cards have none (ADR-056). **Tested over TCP, never
+run on CXI.** Without such a card there is little to gain: each end checks or makes a seal, 6.5 ms for 64 MiB in our measurement (in memory, one machine), where TLS would encrypt and decrypt.
+
+| Variable | Default | What |
+|---|---|---|
+| `KISEKI_NATIVE_SEALED_ADDR` | none: no sealed link | Where the node listens, `HOST:PORT`. The cluster needs TLS, or the node does not start |
+| `KISEKI_NATIVE_SEALED_ADVERTISE` | the same | What clients are told. Needed if the first is `0.0.0.0`, `[::]` or has port 0 |
+| `KISEKI_NATIVE_SEALED_ROOM_BYTES` | 1 GiB | How much sealed content the node keeps in memory until it is sent, at least 256 MiB. An answer has up to 64 MiB. One tenant gets up to half of it, and one user of it up to a third if nobody else has any: at 1 GiB eight and five such answers at once |
+| `KISEKI_NATIVE_SEALED_LINKS_PER_SOURCE` | 32 | Open links of a source |
+| `KISEKI_NATIVE_CXI_ATTEST_RATE_PER_SOURCE` | 100 | New links of a source in any 60 s |
+| `KISEKI_NATIVE_CXI_ATTEST_FAIL_THRESHOLD` | 10 | After so many failures one after another a source has to wait |
+| `KISEKI_NATIVE_CXI_ATTEST_COOLDOWN_MS` | 60000 | For so long |
+| `KISEKI_NATIVE_CXI_VERIFY_WORKERS` | 16 | Checks of certificates at once |
+| `KISEKI_NATIVE_CXI_VERIFY_QUEUE_DEPTH` | 64 | Checks that may wait |
+
+A source is a host and a tenant together. Where a hundred programs of one tenant read at once on one host, raise
+the limits for links. Programs that share a certificate and show no token count as one user, wherever they run: a large
+job needs more room at each node (`KISEKI_NATIVE_SEALED_ROOM_BYTES`; a hundred programs that each want 64 MiB at the same moment would need about 19 GiB), or a token for each program. Without room a
+client asks again every second, and gives up after a minute. A node does not start with a value that it does not understand.
+
+Clients need a certificate with an ECDSA key on P-256. Who listens on the link sees when and how much a tenant
+reads, how long each piece is, which pieces are equal, and the client's certificate. What they record stays
+openable with the keys of its chunks, also after a crypto-shred.
+
+---
+
 ## Client-side cache (ADR-031)
 
 A mount keeps what it reads on a disk if it is started with `--cache-dir`; its options, and what the

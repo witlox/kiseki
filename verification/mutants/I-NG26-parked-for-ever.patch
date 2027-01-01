@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/limits.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/limits.rs
+@@ -265,7 +265,7 @@
+             seen.failures += 1;
+             if seen.failures >= limits.failures {
+                 seen.failures = 0;
+-                seen.parked_until = Some(Instant::now() + limits.cooldown);
++                seen.parked_until = Some(Instant::now() + limits.cooldown * 1000);
+             }
+         });
+     }

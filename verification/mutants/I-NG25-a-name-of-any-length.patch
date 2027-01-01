@@ -1,0 +1,11 @@
+--- a/crates/kiseki-proto/src/attestation.rs
++++ b/crates/kiseki-proto/src/attestation.rs
+@@ -177,7 +177,7 @@
+     pub fn read(head: &Head, rest: &[u8]) -> Option<Self> {
+         let (mut chain, rest) = rest.split_at_checked(head.chain as usize)?;
+         let (signature, name) = rest.split_at_checked(head.signature as usize)?;
+-        if name.len() != head.name as usize {
++        if false {
+             return None;
+         }
+         let mut cert_chain_der = Vec::new();

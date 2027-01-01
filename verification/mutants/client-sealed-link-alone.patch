@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/bin/client/get.rs
++++ b/crates/kiseki-client/src/bin/client/get.rs
+@@ -40,7 +40,7 @@
+                 words.push(arg);
+             }
+         }
+-        if by_link && !opens_here {
++        if by_link && !opens_here && by_link != by_link {
+             return Err(
+                 "--sealed-link needs --decrypt-here: only sealed content goes over it".into(),
+             );

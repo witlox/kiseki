@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/check.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/check.rs
+@@ -84,7 +84,7 @@
+         return Err(Fault::OthersTicket);
+     }
+     let made = Duration::from_millis(sent.issued_at_ms);
+-    if made.abs_diff(since) > CLOCKS_DIFFER {
++    if since.saturating_sub(made) > CLOCKS_DIFFER {
+         return Err(Fault::Time);
+     }
+     let (_, leaf) =

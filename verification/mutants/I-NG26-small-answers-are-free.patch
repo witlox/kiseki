@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
+@@ -75,7 +75,7 @@
+     /// so the first ones cannot take all of it. And who has some already gets more only up to half
+     /// of what stays free, so nobody takes all that their tenant can have.
+     pub(crate) fn room(self: &Arc<Self>, tenant: OrgId, asker: Asker, bytes: u64) -> Option<Room> {
+-        let bytes = bytes.max(AT_LEAST);
++        let bytes = bytes.max(1);
+         let mut state = self.state.lock();
+         let used = state.used.checked_add(bytes)?;
+         let free = self.all.checked_sub(used)?;

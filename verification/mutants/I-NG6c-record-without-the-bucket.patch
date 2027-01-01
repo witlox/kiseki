@@ -1,10 +1,10 @@
 --- a/crates/kiseki-gateway/src/native/sealed.rs
 +++ b/crates/kiseki-gateway/src/native/sealed.rs
-@@ -52,7 +52,6 @@
-                 None
-             };
-             if let Some(why) = against {
--                saw(ns, None);
-                 refused();
-                 return Err(Status::failed_precondition(why));
-             }
+@@ -144,7 +144,6 @@
+             None
+         };
+         if let Some(why) = against {
+-            saw(ns, None);
+             refused();
+             return Err(Status::failed_precondition(why));
+         }

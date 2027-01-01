@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/aead.rs
++++ b/crates/kiseki-crypto/src/aead.rs
+@@ -53,7 +53,7 @@
+ /// Both sides know it, so it is not sent, and a piece in another's place does not pass.
+ fn at(place: u32) -> [u8; GCM_NONCE_LEN] {
+     let mut nonce = [0; GCM_NONCE_LEN];
+-    nonce[GCM_NONCE_LEN - 4..].copy_from_slice(&place.to_be_bytes());
++    nonce[GCM_NONCE_LEN - 4..].copy_from_slice(&(place & 0).to_be_bytes());
+     nonce
+ }
+ 

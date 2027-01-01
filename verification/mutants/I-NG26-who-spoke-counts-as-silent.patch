@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -200,7 +200,7 @@
+                 None
+             }
+         };
+-        self.silent.lock().connected.retain(|(of, ..)| *of != id);
++        let _ = id;
+         if let Some((head, tenant, attempt)) = begun {
+             let served = self.serves(&mut stream, peer, (head, tenant, attempt));
+             if let Err(Ends::With(answer)) = served.await {

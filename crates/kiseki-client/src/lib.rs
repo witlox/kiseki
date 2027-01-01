@@ -60,6 +60,8 @@ pub mod nfs_certificate;
 #[cfg(feature = "native")]
 pub mod object_reader;
 #[cfg(feature = "native")]
+pub mod sealed_link;
+#[cfg(feature = "native")]
 pub mod tls_files;
 #[cfg(feature = "native")]
 pub mod token_file;

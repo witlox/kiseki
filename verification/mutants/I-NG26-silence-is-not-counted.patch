@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -217,7 +217,6 @@
+     ) -> Result<(Head, OrgId, Attempt), Ends> {
+         let mut head = [0; Head::LEN];
+         let Ok(Ok(_)) = timeout(HEAD_WITHIN, stream.read_exact(&mut head)).await else {
+-            self.count_refused("silent");
+             return Err(Ends::Silently);
+         };
+         let head = Head::read(&head).ok_or_else(|| self.refused("version", Answer::Refused))?;

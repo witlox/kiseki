@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/sealed_link.rs
++++ b/crates/kiseki-client/src/sealed_link.rs
+@@ -102,7 +102,7 @@
+         if let Some((_, mut link)) = same {
+             // The node may have closed it, or the certificate is over: then a new one, which
+             // also gets a better answer.
+-            let said = tokio::time::timeout(OPEN_ANSWERS_WITHIN, present(&mut link, &ticket));
++            let said = tokio::time::timeout(GOOD_FOR * 3, present(&mut link, &ticket));
+             if matches!(said.await, Ok(Ok(Some(Answer::Taken)))) {
+                 return self.takes(address, link, lens).await;
+             }

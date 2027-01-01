@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/tickets.rs
+@@ -123,7 +123,7 @@
+     pub(crate) fn whose(&self, ticket: &Ticket) -> Option<OrgId> {
+         let mut state = self.state.lock();
+         let kept = state.kept.get_mut(ticket)?;
+-        if kept.made.elapsed() >= GOOD_FOR {
++        if kept.made.elapsed() >= GOOD_FOR * 1000 {
+             return None;
+         }
+         kept.is_presented = true;

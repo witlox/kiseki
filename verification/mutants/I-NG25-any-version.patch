@@ -1,0 +1,11 @@
+--- a/crates/kiseki-proto/src/attestation.rs
++++ b/crates/kiseki-proto/src/attestation.rs
+@@ -78,7 +78,7 @@
+         let (signature, rest) = rest.split_first_chunk()?;
+         let (name, rest) = rest.split_first_chunk()?;
+         let (issued_at_ms, rest) = rest.split_first_chunk()?;
+-        (*version == CXI_ATTESTATION_VERSION).then_some(Self {
++        (*version != 0).then_some(Self {
+             chain: u32::from_be_bytes(*chain),
+             signature: u32::from_be_bytes(*signature),
+             name: u32::from_be_bytes(*name),

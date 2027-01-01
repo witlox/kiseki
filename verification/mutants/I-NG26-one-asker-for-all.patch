@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed.rs
++++ b/crates/kiseki-gateway/src/native/sealed.rs
+@@ -38,7 +38,7 @@
+     let named = |name: String| Asker::Known(Arc::from(name));
+     match (by.who.identity(), by.principal.certificate()) {
+         (Some(who), _) => named(format!("{}#{}", who.issuer, who.subject)),
+-        (None, Some(certificate)) => Asker::With(certificate),
++        (None, Some(_)) => Asker::With([0; 32]),
+         (None, None) => named(by.principal.cert_san_canonical().to_owned()),
+     }
+ }

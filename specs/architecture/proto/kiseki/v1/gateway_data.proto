@@ -89,6 +89,9 @@ service GatewayDataService {
   // and refused in a bucket that the two admins did not open for it, and on a connection whose
   // client certificate TLS did not check.
   rpc ReadSealed(ReadSealedRequest) returns (ReadSealedResponse);
+  // The same without the ciphertext, which the client then gets over this node's sealed link for
+  // the ticket in the answer (ADR-056). By the framed binding only.
+  rpc ReadSealedKeys(ReadSealedRequest) returns (ReadSealedKeysResponse);
 
   // ===== Key state for client-side caches (I-CC12, ADR-031 §7) =====
   // Whether the caller's own tenant still has its keys. A client that
@@ -544,6 +547,29 @@ message SealedPiece {
   bytes tag = 6;
   bytes ciphertext = 7;
   bytes dek = 8;
+}
+
+message ReadSealedKeysResponse {
+  Etag etag = 1;
+  uint64 size = 2;
+  // Without a gap between them, as in ReadSealedResponse. If there are none, there is no ticket.
+  repeated SealedKey pieces = 3;
+  // 32 random bytes, good once and for ten seconds.
+  bytes ticket = 4;
+  // HOST:PORT of this node's sealed link, which has the ciphertexts, in the order of the pieces.
+  string address = 5;
+  // The key of the seals. It is random, and of this answer only.
+  bytes seal_key = 6;
+}
+
+message SealedKey {
+  // Its ciphertext is empty.
+  SealedPiece piece = 1;
+  // How long the ciphertext is.
+  uint32 stored = 2;
+  // The tag of AES-256-GCM over no content, with the ciphertext as the data that goes along, under
+  // `seal_key`. The nonce is the number of the piece in the answer, from 0, big-endian in 12 bytes.
+  bytes seal = 3;
 }
 
 message GetObjectChunk {

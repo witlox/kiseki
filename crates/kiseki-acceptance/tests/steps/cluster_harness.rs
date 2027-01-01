@@ -1524,6 +1524,10 @@ fn spawn_with_env(
         cmd.env("KISEKI_CA_PATH", &node.ca)
             .env("KISEKI_CERT_PATH", &node.cert)
             .env("KISEKI_KEY_PATH", &node.key)
+            .env(
+                "KISEKI_NATIVE_SEALED_ADDR",
+                format!("127.0.0.1:{}", ports.sealed_link),
+            )
             // ADR-038 §D4.2.4: plaintext NFS is single-tenant only, and a
             // TLS cluster admits tenants by certificate, so it serves NFS
             // over TLS (the node refuses to start with the fallback flags).

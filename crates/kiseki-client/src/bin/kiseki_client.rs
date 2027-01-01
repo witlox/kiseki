@@ -231,6 +231,9 @@ GET (--endpoint, --ca, --cert, --key and --token-file as for a mount):
                              decrypt it in this program. Only in a bucket where an admin
                              of the tenant and one of the cluster allow it, and only over
                              TLS. If it is refused the command fails
+    --sealed-link            With --decrypt-here: only the keys come over TLS, and the
+                             sealed content over the nodes' sealed links, without TLS.
+                             Needs a certificate with an ECDSA key on P-256
 
 STAGE (fetches a dataset before a job, for the mount of the job; --endpoint, --ca,
 --cert, --key, --token-file and --namespace as for a mount, and as the same user):

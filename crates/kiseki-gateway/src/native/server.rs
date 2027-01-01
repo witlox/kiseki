@@ -93,6 +93,8 @@ pub struct ServerImpl {
     asking: Arc<crate::places::Places<OrgId>>,
     /// Where each request is recorded (I-NG7). `None` in a client's own process.
     pub(super) recording: Option<Arc<crate::recording::Edge>>,
+    /// ADR-056.
+    pub(super) sealed_link: Option<Arc<super::sealed_link::SealedLink>>,
     /// What clients may keep of what they read.
     cache: Arc<dyn CacheRules>,
 }
@@ -160,6 +162,7 @@ impl ServerImpl {
             passes: Arc::new(crate::nfs_pass::NoPasses),
             asking: Arc::new(crate::places::Places::new(crate::places::OF_A_TENANT)),
             recording: None,
+            sealed_link: None,
             cache: Arc::new(crate::cache_rules::NoRules),
         }
     }
@@ -168,6 +171,13 @@ impl ServerImpl {
     #[must_use]
     pub fn with_recording(mut self, edge: Option<Arc<crate::recording::Edge>>) -> Self {
         self.recording = edge;
+        self
+    }
+
+    /// What clients decrypt themselves they may also fetch over `link`.
+    #[must_use]
+    pub fn with_sealed_link(mut self, link: Option<Arc<super::sealed_link::SealedLink>>) -> Self {
+        self.sealed_link = link;
         self
     }
 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/pieces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/pieces.rs
+@@ -168,7 +168,7 @@
+         let size = usize::try_from(comp.size).unwrap_or(usize::MAX);
+         let start = usize::try_from(req.offset).unwrap_or(usize::MAX);
+         let wanted = that_fit(pieces_at(&comp, start, size));
+-        if !wanted.is_empty() && !has_room(wanted.iter().map(PieceAt::stored).sum()) {
++        if !has_room(wanted.iter().map(PieceAt::stored).sum()) && false {
+             return Err(GatewayError::ServiceUnavailable(
+                 "this node keeps too much that is not fetched yet; try again".into(),
+             ));

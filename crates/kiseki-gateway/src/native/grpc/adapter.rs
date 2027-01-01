@@ -514,6 +514,18 @@ impl GatewayDataService for GrpcAdapter {
             .map(Response::new)
     }
 
+    async fn read_sealed_keys(
+        &self,
+        request: Request<np::ReadSealedRequest>,
+    ) -> Result<Response<np::ReadSealedKeysResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .read_sealed_keys(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
     // ----- Key state -----
 
     async fn get_tenant_key_state(

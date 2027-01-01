@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/sealed_link/mod.rs
++++ b/crates/kiseki-gateway/src/native/sealed_link/mod.rs
+@@ -353,7 +353,7 @@
+         }
+         stream.flush().await
+     };
+-    Ok(timeout(sent_within(bytes), sent).await??)
++    Ok(timeout(sent_within(bytes) * 1000, sent).await??)
+ }
+ 
+ fn now_ms() -> u64 {
