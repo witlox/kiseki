@@ -9,7 +9,6 @@
 #![allow(
     unused_variables,
     unused_imports,
-    dead_code,
     unused_mut,
     clippy::needless_pass_by_value,
     clippy::too_many_lines,
@@ -121,13 +120,11 @@ pub struct KisekiWorld {
     /// The file that a scenario locks over `NFSv4`.
     pub nfs4_file: Option<kiseki_gateway::nfs_ops::FileHandle>,
     pub last_read_data: Option<Vec<u8>>,
-    pub last_epoch: Option<u64>,
     pub last_sequence: Option<SequenceNumber>,
     pub last_shard_id: Option<ShardId>,
     pub last_chunk_id: Option<ChunkId>,
     pub last_composition_id: Option<CompositionId>,
     pub last_view_id: Option<ViewId>,
-    pub last_workflow_ref: Option<WorkflowRef>,
     pub last_extent: Option<Extent>,
     /// Raw wire-protocol response bytes from the most recent ONC RPC
     /// / NFS COMPOUND / S3 HTTP call issued by a When-step. Populated
@@ -157,7 +154,6 @@ pub struct KisekiWorld {
     pub tenant_ids: HashMap<String, OrgId>,
     pub namespace_ids: HashMap<String, NamespaceId>,
     pub view_ids: HashMap<String, ViewId>,
-    pub workflow_names: HashMap<String, WorkflowRef>,
 
     // --- Server harness (@integration steps only) ---
     /// Running kiseki-server + network clients. Started lazily.
@@ -215,13 +211,11 @@ impl KisekiWorld {
             last_error: None,
             nfs4_file: None,
             last_read_data: None,
-            last_epoch: None,
             last_sequence: None,
             last_shard_id: None,
             last_chunk_id: None,
             last_composition_id: None,
             last_view_id: None,
-            last_workflow_ref: None,
             last_extent: None,
             last_response: None,
             last_http_status: None,
@@ -232,7 +226,6 @@ impl KisekiWorld {
             tenant_ids: HashMap::new(),
             namespace_ids: HashMap::new(),
             view_ids: HashMap::new(),
-            workflow_names: HashMap::new(),
             server: None,
         }
     }

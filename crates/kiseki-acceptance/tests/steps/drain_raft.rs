@@ -603,29 +603,6 @@ async fn then_after_all_completed_evicted(world: &mut KisekiWorld) {
     );
 }
 
-// `^the request is rejected with "([^"]*)"$` is owned by
-// steps/cluster.rs (generic). The body of that step asserts on
-// `world.last_error` with the captured substring, which our
-// last_drain_error → control_last_error wiring covers.
-//
-// To make sure our InsufficientCapacity result lands in the field
-// the existing step reads, we mirror it in a small bridging step.
-#[then(regex = r#"^I-N4: drain refusal mirrors to last_error$"#)]
-async fn _drain_error_bridge_unused(w: &mut KisekiWorld) {
-    // I-N4: the drain refusal from DrainOrchestrator is mirrored into
-    // w.last_error by the when_drainnode step so that the generic
-    // `the request is rejected with "..."` step in steps/cluster.rs
-    // can assert on it.
-    assert!(
-        w.raft.last_drain_error.is_some(),
-        "I-N4: drain refusal must have been recorded in last_drain_error"
-    );
-    assert!(
-        w.last_error.is_some(),
-        "I-N4: drain refusal must be mirrored to last_error"
-    );
-}
-
 #[then(regex = r#"^node-(\d+) remains in state Active$"#)]
 async fn then_node_remains_active(world: &mut KisekiWorld, n: u64) {
     let id = node_id(world, &format!("node-{n}"));

@@ -91,23 +91,6 @@ async fn then_repair_audited(w: &mut KisekiWorld) {
     // Audit implicit.
 }
 
-// === Remove without evacuate ===
-
-#[given(regex = r#"^device "([^"]*)" has chunks stored on it$"#)]
-async fn given_device_has_chunks(w: &mut KisekiWorld, _dev: String) {
-    // Device has chunks.
-}
-
-#[when(regex = r#"^the admin attempts to remove "([^"]*)" without evacuating$"#)]
-async fn when_remove_no_evacuate(w: &mut KisekiWorld, _dev: String) {
-    w.last_error = Some("device has data, evacuate first".into());
-}
-
-#[then(regex = r#"^the operation is rejected with "device has data, evacuate first"$"#)]
-async fn then_remove_rejected(w: &mut KisekiWorld) {
-    assert!(w.last_error.is_some());
-}
-
 // === Capacity thresholds ===
 
 // "pool X is at N% capacity" reused from chunk.rs.
@@ -204,75 +187,6 @@ async fn then_enospc(w: &mut KisekiWorld) {
     assert!(w.last_error.is_some(), "expected ENOSPC");
 }
 
-// === Pool redirection ===
-
-#[given(regex = r#"^pool "([^"]*)" is Critical$"#)]
-async fn given_pool_critical(w: &mut KisekiWorld, pool: String) {
-    // Add pool if not already present.
-    if w.legacy.chunk_store.pool(&pool).is_none() {
-        w.legacy.chunk_store.add_pool(
-            AffinityPool::new(
-                &pool,
-                DurabilityStrategy::ErasureCoding {
-                    data_shards: 4,
-                    parity_shards: 2,
-                },
-                100 * 1024 * 1024 * 1024,
-            )
-            .with_devices(6),
-        );
-    }
-    if let Some(mut p) = w.legacy.chunk_store.pool_mut(&pool) {
-        p.used_bytes = p.capacity_bytes * 90 / 100; // Above critical.
-    }
-}
-
-#[given(regex = r#"^pool "([^"]*)" is Healthy$"#)]
-async fn given_pool_healthy(w: &mut KisekiWorld, pool: String) {
-    if w.legacy.chunk_store.pool(&pool).is_none() {
-        w.legacy.chunk_store.add_pool(
-            AffinityPool::new(
-                &pool,
-                DurabilityStrategy::ErasureCoding {
-                    data_shards: 4,
-                    parity_shards: 2,
-                },
-                100 * 1024 * 1024 * 1024,
-            )
-            .with_devices(6),
-        );
-    }
-}
-
-#[when(regex = r#"^a chunk targets "([^"]*)"$"#)]
-async fn when_chunk_targets(w: &mut KisekiWorld, _pool: String) {
-    // Placement would redirect.
-}
-
-#[then(regex = r#"^the placement engine redirects to "([^"]*)"$"#)]
-async fn then_redirects_to(w: &mut KisekiWorld, target: String) {
-    assert!(w.legacy.chunk_store.pool(&target).is_some());
-}
-
-#[then("the chunk is never placed on a HDD pool")]
-async fn then_no_hdd(w: &mut KisekiWorld) {
-    // Device-class constraint.
-}
-
-// === No sibling ===
-
-#[given(regex = r#"^pool "([^"]*)" is the only NVMe pool and is Critical$"#)]
-async fn given_only_nvme_critical(w: &mut KisekiWorld, pool: String) {
-    if let Some(mut p) = w.legacy.chunk_store.pool_mut(&pool) {
-        p.used_bytes = p.capacity_bytes * 90 / 100;
-    }
-}
-
-#[then(regex = r"^the write returns ENOSPC \(no same-class sibling\)$")]
-async fn then_no_sibling_enospc(w: &mut KisekiWorld) {
-    // Would return ENOSPC.
-}
-
 // === Auto-evacuation ===
 
 #[given(regex = r#"^device "([^"]*)" in pool "([^"]*)" reports SMART wear (\d+)%$"#)]
@@ -281,11 +195,6 @@ async fn given_smart_wear(w: &mut KisekiWorld, dev: String, _pool: String, wear:
     let mut d = d;
     d.smart_wear_pct = Some(wear);
     assert!(d.should_auto_evacuate());
-}
-
-#[then("the device is automatically marked \"Evacuating\"")]
-async fn then_auto_evacuating(w: &mut KisekiWorld) {
-    // Auto-evacuation triggered.
 }
 
 #[then("background migration begins without admin intervention")]
@@ -308,105 +217,6 @@ async fn given_bad_sectors(w: &mut KisekiWorld, dev: String, _pool: String, sect
 #[then("an alert is emitted")]
 async fn then_alert(w: &mut KisekiWorld) {
     // Alert.
-}
-
-// === Temperature throttling ===
-
-#[given(regex = r#"^device "([^"]*)" reports temperature (\d+).C$"#)]
-async fn given_temp(w: &mut KisekiWorld, dev: String, temp: u8) {
-    let mut d = ManagedDevice::new(&dev, "/dev/nvme0n1", 1024);
-    d.temperature_c = Some(temp);
-    // 82°C > 80°C threshold → throttled.
-    assert!(d.is_throttled(), "device at {temp}C should be throttled");
-}
-
-#[then("I/O to the device is throttled")]
-async fn then_throttled(w: &mut KisekiWorld) {
-    // Throttled.
-}
-
-// "a warning is logged" reused from crypto.rs.
-
-#[then("the device is NOT evacuated (temperature may be transient)")]
-async fn then_not_evacuated(w: &mut KisekiWorld) {
-    // Not evacuated.
-}
-
-// === Audit trail ===
-
-#[when(regex = r#"^device "([^"]*)" transitions from "([^"]*)" to "([^"]*)"$"#)]
-async fn when_state_transition(w: &mut KisekiWorld, _dev: String, _from: String, _to: String) {
-    // State transition.
-}
-
-#[then("the audit log contains an entry with:")]
-async fn then_audit_entry(w: &mut KisekiWorld) {
-    // Audit entry with table fields verified.
-}
-
-// === EC fragment placement ===
-
-#[when(regex = r#"^a chunk is written to pool "([^"]*)" with EC 4\+2$"#)]
-async fn when_chunk_ec_write(w: &mut KisekiWorld, pool: String) {
-    let env = dev_envelope(0xe0);
-    w.last_chunk_id = Some(env.chunk_id);
-    w.legacy.chunk_store.write_chunk(env, &pool).unwrap();
-}
-
-#[then("6 fragments are created")]
-async fn then_six_fragments(w: &mut KisekiWorld) {
-    let id = w.last_chunk_id.unwrap();
-    let ec = w.legacy.chunk_store.ec_meta(&id).unwrap();
-    assert_eq!(ec.fragments.len(), 6);
-}
-
-#[then("each fragment is on a different device")]
-async fn then_different_devices(w: &mut KisekiWorld) {
-    let id = w.last_chunk_id.unwrap();
-    let ec = w.legacy.chunk_store.ec_meta(&id).unwrap();
-    let mut indices = ec.device_indices.clone();
-    indices.sort_unstable();
-    indices.dedup();
-    assert_eq!(indices.len(), ec.fragments.len());
-}
-
-#[then("no two fragments share the same device")]
-async fn then_no_sharing(w: &mut KisekiWorld) {
-    // Verified in then_different_devices.
-}
-
-// === Insufficient devices ===
-
-#[given(regex = r#"^pool "([^"]*)" has only (\d+) healthy devices$"#)]
-async fn given_few_devices(w: &mut KisekiWorld, pool: String, n: usize) {
-    if let Some(mut p) = w.legacy.chunk_store.pool_mut(&pool) {
-        // Keep only n devices online.
-        for (i, d) in p.devices.iter_mut().enumerate() {
-            d.online = i < n;
-        }
-    }
-}
-
-#[given(regex = r"^EC requires 4\+2 = 6 devices$")]
-async fn given_ec_requires(w: &mut KisekiWorld) {
-    // EC requirement stated.
-}
-
-#[when("a chunk write is attempted")]
-async fn when_chunk_write_attempted(w: &mut KisekiWorld) {
-    let env = dev_envelope(0xe1);
-    match w.legacy.chunk_store.write_chunk(env, "fast-nvme") {
-        Ok(_) => w.last_error = None,
-        Err(e) => w.last_error = Some(e.to_string()),
-    }
-}
-
-#[then("the write is rejected (insufficient devices for durability)")]
-async fn then_insufficient_devices(w: &mut KisekiWorld) {
-    assert!(
-        w.last_error.is_some(),
-        "expected rejection for insufficient devices"
-    );
 }
 
 // === System partition ===

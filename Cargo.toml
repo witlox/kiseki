@@ -132,7 +132,6 @@ kiseki-advisory = { path = "crates/kiseki-advisory", version = "2026.43.0" }
 kiseki-gateway = { path = "crates/kiseki-gateway", version = "2026.43.0" }
 kiseki-client = { path = "crates/kiseki-client", version = "2026.43.0" }
 kiseki-control = { path = "crates/kiseki-control", version = "2026.43.0" }
-kiseki-server = { path = "crates/kiseki-server", version = "2026.43.0" }
 kiseki-tracing = { path = "crates/kiseki-tracing", version = "2026.43.0" }
 
 # --- Core ---
@@ -142,7 +141,6 @@ uuid = { version = "1", features = ["v4", "v5", "serde"] }
 zeroize = { version = "1", features = ["derive"] }
 aws-lc-rs = { version = "1", features = ["alloc"] }
 base64 = "0.23"
-flate2 = "1"
 serde_json = "1"
 x509-parser = "0.18"
 libc = "0.2"
@@ -224,7 +222,6 @@ reed-solomon-erasure = "6"
 # --- Testing ---
 proptest = "1"
 cucumber = "0.23"
-tokio-test = "0.4"
 
 [profile.release]
 opt-level = 3

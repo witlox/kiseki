@@ -2536,7 +2536,6 @@ dependencies = [
  "kiseki-block",
  "kiseki-chunk",
  "kiseki-chunk-cluster",
- "kiseki-client",
  "kiseki-common",
  "kiseki-composition",
  "kiseki-control",

@@ -44,13 +44,6 @@ use crate::KisekiWorld;
 // Helpers
 // ---------------------------------------------------------------------
 
-fn cluster_guard(w: &mut KisekiWorld) -> &mut tokio::sync::OwnedMutexGuard<ClusterHarness> {
-    w.native
-        .cluster_guard
-        .as_mut()
-        .expect("BDD: `cluster_guard` accessed before `Given a Kiseki cluster with tenant ...`")
-}
-
 pub(super) fn cluster_ref(w: &KisekiWorld) -> &ClusterHarness {
     w.native
         .cluster_guard

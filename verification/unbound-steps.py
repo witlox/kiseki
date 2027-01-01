@@ -18,8 +18,8 @@ third set -- 16 steps covering the whole `AccessRequest` approve/deny
 lifecycle -- had never been bound, so the I-T1 `can_access` gate was
 unexercised by the suite.
 
-This is a ratchet, not a hard zero: the count is large and shrinking it is
-its own work. The ceiling may only go down.
+There is none since 2027-01-02, when 1,682 of 3,794 definitions were taken out,
+and there may be none.
 
 Matching is deliberately generous, so the number is a floor:
   - a plain-string step attribute must match a Gherkin line exactly;
@@ -40,7 +40,6 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FEATURES = ROOT / "specs" / "features"
 STEPS = ROOT / "crates" / "kiseki-acceptance" / "tests" / "steps"
-CEILING = pathlib.Path(__file__).resolve().parent / "unbound-steps-ceiling.txt"
 
 STEP_LINE = re.compile(r"^(?:Given|When|Then|And|But)\s+(.*)$")
 STEP_ATTR = re.compile(
@@ -124,42 +123,15 @@ def main() -> int:
     print(f"unbound-steps: {len(defs)} definitions, {len(lines)} gherkin lines "
           f"(outlines expanded), {count} unreachable")
 
-    if "--list" in sys.argv:
-        by_file: dict[str, list[tuple[int, str, str]]] = {}
-        for path, line, kind, body in unbound:
-            by_file.setdefault(path.name, []).append((line, kind, body))
-        for name in sorted(by_file, key=lambda n: -len(by_file[n])):
-            print(f"\n--- {name} ({len(by_file[name])}) ---")
-            for line, kind, body in sorted(by_file[name]):
-                print(f"  :{line:<5} {kind:<5} {body[:100]}")
-
-    if not CEILING.exists():
-        print(f"unbound-steps: FAIL -- missing ceiling file {CEILING}")
-        return 1
-    ceiling = int(
-        next(
-            l for l in CEILING.read_text().splitlines()
-            if l.strip() and not l.lstrip().startswith("#")
-        ).strip()
-    )
-
-    if count > ceiling:
+    for path, line, kind, body in unbound:
+        print(f"  {path.name}:{line} {kind} {body[:100]}")
+    if unbound:
         print(
-            f"unbound-steps: FAIL -- {count} unreachable step definitions, "
-            f"ceiling is {ceiling}. A new step definition that no scenario "
-            f"binds is dead code: bind it to a scenario, or if the behaviour "
-            f"is unbuilt make the step fail loudly and tag the scenario "
-            f"@deferred-feature. Run with --list to see them."
+            "unbound-steps: FAIL -- no scenario binds the definitions above. "
+            "Bind each to a scenario, or take it out."
         )
         return 1
-    if count < ceiling:
-        print(
-            f"unbound-steps: FAIL -- {count} unreachable, ceiling is "
-            f"{ceiling}. The ceiling only ratchets down: lower it to "
-            f"{count} in {CEILING.name} in the same commit."
-        )
-        return 1
-    print(f"unbound-steps: OK ({count} unreachable, at the ceiling)")
+    print("unbound-steps: OK")
     return 0
 
 

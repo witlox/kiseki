@@ -286,7 +286,6 @@ verification/
 ├── invariant-attribution-allow.txt                # Shrink-only baseline of unsupported claims (re-baseline after narrowing a row)
 ├── unit-source-integrity.py                       # `make check` gate: each unit still compiles standalone & matches its receipt's source digests
 ├── unbound-steps.py                               # `make check` gate: no new BDD step definition is unreachable from every scenario
-├── unbound-steps-ceiling.txt                      # Shrink-only ceiling for the above
 ├── self-witnessing-steps.py                       # `make check` gate: no BDD Then step asserts on state it wrote itself
 ├── self-witnessing-inert-baseline.txt             # Baseline for the above
 ├── inplace_shard_inline_threshold/                # Unit 1:  crates/kiseki-log/src/shard_inline_threshold.rs
