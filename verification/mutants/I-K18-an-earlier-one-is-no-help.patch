@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/filling.rs
++++ b/crates/kiseki-server/src/own_keys/filling.rs
+@@ -137,7 +137,7 @@
+         let mut why = Status::failed_precondition(
+             "no configuration that is in force has a share that was recorded",
+         );
+-        for of in all.filter_map(Adopted::read).filter(is_known) {
++        for of in all.take(1).filter_map(Adopted::read).filter(is_known) {
+             match within(self.vault.open(tenant, &of.config, &of.share)).await {
+                 Ok(share) => return Ok(share),
+                 Err(not) => why = not,

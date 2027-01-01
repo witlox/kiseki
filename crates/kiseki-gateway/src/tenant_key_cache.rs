@@ -32,6 +32,10 @@ pub const MAX_TTL: Duration = Duration::from_secs(300);
 /// I-K15 default.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
 
+/// The least for a tenant with a key of its own (ADR-028 "As built", P8): what opens its keys
+/// takes some seconds to answer, and the time counts from the question.
+pub const MIN_TTL_OWN_KEY: Duration = Duration::from_secs(15);
+
 /// Clamp `ttl` into I-K15's range.
 #[must_use]
 pub fn clamp_ttl(ttl: Duration) -> Duration {
@@ -83,6 +87,8 @@ pub struct TenantKeyMaterial {
     root: LockedSecret32,
     /// Derived from `root`, so names expire with it (I-L7, I-K15).
     names: NameKeys,
+    /// The tenant has a key of its own: see [`Self::of_own_key`].
+    own_key: Option<Duration>,
 }
 
 impl std::fmt::Debug for TenantKeyMaterial {
@@ -109,6 +115,7 @@ impl TenantKeyMaterial {
                 .map(|(e, k)| (e, LockedSecret32::new(k)))
                 .collect(),
             names: name_keys(&root)?,
+            own_key: None,
             root: LockedSecret32::new(root),
         })
     }
@@ -132,8 +139,28 @@ impl TenantKeyMaterial {
         Ok(Self {
             keks,
             names: name_keys(root)?,
+            own_key: None,
             root: LockedSecret32::new(*root),
         })
+    }
+
+    /// The tenant has a key of its own (ADR-028), and its provider was asked for the share in
+    /// these `before` they were fetched. They have to be given up as much earlier.
+    #[must_use]
+    pub fn of_own_key(mut self, before: Duration) -> Self {
+        self.own_key = Some(before);
+        self
+    }
+
+    /// For how long they may be used if that is `ttl` by the configuration.
+    fn ttl(&self, ttl: Duration) -> Duration {
+        self.own_key.map_or(ttl, |_| ttl.max(MIN_TTL_OWN_KEY))
+    }
+
+    /// When the oldest answer that they come from was asked for, if they were fetched at `at`.
+    fn asked(&self, at: Instant) -> Instant {
+        at.checked_sub(self.own_key.unwrap_or_default())
+            .unwrap_or(at)
     }
 
     /// The newest KEK.
@@ -485,8 +512,9 @@ impl TenantKeyCache {
     ) -> Result<(Arc<TenantKeyMaterial>, Instant), DeltaCodecError> {
         let now = (self.clock)();
         if let Some((at, keys)) = self.lock().get(&tenant) {
-            if now.saturating_duration_since(*at) < self.ttl {
-                return Ok((Arc::clone(keys), *at + self.ttl));
+            let ttl = keys.ttl(self.ttl);
+            if now.saturating_duration_since(*at) < ttl {
+                return Ok((Arc::clone(keys), *at + ttl));
             }
         }
         self.refetch(tenant).await
@@ -534,18 +562,44 @@ impl TenantKeyCache {
                     self.lock().remove(&tenant);
                     return Err(e);
                 }
-                let keys = Arc::new(keys);
-                self.lock().insert(tenant, (at, Arc::clone(&keys)));
-                self.expire_at_ttl(tenant, at);
-                Ok((keys, at + self.ttl))
+                let (keys, until) = self.keep(tenant, at, keys);
+                // The answer may have taken longer than it is good for.
+                if until <= (self.clock)() {
+                    self.lock().remove(&tenant);
+                    return Err(DeltaCodecError::KeyUnavailable);
+                }
+                Ok((keys, until))
             }
             Err(e) => {
-                // Past the TTL (or on a shred) the old entry must not
-                // serve again.
-                self.lock().remove(&tenant);
+                // On a shred, or past the TTL, the old entry must not serve again. Before, it
+                // may: this was asked for a newer epoch, and no answer says nothing about the
+                // keys that are here.
+                let now = (self.clock)();
+                let mut entries = self.lock();
+                let is_over = |(at, keys): &(Instant, Arc<TenantKeyMaterial>)| {
+                    now.saturating_duration_since(*at) >= keys.ttl(self.ttl)
+                };
+                if e == DeltaCodecError::TenantShredded || entries.get(&tenant).is_some_and(is_over)
+                {
+                    entries.remove(&tenant);
+                }
                 Err(e)
             }
         }
+    }
+
+    /// Hold `keys`, which were asked for at `at`.
+    fn keep(
+        &self,
+        tenant: OrgId,
+        at: Instant,
+        keys: TenantKeyMaterial,
+    ) -> (Arc<TenantKeyMaterial>, Instant) {
+        let (at, ttl) = (keys.asked(at), keys.ttl(self.ttl));
+        let keys = Arc::new(keys);
+        self.lock().insert(tenant, (at, Arc::clone(&keys)));
+        self.expire_at_ttl(tenant, at, ttl);
+        (keys, at + ttl)
     }
 
     /// I-CC12: asks the key source whether `tenant` still has its keys, and
@@ -567,17 +621,29 @@ impl TenantKeyCache {
                 return s.answer.map(|()| age);
             }
         }
-        let answer = self.fetcher.fetch(tenant).await.map(drop);
+        let answer = self.fetcher.fetch(tenant).await;
         let answered = (self.clock)();
+        let asked = answer.as_ref().map_or(now, |keys| keys.asked(now));
         *state = Some(KeyStateAnswer {
-            asked: now,
+            asked,
             answered,
-            answer,
+            answer: answer.as_ref().map(|_| ()).map_err(|e| *e),
         });
-        if answer == Err(DeltaCodecError::TenantShredded) {
-            self.lock().remove(&tenant);
+        match answer {
+            // What was just answered holds for the keys that are here too, or a tenant whose
+            // provider takes long would be asked twice for the same.
+            Ok(keys) if keys.mlocked() && self.is_resident(tenant) => {
+                self.keep(tenant, now, keys);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if e == DeltaCodecError::TenantShredded {
+                    self.lock().remove(&tenant);
+                }
+                return Err(e);
+            }
         }
-        answer.map(|()| answered.saturating_duration_since(now))
+        Ok(answered.saturating_duration_since(asked))
     }
 
     /// Whether `tenant`'s keys are in memory (tests, I-K15).
@@ -590,14 +656,15 @@ impl TenantKeyCache {
     /// whether or not the tenant is read again, so a shredded tenant's KEK
     /// does not stay in memory. A newer entry (a refetch) is left alone.
     /// Outside a Tokio runtime the entry expires on its next access only.
-    fn expire_at_ttl(&self, tenant: OrgId, at: Instant) {
+    fn expire_at_ttl(&self, tenant: OrgId, at: Instant, ttl: Duration) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let entries = Arc::downgrade(&self.entries);
-        let ttl = self.ttl;
+        // Some of it is over already.
+        let left = (at + ttl).saturating_duration_since((self.clock)());
         rt.spawn(async move {
-            tokio::time::sleep(ttl).await;
+            tokio::time::sleep(left).await;
             if let Some(entries) = entries.upgrade() {
                 let mut map = lock_entries(&entries);
                 if map.get(&tenant).is_some_and(|(t, _)| *t == at) {

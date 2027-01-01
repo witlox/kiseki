@@ -66,6 +66,8 @@ pub struct MtlsCerts {
     /// CA issuer kept around so additional kiseki-tenant certs can be
     /// minted at scenario time without re-deriving the chain.
     ca_issuer: Mutex<Issuer<'static, KeyPair>>,
+    ca_params: CertificateParams,
+    ca_key_pem: String,
     /// Registry of `tenant_id → TenantClientCert`. Filled by
     /// `mint_kiseki_tenant_cert(tenant_id)`.
     kiseki_tenant_certs: Mutex<std::collections::HashMap<String, TenantClientCert>>,
@@ -94,7 +96,8 @@ impl MtlsCerts {
         let ca_pem_path = dir_path.join("ca.pem");
         let ca_pem_text = ca_cert.pem();
         std::fs::write(&ca_pem_path, &ca_pem_text).unwrap();
-        let issuer = Issuer::new(ca_params, ca_key);
+        let ca_key_pem = ca_key.serialize_pem();
+        let issuer = Issuer::new(ca_params.clone(), ca_key);
 
         // 2. Per-node fabric certs.
         let mut nodes = std::collections::BTreeMap::new();
@@ -175,8 +178,26 @@ impl MtlsCerts {
             tenant_cert_path,
             tenant_key_path,
             ca_issuer: Mutex::new(issuer),
+            ca_params,
+            ca_key_pem,
             kiseki_tenant_certs: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Who signs as this CA does.
+    pub(super) fn issuer(&self) -> Issuer<'static, KeyPair> {
+        let key = KeyPair::from_pem(&self.ca_key_pem).unwrap();
+        Issuer::new(self.ca_params.clone(), key)
+    }
+
+    /// A certificate for a server at `localhost`, and its key.
+    pub(super) fn of_a_server(&self, name: &str) -> (String, String) {
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let named = &mut params.distinguished_name;
+        named.push(rcgen::DnType::CommonName, name);
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer()).unwrap();
+        (cert.pem(), key.serialize_pem())
     }
 
     /// CA PEM text — used to configure rustls clients with this CA as

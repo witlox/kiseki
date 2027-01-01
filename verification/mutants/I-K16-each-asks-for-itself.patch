@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -361,7 +361,7 @@
+                 Err(_) => last.answered.elapsed() < FAILURE_SERVES,
+             };
+             // Who came while it was asked shares the answer, however long that took.
+-            if serves || last.answered >= came {
++            if serves {
+                 return last.answer.clone().map(|share| (share, last.asked));
+             }
+         }

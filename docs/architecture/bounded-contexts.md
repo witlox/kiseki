@@ -217,10 +217,9 @@ secret, Tenant root, Key epoch, Envelope, System key manager, Tenant KMS.
 
 Neither the master key nor the tenant KEK alone yields a DEK.
 
-**Tenant KMS providers** (ADR-028): a `TenantKmsProvider` abstraction
-with five backends: Kiseki-Internal, HashiCorp Vault, KMIP 2.1, AWS KMS
-and PKCS#11. The Internal provider keeps tenant KEKs in a Raft group
-separate from the system master keys (I-K19).
+**Tenant keys** (ADR-028): the tenant key group keeps them, a Raft group
+apart from the system master keys (I-K19). For a tenant with a key of its
+own in a HashiCorp Vault they are only one half, and that key opens the other.
 
 **Key invariants**:
 

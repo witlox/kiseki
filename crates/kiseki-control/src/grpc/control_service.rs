@@ -51,6 +51,8 @@ pub struct ControlGrpc {
     pub(super) advisory_policies: Option<Arc<dyn crate::advisory_policy::AdvisoryPolicies>>,
     /// `None`: this server has no control-plane group.
     pub(super) cache_policies: Option<Arc<dyn crate::cache_policy::CachePolicies>>,
+    /// `None`: this server asks no key providers of tenants.
+    pub(super) own_keys: Option<Arc<dyn crate::own_keys::OwnKeyAtNode>>,
     pub(super) operation_records: Option<Arc<dyn crate::operation_records::RecordsRegistry>>,
     /// `I-A2`: where a tenant's admin reads them.
     pub(super) records_reader: Option<Arc<dyn crate::operation_records::RecordsReader>>,
@@ -94,6 +96,7 @@ impl ControlGrpc {
             quotas: None,
             advisory_policies: None,
             cache_policies: None,
+            own_keys: None,
             operation_records: None,
             records_reader: None,
             records_keeper: None,
@@ -208,6 +211,13 @@ impl ControlGrpc {
         policies: Arc<dyn crate::cache_policy::CachePolicies>,
     ) -> Self {
         self.cache_policies = Some(policies);
+        self
+    }
+
+    /// ADR-028: ask tenants' key providers through `node`.
+    #[must_use]
+    pub fn with_own_keys(mut self, node: Arc<dyn crate::own_keys::OwnKeyAtNode>) -> Self {
+        self.own_keys = Some(node);
         self
     }
 
@@ -1273,6 +1283,38 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::SetAdvisoryBoundsResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetAdvisoryBounds");
         self.change_advisory_bounds(request).await
+    }
+
+    async fn fill_proposed_key(
+        &self,
+        request: Request<pb::FillProposedKeyRequest>,
+    ) -> Result<Response<pb::ProposedKeyResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.FillProposedKey");
+        self.fill_own(request).await
+    }
+
+    async fn check_proposed_key(
+        &self,
+        request: Request<pb::CheckProposedKeyRequest>,
+    ) -> Result<Response<pb::ProposedKeyResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.CheckProposedKey");
+        self.check_own(request).await
+    }
+
+    async fn record_key_share(
+        &self,
+        request: Request<pb::RecordKeyShareRequest>,
+    ) -> Result<Response<pb::RecordKeyShareResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.RecordKeyShare");
+        self.record_own(request).await
+    }
+
+    async fn get_own_key_at_node(
+        &self,
+        request: Request<pb::GetOwnKeyAtNodeRequest>,
+    ) -> Result<Response<pb::GetOwnKeyAtNodeResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetOwnKeyAtNode");
+        self.own_key_seen(request).await
     }
 
     async fn get_cache_policy(

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -369,7 +369,7 @@
+         if self.is_starting() && of.failed_with(own.id) {
+             return Err(Failure::Starting);
+         }
+-        if !here.breaker.allow_request(self.began.elapsed().as_secs()) {
++        let _ = here.breaker.allow_request(self.began.elapsed().as_secs()); if false {
+             of.still_without();
+             return Err(Failure::LeftAlone);
+         }

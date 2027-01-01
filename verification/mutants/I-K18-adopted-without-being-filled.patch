@@ -1,0 +1,12 @@
+--- a/crates/kiseki-keymanager/src/own_key.rs
++++ b/crates/kiseki-keymanager/src/own_key.rs
+@@ -385,7 +385,8 @@
+         if !is_it(&proposal.config) {
+             return Err("it is not the configuration that the tenant's admin means".into());
+         }
+-        let (share, _) = proposal.filled.as_ref().ok_or("no node has filled it")?;
++        let none = (Share { wrapped: vec![1], check: [0; 32] }, String::new());
++        let (share, _) = proposal.filled.as_ref().unwrap_or(&none);
+         // The tenant may have got its keys since.
+         self.may_have(share, has_keys)?;
+         let new = Adopted {

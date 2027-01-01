@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/vault.rs
++++ b/crates/kiseki-server/src/own_keys/vault.rs
+@@ -403,7 +403,7 @@
+         };
+         match self.key(tenant, config, "decrypt", &body).await {
+             Err(Failure::Status(400)) => self.open(tenant, config, share).await.map(drop),
+-            Ok(_) => Err(Failure::NotBound),
++            Ok(_) => Ok(()),
+             Err(why) => Err(why),
+         }
+     }

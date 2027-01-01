@@ -957,7 +957,6 @@ async fn then_no_keys_in_audit(_w: &mut KisekiWorld) {
 #[given(regex = r#"^"(\S+)" KMS infrastructure is destroyed$"#)]
 async fn given_kms_destroyed(w: &mut KisekiWorld, _t: String) {
     w.kms.circuit_open = true;
-    w.kms.providers.clear();
 }
 
 #[given(regex = r#"^"(\S+)" has no KMS backups$"#)]

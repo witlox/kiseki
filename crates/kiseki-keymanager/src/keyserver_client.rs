@@ -101,6 +101,20 @@ pub async fn mtls_channel(
     server_role: &'static str,
     limit: Duration,
 ) -> Result<Channel, String> {
+    let (channel, _) = mtls_channel_to(cfg, addr, server_role, limit).await?;
+    Ok(channel)
+}
+
+/// As [`mtls_channel`], with the certificate (DER) that the server showed.
+///
+/// # Errors
+/// As [`connect`].
+pub async fn mtls_channel_to(
+    cfg: &KeyserverClientConfig,
+    addr: &str,
+    server_role: &'static str,
+    limit: Duration,
+) -> Result<(Channel, Vec<u8>), String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (ca, cert, key) = (
         read(&cfg.ca_path)?,
@@ -113,21 +127,30 @@ pub async fn mtls_channel(
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
     let name = server_name(addr)?;
     let target = addr.to_owned();
+    let shown = Arc::new(std::sync::OnceLock::new());
+    let told = Arc::clone(&shown);
     let channel = Endpoint::from_shared(format!("http://{addr}"))
         .map_err(|e| e.to_string())?
         .connect_timeout(Duration::from_secs(3))
         .timeout(limit)
         .connect_with_connector(tower::service_fn(move |_uri| {
             let (connector, name, target) = (connector.clone(), name.clone(), target.clone());
+            let told = Arc::clone(&told);
             async move {
                 let tcp = tokio::net::TcpStream::connect(&target).await?;
                 let tls = connector.connect(name, tcp).await?;
+                let certs = tls.get_ref().1.peer_certificates();
+                if let Some(leaf) = certs.and_then(|certs| certs.first()) {
+                    let _ = told.set(leaf.to_vec());
+                }
                 Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
             }
         }))
         .await
         .map_err(|e| format!("{addr}: {e}"))?;
-    Ok(channel)
+    let leaf = shown.get().cloned();
+    let leaf = leaf.ok_or_else(|| format!("{addr}: no certificate"))?;
+    Ok((channel, leaf))
 }
 
 /// Fetch the group's current master key from the first keyserver in
@@ -373,6 +396,93 @@ async fn epochs_from(
     })
 }
 
+/// Ask the keyservers in turn until one leads the tenant key group.
+async fn of_the_leader<T, Fut>(
+    cfg: &KeyserverClientConfig,
+    ask: impl Fn(
+        kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient<
+            tonic::transport::Channel,
+        >,
+    ) -> Fut,
+) -> Result<T, tonic::Status>
+where
+    Fut: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+{
+    use kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient;
+    let mut none = tonic::Status::unavailable("no keyserver answers");
+    for addr in &cfg.addrs {
+        let ch = match channel(cfg, addr).await {
+            Ok(ch) => ch,
+            Err(e) => {
+                tracing::warn!(keyserver = %addr, error = %e, "own key: connect failed");
+                continue;
+            }
+        };
+        match ask(TenantKeyStoreServiceClient::new(ch)).await {
+            Ok(answer) => return Ok(answer.into_inner()),
+            Err(e) if e.code() == tonic::Code::Unavailable => none = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(none)
+}
+
+/// What the key group has about a key of the tenant's own (ADR-028).
+///
+/// # Errors
+/// As the group's leader answers; `UNAVAILABLE` if there is none.
+pub async fn own_key(
+    cfg: &KeyserverClientConfig,
+    tenant: kiseki_common::ids::OrgId,
+) -> Result<kiseki_proto::v1::GetOwnKeyResponse, tonic::Status> {
+    let ask = kiseki_proto::v1::TenantKeysRequest {
+        tenant_id: Some(kiseki_proto::v1::OrgId {
+            value: tenant.0.to_string(),
+        }),
+    };
+    let ask = &ask;
+    of_the_leader(cfg, |mut c| async move { c.get_own_key(ask.clone()).await }).await
+}
+
+/// Give the key group a share that the tenant's provider has wrapped.
+///
+/// # Errors
+/// As [`own_key`].
+pub async fn fill_own_key(
+    cfg: &KeyserverClientConfig,
+    share: kiseki_proto::v1::FillOwnKeyRequest,
+) -> Result<(), tonic::Status> {
+    let share = &share;
+    let done = of_the_leader(
+        cfg,
+        |mut c| async move { c.fill_own_key(share.clone()).await },
+    );
+    done.await.map(drop)
+}
+
+/// The keys in an answer, or the halves of them.
+fn read_keys(
+    tenant: kiseki_common::ids::OrgId,
+    resp: kiseki_proto::v1::TenantKeysResponse,
+) -> Result<crate::tenant_keys::TenantKeys, crate::KeyManagerError> {
+    let (keks, root, own) = match resp.own {
+        None => (resp.keks, resp.wrapped_root, None),
+        Some(mut halves) => {
+            let own = halves.in_force.take();
+            let own = own.and_then(crate::own_key::Adopted::read);
+            // A half that is taken for a key would be used as one.
+            if own.is_none() || !resp.keks.is_empty() || !resp.wrapped_root.is_empty() {
+                tracing::error!(tenant = %tenant.0, "tenant keys: an answer that is neither whole keys nor halves");
+                return Err(crate::KeyManagerError::Unavailable);
+            }
+            (halves.keks, halves.wrapped_root, own)
+        }
+    };
+    let keks = keks.into_iter().map(|k| (k.epoch, k.key_material));
+    let keks: Vec<(u64, Vec<u8>)> = keks.collect();
+    crate::tenant_keys::TenantKeys::from_parts(tenant, keks, root, own)
+}
+
 /// A tenant's Internal-mode keys (GH #332), created on first use, from
 /// the first keyserver that answers. Writes go to the tenant key group's
 /// leader, so a follower's `UNAVAILABLE` moves on to the next address.
@@ -407,17 +517,7 @@ pub async fn ensure_tenant_keys(
             .await
         {
             Ok(resp) => {
-                let mut resp = resp.into_inner();
-                let keks: Vec<(u64, Vec<u8>)> = resp
-                    .keks
-                    .iter_mut()
-                    .map(|k| (k.epoch, std::mem::take(&mut k.key_material)))
-                    .collect();
-                return crate::tenant_keys::TenantKeys::from_parts(
-                    tenant,
-                    keks,
-                    std::mem::take(&mut resp.wrapped_root),
-                );
+                return read_keys(tenant, resp.into_inner());
             }
             Err(s) if s.code() == tonic::Code::FailedPrecondition => {
                 return Err(KeyManagerError::TenantShredded);
@@ -428,4 +528,69 @@ pub async fn ensure_tenant_keys(
         }
     }
     Err(KeyManagerError::Unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use kiseki_common::ids::OrgId;
+    use kiseki_proto::v1 as pb;
+
+    use super::*;
+
+    /// `I-K16`: halves come with the configuration that is in force, and nothing else does. An
+    /// answer that leaves any of it out is taken for no keys, or a half would be used as one.
+    #[test]
+    fn halves_are_told_from_keys() {
+        let keks = || {
+            let kek = pb::TenantKek {
+                epoch: 1,
+                key_material: vec![1; 32],
+            };
+            vec![kek]
+        };
+        let in_force = || pb::OwnKeyInForce {
+            id: vec![1; 16],
+            config: Some(pb::OwnKeyConfig {
+                address: "https://vault.example.org".into(),
+                login: "cert".into(),
+                role: "kiseki".into(),
+                mount: "transit".into(),
+                key: "share".into(),
+                ..Default::default()
+            }),
+            wrapped_share: vec![2; 8],
+            check: vec![3; 32],
+            since_ms: 1,
+        };
+        let halves = |in_force| pb::OwnKeyHalves {
+            keks: keks(),
+            wrapped_root: vec![4; 60],
+            in_force,
+        };
+        let read = |own, keks, root: &[u8]| {
+            let wrapped_root = root.to_vec();
+            let answer = pb::TenantKeysResponse {
+                keks,
+                wrapped_root,
+                own,
+            };
+            read_keys(OrgId(uuid::Uuid::from_u128(7)), answer)
+        };
+        let whole = read(None, keks(), &[4; 60]).unwrap();
+        assert!(whole.own().is_none());
+        let half = read(Some(halves(Some(in_force()))), Vec::new(), &[]).unwrap();
+        assert_eq!(half.own().unwrap().share.check, [3; 32]);
+
+        let mut no_check = in_force();
+        no_check.check.clear();
+        for (own, keks, root) in [
+            (halves(None), Vec::new(), &[][..]),
+            (halves(Some(no_check)), Vec::new(), &[]),
+            (halves(Some(in_force())), keks(), &[]),
+            (halves(Some(in_force())), Vec::new(), &[4; 60]),
+        ] {
+            let refused = read(Some(own), keks, root);
+            assert!(matches!(refused, Err(crate::KeyManagerError::Unavailable)));
+        }
+    }
 }

@@ -331,13 +331,23 @@ fn startup_peer_verdicts(
         .transpose()
         // Not the parser's words: they quote the file.
         .map_err(|_| format!("{} is not valid PEM", files.cert_path.display()))?;
-    let fabric_id = leaf.as_ref().and_then(|der| {
-        kiseki_transport::roles::unique_cluster_role_id(der, kiseki_transport::roles::ROLE_FABRIC)
-    });
+    let fabric_id = leaf.as_ref().and_then(fabric_id_in);
     if let Some(w) = own_binding_verdict(fabric_id.as_deref(), node_id, raft_peers, production)? {
         tracing::warn!(warning = %w, "node certificate (D38b S3b)");
     }
     Ok(())
+}
+
+fn fabric_id_in(leaf: &rustls::pki_types::CertificateDer<'_>) -> Option<String> {
+    kiseki_transport::roles::unique_cluster_role_id(leaf, kiseki_transport::roles::ROLE_FABRIC)
+}
+
+/// The name that the keyservers know this node by.
+fn own_fabric_id(files: &TlsFiles) -> Option<String> {
+    use rustls::pki_types::pem::PemObject;
+    let pem = std::fs::read(&files.cert_path).ok()?;
+    let leaf = rustls::pki_types::CertificateDer::pem_slice_iter(&pem).next()?;
+    fabric_id_in(&leaf.ok()?)
 }
 
 /// I-A7: production does not start with the test knobs on.
@@ -1654,11 +1664,31 @@ pub async fn run_main(
     // D26c-iii: the fixed, public development key never runs in production.
     crate::master_key::dev_key_verdict(&key_source, kiseki_common::profile::Profile::from_env()?)?;
     let master_key_slot = kiseki_gateway::mem_gateway::MasterKeySlot::default();
+    // What is set for the cluster and its tenants, as this node has it. `None`: it is the only one.
+    let control_copy = cluster_control_store.as_ref();
+    let control_copy =
+        control_copy.map(|store| crate::cluster_control::current::Current::watch(store.clone()));
+    let known_shares: Arc<dyn crate::own_keys::known::Known> = Arc::new(
+        crate::own_keys::known::ByTheControlPlane(control_copy.clone()),
+    );
+    // ADR-028: tenants with keys of their own, whose providers this node asks.
+    let vault = crate::own_keys::permitted(&cfg.kms_hosts)?
+        .map(|hosts| Arc::new(crate::own_keys::Vault::new(hosts, cfg.tls.clone())));
+    let own_keys = vault.as_ref().map(|vault| {
+        Arc::new(crate::own_keys::OwnKeys::new(
+            Arc::clone(vault) as _,
+            metrics.own_keys.clone(),
+        ))
+    });
     let tenant_key_cache = {
         let slot = Arc::clone(&master_key_slot);
         Arc::new(
             kiseki_gateway::tenant_key_cache::TenantKeyCache::new(
-                crate::tenant_keys::fetcher_for(&key_source),
+                crate::tenant_keys::fetcher_for(
+                    &key_source,
+                    own_keys.clone(),
+                    Arc::clone(&known_shares),
+                ),
                 Arc::new(move || slot.load_full()),
                 crate::tenant_keys::ttl_from_env(),
             )
@@ -2792,9 +2822,6 @@ pub async fn run_main(
 
     // I-O6. What is set may have changed since a node last heard of it, so it refuses writes until
     // it can tell. Before anything that writes by itself is started.
-    let control_copy = cluster_control_store.as_ref();
-    let control_copy =
-        control_copy.map(|store| crate::cluster_control::current::Current::watch(store.clone()));
     if let (Some(copy), Some(log)) = (&control_copy, &raft_shard_store_for_admin) {
         let copy = Arc::clone(copy);
         log.maintenance().go_by(move || copy.is_recent());
@@ -4039,7 +4066,19 @@ pub async fn run_main(
         // current — see
         // `kiseki_composition::hydrator::tests::measure_boot_rebuild_vs_durable_materialisation`
         // and `boot_rebuild_is_a_no_op_once_the_index_is_current`.
+        if let Some(own) = &own_keys {
+            own.starts();
+            // Their shares are looked up in this node's copy of the control plane.
+            if let Some(copy) = &control_copy {
+                let confirmed =
+                    async { while !copy.is_recent() && copy.confirm_now().await.is_err() {} };
+                let _ = tokio::time::timeout(crate::own_keys::AT_START, confirmed).await;
+            }
+        }
         let rebuild = registry.rebuild_blocking(&boot_shards).await;
+        if let Some(own) = &own_keys {
+            own.has_started();
+        }
         if rebuild.halted.is_empty() {
             tracing::info!(
                 shards = rebuild.shards,
@@ -4430,6 +4469,22 @@ pub async fn run_main(
             store: Arc::clone(store),
         };
         control_grpc = control_grpc.with_cache_policies(Arc::new(cache));
+    }
+    if let (Some(vault), Some(own)) = (&vault, &own_keys) {
+        tokio::spawn(Arc::clone(own).watch());
+        let me = cfg.tls.as_ref().and_then(own_fabric_id);
+        if let (crate::master_key::MasterKeySource::Keyserver(group), Some(me)) = (&key_source, me)
+        {
+            control_grpc = control_grpc.with_own_keys(Arc::new(crate::own_keys::Filling {
+                vault: Arc::clone(vault),
+                keys: Arc::clone(own),
+                group: Arc::new(group.clone()),
+                known: Arc::clone(&known_shares),
+                records: control_registry.clone().map(|registry| registry as _),
+                ttl: crate::tenant_keys::ttl_from_env(),
+                me,
+            }));
+        }
     }
     if operation_records.is_some() {
         let way = crate::operation_records::ToTheLeader {

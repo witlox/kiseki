@@ -1,6 +1,6 @@
 # ADR-028: External Tenant KMS Providers
 
-**Status**: Accepted
+**Status**: Accepted. What is built, and how it differs: "As built: a key of the tenant's own" (2027-01-01)
 **Date**: 2026-04-22
 **Context**: I-K11, ADR-002, ADR-003, ADR-007
 **Adversarial review**: 2026-04-22 (8 findings: 2H 5M 1L, all resolved)
@@ -534,6 +534,295 @@ Phases K2-K5 are independent and can be built in any order.
 | 6 | Medium | PKCS#11 `C_GetAttributeValue` violates HSM model | Removed; HSM uses `C_WrapKey`/`C_UnwrapKey` only |
 | 7 | Medium | Internal KEK co-located with system keys | Separate Raft group for tenant KEKs |
 | 8 | Low | AWS KMS 7-day deletion window | `DisableKey` immediate + `ScheduleKeyDeletion` deferred |
+
+## As built: a key of the tenant's own (rev 4, 2027-01-01)
+
+Until now no part of this ADR had a way into the running system (#345, #346):
+there was a trait, four clients that nothing called, and no configuration. This
+section says what is built and where it departs from the text above. Where the
+two differ, this section holds. Built is one provider, the Transit engine of
+HashiCorp Vault (OpenBao has the same interface).
+
+The owner said on 2026-12-18 that the system is self-contained and has no
+external crypto-shred, and on 2026-12-29 that the features behind the proven
+functions are built, this one among them. Both hold: no cluster and no tenant
+needs a provider, and what Kiseki itself promises about a shred (`I-K5`,
+`I-K22`) does not rest on one.
+
+**P1. Two halves.** Nothing changes in what the tenant key group does: it makes
+a KEK per epoch and a root for each tenant, and rotates and shreds them. For a
+tenant with a key of its own these are only one half. The other half is a
+*share*: 32 random bytes, one per tenant, that the group stores only as the
+tenant's provider has wrapped them. A node gets both, has the provider unwrap
+the share, and derives the KEKs and the root that it works with from the two
+halves:
+
+```
+kek[e] = HKDF-SHA256(ikm = group_kek[e] || share, info = "kiseki-own-key-kek-v1"   || tenant || e)
+root   = HKDF-SHA256(ikm = group_root   || share, info = "kiseki-own-key-root-v1"  || tenant)
+check  = HKDF-SHA256(ikm = share,                 info = "kiseki-own-key-check-v1" || tenant)
+```
+
+The root has no epoch in it, so a rotation of the group's half leaves names,
+dedup and credentials as they are. `check` is stored next to the wrapped share.
+A node compares it each time that it opens one, before it derives anything: with
+a wrong share everything would seem to work, and no other node could read what
+this one wrote. What is not 32 bytes long, or does not match, is a failure of
+the provider. The share is wiped once the keys are derived.
+- *The keyserver* (its memory, disks, backups, and who operates it) has one
+  half and the wrapped other one. It can open nothing of that tenant. Nor can it
+  name a share that it knows, or say that the tenant has Internal keys: a node
+  takes only a share that the tenant's admin has recorded in the control plane
+  (P3). That begins with the record. What a dishonest keyserver hands out between
+  the mark and the record a node takes for Internal keys, so nothing should be
+  stored for the tenant before the command of P3 has ended well.
+- *The provider* and who operates it learn the share. Without the half in the
+  key group that opens nothing either, so the tenant's key admin cannot make
+  the credentials of the tenant's identities (ADR-058, ADR-059).
+- *A storage node* has the derived keys in memory for as long as `I-K15` lets
+  it, as with Internal keys (`I-O3`, D26c). Who takes them out of there can open
+  what it gets of that tenant's data, also after the provider's key is gone.
+- *A share is for the tenant's life.* Who learned it, from a node or as the
+  provider's operator, keeps it; to change the key at the provider does not
+  change that. From then on the group's half is all that protects the data, and
+  every old disk of a keyserver has that half.
+- *Who holds the cluster's certificate authority* can make itself a node, and
+  is not shut out. The tenant sees each use in its provider's audit log, and
+  there only.
+- Wrapping each object's secret at the provider, as the table above has it for
+  remote-only providers, is a request per object and is not built.
+- All that a node does with the derived keys is the same code as for Internal
+  keys (`I-K16`).
+
+**P2. Said before the first key.** A tenant without keys gets them with the
+first request that needs any, also one of a mount or of somebody else's. So
+that this does not decide the matter, the tenant key group has a mark for a
+tenant: *takes a key of its own*. A cluster admin sets it when the tenant is
+made, before anybody has a certificate of it, or the tenant's admin later. While it is set and no provider is in force,
+the group makes no keys for that tenant, and everything that needs them is
+refused. It is refused for a tenant that has keys: what is stored under them
+would have to be wrapped again (`I-K20`), which is not built. Only the
+tenant's admin can take it back (`I-T4`), until a node has wrapped a share for
+the tenant: from then on the nodes may have it on record (P3) and would refuse
+Internal keys. A cluster admin who could would decide against the tenant for good. The
+refusal to make keys is one that can be tried again, and never the answer that stands for a
+shredded tenant, upon which mounts wipe what they have. The cluster's own tenant and the bootstrap
+tenant cannot have it.
+
+**P3. Only the tenant's admin says which key.** Four steps, which one command
+does:
+1. *Ask.* The admin gives the configuration to the keyserver, with the
+   certificate that a shred needs (D26a-ii). It is stored as the tenant's
+   *proposal* with a random id, and is not in force. With it goes the hash of a
+   secret that the admin's tool has drawn.
+2. *Fill.* The admin gives a storage node the id, the secret and a digest of the
+   configuration. The node takes the proposal from the key group and refuses it
+   if it is not the one of the digest: otherwise who runs a keyserver could put
+   a key of its own there, and would have the share. It checks the provider (P5),
+   and adds the wrapped share and its check value. The group takes that only
+   with the secret, so from the node that the admin chose, and only once.
+   Then the admin gives id and digest to another node, which opens the share and
+   compares the check value. The tool sees to it that it is another one, by the
+   name in its certificate and not by what it says of itself, and that both have
+   opened the same share. A cluster of several nodes cannot do without.
+3. *Record.* The admin gives the check value to the node that leads the control
+   plane. It looks whether the proposal has that very share, and records it for
+   the tenant. From then on no node takes anything else of a keyserver for that
+   tenant: no keys without a share, and no share that is not recorded. What was
+   recorded stays, 64 per tenant at most, so that no order of steps can lock a
+   tenant out of its data. A tenant that has recorded 64 and has none in force yet
+   gets no further, and nothing of it is lost. Only this node takes the request, and no node passes it
+   on: a node that was taken over could otherwise record a share for any tenant
+   with Internal keys, whose data nobody could open then. One that leads the
+   control plane, or gets itself elected, can: who leads that group can write
+   anything into it, and nothing takes a record back.
+   Then the tool waits until no node can still work with keys that it got before:
+   a minute, for the age of a node's copy, and the TTL of `I-K15`, 125 s by default.
+   Otherwise a dishonest keyserver could hand out keys of its own just before the
+   record, and the first data of the tenant would be under them. The node that
+   records says how long it takes, by when the share was first recorded, so it is
+   nothing for a change of the configuration. The TTL has to be the same on all
+   nodes.
+4. *Adopt.* The admin adopts the proposal by id and digest at the keyserver.
+   This is one entry in the group's log, and the only one that puts anything in
+   force. It is refused, when it is applied, if the proposal is not filled, has
+   ended, is another one by now, or the tenant was shredded.
+
+So a node that was taken over can neither choose a key nor put one into force
+(D26a keeps destroying from nodes). The worst it does is to fill a proposal
+with rubbish, which the second node sees.
+- A proposal ends after an hour, with the next one, with a shred, and when the
+  mark is taken back. To adopt the id that is in force already is answered with
+  yes, so that a lost answer can be asked for again.
+- A node that may ask providers judges by its copy of the control plane, if that is
+  at most a minute old, as it judges rights (ADR-059 D7). With an older one it
+  takes no tenant's keys, Internal ones neither: the wait above counts on it. So
+  when the control plane is away for longer, such a node is without keys once
+  those that it has are over. It refuses clients' requests by then anyway. If a
+  share is not in the copy, the node asks for the newest state before it refuses.
+- A start waits for a recent copy, within the 30 s of P8. A node that is not in the
+  control plane yet waits for all of them.
+- A node without `KISEKI_KMS_HOSTS` uses its copy as it is, so that clusters
+  without providers stay as they were. All nodes have to have the setting for that
+  reason too.
+- Not covered: a node with a longer TTL than the one that records, and a machine
+  that was paused as a whole and has missed the wait.
+- A server of one node has no control plane. There the keyserver is believed.
+- All of it is recorded for audit before it happens (`I-A7`): the mark, asking,
+  filling, the record and adopting, with the tenant, the id and the node, without the
+  address.
+- The texts are limited: 64 KiB for the authority, 256 bytes for each other one,
+  and a tenant may be marked or ask 24 times a day, both together, since the
+  group's log only grows. A step that is refused or changes nothing is no entry.
+
+**P4. To change it** is the same: a new address or authority, a new version of
+the key, another key, another provider. The node that fills opens the share with
+the configuration in force, or with an earlier one, and wraps it for the new one.
+It takes only one whose share is recorded (P3): who runs a keyserver could
+otherwise say that a share of its own is in force, and would have it wrapped for
+the tenant. The share stays, so its check value has to be the same, or the group
+refuses the proposal. Nothing that is stored has to be wrapped again.
+- The group keeps every configuration that was in force, with its wrapped share,
+  until the admin drops it by its id. If a new one turns out bad, the admin
+  proposes an earlier one again. At most eight are kept.
+- While the group has made no keys for the tenant, a proposal may have a new
+  share. So a first configuration that turns out bad is no dead end.
+- After a change the old key still opens the old wrapped share, which stays on
+  the keyservers' disks (#362). The command says so, and that to destroy the old
+  key ends the way back; that should wait until every node has opened the new
+  one.
+
+**P5. What is checked** (`I-K18`), by the node that fills:
+- the address is `https://host[:port]` and nothing more, and the operator of
+  the cluster permits the host (`KISEKI_KMS_HOSTS`, as for identity providers
+  in ADR-059 D2), a port other than 443 only if it is named there. Without that list there is no provider. A redirect is not
+  followed, and is an error of its own, since a standby node may send one;
+- mount, role, key and namespace are made of letters, digits, `_`, `-` and
+  inner dots, a namespace also of `/` between such parts. They go into a path
+  and a header;
+- the provider's certificate is good under the authority that the tenant gives,
+  and only that one; the public ones count if it gives none;
+- the node can log in, wrap the share, and open it again;
+- with other associated data the provider answers 400, and after that the right
+  ones still open it. Any other answer fails the check. Not every type of key
+  takes associated data, and without it `I-K17` would not hold;
+- an answer is read up to 64 KiB, and a login with what follows it has 5 s in
+  all, 2 s of them for the connection.
+
+What the admin is told does not say whether a role or a key is missing or
+belongs to somebody else.
+
+**P6. No stored secret.** A node logs in with its own fabric certificate
+(Vault's `cert` method, TLS 1.3). There is no credential of the tenant to keep.
+The token that it gets is kept in locked memory for half its life. A 403 leads
+to one new login. The other ways to log in listed above are not built.
+- The tenant's provider has to let in nodes only, by the name in the
+  certificate (`spiffe://cluster/fabric/*`). The same authority signs the
+  certificates of keyservers, admins and other tenants' clients: with a role
+  that takes all of them, a stolen keyserver disk has both halves and the way
+  to open them. The guide says so first, and how the provider gets the
+  cluster's revocation list, without which an evicted node is still let in.
+- A tenant could name another tenant's key. It gains nothing of the other's,
+  since the associated data has the tenant's id in it, and depends on the other
+  from then on. The other one learns a share, which is worth nothing by itself.
+  Kiseki does not refuse it: that would tell one tenant what another has set.
+- A token stays good when its role is withdrawn or its node is evicted. The node
+  asks with it for up to half its life, 10 minutes at most, and the connection is
+  given up with it. The tenant ends that at once by taking the tokens back at its
+  provider. The guide says how.
+- The right that a node needs is `update` on `encrypt` and `decrypt` of that
+  one key. With `create`, a mistyped name makes a new key.
+
+**P7. Associated data** is a fixed label and the tenant's id, as
+`associated_data`. The text above names `context`; that is the input of a
+derivation, and authenticates nothing when the key is not a derived one.
+
+**P8. Asking, and no answer.** The key group is asked at every fetch, so a shred
+in Kiseki is heard whatever the provider does. Then the provider is asked, one
+question at a time per tenant and node.
+- Who comes meanwhile waits and shares the answer. 256 may wait per tenant; the
+  rest is told to try again. A share serves for 2 s, a failure for 1 s; what the
+  key group says is never kept beside the derived keys. An answer carries the
+  time at which the older of its two questions *began*, and the TTL of `I-K15`
+  and the age that a mount is told (`I-CC12`) count from there.
+- When a mount asks whether the keys are still there, the answer also renews the
+  keys that the node holds. A failure drops them only if the tenant was shredded
+  or their TTL is over.
+- For such a tenant the TTL is 15 s at least, or a slow answer could be over
+  when it comes.
+- After 5 failures in a row the node does not ask for 30 s, then once, and so on
+  until an answer is good (`circuit_breaker_allows_request`). Meanwhile what
+  needs the keys fails at once and can be tried again. This is about the
+  provider alone, not the key group, and by a clock that only goes forward.
+- The breaker is per tenant and configuration, not per address as above: no
+  tenant is cut off by what another has configured, and a new configuration
+  begins anew. Filling and checking a proposal neither count nor are held back.
+- Every failure counts, a refusal too. A question that has begun is finished,
+  also if who asked is gone, and one that breaks off counts as a failure.
+  Otherwise the breaker would stay half open for ever.
+- No lock, permit or place that tenants share is held while a provider is asked.
+- While a tenant's keys cannot be had, for whatever reason, a node that may ask
+  providers asks the key group for them once a second at most, whoever needs them:
+  all tenants use the same keyservers.
+- At start, before a node serves anybody, all providers together get 30 s. What
+  is missing then is caught up later. A provider that failed in that time is not
+  asked again in it for the same configuration.
+- An answer that took longer than it is good for is none.
+- Keys that a node has serve reads and writes until their TTL is over. "Writes
+  always require fresh validation" above is not built, for Internal keys
+  neither. Nor is the jitter, nor the limit of ten, which the single question
+  replaces.
+
+**P9. When the tenant destroys its key at the provider,** no node opens anything
+of it once the TTL is over, and a mount drops what it has 300 s after the last
+good answer. That is the longer one of the two bounds in `I-CC12`, not its 30 s:
+a deleted key, a withdrawn right and a dead network look alike (C3 in
+`theorem.md`), so nobody is told that the keys are destroyed, and the tenant may
+put things right.
+- To withdraw the node's right instead, or to take its role away, has the same
+  effect, later: see the tokens in P6.
+- *It has to be followed by a shred in Kiseki* (D26a), by the tenant's admin or
+  as break-glass. Until then a node that has not opened all of the tenant's log
+  cannot know which chunks are still needed, and frees no small object and no
+  orphan, of any tenant, and no system key can be retired. A gauge says for how
+  long a node has been without some tenant's keys, and the log names the tenant.
+  The same holds while a provider is away, and ends with it.
+- No retention hold stops a tenant at its own provider, and Kiseki has no record
+  of it. `I-K22` and ADR-010 speak of the shred in Kiseki.
+- A shred in Kiseki works as for Internal keys. The command says that the
+  provider's key is to be destroyed too, because the group's half stays on the
+  keyservers' disks (#362). Kiseki does not do that itself, against the table
+  above: every storage node would need the right to, and one that was taken over
+  could destroy the data of all those tenants.
+
+**P10. Seen.** The tenant's admin asks any node: what is in force and since
+when, and what that node's last question ended with. Logs name the tenant by id
+and the kind of failure, and no address, name or token. Metrics count questions
+by outcome, without a tenant.
+
+**P11. Versions.** Every keyserver and every node has this version before the
+first mark is set: an older keyserver cannot read the entry, and stops, and an
+older node cannot read the record of P3, and its control plane stops. An older
+node is not given the group's half where it would take it for the whole: the
+answer for such a tenant has it in another field, and the old one is empty,
+which an older node refuses. A new node refuses an answer with both, or with
+halves and no configuration.
+
+**Not built:** KMIP, AWS KMS, Azure, GCP and PKCS#11; the way from Internal keys
+to a provider and back; a new share; a way to record the share of a tenant that
+has keys again, if the control plane has lost it (its nodes would all have to lose
+their disks, and with the record the names of all buckets go); keeping the derived
+keys out of a node's memory, and what the provider's answer passes through in the
+HTTP library; other logins than by certificate. The clients for AWS, Azure and GCP
+that nothing called are deleted with the old one for Vault, which spoke plain
+HTTP (#345).
+
+*Tested against a real one (2027-01-01):* Vault 1.19 in a container
+(`tests/vault/run.sh`): logging in by the name in the certificate, a revoked
+certificate, keeping a share and opening it, associated data, a key that takes
+none, a name that is not there, a new version of the key, taking tokens back, and
+the destruction of the key.
+Not OpenBao, no Vault Enterprise namespace, and no standby node.
 
 ## Consequences
 

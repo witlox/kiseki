@@ -191,6 +191,7 @@ pub struct KisekiMetrics {
     pub(crate) splits_by_itself: crate::by_itself::Gauges,
     /// Merged shards that are closed (ADR-034 §2b).
     pub(crate) closing: crate::closing::Gauges,
+    pub(crate) own_keys: crate::own_keys::Gauges,
     /// Media type of this node's metadata-role device. Info-gauge:
     /// emits `1` for the detected `kind` label only (one of `nvme` /
     /// `ssd` / `hdd` / `unknown`), zero for the others. Pairs with
@@ -859,6 +860,7 @@ impl KisekiMetrics {
             .expect("register");
         let splits_by_itself = crate::by_itself::Gauges::register(&registry).expect("register");
         let closing = crate::closing::Gauges::register(&registry).expect("register");
+        let own_keys = crate::own_keys::Gauges::register(&registry).expect("register");
 
         // Info-gauge: emits 1 for the detected media class, 0 for the
         // others. Lets the admin UI render the media-class tag next to
@@ -1111,6 +1113,7 @@ impl KisekiMetrics {
             shard_inline_threshold_reason,
             splits_by_itself,
             closing,
+            own_keys,
             node_metadata_media_type,
             node_shared_disk,
             compactor_backlog_seconds,

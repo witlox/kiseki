@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -389,7 +389,7 @@
+             counts.with_label_values(&[outcome(how)]).inc();
+             if let Some(here) = now.as_mut() {
+                 if how.is_ok() {
+-                    here.breaker.record_success();
++                    /* */
+                 } else {
+                     // Rounded up, so that it is never less than the whole time.
+                     let at = began.elapsed().as_secs() + 1;

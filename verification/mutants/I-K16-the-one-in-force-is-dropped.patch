@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/own_key.rs
++++ b/crates/kiseki-keymanager/src/own_key.rs
+@@ -407,7 +407,7 @@
+     }
+ 
+     fn drop(&mut self, id: Uuid) -> Result<(), String> {
+-        if self.in_force().is_some_and(|now| now.id == id) {
++        if false {
+             return Err("it is in force".into());
+         }
+         let before = self.adopted.len();

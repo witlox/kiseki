@@ -90,9 +90,7 @@ impl KeptRights {
             return Ok(None);
         };
         let key = self.keys.name_key(tenant).await?;
-        let what = sealed.open_tenant(tenant, key.as_ref())?;
-        let change = sealed.set_by();
-        Ok(Some(Set { what, change }))
+        open_settings(&sealed, tenant, key.as_ref()).map(Some)
     }
 
     /// The identity providers of `tenant`, if it ever had one.
@@ -138,7 +136,8 @@ impl KeptRights {
 impl KeptRights {
     /// What `namespace` gets from the start, with `change`, that an operator makes for `tenant`: what
     /// the tenant's settings give a new one. It has no maker in the tenant. `None`:
-    /// there are no settings.
+    /// there are no settings. `key` is the tenant's: who holds what other tenants wait for
+    /// has it before. Without it, it is asked for if there are settings.
     ///
     /// # Errors
     /// [`RightsUnavailable`]: it must not be made then, without what they give.
@@ -147,26 +146,44 @@ impl KeptRights {
         tenant: OrgId,
         namespace: NamespaceId,
         change: Uuid,
+        key: Option<&dyn NameKey>,
     ) -> Result<Option<SealedRecord>, RightsUnavailable> {
         let now = self.copy.confirm_now().await;
         now.map_err(|_| RightsUnavailable)?;
         let state = self.copy.recent(MAX_AGE).await;
         let state = state.map_err(|_| RightsUnavailable)?;
         let unread = |e| unavailable(tenant, Some(namespace), e);
-        let Some(settings) = self.settings(&state, tenant).await.map_err(unread)? else {
+        let Some(sealed) = state.tenant_rights(tenant).await else {
             return Ok(None);
         };
-        let key = self.keys.name_key(tenant).await;
-        let key = key.map_err(|e| unread(e.into()))?;
+        let asked;
+        let key = if let Some(key) = key {
+            key
+        } else {
+            let key = self.keys.name_key(tenant).await;
+            asked = key.map_err(|e| unread(e.into()))?;
+            asked.as_ref()
+        };
+        let settings = open_settings(&sealed, tenant, key).map_err(unread)?;
         let rights = NamespaceRights {
             list: of_new_namespace(None, settings.what.new_namespace),
             policy: None,
         };
         let judged_by = JudgedBy::default();
-        SealedRecord::of_namespace(namespace, &rights, &judged_by, change, key.as_ref())
+        SealedRecord::of_namespace(namespace, &rights, &judged_by, change, key)
             .map(Some)
             .map_err(unread)
     }
+}
+
+fn open_settings(
+    sealed: &SealedRecord,
+    tenant: OrgId,
+    key: &dyn NameKey,
+) -> Result<Set<TenantRights>, RecordError> {
+    let what = sealed.open_tenant(tenant, key)?;
+    let change = sealed.set_by();
+    Ok(Set { what, change })
 }
 
 pub(super) fn unavailable(

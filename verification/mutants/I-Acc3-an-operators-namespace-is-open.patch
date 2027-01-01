@@ -1,10 +1,11 @@
 --- a/crates/kiseki-server/src/web/admin_extra.rs
 +++ b/crates/kiseki-server/src/web/admin_extra.rs
-@@ -428,7 +428,8 @@
+@@ -428,8 +428,8 @@
      match &state.rights {
          Some(kept) => {
              let change = uuid::Uuid::new_v4();
--            kept.list_of_an_operators(tenant, namespace, change).await
+-            kept.list_of_an_operators(tenant, namespace, change, None)
+-                .await
 +            let _ = (kept, change);
 +            Ok(None)
          }

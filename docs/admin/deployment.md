@@ -14,7 +14,7 @@ and bare-metal production environments.
 ## Docker Compose (development)
 
 The single-node development stack includes Kiseki plus supporting
-services for tracing, KMS, and identity.
+services for tracing and identity.
 
 ### Services
 
@@ -24,7 +24,6 @@ services for tracing, KMS, and identity.
 | `kiseki-keyserver1..3` | same image, `entrypoint: kiseki-keyserver` | 9400, 9401 (internal) | System key manager group and Internal-mode tenant key group (`docker-compose.keyserver.yml`) |
 | `keyserver-pki` | `alpine:3.20` (one-shot) | — | Writes test-only keyserver and node certificates (`tests/e2e/gen-keyserver-pki.sh`) |
 | `jaeger` | `jaegertracing/all-in-one:latest` | 4317, 16686 | Distributed tracing (OTLP) |
-| `vault` | `hashicorp/vault:1.19` | 8200 | Tenant KMS backend (Transit engine) |
 | `keycloak` | `quay.io/keycloak/keycloak:26.0` | 8080 | OIDC identity provider |
 
 ### Starting the stack
@@ -50,7 +49,6 @@ docker compose up --build -d && pytest tests/e2e/
 | 9401 | Raft (mTLS) | Both key groups' Raft between keyservers, multiplexed (internal, not published) |
 | 4317 | gRPC | Jaeger OTLP receiver |
 | 16686 | HTTP | Jaeger UI |
-| 8200 | HTTP | Vault API |
 | 8080 | HTTP | Keycloak admin console |
 
 The pNFS Data Server listens on 2052 inside the container
@@ -98,17 +96,6 @@ OTEL_TRACES_SAMPLER_ARG: "1.0"
 The `KISEKI_BOOTSTRAP=true` flag tells the node to create an initial
 shard on first start, enabling immediate use without manual cluster
 initialization.
-
-### Vault (dev mode)
-
-Vault runs in dev mode with the root token `kiseki-e2e-token`. This is
-suitable only for development and testing. The Transit secrets engine is
-used by Kiseki as a tenant KMS backend (ADR-028 Provider 2).
-
-```bash
-# Verify Vault is ready
-curl http://localhost:8200/v1/sys/health
-```
 
 ### Keycloak (dev mode)
 

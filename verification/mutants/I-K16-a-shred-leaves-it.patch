@@ -1,0 +1,10 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -280,7 +280,6 @@
+ 
+     fn shred(&mut self, tenant: uuid::Uuid) {
+         self.tenants.remove(&tenant);
+-        self.own_keys.remove(&tenant);
+         self.shredded.insert(tenant);
+     }
+ 

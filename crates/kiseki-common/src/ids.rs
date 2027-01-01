@@ -31,6 +31,8 @@ impl OrgId {
     /// The cluster itself, for what it stores as objects: segments of the audit log
     /// (`I-NG7`). No credential names it, and its key is never destroyed.
     pub const CLUSTER: Self = Self(uuid::Uuid::max());
+    /// The tenant that every cluster has from its first start.
+    pub const BOOTSTRAP: Self = Self(uuid::Uuid::from_u128(1));
 }
 
 /// Optional project within an organization.

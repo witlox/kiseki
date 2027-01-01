@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/known.rs
++++ b/crates/kiseki-server/src/own_keys/known.rs
+@@ -73,7 +73,7 @@
+         return Ok(true);
+     };
+     let Some(own) = own else {
+-        return Ok(shares.is_empty());
++        return Ok(true);
+     };
+     if shares.contains(&own.share.check) {
+         return Ok(true);

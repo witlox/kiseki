@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/tenant_key_cache.rs
++++ b/crates/kiseki-gateway/src/tenant_key_cache.rs
+@@ -159,8 +159,7 @@
+ 
+     /// When the oldest answer that they come from was asked for, if they were fetched at `at`.
+     fn asked(&self, at: Instant) -> Instant {
+-        at.checked_sub(self.own_key.unwrap_or_default())
+-            .unwrap_or(at)
++        at
+     }
+ 
+     /// The newest KEK.

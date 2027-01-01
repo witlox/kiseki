@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -357,7 +357,7 @@
+         };
+         if let Some(last) = &here.last {
+             let serves = match &last.answer {
+-                Ok(_) => last.asked.elapsed() < SHARE_SERVES,
++                Ok(_) => true,
+                 Err(_) => last.answered.elapsed() < FAILURE_SERVES,
+             };
+             // Who came while it was asked shares the answer, however long that took.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -183,7 +183,7 @@
+         let place = Place(self);
+         // Itself too, which is why the place is taken first.
+         let before = self.0.fetch_add(1, Ordering::Relaxed);
+-        (before < MAY_WAIT).then_some(place).ok_or(Failure::TooMany)
++        (before < usize::MAX).then_some(place).ok_or(Failure::TooMany)
+     }
+ }
+ 

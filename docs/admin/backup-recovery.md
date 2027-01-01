@@ -127,8 +127,8 @@ the lost majority but not replicated to the survivors are lost.
 
 ### Tenant KMS loss
 
-**Unrecoverable** by design (I-K11). If a tenant loses their KMS and
-has no backup of their KEK material, data encrypted under those keys is
+**Unrecoverable** by design (I-K11). If a tenant loses
+[its own key](key-management.md#external-kms-providers-adr-028) and has no backup of it, data encrypted under those keys is
 permanently unreadable. Kiseki provides no system-side escrow.
 
 ---

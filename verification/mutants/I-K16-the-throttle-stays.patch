@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -285,7 +285,7 @@
+         let mut all = self.tenants.lock().lock_or_die("own_keys.tenants");
+         let of = match again {
+             Some(_) => Some(Arc::clone(all.entry(tenant).or_default())),
+-            None => all.get(&tenant).cloned(),
++            None => None,
+         };
+         drop(all);
+         if let Some(of) = of {

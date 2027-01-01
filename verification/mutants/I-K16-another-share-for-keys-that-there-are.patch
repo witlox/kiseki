@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/own_key.rs
++++ b/crates/kiseki-keymanager/src/own_key.rs
+@@ -307,7 +307,7 @@
+     /// is in force, and another one opens nothing.
+     fn may_have(&self, share: &Share, has_keys: bool) -> Result<(), String> {
+         let differs = |now: &Adopted| now.share.check != share.check;
+-        if has_keys && self.in_force().is_none_or(differs) {
++        if false && has_keys && self.in_force().is_none_or(differs) {
+             return Err("the share is not the one that the tenant's keys come from".into());
+         }
+         Ok(())

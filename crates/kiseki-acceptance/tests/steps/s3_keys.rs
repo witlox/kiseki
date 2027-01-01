@@ -87,43 +87,84 @@ pub(super) fn admin_says(
     ended.map(|()| said)
 }
 
-/// What the command prints, also if it ends with an error.
+/// What the command prints, also if it ends with an error. All other scenarios wait for it.
 pub(super) fn admin_ends(
     w: &KisekiWorld,
     admin: &super::mtls_certs::TenantClientCert,
     first: usize,
     args: &[&str],
 ) -> (String, Result<(), String>) {
-    let cluster = cluster(w);
-    let certs = cluster.mtls_certs().expect("an mTLS cluster");
-    let dir = tempfile::tempdir().expect("a directory");
-    let write = |name: &str, pem: &str| {
-        let path = dir.path().join(name);
-        std::fs::write(&path, pem).expect("written");
-        path
-    };
-    let nodes = cluster.running_nodes().map(|n| n.ports.grpc_data);
-    let mut nodes: Vec<_> = nodes.map(|port| format!("localhost:{port}")).collect();
-    nodes.rotate_left(first);
-    let bin = crate::steps::keyserver_fixture::find_admin_binary().expect("kiseki-admin");
-    let trusted = w.people.trusted();
-    let out = Command::new(bin)
-        .env_clear()
-        .envs(trusted.map(|ca| ("KISEKI_IDP_FETCH_CA", ca)))
-        .arg("--json")
-        .args(args)
-        .args(["--control", &nodes.join(",")])
-        .arg("--ca")
-        .arg(certs.ca_path())
-        .arg("--cert")
-        .arg(write("cert.pem", &admin.cert_pem))
-        .arg("--key")
-        .arg(write("key.pem", &admin.key_pem))
-        .output()
-        .expect("run kiseki-admin");
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    let ended = out.status.success().then_some(());
-    (text(&out.stdout), ended.ok_or_else(|| text(&out.stderr)))
+    Asked::new(w, admin, first, args).run()
+}
+
+/// As [`admin_with`], for a command that takes long: meanwhile the other scenarios go on.
+pub(super) async fn admin_beside(
+    w: &KisekiWorld,
+    admin: &super::mtls_certs::TenantClientCert,
+    first: usize,
+    args: &[&str],
+) -> Result<serde_json::Value, String> {
+    let asked = Asked::new(w, admin, first, args);
+    let ran = tokio::task::spawn_blocking(move || asked.run()).await;
+    let (said, ended) = ran.expect("run kiseki-admin");
+    ended.map(|()| serde_json::from_str(said.trim()).expect("JSON"))
+}
+
+/// A command that is ready to run, with the files that it reads.
+struct Asked {
+    command: Command,
+    _files: tempfile::TempDir,
+}
+
+impl Asked {
+    fn run(mut self) -> (String, Result<(), String>) {
+        let out = self.command.output().expect("run kiseki-admin");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let ended = out.status.success().then_some(());
+        (text(&out.stdout), ended.ok_or_else(|| text(&out.stderr)))
+    }
+
+    fn new(
+        w: &KisekiWorld,
+        admin: &super::mtls_certs::TenantClientCert,
+        first: usize,
+        args: &[&str],
+    ) -> Self {
+        let cluster = cluster(w);
+        let certs = cluster.mtls_certs().expect("an mTLS cluster");
+        let dir = tempfile::tempdir().expect("a directory");
+        let write = |name: &str, pem: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, pem).expect("written");
+            path
+        };
+        let nodes = cluster.running_nodes().map(|n| n.ports.grpc_data);
+        let mut nodes: Vec<_> = nodes.map(|port| format!("localhost:{port}")).collect();
+        nodes.rotate_left(first);
+        let bin = crate::steps::keyserver_fixture::find_admin_binary().expect("kiseki-admin");
+        let trusted = w.people.trusted();
+        let mut command = Command::new(bin);
+        command
+            .env_clear()
+            .envs(trusted.map(|ca| ("KISEKI_IDP_FETCH_CA", ca)))
+            .arg("--json")
+            .args(args)
+            .args(if args.contains(&"--control") {
+                Vec::new()
+            } else {
+                vec!["--control".to_owned(), nodes.join(",")]
+            })
+            .arg("--ca")
+            .arg(certs.ca_path())
+            .arg("--cert")
+            .arg(write("cert.pem", &admin.cert_pem))
+            .arg("--key")
+            .arg(write("key.pem", &admin.key_pem));
+        Self {
+            command,
+            _files: dir,
+        }
+    }
 }
 
 /// `kiseki-admin access-key <args>`, as [`admin`].

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/filling.rs
++++ b/crates/kiseki-server/src/own_keys/filling.rs
+@@ -183,7 +183,7 @@
+             wrapped,
+         };
+         within(self.vault.open(tenant, &config, &share)).await?;
+-        within(self.vault.is_bound(tenant, &config, &share)).await?;
++        /* */
+         let request = pb::FillOwnKeyRequest {
+             tenant_id: Some(pb::OrgId {
+                 value: tenant.0.to_string(),

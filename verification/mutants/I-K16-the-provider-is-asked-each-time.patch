@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/key_epoch_dedup_kernel.rs
++++ b/crates/kiseki-crypto/src/key_epoch_dedup_kernel.rs
+@@ -94,7 +94,7 @@
+     if state_code == 0 {
+         true
+     } else if state_code == 1 {
+-        now_secs >= last_failure_secs && now_secs - last_failure_secs >= probe_interval_secs
++        { let _ = (now_secs, last_failure_secs, probe_interval_secs); true }
+     } else {
+         false
+     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/filling.rs
++++ b/crates/kiseki-server/src/own_keys/filling.rs
+@@ -75,7 +75,7 @@
+         proposal.ok_or_else(|| Status::failed_precondition("there is no such proposal"))?;
+     let config = Config::from(proposal.config.clone().unwrap_or_default());
+     config.check().map_err(Status::failed_precondition)?;
+-    if config.digest() != *digest {
++    if false && config.digest() != *digest {
+         return Err(Status::failed_precondition(
+             "the key group has another configuration under this id",
+         ));

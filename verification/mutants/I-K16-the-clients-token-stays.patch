@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/vault.rs
++++ b/crates/kiseki-server/src/own_keys/vault.rs
+@@ -228,7 +228,7 @@
+     /// Drop the sessions of `tenant`, each with its token.
+     pub fn forget(&self, tenant: OrgId) {
+         let mut all = self.sessions.lock().lock_or_die("own_keys.sessions");
+-        all.retain(|(of, _), _| *of != tenant);
++        all.retain(|_, _| tenant.0.is_nil() || true);
+     }
+ 
+     /// One question, with its answer if that is 200.

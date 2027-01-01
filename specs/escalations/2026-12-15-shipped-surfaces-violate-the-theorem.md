@@ -65,7 +65,7 @@ COMMIT reaches `gateway.fsync_pending()`; its only call site is
 | NFSv3 SETATTR applies mode only; chown, truncate and utimes are dropped with an OK reply. *Truncate fixed 2026-12-23* | (D)/(R) | `nfs3_server.rs:585-627` |
 | `/ui/api/ops/{maintenance,backup,scrub}` log an event and return ok. Two auditors independently. *Maintenance fixed 2026-12-31:* the endpoint is gone, and `kiseki-admin maintenance` sets it on every node (ADR-025) | operator safety; maintenance does not freeze writes | `web/api.rs:471-504` |
 | Device evacuation records progress and moves no data; SMART auto-evacuation has no caller | (D) once a device is removed | `storage_admin.rs:668-711`; `kiseki-chunk/src/device.rs:180` |
-| Every `TenantKmsProvider`, `InternalProvider` included, is constructed only in tests; KMIP/PKCS#11 do not exist | — | provider `::new` call sites |
+| Every `TenantKmsProvider`, `InternalProvider` included, is constructed only in tests; KMIP/PKCS#11 do not exist. *2027-01-01: `InternalProvider` wraps what the tenant key group keeps, and a tenant can have a key of its own in a Vault (ADR-028 rev 3); the clients that nothing called are gone* | — | provider `::new` call sites |
 | NFS can silently drop TLS: the TLS config is built with `.ok()?` after the posture gate has passed on `cfg.tls.is_some()`, so an unreadable bundle yields `nfs_tls = None`. What `nfs_server` then does was **not traced** | (N) | `runtime.rs:2823`, `:2872-2881` |
 | No RPCSEC_GSS (Kerberos) | — | `kiseki-gateway/tests/rpcsec_gss.rs:6-11` |
 | Capacity and Raft metrics registered but never updated, so the documented alerts cannot fire | Π | per-field grep of `ServerMetrics` |

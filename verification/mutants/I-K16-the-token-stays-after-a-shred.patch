@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -427,7 +427,7 @@
+         let mut all = self.tenants.lock().lock_or_die("own_keys.tenants");
+         all.remove(&tenant);
+         drop(all);
+-        self.opens.forget(tenant);
++        /* */
+     }
+ 
+     /// For how long the provider has failed that has failed longest, of those that are needed.

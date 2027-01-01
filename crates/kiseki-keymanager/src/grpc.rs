@@ -249,14 +249,17 @@ fn to_status(e: &KeyManagerError) -> Status {
             Status::not_found(e.to_string())
         }
         KeyManagerError::KeyGenerationFailed => Status::internal(e.to_string()),
-        KeyManagerError::Unavailable => Status::unavailable(e.to_string()),
+        KeyManagerError::Unavailable | KeyManagerError::OwnKeyAwaited => {
+            Status::unavailable(e.to_string())
+        }
         KeyManagerError::RotationInProgress => Status::already_exists(e.to_string()),
         // A shredded tenant is gone for good: FAILED_PRECONDITION, not
         // NOT_FOUND, so a caller cannot mistake it for one not yet created.
         KeyManagerError::Misconfigured(_)
         | KeyManagerError::TenantShredded
         | KeyManagerError::ShredRefused(_)
-        | KeyManagerError::RetirementRefused(_) => Status::failed_precondition(e.to_string()),
+        | KeyManagerError::RetirementRefused(_)
+        | KeyManagerError::OwnKeyRefused(_) => Status::failed_precondition(e.to_string()),
     }
 }
 

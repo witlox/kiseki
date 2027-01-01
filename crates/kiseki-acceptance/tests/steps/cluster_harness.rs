@@ -390,7 +390,7 @@ impl ClusterHarness {
         // ADR-059 D8: nobody can show on a cluster without TLS that they are a tenant's
         // admin, so nobody could let anybody make a bucket there, but under `dev`.
         let profile = if mtls_certs.is_some() { "test" } else { "dev" };
-        let keyserver = KeyserverFixture::start_with_profile(profile).await?;
+        let keyserver = KeyserverFixture::start_for(profile, mtls_certs.as_deref()).await?;
         let keyserver = Arc::new(keyserver);
 
         // Reserve all ports up-front and HOLD the listeners for every

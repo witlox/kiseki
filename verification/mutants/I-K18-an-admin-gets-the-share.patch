@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/own.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/own.rs
+@@ -201,7 +201,7 @@
+             proposal,
+             adopted: own.adopted.iter().map(Into::into).collect(),
+         };
+-        if to_node.is_err() {
++        if false {
+             let proposed = told.proposal.iter_mut().map(|p| &mut p.wrapped_share);
+             let adopted = told.adopted.iter_mut().map(|a| &mut a.wrapped_share);
+             proposed.chain(adopted).for_each(Vec::clear);

@@ -467,6 +467,10 @@ pub(crate) fn describe(
             let text = audit_text![text, ": ", outcome];
             (AuditEventType::PolicyChange, *tenant, text)
         }
+        ControlAuditAction::RecordKeyShare { tenant, proposal } => {
+            let text = audit_text!["RecordKeyShare of the proposal ", *proposal, ": ", outcome];
+            (AuditEventType::PolicyChange, Some(*tenant), text)
+        }
         ControlAuditAction::ChangeRecordLimits(to) => {
             let whose = to.node.map_or_else(
                 || audit_text!["the cluster"],
@@ -1380,6 +1384,15 @@ mod tests {
                 Some(t),
                 "SetCachePolicy of the tenant, the cache off, modes pinned organic, \
                  at most 5 bytes for a mount: applied",
+            ),
+            (
+                ControlAuditAction::RecordKeyShare {
+                    tenant: t,
+                    proposal: uuid::Uuid::from_u128(7),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "RecordKeyShare of the proposal 00000000-0000-0000-0000-000000000007: applied",
             ),
             (
                 ControlAuditAction::ChangeCachePolicy {

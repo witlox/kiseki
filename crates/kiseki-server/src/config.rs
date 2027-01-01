@@ -70,6 +70,8 @@ pub struct ServerConfig {
     /// From where the cluster may fetch the signing keys of identity providers
     /// (`KISEKI_IDP_FETCH_HOSTS`, ADR-059 D2). Empty: from nowhere.
     pub idp_fetch_hosts: String,
+    /// Which key providers of tenants this node may ask (`KISEKI_KMS_HOSTS`, ADR-028), as above.
+    pub kms_hosts: String,
     /// Authorities that these hosts' certificates may be of beside the public ones, as a
     /// PEM file (`KISEKI_IDP_FETCH_CA`).
     pub idp_fetch_ca: Option<PathBuf>,
@@ -207,6 +209,7 @@ pub enum BackupBackend {
 
 /// Paths to TLS certificate files.
 #[allow(clippy::struct_field_names)] // all fields are paths — the suffix is intentional
+#[derive(Clone)]
 pub struct TlsFiles {
     /// Cluster CA certificate PEM.
     pub ca_path: PathBuf,
@@ -353,6 +356,7 @@ impl ServerConfig {
             .map(PathBuf::from);
 
         let idp_fetch_hosts = std::env::var("KISEKI_IDP_FETCH_HOSTS").unwrap_or_default();
+        let kms_hosts = std::env::var("KISEKI_KMS_HOSTS").unwrap_or_default();
         let idp_fetch_ca = std::env::var("KISEKI_IDP_FETCH_CA").ok().map(PathBuf::from);
 
         let ds_addr = std::env::var("KISEKI_DS_ADDR")
@@ -413,6 +417,7 @@ impl ServerConfig {
             backup,
             spiffe_socket,
             idp_fetch_hosts,
+            kms_hosts,
             idp_fetch_ca,
             ds_addr,
             mgmt_addr,

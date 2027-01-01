@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/own_key.rs
++++ b/crates/kiseki-keymanager/src/own_key.rs
+@@ -330,7 +330,7 @@
+ 
+     fn ask(&mut self, at_ms: u64) -> Result<(), String> {
+         self.asked_ms.retain(|t| at_ms.saturating_sub(*t) < DAY_MS);
+-        if self.asked_ms.len() >= ASKED_A_DAY {
++        if false {
+             return Err(format!(
+                 "a tenant may be marked or propose {ASKED_A_DAY} times in a day"
+             ));

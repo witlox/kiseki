@@ -107,6 +107,18 @@ service ControlService {
   rpc GetCachePolicy(GetCachePolicyRequest) returns (GetCachePolicyResponse);
   rpc SetCachePolicy(SetCachePolicyRequest) returns (SetCachePolicyResponse);
 
+  // A key of the tenant's own (ADR-028 "As built"), for the tenant's admin alone. What is decided
+  // is with the keyservers (TenantKeyStoreService); these ask one storage node, which asks the
+  // provider. This one has the tenant's share wrapped for a proposal:
+  rpc FillProposedKey(FillProposedKeyRequest) returns (ProposedKeyResponse);
+  // and this one, asked of another node, opens it again.
+  rpc CheckProposedKey(CheckProposedKeyRequest) returns (ProposedKeyResponse);
+  // Asked of the node that leads the control plane: every node takes the tenant's keys with this
+  // share from now on, and not without one.
+  rpc RecordKeyShare(RecordKeyShareRequest) returns (RecordKeyShareResponse);
+  // What is in force, and how this node's last question to the provider ended.
+  rpc GetOwnKeyAtNode(GetOwnKeyAtNodeRequest) returns (GetOwnKeyAtNodeResponse);
+
   // Which records are kept of what is done with the tenant's data (ADR-009, 2026-12-28),
   // for the tenant's admin alone, as above.
   rpc GetOperationRecords(GetOperationRecordsRequest) returns (GetOperationRecordsResponse);
@@ -766,6 +778,55 @@ message SetCachePolicyRequest {
 }
 
 message SetCachePolicyResponse {}
+
+message FillProposedKeyRequest {
+  bytes id = 1;     // of the proposal
+  bytes digest = 2; // of the configuration that the admin means
+  bytes secret = 3; // what ProposeOwnKey got the hash of
+}
+
+message CheckProposedKeyRequest {
+  bytes id = 1;
+  bytes digest = 2;
+}
+
+message ProposedKeyResponse {
+  string node = 1; // the node that answers, by the name in its certificate
+  bytes check = 2; // what tells the share that it wrapped or opened from any other
+}
+
+message RecordKeyShareRequest {
+  bytes id = 1;     // of the proposal
+  bytes digest = 2; // of the configuration that the admin means
+  bytes check = 3;  // what two nodes have answered
+}
+
+message RecordKeyShareResponse {
+  // So long a node may still work with keys that it got before. The key is not put into force
+  // earlier, or what the tenant stores first could be under those.
+  uint64 settles_in_ms = 1;
+}
+
+message GetOwnKeyAtNodeRequest {}
+
+message GetOwnKeyAtNodeResponse {
+  message Config {
+    bytes id = 1;
+    uint64 since_ms = 2;
+    string address = 3;
+    string key = 4;
+  }
+  message Last {
+    bytes id = 1; // of the configuration
+    uint64 at_ms = 2;
+    string failure = 3; // empty: the share was opened
+  }
+  string node = 1;
+  bool marked = 2;   // the tenant takes a key of its own
+  bool has_keys = 3; // the key group has made keys for it
+  repeated Config adopted = 4; // the last one is in force
+  Last last = 5; // unset: this node has not asked yet
+}
 
 message GetOperationRecordsRequest {}
 

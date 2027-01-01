@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -269,7 +269,7 @@
+         let mut again = of.ask_again.lock().lock_or_die("own_keys.ask_again");
+         let now = Instant::now();
+         match *again {
+-            Some(at) if now < at => false,
++            Some(at) if now < at => true,
+             Some(_) => {
+                 *again = Some(now + ASK_AGAIN);
+                 true

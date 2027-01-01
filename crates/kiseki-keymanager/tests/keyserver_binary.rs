@@ -1358,3 +1358,176 @@ async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
     assert!(ran.acknowledged);
     assert!(gone(t_c).await, "tenant c was not shredded");
 }
+
+/// ADR-028 "As built", P2 to P4: who may take which step towards a key of a tenant's own, and what
+/// a storage node gets then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)] // each step, and who may not take it
+async fn only_the_tenants_admin_decides_on_a_key_of_its_own() {
+    use common::{admin_cert, tenant_cert, workload_cert};
+    use kiseki_crypto::chunk_id::digest_of;
+    use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
+    use kiseki_keymanager::own_key::Config;
+    use kiseki_proto::v1 as pb;
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let port = free_port();
+    let _ks = spawn(
+        &dir.path().join("data"),
+        port,
+        &tls_env(dir.path(), &ca, &cert, &key),
+    );
+    let _ = node_client(&ca, port).await;
+    let cfg = client_cfg(dir.path(), &ca, port, "node-9", Some(ROLE_FABRIC));
+    let (own, other) = (uuid::Uuid::from_u128(0xa1), uuid::Uuid::from_u128(0xb2));
+    let org = |t: uuid::Uuid| {
+        Some(pb::OrgId {
+            value: t.to_string(),
+        })
+    };
+    let store = |cert| tenant_store_client(&ca, port, cert);
+    let mut admin = store(tenant_cert(&ca, own)).await;
+    let mut others_admin = store(tenant_cert(&ca, other)).await;
+    let mut workload = store(workload_cert(&ca, own)).await;
+    let mut cluster = store(admin_cert(&ca, "alice")).await;
+    let mut node = store(role_cert(&ca, "node-1", Some(ROLE_FABRIC))).await;
+    let mut keyserver = store(member_cert(&ca, "ks-2")).await;
+    let denied = |r: Result<(), tonic::Status>, who: &str| {
+        let err = r.expect_err(who);
+        assert_eq!(err.code(), Code::PermissionDenied, "{who}: {err:?}");
+    };
+
+    let mark = |own_key| pb::MarkOwnKeyRequest {
+        tenant_id: org(own),
+        own: own_key,
+    };
+    for (c, who) in [
+        (&mut others_admin, "another tenant's admin"),
+        (&mut workload, "a workload"),
+        (&mut node, "a node"),
+        (&mut keyserver, "a keyserver"),
+    ] {
+        denied(c.mark_own_key(mark(true)).await.map(drop), who);
+    }
+    cluster.mark_own_key(mark(true)).await.unwrap();
+    let back = cluster.mark_own_key(mark(false)).await.map(drop);
+    denied(back, "a cluster admin takes it back");
+    admin.mark_own_key(mark(false)).await.unwrap();
+    admin.mark_own_key(mark(true)).await.unwrap();
+    // Not the answer that stands for a shred, upon which mounts drop what they have.
+    let tenant = kiseki_common::ids::OrgId(own);
+    let missing = ensure_tenant_keys(&cfg, tenant).await.unwrap_err();
+    assert!(
+        matches!(missing, kiseki_keymanager::KeyManagerError::Unavailable),
+        "{missing}"
+    );
+
+    let text = str::to_owned;
+    let config = Config {
+        address: text("https://vault"),
+        login: text("cert"),
+        role: text("kiseki"),
+        mount: text("transit"),
+        key: text("a"),
+        ..Config::default()
+    };
+    let propose = |config: &Config| pb::ProposeOwnKeyRequest {
+        config: Some(config.into()),
+        secret_hash: digest_of(&[5; 32]).to_vec(),
+    };
+    for (c, who) in [
+        (&mut workload, "a workload"),
+        (&mut cluster, "a cluster admin"),
+        (&mut node, "a node"),
+    ] {
+        denied(c.propose_own_key(propose(&config)).await.map(drop), who);
+    }
+    let bad = Config {
+        mount: text("../sys"),
+        ..config.clone()
+    };
+    let err = admin.propose_own_key(propose(&bad)).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    let id = admin.propose_own_key(propose(&config)).await.unwrap();
+    let id = id.into_inner().id;
+
+    let fill = |secret: u8| pb::FillOwnKeyRequest {
+        tenant_id: org(own),
+        id: id.clone(),
+        secret: vec![secret; 32],
+        wrapped_share: b"vault:v1:x".to_vec(),
+        check: vec![3; 32],
+    };
+    for (c, who) in [
+        (&mut admin, "the tenant's admin"),
+        (&mut keyserver, "a keyserver"),
+    ] {
+        denied(c.fill_own_key(fill(5)).await.map(drop), who);
+    }
+    refused(
+        node.fill_own_key(fill(6)).await,
+        "a node that was not asked",
+    );
+    node.fill_own_key(fill(5)).await.unwrap();
+
+    let ask = || pb::TenantKeysRequest {
+        tenant_id: org(own),
+    };
+    for (c, who) in [
+        (&mut others_admin, "another tenant's admin"),
+        (&mut workload, "a workload"),
+        (&mut cluster, "a cluster admin"),
+    ] {
+        denied(c.get_own_key(ask()).await.map(drop), who);
+    }
+    let to_node = node.get_own_key(ask()).await.unwrap().into_inner();
+    let proposal = to_node.proposal.unwrap();
+    assert_eq!(
+        (proposal.filled_by.as_str(), &proposal.wrapped_share[..]),
+        ("node-1", &b"vault:v1:x"[..])
+    );
+    let to_admin = admin.get_own_key(ask()).await.unwrap().into_inner();
+    let proposal = to_admin.proposal.unwrap();
+    assert_eq!(
+        (proposal.filled_by.as_str(), &proposal.wrapped_share[..]),
+        ("node-1", &b""[..])
+    );
+
+    let adopt = |digest: [u8; 32]| pb::AdoptOwnKeyRequest {
+        id: id.clone(),
+        digest: digest.to_vec(),
+    };
+    for (c, who) in [
+        (&mut node, "a node"),
+        (&mut cluster, "a cluster admin"),
+        (&mut workload, "a workload"),
+    ] {
+        denied(c.adopt_own_key(adopt(config.digest())).await.map(drop), who);
+    }
+    refused(
+        others_admin.adopt_own_key(adopt(config.digest())).await,
+        "it is no proposal of that tenant",
+    );
+    refused(
+        admin.adopt_own_key(adopt([0; 32])).await,
+        "another configuration",
+    );
+    admin.adopt_own_key(adopt(config.digest())).await.unwrap();
+
+    let halves = ensure_tenant_keys(&cfg, tenant).await.unwrap();
+    let in_force = halves.own().expect("they are only halves");
+    assert_eq!(in_force.config, config);
+    assert_eq!(in_force.share.wrapped, b"vault:v1:x");
+    // An older node reads no key out of it.
+    let raw = node.ensure_tenant_keys(ask()).await.unwrap().into_inner();
+    assert!(raw.keks.is_empty() && raw.wrapped_root.is_empty());
+    let drop_it = pb::DropOwnKeyRequest { id };
+    denied(
+        cluster.drop_own_key(drop_it.clone()).await.map(drop),
+        "a cluster admin",
+    );
+    refused(admin.drop_own_key(drop_it).await, "it is in force");
+}

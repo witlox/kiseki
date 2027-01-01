@@ -68,6 +68,9 @@ jobs:
       # perf-probe naming convention; probes never run in a CI lane.
       - run: cargo nextest run --profile slow --run-ignored=only --no-tests=warn -E 'not test(measure_)' --workspace --exclude kiseki-acceptance --exclude kiseki-chunk-cluster --locked
       - run: cargo nextest run --profile slow --run-ignored=only --no-tests=warn -p kiseki-chunk-cluster --locked
+      # A tenant's own key at its provider (ADR-028): the scenarios have a stand-in.
+      - name: Ask a real Vault
+        run: bash tests/vault/run.sh
 
   slow-bdd:
     name: Full BDD suite (no @smoke filter)

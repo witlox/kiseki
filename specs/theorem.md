@@ -94,6 +94,9 @@ needs two flags, takes a deployment outside the theorem (§7 G36d).
 
 **Ax-K — key custody.** `K_t` is held only by tenant `t`'s KMS and by
 processes inside `t`'s trust domain (`I-T3`, `I-O3`).
+Where `t` has a key of its own (ADR-028, §7 G69), `K_t` is derived from two
+halves: one in the tenant key group and one that `t`'s provider has wrapped.
+Who has one of them does not hold `K_t`, and to destroy either destroys it.
 
 **Ax-H — time.** HLC is monotonic per node and merges by the Lamport
 rule (`I-T5`). Wall clock is authoritative only for durations; any bound

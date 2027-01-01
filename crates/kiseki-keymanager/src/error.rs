@@ -45,12 +45,22 @@ pub enum KeyManagerError {
     /// (ADR-003 Rev 3); the text says why.
     #[error("not retired: {0}")]
     RetirementRefused(String),
+
+    /// A step towards a key of the tenant's own was refused (ADR-028); the text says why.
+    #[error("key of the tenant's own: {0}")]
+    OwnKeyRefused(String),
+
+    /// The tenant is to take a key of its own (ADR-028), and has none in force yet.
+    #[error("the tenant takes a key of its own, and none is in force yet")]
+    OwnKeyAwaited,
 }
 
 impl From<KeyManagerError> for KisekiError {
     fn from(e: KeyManagerError) -> Self {
         match e {
-            KeyManagerError::Unavailable | KeyManagerError::RotationInProgress => {
+            KeyManagerError::Unavailable
+            | KeyManagerError::RotationInProgress
+            | KeyManagerError::OwnKeyAwaited => {
                 KisekiError::Retriable(RetriableError::KeyManagerUnavailable)
             }
             KeyManagerError::EpochNotFound(epoch) => KisekiError::Permanent(
@@ -73,6 +83,9 @@ impl From<KeyManagerError> for KisekiError {
             ),
             KeyManagerError::RetirementRefused(why) => KisekiError::Permanent(
                 PermanentError::InvariantViolation(format!("not retired: {why}")),
+            ),
+            KeyManagerError::OwnKeyRefused(why) => KisekiError::Permanent(
+                PermanentError::InvariantViolation(format!("key of the tenant's own: {why}")),
             ),
         }
     }

@@ -179,7 +179,7 @@ Attribution is declassified explicitly (`theorem.md` §7 G38):
 ## Owner decisions for the implementer (2026-12-16)
 
 Reading the code for #332 found its prerequisites unbuilt: no tenant KEK
-on the data path (`TenantKmsProvider` has no production caller, #346),
+on the data path (`TenantKmsProvider` has no production caller, #346; since 2027-01-01 a tenant can have a key of its own, ADR-028 rev 3),
 no tenant root (#110), chunk references that carry no secret
 (`Composition.chunks: Vec<ChunkId>`), and delta payloads stored
 unencrypted (`DeltaPayload.ciphertext` holds plaintext encodings), so

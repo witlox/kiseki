@@ -136,7 +136,6 @@ impl KeyserverFixture {
     /// On certificate generation or tempdir failure (test fixture).
     #[must_use]
     pub fn prepare() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir for keyserver fixture");
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         ca_params
@@ -144,8 +143,13 @@ impl KeyserverFixture {
             .push(rcgen::DnType::CommonName, "kiseki-test-keyserver-ca");
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.clone().self_signed(&ca_key).unwrap();
-        std::fs::write(dir.path().join("ca.pem"), ca_cert.pem()).unwrap();
-        let issuer = Issuer::new(ca_params, ca_key);
+        Self::prepare_under(&ca_cert.pem(), Issuer::new(ca_params, ca_key))
+    }
+
+    /// As [`Self::prepare`], with the CA `issuer`, whose certificate is `ca`.
+    fn prepare_under(ca: &str, issuer: Issuer<'static, KeyPair>) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir for keyserver fixture");
+        std::fs::write(dir.path().join("ca.pem"), ca).unwrap();
         let (cert, key) = leaf(
             &issuer,
             "kiseki-keyserver-1",
@@ -164,12 +168,19 @@ impl KeyserverFixture {
         }
     }
 
-    /// As [`Self::start`], for a cluster of another profile.
+    /// As [`Self::start`], for a cluster of another profile. It has the CA of the cluster's
+    /// `certs`, as where somebody runs one: an admin shows one certificate to both.
     ///
     /// # Errors
     /// As [`Self::start`].
-    pub async fn start_with_profile(profile: &str) -> Result<Self, String> {
-        let mut f = Self::prepare();
+    pub async fn start_for(
+        profile: &str,
+        certs: Option<&crate::steps::mtls_certs::MtlsCerts>,
+    ) -> Result<Self, String> {
+        let mut f = match certs {
+            Some(certs) => Self::prepare_under(certs.ca_pem_text(), certs.issuer()),
+            None => Self::prepare(),
+        };
         f.extra_env = vec![("KISEKI_PROFILE".to_owned(), profile.to_owned())];
         f.start_process().await?;
         Ok(f)

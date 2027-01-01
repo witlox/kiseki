@@ -6,6 +6,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
+use kiseki_common::ids::OrgId;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::keys::SystemMasterKey;
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
@@ -16,6 +17,7 @@ use zeroize::Zeroizing;
 
 use super::types::{KeyResponse, KeyTypeConfig};
 use crate::break_glass::{break_glass_shred_ready, BreakGlassShred, Readiness, TenantResponse};
+use crate::own_key::{self, OwnKey};
 use crate::raft_store::KeyCommand;
 use crate::retirement::{may_begin, Quiet, Retirement};
 
@@ -55,6 +57,9 @@ struct KeySnapshot {
     /// Since when nobody has anything under them.
     #[serde(default)]
     quiet: Option<Quiet>,
+    /// ADR-028: tenants that take a key of their own.
+    #[serde(default)]
+    own_keys: Vec<(uuid::Uuid, OwnKey)>,
 }
 
 /// An epoch entry in the live state machine.
@@ -87,6 +92,8 @@ pub(crate) struct StateMachineInner {
     pub retirement: Option<Retirement>,
     /// Since when nobody has anything under them. Of the retirement above.
     pub quiet: Option<Quiet>,
+    /// ADR-028: tenants that take a key of their own.
+    pub own_keys: BTreeMap<uuid::Uuid, OwnKey>,
     pub last_applied_log: Option<LogIdOf<C>>,
     pub last_membership: StoredMembershipOf<C>,
 }
@@ -108,6 +115,7 @@ impl StateMachineInner {
             profile: None,
             retirement: None,
             quiet: None,
+            own_keys: BTreeMap::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -139,6 +147,7 @@ impl StateMachineInner {
             profile: self.profile.clone(),
             retirement: self.retirement.clone(),
             quiet: self.quiet,
+            own_keys: self.own_keys.clone().into_iter().collect(),
         }
     }
 
@@ -202,16 +211,7 @@ impl StateMachineInner {
                 tenant,
                 kek,
                 wrapped_root,
-            } => {
-                if self.shredded.contains(tenant) {
-                    return KeyResponse::Shredded;
-                }
-                self.tenants.entry(*tenant).or_insert_with(|| TenantEntry {
-                    keks: vec![(1, key32(kek))],
-                    wrapped_root: wrapped_root.clone(),
-                });
-                KeyResponse::Epoch(1)
-            }
+            } => self.create_tenant(*tenant, kek, wrapped_root),
             KeyCommand::RotateTenantKek {
                 tenant,
                 epoch,
@@ -239,10 +239,10 @@ impl StateMachineInner {
                 KeyResponse::Epoch(*epoch)
             }
             KeyCommand::ShredTenant { tenant } => {
-                self.tenants.remove(tenant);
-                self.shredded.insert(*tenant);
+                self.shred(*tenant);
                 KeyResponse::Ok
             }
+            KeyCommand::OwnKey { tenant, step } => self.own_key(*tenant, step),
             KeyCommand::ProposeTenantShred { .. }
             | KeyCommand::ProposeTenantShredUnchecked { .. }
             | KeyCommand::ApproveTenantShred { .. }
@@ -260,6 +260,55 @@ impl StateMachineInner {
                 has_nothing,
                 at_ms,
             } => self.hear(id, *has_nothing, *at_ms),
+        }
+    }
+
+    fn create_tenant(&mut self, tenant: uuid::Uuid, kek: &[u8], root: &[u8]) -> KeyResponse {
+        if self.shredded.contains(&tenant) {
+            return KeyResponse::Shredded;
+        }
+        let own = self.own_keys.get(&tenant);
+        if own.is_some_and(|own| own.is_marked && own.in_force().is_none()) {
+            return KeyResponse::OwnKeyAwaited;
+        }
+        self.tenants.entry(tenant).or_insert_with(|| TenantEntry {
+            keks: vec![(1, key32(kek))],
+            wrapped_root: root.to_vec(),
+        });
+        KeyResponse::Epoch(1)
+    }
+
+    fn shred(&mut self, tenant: uuid::Uuid) {
+        self.tenants.remove(&tenant);
+        self.own_keys.remove(&tenant);
+        self.shredded.insert(tenant);
+    }
+
+    /// What there is of `tenant` after `step`, or the answer to one that is not taken.
+    pub(crate) fn after(
+        &self,
+        tenant: uuid::Uuid,
+        step: &own_key::Step,
+    ) -> Result<OwnKey, KeyResponse> {
+        if self.shredded.contains(&tenant) {
+            return Err(KeyResponse::Shredded);
+        }
+        if [OrgId::CLUSTER.0, OrgId::BOOTSTRAP.0].contains(&tenant) {
+            let why = "the cluster's own tenants have Internal keys";
+            return Err(KeyResponse::OwnKeyRefused(why.into()));
+        }
+        let has_keys = self.tenants.contains_key(&tenant);
+        let now = self.own_keys.get(&tenant);
+        own_key::after(now, step, has_keys).map_err(KeyResponse::OwnKeyRefused)
+    }
+
+    fn own_key(&mut self, tenant: uuid::Uuid, step: &own_key::Step) -> KeyResponse {
+        match self.after(tenant, step) {
+            Ok(own) => {
+                self.own_keys.insert(tenant, own);
+                KeyResponse::Ok
+            }
+            Err(not) => not,
         }
     }
 
@@ -394,8 +443,7 @@ impl StateMachineInner {
                         if let Some(req) = self.shred_requests.get_mut(id) {
                             req.executed = true;
                         }
-                        self.tenants.remove(&tenant);
-                        self.shredded.insert(tenant);
+                        self.shred(tenant);
                         KeyResponse::ShredExecuted { acknowledged }
                     }
                     other => KeyResponse::ShredRefused(other.to_string()),
@@ -522,6 +570,7 @@ impl RaftStateMachine<C> for KeyStateMachine {
         inner.profile.clone_from(&snap.profile);
         inner.retirement.clone_from(&snap.retirement);
         inner.quiet = snap.quiet;
+        inner.own_keys = snap.own_keys.into_iter().collect();
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())
@@ -567,14 +616,57 @@ mod tests {
         }
     }
 
-    fn sm_with_tenant() -> StateMachineInner {
-        let mut sm = StateMachineInner::new();
-        let _ = sm.apply_command(&KeyCommand::CreateTenant {
+    fn create() -> KeyCommand {
+        KeyCommand::CreateTenant {
             tenant: tenant(),
             kek: vec![1; 32],
             wrapped_root: vec![1; 8],
-        });
+        }
+    }
+
+    fn sm_with_tenant() -> StateMachineInner {
+        let mut sm = StateMachineInner::new();
+        let _ = sm.apply_command(&create());
         sm
+    }
+
+    /// A member that is given the state instead of the log would make whole keys for a tenant
+    /// that takes its own, or hand out its halves without saying so (ADR-028).
+    #[tokio::test]
+    async fn a_snapshot_has_what_is_said_about_a_tenants_own_key() {
+        let mut sm = StateMachineInner::new();
+        let step = own_key::Step::Mark { at_ms: 1 };
+        let _ = sm.apply_command(&KeyCommand::OwnKey {
+            tenant: tenant(),
+            step,
+        });
+        assert_eq!(sm.own_keys.len(), 1);
+        let copy = |sm| KeyStateMachine::new(Arc::new(tokio::sync::Mutex::new(sm)));
+        let taken = copy(sm).build_snapshot().await.unwrap();
+        let mut other = copy(StateMachineInner::new());
+        let installed = other.install_snapshot(&taken.meta, taken.snapshot);
+        installed.await.unwrap();
+        let made = other.inner.lock().await.apply_command(&create());
+        assert!(matches!(made, KeyResponse::OwnKeyAwaited), "{made}");
+
+        // One of an earlier version has no such field.
+        let snap = serde_json::to_value(StateMachineInner::new().snapshot()).unwrap();
+        let mut old = snap.as_object().unwrap().clone();
+        old.remove("own_keys").unwrap();
+        let old: KeySnapshot = serde_json::from_value(old.into()).unwrap();
+        assert_eq!(old.own_keys, Vec::new());
+    }
+
+    /// With a tenant's keys goes what was said about its own, the wrapped share included.
+    #[test]
+    fn a_shred_takes_what_is_said_about_a_tenants_own_key() {
+        let mut sm = StateMachineInner::new();
+        let step = own_key::Step::Mark { at_ms: 1 };
+        let tenant = tenant();
+        let _ = sm.apply_command(&KeyCommand::OwnKey { tenant, step });
+        assert_eq!(sm.own_keys.len(), 1);
+        let _ = sm.apply_command(&KeyCommand::ShredTenant { tenant });
+        assert_eq!(sm.own_keys, BTreeMap::new());
     }
 
     /// #373 item 5: rotating to an epoch that does not exist is refused

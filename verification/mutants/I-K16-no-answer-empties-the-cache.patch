@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/tenant_key_cache.rs
++++ b/crates/kiseki-gateway/src/tenant_key_cache.rs
+@@ -579,7 +579,7 @@
+                 let is_over = |(at, keys): &(Instant, Arc<TenantKeyMaterial>)| {
+                     now.saturating_duration_since(*at) >= keys.ttl(self.ttl)
+                 };
+-                if e == DeltaCodecError::TenantShredded || entries.get(&tenant).is_some_and(is_over)
++                let _ = is_over; if true
+                 {
+                     entries.remove(&tenant);
+                 }

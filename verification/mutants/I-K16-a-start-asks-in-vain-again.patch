@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -366,7 +366,7 @@
+             }
+         }
+         // While the node starts, one that failed gets no more of the time that is for all.
+-        if self.is_starting() && of.failed_with(own.id) {
++        if false && self.is_starting() && of.failed_with(own.id) {
+             return Err(Failure::Starting);
+         }
+         if !here.breaker.allow_request(self.began.elapsed().as_secs()) {

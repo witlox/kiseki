@@ -93,6 +93,8 @@ each `ServerMetrics` field.
 | `kiseki_small_objects_under_retiring_keys` | Gauge | (none) | The same for this node's small objects. It looks at them when its logs are through, and says 1 until then. |
 | `kiseki_small_objects_sealed_again_total` | Counter | (none) | Small objects that this node sealed again under a later system key. |
 | `kiseki_orphan_chunks_freed_total` | Counter | (none) | Chunks that no object ever had, freed on this node. |
+| `kiseki_own_key_failing_seconds` | Gauge | (none) | For how long this node has needed [the key of a tenant's own provider](key-management.md#external-kms-providers-adr-028) and not got it, the longest if there are several. While it is not 0 no node can free small objects and orphans, of any tenant. The log names the tenant. |
+| `kiseki_own_key_questions_total` | Counter | `outcome=opened\|refused\|no_answer\|wrong` | Questions of this node to such providers, by how they ended. |
 | `kiseki_pool_device_capacity_bytes` | Gauge | `pool`, `device_id`, `kind=total\|used\|free` | Per-device capacity, refreshed periodically. |
 
 **Registered, not yet populated** — do not alert on these; they read

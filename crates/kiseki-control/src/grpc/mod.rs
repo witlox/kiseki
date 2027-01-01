@@ -8,6 +8,7 @@ pub mod control_service;
 mod first_shards;
 mod kept_shards;
 mod operation_records;
+mod own_keys;
 pub mod providers;
 mod quotas;
 mod read_pins;

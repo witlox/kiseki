@@ -163,6 +163,13 @@ pub enum KeyCommand {
         /// This group's leader's clock.
         at_ms: u64,
     },
+    /// Tenant key group: a step towards a key of the tenant's own (ADR-028, "As built").
+    OwnKey {
+        /// Tenant id.
+        tenant: uuid::Uuid,
+        /// The step.
+        step: crate::own_key::Step,
+    },
 }
 
 // I-K8: Display never prints key material.
@@ -200,6 +207,7 @@ impl std::fmt::Display for KeyCommand {
             } => {
                 write!(f, "StorageSaid({id}, has nothing: {has_nothing})")
             }
+            Self::OwnKey { tenant, step } => write!(f, "OwnKey({tenant}, {step})"),
         }
     }
 }
@@ -291,7 +299,8 @@ impl StateMachine {
             | KeyCommand::SetGroupProfile { .. }
             | KeyCommand::RetireEpochs(_)
             | KeyCommand::CancelRetirement { .. }
-            | KeyCommand::StorageSaid { .. } => {}
+            | KeyCommand::StorageSaid { .. }
+            | KeyCommand::OwnKey { .. } => {}
         }
     }
 }

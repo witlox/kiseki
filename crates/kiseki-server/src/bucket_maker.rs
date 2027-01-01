@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
-use kiseki_composition::naming::NameKeySource;
+use kiseki_composition::naming::{NameKey, NameKeySource};
 use kiseki_composition::rights::SealedRecord;
 use kiseki_control::control_audit::{audited, ControlAuditAction};
 use kiseki_control::first_shards::{Asked, Bounds, FirstShards, Made};
@@ -86,6 +86,10 @@ impl FirstShards for BucketMaker {
     }
 }
 
+fn unread() -> Status {
+    Status::unavailable("what your tenant has set cannot be read now")
+}
+
 impl BucketMaker {
     async fn catch_up(&self) -> Result<(), Status> {
         let current = self.control.catch_up(CATCH_UP_WAIT).await;
@@ -99,6 +103,10 @@ impl BucketMaker {
             ));
         }
         let (tenant, namespace) = (asked.tenant, namespace_from_bucket(&asked.name));
+        // Before it is anybody's turn: a provider of this tenant's own may take long, and then
+        // the others would wait for it.
+        let key = self.keys.name_key(tenant).await;
+        let key = key.map_err(|_| unread())?;
         let one = Arc::clone(&self.making).lock_owned().await;
         self.catch_up().await?;
         self.is_free(tenant, namespace).await?;
@@ -108,7 +116,7 @@ impl BucketMaker {
         let ranges = compute_shard_ranges(shards, &nodes);
         let ids: Vec<ShardId> = ranges.iter().map(|range| range.shard_id).collect();
         let change = Uuid::new_v4();
-        let made = self.command(tenant, namespace, &asked.name, change, ranges);
+        let made = self.command(tenant, namespace, &asked.name, change, ranges, key.as_ref());
         let made = made.await?;
         let action = ControlAuditAction::CreateNamespace {
             namespace_id: namespace.0.to_string(),
@@ -318,15 +326,14 @@ impl BucketMaker {
         name: &str,
         change: Uuid,
         ranges: Vec<ShardRange>,
+        key: &dyn NameKey,
     ) -> Result<ControlCommand, Status> {
-        let unread = || Status::unavailable("what your tenant has set cannot be read now");
         let rights = self
             .rights
-            .list_of_an_operators(tenant, namespace, change)
+            .list_of_an_operators(tenant, namespace, change, Some(key))
             .await;
         let rights = rights.map_err(|_| unread())?;
-        let key = self.keys.name_key(tenant).await.map_err(|_| unread())?;
-        let name = SealedRecord::of_name(namespace, name, change, key.as_ref());
+        let name = SealedRecord::of_name(namespace, name, change, key);
         let name = name.map_err(|_| unread())?;
         let shards = ranges.into_iter().map(record);
         Ok(ControlCommand::MakeNamespace {

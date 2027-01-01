@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -327,7 +327,7 @@
+             tracing::error!(tenant = %tenant.0, error = %e, "the half of a tenant's root does not open");
+             unavailable
+         })?;
+-        let root = own_key::root(&half, share.as_bytes(), id).map_err(|_| unavailable)?;
++        let root = own_key::root(&half, &half, id).map_err(|_| unavailable)?;
+         let keks = halves.keks().map(|(epoch, half)| {
+             let kek = own_key::kek(half, share.as_bytes(), id, epoch);
+             kek.map(|kek| (epoch, kek))

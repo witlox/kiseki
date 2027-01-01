@@ -47,9 +47,13 @@ pub const MAX_DESCRIPTION_BYTES: usize = 4096;
 /// names are far shorter).
 pub const MAX_TIMEZONE_BYTES: usize = 64;
 
-/// The event types a keyserver may record: the key lifecycle it runs.
-pub const KEYSERVER_EVENTS: [AuditEventType; 2] =
-    [AuditEventType::KeyRotation, AuditEventType::KeyDestruction];
+/// The event types a keyserver may record: the key lifecycle it runs, and what a tenant decides
+/// on a key of its own (ADR-028).
+pub const KEYSERVER_EVENTS: [AuditEventType; 3] = [
+    AuditEventType::KeyRotation,
+    AuditEventType::KeyDestruction,
+    AuditEventType::PolicyChange,
+];
 
 /// Who forwarded an event, as the leader authenticated and bound it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,7 +402,8 @@ impl AuditForwardHandler {
             if !event_type_from_wire(req.event_type).is_some_and(|t| KEYSERVER_EVENTS.contains(&t))
             {
                 return Err(denied(
-                    "a keyserver may record key rotation and destruction only".into(),
+                    "a keyserver may record key rotation and destruction, and policy changes only"
+                        .into(),
                 ));
             }
             return Ok(ForwardOrigin {
@@ -1179,7 +1184,7 @@ mod tests {
     /// own identity, which no storage node's can equal.
     #[tokio::test]
     async fn a_keyserver_records_its_key_events_under_its_own_identity() {
-        for t in [AuditEventType::KeyRotation, AuditEventType::KeyDestruction] {
+        for t in KEYSERVER_EVENTS {
             let (sink, h) = handler(FakeSink::new(Some(1)), true);
             let r = h
                 .handle(Some(&keyserver("ks-1")), key_event(1, &t), Instant::now())
@@ -1193,7 +1198,7 @@ mod tests {
     }
 
     /// Any other event type from a keyserver is refused: its certificate
-    /// must not write a data-plane or policy record.
+    /// must not write a data-plane record.
     #[tokio::test]
     async fn a_keyserver_may_record_key_events_only() {
         let (sink, h) = handler(FakeSink::new(Some(1)), true);
@@ -1201,10 +1206,7 @@ mod tests {
             let Some(t) = event_type_from_wire(raw) else {
                 continue;
             };
-            if matches!(
-                t,
-                AuditEventType::KeyRotation | AuditEventType::KeyDestruction
-            ) {
+            if KEYSERVER_EVENTS.contains(&t) {
                 continue;
             }
             let err = h

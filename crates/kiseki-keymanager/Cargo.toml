@@ -9,10 +9,6 @@ repository.workspace = true
 publish = false  # internal crate; only kiseki-client publishes (release.yml)
 
 [features]
-kms-vault = []
-kms-aws = []
-kms-azure = []
-kms-gcp = []
 # Tickets that a test makes itself (`kerberos::testing`).
 test-tickets = []
 
@@ -20,7 +16,6 @@ test-tickets = []
 workspace = true
 
 [dependencies]
-base64 = { workspace = true }
 kiseki-audit = { workspace = true }
 kiseki-common = { workspace = true }
 kiseki-crypto = { workspace = true }

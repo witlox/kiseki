@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/own_keys/mod.rs
++++ b/crates/kiseki-server/src/own_keys/mod.rs
+@@ -405,7 +405,7 @@
+             if answer.is_ok() {
+                 forget_soon(&told.asked, answered);
+             }
+-            answer.map(|share| (share, asked))
++            answer.map(|share| (share, answered))
+         });
+         // It ends otherwise only with the program.
+         question

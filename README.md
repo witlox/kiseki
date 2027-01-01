@@ -36,7 +36,7 @@ Data Plane       Composition → Log (Raft per shard) → Chunk (EC on devices)
                           │
 Control Plane    Tenancy · IAM · Quota · Federation · Compliance · Advisory
                           │
-Key Management   Internal · Vault · AWS KMS · Azure Key Vault · GCP Cloud KMS
+Key Management   Internal · the tenant's own key in a Vault
                           │
 Transports       CXI / InfiniBand / RoCEv2 / TCP+TLS
 ```
@@ -76,7 +76,7 @@ docker pull ghcr.io/witlox/kiseki:latest
 ## Quick Start
 
 ```bash
-# Start the full stack (server + Jaeger + Vault + Keycloak)
+# Start the full stack (server + Jaeger + Keycloak)
 docker compose up -d
 
 # Admin dashboard
@@ -123,7 +123,7 @@ kiseki-client stage --cache-dir /cache --status
 | **GPU-Direct** | NVIDIA cuFile + AMD ROCm for zero-copy training data loading |
 | **Encryption** | AES-256-GCM, HKDF-SHA256, FIPS via aws-lc-rs, crypto-shred |
 | **TLS** | TLS 1.3 only, hybrid post-quantum key exchange (X25519MLKEM768) |
-| **KMS Providers** | Internal, HashiCorp Vault, AWS KMS, Azure Key Vault, GCP Cloud KMS |
+| **KMS Providers** | Internal, or with a key of the tenant's own in a HashiCorp Vault |
 | **Authentication** | mTLS, SPIFFE, S3 SigV4, NFS Kerberos, OIDC/JWT (RS256/ES256) |
 | **Observability** | Prometheus metrics, structured tracing, OpenTelemetry/Jaeger |
 | **Admin UI** | Web dashboard (HTMX + Chart.js), 3-hour metric history, alerts |

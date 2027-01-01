@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -2227,7 +2227,6 @@
-             inner.merging = snap.merging;
+@@ -2269,7 +2269,6 @@
+             inner.key_shares = snap.key_shares;
              inner.shard_bounds = snap.shard_bounds;
              inner.cache = snap.cache;
 -            inner.capacity_kept.get_mut().clear();
