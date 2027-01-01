@@ -565,3 +565,9 @@ code was right in both cases and did not change.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G73 | `I-N7` | It said that the replacements of a cancelled drain remain in their new placements. Read as for ever it forbids the placement changes of `I-SF4`, which ADR-030 now begins by themselves. What it is about is that the cancellation itself rolls nothing back. | Analyst: they remain **until a later placement change moves them**. `I-N7` belongs to (P), and no clause or proof uses the sentence. |
+
+### G74 — a hold that a tag makes is not one of the fence (2027-01-01)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G74 | `I-C2b` | "While a retention hold is active" had one meaning: a record that an admin sets, and that closes the fence of every node (ADR-051 rev 2). ADR-010 §2 has a hold that follows from a tag. As one of the fence it would stop all reclaim of the cluster for as long as one bucket has the tag, which is for good | **Resolved 2027-01-01 (analyst; the owner had decided that these holds are built, D26a-vi).** Such a hold keeps the references of what it covers, and `I-C2` the chunks. The formula of the lemma speaks of `held`, which is the fence's hold, and stays as it is: nothing is freed under it. That what a tag covers keeps its references is a claim about rows, with tests and no proof. ADR-010, amendment of 2027-01-01 |

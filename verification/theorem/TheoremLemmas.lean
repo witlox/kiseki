@@ -134,7 +134,7 @@ def I_C2 (E : Exec) : Prop :=
   ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
     ¬ (E.sys t).refsCurrent c ∧ ¬ (E.sys t).refsIntent c
 
-/-- **I-C2b**: A chunk is not GC'd while a retention hold is active, regardless of refcount. Retention hold must be set before crypto-shred to prevent GC race. Ordering: set hold → crypto-shred → hold expires → GC eligible. No hold can be placed on what is the cluster's own (the segments of the audit log, ADR-009 §4), so none keeps that. -/
+/-- **I-C2b**: A chunk is not GC'd while a retention hold is active, regardless of refcount. Retention hold must be set before crypto-shred to prevent GC race. Ordering: set hold → crypto-shred → hold expires → GC eligible. No hold can be placed on what is the cluster's own (the segments of the audit log, ADR-009 §4), so none keeps that. Where a compliance tag implies a hold for a time that it names (HIPAA: six years after the tenant ended the object), its references are kept for that time instead, so `I-C2` keeps the chunks of what it covers and GC goes on for all others. -/
 def I_C2b (E : Exec) : Prop :=
   ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
     c ∉ (E.sys t).holds
