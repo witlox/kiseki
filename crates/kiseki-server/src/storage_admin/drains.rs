@@ -24,8 +24,8 @@ fn who_takes_over(nodes: &[u64], draining: &BTreeSet<NodeId>, target: u64) -> (u
 }
 
 impl StorageAdminGrpc {
-    /// The control plane, if this node leads it and `node` is one of the cluster's. Otherwise
-    /// nothing is recorded.
+    /// The control plane as it stands, if this node leads it and `node` is one of the cluster's
+    /// and not out yet. Otherwise nothing is recorded.
     async fn of_node(&self, node: u64) -> Result<&MaintenanceAdmin, Status> {
         let control = self.maintenance.as_ref().ok_or_else(|| {
             Status::failed_precondition("a server without a control-plane group drains no node")
@@ -33,6 +33,19 @@ impl StorageAdminGrpc {
         control.leads().await?;
         if !self.cluster_nodes.contains(&node) {
             return Err(Status::not_found(format!("unknown node {node}")));
+        }
+        let current = control.store.catch_up(CATCH_UP_WAIT).await;
+        current.map_err(|e| Status::unavailable(format!("node {node}: {e}")))?;
+        if control
+            .store
+            .state()
+            .evicted_nodes()
+            .await
+            .contains(&NodeId(node))
+        {
+            return Err(Status::failed_precondition(format!(
+                "node {node} is out of the cluster for good (I-N1); nothing was changed"
+            )));
         }
         Ok(control)
     }
@@ -61,10 +74,15 @@ impl StorageAdminGrpc {
     /// moves the node's voter slot to a learner that has caught up before it removes the node
     /// (`drain_driver`, `I-N2`, `I-N3`).
     pub(super) async fn begin_drain(&self, admin: &str, node: u64) -> Result<(), Status> {
+        // Until it is in force: two at once would each count the other among those that stay.
+        let _alone = self.one_drain.lock().await;
         let control = self.of_node(node).await?;
-        let current = control.store.catch_up(CATCH_UP_WAIT).await;
-        current.map_err(|e| Status::unavailable(format!("DrainNode: {e}")))?;
         let draining = control.store.state().draining_nodes().await;
+        if draining.contains(&NodeId(node)) {
+            return Err(Status::failed_precondition(format!(
+                "node {node} drains already; nothing was changed"
+            )));
+        }
         let (others, needed) = who_takes_over(&self.cluster_nodes, &draining, node);
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         if !kiseki_control::node_drain_kernel::can_drain_node(count(others), 1, count(needed)) {
@@ -90,7 +108,14 @@ impl StorageAdminGrpc {
 
     /// `I-N7`: replacements that were made stay.
     pub(super) async fn cancel_drain_of(&self, admin: &str, node: u64) -> Result<(), Status> {
+        let _alone = self.one_drain.lock().await;
         let control = self.of_node(node).await?;
+        let draining = control.store.state().draining_nodes().await;
+        if !draining.contains(&NodeId(node)) {
+            return Err(Status::failed_precondition(format!(
+                "node {node} does not drain; nothing was changed"
+            )));
+        }
         self.turn_drain(control, admin, node, false).await
     }
 }
@@ -175,10 +200,75 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_drain_that_cannot_be_recorded_is_not_begun() {
         let grpc = cluster(5, Arc::new(RefusingAudit)).await;
-        for refused in [drain(&grpc, 5).await, cancel(&grpc, 5).await] {
-            assert_eq!(refused.unwrap_err().code(), Code::Unavailable);
-        }
+        let refused = drain(&grpc, 5).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unavailable);
         assert_eq!(draining(&grpc).await, [0; 0]);
+        set(&grpc, drains(5)).await;
+        let refused = cancel(&grpc, 5).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unavailable);
+        assert_eq!(draining(&grpc).await, [5]);
+    }
+
+    fn drains(node: u64) -> ControlCommand {
+        ControlCommand::SetNodeDraining {
+            node_id: NodeId(node),
+            draining: true,
+        }
+    }
+
+    async fn set(grpc: &StorageAdminGrpc, cmd: ControlCommand) {
+        let kept = grpc.maintenance.as_ref().unwrap();
+        kept.store.submit(cmd).await.unwrap();
+    }
+
+    /// What changes nothing is not recorded as done (`I-N6`), least of all for a node that is out
+    /// (`I-N1`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_would_change_nothing_is_refused_and_not_recorded() {
+        let log = Arc::new(AuditLog::new());
+        let grpc = cluster(6, Arc::clone(&log) as _).await;
+        let why = |refused: Result<(), Status>| {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.code(), Code::FailedPrecondition);
+            refused.message().to_owned()
+        };
+        assert!(why(cancel(&grpc, 5).await).starts_with("node 5 does not drain;"));
+        set(&grpc, drains(5)).await;
+        assert!(why(drain(&grpc, 5).await).starts_with("node 5 drains already;"));
+        let node_id = NodeId(5);
+        set(&grpc, ControlCommand::SetNodeEvicted { node_id }).await;
+        for refused in [drain(&grpc, 5).await, cancel(&grpc, 5).await] {
+            assert!(why(refused).starts_with("node 5 is out of the cluster for good"));
+        }
+        assert_eq!(trail(&log), []);
+    }
+
+    /// A node that went out just before the answer was applied: the record says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_is_out_when_it_is_applied_is_not_recorded_as_kept() {
+        let log = Arc::new(AuditLog::new());
+        let grpc = cluster(6, Arc::clone(&log) as _).await;
+        let node_id = NodeId(5);
+        for cmd in [drains(5), ControlCommand::SetNodeEvicted { node_id }] {
+            set(&grpc, cmd).await;
+        }
+        let control = grpc.maintenance.as_ref().unwrap();
+        let refused = grpc.turn_drain(control, "CN=alice", 5, false).await;
+        assert_eq!(refused.unwrap_err().code(), Code::FailedPrecondition);
+        let (_, what) = trail(&log).pop().unwrap();
+        let begins = "node 5: drain cancelled (I-N7): refused: ";
+        assert!(what.starts_with(begins), "{what}");
+    }
+
+    /// `I-N4`: of two at the same moment only one may go when the others cannot take both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_drains_at_once_do_not_both_pass() {
+        for _ in 0..5 {
+            let grpc = cluster(4, Arc::new(AuditLog::new())).await;
+            let (a, b) = tokio::join!(drain(&grpc, 3), drain(&grpc, 4));
+            assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+            assert_eq!(draining(&grpc).await.len(), 1);
+        }
     }
 
     /// `I-N4`: also for a second one, when the first has left just enough.
@@ -259,6 +349,10 @@ mod tests {
         use kiseki_proto::v1::storage_admin_service_server::StorageAdminServiceServer as Served;
         use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server};
 
+        /// Once in 10,000 times a client that is turned away in the handshake never hears of it
+        /// (seen 2027-01-02), so each call has a limit, as the tool's have.
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let log = Arc::new(AuditLog::new());
         let grpc = cluster(5, Arc::clone(&log) as _).await;
@@ -289,9 +383,10 @@ mod tests {
                 None => tls,
             };
             let there = Endpoint::from_shared(format!("https://localhost:{port}")).unwrap();
-            there.tls_config(tls).unwrap()
+            there.tls_config(tls).unwrap().timeout(LIMIT)
         };
         let plain = Endpoint::from_shared(format!("http://localhost:{port}")).unwrap();
+        let plain = plain.timeout(LIMIT);
         for endpoint in [plain, with(None)] {
             let refused = match endpoint.connect().await {
                 Ok(channel) => Client::new(channel).drain_node(ask()).await.is_err(),

@@ -841,7 +841,12 @@ impl StateMachineInner {
                 } else {
                     NodeState::Active
                 };
-                if !self.node_state(*node_id).can_transition_to(to) {
+                let now = self.node_state(*node_id);
+                if now == NodeState::Evicted {
+                    let reason = format!("node {} is out of the cluster for good", node_id.0);
+                    return ControlResponse::AccessRejected { reason };
+                }
+                if !now.can_transition_to(to) {
                     return ControlResponse::Applied;
                 }
                 if *draining {

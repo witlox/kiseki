@@ -2347,7 +2347,7 @@ where
     let asked = Asked {
         what: "keyserver",
         role: kiseki_transport::roles::ROLE_KEYSERVER,
-        not_leader: kiseki_keymanager::grpc::NOT_LEADER,
+        not_leader: Some(kiseki_keymanager::grpc::NOT_LEADER),
         limit: LIMIT,
     };
     on_leader(ks, &asked, call)
@@ -2367,7 +2367,7 @@ where
     let asked = Asked {
         what: "storage node",
         role: kiseki_transport::roles::ROLE_FABRIC,
-        not_leader: kiseki_control::access_keys::NOT_LEADER,
+        not_leader: Some(kiseki_control::access_keys::NOT_LEADER),
         limit: LIMIT,
     };
     on_leader(control, &asked, call)
@@ -2378,8 +2378,9 @@ struct Asked<'a> {
     what: &'static str,
     /// The role that their certificates must carry.
     role: &'static str,
-    /// What one that does not lead says, having attempted nothing.
-    not_leader: &'a str,
+    /// What one that does not lead says, having attempted nothing. `None`: the first that is there
+    /// answers.
+    not_leader: Option<&'a str>,
     limit: std::time::Duration,
 }
 
@@ -2387,7 +2388,7 @@ struct Asked<'a> {
 const A_NODE: Asked<'_> = Asked {
     what: "storage node",
     role: kiseki_transport::roles::ROLE_FABRIC,
-    not_leader: "",
+    not_leader: None,
     limit: std::time::Duration::from_secs(90),
 };
 
@@ -2505,8 +2506,8 @@ where
             let name = kiseki_transport::roles::unique_cluster_role_id(&leaf, asked.role);
             match call(channel, name.unwrap_or_default()).await {
                 Ok(answer) => return Ok(answer),
-                Err(s) if s.message() == asked.not_leader => {
-                    passed.push(format!("{what} {addr}: {}", asked.not_leader));
+                Err(s) if Some(s.message()) == asked.not_leader => {
+                    passed.push(format!("{what} {addr}: {}", s.message()));
                 }
                 Err(s) => return Err(format!("{what} {addr}: {:?}: {}", s.code(), s.message())),
             }

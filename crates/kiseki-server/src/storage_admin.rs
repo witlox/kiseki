@@ -75,6 +75,8 @@ pub struct StorageAdminGrpc {
     tuning: Option<crate::tuning::TuningStore>,
     /// What is in maintenance (`I-O6`). `None`: a server without a control plane.
     maintenance: Option<crate::cluster_control::maintenance::MaintenanceAdmin>,
+    /// Held while a drain is judged and begun, or ended (`I-N4`).
+    one_drain: tokio::sync::Mutex<()>,
     /// The node's data devices (ADR-050 rev 3). `None`: the store is in memory, and has none.
     devices: Option<Arc<Devices>>,
     /// Fetches the signing keys of identity providers (ADR-059 D2). `None`: the operator
@@ -177,6 +179,7 @@ impl StorageAdminGrpc {
             audit: None,
             tuning: None,
             maintenance: None,
+            one_drain: tokio::sync::Mutex::new(()),
             devices: None,
             provider_keys: None,
             policies: None,
@@ -336,7 +339,8 @@ impl StorageAdminGrpc {
     ///    effect. If the audit log cannot take it, the effect is not
     ///    attempted and the caller gets `UNAVAILABLE`.
     /// 2. The effect runs.
-    /// 3. `"<action>: applied"` or `"<action>: refused: <reason>"` is
+    /// 3. `"<action>: applied"`, `"<action>: refused: <reason>"` or, if that
+    ///    is so, `"<action>: outcome not known"` is
     ///    appended. A failure here is logged, not returned: the effect has
     ///    already happened, and the trail shows the request with no
     ///    outcome.
@@ -367,7 +371,14 @@ impl StorageAdminGrpc {
                 d if d.is_empty() => audit_text![action, ": applied"],
                 d => audit_text![action, ": applied (", d, ")"],
             },
-            Err(status) if status.code() == Code::Unknown => {
+            // `UNAVAILABLE` is also what one says that was not confirmed, and may be in force.
+            Err(status)
+                if matches!(
+                    status.code(),
+                    Code::Unknown | Code::Unavailable | Code::DeadlineExceeded
+                ) =>
+            {
+                tracing::warn!(error = %status, action = %action, "not known whether it was done");
                 audit_text![action, ": outcome not known"]
             }
             Err(status) => audit_text![action, ": refused: ", Reported(reason(status))],
@@ -2108,49 +2119,59 @@ impl StorageAdminService for StorageAdminGrpc {
             let admin = caller_identity(&req);
             let pool_filter = req.into_inner().pool_name;
             let scrub_id = uuid::Uuid::new_v4().to_string();
-            // Record the trigger in the repair tracker so
-            // operators see it on `ListRepairs`. The scrub-pass
-            // outcome lands as additional records when the
-            // scheduler runs; this entry covers the trigger
-            // itself (in_progress → succeeded on completion).
-            if let Some(t) = self.repair_tracker.as_ref() {
-                let detail = if pool_filter.is_empty() {
-                    format!("scrub_id={scrub_id} pool=*")
+            let begun = async {
+                // Record the trigger in the repair tracker so
+                // operators see it on `ListRepairs`. The scrub-pass
+                // outcome lands as additional records when the
+                // scheduler runs; this entry covers the trigger
+                // itself (in_progress → succeeded on completion).
+                if let Some(t) = self.repair_tracker.as_ref() {
+                    let detail = if pool_filter.is_empty() {
+                        format!("scrub_id={scrub_id} pool=*")
+                    } else {
+                        format!("scrub_id={scrub_id} pool={pool_filter}")
+                    };
+                    let id = t.start(RepairTrigger::Scrub, ChunkId([0; 32]), detail);
+                    let t_clone = Arc::clone(t);
+                    let scrub_handle = Arc::clone(scrub).trigger_now();
+                    tokio::spawn(async move {
+                        // #374 item 6: a panicked or cancelled scrub is a
+                        // failure, not a pass with zero counts.
+                        match scrub_handle.await {
+                            Ok(report) => {
+                                let detail = format!(
+                                    "repaired={} critical={} lost={}",
+                                    report.under_replication.repaired,
+                                    report.under_replication.critical,
+                                    report.under_replication.lost,
+                                );
+                                t_clone.update_state(&id, RepairState::Succeeded, Some(detail));
+                            }
+                            Err(e) => {
+                                t_clone.update_state(
+                                    &id,
+                                    RepairState::Failed,
+                                    Some(format!("scrub task did not complete: {e}")),
+                                );
+                            }
+                        }
+                    });
                 } else {
-                    format!("scrub_id={scrub_id} pool={pool_filter}")
-                };
-                let id = t.start(RepairTrigger::Scrub, ChunkId([0; 32]), detail);
-                let t_clone = Arc::clone(t);
-                let scrub_handle = Arc::clone(scrub).trigger_now();
-                tokio::spawn(async move {
-                    // #374 item 6: a panicked or cancelled scrub is a
-                    // failure, not a pass with zero counts.
-                    match scrub_handle.await {
-                        Ok(report) => {
-                            let detail = format!(
-                                "repaired={} critical={} lost={}",
-                                report.under_replication.repaired,
-                                report.under_replication.critical,
-                                report.under_replication.lost,
-                            );
-                            t_clone.update_state(&id, RepairState::Succeeded, Some(detail));
-                        }
-                        Err(e) => {
-                            t_clone.update_state(
-                                &id,
-                                RepairState::Failed,
-                                Some(format!("scrub task did not complete: {e}")),
-                            );
-                        }
-                    }
-                });
-            } else {
-                // No tracker — fire-and-forget the scrub. The
-                // returned JoinHandle is dropped intentionally; the
-                // scrub task continues running detached.
-                drop(Arc::clone(scrub).trigger_now());
-            }
-            self.audit_admin_action(&admin, audit_text!["scrub ", Named(&scrub_id), " begun"]);
+                    // No tracker — fire-and-forget the scrub. The
+                    // returned JoinHandle is dropped intentionally; the
+                    // scrub task continues running detached.
+                    drop(Arc::clone(scrub).trigger_now());
+                }
+                Ok(())
+            };
+            self.audited(
+                &admin,
+                None,
+                audit_text!["scrub ", Named(&scrub_id)],
+                begun,
+                |()| AuditText::default(),
+            )
+            .await?;
             Ok(Response::new(pb::TriggerScrubResponse { scrub_id }))
         })
         .await
@@ -2183,46 +2204,44 @@ impl StorageAdminService for StorageAdminGrpc {
             } else {
                 uuid::Uuid::new_v4().to_string()
             };
-            // ADR-057 §1 + §2: the audit record is emitted inside the
-            // same `Result` arm as the outcome it describes, so a failed
-            // repair can never be recorded as a successful one, and a
-            // future caller cannot repair without recording.
-            let already_healthy = scrub.repair_one_chunk(chunk_id).await.map_err(|e| {
-                if let Some(t) = self.repair_tracker.as_ref() {
-                    t.update_state(&repair_id, RepairState::Failed, Some(e.clone()));
-                }
-                let failed = audit_text![
-                    "chunk repair of ",
-                    chunk_id,
-                    " failed (repair_id ",
-                    Named(&repair_id),
-                    "): ",
-                    Reported(&e)
-                ];
-                self.audit_admin_action(&admin, failed);
-                if e.contains("not found") {
-                    Status::not_found(e)
+            let said = |healthy: bool| {
+                if healthy {
+                    "already healthy — no fragments missing"
                 } else {
-                    Status::internal(e)
+                    "repaired"
                 }
-            })?;
-            let outcome = if already_healthy {
-                "already healthy — no fragments missing"
-            } else {
-                "repaired"
             };
-            if let Some(t) = self.repair_tracker.as_ref() {
-                t.update_state(&repair_id, RepairState::Succeeded, Some(outcome.to_owned()));
-            }
-            let accepted = audit_text![
+            // ADR-057 §2: what is recorded as the outcome is the `Result` of the repair.
+            let repaired = async {
+                let repaired = scrub.repair_one_chunk(chunk_id).await;
+                repaired.map_err(|e| {
+                    if e.contains("not found") {
+                        Status::not_found(e)
+                    } else {
+                        Status::internal(e)
+                    }
+                })
+            };
+            let action = audit_text![
                 "chunk repair of ",
                 chunk_id,
-                " accepted (repair_id ",
+                " (repair_id ",
                 Named(&repair_id),
-                "): ",
-                outcome
+                ")"
             ];
-            self.audit_admin_action(&admin, accepted);
+            let repaired = self
+                .audited(&admin, None, action, repaired, |healthy| {
+                    said(*healthy).into()
+                })
+                .await;
+            if let Some(t) = self.repair_tracker.as_ref() {
+                let (state, detail) = match &repaired {
+                    Ok(healthy) => (RepairState::Succeeded, said(*healthy).to_owned()),
+                    Err(e) => (RepairState::Failed, e.message().to_owned()),
+                };
+                t.update_state(&repair_id, state, Some(detail));
+            }
+            let already_healthy = repaired?;
             Ok(Response::new(pb::RepairChunkResponse {
                 repair_id,
                 already_healthy,
@@ -5068,6 +5087,104 @@ mod tests {
         // rather than panicking or fabricating a sink, so a runtime that
         // has not wired one still serves admin RPCs.
         StorageAdminGrpc::for_tests().audit_admin_action("CN=alice", "no sink attached".into());
+    }
+
+    /// A node without chunks, that can look for lost ones.
+    fn with_a_scrub(
+        audit: Arc<dyn kiseki_audit::store::AuditOps + Send + Sync>,
+    ) -> (StorageAdminGrpc, Arc<RepairTracker>) {
+        use kiseki_chunk_cluster::{FabricAvailabilityOracle, FabricRepairer};
+        let scrub = ScrubScheduler::new(
+            Arc::new(kiseki_log::MemShardStore::new()),
+            kiseki_chunk::arc_async(kiseki_chunk::store::ChunkStore::new()),
+            Arc::new(FabricAvailabilityOracle::new(&[])),
+            Arc::new(FabricRepairer::new(&[])),
+            Arc::new(Vec::new),
+            kiseki_chunk_cluster::UnderReplicationPolicy {
+                target_copies: 1,
+                min_acks: 1,
+            },
+        );
+        let tracker = Arc::new(RepairTracker::new());
+        let svc = StorageAdminGrpc::for_tests()
+            .with_scrub(Arc::new(scrub))
+            .with_repair_tracker(Arc::clone(&tracker))
+            .with_audit(audit);
+        (svc, tracker)
+    }
+
+    fn by_bob<T>(ask: T) -> Request<T> {
+        let mut ask = Request::new(ask);
+        let bob = AdminIdentity("CN=bob".into());
+        ask.extensions_mut().insert(bob);
+        ask
+    }
+
+    /// Recorded before and after, in the name of who asked.
+    #[tokio::test]
+    async fn a_scrub_and_a_repair_are_recorded_with_the_name_of_the_admin() {
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+        let log = Arc::new(AuditLog::new());
+        let (svc, _) = with_a_scrub(Arc::clone(&log) as _);
+        let scrub = by_bob(pb::TriggerScrubRequest::default());
+        let begun = svc.trigger_scrub(scrub).await.expect("begins").into_inner();
+        let chunk_id_hex = "ab".repeat(32);
+        let repair = by_bob(pb::AdminRepairChunkRequest { chunk_id_hex });
+        let refused = svc.repair_chunk(repair).await.expect_err("no such chunk");
+        assert_eq!(refused.code(), Code::NotFound);
+        let all = log.query(&AuditQuery {
+            tenant_id: None,
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 10,
+            event_type: None,
+        });
+        assert!(all.iter().all(|e| e.actor == "CN=bob"), "{all:?}");
+        let said: Vec<_> = all.iter().map(|e| e.description.to_string()).collect();
+        let id = begun.scrub_id;
+        assert_eq!(said[0], format!("scrub {id}: requested"));
+        assert_eq!(said[1], format!("scrub {id}: applied"));
+        assert!(said[2].starts_with("chunk repair of ") && said[2].ends_with("): requested"));
+        assert!(said[3].contains("): refused: "), "{}", said[3]);
+        assert_eq!(said.len(), 4);
+    }
+
+    /// What was not confirmed may still come into force, so it is not recorded as refused.
+    #[tokio::test]
+    async fn a_change_that_was_not_confirmed_is_recorded_as_not_known() {
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+        let log = Arc::new(AuditLog::new());
+        let svc = StorageAdminGrpc::for_tests().with_audit(Arc::clone(&log) as _);
+        for (answer, said) in [
+            (Status::unavailable("no answer"), "turn: outcome not known"),
+            (Status::failed_precondition("no"), "turn: refused: no"),
+        ] {
+            let effect = async { Err::<(), _>(answer) };
+            let done = svc.audited("CN=bob", None, "turn".into(), effect, |()| {
+                AuditText::default()
+            });
+            done.await.expect_err("it failed");
+            let all = log.query(&AuditQuery {
+                tenant_id: None,
+                from: kiseki_common::ids::SequenceNumber(0),
+                limit: 10,
+                event_type: None,
+            });
+            assert_eq!(all.last().unwrap().description, said);
+        }
+    }
+
+    /// D29d(d), route (a).
+    #[tokio::test]
+    async fn a_scrub_or_a_repair_that_cannot_be_recorded_is_not_begun() {
+        let (svc, tracker) = with_a_scrub(Arc::new(kiseki_audit::testing::RefusingAudit));
+        let scrub = by_bob(pb::TriggerScrubRequest::default());
+        let refused = svc.trigger_scrub(scrub).await.expect_err("not recorded");
+        assert_eq!(refused.code(), Code::Unavailable);
+        assert!(tracker.recent(10).is_empty());
+        let chunk_id_hex = "ab".repeat(32);
+        let repair = by_bob(pb::AdminRepairChunkRequest { chunk_id_hex });
+        let refused = svc.repair_chunk(repair).await.expect_err("not recorded");
+        assert_eq!(refused.code(), Code::Unavailable);
     }
 
     #[tokio::test]

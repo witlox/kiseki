@@ -499,16 +499,27 @@ pub async fn has_no_keys(w: &mut KisekiWorld, merged: &str) -> bool {
     }
 }
 
-/// `DrainNode` at the node that leads the control plane, which alone takes it.
+/// `DrainNode` as the tool asks for it: first at a node that does not lead the control plane, which
+/// says so in the words that the tool knows, then at the one that does.
 async fn ask_for_drain(w: &KisekiWorld, node_id: u64) -> Result<(), tonic::Status> {
-    let port = {
+    let ports = {
         let guard = cluster(w);
         let leader = control_leader(guard).await;
-        guard.node(leader).ports.grpc_data
+        let other = guard.running_nodes().find(|n| n.node_id != leader);
+        let other = other.expect("more than one node runs").ports.grpc_data;
+        [other, guard.node(leader).ports.grpc_data]
     };
-    let mut client = admin_client_for_port(port).await;
-    let ask = pb::DrainNodeRequest { node_id };
-    client.drain_node(ask).await.map(drop)
+    let mut answer = Ok(());
+    for port in ports {
+        let mut client = admin_client_for_port(port).await;
+        let ask = pb::DrainNodeRequest { node_id };
+        answer = client.drain_node(ask).await.map(drop);
+        let goes_on = |s: &tonic::Status| s.message() == kiseki_control::access_keys::NOT_LEADER;
+        if !answer.as_ref().is_err_and(goes_on) {
+            break;
+        }
+    }
+    answer
 }
 
 #[when(regex = r"^the operator requests a drain of node-(\d+)$")]
@@ -606,6 +617,10 @@ async fn then_abort_audited(w: &mut KisekiWorld, node_id: u64) {
 async fn when_operator_drains(w: &mut KisekiWorld, node_id: u64) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while let Err(last) = ask_for_drain(w, node_id).await {
+        // An answer before it was not confirmed, and it is in force.
+        if last.message().contains("drains already") {
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
             "drain of node-{node_id} not accepted within 30s (last: {last})"
@@ -2226,6 +2241,16 @@ fn audit_event_naming(events: &[serde_json::Value], needle: &str) -> Option<serd
         .cloned()
 }
 
+/// The record of how an action ended that has `needle` in it. Each has one from before it, too.
+fn outcome_naming(events: &[serde_json::Value], needle: &str) -> Option<serde_json::Value> {
+    events.iter().find(|e| ended(e, needle)).cloned()
+}
+
+fn ended(event: &serde_json::Value, needle: &str) -> bool {
+    let said = event.get("description").and_then(serde_json::Value::as_str);
+    said.is_some_and(|d| d.contains(needle) && !d.ends_with(": requested"))
+}
+
 #[when(regex = r"^the cluster admin triggers RepairChunk on node-(\d+) for the written chunk$")]
 async fn when_admin_repair_written_chunk(w: &mut KisekiWorld, node_id: u64) {
     let etag = w
@@ -2351,11 +2376,11 @@ async fn then_audit_records_repair_accepted(w: &mut KisekiWorld, node_id: u64) {
         .expect("repair_id missing — the RepairChunk step must run first");
     let guard = cluster(w);
     let events = audit_events_on_node_once(guard.node(node_id), |e| {
-        audit_event_naming(e, &repair_id).is_some()
+        outcome_naming(e, &repair_id).is_some()
     })
     .await;
 
-    let event = audit_event_naming(&events, &repair_id).unwrap_or_else(|| {
+    let event = outcome_naming(&events, &repair_id).unwrap_or_else(|| {
         panic!(
             "no audit event names repair_id {repair_id} on node-{node_id}. \
              The repair succeeded, so the audit record is what is missing. \
@@ -2383,7 +2408,7 @@ async fn then_audit_records_repair_accepted(w: &mut KisekiWorld, node_id: u64) {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     assert!(
-        desc.contains("accepted"),
+        desc.contains(": applied"),
         "a successful repair must be recorded as accepted, not as a \
          refusal (ADR-057 §2): {desc}",
     );
@@ -2419,7 +2444,7 @@ async fn then_audit_log_append_only(w: &mut KisekiWorld, node_id: u64) {
                 e.get("type").and_then(serde_json::Value::as_str) == Some("AdminAction")
                     && e.get("description")
                         .and_then(serde_json::Value::as_str)
-                        .is_some_and(|d| d.contains("failed"))
+                        .is_some_and(|d| d.contains("chunk repair of") && d.contains(": refused"))
             })
             .count()
     };
@@ -2493,20 +2518,14 @@ async fn then_every_replica_holds_every_repair(w: &mut KisekiWorld) {
         let events = audit_events_on_node_once(guard.node(node), |e| {
             repairs
                 .iter()
-                .all(|(_, hex)| audit_event_naming(e, hex).is_some())
+                .all(|(_, hex)| outcome_naming(e, hex).is_some())
         })
         .await;
         let seqs: Vec<u64> = repairs
             .iter()
             .map(|(by, hex)| {
-                let matching: Vec<&serde_json::Value> = events
-                    .iter()
-                    .filter(|e| {
-                        e.get("description")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|d| d.contains(hex.as_str()))
-                    })
-                    .collect();
+                let matching: Vec<&serde_json::Value> =
+                    events.iter().filter(|e| ended(e, hex)).collect();
                 assert_eq!(
                     matching.len(),
                     1,
@@ -2542,11 +2561,11 @@ async fn then_each_repair_carries_its_origin(w: &mut KisekiWorld) {
     let events = audit_events_on_node_once(reader, |e| {
         repairs
             .iter()
-            .all(|(_, hex)| audit_event_naming(e, hex).is_some())
+            .all(|(_, hex)| outcome_naming(e, hex).is_some())
     })
     .await;
     for (by, hex) in &repairs {
-        let event = audit_event_naming(&events, hex)
+        let event = outcome_naming(&events, hex)
             .unwrap_or_else(|| panic!("node-{by}'s refused repair is missing"));
         let expected = format!("127.0.0.1:{}", guard.node(*by).ports.raft);
         assert_eq!(
@@ -2567,11 +2586,11 @@ async fn then_audit_records_repair_refused(w: &mut KisekiWorld, node_id: u64) {
         .expect("repair_chunk_hex missing — the RepairChunk step must run first");
     let guard = cluster(w);
     let events = audit_events_on_node_once(guard.node(node_id), |e| {
-        audit_event_naming(e, &chunk_hex).is_some()
+        outcome_naming(e, &chunk_hex).is_some()
     })
     .await;
 
-    let event = audit_event_naming(&events, &chunk_hex).unwrap_or_else(|| {
+    let event = outcome_naming(&events, &chunk_hex).unwrap_or_else(|| {
         panic!(
             "no audit event names chunk {chunk_hex} on node-{node_id}. The \
              RPC refused with NOT_FOUND, so a refused admin action went \
@@ -2588,16 +2607,13 @@ async fn then_audit_records_repair_refused(w: &mut KisekiWorld, node_id: u64) {
         .get("description")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    // The sharp assertion: §2 puts emission inside the same `Result` arm
-    // as the outcome so a refusal cannot be recorded as an acceptance.
-    // This is what a shared helper taking the outcome as an argument
-    // would eventually get wrong.
+    // ADR-057 §2: what is recorded is the `Result` of the repair.
     assert!(
-        desc.contains("failed"),
+        desc.contains(": refused"),
         "a refused repair must be recorded as refused: {desc}",
     );
     assert!(
-        !desc.contains("accepted"),
+        !desc.contains(": applied"),
         "a refused repair was recorded as ACCEPTED — the audit trail now \
          claims a repair happened that did not: {desc}",
     );

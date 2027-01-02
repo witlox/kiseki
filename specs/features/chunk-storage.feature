@@ -80,11 +80,8 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     And the cluster admin triggers RepairChunk on node-1 for the written chunk
     Then node-1 records that repair in its audit log as accepted
 
-  # The sharper half of ADR-057 §2: emission sits inside the same
-  # `Result` arm as the outcome, so a refused repair cannot be recorded
-  # as a successful one. A shared helper taking the outcome as an
-  # argument — which §2 rejects — is what would eventually get this
-  # wrong, and this scenario is what would catch it.
+  # ADR-057 §2: the record of the outcome is made from the `Result` of the
+  # repair, so a refused one cannot be recorded as done.
   @integration @multi-node
   Scenario: A refused chunk repair is recorded as refused, not accepted
     Given a 3-node kiseki cluster
@@ -92,8 +89,8 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     Then node-1 records that repair in its audit log as refused, not accepted
 
   # I-A1 falsifier: the shipped audit log is append-only with strictly
-  # increasing sequences. Two refused repairs give two admin-action events
-  # on node-1; both must remain, in strictly increasing sequence order.
+  # increasing sequences. Each refused repair gives a record before and after
+  # it on node-1; all must remain, in strictly increasing sequence order.
   @integration @multi-node @lemma:I-A1
   Scenario: The audit log keeps every event in strictly increasing sequence order (I-A1)
     Given a 3-node kiseki cluster

@@ -36,13 +36,14 @@ It reaches the nodes in two ways.
 |---|---|---|
 | `--control HOST:PORT[,HOST:PORT...]` | `KISEKI_CONTROL` | The management addresses of the storage nodes (`KISEKI_MGMT_ADDR`), or their data addresses (`:9100`) where they have none |
 | `--ca`, `--cert`, `--key` | `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT`, `KISEKI_ADMIN_KEY` | The cluster's authority, and your certificate and its key, as PEM files. The audit log has the name that is in the certificate |
-| `--no-tls` | none | In place of the three, for a cluster without certificates. It has to be written out, and is refused beside one of the three. A node with TLS takes nobody so |
+| `--no-tls` | none | In place of the three, for a cluster without certificates. It has to be written out, and is refused when one of the three is written beside it; their variables are then not used. A node with TLS answers nobody so, but what was asked has gone over the network in clear |
 
 Who is asked depends on the command:
 
 | Commands | Who answers |
 |---|---|
 | `device`, `pool`, `tuning`, `scrub`, `repair-chunk`, `repairs`, `shard list`, `shard show` | The one node after `--control`. Each node has its own devices, pools, tuning and repairs, and a change at one is not made at the others. With several addresses the command is refused. The answer ends with the node that gave it (`answered_by` in JSON) |
+| `shards by-itself`, `limits`, `merges`, `keep`, `bounds` | The node that leads the control plane |
 | `shard split` | Any node that has the shard: those after `--control` are asked in turn |
 | `shard merge` | Any node |
 | `drain`, `drain cancel`, `maintenance` | The node that leads the control plane. Name all nodes; the command finds it |

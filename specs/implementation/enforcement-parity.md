@@ -22424,6 +22424,14 @@ No commands for flavors, federation peers and compliance tags set later: there i
 - *Cannot be judged without a run:* #64, #65, #125, #131, #139, #163, #230, #231, #261, #375, #548. #64, #65, #131 and #139 need a mount by a real kernel, which the end-to-end suite has.
 - *15 escalations are fixed, and their Status lines are out of date.* They are corrected with the docs (step 7).
 
+**Step 2, built (2027-01-02): one tool, with certificates.** `kiseki-admin` has what `kiseki-storage` had, over gRPC with the admin's certificate; `kiseki-storage` and the HTTP routes that changed devices, pools, shards and drains are gone. `DrainNode` and `CancelDrain` are new RPCs (ADR-025, amendment of 2027-01-02). An adversary read it: nothing high, five medium findings, six low. Fixed with it, the first three older than this change:
+- *A drain or its end was recorded as done for a node that was out already* (I-N1, I-N6), and for one that it did not change. Both are refused now and not recorded, and the control plane refuses them for an evicted node when it applies them.
+- *Two drains at the same moment could both pass I-N4.* They are judged one at a time.
+- *A change that was not confirmed was recorded as refused*, though it may come into force. The record says "outcome not known".
+- *Scrubs and repairs asked for by an admin* are recorded before they begin, as all else that an admin does.
+- `kiseki-profile --slab-ec` used the old form of `pool create`.
+- Without TLS a drain asks for no token any more, as devices and pools did not. Recorded in ADR-025; production refuses to start without TLS.
+
 **Found on the way, and added to the work:**
 - *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.
 - *The release leaves the keyserver out.* `release.yml` builds `kiseki-keyserver` and does not package it. Without it there is no production cluster. Part of the release step.
