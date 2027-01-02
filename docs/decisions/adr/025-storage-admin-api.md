@@ -853,3 +853,14 @@ The surface is 49 RPCs.
 `ClusterStatus` is not used by it: some of what that answers is made up. What `kiseki-admin status`, `nodes`, `history` and `events` read over HTTP is now below `/admin/`, with the token as before; it was below `/ui/api/`.
 
 *Limits:* how the other nodes are comes over plain HTTP from their metrics ports, so that network has to be trusted. The links from node to node expect the same port on each. A node reads its revocation list when it starts, as for gRPC. Who looked at the page is not in the audit log; it shows nothing of a tenant that would have to be.
+
+### Amendment (2027-01-02): a node is added, and what is asked of other nodes
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 5, 6, 12, 13 and 16 of `specs/implementation/phase-32-order.md`). Until then: there is no call to add a node, a caller is bound to a voter (D32a), and each node sums quotas up from its own rows.
+
+- **`NodeAdd` and `NodeAddCancel`** are for a cluster admin, and recorded before and after, like `DrainNode`. What they check and what follows is ADR-035, amendment of the same day.
+- **A node's certificate is bound to one entry of the list of nodes** (`I-N8`), and no longer to one voter, for `SubmitControlCommand`, `ForwardAuditEvent` and the calls that follow their rule. Otherwise a node that does not vote could
+  record nothing. An evicted or cancelled node is bound to none.
+- **`I-T2`, the sum.** The leader of each shard tells the sums of its shard, and a gateway adds one number for each shard. Members are not added up, as that would count each row three times. Without a number for a shard what would grow is refused, as today
+  when a term is not known.
+- **Lists of shards** show all shards with their members, from the control plane, and the figures from each shard's leader.

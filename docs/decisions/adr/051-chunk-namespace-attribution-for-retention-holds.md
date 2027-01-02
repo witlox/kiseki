@@ -183,3 +183,12 @@ and no format impact, if compliance exposure needs closing before this lands.
 - `specs/architecture/adr/044-convergent-encryption-for-dedup.md` — why a
   chunk has no single namespace
 - `verification/inplace_tenant_policy_kernel/` — the proof
+
+## Amendment (2027-01-02): holds and nodes that are away, and pieces too many
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 9, 17 and 22 of `specs/implementation/phase-32-order.md`). Until then: a hold is acknowledged only when every node has it, so none can be set while a node is away, and no piece of a chunk that is used is freed.
+
+- **The fence has a time.** A node frees what a hold may cover only for 30 s after the *start* of its last confirmation at the control plane's leader. A hold is acknowledged when every node has it, or, for those that do not
+  answer, 35 s after it was committed: by then they can free nothing before they have asked, and then they have it (`I-C2b`). To wait for the voters only would be wrong, because a node that is cut off goes on with what it knew.
+- **A piece too many** (`I-C10`), the small objects of a replica that left, and that replica may go while there is a hold that covers them, once it is proven that the data is complete without them (owner, 2027-01-02). Rev 2, point 4, goes on
+  for everything else: what no row names any more waits for the hold.

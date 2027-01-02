@@ -1488,3 +1488,17 @@ it, and stay WIRED.
   The restore is recorded, and its documentation says to look at the rights.
 - Two requests at the same time may each be judged as if the other had not happened
   (clause (Z)). D5 says what the log does with them.
+
+## Amendment (2027-01-02): D7 with rows from several nodes
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 12, 13 and 18 of `specs/implementation/phase-32-order.md`). Until then: every node has every shard, and a look is one snapshot of one store.
+
+D7 takes the name, the row, its list and the directories above from one snapshot. When no node has all shards, the rows of a look come from several members, each at a moment of its own. The rule that makes it right stays as it is: a look has
+everything that the writers of its rows had seen, or it is taken again.
+
+- **Each look has the position of every shard of the namespace,** also of those that are not asked for a row, and a change carries them all. A position that a row names, of a shard that gave none, counts as *behind* and never as met.
+- **That a namespace has one log only** is read from the map, and not from the number of answers.
+- **A split between two answers:** the old shard says what it gave away and up to where, the new one that it is not there yet. That is *behind*, and not "no such name".
+- **Who asks what does not change.** The node that the client talks to judges. The member is told which rows are wanted, and not for whom.
+
+The cost is one question for each bucket and node at a time, which all requests share that were there before it began. With many shards in a bucket it was not measured, and has to be before the release.

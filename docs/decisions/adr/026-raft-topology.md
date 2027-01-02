@@ -144,6 +144,25 @@ If Strategy A proves insufficient at extreme scale:
 2. If even C is insufficient, partition shards into metadata-Raft and
    data-EC groups (B) — larger refactor but data model already supports it
 
+## Amendment (2027-01-02): a shard lives on its three members only (`I-L18`, `I-N11`)
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 10 to 18 of `specs/implementation/phase-32-order.md`). Until then: stage 1 of D28g. Each shard has three voters, every other node has the whole shard
+as a learner, and every node votes in the bootstrap shard. So each node has the names and the small files of the whole cluster, and the table "Groups/node" above does not hold.
+
+The owner confirmed this ADR's three of N on 2026-12-18, in two stages, and asked for the second on 2027-01-02. The design is
+`specs/implementation/phase-32-three-nodes-per-shard.md`. Where no owner is named it is an architect default.
+
+- **Three members for every shard,** the bootstrap shard and those of the audit log's segments too. With fewer nodes, as many as there are. While a member is
+  replaced there is one more. There are no learners but the one that a move brings in.
+- **Who the members are** is what the shard's Raft group has committed. The control plane has a copy, which the shard's leader keeps right, and by which others find them. A node that is asked and is no
+  member says so.
+- **A node without the shard asks a member** (ADR-040, amendment of the same day). Identity, rights, audit records, chunk bytes, keys and sessions stay at the node that the client talks to.
+- **The seat of a member moves** one at a time: the new one is opened empty, gets the shard's base, catches up and votes, then the old one leaves, then its replica is removed (ADR-035).
+  The old node counts as *leaving* until it says that nothing is left there, and gets no seat of that shard before.
+- **At most three confirmations for a write.** A shard keeps the number that it was made with. One that needs four cannot live on three nodes, and then the cluster stays at stage 1 and says why.
+- **The switch** is one entry of the control plane, `SeatsOnly`. It is made when every node that is not evicted has said that it knows it, and there is no way back.
+- **What it costs:** if all three nodes of a shard are lost for good before one is replaced, its names are lost, and with them its objects. Today they live as long as one node does.
+
 ## References
 
 - ADR-005: EC and chunk durability

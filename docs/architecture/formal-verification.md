@@ -38,7 +38,7 @@ Tests show that something works in the cases that were tried. A proof covers all
   overflow checks and, in a release, abort on a panic. Where a contract fixes the result of a calculation, it cannot overflow, and the check
   never fires there; where none does, that is not proven.
 
-**Invariants.** 162 of the 232 invariants in `specs/invariants.md` are claimed by a unit or a model, and 185 are named in some Lean file
+**Invariants.** 162 of the 238 invariants in `specs/invariants.md` are claimed by a unit or a model, and 185 are named in some Lean file
 (`python3 verification/invariant-attribution.py --coverage`). Neither number says how deep a proof is, or that anything is enforced. Nine
 are deliberately without a proof, because there is nothing to prove in them; `verification/README.md` gives the reason for each.
 

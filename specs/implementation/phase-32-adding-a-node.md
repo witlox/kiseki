@@ -333,7 +333,7 @@ of the pieces and then stops by itself. Shard leaders do it, after any drain's w
 still has its piece: it goes only when every piece that the row places was seen (`pieces_unseen`). If the mover dies in between, scrub makes the piece again, from the source or the others.
 
 **Free** is missing, also after a drain that was cancelled: the old node keeps the bytes for ever. New: `SurplusSweep`, by I-C10. Ask (N6), look at every piece that the rows place, mark as dying
-(`dying.rs`), wait the grace period and for `all_decided`, ask and look again, ask whether rows moved meanwhile (`Moved`), `surplus_piece_may_go`, and free within 60 s of the answer. Then `extra_copy_may_go` (stage 2 design 7.3): one rule for surplus pieces, small bytes and replicas that left. **Until Q1 is answered: none of them while a hold exists that may cover it**, and `node add` says "gives no room while there are retention holds". It acts on **positive evidence**, never because a row is not found.
+(`dying.rs`), wait the grace period and for `all_decided`, ask and look again, ask whether rows moved meanwhile (`Moved`), `surplus_piece_may_go`, and free within 60 s of the answer. Then `extra_copy_may_go` (stage 2 design 7.3): one rule for surplus pieces, small bytes and replicas that left. A retention hold does not stop it (owner, section 14). It acts on **positive evidence**, never because a row is not found.
 
 > **Danger for the two sweeps that exist.** `ReclaimSweep` decides "from all shards", and gets them from `hosted.shard_ids()` (`runtime.rs`, GH #36 block); `OrphanSweep` reads local rows too. After stage 2 a node hosts few
 > shards, "no live row" is the normal case, and **every holder that does not host the chunk's shard would free its piece of a live chunk**. If more of them do than the chunk can lose, it is gone. The proof does not notice: `BridgeReclaimFenceKernel::GcByKernel` *assumes* that the count is positive
@@ -446,10 +446,11 @@ row changed before the copy is checked; sweep frees on "no row found" (11); swee
 - Old chunks from three copies to EC (ADR-005; rewrites data). Placement by free space: with unequal nodes the smallest is full first; needs weights in the list, after the release.
 - Several nodes at once: one after the other is enough, as the moves overlap. A new host under an old number (I-N1). A node that adds itself: who may join is an admin's decision.
 
-## 14. For the owner
+## 14. What the owner decided (2027-01-02)
 
-1. **May an extra copy go while a retention hold exists, if it is proven that the data is complete without it?** One question for surplus pieces, for small files of a shard that left a node, and for that shard's replica (stage 2 design 7.3). Today nothing of tenants is freed while any hold exists (`Cover::Holds`), so one tenant's hold makes a new node useless for a full cluster. Recommended: **yes**. The hold keeps the chunk, complete, where its row says; only a piece too many goes. If no, `node add` must say that it gives no room. **Until it is answered, the design is the strict one: none goes.**
-2. **A longer setting without the command: start and warn, or refuse as today?** Recommended: **start and warn**. The unknown node gets nothing, and a restart takes no good node away.
+1. **An extra copy may go while a retention hold exists,** if it is proven that the data is complete without it. This is for surplus pieces, for small files of a shard that left a node, and for that shard's replica (three-nodes design 7.3).
+   The hold keeps the chunk, complete, where its row says. So nothing of the strict variant is built.
+2. **A longer setting without the command** starts with a warning (architect default). The unknown node gets nothing, and a restart takes no good node away.
 
 ## 15. What the review changed (rev 2)
 
@@ -460,7 +461,7 @@ row changed before the copy is checked; sweep frees on "no row found" (11); swee
 | A8 | a cancelled number goes into `Left` in both groups | 5, 8 |
 | A9 | the kernel is asked without the new node too; the seat of a dead voter is taken over in one change; `Active` does not need a vote | 1 (I-N10), 5 |
 | A10 | one node: refused, in every profile, and the docs say so | 3 |
-| A11 | one rule for extra copies; strict until the owner answers | 7.4, 14 |
+| A11 | one rule for extra copies; the owner has answered (14) | 7.4, 14 |
 | A12 | hypotheses with names | 2 |
 | Low | no second text of I-N11; J1 before S1 is a condition; J7 needs S5 and the rule of A7 | 1, 11 |
 | J10 | in this release, before J4, in three parts; no limit of nine nodes; 100 nodes checked | 5, 10, 11 |

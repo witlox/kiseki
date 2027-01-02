@@ -2,7 +2,7 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust crates
 (and 2 for tests: `kiseki-acceptance`, `kiseki-profile`), 56 ADRs (55
-Accepted, 1 Rejected: ADR-046), 232 invariants in 23 families.
+Accepted, 1 Rejected: ADR-046), 238 invariants in 23 families.
 
 This file says what is true today. How it came about is in
 `specs/implementation/enforcement-parity.md`. **Derive a figure before you
@@ -49,7 +49,7 @@ caller, and a caller does not imply a test that notices when it is gone.
 - **Assumed, not proved:** the lemmas themselves, that the symbolic reading of
   the cryptography is sound, that nonces are unique, and that there is no
   timing channel (`specs/theorem.md` §8).
-- **162 of 232 invariants are claimed** by a unit or module, and 185 are named
+- **162 of 238 invariants are claimed** by a unit or module, and 185 are named
   in some `.lean` file: `python3 verification/invariant-attribution.py
   --coverage`. Quote the first. Neither says how deep a proof is, nor that
   anything is enforced.
@@ -105,10 +105,10 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 3. `specs/theorem.md` — the one theorem everything else serves:
    definitions, axioms (the failure model), eight safety clauses plus
    progress, and a lemma index giving every invariant exactly one role
-   (52 safety lemmas, 23 progress, 9 corollaries, 77 refinements, 71 policy
+   (52 safety lemmas, 23 progress, 9 corollaries, 82 refinements, 72 policy
    obligations). Read it before the invariants; an invariant that
    contradicts a clause is wrong. The safety clauses (T)–(A), (N) included, are mechanized and derived from the lemmas; (P) is stated, not proved.
-4. `specs/invariants.md` — 232 invariants across 23 families (the lemmas)
+4. `specs/invariants.md` — 238 invariants across 23 families (the lemmas)
 5. `specs/architecture/module-graph.md` — crate/package structure
 6. `specs/architecture/api-contracts.md` — per-context interfaces
 7. `specs/architecture/enforcement-map.md` — invariant → code. The rows of the

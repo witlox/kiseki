@@ -584,8 +584,44 @@ code was right in both cases and did not change.
 |---|---|---|---|
 | G76 | `I-K9`, `I-T1`, glossary "Organization" | "Organization: mandatory" can be read in two ways: that each tenant has to be one, or that the cluster has to have a record of it. The code had records, in the memory of one node, and nothing asked for them. Read the second way, a tenant with a good certificate and no record would have to be refused, and after a restart all were | **Resolved 2027-01-02 (architect default, 2027-01-01).** A tenant exists by its certificate (`I-T1`, `I-Auth3`). The record is a name for cluster admins and the tags that hold from the start (`I-K9`), and the whole cluster keeps it. The name and the tags are one entry of the control plane, so there is never one without the other. Nothing may demand a record. It has no end and no new name: to remove it would stop nothing, and would look as if it did. No lemma, kernel or bridge is touched. ADR-025, amendment of 2027-01-02 |
 
+### G77 — who is in a cluster (2027-01-02)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G77 | `I-N1`, `I-N4`, `I-K6`, `I-L11`; ADR-035 "(new) → Active" | Nothing says which nodes a cluster has, who may add one, or what a new one must have before it counts. Each node goes by its own setting. So "every node has answered", on which the destruction of an old key rests, means what one node was started with | **Decided 2027-01-02 (architect; the owner wants nodes to be added before the release), not built.** `I-N8`: a list in the control plane's log, changed by an admin, one node at a time. `I-N10`: what a node holds before it is `Active`. `I-N11`: what it may say until then. `I-L11` and `I-N4` count `Active` nodes. Both new rows are ρ: to `I-K6`, as a node that is not in the list can still have data under the key that is destroyed, and to `I-L5`, as a piece on a node that others do not reach is not stored. ADR-035, amendment of 2027-01-02 |
+
 ### G78 — a group whose number of voters changes (2027-01-02)
 
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G78 | Ax-F F2; `I-L15`, `I-A1`, `I-K21`, `I-N3`, `I-L4` (each asks for a majority) | The number of voters of a Raft group was a constant of a whole execution in the mechanized model. With three voters it asks for two copies, for ever. Four voters need three. So nothing that was proven covers a control plane or an audit log that grows from three to four, and one that gets a fourth voter which holds nothing met every lemma. A shard changes too: a drain takes it from three voters to four and back, and the bridges for `I-N3` took its size for constant | **Resolved 2027-01-02, in the theorem.** The number of voters is a function of the step, for the new set and, while a change is under way, for the old one. Each lemma and clause asks for as many copies as a majority of the step that it speaks of, and during a change for as many as the larger of the two majorities. F2 is read the same way. That is a number and not a majority of each set; for a change by one voter, the only one that the model has, each majority of either set holds a copy (`Cfg.by_one_meets`). For a group whose voters do not change each statement is the one it was (`Cfg.maj_const`). No clause was weakened, and no lemma got a new hypothesis. The reference grows a group and shrinks it, and the witness loses a copy in the middle of it. `TopologyDrainAndMerge` has the steps of a join and keeps a majority at each (`stepGrowth_keeps_majority`), bridged to the quorum lines of `I-L15` and `I-A1`; `hollow_growth_breaks_I_L15` is the case that was missed, and `hollow_shrink_breaks_I_L15` the same with a voter that leaves. The drain from three to four and back is in the class of both `I-N3` bridges (`real_drain_valid`, `real_drain_by_floor`): three copies are what four voters need. Assumed, and now said in `theorem.md` §8: openraft's change of voters is joint consensus. Not resolved here: one voter in for another in one change, and more than one at once; who may get a vote is not an invariant yet, and no proven function decides it in the control plane or the audit log. Both wait for the review of the join's design (ADR-035) |
+
+### G79 — a piece too many (2027-01-02)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G79 | `I-C2`, `I-C2b` | When a chunk's piece has moved to another node the old one stays for ever: `I-C2` speaks of chunks that nothing uses, and no row says when a piece of a used chunk may go. `I-C2b` can be read to forbid it while any hold exists | **Decided 2027-01-02 (architect), not built.** `I-C10` (ρ→`I-C2`): it goes when every shard has said that no row places it, and every piece that is placed was seen. The theorem's `durable` is about the whole chunk, so the bridge needs a statement about pieces. **Owner, 2027-01-02:** it may go while a hold covers the chunk, as the hold keeps the chunk and not a copy too many |
+
+### G80 — where a shard is, and what a node without it says (2027-01-02)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G80 | (R), `I-V3`, `I-CS2`, `I-V5`, `I-SF5`, `I-L13`, `I-PN6`; ADR-026 | No row says where a shard is, and none says what a node without it answers. ADR-026 says the first. D28g stage 1 did otherwise, by decision, and no gate would have told if it had not been one. (R) says the second of "a node that cannot serve a prefix", and the evidence of `I-V3`, `I-CS2` and `I-V5` is about reads of the node's own store only | **Decided 2027-01-02 (owner: three nodes; the rest architect), not built.** `I-L18` (Π): three members, and nobody else. It is placement: a fourth copy falsifies no clause, and too few are `I-N3`'s. `I-N11` (ρ→`I-V3`): a node without the shard asks a member or says "unavailable". It is no new lemma of (R): an empty store is the prefix 0, for which "not found" is true, and the floors of `I-V3`, `I-CS2` and `I-V5` forbid that prefix as soon as it matters. Two rows rested on every node having every shard: `I-L13` asked all nodes, and now asks the members; `I-PN6` let only a node with a shard of the bucket issue a layout, and now lets each `Active` one |
+
+### G81 — premises that hold because every node has every shard (2027-01-02)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G81 | `I-C2`; `SweepAsksEveryShard` (`BridgeLogShardKernel.lean`), `GcByKernel` (`BridgeReclaimFenceKernel.lean`) | Both bridges *assume* that all shards were asked before a chunk is freed. The sweeps ask the shards that the node has. That is the same only for as long as each node has all. Take the learners away, and used chunks are freed on all their nodes while every proof stays green | **Decided 2027-01-02 (architect), not built.** `I-C2` says who has to be asked, and that silence is no answer. A proven function counts the answers, and the bridge gets its premise from it. It is built before the first learner goes (Phase 32, step 14 before step 18) |
+
+### G82 — a replica that left (2027-01-02)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G82 | `I-N3`, `I-L4` | Nothing says what a replica is after its node has left the shard: whether it may answer, when it may be deleted, and whether the log still waits for its view. No replica was ever removed, so nobody had to know | **Decided 2027-01-02 (architect), not built.** `I-N3`: it goes when the change is committed and the members of now are complete, and it answers nothing from then on. `I-L4`: the log does not wait for it, but stays behind what it may still answer from. Neither changes a statement in Lean; `bridge_I_L4_members` keeps its premise about the views that answer, which has to be shown of one that left, too |
+
+### G83 — a reference that is given up twice (2027-01-02)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G83 | `I-C2`; `RowsCount` (`BridgeLogShardKernel.lean`) | The bridge *assumes* that the count of a chunk is the number of references in the rows. The command that lowers it has no identity, so the log cannot tell a second one of the same removal. The memory of one node keeps it out. Known since 2026-12-22 for two deletes through two nodes (`specs/escalations/2026-12-22-late-and-stale-intents-vs-deletes-and-failed-writes.md` §9) | **Decided 2027-01-02 (architect), not built.** `I-C2`: each reference is given up once. The shard whose log removed the object gives them up, in the order of that log, and the log that counts takes each place once, by a proven function. That closes half of `RowsCount`; that a reference is counted when it is added stays assumed |

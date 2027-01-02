@@ -80,6 +80,8 @@ did not (`specs/escalations/2026-12-25-a-grown-cluster-does-not-find-its-chunks.
   by one set (`specs/escalations/2026-12-25-a-second-write-after-a-key-rotation-breaks-a-chunk.md`).
 - Any new profile must have its own number of slots, or the row must say more.
 - Old chunks are not moved to new nodes and not stored again in the new form.
+  *Decided 2027-01-02, not built (Phase 32, steps 20 to 22):* a piece of an old chunk may move to a node that was added, in the form that the chunk has: copied and checked first, then the row is changed,
+  then the old piece goes by `I-C10`. And who reads goes by the place in the row alone, never by a computed one, as nodes that began before and after the cluster grew compute different places.
 - Not solved: content whose living row names nodes that were taken away without a
   drain cannot be written again (the write is refused) until its objects are
   deleted.

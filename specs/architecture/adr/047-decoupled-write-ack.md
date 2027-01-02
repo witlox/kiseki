@@ -583,3 +583,18 @@ the clean-stop mark, complete voters in barriers, a replicated `min_acks`, and t
 new shard could have blocked itself. Its proposal was that all `N` voters answer first, so a node that is down when a
 namespace is created would hide the namespace's writes; the state of the Raft log tells a new store from a wiped one
 instead.
+
+## Amendment (2027-01-02): a writer without the shard, and who gives up references
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 4, 10, 12, 13 and 18 of `specs/implementation/phase-32-order.md`). Until then: every node has every shard, so the node that takes a write keeps the first copy of the intent itself. The node that sent a removal gives up its references,
+and only its memory keeps that from happening twice (`specs/escalations/2026-12-22-late-and-stale-intents-vs-deletes-and-failed-writes.md` §9).
+
+- **The intent** (§2). A node without the shard hands it to a member, the leader first. That one's copy counts as the ingress node's own, and its rule about an old membership (R3-13) runs there.
+- **The clock** (R3-4). A node learns the floors only of the shards that it has. So every answer of a member has its floor plus the lag, and the asker raises its own clock to it. A write looks before it gets its sequence. Whoever asks
+  whether a chunk is used names a moment, and the member takes the later one of that and its own.
+- **Confirmations.** `KISEKI_MIN_ACKS` counts up to three, as a shard has three members (ADR-026).
+- **References are given up by the shard whose log removed the object** (`I-C2`), and not by the node that was asked. The entry that removes an object leaves a note of what it named, in the same batch on each member. The leader of that
+  shard sends these to the log that counts, in the order of their places. That log remembers for each such pair of shards how far it has come, and takes what is next and nothing else. So one position tells all repeats, however late, and it is kept for good, also when the
+  shard is closed. Who sent the removal may die, ask again or never hear the answer: nothing leaks and nothing is given up twice.
+- **The settled floor is not used for this.** A reference can be given up long after its removal, when the floor has passed it, and would be refused.
+- **The bootstrap shard** has three voters like the others, so R3-9's limit about it goes.
