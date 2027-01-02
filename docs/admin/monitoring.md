@@ -31,7 +31,7 @@ HTTP port. Every command supports `--json` for machine consumption.
 | `kiseki-admin config show [--node N | --all]` | Runtime env-var knobs |
 | `kiseki-admin drain status` | Drains in progress |
 
-The dashboard at `/ui` mirrors all of the above in browser-friendly form.
+The [web page](dashboard.md) shows much of this too, and has more on devices, quotas and holds.
 
 ---
 
@@ -258,12 +258,13 @@ Traces respect the zero-trust boundary:
 
 ## Event store
 
-The admin dashboard maintains an in-memory event store for diagnostic
-events (lost on restart). Events are categorized and severity-tagged.
+Each node keeps events in memory (lost on restart). Events are categorized
+and severity-tagged.
 
-**What is emitted today** (`kiseki-server/src/web/`): one thing, in the
-category `node`, a warning "N of M nodes not healthy", each time the other
-nodes were asked and not all were healthy.
+**What is emitted today** (`kiseki-server/src/web/`): in the category `node`,
+one event each time a node changes as this node sees it. It does not answer
+(error), it answers and has no system master key yet (warning), or it is well
+again (info).
 
 Every other category below is accepted by the query API but has no
 producer, so queries for it return nothing.
@@ -294,26 +295,26 @@ producer, so queries for it return nothing.
 
 ```bash
 # All events from the last 3 hours
-curl http://node1:9090/ui/api/events
+curl http://node1:9090/admin/events
 
 # Errors from the last hour
-curl 'http://node1:9090/ui/api/events?severity=error&hours=1'
+curl 'http://node1:9090/admin/events?severity=error&hours=1'
 
 # Device events, last 50
-curl 'http://node1:9090/ui/api/events?category=device&limit=50'
+curl 'http://node1:9090/admin/events?category=device&limit=50'
 
 # Security events from the last 24 hours
-curl 'http://node1:9090/ui/api/events?category=security&hours=24'
+curl 'http://node1:9090/admin/events?category=security&hours=24'
 ```
 
 ### Historical metrics API
 
 ```bash
 # Metric snapshots from the last 3 hours
-curl http://node1:9090/ui/api/history
+curl http://node1:9090/admin/history
 
 # Last 6 hours
-curl 'http://node1:9090/ui/api/history?hours=6'
+curl 'http://node1:9090/admin/history?hours=6'
 ```
 
 The history endpoint returns time-series data points suitable for
@@ -427,5 +428,5 @@ use 85 % / 92 % for HDD. Do not use the previously documented
 expressions — they evaluate to an empty vector and never fire.
 
 Note: `/metrics` is served without authentication on the metrics
-port (`dashboard.md` lists it as "open"). Restrict that port to the
+port ([REST](../api/rest.md#authentication-tiers) lists it as "open"). Restrict that port to the
 monitoring network.

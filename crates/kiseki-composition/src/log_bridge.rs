@@ -374,13 +374,6 @@ mod tests {
             Ok(SequenceNumber(1))
         }
 
-        async fn append_chunk_and_delta_with_forwarding(
-            &self,
-            req: AppendChunkAndDeltaRequest,
-        ) -> Result<SequenceNumber, LogError> {
-            self.append_chunk_and_delta(req).await
-        }
-
         async fn read_deltas(
             &self,
             _req: ReadDeltasRequest,

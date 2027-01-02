@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/control_audit.rs
++++ b/crates/kiseki-server/src/control_audit.rs
+@@ -42,7 +42,7 @@
+ fn held_bucket(ns: &str) -> AuditText {
+     match uuid::Uuid::parse_str(ns) {
+         Ok(_) => audit_text!["namespace ", Named(ns)],
+-        Err(_) => A_BUCKET.into(),
++        Err(_) => audit_text!["namespace ", Named(ns)],
+     }
+ }
+ 

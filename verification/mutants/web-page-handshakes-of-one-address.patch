@@ -1,0 +1,23 @@
+--- a/crates/kiseki-server/src/web/ui/listener.rs
++++ b/crates/kiseki-server/src/web/ui/listener.rs
+@@ -206,10 +206,7 @@
+             }
+         };
+         let turned_away = Arc::clone(&turned_away);
+-        let Some(handshake) = handshakes.begin(from.ip()) else {
+-            turned_away.one(from, "too many handshakes");
+-            continue;
+-        };
++        let handshake = handshakes.begin(from.ip());
+         let (acceptor, page) = (acceptor.clone(), page.clone());
+         let connections = Arc::clone(&connections);
+         tokio::spawn(async move {
+@@ -231,7 +228,7 @@
+                 };
+                 (None, Some(connection))
+             } else {
+-                (Some(handshake), None)
++                (handshake, None)
+             };
+             let page = page.layer(axum::Extension(Shown(leaf.as_ref().into())));
+             if let Err(error) = answer(Patient::new(stream), page).await {

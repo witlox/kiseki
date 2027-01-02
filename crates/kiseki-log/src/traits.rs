@@ -197,30 +197,24 @@ pub trait LogOps: Send + Sync {
     }
 
     /// Atomic "create `cluster_chunk_state` + append delta" — Phase 16b
-    /// D-4 contract. Same failure modes as `append_delta`. Default
-    /// impl forwards to `append_delta` and ignores `new_chunks` (used
-    /// by the in-memory store and by tests that don't care about
-    /// cluster-wide refcount metadata); the Raft-backed
-    /// implementation overrides this with an atomic `ChunkAndDelta`
-    /// proposal.
+    /// D-4 contract. Same failure modes as `append_delta`.
+    ///
+    /// There is no default: a log that forgot this would lose `new_chunks`
+    /// and `inline_payloads` without a word.
     async fn append_chunk_and_delta(
         &self,
         req: AppendChunkAndDeltaRequest,
-    ) -> Result<SequenceNumber, LogError> {
-        self.append_delta(req.delta).await
-    }
+    ) -> Result<SequenceNumber, LogError>;
 
     /// ADR-042 §4 — `append_chunk_and_delta` with `ForwardToLeader`
-    /// hint preserved. Default impl drops `new_chunks` and forwards
-    /// to `append_delta_with_forwarding` (the same simplification
-    /// as `append_chunk_and_delta` itself); the Raft-backed store
-    /// overrides with an atomic `ChunkAndDelta` proposal that maps
-    /// the openraft hint if nothing was proposed here.
+    /// hint preserved. The default is for a log that is always its own
+    /// leader; the Raft-backed store overrides it and maps the openraft
+    /// hint if nothing was proposed here.
     async fn append_chunk_and_delta_with_forwarding(
         &self,
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        self.append_delta_with_forwarding(req.delta).await
+        self.append_chunk_and_delta(req).await
     }
 
     /// `I-L16`: append `req` once, however often it is sent as `seq`. Whoever

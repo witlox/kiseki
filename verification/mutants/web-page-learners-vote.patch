@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2683,7 +2683,7 @@
+                 .leader
+                 .map_or_else(String::new, |n| format!("node-{}", n.0)),
+             members: info
+-                .voters
++                .raft_members
+                 .iter()
+                 .map(|n| format!("node-{}", n.0))
+                 .collect(),

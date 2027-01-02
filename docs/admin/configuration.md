@@ -24,9 +24,10 @@ particular. Variables are grouped by function below.
 | `KISEKI_NFS_ADDR` | `0.0.0.0:2049` | Listen address for the NFS gateway (v3 + v4.2). |
 | `KISEKI_SHARDS_BY_ITSELF` | (unset) | `off`: this node begins no [split](cluster-management.md#splits-that-begin-by-themselves) or [merge](cluster-management.md#merges-that-begin-by-themselves) by itself when it leads the control plane, and [no vote moves](cluster-management.md#votes-that-leave-slow-disks) in a shard in which it votes. For the whole cluster use `kiseki-admin shards by-itself off`. |
 | `KISEKI_SYSTEM_DISK_KIND` | (unset) | `fast` or `slow`: what the disk of `KISEKI_DATA_DIR` is, for the [votes that leave slow disks](cluster-management.md#votes-that-leave-slow-disks). Unset, the kernel is asked whether it rotates. Set it on virtual disks, which often say that they do. The node does not start with another value. |
-| `KISEKI_MGMT_ADDR` | (unset) | Listen address for the cluster management gRPC services: `ControlService`, `KeyManagerService`, `AdminService`, `StorageAdminService`. Set it to an address on the management network to take these off the data fabric (ADR-026). Unset, they share `KISEKI_DATA_ADDR` and the node logs a warning. Must differ from `KISEKI_DATA_ADDR`. On a multi-node cluster every node needs `KISEKI_MGMT_PEERS` as well. Point `kiseki-admin` and other admin clients at this address; the node's own web UI bridges follow it. The tenant management plane and audit forwarding are not split yet (D38b S3, S4). |
+| `KISEKI_MGMT_ADDR` | (unset) | Listen address for the cluster management gRPC services: `ControlService`, `KeyManagerService`, `AdminService`, `StorageAdminService`. Set it to an address on the management network to take these off the data fabric (ADR-026). Unset, they share `KISEKI_DATA_ADDR` and the node logs a warning. Must differ from `KISEKI_DATA_ADDR`. On a multi-node cluster every node needs `KISEKI_MGMT_PEERS` as well. Point `kiseki-admin` and other admin clients at this address. The tenant management plane and audit forwarding are not split yet (D38b S3, S4). |
 | `KISEKI_MGMT_PEERS` | (unset) | `id=host:port,...` of the other nodes' management listeners. Required with `KISEKI_MGMT_ADDR` on a multi-node cluster: followers forward retention holds, splits and merges to the leader there. A node refuses to start if a Raft voter is missing from it. |
-| `KISEKI_METRICS_ADDR` | `0.0.0.0:9090` | Listen address for Prometheus metrics (`/metrics`), health endpoint (`/health`), and admin dashboard (`/ui`). |
+| `KISEKI_METRICS_ADDR` | `0.0.0.0:9090` | Listen address for Prometheus metrics (`/metrics`), health endpoint (`/health`) and the JSON for operators (`/admin`). On a cluster without TLS also the [web page](dashboard.md) (`/ui`). |
+| `KISEKI_UI_ADDR` | (unset) | Listen address for the [web page](dashboard.md) on a cluster with TLS, for the certificates of cluster admins and SREs, such as `0.0.0.0:9443`. Use the same port on every node. Unset, a cluster with TLS has no web page. Without TLS it does nothing. |
 | `KISEKI_RAFT_ADDR` | `0.0.0.0:9300` | Listen address for Raft consensus traffic between nodes. |
 
 All addresses accept the `host:port` format. Use `0.0.0.0` to bind to
@@ -354,6 +355,7 @@ KISEKI_ADVISORY_ADDR=0.0.0.0:9101
 KISEKI_S3_ADDR=0.0.0.0:9000
 KISEKI_NFS_ADDR=0.0.0.0:2049
 KISEKI_METRICS_ADDR=0.0.0.0:9090
+KISEKI_UI_ADDR=0.0.0.0:9443
 KISEKI_RAFT_ADDR=0.0.0.0:9300
 
 # Cluster

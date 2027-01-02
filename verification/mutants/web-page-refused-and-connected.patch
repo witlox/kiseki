@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/web/ui/listener.rs
++++ b/crates/kiseki-server/src/web/ui/listener.rs
+@@ -75,7 +75,8 @@
+         let why = "This page is for cluster admins and SREs: it takes a certificate with \
+                    OU=admin, OU=sre-on-call or OU=sre-incident-response.\n";
+         let close = [(header::CONNECTION, "close")];
+-        return (StatusCode::FORBIDDEN, close, why).into_response();
++        let _ = close;
++        return (StatusCode::FORBIDDEN, why).into_response();
+     };
+     request.extensions_mut().insert(caller);
+     next.run(request).await

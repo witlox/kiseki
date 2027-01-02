@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/web/ui/html.rs
++++ b/crates/kiseki-server/src/web/ui/html.rs
+@@ -30,7 +30,6 @@
+         for letter in said.to_string().chars() {
+             match letter {
+                 '&' => all.push_str("&amp;"),
+-                '<' => all.push_str("&lt;"),
+                 '>' => all.push_str("&gt;"),
+                 '"' => all.push_str("&quot;"),
+                 '\'' => all.push_str("&#39;"),

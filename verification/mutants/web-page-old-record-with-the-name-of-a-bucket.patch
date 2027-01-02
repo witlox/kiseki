@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -1084,7 +1084,7 @@
+             text(when(event.timestamp.wall.millis_since_epoch)),
+             text(format!("{:?}", event.event_type)),
+             text(&event.actor),
+-            text(without_a_bucket(&event.description)),
++            text(&event.description),
+         ]
+     });
+     let heads = ["Number", "When", "Kind", "Who", "What"];

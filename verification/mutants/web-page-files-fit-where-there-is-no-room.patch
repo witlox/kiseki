@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -313,7 +313,7 @@
+ /// else is on that disk.
+ fn how_many_files_fit(nodes: &[NodeSnapshot]) -> Option<String> {
+     let mut rooms = nodes.iter().map(|node| metadata_room(node.metrics_text()));
+-    if rooms.any(|room| room.soft > 0 && room.used >= room.soft) {
++    if rooms.any(|room| room.soft > 0 && room.used > room.hard * 2) {
+         return None;
+     }
+     let files = many(cluster_max_files(nodes)?);

@@ -533,6 +533,13 @@ mod tests {
         ) -> Result<(), LogError> {
             unimplemented!("test stub: hydrator never produces intents")
         }
+        async fn append_chunk_and_delta(
+            &self,
+            req: kiseki_log::traits::AppendChunkAndDeltaRequest,
+        ) -> Result<kiseki_common::ids::SequenceNumber, kiseki_log::error::LogError> {
+            self.inner.append_chunk_and_delta(req).await
+        }
+
         async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
             self.inner.append_delta(req).await
         }

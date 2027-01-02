@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/mod.rs
++++ b/crates/kiseki-server/src/web/ui/mod.rs
+@@ -165,7 +165,7 @@
+         Shows::Holds,
+         "holds",
+         "Holds",
+-        &[Rpc::Control("ListRetentionHolds")],
++        &[Rpc::Control("ListRetentionHolds"), Rpc::Control("ReleaseRetentionHold")],
+     ),
+ ];
+ 

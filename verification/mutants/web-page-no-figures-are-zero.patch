@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/aggregator.rs
++++ b/crates/kiseki-server/src/web/aggregator.rs
+@@ -228,7 +228,7 @@
+         let asked = Instant::now();
+         let (status, metrics_text) =
+             tokio::join!(answers(&health_url), reqwest_get_body(&metrics_url));
+-        let figures = metrics_text.map(Figures::from);
++        let figures = Some(metrics_text.unwrap_or_default().into());
+         let snapshot = NodeSnapshot::new(peer_addr, Says::of(status), figures, asked);
+ 
+         let mut cache = self.snapshots.write().await;

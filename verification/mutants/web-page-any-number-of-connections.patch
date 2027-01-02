@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/web/ui/listener.rs
++++ b/crates/kiseki-server/src/web/ui/listener.rs
+@@ -226,10 +226,7 @@
+             // handshake, and takes none from an admin.
+             let _place = if admin_role(leaf).is_some() {
+                 drop(handshake);
+-                let Ok(connection) = connections.try_acquire_owned() else {
+-                    return turned_away.one(from, "too many connections");
+-                };
+-                (None, Some(connection))
++                (None, connections.try_acquire_owned().ok())
+             } else {
+                 (Some(handshake), None)
+             };

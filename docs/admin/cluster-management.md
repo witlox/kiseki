@@ -29,8 +29,7 @@ the server: `docker exec <container> kiseki-admin …`.
 
 Which command asks which node is in the [CLI reference](../api/cli.md#kiseki-admin).
 
-> **The token for HTTP.** Every HTTP route that `kiseki-admin` calls (`/admin/*`,
-> `/ui/*`) needs the admin token. Set `KISEKI_ADMIN_TOKEN` to the server's
+> **The token for HTTP.** Every HTTP route that `kiseki-admin` calls (`/admin/*`) needs the admin token. Set `KISEKI_ADMIN_TOKEN` to the server's
 > value where you run it. There is no option for the token, as other users
 > of the machine can see a command's options. HTTP 401 means that no token
 > was sent, 403 that it is not the server's, 503 that the server has none

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/aggregator.rs
++++ b/crates/kiseki-server/src/web/aggregator.rs
+@@ -28,7 +28,7 @@
+     fn of(status: Option<u16>) -> Self {
+         match status {
+             Some(200) => Self::Well,
+-            Some(503) => Self::NoMasterKey,
++            Some(503) => Self::Well,
+             _ => Self::Nothing,
+         }
+     }

@@ -805,11 +805,10 @@ fn derive_tcp_fabric_addr(grpc_fabric_addr: &str, offset: u16) -> String {
     )
 }
 
-/// ADR-030 §3 multi-voter aggregation: convert a Raft-peer address
-/// (`host:raft_port`) into the canonical metrics scrape URL. The Raft port
-/// itself doesn't serve `/metrics`. The others serve theirs where this node
-/// does (`KISEKI_METRICS_ADDR`), unless `KISEKI_METRICS_PORT` says otherwise.
-fn metrics_url_from_raft_peer(raft_peer: &str, own: std::net::SocketAddr) -> String {
+/// Where a Raft peer (`host:raft_port`) serves its metrics. The others serve
+/// theirs where this node does (`KISEKI_METRICS_ADDR`), unless
+/// `KISEKI_METRICS_PORT` says otherwise.
+fn metrics_of_raft_peer(raft_peer: &str, own: std::net::SocketAddr) -> String {
     let metrics_port: u16 = std::env::var("KISEKI_METRICS_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -817,7 +816,12 @@ fn metrics_url_from_raft_peer(raft_peer: &str, own: std::net::SocketAddr) -> Str
     let host = raft_peer
         .rsplit_once(':')
         .map_or(raft_peer, |(host, _)| host);
-    format!("http://{host}:{metrics_port}/metrics")
+    format!("{host}:{metrics_port}")
+}
+
+/// ADR-030 §3 multi-voter aggregation: the metrics scrape URL of a Raft peer.
+fn metrics_url_from_raft_peer(raft_peer: &str, own: std::net::SocketAddr) -> String {
+    format!("http://{}/metrics", metrics_of_raft_peer(raft_peer, own))
 }
 
 /// GH #192: `NamespaceRegistrar` impl that bridges control-plane
@@ -3504,21 +3508,20 @@ pub async fn run_main(
         kiseki_gateway::s3_server::run_s3_server(s3_addr, s3_router, s3_tls).await;
     });
 
+    let ui_tls = listener_tls(cfg.tls.as_ref()).map_err(|e| format!("web page: {e}"))?;
+    let ui_place = crate::web::ui::Place::take(ui_tls, cfg.ui_addr).await?;
+    // For the web page, which is there before the handlers that it asks.
+    let ui_services: Arc<std::sync::OnceLock<crate::web::ui::Services>> = Arc::default();
+    let ui_services_for_spawn = Arc::clone(&ui_services);
+
     // Prometheus metrics + admin UI server. The KisekiMetrics
     // registry was built earlier so the cluster fabric could plug
     // its FabricMetrics in. Reuse it here.
     let metrics_addr = cfg.metrics_addr;
-    // Collect peer metrics addresses for the admin UI aggregator.
-    let peer_metrics_addrs: Vec<String> = cfg
-        .raft_peers
-        .iter()
-        .map(|(_, addr)| {
-            // Raft peer addr is host:raft_port. Metrics is on the metrics port.
-            // For now, assume peers use the same metrics port as this node.
-            let host = addr.split(':').next().unwrap_or("127.0.0.1");
-            format!("{host}:{}", metrics_addr.port())
-        })
-        .collect();
+    // Each node asks the others how they are.
+    let peers = cfg.raft_peers.iter();
+    let peer_metrics_addrs = peers.map(|(_, addr)| metrics_of_raft_peer(addr, metrics_addr));
+    let peer_metrics_addrs: Vec<String> = peer_metrics_addrs.collect();
     let node_info = crate::web::api::NodeInfo {
         node_id: cfg.node_id,
         s3_addr: cfg.s3_addr.to_string(),
@@ -3609,6 +3612,8 @@ pub async fn run_main(
             access_requests_for_spawn,
             Some(drain_for_spawn),
             master_key_ready_for_health,
+            ui_place,
+            ui_services_for_spawn,
         )
         .await
         {
@@ -4645,7 +4650,8 @@ pub async fn run_main(
         crate::control_audit::ControlAuditLog::new(Arc::clone(&audit_for_ui), cfg.node_id),
     );
     let control_grpc = control_grpc.with_audit_recorder(Arc::clone(&control_audit));
-    let control_svc = ControlServiceServer::new(control_grpc);
+    let control_grpc = Arc::new(control_grpc);
+    let control_svc = ControlServiceServer::from_arc(Arc::clone(&control_grpc));
     tracing::info!("control plane: in-process (ControlService on data-path gRPC)");
 
     let key_svc = KeyManagerServiceServer::new(KeyManagerGrpc::new(key_store));
@@ -4789,10 +4795,18 @@ pub async fn run_main(
     if let Some(devices) = devices {
         storage_admin_handler = storage_admin_handler.with_devices(devices);
     }
+    let storage_admin_handler = Arc::new(storage_admin_handler);
     let storage_admin_svc =
-        kiseki_proto::v1::storage_admin_service_server::StorageAdminServiceServer::new(
-            storage_admin_handler,
+        kiseki_proto::v1::storage_admin_service_server::StorageAdminServiceServer::from_arc(
+            Arc::clone(&storage_admin_handler),
         );
+    let services = crate::web::ui::Services {
+        storage: storage_admin_handler,
+        control: control_grpc,
+    };
+    if ui_services.set(services).is_err() {
+        return Err("the web page got its handlers twice".into());
+    }
     // Phase 16a step 7. The ClusterChunkService gRPC server delegates
     // to the *local* AsyncChunkOps (NOT the ClusteredChunkStore) so a
     // PutFragment from a peer leader stores the fragment on this node

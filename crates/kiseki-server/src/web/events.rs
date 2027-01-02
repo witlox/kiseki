@@ -6,13 +6,13 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::RwLock;
 
-use super::aggregator::NodeSummary;
+use super::aggregator::{ClusterSummary, NodeSnapshot, NodeSummary, Says};
 
 // ---------------------------------------------------------------------------
 // Metric history — time-series ring buffer
@@ -246,6 +246,8 @@ impl EventStore {
 pub struct DiagnosticStore {
     pub metrics: MetricHistory,
     pub events: EventStore,
+    /// What each node said last.
+    said: HashMap<String, Says>,
 }
 
 impl DiagnosticStore {
@@ -255,16 +257,23 @@ impl DiagnosticStore {
         Self {
             metrics: MetricHistory::new(1080), // 3h at 10s intervals
             events: EventStore::new(10_000),
+            said: HashMap::new(),
         }
     }
 
-    /// Record a metric snapshot and generate events from it.
-    pub fn record_snapshot(
-        &mut self,
-        summary: NodeSummary,
-        healthy_nodes: usize,
-        total_nodes: usize,
-    ) {
+    /// What a round of asking all nodes has brought.
+    pub fn record_round(&mut self, nodes: &[NodeSnapshot]) {
+        self.record_changes(nodes);
+        // The sum would lack what that node has done, and jump back in the next round.
+        if nodes.iter().any(NodeSnapshot::gives_no_figures) {
+            return;
+        }
+        let all = ClusterSummary::of(nodes);
+        self.record_snapshot(all.aggregate, all.healthy_nodes, all.total_nodes);
+    }
+
+    /// Record a metric snapshot.
+    fn record_snapshot(&mut self, summary: NodeSummary, healthy_nodes: usize, total_nodes: usize) {
         let point = MetricPoint {
             timestamp_ms: now_ms(),
             summary,
@@ -272,15 +281,25 @@ impl DiagnosticStore {
             total_nodes,
         };
         self.metrics.push(point);
+    }
 
-        // Auto-generate events from health changes.
-        if healthy_nodes < total_nodes {
-            let down = total_nodes - healthy_nodes;
-            self.events.warn(
-                Category::Node,
-                "cluster",
-                &format!("{down} of {total_nodes} nodes not healthy"),
-            );
+    /// An event for each node that says something else than last time.
+    fn record_changes(&mut self, nodes: &[NodeSnapshot]) {
+        for node in nodes.iter().filter(|node| node.says != Says::NotAsked) {
+            let (source, of) = (node.address.as_str(), Category::Node);
+            let before = self.said.insert(source.to_owned(), node.says);
+            if before == Some(node.says) {
+                continue;
+            }
+            match node.says {
+                Says::Well if before.is_some() => self.events.info(of, source, "is well again"),
+                Says::Well | Says::NotAsked => {}
+                Says::NoMasterKey => {
+                    let what = "answers, and has no master key yet";
+                    self.events.warn(of, source, what);
+                }
+                Says::Nothing => self.events.error(of, source, "does not answer"),
+            }
         }
     }
 }
@@ -390,12 +409,66 @@ mod tests {
         assert_eq!(s.count_by_severity(Severity::Critical), 0);
     }
 
+    /// The sum would fall by what that node has done, and then jump back.
     #[test]
-    fn diagnostic_store_generates_events_on_unhealthy() {
+    fn a_round_without_the_figures_of_a_node_is_not_in_the_history() {
+        let node = |says, figures: Option<&str>| NodeSnapshot {
+            node_id: "a".into(),
+            address: "a".into(),
+            healthy: says == Says::Well,
+            says,
+            figures: figures.map(|text| text.to_owned().into()),
+            fetched_at: std::time::Instant::now(),
+        };
+        let some = Some("kiseki_chunk_read_bytes_total 7\n");
+        for (says, figures, points) in [
+            (Says::Well, some, 1),
+            (Says::Well, None, 0),
+            (Says::NoMasterKey, None, 0),
+            (Says::Nothing, None, 1),
+            (Says::NotAsked, None, 1),
+        ] {
+            let mut ds = DiagnosticStore::new();
+            ds.record_round(&[node(Says::Well, some), node(says, figures)]);
+            assert_eq!(ds.metrics.len(), points, "{says:?} {figures:?}");
+        }
+    }
+
+    /// Once, and not each time that somebody looks.
+    #[test]
+    fn a_node_that_changes_is_an_event() {
+        let node = |says| NodeSnapshot {
+            node_id: "a".into(),
+            address: "a".into(),
+            healthy: says == Says::Well,
+            says,
+            figures: None,
+            fetched_at: std::time::Instant::now(),
+        };
         let mut ds = DiagnosticStore::new();
-        ds.record_snapshot(NodeSummary::default(), 2, 3); // 1 node down
-        assert_eq!(ds.events.len(), 1);
-        assert_eq!(ds.events.recent(1)[0].severity, Severity::Warning);
+        for says in [
+            Says::Well,
+            Says::Nothing,
+            Says::Nothing,
+            Says::NoMasterKey,
+            Says::NoMasterKey,
+            Says::Well,
+            Says::Well,
+        ] {
+            ds.record_changes(&[node(says)]);
+        }
+        let all = ds.events.recent(10);
+        let said: Vec<_> = all
+            .iter()
+            .rev()
+            .map(|e| (e.severity, e.message.as_str()))
+            .collect();
+        let wanted = [
+            (Severity::Error, "does not answer"),
+            (Severity::Warning, "answers, and has no master key yet"),
+            (Severity::Info, "is well again"),
+        ];
+        assert_eq!(said, wanted);
     }
 
     #[test]

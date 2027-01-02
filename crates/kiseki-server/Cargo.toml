@@ -92,7 +92,7 @@ tokio-rustls = { workspace = true }
 # The audit forwarder's connector, which requires the server's fabric role
 # (D38b S3e-2), as the keyserver client does.
 tower = { version = "0.5", features = ["util"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 tonic = { workspace = true }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -1118,7 +1118,7 @@
+         let of = match &hold.scope {
+             Some(Scope::OrgId(org)) => format!("tenant {}", org.value),
+             // An id says nothing. What a tenant calls its bucket is the tenant's (`I-T4`).
+-            Some(Scope::Namespace(id)) if uuid::Uuid::parse_str(id).is_ok() => {
++            Some(Scope::Namespace(id)) if !id.is_empty() => {
+                 format!("bucket {id}")
+             }
+             Some(Scope::Namespace(_)) => {

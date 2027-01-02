@@ -838,3 +838,19 @@ The surface is 49 RPCs.
 *Corrects above:* `dedup_policy` is no parameter of `CreateOrganization` ("Per-tenant tuning") and `workload.quota` none of `CreateWorkload` ("Per-workload tuning"). Both are refused.
 
 *Upgrade:* all nodes before the first `CreateOrganization`. An older node stops its control plane at the entry, and at the new field of the snapshot, which is absent until then. Nothing issues the command by itself.
+
+### Amendment (2027-01-02): the web page (W7)
+
+*ist before this:* the page was on the metrics port, without TLS. It asked for a token, which a browser does not send by itself. Its script and its charts came from another server, over the internet. Cards for figures that nothing measures were always 0. A node counted itself twice, and was always healthy to itself.
+
+**W7. Signing in is showing a certificate, and the page only shows.**
+- *With TLS* the page has a listener of its own, `KISEKI_UI_ADDR`: TLS 1.3 with the node's certificate. The handshake asks for a certificate of the cluster's CA, and looks at the revocation list, as gRPC does. Cluster admins and the two roles of SREs get in, by the same rule as for the RPCs; everybody else gets 403, and the connection is closed. There is a limit on connections, and one on handshakes for each address, so that somebody who is refused cannot keep an admin out. There is no password, token or cookie. Unset, there is no page, and the node says so once in its log. On the metrics port `/ui` is then 404.
+- *Without TLS* the page is on the metrics port under the rules for its token, and says at the top that the cluster has no certificates.
+- *It changes nothing.* A panel gets what it shows from the handlers of the RPCs in the same process, with the identity of the caller, and only if the role of the caller may call them. One table names the RPCs of each panel, and what the panel reads besides. A test holds that none of the RPCs changes anything. For what can be done the page has the `kiseki-admin` command to copy.
+- *Panels:* health, nodes and drains, devices and pools, shards, tenants and quotas, keys, audit, holds. The last four are for cluster admins only. Nothing in them is a tenant's own (`I-T4`, `I-A3`): no names of buckets, no records of a tenant, not how much of its quota it uses. The scope of a hold is shown only if it is an id. The audit record of a hold has no name either, and the names in old records are not shown.
+- *No old value without a word.* Each panel says from which node it is and when it was read. What was committed is read from the node's own copy after it has caught up. If it cannot, or if only the leader knows, the panel says "not known" and has a link to the leader. What another node said has its age. A node that was not asked yet, does not answer, or gives no figures is shown as that, and never as well or as 0.
+- *Nothing from elsewhere:* one script and one style sheet, both in the binary. The headers of every answer forbid everything else, as well as frames, forms, and keeping a copy. All text goes through one function that escapes it.
+
+`ClusterStatus` is not used by it: some of what that answers is made up. What `kiseki-admin status`, `nodes`, `history` and `events` read over HTTP is now below `/admin/`, with the token as before; it was below `/ui/api/`.
+
+*Limits:* how the other nodes are comes over plain HTTP from their metrics ports, so that network has to be trusted. The links from node to node expect the same port on each. A node reads its revocation list when it starts, as for gRPC. Who looked at the page is not in the audit log; it shows nothing of a tenant that would have to be.

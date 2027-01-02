@@ -8,15 +8,17 @@
 
 The `kiseki-server` binary runs an HTTP server (axum) on
 `KISEKI_METRICS_ADDR`, default `0.0.0.0:9090`. It serves health checks,
-Prometheus metrics, an admin dashboard and an admin JSON API.
+Prometheus metrics and a JSON API for operators. On a cluster without TLS it
+also has the [web page](../admin/dashboard.md); with TLS that page has a listener
+of its own, `KISEKI_UI_ADDR`, and `/ui` is 404 here.
 
 ## Authentication tiers
 
 | Tier | Routes | Requirement |
 |---|---|---|
-| Open | `/health`, `/metrics`, `/ui/logo` | None |
+| Open | `/health`, `/metrics` | None |
 | Cluster-info | `/cluster/info`, `/cluster/shards/{shard_id}/leader` | `Authorization: Bearer` with `KISEKI_ADMIN_TOKEN` or `KISEKI_CLIENT_TOKEN`; open when `KISEKI_CLUSTER_INFO_PUBLIC=true` |
-| Admin | every `/ui/*` route except `/ui/logo`, and every `/admin/*` route | `Authorization: Bearer <KISEKI_ADMIN_TOKEN>`; open when `KISEKI_ADMIN_AUTH_DISABLED=true` |
+| Admin | every `/admin/*` route, and `/ui` on a cluster without TLS | `Authorization: Bearer <KISEKI_ADMIN_TOKEN>`; open when `KISEKI_ADMIN_AUTH_DISABLED=true` |
 
 The admin tier is on by default. If neither `KISEKI_ADMIN_TOKEN` nor
 `KISEKI_ADMIN_AUTH_DISABLED=true` is set, admin routes answer with a
@@ -47,26 +49,17 @@ Prometheus text-format metrics. Examples registered by
 
 ---
 
-## Admin dashboard
-
-### GET /ui
-
-HTML admin dashboard with HTMX live polling (admin tier). It polls the
-JSON and fragment endpoints below.
-
----
-
 ## JSON API endpoints (admin tier)
 
-### GET /ui/api/cluster
+### GET /admin/cluster
 
 Cluster-wide summary aggregated from all nodes.
 
-### GET /ui/api/nodes
+### GET /admin/nodes
 
 Known nodes with per-node metrics.
 
-### GET /ui/api/history
+### GET /admin/history
 
 Metric time series for charting.
 
@@ -76,7 +69,7 @@ Metric time series for charting.
 
 **Response**: JSON object with `hours` and a `points` array.
 
-### GET /ui/api/events
+### GET /admin/events
 
 Filtered event log.
 
@@ -93,8 +86,7 @@ Filtered event log.
 
 ## Operations (admin tier)
 
-There are no endpoints under `/ui/api/ops`: those for a backup and a scrub
-did nothing and are gone (2027-01-01).
+Nothing here does any of this. It takes a certificate, and `kiseki-admin`:
 
 - Maintenance: `kiseki-admin maintenance on|off [--shard ID]` (gRPC
   `SetMaintenanceMode` and `SetShardMaintenance`; there is no HTTP way).
@@ -103,21 +95,6 @@ did nothing and are gone (2027-01-01).
   `StorageAdminService`). Their HTTP routes are gone (2027-01-02): who had the
   token could use them, and the audit log did not say who it was.
 - Backup: there is none, see [Backup & Recovery](../admin/backup-recovery.md).
-
----
-
-## HTMX fragment endpoints (admin tier)
-
-| Endpoint | Description |
-|---|---|
-| `GET /ui/fragment/cluster-cards` | Cluster status summary cards |
-| `GET /ui/fragment/node-table` | Node list table rows |
-| `GET /ui/fragment/chart-data` | Chart data for metrics graphs |
-| `GET /ui/fragment/alerts` | Active alerts and warnings |
-| `GET /ui/fragment/pools-table` | Pools table |
-| `GET /ui/fragment/tenants-table` | Tenants table |
-| `GET /ui/fragment/audit-table` | Audit events table |
-| `GET /ui/fragment/events-table` | The last 50 events of `/ui/api/events`, of the last 3 hours |
 
 ---
 

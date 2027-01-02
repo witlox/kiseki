@@ -1,13 +1,12 @@
-diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -4225,7 +4225,8 @@
+@@ -4586,7 +4586,8 @@
      let control_audit: Arc<dyn kiseki_control::control_audit::ControlAuditRecorder> = Arc::new(
          crate::control_audit::ControlAuditLog::new(Arc::clone(&audit_for_ui), cfg.node_id),
      );
 -    let control_grpc = control_grpc.with_audit_recorder(Arc::clone(&control_audit));
 +    // MUTANT (I-A7): no audit recorder wired.
-+    let control_grpc = control_grpc;
-     let control_svc = ControlServiceServer::new(control_grpc);
++    let _ = &control_audit;
+     let control_grpc = Arc::new(control_grpc);
+     let control_svc = ControlServiceServer::from_arc(Arc::clone(&control_grpc));
      tracing::info!("control plane: in-process (ControlService on data-path gRPC)");
- 

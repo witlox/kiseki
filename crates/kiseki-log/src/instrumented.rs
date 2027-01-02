@@ -556,6 +556,13 @@ mod tests {
             self.inner.put_intent_and_fan(shard_id, intent).await
         }
 
+        async fn append_chunk_and_delta(
+            &self,
+            req: crate::traits::AppendChunkAndDeltaRequest,
+        ) -> Result<kiseki_common::ids::SequenceNumber, crate::error::LogError> {
+            self.inner.append_chunk_and_delta(req).await
+        }
+
         async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
             self.inner.append_delta(req).await
         }

@@ -183,7 +183,7 @@ pub struct KisekiMetrics {
     /// ADR-030 amendment §"admin-driven metadata device role" — this
     /// node's metadata-role device capacity. `kind` is one of `total`
     /// / `used` / `soft_limit` / `hard_limit` / `small_file_budget`.
-    /// The cluster aggregator sums `kind=soft_limit` across all nodes
+    /// The cluster aggregator takes the smallest `kind=soft_limit` of all nodes
     /// to derive `cluster_max_files` (see `docs/performance/capacity-planning.md`).
     pub node_metadata_capacity_bytes: IntGaugeVec,
     /// Of the shards that this node leads, how many have their inline threshold for which
@@ -838,8 +838,8 @@ impl KisekiMetrics {
         //   soft_limit       — meta_soft_limit_pct of total
         //   hard_limit       — meta_hard_limit_pct of total
         //   small_file_budget — soft_limit - used (room for inline)
-        // The cluster aggregator sums `kind=soft_limit` across all
-        // nodes to derive `cluster_max_files`.
+        // The cluster aggregator takes the smallest `kind=soft_limit`
+        // of all nodes to derive `cluster_max_files`.
         let node_metadata_capacity_bytes = IntGaugeVec::new(
             Opts::new(
                 "kiseki_node_metadata_capacity_bytes",
@@ -1315,16 +1315,16 @@ fn emit_cross_tenant_audit_posture(
     });
 }
 
-/// Start the metrics + admin UI HTTP server on the given address.
+/// Start the metrics + web page HTTP server on the given address.
 ///
 /// Serves:
 /// - `GET /metrics` — Prometheus text exposition format
 /// - `GET /health` — `200 OK` (load balancer probe)
 /// - `GET /cluster/info` — JSON cluster info with leader discovery
-/// - `GET /ui` — Admin dashboard (HTMX + Chart.js)
-/// - `GET /ui/api/*` — JSON API endpoints
-/// - `GET /ui/fragment/*` — HTMX HTML partial endpoints
-/// - `GET /ui/logo` — Logo image
+/// - `GET /admin/*` — JSON for operators
+/// - `GET /ui` — the web page, on a cluster without TLS
+///
+/// and the web page on a listener of its own, on a cluster with TLS.
 #[allow(clippy::too_many_arguments)] // wire many distinct ops handles into the metrics server boot
 pub(crate) async fn run_metrics_server(
     addr: SocketAddr,
@@ -1344,12 +1344,23 @@ pub(crate) async fn run_metrics_server(
     access_requests: std::sync::Arc<dyn kiseki_control::iam::AccessRequestRegistry>,
     drain: Option<crate::web::admin_extra::DrainHandle>,
     master_key_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    place: crate::web::ui::Place,
+    services: std::sync::Arc<std::sync::OnceLock<crate::web::ui::Services>>,
 ) -> std::io::Result<()> {
     use crate::web;
 
-    // Set up the metrics aggregator for cluster-wide view.
-    let metrics_addr = addr.to_string();
-    let aggregator = std::sync::Arc::new(web::aggregator::MetricsAggregator::new(metrics_addr, 10));
+    // Set up the metrics aggregator for cluster-wide view. This node is called what the
+    // others call it, and it is not asked over the network.
+    let me = node_info.raft_peers.iter();
+    let me = me
+        .zip(&peer_addrs)
+        .find(|((id, _), _)| *id == node_info.node_id);
+    let metrics_addr = me.map_or_else(|| addr.to_string(), |(_, me)| me.clone());
+    let nodes = node_info.raft_peers.iter().map(|(id, _)| *id);
+    let nodes = nodes.zip(peer_addrs).collect();
+    let aggregator = web::aggregator::MetricsAggregator::new(metrics_addr, 10)
+        .with_nodes(node_info.node_id, nodes);
+    let aggregator = std::sync::Arc::new(aggregator);
 
     // Diagnostic store: metric history (3h) + event log (10K events).
     let diagnostics = web::events::new_shared();
@@ -1382,8 +1393,8 @@ pub(crate) async fn run_metrics_server(
         auth: auth.clone(),
     };
 
-    // Auth config snapshot at boot. `/metrics`, `/health`, `/ui/logo`
-    // intentionally stay open (probe surface); `/admin/*`, `/ui/*`
+    // Auth config snapshot at boot. `/metrics` and `/health`
+    // intentionally stay open (probe surface); `/admin/*`
     // and `/cluster/info` go through the auth-tier router. See
     // `web::auth` for the env-var contract.
     tracing::info!(
@@ -1394,10 +1405,18 @@ pub(crate) async fn run_metrics_server(
         cluster_info_public = auth.cluster_info_public,
         audit_cross_tenant_read = auth.audit_cross_tenant_read,
         cross_tenant_posture_pending = !auth.cross_tenant_read_permitted() && auth.audit_cross_tenant_read,
-        "metrics + admin UI auth posture",
+        "metrics port: who may read /admin",
     );
 
-    // Build combined router: metrics + health + admin UI.
+    let page = web::ui::Ui {
+        node: ui_state.clone(),
+        services,
+        port: addr.port(),
+        tls: false,
+    };
+    let page = place.page(page, auth.clone());
+
+    // Build combined router: metrics + health + JSON + web page.
     let app = Router::new()
         .route("/metrics", get(metrics_handler))
         .route(
@@ -1407,32 +1426,22 @@ pub(crate) async fn run_metrics_server(
                 async move { health_status(&ready) }
             }),
         )
-        .route("/ui/logo", get(logo_handler))
         .with_state(metrics)
-        .merge(web::api::ui_router(ui_state, auth));
+        .merge(web::api::ui_router(ui_state.clone(), auth))
+        .merge(page);
 
-    tracing::info!(addr = %addr, "metrics + admin UI server listening");
+    tracing::info!(addr = %addr, "metrics port listening");
 
     // Spawn background peer scraper + diagnostic recorder.
     let scrape_agg = std::sync::Arc::clone(&aggregator);
     let scrape_diag = std::sync::Arc::clone(&diagnostics);
-    let scrape_peers = peer_addrs;
     tokio::spawn(async move {
         let interval = scrape_agg.interval();
         loop {
-            for peer in &scrape_peers {
-                scrape_agg.scrape_peer(peer).await;
-            }
-            // Record cluster snapshot into diagnostic history.
-            let summary = scrape_agg.cluster_summary().await;
-            {
-                let mut diag = scrape_diag.write().await;
-                diag.record_snapshot(
-                    summary.aggregate,
-                    summary.healthy_nodes,
-                    summary.total_nodes,
-                );
-            }
+            ui_state.see_this_node().await;
+            scrape_agg.scrape().await;
+            let nodes = scrape_agg.all_snapshots().await;
+            scrape_diag.write().await.record_round(&nodes);
             tokio::time::sleep(interval).await;
         }
     });
@@ -1441,16 +1450,6 @@ pub(crate) async fn run_metrics_server(
     axum::serve(listener, app)
         .await
         .map_err(std::io::Error::other)
-}
-
-async fn logo_handler() -> impl axum::response::IntoResponse {
-    // Serve the embedded logo image.
-    let logo_bytes: &[u8] = include_bytes!("static/logo.png");
-    (
-        axum::http::StatusCode::OK,
-        [("content-type", "image/png")],
-        logo_bytes,
-    )
 }
 
 async fn metrics_handler(

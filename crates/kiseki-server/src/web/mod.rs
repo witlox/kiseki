@@ -1,8 +1,8 @@
-//! Admin web UI — cluster-wide dashboard.
+//! What a node serves over HTTP for operators.
 //!
-//! Serves a vanilla HTML + HTMX + Chart.js dashboard on the metrics
-//! HTTP port. Every node shows the full cluster view by scraping
-//! peer metrics and caching them locally.
+//! [`ui`] is the web page. Every node shows the whole cluster, by reading the
+//! `/metrics` and `/health` of the others
+//! ([`aggregator`]).
 
 pub mod admin_extra;
 pub mod aggregator;
@@ -10,3 +10,4 @@ pub mod api;
 pub mod auth;
 pub mod events;
 pub mod tenant_reads;
+pub(crate) mod ui;

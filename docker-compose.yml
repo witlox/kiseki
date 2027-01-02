@@ -55,7 +55,7 @@ services:
       # Dev/test compose has no SSO front-door. The admin web RBAC
       # added in feat/admin-rbac-auth defaults ON in production; here
       # we explicitly opt out so e2e tests can scrape /cluster/info,
-      # /admin/* and /ui/* without a token. Production deployments
+      # /admin/* and /ui without a token. Production deployments
       # leave both unset and set KISEKI_ADMIN_TOKEN /
       # KISEKI_CLIENT_TOKEN. See `docs/admin/dashboard.md`.
       KISEKI_ADMIN_AUTH_DISABLED: "true"

@@ -24,7 +24,8 @@ lists them all.
 | `KISEKI_NFS_ADDR` | `SocketAddr` | `0.0.0.0:2049` | NFS server listener address |
 | `KISEKI_MGMT_ADDR` | `SocketAddr` | (unset) | Cluster management gRPC listener (D38b). When set, `ControlService`, `KeyManagerService`, `AdminService` and `StorageAdminService` move off the data listener onto this address, keeping their certificate checks. Unset, they share the data listener and the node logs a warning. Must differ from `KISEKI_DATA_ADDR`. On a multi-node cluster, also set `KISEKI_MGMT_PEERS`. |
 | `KISEKI_MGMT_PEERS` | `id=host:port,...` | (unset) | The other nodes' `KISEKI_MGMT_ADDR`. Read only when `KISEKI_MGMT_ADDR` is set: node-to-node admin forwarding (retention holds, split, merge) dials these. A node with `KISEKI_MGMT_ADDR` set refuses to start if any other Raft voter is missing from this list. |
-| `KISEKI_METRICS_ADDR` | `SocketAddr` | `0.0.0.0:9090` | Prometheus metrics and admin UI listener address |
+| `KISEKI_METRICS_ADDR` | `SocketAddr` | `0.0.0.0:9090` | Listener address for Prometheus metrics and the JSON for operators; on a cluster without TLS also for the web page |
+| `KISEKI_UI_ADDR` | `SocketAddr` | (unset) | Listener address for the web page on a cluster with TLS, which takes certificates of cluster admins and SREs only. Unset: no web page there. Without TLS it does nothing. See [`admin/dashboard.md`](../admin/dashboard.md) |
 | `KISEKI_WRITE_MEMORY_MB` | `u64` | a sixth of the memory | What the node holds of files with writes that are not stored yet (NFS, native mounts). One tenant gets half, which is also the largest file it can write to. See [`admin/configuration.md`](../admin/configuration.md#memory-for-unstored-writes) |
 | `KISEKI_DATA_DIR` | `PathBuf` | (none) | Persistent storage directory. Every store under it is a fjall database, and a fjall database is a **directory**, not a single file (ADR-022 rev-7 removed the last `.redb` path). If unset, runs in-memory only. See [`admin/configuration.md`](../admin/configuration.md) for the layout. |
 | `KISEKI_NODE_ID` | `u64` | `0` | Raft node ID. 0 = single-node mode. |
@@ -153,7 +154,7 @@ background and serves once the key arrives.
 | `KISEKI_META_HARD_LIMIT_PCT` | `u8` | `75` | Hard limit percentage for system disk metadata usage. Exceeding forces inline threshold to INLINE_FLOOR and emits alert (I-SF2). |
 | `KISEKI_RAFT_INLINE_MBPS` | `u32` | `10` | Per-shard Raft inline throughput cap in MB/s. Prevents inline data from starving metadata-only Raft operations (I-SF7). |
 | `KISEKI_INLINE_THRESHOLD_RECOMPUTE_S` | `u64` | `60` | How often a shard's leader asks how full the members' system disks are (I-SF1, I-SF2), in seconds. With `0` nothing is decided, and after a restart the node keeps objects of up to 4096 bytes in the log, whatever the disks and the write rate say. Set it alike on all nodes. |
-| `KISEKI_METRICS_PORT` | `u16` | port of `KISEKI_METRICS_ADDR` | Where the other nodes serve their metrics, if not at the same port as this one. The leaders ask them there how full their system disks are. |
+| `KISEKI_METRICS_PORT` | `u16` | port of `KISEKI_METRICS_ADDR` | Where the other nodes serve their metrics, if not at the same port as this one. Each node asks them there how they are, for the web page and `kiseki-admin status`, and the leaders how full their system disks are. |
 
 ---
 

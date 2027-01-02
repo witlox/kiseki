@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -416,7 +416,7 @@
+     let (others, needed) = crate::storage_admin::drains::who_takes_over(nodes, draining, id);
+     let cancel = commands::DRAIN_CANCEL.replace("<node>", &id.to_string());
+     let cancel = to_do("To keep it after all:", &cancel);
+-    let said = if others < needed {
++    let said = if false && others < needed {
+         let why = format!(
+             "It cannot go on: {needed} other nodes have to take what it has, and {others} can. Add \
+              a node, or let another one stay."

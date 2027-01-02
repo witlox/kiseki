@@ -405,6 +405,14 @@ impl LogOps for MemShardStore {
         Ok(Some(self.shard_health(shard_id).await?.tip))
     }
 
+    async fn append_chunk_and_delta(
+        &self,
+        req: crate::traits::AppendChunkAndDeltaRequest,
+    ) -> Result<kiseki_common::ids::SequenceNumber, crate::error::LogError> {
+        // This store keeps no rows of chunks, and no payloads of small objects.
+        self.append_delta(req.delta).await
+    }
+
     async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
         let mut shards = self.shards.lock().lock_or_die("store.shards");
         let shard = shards

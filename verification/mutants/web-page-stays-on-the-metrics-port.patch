@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/mod.rs
++++ b/crates/kiseki-server/src/web/ui/mod.rs
+@@ -277,7 +277,7 @@
+     pub(crate) fn page(self, mut ui: Ui, auth: super::auth::AuthConfig) -> Router {
+         match self {
+             Self::MetricsPort => without_tls(ui, auth),
+-            Self::Nowhere => elsewhere(),
++            Self::Nowhere => without_tls(ui, auth),
+             Self::Own(listener, tls) => {
+                 ui.port = listener.local_addr().map_or(0, |addr| addr.port());
+                 ui.tls = true;

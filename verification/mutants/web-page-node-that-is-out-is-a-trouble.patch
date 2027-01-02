@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -264,7 +264,7 @@
+     let (maintenance, out) = tokio::join!(look.maintenance(), hosts_out_for_good(look));
+     // Who has taken a node out also stops it.
+     let silent = |node: &NodeSnapshot| matches!(node.says, Says::Nothing | Says::NotAsked);
+-    all.retain(|node| !silent(node) || !out.contains(host_of(&node.address)));
++    all.retain(|node| !silent(node) || !out.contains(&node.address));
+ 
+     let mut alerts: Vec<_> = all.iter().flat_map(alerts_of).collect();
+     match &maintenance {

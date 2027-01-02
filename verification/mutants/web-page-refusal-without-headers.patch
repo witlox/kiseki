@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/web/ui/mod.rs
++++ b/crates/kiseki-server/src/web/ui/mod.rs
+@@ -315,8 +315,8 @@
+ /// For the listener with TLS: everything there is for those whom a certificate lets in.
+ pub(crate) fn with_tls(ui: Ui) -> Router {
+     routes(ui)
++        .layer(from_fn(with_headers))
+         .layer(from_fn(listener::by_certificate))
+-        .layer(from_fn(with_headers))
+ }
+ 
+ /// For the metrics port of a cluster with TLS.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/listener.rs
++++ b/crates/kiseki-server/src/web/ui/listener.rs
+@@ -46,7 +46,7 @@
+         // A connection can outlive the certificate that it was opened with.
+         let until = valid_until_ms(&shown.0)?;
+         let (role, _) = admin_role(&shown.0)?;
+-        (until > crate::operation_records::running::now_ms()).then_some(Caller::Certificate {
++        (until > 0).then_some(Caller::Certificate {
+             leaf: shown.0,
+             role,
+         })

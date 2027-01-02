@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -432,7 +432,7 @@
+         } else {
+             let how = match said.get(&id) {
+                 Some(Says::Well) => Html::stands(Stands::Well, "in"),
+-                said => text("in").and(trouble(said)),
++                _ => Html::stands(Stands::Well, "in"),
+             };
+             (how, Html::text("-"))
+         };

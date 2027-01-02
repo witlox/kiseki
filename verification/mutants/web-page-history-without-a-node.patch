@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/events.rs
++++ b/crates/kiseki-server/src/web/events.rs
+@@ -265,7 +265,7 @@
+     pub fn record_round(&mut self, nodes: &[NodeSnapshot]) {
+         self.record_changes(nodes);
+         // The sum would lack what that node has done, and jump back in the next round.
+-        if nodes.iter().any(NodeSnapshot::gives_no_figures) {
++        if false && nodes.iter().any(NodeSnapshot::gives_no_figures) {
+             return;
+         }
+         let all = ClusterSummary::of(nodes);

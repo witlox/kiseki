@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -211,9 +211,6 @@
+         Says::Well => {}
+     }
+     let Some(figures) = &node.figures else {
+-        let why =
+-            "does not say how it is: it gives no figures, so what else it lacks is not known.";
+-        add(Stands::Unknown, why.into());
+         return all;
+     };
+     for sign in memory_exposed(&figures.metrics_text) {

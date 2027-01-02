@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/mod.rs
++++ b/crates/kiseki-server/src/web/ui/mod.rs
+@@ -389,7 +389,7 @@
+         }),
+         Caller::WithoutTls => Html::text("Nobody signs in here."),
+     };
+-    let warning = if ui.tls {
++    let warning = if ui.tls || !ui.tls {
+         Html::default()
+     } else {
+         Html::within(

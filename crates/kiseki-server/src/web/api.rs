@@ -1,11 +1,9 @@
-//! REST API endpoints for the admin web UI.
-//!
-//! All endpoints return JSON or HTML fragments. HTMX polls these for live updates.
+//! The JSON on the metrics port, for `kiseki-admin` and for scripts.
 
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 
@@ -47,8 +45,8 @@ pub struct UiState {
     pub cluster_control_store: Option<Arc<crate::cluster_control::OpenRaftControlStore>>,
     /// ADR-059 D8: what a tenant's settings give a new namespace.
     pub(crate) rights: Option<Arc<crate::cluster_control::rights::KeptRights>>,
-    /// In-process audit log. The Audit dashboard tab + `kiseki-admin
-    /// audit query` read from here.
+    /// In-process audit log. The web page and `kiseki-admin audit query`
+    /// read from here.
     pub audit: Option<super::admin_extra::AuditHandle>,
     /// The system keys this node seals and opens data with, as the
     /// keyserver gave them. Powers `kiseki-admin keys status`.
@@ -66,6 +64,15 @@ pub struct UiState {
     /// `/admin/audit/query`, which sits behind `admin_required` — without
     /// the token the peer answers 401 and the cluster-wide view degrades.
     pub auth: super::auth::AuthConfig,
+}
+
+impl UiState {
+    /// Notes how this node is, as it does for the others by asking them.
+    pub(crate) async fn see_this_node(&self) {
+        let has_master_key = self.master_keys.load().is_some();
+        let metrics = (self.metrics_encode)();
+        self.aggregator.update_local(metrics, has_master_key).await;
+    }
 }
 
 /// Static node identity exposed via `/cluster/info`.
@@ -169,37 +176,28 @@ pub struct PeerInfoJson {
     pub metrics_addr: String,
 }
 
-/// Build the web UI router.
+/// The JSON for operators and clients.
 ///
 /// Three auth tiers, all sharing the same `UiState`:
 ///
-/// 1. **admin tier** — `/admin/*` plus `/ui/*` (dashboard HTML +
-///    fragment polls). Gated by `admin_required` middleware: requires
-///    `KISEKI_ADMIN_TOKEN`. `KISEKI_ADMIN_AUTH_DISABLED=true` opts
-///    out for dev / single-machine compose. ADR-008 rev 2
-///    §"Authorization" + UI/CLI follow-up D1.
+/// 1. **admin tier** — `/admin/*`. Gated by `admin_required` middleware:
+///    requires `KISEKI_ADMIN_TOKEN`. `KISEKI_ADMIN_AUTH_DISABLED=true`
+///    opts out for dev / single-machine compose. ADR-008 rev 2
+///    §"Authorization" + UI/CLI follow-up D1. The web page is not here:
+///    see [`super::ui`].
 /// 2. **cluster-info tier** — just `/cluster/info` +
 ///    `/cluster/shards/{id}/leader`. Gated by
 ///    `cluster_info_required`: requires admin OR client token.
 ///    `KISEKI_CLUSTER_INFO_PUBLIC=true` reverts to the historical
 ///    open posture (LB probes, public topology).
-/// 3. **open tier** — none today; `/health`, `/metrics`, `/ui/logo`
-///    live on the outer router in `metrics.rs` and stay open.
+/// 3. **open tier** — none today; `/health` and `/metrics` live on the
+///    outer router in `metrics.rs` and stay open.
 pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
-    // Admin tier: all /admin/* and /ui/* (UI fragments are admin-only
-    // because they expose the same cluster-wide stats as /admin/*).
     let admin_routes = Router::new()
-        .route("/ui", get(dashboard_page))
-        .route("/ui/", get(dashboard_page))
-        .route("/ui/api/cluster", get(api_cluster_summary))
-        .route("/ui/api/nodes", get(api_nodes))
-        .route("/ui/api/history", get(api_history))
-        .route("/ui/api/events", get(api_events))
-        .route("/ui/fragment/cluster-cards", get(fragment_cluster_cards))
-        .route("/ui/fragment/node-table", get(fragment_node_table))
-        .route("/ui/fragment/chart-data", get(fragment_chart_data))
-        .route("/ui/fragment/alerts", get(fragment_alerts))
-        .route("/ui/fragment/events-table", get(fragment_events_table))
+        .route("/admin/cluster", get(api_cluster_summary))
+        .route("/admin/nodes", get(api_nodes))
+        .route("/admin/history", get(api_history))
+        .route("/admin/events", get(api_events))
         .route(
             "/admin/composition/{composition_id}",
             get(admin_inspect_composition),
@@ -284,8 +282,7 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
 }
 
 async fn api_cluster_summary(State(state): State<UiState>) -> impl IntoResponse {
-    let metrics_text = (state.metrics_encode)();
-    state.aggregator.update_local(metrics_text).await;
+    state.see_this_node().await;
     let summary = state.aggregator.cluster_summary().await;
     axum::Json(summary)
 }
@@ -361,183 +358,9 @@ async fn api_events(
 }
 
 async fn api_nodes(State(state): State<UiState>) -> impl IntoResponse {
-    let metrics_text = (state.metrics_encode)();
-    state.aggregator.update_local(metrics_text).await;
+    state.see_this_node().await;
     let nodes = state.aggregator.all_snapshots().await;
     axum::Json(nodes)
-}
-
-/// The card that says whose metadata or small files are on the disk of the system.
-pub(super) fn shared_disk_card(summary: &super::aggregator::ClusterSummary) -> String {
-    if summary.shared_disks.is_empty() {
-        return String::new();
-    }
-    format!(
-        r#"<div class="card down"><h3>Shared Disk</h3><div class="big-number">{}/{}</div><div class="label">nodes have metadata or small files on the disk of the system. Give them a disk of their own.<br>{}</div></div>
-"#,
-        summary.shared_disks.len(),
-        summary.total_nodes,
-        summary.shared_disks.join("<br>"),
-    )
-}
-
-async fn fragment_cluster_cards(State(state): State<UiState>) -> Html<String> {
-    let metrics_text = (state.metrics_encode)();
-    state.aggregator.update_local(metrics_text).await;
-    let summary = state.aggregator.cluster_summary().await;
-
-    let health_class = if summary.healthy_nodes == summary.total_nodes {
-        "healthy"
-    } else if summary.healthy_nodes > 0 {
-        "degraded"
-    } else {
-        "down"
-    };
-
-    Html(format!(
-        r#"{}<div class="card {health_class}"><h3>Cluster Health</h3><div class="big-number">{}/{}</div><div class="label">nodes healthy</div></div>
-<div class="card"><h3>Raft Entries</h3><div class="big-number">{}</div><div class="label">total applied</div></div>
-<div class="card"><h3>Gateway Requests</h3><div class="big-number">{}</div><div class="label">total served</div></div>
-<div class="card"><h3>Data Written</h3><div class="big-number">{}</div><div class="label">chunk bytes</div></div>
-<div class="card"><h3>Data Read</h3><div class="big-number">{}</div><div class="label">chunk bytes</div></div>
-<div class="card"><h3>Connections</h3><div class="big-number">{}</div><div class="label">active transport</div></div>"#,
-        shared_disk_card(&summary),
-        summary.healthy_nodes,
-        summary.total_nodes,
-        format_number(summary.aggregate.raft_entries),
-        format_number(summary.aggregate.gateway_requests),
-        format_bytes(summary.aggregate.chunk_write_bytes),
-        format_bytes(summary.aggregate.chunk_read_bytes),
-        summary.aggregate.transport_connections,
-    ))
-}
-
-#[allow(clippy::items_after_statements)]
-async fn fragment_node_table(State(state): State<UiState>) -> Html<String> {
-    use std::fmt::Write;
-    let metrics_text = (state.metrics_encode)();
-    state.aggregator.update_local(metrics_text).await;
-    let nodes = state.aggregator.all_snapshots().await;
-    let mut html = String::from(
-        "<table><thead><tr><th>Node</th><th>Status</th><th>Raft</th><th>Requests</th><th>Written</th><th>Read</th><th>Conns</th></tr></thead><tbody>",
-    );
-    for node in &nodes {
-        let badge = if node.healthy {
-            r#"<span class="badge healthy">Healthy</span>"#
-        } else {
-            r#"<span class="badge down">Not healthy</span>"#
-        };
-        let _ = write!(
-            html,
-            "<tr data-addr=\"{0}\"><td>{0}</td><td>{badge}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td></tr>",
-            node.address,
-            format_number(node.summary.raft_entries),
-            format_number(node.summary.gateway_requests),
-            format_bytes(node.summary.chunk_write_bytes),
-            format_bytes(node.summary.chunk_read_bytes),
-            node.summary.transport_connections,
-        );
-    }
-    html.push_str("</tbody></table>");
-    Html(html)
-}
-
-async fn fragment_chart_data(State(state): State<UiState>) -> impl IntoResponse {
-    let metrics_text = (state.metrics_encode)();
-    state.aggregator.update_local(metrics_text).await;
-    let nodes = state.aggregator.all_snapshots().await;
-
-    let labels: Vec<&str> = nodes.iter().map(|n| n.address.as_str()).collect();
-    let writes: Vec<u64> = nodes.iter().map(|n| n.summary.chunk_write_bytes).collect();
-    let reads: Vec<u64> = nodes.iter().map(|n| n.summary.chunk_read_bytes).collect();
-    let requests: Vec<u64> = nodes.iter().map(|n| n.summary.gateway_requests).collect();
-
-    axum::Json(serde_json::json!({
-        "labels": labels,
-        "writes": writes,
-        "reads": reads,
-        "requests": requests,
-    }))
-}
-
-#[allow(clippy::items_after_statements)]
-async fn fragment_alerts(State(state): State<UiState>) -> Html<String> {
-    use std::fmt::Write;
-    let metrics_text = (state.metrics_encode)();
-    state.aggregator.update_local(metrics_text).await;
-    let nodes = state.aggregator.all_snapshots().await;
-    let now = chrono_lite();
-
-    let mut html = String::new();
-
-    // Check for unhealthy nodes.
-    let unhealthy: Vec<_> = nodes.iter().filter(|n| !n.healthy).collect();
-    if unhealthy.is_empty() {
-        let _ = write!(
-            html,
-            r#"<div class="alert-row"><span class="dot green"></span><span class="msg">All {} nodes healthy</span><span class="time">{now}</span></div>"#,
-            nodes.len()
-        );
-    } else {
-        for n in &unhealthy {
-            let _ = write!(
-                html,
-                r#"<div class="alert-row"><span class="dot red"></span><span class="msg">Node <b>{}</b> not healthy</span><span class="time">{now}</span></div>"#,
-                n.address
-            );
-        }
-    }
-
-    let _ = write!(
-        html,
-        r#"<div class="alert-row"><span class="dot blue"></span><span class="msg">Capacity monitoring active ({} nodes reporting)</span><span class="time">{now}</span></div>"#,
-        nodes.len()
-    );
-
-    for n in &nodes {
-        if n.summary.gateway_requests > 0 {
-            let _ = write!(
-                html,
-                r#"<div class="alert-row"><span class="dot green"></span><span class="msg">{}: {} gateway requests served</span><span class="time">{now}</span></div>"#,
-                n.address,
-                format_number(n.summary.gateway_requests)
-            );
-        }
-    }
-
-    if html.is_empty() {
-        html.push_str(r#"<div class="alert-row"><span class="dot green"></span><span class="msg">No alerts</span></div>"#);
-    }
-
-    Html(html)
-}
-
-/// What this node noted in the last three hours, the newest first.
-#[allow(clippy::items_after_statements)]
-async fn fragment_events_table(State(state): State<UiState>) -> Html<String> {
-    use super::admin_extra::html_escape;
-    use std::fmt::Write;
-    let diag = state.diagnostics.read().await;
-    let mut html = String::from(
-        "<table><thead><tr><th>Time (UTC)</th><th>Severity</th><th>Category</th><th>Source</th><th>Message</th></tr></thead><tbody>",
-    );
-    let events = diag.events.query(None, None, 3.0);
-    if events.is_empty() {
-        html.push_str("<tr><td colspan=\"5\" style=\"color:var(--dim)\">No events</td></tr>");
-    }
-    for e in events.into_iter().rev().take(50) {
-        let _ = write!(
-            html,
-            "<tr><td>{}</td><td>{:?}</td><td>{:?}</td><td>{}</td><td>{}</td></tr>",
-            time_of_day(e.timestamp_ms / 1000),
-            e.severity,
-            e.category,
-            html_escape(&e.source),
-            html_escape(&e.message),
-        );
-    }
-    html.push_str("</tbody></table>");
-    Html(html)
 }
 
 /// Cluster info: this node's identity, leader, and peer map.
@@ -992,51 +815,6 @@ fn hex_chunk_id(id: &kiseki_common::ids::ChunkId) -> String {
         let _ = write!(s, "{b:02x}");
     }
     s
-}
-
-fn chrono_lite() -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    time_of_day(now.unwrap_or_default().as_secs())
-}
-
-/// In UTC, from the seconds since 1970.
-fn time_of_day(secs: u64) -> String {
-    let h = (secs % 86400) / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
-}
-
-async fn dashboard_page() -> Html<&'static str> {
-    Html(include_str!("../static/dashboard.html"))
-}
-
-fn format_number(n: u64) -> String {
-    #[allow(clippy::cast_precision_loss)]
-    if n >= 1_000_000_000 {
-        format!("{:.1}B", n as f64 / 1_000_000_000.0)
-    } else if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}K", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
-fn format_bytes(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss)]
-    if bytes >= 1_099_511_627_776 {
-        format!("{:.1} TB", bytes as f64 / 1_099_511_627_776.0)
-    } else if bytes >= 1_073_741_824 {
-        format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
-    } else if bytes >= 1_048_576 {
-        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,39 +1386,7 @@ mod ui_router_auth_tests {
         String::from_utf8(body.unwrap().to_vec()).unwrap()
     }
 
-    #[tokio::test]
-    async fn the_operations_tab_shows_the_events_as_text() {
-        use crate::web::events::Category;
-        let st = minimal_ui_state();
-        let events = "/ui/fragment/events-table";
-        let none = body_of(ui_router(st.clone(), auth_tier_open()), events).await;
-        assert!(none.contains("No events"), "{none}");
-        {
-            let mut diag = st.diagnostics.write().await;
-            diag.events
-                .warn(Category::Node, "first", "<script>x</script>");
-            diag.events.error(Category::Raft, "<b>second", "a & b");
-        }
-        let html = body_of(ui_router(st.clone(), auth_tier_open()), events).await;
-        assert!(
-            !html.contains("<script>") && !html.contains("<b>"),
-            "{html}"
-        );
-        for told in [
-            "&lt;script&gt;x",
-            "&lt;b&gt;second",
-            "a &amp; b",
-            "Warning",
-            "Raft",
-        ] {
-            assert!(html.contains(told), "{told}: {html}");
-        }
-        assert!(html.find("second") < html.find("first"), "newest first");
-        let page = body_of(ui_router(st, auth_tier_open()), "/ui").await;
-        assert!(page.contains(&format!("hx-get=\"{events}\"")), "{page}");
-    }
-
-    /// A button or a script that counts on one of these is told that there is none.
+    /// A script that counts on one of these is told that there is none.
     #[tokio::test]
     async fn routes_that_are_gone_stay_gone() {
         // Without this an unknown path is refused before it is looked up.
@@ -1648,7 +1394,6 @@ mod ui_router_auth_tests {
             cluster_info_public: true,
             ..auth_tier_open()
         };
-        let page = body_of(ui_router(minimal_ui_state(), auth.clone()), "/ui").await;
         // What drains there are can still be read there.
         let to_read = StatusCode::METHOD_NOT_ALLOWED;
         for (uri, status) in [
@@ -1688,7 +1433,6 @@ mod ui_router_auth_tests {
                 .unwrap();
             let router = ui_router(minimal_ui_state(), auth.clone());
             assert_eq!(status_of(router, req).await, status, "{uri}");
-            assert!(!page.contains(uri), "{uri}");
         }
     }
 
@@ -1744,29 +1488,6 @@ mod ui_router_auth_tests {
     }
 
     #[tokio::test]
-    async fn scenario_audit_fragment_refuses_tenant_scope_by_default() {
-        // The dashboard fragment is a second door to the same data on the
-        // same tenant-less principal; guarding only the JSON endpoint
-        // would leave it open.
-        let router = ui_router(ui_state_with_audit(false), auth_tier_open());
-        let resp = router
-            .oneshot(get_req(
-                "/ui/fragment/audit-table?tenant=00000000-0000-0000-0000-00000000002a",
-                None,
-            ))
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let text = String::from_utf8_lossy(&body);
-        assert!(
-            text.contains("not shown to cluster admins"),
-            "fragment must refuse, got: {text}"
-        );
-    }
-
-    #[tokio::test]
     async fn admin_route_blocked_without_bearer() {
         let router = ui_router(minimal_ui_state(), auth_config(Some("admin"), None));
         // /admin/topology/shards comes from admin_extra_routes — the
@@ -1792,14 +1513,19 @@ mod ui_router_auth_tests {
     }
 
     #[tokio::test]
-    async fn ui_fragment_route_requires_admin() {
-        let router = ui_router(minimal_ui_state(), auth_config(Some("admin"), None));
-        // The dashboard fragments expose cluster-wide stats; admin
-        // tier per UI/CLI follow-up D1.
-        assert_eq!(
-            status_of(router, get_req("/ui/fragment/cluster-cards", None)).await,
-            StatusCode::UNAUTHORIZED
-        );
+    async fn what_the_nodes_say_is_for_admins() {
+        for uri in [
+            "/admin/cluster",
+            "/admin/nodes",
+            "/admin/history",
+            "/admin/events",
+        ] {
+            let router = ui_router(minimal_ui_state(), auth_config(Some("admin"), None));
+            let none = status_of(router.clone(), get_req(uri, None)).await;
+            assert_eq!(none, StatusCode::UNAUTHORIZED, "{uri}");
+            let admin = status_of(router, get_req(uri, Some("admin"))).await;
+            assert_eq!(admin, StatusCode::OK, "{uri}");
+        }
     }
 
     #[tokio::test]

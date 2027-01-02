@@ -1,11 +1,11 @@
---- a/crates/kiseki-server/src/web/admin_extra.rs
-+++ b/crates/kiseki-server/src/web/admin_extra.rs
-@@ -3196,7 +3196,7 @@
- fn removed_before(before_ms: u64, now_ms: u64) -> Option<String> {
-     let days = now_ms.saturating_sub(before_ms) / kiseki_audit::operations::limits::DAY_MS;
-     let text = format!("What was recorded more than {days} days ago may have been removed.");
--    (before_ms > 0).then_some(text)
-+    (before_ms > u64::MAX - 1).then_some(text)
- }
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -1026,7 +1026,7 @@
  
- async fn fragment_audit_table(
+ /// `I-A8`: who finds nothing must not think that nothing happened. 0: nothing was removed.
+ fn removed_before(ms: u64) -> Html {
+-    if ms == 0 {
++    if ms < u64::MAX {
+         return Html::default();
+     }
+     let said = format!(

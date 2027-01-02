@@ -33,7 +33,7 @@ use tonic::{Code, Request, Response, Status};
 use crate::devices::Devices;
 
 mod devices;
-mod drains;
+pub(crate) mod drains;
 
 /// Handler for `StorageAdminService`. Holds `Arc` deps each RPC
 /// needs. Optional fields cover the W4-W7 surfaces — left `None`
@@ -74,7 +74,7 @@ pub struct StorageAdminGrpc {
     /// rather than the RPC.
     tuning: Option<crate::tuning::TuningStore>,
     /// What is in maintenance (`I-O6`). `None`: a server without a control plane.
-    maintenance: Option<crate::cluster_control::maintenance::MaintenanceAdmin>,
+    pub(crate) maintenance: Option<crate::cluster_control::maintenance::MaintenanceAdmin>,
     /// Held while a drain is judged and begun, or ended (`I-N4`).
     one_drain: tokio::sync::Mutex<()>,
     /// The node's data devices (ADR-050 rev 3). `None`: the store is in memory, and has none.
@@ -2683,7 +2683,7 @@ impl StorageAdminGrpc {
                 .leader
                 .map_or_else(String::new, |n| format!("node-{}", n.0)),
             members: info
-                .raft_members
+                .voters
                 .iter()
                 .map(|n| format!("node-{}", n.0))
                 .collect(),
@@ -3663,7 +3663,7 @@ pub fn control_role_for(leaf: Option<&[u8]>) -> kiseki_control::grpc::authz::Cal
 
 /// Who a caller that may change something is, for the audit log (I-A7). A
 /// tenant's admin is named with its tenant: two tenants may use one name.
-fn control_identity_for(
+pub(crate) fn control_identity_for(
     cert: &[u8],
     role: kiseki_control::grpc::authz::CallerRole,
 ) -> Option<String> {
@@ -4484,6 +4484,30 @@ mod tests {
         assert_eq!(shards.len(), 1);
         assert_eq!(shards[0].leader_node, "node-1");
         assert_eq!(shards[0].members, vec!["node-1", "node-2", "node-3"]);
+    }
+
+    /// A learner has a copy and no vote.
+    #[test]
+    fn the_members_of_a_shard_are_those_who_vote() {
+        let (svc, _) = fixture_with_pools();
+        let info = kiseki_log::shard::ShardInfo {
+            shard_id: ShardId(uuid::Uuid::from_u128(7)),
+            tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)),
+            raft_members: (1..=5).map(kiseki_common::ids::NodeId).collect(),
+            voters: (1..=3).map(kiseki_common::ids::NodeId).collect(),
+            leader: None,
+            tip: kiseki_common::ids::SequenceNumber(0),
+            delta_count: 0,
+            byte_size: 0,
+            state: kiseki_log::shard::ShardState::Healthy,
+            config: kiseki_log::shard::ShardConfig::default(),
+            range_start: [0; 32],
+            range_end: [0xff; 32],
+            born: Vec::new(),
+            children: Vec::new(),
+        };
+        let shown = svc.admin_shard_info_from(&info);
+        assert_eq!(shown.members, ["node-1", "node-2", "node-3"]);
     }
 
     #[tokio::test]
@@ -5808,6 +5832,13 @@ mod tests {
         ) -> Result<kiseki_log::traits::Placed, kiseki_log::error::LogError> {
             let at = self.append_chunk_and_delta_with_forwarding(req).await?;
             Ok(kiseki_log::traits::Placed::In(at))
+        }
+
+        async fn append_chunk_and_delta(
+            &self,
+            req: kiseki_log::traits::AppendChunkAndDeltaRequest,
+        ) -> Result<kiseki_common::ids::SequenceNumber, kiseki_log::error::LogError> {
+            self.inner.append_chunk_and_delta(req).await
         }
 
         async fn append_delta(

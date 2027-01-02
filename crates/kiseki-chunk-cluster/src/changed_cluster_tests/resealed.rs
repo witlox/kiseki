@@ -118,6 +118,13 @@ impl LogOps for Log {
     ) -> Result<(), LogError> {
         unreachable!()
     }
+    async fn append_chunk_and_delta(
+        &self,
+        _: kiseki_log::traits::AppendChunkAndDeltaRequest,
+    ) -> Result<kiseki_common::ids::SequenceNumber, kiseki_log::error::LogError> {
+        unreachable!()
+    }
+
     async fn append_delta(&self, _: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
         unreachable!()
     }

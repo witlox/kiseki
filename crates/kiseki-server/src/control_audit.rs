@@ -34,11 +34,23 @@ impl ControlAuditLog {
     }
 }
 
+/// What is written for a bucket whose id is not known.
+pub(crate) const A_BUCKET: &str = "a bucket, by its name";
+
+/// What a hold is on. A bucket's name is its tenant's, so the record has an id or no more than
+/// that there was a name (`I-T4`).
+fn held_bucket(ns: &str) -> AuditText {
+    match uuid::Uuid::parse_str(ns) {
+        Ok(_) => audit_text!["namespace ", Named(ns)],
+        Err(_) => A_BUCKET.into(),
+    }
+}
+
 /// The event an action's record is: type, tenant and description.
 ///
 /// A hold is attributed to the tenant whose data it is on, so the record
 /// lands in that tenant's shard and its export. One on a namespace the
-/// control plane does not know is system-scoped, with the name given.
+/// control plane does not know is system-scoped.
 #[allow(
     clippy::too_many_lines,
     reason = "one exhaustive match: a new action must be mapped here"
@@ -59,7 +71,7 @@ pub(crate) fn describe(
         ControlAuditAction::SetRetentionHold { hold: h, tenant } => {
             let scope = match &h.scope {
                 DurableHoldScope::Org(org) => audit_text!["org ", org],
-                DurableHoldScope::Namespace(ns) => audit_text!["namespace ", Named(ns)],
+                DurableHoldScope::Namespace(ns) => held_bucket(ns),
             };
             (
                 AuditEventType::PolicyChange,
@@ -85,7 +97,7 @@ pub(crate) fn describe(
         } => {
             let on = match scope {
                 Some(DurableHoldScope::Org(org)) => audit_text![" on org ", org],
-                Some(DurableHoldScope::Namespace(ns)) => audit_text![" on namespace ", Named(ns)],
+                Some(DurableHoldScope::Namespace(ns)) => audit_text![" on ", held_bucket(ns)],
                 None => AuditText::default(),
             };
             (
@@ -1091,9 +1103,25 @@ mod tests {
             (
                 AuditEventType::PolicyChange,
                 Some(org),
-                "SetRetentionHold h on namespace trials (ttl 5s, reason \"r\"): requested".into()
+                "SetRetentionHold h on a bucket, by its name (ttl 5s, reason \"r\"): requested"
+                    .into()
             )
         );
+        let id = "00000000-0000-0000-0000-000000000009";
+        for (scope, shown) in [
+            ("trials", "a bucket, by its name".to_owned()),
+            (id, format!("namespace {id}")),
+        ] {
+            let release = ControlAuditAction::ReleaseRetentionHold {
+                hold_id: "h".into(),
+                scope: Some(DurableHoldScope::Namespace(scope.into())),
+                tenant: None,
+            };
+            assert_eq!(
+                describe(&release, &AuditPhase::Applied).2,
+                format!("ReleaseRetentionHold h on {shown}: applied")
+            );
+        }
         let release = ControlAuditAction::ReleaseRetentionHold {
             hold_id: "h".into(),
             scope: Some(DurableHoldScope::Org(org)),

@@ -136,18 +136,20 @@ pub async fn run_advisory_stream_server(
     }
 }
 
-/// The handshakes that have begun, by address.
+/// The handshakes that have begun, by address. The web page of an operator has them too.
 #[derive(Clone, Default)]
-struct Handshakes(Arc<Mutex<HashMap<IpAddr, usize>>>);
+pub struct Handshakes(Arc<Mutex<HashMap<IpAddr, usize>>>);
 
 /// One of them. It is over when this is dropped.
-struct Handshake {
+pub struct Handshake {
     all: Handshakes,
     with: IpAddr,
 }
 
 impl Handshakes {
-    fn begin(&self, with: IpAddr) -> Option<Handshake> {
+    /// `None` if there are too many already, of all or of this address.
+    #[must_use]
+    pub fn begin(&self, with: IpAddr) -> Option<Handshake> {
         let mut all = self.0.lock().lock_or_warn("advisory.handshakes");
         if all.values().sum::<usize>() >= HANDSHAKES {
             return None;

@@ -35,6 +35,7 @@ services:
       - "9100:9100"  # data-path gRPC
       - "9101:9101"  # advisory gRPC
       - "9000:9000"  # S3
+      - "9403:9443"  # web page, for the certificate of an admin or an SRE
       - "2049:2049"  # NFS
     environment:
       # GH #109: the system master key comes from the keyserver group
@@ -48,6 +49,7 @@ services:
       KISEKI_ADVISORY_ADDR: "0.0.0.0:9101"
       KISEKI_S3_ADDR: "0.0.0.0:9000"
       KISEKI_NFS_ADDR: "0.0.0.0:2049"
+      KISEKI_UI_ADDR: "0.0.0.0:9443"
       KISEKI_DATA_DIR: "/data"
       KISEKI_PROFILE: "dev"  # dev compose; unset = production
       KISEKI_BOOTSTRAP: "true"
@@ -94,6 +96,7 @@ services:
       - "9110:9100"
       - "9111:9101"
       - "9010:9000"
+      - "9413:9443"  # web page, for the certificate of an admin or an SRE
     environment:
       # GH #109: the system master key comes from the keyserver group
       # (docker-compose.keyserver.yml) over mTLS with this node's
@@ -106,6 +109,7 @@ services:
       KISEKI_ADVISORY_ADDR: "0.0.0.0:9101"
       KISEKI_S3_ADDR: "0.0.0.0:9000"
       KISEKI_NFS_ADDR: "0.0.0.0:2049"
+      KISEKI_UI_ADDR: "0.0.0.0:9443"
       KISEKI_DATA_DIR: "/data"
       KISEKI_PROFILE: "dev"  # dev compose; unset = production
       KISEKI_BOOTSTRAP: "false"
@@ -152,6 +156,7 @@ services:
       - "9120:9100"
       - "9121:9101"
       - "9020:9000"
+      - "9423:9443"  # web page, for the certificate of an admin or an SRE
     environment:
       # GH #109: the system master key comes from the keyserver group
       # (docker-compose.keyserver.yml) over mTLS with this node's
@@ -164,6 +169,7 @@ services:
       KISEKI_ADVISORY_ADDR: "0.0.0.0:9101"
       KISEKI_S3_ADDR: "0.0.0.0:9000"
       KISEKI_NFS_ADDR: "0.0.0.0:2049"
+      KISEKI_UI_ADDR: "0.0.0.0:9443"
       KISEKI_DATA_DIR: "/data"
       KISEKI_PROFILE: "dev"  # dev compose; unset = production
       KISEKI_BOOTSTRAP: "false"

@@ -132,7 +132,7 @@ ACCEPTED: dict[str, dict[str, int]] = {
         # A Kerberos ticket's is a digest.
         "Named(id)": 4,
         "Named(namespace_id)": 2,
-        "Named(ns)": 2,
+        "Named(ns)": 1,
         "Named(policy)": 1,
         # Who vouched for a session or a pass, in the tenant's own log: the tenant's admin
         # entered both, and I-Acc10 wants them named. They say nothing of whom.
@@ -192,6 +192,15 @@ ACCEPTED: dict[str, dict[str, int]] = {
     "crates/kiseki-server/src/web/tenant_reads.rs": {
         "Named(&r.id)": 1,
         "Typed(&r.requester_id)": 1,
+    },
+    # What the tests of the web page put into a log of their own.
+    # An old record with the made-up name of a bucket, which the page must not show.
+    "crates/kiseki-server/src/web/ui/panels/tests.rs": {
+        "of_record(text.into())": 1,
+    },
+    "crates/kiseki-server/src/web/ui/tests.rs": {
+        "of_record(BAD.into())": 1,
+        "of_record(format!(\"{whose}{number}.\"))": 1,
     },
 }
 
