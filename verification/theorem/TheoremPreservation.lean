@@ -24,7 +24,7 @@ theorem inv_frame {cfg : Cfg} {τ υ : Nat} {S S' : Sys} (h : Inv cfg τ S)
     (hsh : S'.shards = S.shards) (hmap : S'.map = S.map) (hder : S'.derived = S.derived)
     (hpins : S'.pins = S.pins) (hnow : S.now ≤ S'.now)
     (hdur : ∀ c, S.refsLive c ∨ S.refsIntent c → S'.durable c = true)
-    (hcop : ∀ g, cfg.maj υ g ≤ S'.copies g)
+    (hcop : ∀ g, cfg.quorum υ g S')
     (hkeys : ∀ s, ∀ d ∈ (S.shards s).log ++ (S.shards s).intents,
       S'.tenantKey d.key.1 = .live → d.epoch ∈ S'.sysKeys) : Inv cfg υ S' where
   shard := by rw [hsh]; exact h.shard
@@ -179,7 +179,8 @@ theorem inv_shardStep {cfg : Cfg} {τ : Nat} {S S' : Sys} {s : ShardId} {ds : Li
     (hdsDur : ∀ d ∈ ds, ∀ c ∈ d.refs, S.durable c = true)
     (hintDur : ∀ d ∈ (S'.shards s).intents, ∀ c ∈ d.refs, S.durable c = true)
     (hkeyS : ∀ d ∈ (S'.shards s).log ++ (S'.shards s).intents,
-      S.tenantKey d.key.1 = .live → d.epoch ∈ S.sysKeys) : Inv cfg τ S' where
+      S.tenantKey d.key.1 = .live → d.epoch ∈ S.sysKeys)
+    (hcopO : S'.copiesOut = S.copiesOut := by rfl) : Inv cfg τ S' where
   shard := fun x => by
     by_cases hx : x = s
     · rw [hx]; exact hsi
@@ -197,7 +198,7 @@ theorem inv_shardStep {cfg : Cfg} {τ : Nat} {S S' : Sys} {s : ShardId} {ds : Li
     · by_cases hx : x = s
       · rw [hx] at hd; exact hintDur d hd c hcd
       · rw [hother x hx] at hd; exact h.chunks c (Or.inr ⟨x, d, hd, hcd⟩)
-  copies := fun g => by rw [hcop]; exact h.copies g
+  copies := fun g => Cfg.quorum_frame hcop hcopO (h.copies g)
   keys := fun x d hd hl => by
     rw [hkeysE]; rw [htk] at hl
     by_cases hx : x = s
@@ -528,11 +529,10 @@ theorem inv_retopo (h : Inv cfg τ S) (G : RetopoOK S retire fresh map') :
   copies := fun g => by
     cases g with
     | shard x =>
-      show cfg.maj τ (.shard x) ≤
-        (if x ∈ fresh then cfg.size τ (.shard x) else S.copies (.shard x))
-      split
-      · exact cfg.maj_le_size τ _
-      · exact h.copies _
+      by_cases hx : x ∈ fresh
+      · exact Cfg.quorum_all (ite_eq_left hx) (ite_eq_left hx)
+      · exact ⟨Nat.le_trans (h.copies (.shard x)).1 (Nat.le_of_eq (ite_eq_right hx).symm),
+          fun hj => Nat.le_trans ((h.copies (.shard x)).2 hj) (Nat.le_of_eq (ite_eq_right hx).symm)⟩
     | cp => exact h.copies .cp
     | audit => exact h.copies .audit
     | keys => exact h.copies .keys
@@ -564,7 +564,8 @@ theorem inv_derivedPins {cfg : Cfg} {τ : Nat} {S S' : Sys} (h : Inv cfg τ S)
       X.w ≤ (S.shards X.shard).log.length ∧ X.content = (S.shards X.shard).viewAt X.w)
     (hpins : ∀ p ∈ S'.pins, (S.shards p.shard).used = true ∧
       p.w ≤ (S.shards p.shard).log.length)
-    (hlive : ∀ c, S'.refsLive c → S.refsLive c) : Inv cfg τ S' where
+    (hlive : ∀ c, S'.refsLive c → S.refsLive c)
+    (hcopO : S'.copiesOut = S.copiesOut := by rfl) : Inv cfg τ S' where
   shard := by rw [hsh]; exact h.shard
   mapLive := by rw [hsh, hmap]; exact h.mapLive
   inhLogged := by rw [hsh]; exact h.inhLogged
@@ -575,7 +576,7 @@ theorem inv_derivedPins {cfg : Cfg} {τ : Nat} {S S' : Sys} (h : Inv cfg τ S)
     rcases hc with hc | ⟨x, d, hd, hcd⟩
     · exact h.chunks c (Or.inl (hlive c hc))
     · rw [hsh] at hd; exact h.chunks c (Or.inr ⟨x, d, hd, hcd⟩)
-  copies := by rw [hcop]; exact h.copies
+  copies := fun g => Cfg.quorum_frame hcop hcopO (h.copies g)
   keys := by rw [hsh, hkeysE, htk]; exact h.keys
 
 /-! ## Every step preserves the invariant -/
@@ -583,11 +584,13 @@ theorem inv_derivedPins {cfg : Cfg} {τ : Nat} {S S' : Sys} (h : Inv cfg τ S)
 /-- A step that leaves the voters as they are keeps the invariant, for the voters
     of the step at which it is taken. -/
 theorem inv_step_same {cfg : Cfg} {τ : Nat} {S : Sys} {l : Label} (h : Inv cfg τ S) (he : enabled cfg τ S l)
-    (hF2 : ∀ g, l = .crash g → cfg.maj τ g < S.copies g)
-    (hF3 : ∀ c, l ≠ .loseChunk c) (hCh : ∀ g, l ≠ .changeVoters g)
+    (hF2 : ∀ g w, l = .crash g w →
+      (cfg.joint τ g = false ∨ w.inNew = true → cfg.rf τ g / 2 + 1 < S.copies g) ∧
+      (cfg.joint τ g = true → w.inOld = true → cfg.rfOut τ g / 2 + 1 < S.copiesOut g))
+    (hF3 : ∀ c, l ≠ .loseChunk c) (hCh : ∀ g come go, l ≠ .changeVoters g come go)
     (hSe : ∀ g, l ≠ .settleVoters g) : Inv cfg τ (rstep cfg τ S l) := by
   cases l with
-  | changeVoters g => exact absurd rfl (hCh g)
+  | changeVoters g come go => exact absurd rfl (hCh g come go)
   | settleVoters g => exact absurd rfl (hSe g)
   | noop => exact h
   | tick => exact inv_frame h rfl rfl rfl rfl (Nat.le_succ _) h.chunks h.copies h.keys
@@ -620,20 +623,42 @@ theorem inv_step_same {cfg : Cfg} {τ : Nat} {S : Sys} {l : Label} (h : Inv cfg 
     split at hl'
     · cases hl'
     · exact h.keys s d hd hl'
-  | crash g =>
+  | crash g w =>
     refine inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks ?_ h.keys
     intro g'
-    show cfg.maj τ g' ≤ (if g' = g then S.copies g' - 1 else S.copies g')
-    split
-    · rename_i hg; subst hg; have := hF2 g' rfl; omega
-    · exact h.copies g'
+    obtain ⟨q, q'⟩ := h.copies g'
+    constructor
+    · show _ ≤ (if g' = g then (if (!cfg.joint τ g' || w.inNew) = true then S.copies g' - 1
+        else S.copies g') else S.copies g')
+      split
+      · rename_i hg; subst hg
+        split
+        · rename_i hw
+          have := (hF2 g' w rfl).1 (by
+            cases hj : cfg.joint τ g' with
+            | false => exact Or.inl rfl
+            | true => rw [hj] at hw; exact Or.inr hw)
+          omega
+        · exact q
+      · exact q
+    · intro hj
+      show _ ≤ (if g' = g then (if w.inOld = true then S.copiesOut g' - 1
+        else S.copiesOut g') else S.copiesOut g')
+      split
+      · rename_i hg; subst hg
+        split
+        · rename_i hw
+          have := (hF2 g' w rfl).2 hj hw
+          omega
+        · exact q' hj
+      · exact q' hj
   | repair g =>
     refine inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks ?_ h.keys
     intro g'
-    show cfg.maj τ g' ≤ (if g' = g then cfg.size τ g' else S.copies g')
-    split
-    · exact cfg.maj_le_size τ g'
-    · exact h.copies g'
+    by_cases hg : g' = g
+    · exact Cfg.quorum_all (ite_eq_left hg) (ite_eq_left hg)
+    · exact ⟨Nat.le_trans (h.copies g').1 (Nat.le_of_eq (ite_eq_right hg).symm),
+        fun hj => Nat.le_trans ((h.copies g').2 hj) (Nat.le_of_eq (ite_eq_right hg).symm)⟩
   | loseChunk c => exact absurd rfl (hF3 c)
   | gc c =>
     refine inv_frame h rfl rfl rfl rfl (Nat.le_refl _) (fun c' hc => ?_) h.copies h.keys
@@ -812,51 +837,50 @@ theorem inv_step_same {cfg : Cfg} {τ : Nat} {S : Sys} {l : Label} (h : Inv cfg 
     obtain ⟨_, hR, hF, hM, hC, hT⟩ := he
     exact inv_retopo h ⟨hR, hF, hM, hC, hT⟩
 
-/-- The same voters need the same majority. -/
-theorem maj_same {cfg : Cfg} {τ : Nat} {g : Group}
-    (h : cfg.rf (τ + 1) g = cfg.rf τ g ∧ cfg.rfOut (τ + 1) g = cfg.rfOut τ g) :
-    cfg.maj (τ + 1) g = cfg.maj τ g := by
-  unfold Cfg.maj; rw [h.1, h.2]
+/-- The same voters need the same quorum. -/
+theorem quorum_same {cfg : Cfg} {τ : Nat} {g : Group} {S : Sys}
+    (h : cfg.rf (τ + 1) g = cfg.rf τ g ∧ cfg.rfOut (τ + 1) g = cfg.rfOut τ g ∧
+      cfg.joint (τ + 1) g = cfg.joint τ g) (q : cfg.quorum τ g S) : cfg.quorum (τ + 1) g S := by
+  unfold Cfg.quorum; rw [h.1, h.2.1, h.2.2]; exact q
 
 /-- **Every step keeps the invariant for the voters of the next step** (G78).
-    When voters are added each brings a copy, so the larger majority is there at
-    once. When voters have left, those that stay hold one. -/
+    When a change begins, the old set keeps the majority it had and the new one has
+    one of its own; when it ends, the new one has it still. -/
 theorem inv_step {cfg : Cfg} {τ : Nat} {S : Sys} {l : Label} (h : Inv cfg τ S)
     (he : enabled cfg τ S l)
-    (hF2 : ∀ g, l = .crash g → cfg.maj τ g < S.copies g)
+    (hF2 : ∀ g w, l = .crash g w →
+      (cfg.joint τ g = false ∨ w.inNew = true → cfg.rf τ g / 2 + 1 < S.copies g) ∧
+      (cfg.joint τ g = true → w.inOld = true → cfg.rfOut τ g / 2 + 1 < S.copiesOut g))
     (hF3 : ∀ c, l ≠ .loseChunk c)
-    (hV : ∀ g, l ≠ .changeVoters g → l ≠ .settleVoters g →
-      cfg.rf (τ + 1) g = cfg.rf τ g ∧ cfg.rfOut (τ + 1) g = cfg.rfOut τ g) :
+    (hV : ∀ g, (∀ come go, l ≠ .changeVoters g come go) → l ≠ .settleVoters g →
+      cfg.rf (τ + 1) g = cfg.rf τ g ∧ cfg.rfOut (τ + 1) g = cfg.rfOut τ g ∧
+      cfg.joint (τ + 1) g = cfg.joint τ g) :
     Inv cfg (τ + 1) (rstep cfg τ S l) := by
-  have same (hc : ∀ g, l ≠ .changeVoters g) (hs : ∀ g, l ≠ .settleVoters g) :
+  have same (hc : ∀ g come go, l ≠ .changeVoters g come go) (hs : ∀ g, l ≠ .settleVoters g) :
       Inv cfg (τ + 1) (rstep cfg τ S l) :=
     have h' := inv_step_same h he hF2 hF3 hc hs
-    { h' with copies := fun g => by rw [maj_same (hV g (hc g) (hs g))]; exact h'.copies g }
+    { h' with copies := fun g => quorum_same (hV g (hc g) (hs g)) (h'.copies g) }
   cases l with
-  | changeVoters g =>
+  | changeVoters g come go =>
     refine inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks ?_ h.keys
     intro g'
-    show cfg.maj (τ + 1) g' ≤
-      (if g' = g then S.copies g' + (cfg.rf (τ + 1) g' - cfg.rf τ g') else S.copies g')
-    split
-    · rename_i hg; subst hg
-      have h1 := Nat.le_trans (cfg.voters_le_maj τ g') (h.copies g')
-      exact Cfg.maj_le (by omega) (by rw [he.2.1]; omega)
-    · rename_i hg
-      rw [maj_same (hV g' (fun e => hg (Label.changeVoters.inj e).symm) (fun e => nomatch e))]
-      exact h.copies g'
+    by_cases hg : g' = g
+    · subst hg
+      obtain ⟨_, _, ho, _, hq⟩ := he
+      exact ⟨Nat.le_trans hq (Nat.le_of_eq (ite_eq_left rfl).symm), fun _ => by
+        rw [ho]; exact Nat.le_trans (h.copies g').1 (Nat.le_of_eq (ite_eq_left rfl).symm)⟩
+    · have q := quorum_same (hV g' (fun _ _ e => hg (Label.changeVoters.inj e).1.symm)
+        (fun e => nomatch e)) (h.copies g')
+      exact ⟨Nat.le_trans q.1 (Nat.le_of_eq (ite_eq_right hg).symm),
+        fun hj => Nat.le_trans (q.2 hj) (Nat.le_of_eq (ite_eq_right hg).symm)⟩
   | settleVoters g =>
     refine inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks ?_ h.keys
     intro g'
-    show cfg.maj (τ + 1) g' ≤
-      (if g' = g then S.copies g' - (cfg.rfOut τ g' - cfg.rf τ g') else S.copies g')
-    split
-    · rename_i hg; subst hg
-      have h1 := he.2.2
-      exact Cfg.maj_le (by rw [he.1]; omega) (by rw [he.2.1]; omega)
-    · rename_i hg
-      rw [maj_same (hV g' (fun e => nomatch e) (fun e => hg (Label.settleVoters.inj e).symm))]
-      exact h.copies g'
-  | _ => exact same (fun _ e => nomatch e) (fun _ e => nomatch e)
+    by_cases hg : g' = g
+    · subst hg
+      exact (Cfg.quorum_const he.2.1).2 (by rw [he.2.2]; exact (h.copies g').1)
+    · exact quorum_same (hV g' (fun _ _ e => nomatch e)
+        (fun e => hg (Label.settleVoters.inj e).symm)) (h.copies g')
+  | _ => exact same (fun _ _ _ e => nomatch e) (fun _ e => nomatch e)
 
 end Kiseki.Theorem

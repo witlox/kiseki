@@ -19,6 +19,7 @@ namespace Kiseki.Theorem
 @[simp] theorem setShard_sysKeys (S : Sys) s f : (S.setShard s f).sysKeys = S.sysKeys := rfl
 @[simp] theorem setShard_tenantKey (S : Sys) s f : (S.setShard s f).tenantKey = S.tenantKey := rfl
 @[simp] theorem setShard_copies (S : Sys) s f : (S.setShard s f).copies = S.copies := rfl
+@[simp] theorem setShard_copiesOut (S : Sys) s f : (S.setShard s f).copiesOut = S.copiesOut := rfl
 @[simp] theorem setShard_cpLog (S : Sys) s f : (S.setShard s f).cpLog = S.cpLog := rfl
 @[simp] theorem setShard_audit (S : Sys) s f : (S.setShard s f).audit = S.audit := rfl
 
@@ -46,7 +47,7 @@ structure Inv (cfg : Cfg) (τ : Nat) (S : Sys) : Prop where
     X.w ≤ (S.shards X.shard).log.length ∧ X.content = (S.shards X.shard).viewAt X.w
   pins : ∀ p ∈ S.pins, (S.shards p.shard).used = true ∧ p.w ≤ (S.shards p.shard).log.length
   chunks : ∀ c, S.refsLive c ∨ S.refsIntent c → S.durable c = true
-  copies : ∀ g, cfg.maj τ g ≤ S.copies g
+  copies : ∀ g, cfg.quorum τ g S
   keys : ∀ s, ∀ d ∈ (S.shards s).log ++ (S.shards s).intents,
     S.tenantKey d.key.1 = .live → d.epoch ∈ S.sysKeys
 
@@ -102,7 +103,7 @@ theorem inv_init (cfg : Cfg) : Inv cfg 0 (sys0 cfg) where
       · cases hp
     · unfold sys0 at hd; dsimp only at hd
       split at hd <;> cases hd
-  copies := fun g => cfg.maj_le_size 0 g
+  copies := fun _ => Cfg.quorum_all rfl rfl
   keys := fun s d hd => by
     unfold sys0 at hd; dsimp only at hd
     split at hd <;> cases hd

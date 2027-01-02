@@ -98,7 +98,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 
 | Field | Value |
 |---|---|
-| **Description** | Majority of Raft members unreachable for a shard |
+| **Description** | No majority of a shard's voters can be reached: two of three are away, or two of four |
 | **Blast radius** | One shard — all namespaces in that shard lose write availability |
 | **Detection** | Raft cannot form majority; write ack timeout |
 | **Degradation** | Writes fail with retriable error. Views serve last-known state (potentially stale). No data loss for committed deltas. |

@@ -9,7 +9,8 @@
 
   * Replication is abstracted to a per-group **count of durable copies**
     (`Sys.copies`), held against how many voters the group has at that step
-    (`Cfg.rf`, which changes when a group grows or shrinks, G78), plus
+    (`Cfg.rf`). While its voters change there are two sets, each with a size and a
+    count (`Cfg.rfOut`, `Sys.copiesOut`, G78). Plus
     per-replica committed logs (`Shard.replicas`).
     Consensus itself is not modelled here; it is what the lemmas of
     `specs/invariants.md` (Phase 23b) must supply.
@@ -224,7 +225,12 @@ structure Sys where
   /-- System key epochs still held. -/
   sysKeys : List Nat
   tenantKey : TenantId → KeyState
+  /-- How many voters of the group hold all that it has committed. While its voters
+      change, how many of the new ones. -/
   copies : Group → Nat
+  /-- While the voters of the group change, how many of the old ones hold it. It
+      says nothing otherwise. Who is in both sets counts in both. -/
+  copiesOut : Group → Nat := fun _ => 0
   /-- D5b. `L_cp`. -/
   cpLog : List CpEntry
   /-- D13. `𝒜`. -/
@@ -314,6 +320,21 @@ def Read.maxAge (r : Read) : Nat :=
   | none => r.pref
   | some f => Nat.min r.pref f
 
+/-- In which set a voter is while the voters of its group change. -/
+inductive Seat where
+  | both
+  | joining
+  | leaving
+  deriving DecidableEq
+
+def Seat.inNew : Seat → Bool
+  | .leaving => false
+  | _ => true
+
+def Seat.inOld : Seat → Bool
+  | .joining => false
+  | _ => true
+
 /-- What happened between `t` and `t + 1`. `crash`, `repair`, `kmsLoss` and
     `loseChunk` are the environment: failures and losses. `F`
     (`TheoremFailure.lean`) restricts them. -/
@@ -366,14 +387,24 @@ inductive Label where
   /-- Node `x` has no room for a record of `t` now. It says nothing of any other
       tenant (G48). -/
   | noRoom (t : TenantId) (x : Nat)
-  | crash (g : Group)
+  | crash (g : Group) (w : Seat)
   | repair (g : Group)
   | kmsLoss (t : TenantId)
   | loseChunk (c : ChunkId)
   /-- The voters of `g` begin to change: from now on the old set and the new one
-      both count (`Cfg.rfOut`, `Cfg.rf`), as in Raft's joint consensus (G78). -/
-  | changeVoters (g : Group)
-  /-- The change of `g`'s voters ends: the old set no longer counts. -/
+      both count (`Cfg.rfOut`, `Cfg.rf`), as in Raft's joint consensus (G78). This is
+      the step at which the entry with both sets is COMMITTED, not the one at which
+      it is appended: now a majority of each set holds it and all before it. Until
+      then whatever is committed is on a majority of the old set, and nobody is
+      elected without one.
+      `come` of the voters that are new hold everything, and `go` of those that are
+      to leave do. The sizes are in `Cfg`, so this can be any change: one voter
+      more, one less, one for another, or several. -/
+  | changeVoters (g : Group) (come go : Nat)
+  /-- The change of `g`'s voters ends: the old set no longer counts. This is the
+      step at which the entry with the new set alone is APPENDED by the leader that
+      gets it committed: from then on the new set alone commits. An entry that a
+      later leader takes back has ended nothing. -/
   | settleVoters (g : Group)
 
 def Label.isRetopo : Label → Bool
@@ -402,13 +433,13 @@ structure Cfg where
       (G78). While a change is under way these are the new voters. -/
   rf : Nat → Group → Nat
   rf_pos : ∀ t g, 1 ≤ rf t g
-  /-- How many voters the old set has while a change is under way, and the same
-      as `rf` while none is. -/
+  /-- A change of voters is under way: the new set and the old one both count. -/
+  joint : Nat → Group → Bool := fun _ _ => false
+  /-- How many voters the old set has while a change is under way. It says nothing
+      while none is. -/
   rfOut : Nat → Group → Nat := rf
-  /-- A change adds one voter or takes one away. By more at once, or by one for
-      another, a count of copies says nothing of the two sets (`by_one_meets`). -/
-  byOne : ∀ t g, rf t g ≤ rfOut t g + 1 ∧ rfOut t g ≤ rf t g + 1 := by
-    intros; exact ⟨Nat.le_succ _, Nat.le_succ _⟩
+  rfOut_pos : ∀ t g, joint t g = true → 1 ≤ rfOut t g := by
+    exact fun _ _ h => nomatch h
   backpressure : TenantId → Bool
   tenantExport : TenantId → List Record → List Record
   /-- `δ_A`, the aggregation window of §4 (A) route (b) (G40b). -/
@@ -425,79 +456,50 @@ structure Cfg where
     backpressure mode, or one with a tag that asks for it. -/
 def Cfg.strict (c : Cfg) (t : TenantId) : Bool := c.backpressure t || c.readTag t
 
-/-- How many copies a group needs at step `t`: as many as a majority of its voters
-    at that step, and while they change as many as the larger of the two
-    majorities, of the old voters and of the new ones. It is a number: three
-    copies can be three voters of the new set and only two of the four old ones.
-    What follows, because a change is by one voter, is `by_one_meets`
-    (`specs/theorem.md` §8). -/
-def Cfg.maj (cfg : Cfg) (t : Nat) (g : Group) : Nat :=
-  Nat.max (cfg.rf t g / 2 + 1) (cfg.rfOut t g / 2 + 1)
+/-- **What a group has to hold at step `t`:** a majority of its voters at that
+    step, and while they change a majority of the old ones too, each counted in
+    its own set. That is what Raft's joint configuration holds once its entry is
+    committed, and no more than that: of four voters that become five, three copies
+    are enough if three of them are new voters and three are old ones (G78).
+    Between the append of that entry and its commit Raft counts by both sets
+    already, and the new one may lack a majority. Here that time still belongs to
+    the old set (`Label.changeVoters`). -/
+def Cfg.quorum (cfg : Cfg) (t : Nat) (g : Group) (S : Sys) : Prop :=
+  cfg.rf t g / 2 + 1 ≤ S.copies g ∧
+  (cfg.joint t g = true → cfg.rfOut t g / 2 + 1 ≤ S.copiesOut g)
 
-/-- Every voter there is at step `t`: one of the two sets of a change holds the
-    other, because voters are added or removed, not both at once. -/
-def Cfg.size (cfg : Cfg) (t : Nat) (g : Group) : Nat := Nat.max (cfg.rf t g) (cfg.rfOut t g)
+/-- While the voters do not change, this is the majority of the group and says
+    nothing else. So for a group whose voters never change, each statement that
+    asks for a quorum is what it was before G78. -/
+theorem Cfg.quorum_const {cfg : Cfg} {t : Nat} {g : Group} {S : Sys}
+    (h : cfg.joint t g = false) : cfg.quorum t g S ↔ cfg.rf t g / 2 + 1 ≤ S.copies g :=
+  ⟨fun q => q.1, fun q => ⟨q, fun hj => by rw [h] at hj; cases hj⟩⟩
 
-/-- For a group whose voters do not change `maj` is what it was before G78, at
-    every step: `⌊rf/2⌋ + 1`. So each statement that reads it says the same. -/
-theorem Cfg.maj_const {cfg : Cfg} {t : Nat} {g : Group} {n : Nat} (h : cfg.rf t g = n)
-    (h' : cfg.rfOut t g = n) : cfg.maj t g = n / 2 + 1 := by
-  unfold Cfg.maj; rw [h, h']; exact Nat.max_self _
+/-- All the voters that there are, are a quorum. -/
+theorem Cfg.quorum_all {cfg : Cfg} {t : Nat} {g : Group} {S : Sys} (h : S.copies g = cfg.rf t g)
+    (h' : S.copiesOut g = cfg.rfOut t g) : cfg.quorum t g S := by
+  have p := cfg.rf_pos t g
+  exact ⟨by rw [h]; omega, fun hj => by have p' := cfg.rfOut_pos t g hj; rw [h']; omega⟩
 
-theorem Cfg.size_const {cfg : Cfg} {t : Nat} {g : Group} {n : Nat} (h : cfg.rf t g = n)
-    (h' : cfg.rfOut t g = n) : cfg.size t g = n := by
-  unfold Cfg.size; rw [h, h']; exact Nat.max_self _
+theorem Cfg.quorum_frame {cfg : Cfg} {t : Nat} {g : Group} {S S' : Sys}
+    (h : S'.copies = S.copies) (h' : S'.copiesOut = S.copiesOut) (q : cfg.quorum t g S) :
+    cfg.quorum t g S' := by
+  unfold Cfg.quorum; rw [h, h']; exact q
 
-/-- It is never less than half of the voters at that step and one. -/
-theorem Cfg.voters_le_maj (cfg : Cfg) (t : Nat) (g : Group) :
-    cfg.rf t g / 2 + 1 ≤ cfg.maj t g := Nat.le_max_left _ _
+/-- The copies of a group, and while two sets count those of the set that has
+    fewer. -/
+def Cfg.least (cfg : Cfg) (t : Nat) (g : Group) (S : Sys) : Nat :=
+  if cfg.joint t g = true then Nat.min (S.copies g) (S.copiesOut g) else S.copies g
 
-/-- Nor, during a change, than half of the old ones and one. -/
-theorem Cfg.old_le_maj (cfg : Cfg) (t : Nat) (g : Group) :
-    cfg.rfOut t g / 2 + 1 ≤ cfg.maj t g := Nat.le_max_right _ _
-
-/-- Who has as many copies as either majority has what the group needs. -/
-theorem Cfg.maj_le {cfg : Cfg} {t : Nat} {g : Group} {n : Nat} (h : cfg.rf t g / 2 + 1 ≤ n)
-    (h' : cfg.rfOut t g / 2 + 1 ≤ n) : cfg.maj t g ≤ n := Nat.max_le.2 ⟨h, h'⟩
-
-theorem Cfg.maj_le_size (cfg : Cfg) (t : Nat) (g : Group) : cfg.maj t g ≤ cfg.size t g := by
-  have h := cfg.rf_pos t g
-  have h1 : cfg.rf t g ≤ cfg.size t g := Nat.le_max_left _ _
-  have h2 : cfg.rfOut t g ≤ cfg.size t g := Nat.le_max_right _ _
-  exact Cfg.maj_le (by omega) (by omega)
-
-/-- Two times what a group needs is more than all the voters there are, the old
-    ones of a change included. -/
-theorem Cfg.size_lt_maj (cfg : Cfg) (t : Nat) (g : Group) :
-    cfg.size t g < cfg.maj t g + cfg.maj t g := by
-  have h1 := cfg.voters_le_maj t g
-  have h2 := cfg.old_le_maj t g
-  exact Nat.max_lt.2 ⟨by omega, by omega⟩
-
-/-- **What the count says of the two sets.** While the voters of a group change by
-    one, one set is the other and one voter more, so at most one of `held` copies
-    is outside of the smaller set. `heldO` of them are old voters and `heldN` are
-    new ones. Then `cfg.maj` copies have one in common with each majority of the
-    old voters (`qo` of them) and with each of the new ones (`qn`): together they
-    are more than the set. So nobody is elected, in either set, without a copy. -/
-theorem Cfg.by_one_meets (cfg : Cfg) (t : Nat) (g : Group) (held heldO heldN qo qn : Nat)
-    (hh : cfg.maj t g ≤ held)
-    (ho : cfg.rfOut t g < cfg.rf t g → held ≤ heldO + 1)
-    (ho' : cfg.rf t g ≤ cfg.rfOut t g → held ≤ heldO)
-    (hn : cfg.rf t g < cfg.rfOut t g → held ≤ heldN + 1)
-    (hn' : cfg.rfOut t g ≤ cfg.rf t g → held ≤ heldN)
-    (hqo : cfg.rfOut t g < 2 * qo) (hqn : cfg.rf t g < 2 * qn) :
-    cfg.rfOut t g < heldO + qo ∧ cfg.rf t g < heldN + qn := by
-  have a := Nat.le_trans (cfg.voters_le_maj t g) hh
-  have b := Nat.le_trans (cfg.old_le_maj t g) hh
-  obtain ⟨c1, c2⟩ := cfg.byOne t g
-  rcases Nat.lt_trichotomy (cfg.rf t g) (cfg.rfOut t g) with h | h | h
-  · have x := ho' (Nat.le_of_lt h); have y := hn h
-    constructor <;> omega
-  · have x := ho' (Nat.le_of_eq h); have y := hn' (Nat.le_of_eq h.symm)
-    constructor <;> omega
-  · have x := ho h; have y := hn' (Nat.le_of_lt h)
-    constructor <;> omega
+/-- As many copies in each set as `n`, which is a majority of each, is a quorum. -/
+theorem Cfg.quorum_of_least {cfg : Cfg} {t : Nat} {g : Group} {S : Sys} {n : Nat}
+    (hn : cfg.rf t g / 2 + 1 ≤ n) (ho : cfg.joint t g = true → cfg.rfOut t g / 2 + 1 ≤ n)
+    (h : n ≤ cfg.least t g S) : cfg.quorum t g S := by
+  unfold Cfg.least at h
+  split at h
+  · exact ⟨Nat.le_trans hn (Nat.le_trans h (Nat.min_le_left _ _)),
+      fun hj => Nat.le_trans (ho hj) (Nat.le_trans h (Nat.min_le_right _ _))⟩
+  · rename_i hj; exact ⟨Nat.le_trans hn h, fun hj' => absurd hj' hj⟩
 
 /-- An execution. -/
 structure Exec where

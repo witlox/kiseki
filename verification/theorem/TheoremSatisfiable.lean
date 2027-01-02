@@ -24,7 +24,7 @@ theorem inv_all {E : Exec} (hR : Reference E) (hF : InF E) : ∀ t, Inv E.cfg t 
   | succ t ih =>
     obtain ⟨he, hs⟩ := hR.2.1 t
     rw [hs]
-    exact inv_step ih he (fun g hg => hF.1 t g hg) (fun c hc => hF.2 t c hc) (hR.2.2.2 t)
+    exact inv_step ih he (fun g w hg => hF.1 t g w hg) (fun c hc => hF.2 t c hc) (hR.2.2.2 t)
 
 /-! ## What one step does to logs, the audit log and chunks -/
 
@@ -835,21 +835,21 @@ theorem ref_I {E : Exec} (hR : Reference E) (hF : InF E) : I E := by
     obtain ⟨he, hs⟩ := trace_step hR t
     rw [hs] at hb ⊢
     rcases step_b s hb with ⟨b', hl⟩ | ⟨b', hl⟩
-    · have hm := maj_same (hR.2.2.2 t (.shard s) (by rw [hl]; exact fun e => nomatch e)
-        (by rw [hl]; exact fun e => nomatch e))
+    · have hm := fun q => quorum_same (S := E.sys t) (hR.2.2.2 t (.shard s) (by rw [hl]; exact fun _ _ e => nomatch e)
+        (by rw [hl]; exact fun e => nomatch e)) q
       rw [hl] at he ⊢
       obtain ⟨_, _, hba, ⟨hcd, hcp⟩, hmaj, htr⟩ := he
       dsimp only [rstep]
       simp only [setShard_self, setShard_derived, setShard_pins, setShard_now,
         setShard_copies, Shard.pruneTo]
-      exact ⟨hcd, hcp, hba, hm ▸ hmaj, htr⟩
-    · have hm := maj_same (hR.2.2.2 t (.shard s) (by rw [hl]; exact fun e => nomatch e)
-        (by rw [hl]; exact fun e => nomatch e))
+      exact ⟨hcd, hcp, hba, Cfg.quorum_frame rfl rfl (hm hmaj), htr⟩
+    · have hm := fun q => quorum_same (S := E.sys t) (hR.2.2.2 t (.shard s) (by rw [hl]; exact fun _ _ e => nomatch e)
+        (by rw [hl]; exact fun e => nomatch e)) q
       rw [hl] at he ⊢
       obtain ⟨_, _, _, _, ⟨hcd, hcp⟩, hmaj, htr, _⟩ := he
       dsimp only [rstep]
       simp only [Sys.setShard, ite_true, Shard.pruneTo]
-      exact ⟨hcd, hcp, Nat.le_refl _, hm ▸ hmaj, htr⟩
+      exact ⟨hcd, hcp, Nat.le_refl _, Cfg.quorum_frame rfl rfl (hm hmaj), htr⟩
 
 theorem ref_A {E : Exec} (hR : Reference E) (hF : InF E)
     (hX : E.cfg.tenantExport = exportFor) : A E := by

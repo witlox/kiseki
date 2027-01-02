@@ -30,7 +30,7 @@ LEMMAS = [
     ("I-L17", "I_L17", """∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
     retire.length = 1 → (E.sys t).sigma = (E.sys (t + 1)).sigma"""),
     ("I-L15", "I_L15", """(∀ t, (E.sys t).cpLog <+: (E.sys (t + 1)).cpLog) ∧
-  (∀ t, E.cfg.maj t .cp ≤ (E.sys t).copies .cp) ∧
+  (∀ t, E.cfg.quorum t .cp (E.sys t)) ∧
   (∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
     retire.length = 1 ∨ fresh.length = 1)"""),
     ("I-L16", "I_L16", """(∀ t s, (((E.sys t).shards s).log.map Delta.idem).Nodup) ∧
@@ -61,9 +61,9 @@ LEMMAS = [
     ¬ (E.sys t).refsLive c"""),
     ("I-K6", "I_K6", """∀ t s, ∀ d ∈ ((E.sys t).shards s).log ++ ((E.sys t).shards s).intents,
     (E.sys t).tenantKey d.key.1 = .live → d.epoch ∈ (E.sys t).sysKeys"""),
-    ("I-K21", "I_K21", """∀ t, E.cfg.maj t .keys ≤ (E.sys t).copies .keys"""),
+    ("I-K21", "I_K21", """∀ t, E.cfg.quorum t .keys (E.sys t)"""),
     ("I-N3", "I_N3", """∀ t s, ((E.sys t).shards s).used = true → ((E.sys t).shards s).retired = false →
-    E.cfg.maj t (.shard s) ≤ (E.sys t).copies (.shard s) ∧ ((E.sys t).shards s).transferable = true"""),
+    E.cfg.quorum t (.shard s) (E.sys t) ∧ ((E.sys t).shards s).transferable = true"""),
     ("I-V3", "I_V3", """∀ t r w v, E.label t = .read r → r.answer = .ok w v → r.surface = .posix →
     ∀ t₀, t₀ < t → ∀ s₀ d, E.label t₀ = .ackIntent s₀ d → d.client = r.client →
       (E.sys t).map d.key = (E.sys t).map r.key →
@@ -81,10 +81,10 @@ LEMMAS = [
     (∀ p ∈ (E.sys (t + 1)).pins, p.shard = s → (E.sys (t + 1)).now < p.expiry →
         ((E.sys (t + 1)).shards s).b ≤ p.w) ∧
     ((E.sys (t + 1)).shards s).b ≤ ((E.sys (t + 1)).shards s).auditW ∧
-    E.cfg.maj (t + 1) (.shard s) ≤ (E.sys (t + 1)).copies (.shard s) ∧
+    E.cfg.quorum (t + 1) (.shard s) (E.sys (t + 1)) ∧
     ((E.sys (t + 1)).shards s).transferable = true"""),
     ("I-A1", "I_A1", """∀ t, Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit ∧
-    E.cfg.maj t .audit ≤ (E.sys t).copies .audit"""),
+    E.cfg.quorum t .audit (E.sys t)"""),
     ("I-A2", "I_A2", """(∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
     r ∈ E.cfg.tenantExport ten recs) ∧
   (∀ ten (recs : List Record) r, r ∈ E.cfg.tenantExport ten recs → r.tenant = ten)"""),
