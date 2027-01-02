@@ -168,6 +168,35 @@ async fn shred_removes_keys_and_cannot_be_undone() {
     g.shutdown().await;
 }
 
+/// Whichever of the two the log has first: the shred stands, and a rotation that comes after it
+/// makes no key. One that read the old key before the shred must not put a new one in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_does_not_bring_back_what_is_shredded() {
+    let g = TenantKeyGroup::start(1, &BTreeMap::new(), None, None, None)
+        .await
+        .unwrap();
+    for n in 1..=40 {
+        let t = tenant(n);
+        g.ensure(t).await.unwrap();
+        // Both are on their way before either is applied, in this order or the other.
+        let (rotated, shredded) = if n % 2 == 0 {
+            tokio::join!(g.rotate_kek(t), g.shred(t))
+        } else {
+            let (shredded, rotated) = tokio::join!(g.shred(t), g.rotate_kek(t));
+            (rotated, shredded)
+        };
+        shredded.unwrap();
+        match rotated {
+            Ok(epoch) => assert_eq!(epoch, 2),
+            Err(e) => assert!(matches!(e, KeyManagerError::TenantShredded), "{e:?}"),
+        }
+        let gone = |e| matches!(e, KeyManagerError::TenantShredded);
+        assert!(gone(g.fetch(t).await.map(drop).unwrap_err()), "tenant {n}");
+        assert!(gone(g.rotate_kek(t).await.unwrap_err()), "tenant {n}");
+    }
+    g.shutdown().await;
+}
+
 /// Under the cluster's own key are the audit log's segments of all tenants.
 #[tokio::test]
 async fn the_clusters_own_key_is_never_destroyed() {

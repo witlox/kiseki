@@ -97,6 +97,7 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     And the node's keyserver stops
     Then the node's health endpoint still reports ready
     And once the tenant keys have expired an S3 GET of the object is refused as unavailable
+    And an S3 PUT to the node is refused as unavailable
 
   # I-K15, on a running node. The node holds tenant keys for 5 s (the
   # TTL the verified `cache_ttl_valid_secs` admits) and caches no
@@ -396,39 +397,31 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
 
   # --- Crypto-shred ---
 
-  @library
-  Scenario: Crypto-shred destroys tenant KEK
+  # A crypto-shred: "A crypto-shred takes effect within the tenant key TTL (I-K15)" and "A
+  # crypto-shred and a system key rotation are recorded in the storage cluster's audit
+  # log", above, on running servers; that it cannot be undone:
+  # kiseki-keymanager/tests/tenant_key_group.rs (shred_removes_keys_and_cannot_be_undone).
+
+  # Not built (ADR-017, "Refcount decrement on crypto-shred"): the chunks of a tenant that is
+  # shredded stay counted, and stored, for as long as nobody deletes its objects.
+  @library @deferred-feature
+  Scenario: The references of a shredded tenant no longer count
     Given "org-pharma" has chunks [c1, c2, c3] with refcounts [2, 1, 1]
     When the tenant admin performs crypto-shred for "org-pharma"
-    Then tenant KEK "pharma-kek-001" is destroyed in the tenant KMS
-    And all tenant KEK wrappings for "org-pharma" become invalid
-    And system DEKs can no longer be unwrapped via tenant path
-    And chunks remain on storage as system-encrypted ciphertext
-    And refcounts for "org-pharma"'s references are decremented
-    And the crypto-shred event is recorded in the audit log (system + tenant export)
+    Then refcounts for "org-pharma"'s references are decremented
+    And a chunk that another tenant refers to too stays
 
-  @library
-  Scenario: Crypto-shred with retention hold preserves ciphertext
-    Given a retention hold "hipaa-7yr" is active on "org-pharma" namespace "trials"
-    When crypto-shred is performed for "org-pharma"
-    Then tenant KEK is destroyed (data unreadable)
-    And chunks with refcount 0 are NOT physically deleted (hold active)
-    And system-encrypted ciphertext is retained until hold expires
-    And the hold-preserving-after-shred state is recorded in the audit log
+  # With a retention hold: "A tenant with data that has to be retained keeps its keys
+  # unless a hold covers the data (I-K5)", above, and "No node reclaims a deleted chunk
+  # while a retention hold is in force (I-C2b)" (chunk-storage.feature).
 
-  @library
-  Scenario: Crypto-shred does not affect other tenants' access
-    Given chunk "shared-99" has refcount 2 (org-pharma and org-biotech, cross-tenant dedup)
-    When "org-pharma" performs crypto-shred
-    Then "org-pharma"'s KEK wrapping for "shared-99" is invalidated
-    And "org-biotech"'s KEK wrapping remains valid
-    And "org-biotech" can still read "shared-99"
-    And "shared-99" refcount decrements to 1
-    And "shared-99" is NOT eligible for GC (refcount > 0)
+  # Another tenant that shares a chunk still reads it: kiseki-gateway/tests/rev2_chunks.rs
+  # (a_shred_leaves_a_shared_chunk_to_the_other_tenant).
 
   # --- KMS connectivity ---
 
-  @library
+  # Not built: sites do not copy each other's data yet (ADR-011).
+  @library @deferred-feature
   Scenario: Tenant KMS reachable from federated site
     Given "org-pharma" has data at site-EU and site-CH
     And tenant KMS is at "kms.pharma.internal"
@@ -447,25 +440,13 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
 
   # --- Failure modes ---
 
-  @library
-  Scenario: System key manager failure
-    Given the system key manager is an internal HA Kiseki service
-    And the system key manager loses quorum
-    When a new chunk write requires a system DEK
-    Then the write fails with retriable error
-    And cached system DEKs for reads may still work within cache TTL
-    And the cluster admin is alerted immediately (highest severity)
-    And no data is written without proper system encryption
-    And this is a cluster-wide write outage until quorum is restored
+  # Without the key manager: "Holding the master key does not open a tenant's data (I-K4)"
+  # and "A storage node without its master key is not ready and refuses data", above; a
+  # member without a quorum gives out nothing: kiseki-keymanager/tests/tenant_key_group.rs
+  # (a_member_cut_off_from_its_group_hands_out_no_keys). Nobody is alerted: there are no
+  # alerts yet.
 
   # --- Edge cases ---
 
-  @library
-  Scenario: Concurrent key rotation and crypto-shred
-    Given "org-pharma" tenant admin initiates key rotation
-    And simultaneously another admin initiates crypto-shred
-    Then exactly one operation succeeds (serialized via tenant KMS)
-    And if rotation wins: rotation completes, then shred can proceed with new KEK
-    And if shred wins: KEK is destroyed, rotation is moot
-    And the outcome is deterministic and audited
-
+  # A rotation and a shred at the same time: kiseki-keymanager/tests/tenant_key_group.rs
+  # (a_rotation_does_not_bring_back_what_is_shredded).
