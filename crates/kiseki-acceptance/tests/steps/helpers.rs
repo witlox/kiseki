@@ -2,8 +2,8 @@
 //! Shared test helpers for step definitions.
 //! Utility functions used across multiple step files.
 
-/// The id in the answer to a `CreateMultipartUpload`: a UUID, so nothing in it
-/// is escaped.
+/// The id in the answer to a `CreateMultipartUpload`. It is letters, digits, `-`
+/// and `.`, so nothing in it is escaped.
 pub fn upload_id_in(answer: &str) -> String {
     let id = answer.split_once("<UploadId>").and_then(|(_, rest)| {
         let (id, _) = rest.split_once("</UploadId>")?;

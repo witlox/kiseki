@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use cucumber::{then, when};
 use kiseki_common::ids::{NamespaceId, OrgId};
-use kiseki_proto::v1::native as np;
+use kiseki_proto::v1::upload_service_client::UploadServiceClient;
+use kiseki_proto::v1::{self as pb, native as np};
 use np::gateway_data_service_client::GatewayDataServiceClient;
 use np::put_part_chunk::Kind;
 use tonic::transport::Channel;
@@ -140,6 +141,29 @@ async fn then_not_for_others(w: &mut KisekiWorld) {
         let given_up = at_once(other.delete(&to)).await;
         assert_no_such_upload(&given_up, &format!("giving up at node-{node}"));
     }
+    // What the nodes ask each other is not for a tenant, also not for the upload's own.
+    let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
+    let cert = certs.mint_kiseki_tenant_cert(&w.bounded.tenant.to_string());
+    let there = dial_node(cluster(w), 1, &cert.cert_pem, &cert.key_pem).await;
+    let look = pb::LookAtUploadRequest {
+        upload: Some(pb::OpenUpload {
+            upload_id: id.clone(),
+            tenant_id: Some(pb::OrgId {
+                value: w.bounded.tenant.to_string(),
+            }),
+            namespace_id: Some(ns_id(bucket(w))),
+        }),
+        part_number: 1,
+    };
+    let mut nodes_only = UploadServiceClient::new(there.expect("the data port"));
+    let refused = nodes_only.look_at_upload(look).await;
+    let refused = refused.expect_err("a tenant asks as if it were a node");
+    assert_eq!(refused.code(), Code::PermissionDenied, "{refused}");
+}
+
+fn bucket(w: &KisekiWorld) -> NamespaceId {
+    let name = w.bounded.bucket.as_bytes();
+    NamespaceId(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, name))
 }
 
 #[then("node-3 completes the upload, and every node reads all of it")]
@@ -210,11 +234,9 @@ async fn native_part(
 async fn then_native(w: &mut KisekiWorld) {
     let tenant = w.bounded.tenant;
     let control = || Some(ctrl(OrgId(tenant), None, ""));
-    let bucket = w.bounded.bucket.as_bytes();
-    let bucket = NamespaceId(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, bucket));
     let begin = np::InitMultipartRequest {
         control: control(),
-        namespace_id: Some(ns_id(bucket)),
+        namespace_id: Some(ns_id(bucket(w))),
         name: "native".into(),
     };
     let begun = native(w, 1, tenant).await.init_multipart(begin).await;

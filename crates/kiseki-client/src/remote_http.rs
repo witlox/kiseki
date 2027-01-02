@@ -279,7 +279,7 @@ impl GatewayOps for RemoteHttpGateway {
             )));
         }
         let body = resp.text().await.map_err(|e| Self::map_error(&e))?;
-        // The server makes the id: a UUID, so nothing in it is escaped.
+        // The server makes the id: letters, digits, `-` and `.`, so nothing in it is escaped.
         let id = body.split_once("<UploadId>").and_then(|(_, rest)| {
             let (id, _) = rest.split_once("</UploadId>")?;
             Some(Upload {
