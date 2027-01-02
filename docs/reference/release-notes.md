@@ -18,6 +18,7 @@ From here on [Upgrades](../operate/upgrades.md) says how. Releases will say here
 - **Nodes, disks and shards.** Take out a node that is alive, or one that is dead with two administrators. Evacuate and remove disks. Shards split and merge by themselves. [Operate](../operate/nodes.md)
 - **Limits and maintenance.** Quotas for capacity and rates, compression for each tenant, and a maintenance mode. [Maintenance and Limits](../operate/maintenance-and-limits.md)
 - **A new web page for operators**, for browsers with the certificate of an administrator. It shows, and changes nothing. [Web page](../operate/dashboard.md)
+- **Uploads in parts go through every node.** Before, all parts and the end of an upload had to go to the node that began it. [S3](../clients/s3.md#multipart-upload)
 - **Clients.** A cache on the compute node that is encrypted, and filled before a job; decryption in the client, where two administrators allow it. [Client Cache](../clients/client-cache.md)
 - **A proof.** What the cluster promises is derived from 52 rules in Lean. Each of the rules is built into the programs, and 161 proven functions run in them. [The Correctness Theorem](../architecture/theorem.md)
 

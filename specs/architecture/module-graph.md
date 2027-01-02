@@ -68,6 +68,7 @@ proto/
 │   ├── admin.proto               ← AdminService (snapshots)
 │   ├── storage_admin.proto       ← StorageAdminService (ADR-025)
 │   ├── gateway_data.proto        ← GatewayDataService (ADR-042)
+│   ├── uploads.proto             ← UploadService (ADR-040 §D11)
 │   └── advisory.proto            ← WorkflowAdvisoryService (ADR-021)
 ```
 

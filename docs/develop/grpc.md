@@ -16,7 +16,7 @@ operator with [`kiseki-admin`](../reference/cli.md), which calls these services.
 | [`ControlService`](#controlservice) | `control.proto` | `kiseki-server` | management | tenants' admins and cluster admins |
 | [`StorageAdminService`](#storageadminservice) | `storage_admin.proto` | `kiseki-server` | management | cluster admins, on-call |
 | `AdminService` | `admin.proto` | `kiseki-server` | management | nobody: its three calls about snapshots answer `UNIMPLEMENTED`. There is [no backup](../operate/backup.md) |
-| `LogService`, `ClusterChunkService` | `log.proto`, `cluster_chunks.proto` | `kiseki-server` | 9100 | the storage nodes among themselves |
+| `LogService`, `ClusterChunkService`, `UploadService` | `log.proto`, `cluster_chunks.proto`, `uploads.proto` | `kiseki-server` | 9100 | the storage nodes among themselves |
 | [`KeyManagerService`](#the-keyservers) | `key.proto` | `kiseki-keyserver` | 9400 | storage nodes, cluster admins |
 | [`TenantKeyStoreService`](#the-keyservers) | `key.proto` | `kiseki-keyserver` | 9400 | storage nodes, tenants' admins, cluster admins |
 

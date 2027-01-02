@@ -24,6 +24,7 @@ ADR-027). gRPC is used for inter-process and network boundaries.
 | `LogService` | Rust server (kiseki-log) | Rust client, gateways | Data fabric |
 | `StorageAdminService` | Rust server (kiseki-server) | Cluster admin, SRE | Management network (ADR-025) |
 | `ClusterChunkService` | Rust server (kiseki-chunk-cluster) | **Internal only** — peer Rust servers, never tenants | Data-path port (9100), mTLS, SAN-role gated to `spiffe://cluster/fabric/<node-id>` (Phase 16a, I-Auth4). Operations: `PutFragment` / `GetFragment` / `DeleteFragment` / `HasFragment` / `Reseal` (ADR-003 Rev 3). |
+| `UploadService` | Rust server (kiseki-gateway) | **Internal only**: the other Rust servers, for an upload in parts that this one has (ADR-040 §D11, rev 15) | Data-path port (9100), mTLS, the fabric certificate of a node that the cluster has. Operations: `LookAtUpload` / `AddPart` / `CompleteUpload` / `AbortUpload` |
 
 ### Services that are intra-process (Rust trait calls)
 

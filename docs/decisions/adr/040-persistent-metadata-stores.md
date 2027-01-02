@@ -19,6 +19,10 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 15** (2027-01-02, GH #716, architect defaults): §D11. An upload in
+  parts stays in the memory of the node that began it, and every other node
+  asks that one. Before, a part that came to another node was answered with
+  "no such upload".
 - **rev 14** (2026-12-30, I-C2, architect default): §D12. The row of an
   object that was replaced says by what, and leaves with its references. Record
   version 7 and store layout 8.
@@ -900,6 +904,31 @@ map is moved to redb. The other two stay in-memory:
   `upload_id` on retry). Persisting them across restart
   resurrects state from a different client session — the wrong
   semantics.
+  **Amended by rev 15.** The upload stays where it is, and a client may go
+  on with it through any node:
+  - *The id names the node.* Over S3 it is `<UUID>.<node id>`. Over the
+    native API the node stands behind the other fields, inside what is
+    signed (I-NG15); a server from before reads such an id and ignores the
+    node. An id without a node is no upload: who gave it was started again.
+  - *The node that is asked* judges who asks, by what right, by which quota
+    and rate, records the request, and stores the content of a part. It
+    believes nobody about an identity, and passes none on.
+  - *The node that has the upload* has the list of its parts, makes the
+    object, and keeps the tries of its completion (ADR-047 R3-6). Four
+    questions go to it (`UploadService`, on the data port, for nodes of the
+    cluster only): look at the upload, add a part, complete, abort. It
+    answers from its own memory and asks nobody, so there is one hop. What
+    it says of the name and of who began the upload is sealed under the
+    tenant's key (I-L7, I-Acc8), and so are the rights that go to it.
+  - *If it does not answer*, the answer is "not available now" (503): it may
+    come back with the upload. If it says that it has none, or is evicted,
+    or the cluster has no such node, there is no such upload (404).
+  - *Order* (I-V5). The two nodes tell each other their sequence with the
+    completion. So the object comes after what the asked node acknowledged
+    before, and before what it acknowledges next. The asked node answers
+    once it has the object too, or after a moment without it.
+  - *Quota* (I-T2). A part counts where the upload is. A part that takes
+    the place of another counts by what it is longer.
 
 For ViewStore: the analogous decision is "all of it persists"
 since views aren't transient state. Architect's call; implementer

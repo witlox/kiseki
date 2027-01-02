@@ -772,6 +772,8 @@ The `put_object` / `get_object` / `write` / `read` unary forms accept payloads �
 
 S3-style flow: `init_multipart(namespace_id, name) → upload_id`, `put_part(upload_id, part_number, data)` (streaming, per-part), `complete_multipart(upload_id, parts: Vec<PartETag>)`, `abort_multipart(upload_id)`. The proto / wire shape mirrors S3 multipart; ADR-042 leverages the same in-process `start_multipart` / `upload_part` / `complete_multipart` APIs that S3 calls into.
 
+**Amended 2027-01-02** (GH #716). Each of these calls may go to any node. The signed `upload_id` also names the node that has the upload, and the node that is asked turns to that one (ADR-040 §D11, rev 15).
+
 ### §7.4 Resume-token (handoff Q3)
 
 NOT in ADR-042 v1. A future amendment may add a session-resume path on top, but correctness is already provided by `idempotency_key` + fresh-stream retry (A-NG10 / I-NG5). Captured in `specs/performance/optimization-backlog-2026-05.md`.

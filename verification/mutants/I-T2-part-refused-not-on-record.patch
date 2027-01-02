@@ -1,7 +1,7 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1529,7 +1529,7 @@
-         );
+@@ -1563,7 +1563,7 @@
+         let len = data.len() as u64;
          self.have_room(upload.who.tenant(), upload.namespace_id, &room, was, len)
              .await
 -            .inspect_err(quota::on_record)?;
