@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
+@@ -74,7 +74,7 @@
+         })?;
+         let caller = who_may(&request, tenant)?;
+         let reason = request.into_inner().reason;
+-        if reason.trim().is_empty() {
++        if reason.is_empty() {
+             return Err(Status::invalid_argument(
+                 "the rotation of a tenant's key needs a reason",
+             ));

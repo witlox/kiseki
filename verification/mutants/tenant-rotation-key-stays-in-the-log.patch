@@ -1,0 +1,23 @@
+--- a/crates/kiseki-keymanager/src/raft_store.rs
++++ b/crates/kiseki-keymanager/src/raft_store.rs
+@@ -195,12 +195,6 @@
+                 tenant,
+                 kek,
+                 wrapped_root,
+-            }
+-            | Self::RotateTenantKek {
+-                tenant,
+-                kek,
+-                wrapped_root,
+-                ..
+             } => Some((Owner::Tenant(*tenant), vec![kek, wrapped_root])),
+             Self::OwnKey {
+                 tenant,
+@@ -208,6 +202,7 @@
+             } => Some((Owner::Tenant(*tenant), vec![&mut share.wrapped])),
+             Self::RotateToEpoch { .. }
+             | Self::MarkMigrationComplete { .. }
++            | Self::RotateTenantKek { .. }
+             | Self::ShredTenant { .. }
+             | Self::ProposeTenantShred { .. }
+             | Self::ProposeTenantShredUnchecked { .. }

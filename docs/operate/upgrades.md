@@ -49,6 +49,7 @@ This version's keyservers refuse the data of earlier versions, which had no slot
 **With a single keyserver, or all at once, that loses all data of the cluster.** [How](../secure/keys.md#when-a-keyserver-does-not-start-because-of-its-slots).
 
 A key is destroyed only once all keyservers have a version that can destroy keys.
+`keys rotate-tenant` and `keys status --tenant` need all keyservers upgraded too: an older one that leads does not know them.
 
 ## What needs all nodes upgraded first
 

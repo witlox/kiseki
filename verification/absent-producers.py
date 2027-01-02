@@ -46,7 +46,6 @@ KM = "crates/kiseki-keymanager/src/"
 # (class, function, defining file)
 CALLS = [
     ("post-shred cache wipe", "wipe_decrypt_cache", "crates/kiseki-gateway/src/mem_gateway.rs"),
-    ("tenant key rotation", "rotate_kek", KM + "tenant_keys.rs"),
     ("timed system key rotation", "run_rotation_monitor", KM + "rotation_monitor.rs"),
     # The refusal it turns on is recorded, but best effort: commit it first.
     ("workflow_ref denial", "with_workflow_ref_required", "crates/kiseki-gateway/src/native/server.rs"),

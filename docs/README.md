@@ -41,8 +41,8 @@ What the system has to guarantee is stated once, in [The Correctness Theorem](ar
 ## What it does not have
 
 No backup, no way to add a node to a production cluster, no second site, no RDMA, no reads directly into a GPU, no FIPS-validated cryptography in
-the normal build. What that means for you is in [Plan a Cluster](install/planning.md#what-kiseki-does-not-have). Also, a tenant's key
-[cannot be rotated](secure/keys.md#rotation-of-a-tenants-key), and the C and Python libraries [do not read or write objects](clients/python-and-c.md).
+the normal build. What that means for you is in [Plan a Cluster](install/planning.md#what-kiseki-does-not-have). Also, a rotation of a tenant's key
+[does not seal older data again](secure/keys.md#rotation-of-a-tenants-key), and the C and Python libraries [do not read or write objects](clients/python-and-c.md).
 Nobody has [measured](performance/README.md) the present version on a cluster.
 
 What is known to be broken is in [`specs/escalations/`](https://github.com/witlox/kiseki/tree/main/specs/escalations).

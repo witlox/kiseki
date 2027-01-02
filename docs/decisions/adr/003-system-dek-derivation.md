@@ -230,6 +230,18 @@ refcount data we explicitly decided not to store (ADR-017).
   root, never data (`I-K20`). Under remote-only providers (ADR-028) each
   re-wrap is a provider call. That is the same order of cost as Rev 1's
   per-chunk re-wrap of `(epoch, chunk_id)`.
+  - **As built** (2027-01-02): `RotateTenantKey` makes a new KEK, and new
+    object secrets are wrapped under it. Nothing is re-wrapped. The earlier
+    KEKs stay in the tenant key group until the tenant is shredded, so a
+    captured KEK still unwraps the secrets of its epoch. Only the
+    tenant's own admin may ask for it, with a reason, and 24 times a day at
+    most; a cluster admin may not (`I-T4`).
+    It is recorded in the tenant's trail first (`I-A7`). A node wraps under
+    the new KEK once the keys it holds have run out (`I-K15`).
+  - **Owed** (GH #718, a future feature): the re-wrap. It changes the references of objects, kept
+    versions, snapshots and unfinished uploads through the log of their
+    shard. The group then needs a slot for each epoch, to erase one KEK
+    and keep the others: today one slot covers all KEKs of a tenant.
 - **Cost.** A chunk write computes one keyed hash of the plaintext in
   addition to the chunk ID. ADR-044 rev 2 measured that hash at about
   1 % of a 4 KiB PUT under BLAKE3, and 21 % under SHA-256. The FIPS

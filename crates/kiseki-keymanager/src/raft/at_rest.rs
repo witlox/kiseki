@@ -308,6 +308,30 @@ mod tests {
         assert_eq!(member.open(AAD, &again).unwrap(), stripped);
     }
 
+    /// A key that came with a rotation goes as the first one does.
+    #[test]
+    fn a_rotated_key_goes_with_the_slot_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = sealer(1, dir.path());
+        let tenant = uuid::Uuid::from_u128(1);
+        let rotated = record(KeyCommand::RotateTenantKek {
+            tenant,
+            epoch: 2,
+            kek: vec![0xAB; 32],
+            wrapped_root: vec![0xCD; 60],
+        });
+        let is_in = |text: &[u8]| text.windows(8).any(|w| w == [0xAB; 8] || w == [0xCD; 8]);
+        let sealed = member.seal(AAD, &rotated).unwrap();
+        assert_eq!(member.open(AAD, &sealed).unwrap(), rotated);
+        let inner = member.open_under(&member.key, AAD, &sealed).unwrap();
+        assert!(!is_in(&inner), "it opens with the node's key alone");
+
+        member.slots().erase(Owner::Tenant(tenant)).unwrap();
+        let read = member.open(AAD, &sealed).unwrap();
+        assert!(!is_in(&read));
+        assert_eq!(secrets(command(&read)), vec![Vec::<u8>::new(); 2]);
+    }
+
     /// Another slot in the place of the one that was there does not make a shred.
     #[test]
     fn secrets_of_a_slot_that_was_lost_are_missed() {

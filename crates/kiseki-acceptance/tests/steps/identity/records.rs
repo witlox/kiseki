@@ -77,7 +77,7 @@ pub(in crate::steps) struct Trail {
     /// Up to when a node's records were removed.
     pub(super) removed: std::collections::BTreeMap<u64, u64>,
     /// For a receiver: the tenant's own events, with their numbers.
-    pub(super) events: Vec<(u64, String)>,
+    pub(in crate::steps) events: Vec<(u64, String)>,
 }
 
 pub(in crate::steps) fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Trail, String> {
@@ -94,7 +94,7 @@ pub(in crate::steps) fn trail(w: &KisekiWorld, tenant: uuid::Uuid) -> Result<Tra
 }
 
 /// What these lines of `--json` say.
-pub(super) fn told_by(lines: &str) -> Trail {
+pub(in crate::steps) fn told_by(lines: &str) -> Trail {
     let mut trail = Trail::default();
     for line in lines.lines() {
         let line: serde_json::Value = serde_json::from_str(line).expect("JSON");

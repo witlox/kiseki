@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
+@@ -103,7 +103,7 @@
+         }
+         let action = KeyAction {
+             kind: KeyEventKind::Rotation,
+-            tenant: Some(tenant),
++            tenant: None,
+             actor: caller.actor,
+             what: audit_text!["rotate the tenant's key (", Typed(reason), ")"],
+             slot: Some(slot),

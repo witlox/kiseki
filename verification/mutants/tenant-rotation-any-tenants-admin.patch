@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
+@@ -44,7 +44,7 @@
+ /// those (`I-T4`).
+ fn who_may<R>(request: &Request<R>, tenant: OrgId) -> Result<Caller, Status> {
+     let (of, caller) = require_tenant_admin(request)?;
+-    if of != tenant {
++    if of != tenant && of.0.is_nil() {
+         let why = "this is the certificate of another tenant's admin";
+         return Err(Status::permission_denied(why));
+     }

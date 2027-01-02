@@ -8,9 +8,10 @@
 //! cluster admin shreds only through the break-glass RPCs
 //! ([`crate::break_glass`]). Every other certificate gets
 //! `PERMISSION_DENIED`. The steps towards a key of a tenant's own are in
-//! [`own`].
+//! [`own`], and the rotation of a tenant's key in [`rotation`].
 
 mod own;
+mod rotation;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -19,8 +20,9 @@ use kiseki_audit::{audit_text, AuditText, Principal, Typed};
 use kiseki_common::ids::OrgId;
 use kiseki_proto::v1::tenant_key_store_service_server::TenantKeyStoreService;
 use kiseki_proto::v1::{
-    AdoptOwnKeyRequest, DropOwnKeyRequest, FillOwnKeyRequest, GetOwnKeyResponse, MarkOwnKeyRequest,
-    OwnKeyHalves, OwnKeyStepResponse, ProposeOwnKeyRequest, ProposeOwnKeyResponse,
+    AdoptOwnKeyRequest, DropOwnKeyRequest, FillOwnKeyRequest, GetOwnKeyResponse,
+    GetTenantKeyEpochsResponse, MarkOwnKeyRequest, OwnKeyHalves, OwnKeyStepResponse,
+    ProposeOwnKeyRequest, ProposeOwnKeyResponse, RotateTenantKeyRequest, RotateTenantKeyResponse,
 };
 use kiseki_proto::v1::{
     ExecuteTenantShredResponse, ProposeTenantShredRequest, ProposeTenantShredResponse,
@@ -44,6 +46,7 @@ pub struct TenantKeyStoreGrpc {
     group: Arc<TenantKeyGroup>,
     audit: Arc<dyn KeyAudit>,
     in_flight: InFlight,
+    rotations: rotation::Rotations,
     shred_window: std::time::Duration,
     retention: Arc<dyn Retention>,
 }
@@ -64,6 +67,7 @@ impl TenantKeyStoreGrpc {
             group,
             audit,
             in_flight: InFlight::default(),
+            rotations: rotation::Rotations::default(),
             shred_window: DEFAULT_SHRED_WINDOW,
             retention,
         }
@@ -395,7 +399,9 @@ fn to_status(e: &KeyManagerError) -> Status {
         KeyManagerError::TenantNotFound => Status::not_found(e.to_string()),
         KeyManagerError::TenantShredded
         | KeyManagerError::ShredRefused(_)
+        | KeyManagerError::RotationRefused(_)
         | KeyManagerError::OwnKeyRefused(_) => Status::failed_precondition(e.to_string()),
+        KeyManagerError::RotationInProgress => Status::already_exists(e.to_string()),
         // Not FAILED_PRECONDITION: a storage node takes that for a shred.
         KeyManagerError::Unavailable | KeyManagerError::OwnKeyAwaited => {
             Status::unavailable(e.to_string())
@@ -479,6 +485,20 @@ impl TenantKeyStoreService for TenantKeyStoreGrpc {
         }
         self.shred_own(tenant, &caller, force, &req.reason).await?;
         Ok(Response::new(ShredTenantKeysResponse {}))
+    }
+
+    async fn rotate_tenant_key(
+        &self,
+        request: Request<RotateTenantKeyRequest>,
+    ) -> Result<Response<RotateTenantKeyResponse>, Status> {
+        self.rotate(request).await.map(Response::new)
+    }
+
+    async fn get_tenant_key_epochs(
+        &self,
+        request: Request<TenantKeysRequest>,
+    ) -> Result<Response<GetTenantKeyEpochsResponse>, Status> {
+        self.epochs(request).await.map(Response::new)
     }
 
     async fn propose_tenant_shred(
@@ -639,9 +659,9 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct Trail {
-        down: AtomicBool,
-        seen: Mutex<Vec<KeyRecord>>,
+    pub(super) struct Trail {
+        pub(super) down: AtomicBool,
+        pub(super) seen: Mutex<Vec<KeyRecord>>,
     }
 
     #[tonic::async_trait]
@@ -655,13 +675,13 @@ mod tests {
         }
     }
 
-    const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
+    pub(super) const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
 
-    fn nobody() -> Arc<dyn Retention> {
+    pub(super) fn nobody() -> Arc<dyn Retention> {
         crate::retention::asks(None)
     }
 
-    fn caller() -> Caller {
+    pub(super) fn caller() -> Caller {
         Caller {
             actor: "tenant admin CN=t".into(),
             slot: "tenant/7".into(),
