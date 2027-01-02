@@ -1329,7 +1329,6 @@ fn emit_cross_tenant_audit_posture(
 pub(crate) async fn run_metrics_server(
     addr: SocketAddr,
     metrics: KisekiMetrics,
-    peer_addrs: Vec<String>,
     log_store: Option<std::sync::Arc<dyn kiseki_log::LogOps + Send + Sync>>,
     node_info: crate::web::api::NodeInfo,
     compositions: Option<std::sync::Arc<kiseki_composition::composition::CompositionStore>>,
@@ -1351,15 +1350,12 @@ pub(crate) async fn run_metrics_server(
 
     // Set up the metrics aggregator for cluster-wide view. This node is called what the
     // others call it, and it is not asked over the network.
-    let me = node_info.raft_peers.iter();
-    let me = me
-        .zip(&peer_addrs)
-        .find(|((id, _), _)| *id == node_info.node_id);
-    let metrics_addr = me.map_or_else(|| addr.to_string(), |(_, me)| me.clone());
-    let nodes = node_info.raft_peers.iter().map(|(id, _)| *id);
-    let nodes = nodes.zip(peer_addrs).collect();
+    let nodes = node_info.nodes.who_can_have();
+    let me = nodes.get(node_info.node_id);
+    let me = me.and_then(|me| me.metrics.clone());
+    let metrics_addr = me.unwrap_or_else(|| addr.to_string());
     let aggregator = web::aggregator::MetricsAggregator::new(metrics_addr, 10)
-        .with_nodes(node_info.node_id, nodes);
+        .with_nodes(node_info.node_id, node_info.nodes.clone());
     let aggregator = std::sync::Arc::new(aggregator);
 
     // Diagnostic store: metric history (3h) + event log (10K events).

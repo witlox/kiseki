@@ -327,15 +327,10 @@ async fn api_create_sharded_namespace(
         );
     }
 
-    // Active node list from the raft_peers field (always populated on
-    // a multi-node cluster). Single-node deployments degrade to
-    // [NodeId(self)] so the apply hook still fires.
-    let mut active_nodes: Vec<NodeId> = state
-        .node_info
-        .raft_peers
-        .iter()
-        .map(|(id, _)| NodeId(*id))
-        .collect();
+    // Single-node deployments degrade to [NodeId(self)] so the apply
+    // hook still fires.
+    let nodes = state.node_info.nodes.who_may_get();
+    let mut active_nodes: Vec<NodeId> = nodes.ids().iter().copied().map(NodeId).collect();
     // #342 (I-N1/I-N2): a draining node takes no new shard placements.
     let draining = cluster_control.draining_nodes().await;
     active_nodes.retain(|n| crate::leaders::takes_leadership(draining.contains(n)));
@@ -1509,11 +1504,11 @@ async fn fan_out_audit(
         .unwrap_or("9090")
         .to_owned();
     let self_node_id = state.node_info.node_id;
-    let peers: Vec<(u64, String)> = state
-        .node_info
-        .raft_peers
+    let nodes = state.node_info.nodes.who_can_have();
+    let peers: Vec<(u64, String)> = nodes
+        .raft()
         .iter()
-        .filter(|(id, _)| *id != self_node_id)
+        .filter(|(id, _)| **id != self_node_id)
         .map(|(id, addr)| {
             let host = addr.split(':').next().unwrap_or("127.0.0.1");
             (*id, format!("{host}:{metrics_port}"))
@@ -2767,7 +2762,10 @@ mod tests {
                 s3_addr: String::new(),
                 nfs_addr: String::new(),
                 metrics_addr: String::new(),
-                raft_peers: (1..=5).map(|n| (n, format!("127.0.0.1:{n}"))).collect(),
+                nodes: (1..=5)
+                    .map(|n| (n, format!("127.0.0.1:{n}")))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+                    .into(),
             },
             compositions: None,
             local_chunk_store: None,

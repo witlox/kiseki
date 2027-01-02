@@ -22,7 +22,7 @@ use kiseki_gateway::s3_identity::S3Access;
 
 /// ADR-038: each node's pNFS DS address, keyed by node id. Same rules as
 /// `compute_storage_ds_addrs`, which lists the same addresses unkeyed.
-fn compute_storage_ds_by_node(
+pub(crate) fn compute_storage_ds_by_node(
     ds_peers: &[(u64, String)],
     raft_peers: &[(u64, String)],
     ds_addr: Option<SocketAddr>,
@@ -241,7 +241,7 @@ fn peer_client_tls(files: &TlsFiles) -> Result<tonic::transport::ClientTlsConfig
 
 /// Map a Raft peer address to the fabric endpoint on the same node.
 ///
-/// `cfg.raft_peers` carries `host:RAFT_PORT` entries (the addresses
+/// `KISEKI_RAFT_PEERS` carries `host:RAFT_PORT` entries (the addresses
 /// the consensus log uses), but `ClusterChunkService` binds to
 /// `cfg.data_addr`'s port — a different gRPC server on the same
 /// host. Without this remapping, fabric `PutFragment` fan-out lands
@@ -718,6 +718,53 @@ fn tcp_fabric_peer(
     ))
 }
 
+/// The TCP-framed fabric listener is this far above the port of the gRPC one.
+const FABRIC_TCP_PORT_OFFSET: u16 = 50;
+
+/// How this node reaches the chunks of another.
+struct ReachFabric {
+    /// TCP-framed (ADR-042 §2.2, the default), or gRPC.
+    tcp: bool,
+    /// For TCP. `None`: a plaintext cluster.
+    tcp_tls: Option<Arc<rustls::ClientConfig>>,
+    files: Option<TlsFiles>,
+    metrics: Arc<kiseki_chunk_cluster::FabricMetrics>,
+}
+
+impl ReachFabric {
+    /// The connection is made with the first call, so the node need not be up.
+    fn to(
+        &self,
+        id: u64,
+        at: &kiseki_common::cluster_nodes::NodeAddresses,
+    ) -> Result<Arc<dyn kiseki_chunk_cluster::FabricPeer>, String> {
+        let addr = at.fabric.as_deref();
+        let addr = addr.ok_or_else(|| format!("node {id} has no address for chunks"))?;
+        let name = format!("node-{id}");
+        if self.tcp {
+            let addr = derive_tcp_fabric_addr(addr, FABRIC_TCP_PORT_OFFSET);
+            return Ok(tcp_fabric_peer(name, addr, self.tcp_tls.as_ref())?);
+        }
+        let channel = build_fabric_channel(addr, self.files.as_ref());
+        let channel = channel.map_err(|e| format!("node {id} at {addr}: {e}"))?;
+        let peer = kiseki_chunk_cluster::GrpcFabricPeer::new(name, channel);
+        Ok(Arc::new(peer.with_metrics(Arc::clone(&self.metrics))))
+    }
+
+    /// Over gRPC a node that cannot be reached is skipped, as ever. Over TCP this node would
+    /// never reach it.
+    fn can_be_tried(
+        &self,
+        id: u64,
+        at: &kiseki_common::cluster_nodes::NodeAddresses,
+    ) -> Result<(), String> {
+        if self.tcp {
+            self.to(id, at)?;
+        }
+        Ok(())
+    }
+}
+
 /// What a self-terminating listener checks of a client certificate
 /// beyond the cluster CA.
 #[derive(Clone, Copy)]
@@ -808,7 +855,7 @@ fn derive_tcp_fabric_addr(grpc_fabric_addr: &str, offset: u16) -> String {
 /// Where a Raft peer (`host:raft_port`) serves its metrics. The others serve
 /// theirs where this node does (`KISEKI_METRICS_ADDR`), unless
 /// `KISEKI_METRICS_PORT` says otherwise.
-fn metrics_of_raft_peer(raft_peer: &str, own: std::net::SocketAddr) -> String {
+pub(crate) fn metrics_of_raft_peer(raft_peer: &str, own: std::net::SocketAddr) -> String {
     let metrics_port: u16 = std::env::var("KISEKI_METRICS_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -988,10 +1035,11 @@ pub async fn run_main(
     install_raft_tls(cfg.tls.as_ref())?;
     // D38b S3b: the peer list and this node's own certificate are checked
     // before any Raft group joins.
+    let set_peers = cfg.peers_as_set_at_start();
     startup_peer_verdicts(
         cfg.tls.as_ref(),
         cfg.node_id,
-        &cfg.raft_peers,
+        set_peers,
         kiseki_common::profile::Profile::from_env()?.is_production(),
     )?;
 
@@ -1004,15 +1052,13 @@ pub async fn run_main(
         cfg.tls.is_some(),
         kiseki_common::profile::Profile::from_env()?.is_production(),
     )?;
-    let admin_peers = crate::config::admin_forward_peers(
-        cfg.mgmt_addr,
-        &cfg.mgmt_peers,
-        &cfg.fabric_peers,
-        &cfg.raft_peers,
-        cfg.node_id,
-        cfg.data_addr.port(),
-    )?;
-    tracing::info!(peers = ?admin_peers, "admin forwarding peers (D38b S1)");
+    // Which nodes there are, and where. Whoever needs to know asks each time.
+    let data_addrs = parse_peer_data_addrs(std::env::var("KISEKI_PEER_DATA_ADDRS").ok().as_deref());
+    let nodes = crate::cluster_nodes::as_set(&cfg, &data_addrs)?;
+    tracing::info!(
+        peers = ?nodes.who_can_have().iter().map(|(id, at)| (id, &at.admin)).collect::<Vec<_>>(),
+        "admin forwarding peers (D38b S1)"
+    );
     // D38b S1 review F4: the data listener's shutdown also stops the
     // management listener, so both drain on SIGTERM.
     let (mgmt_stop_tx, mgmt_stop_rx) = tokio::sync::watch::channel(false);
@@ -1047,7 +1093,7 @@ pub async fn run_main(
     if cfg.node_id > 0 {
         tracing::info!(
             node_id = cfg.node_id,
-            peers = cfg.raft_peers.len(),
+            peers = set_peers.len(),
             raft_addr = ?cfg.raft_addr,
             "node identity configured",
         );
@@ -1313,7 +1359,7 @@ pub async fn run_main(
     // Raft the fence starts closed and the control state opens it; a
     // node without one can hold no replicated hold, and `SetRetentionHold`
     // refuses there.
-    let reclaim_fence = Arc::new(if cfg.node_id > 0 && cfg.raft_peers.len() > 1 {
+    let reclaim_fence = Arc::new(if runs_multi_node_raft(cfg.node_id, set_peers) {
         kiseki_chunk::ReclaimFence::new()
     } else {
         kiseki_chunk::ReclaimFence::open_without_holds()
@@ -1322,16 +1368,13 @@ pub async fn run_main(
     // from the cluster size. 1-node → local-only (min_acks=1, won't
     // deadlock single-node tests). 2-node → Replication-2, both peers
     // ack. 3+ nodes → Replication-3 with 2-of-3 quorum.
-    let cluster_size = cfg.raft_peers.len().max(1);
-    let durability = kiseki_chunk_cluster::defaults_for(cluster_size);
+    // A new chunk is stored as fits the nodes there are then; this is how it is at the start.
+    let durability = kiseki_chunk_cluster::ForNew::now(&nodes).form;
     // D28k (`I-N5`), `I-L5`: the chunks that are not where this node would
     // compute them to be, because a drain moved them or the cluster had other
     // nodes when they were stored. The log state machine of every shard writes
     // it on apply; the chunk store reads it.
-    let nodes: Vec<u64> = cfg.raft_peers.iter().map(|(id, _)| *id).collect();
-    let computed = move |c: &kiseki_common::ids::ChunkId| {
-        kiseki_chunk_cluster::pick_placement(c, &nodes, usize::from(durability.copies))
-    };
+    let computed = crate::cluster_nodes::places_as_at_start(&nodes);
     let placement_overrides =
         Arc::new(kiseki_common::placement_overrides::PlacementOverrides::beside(computed));
     // D29a 2d-3c: the multi-node audit group, opened beside the
@@ -1345,11 +1388,9 @@ pub async fn run_main(
     };
     let log_store: Arc<dyn kiseki_log::LogOps + Send + Sync> = if runs_multi_node_raft(
         cfg.node_id,
-        &cfg.raft_peers,
+        set_peers,
     ) {
         // Multi-node Raft: consensus-replicated log store.
-        let peers: std::collections::BTreeMap<u64, String> =
-            cfg.raft_peers.iter().cloned().collect();
         let raft_addr_str = cfg
             .raft_addr
             .map_or_else(|| "0.0.0.0:9300".to_owned(), |a| a.to_string());
@@ -1358,7 +1399,7 @@ pub async fn run_main(
         // (NFS, FUSE) keep the synchronous semantic via
         // `WriteSurface::is_async_ack_eligible` (ADR-013/014).
         let mut store =
-            kiseki_log::RaftShardStore::new(cfg.node_id, peers.clone(), cfg.data_dir.clone())
+            kiseki_log::RaftShardStore::new(cfg.node_id, nodes.clone(), cfg.data_dir.clone())
                 .with_placement_overrides(Arc::clone(&placement_overrides))
                 .with_node_starts(node_starts);
         if let Some(ref ss) = small_store {
@@ -1404,7 +1445,7 @@ pub async fn run_main(
         }
         tracing::info!(
             node_id = cfg.node_id,
-            peers = cfg.raft_peers.len(),
+            peers = set_peers.len(),
             "log store: Raft",
         );
 
@@ -1436,7 +1477,7 @@ pub async fn run_main(
         let shard_map_store =
             Arc::new(kiseki_control::shard_topology::NamespaceShardMapStore::new());
         let shard_map_for_ctrl = Arc::clone(&shard_map_store);
-        let peers_for_ctrl = peers.clone();
+        let nodes_for_ctrl = nodes.clone();
         let bootstrap_flag = cfg.bootstrap;
         let data_dir_for_ctrl = cfg.data_dir.clone();
         // Construct on the dedicated Raft runtime (block_on inside a
@@ -1452,7 +1493,7 @@ pub async fn run_main(
             raft_rt.block_on(async move {
                 crate::cluster_control::OpenRaftControlStore::new(
                     cfg.node_id,
-                    &peers_for_ctrl,
+                    nodes_for_ctrl,
                     data_dir_for_ctrl.as_deref(),
                     &registry_for_ctrl,
                     apply_hook,
@@ -1484,7 +1525,7 @@ pub async fn run_main(
         // multiplexed listener as the control-plane group (ADR-041; mixing
         // runtimes deadlocks openraft).
         let registry_for_audit = registry.clone();
-        let peers_for_audit = peers.clone();
+        let peers_for_audit = nodes.who_can_have();
         let data_dir_for_audit = cfg.data_dir.clone();
         let audit_rt = store_arc.raft_runtime_handle();
         let node_for_audit = cfg.node_id;
@@ -1492,7 +1533,7 @@ pub async fn run_main(
             audit_rt.block_on(async move {
                 kiseki_audit::raft::OpenRaftAuditStore::open(
                     node_for_audit,
-                    &peers_for_audit,
+                    peers_for_audit.raft(),
                     data_dir_for_audit.as_deref(),
                     Some(&registry_for_audit),
                 )
@@ -1514,7 +1555,7 @@ pub async fn run_main(
         audit_group = Some(audit);
         tracing::info!(
             node_id = cfg.node_id,
-            peers = cfg.raft_peers.len(),
+            peers = set_peers.len(),
             "control-plane Raft group: up (ADR-033 §4)",
         );
 
@@ -1807,8 +1848,7 @@ pub async fn run_main(
     let audit_group = if let Some(g) = audit_group {
         g
     } else {
-        let own: std::collections::BTreeMap<u64, String> = cfg
-            .raft_peers
+        let own: std::collections::BTreeMap<u64, String> = set_peers
             .iter()
             .filter(|(id, _)| *id == cfg.node_id)
             .cloned()
@@ -1819,7 +1859,7 @@ pub async fn run_main(
                 .map_err(|e| format!("audit raft init: {e}"))?,
         )
     };
-    let configured_audit = configured_audit_members(cfg.node_id, &cfg.raft_peers);
+    let configured_audit = configured_audit_members(cfg.node_id, set_peers);
     let membership = audit_membership_check(
         &audit_group,
         &configured_audit,
@@ -1831,7 +1871,7 @@ pub async fn run_main(
     }
     let audit_origin = crate::audit_forward::ForwardOrigin {
         raft_id: cfg.node_id,
-        fabric_id: audit_origin_fabric_id(cfg.node_id, &cfg.raft_peers),
+        fabric_id: audit_origin_fabric_id(cfg.node_id, set_peers),
     };
     let audit_transport: Arc<crate::audit_forward::GrpcForwardTransport> = match cfg.tls.as_ref() {
         Some(files) => {
@@ -1839,7 +1879,7 @@ pub async fn run_main(
                 std::fs::read(p).map_err(|e| format!("audit forwarding: read {}: {e}", p.display()))
             };
             Arc::new(crate::audit_forward::GrpcForwardTransport::new(
-                admin_peers.clone(),
+                nodes.clone(),
                 &read(&files.ca_path)?,
                 &read(&files.cert_path)?,
                 &read(&files.key_path)?,
@@ -1847,7 +1887,7 @@ pub async fn run_main(
         }
         // D39a: a plaintext dev or test cluster declares its origin.
         None => Arc::new(crate::audit_forward::GrpcForwardTransport::plaintext(
-            admin_peers.clone(),
+            nodes.clone(),
             audit_origin.fabric_id.clone(),
         )?),
     };
@@ -2208,12 +2248,14 @@ pub async fn run_main(
     } else if let Some(ref shard_store_for_recompute) = raft_shard_store_for_admin {
         // Another node's `/metrics` says how full its system disk is. One that
         // does not answer is taken as it was for three rounds, and then left out.
-        let (peers, this) = (cfg.raft_peers.clone(), cfg.node_id);
+        let (nodes, this) = (nodes.clone(), cfg.node_id);
         let serves = cfg.metrics_addr;
         let control = cluster_control_store.clone();
         let others = move || {
             let joined = control.as_ref().map(|c| c.voters()).unwrap_or_default();
-            let all = peers.iter().cloned().chain(joined);
+            let known = nodes.who_can_have();
+            let known = known.raft().iter().map(|(id, at)| (*id, at.clone()));
+            let all = known.chain(joined);
             let others = all.filter(|(id, _)| *id != this);
             let node = kiseki_common::ids::NodeId;
             let url =
@@ -2253,8 +2295,6 @@ pub async fn run_main(
     // interceptor (step 5) gates fabric methods to certs that carry
     // a `spiffe://cluster/fabric/<node-id>` SAN URI.
     let bootstrap_tenant_for_cluster = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
-    let mut fabric_peers: Vec<Arc<dyn kiseki_chunk_cluster::FabricPeer>> = Vec::new();
-    let data_port = cfg.data_addr.port();
     // 2026-06-01 fabric transport selection. ADR-042 §2.2 calls for
     // TCP-framed-postcard as the default to escape the gRPC/h2 tax;
     // the 2026-06-01 3-node loopback profile confirmed the fabric edge
@@ -2272,7 +2312,6 @@ pub async fn run_main(
         .ok()
         .map(|v| v.to_ascii_lowercase())
         .is_none_or(|v| !matches!(v.as_str(), "grpc" | "g"));
-    let fabric_tcp_port_offset: u16 = 50;
     tracing::info!(
         transport = if fabric_transport_is_tcp {
             "tcp-framed-postcard (ADR-042 §2.2 default)"
@@ -2281,151 +2320,101 @@ pub async fn run_main(
         },
         "fabric peer transport selected",
     );
-    // Build a peer-id → fabric address map. `KISEKI_FABRIC_PEERS`
-    // (cfg.fabric_peers) overrides the per-port derivation below,
-    // which is the only path that works when every node binds a
-    // distinct data-path port (e.g. localhost multi-node, BDD).
-    let fabric_override: std::collections::HashMap<u64, &str> = cfg
-        .fabric_peers
-        .iter()
-        .map(|(id, addr)| (*id, addr.as_str()))
-        .collect();
     // The TCP-framed fabric's client TLS, built once (2026-12-19). A build
     // failure stops the node rather than dial peers in plaintext.
     let fabric_tls = fabric_peer_tls(cfg.tls.as_ref())?;
-    for (peer_id, raft_peer_addr) in &cfg.raft_peers {
-        if *peer_id == cfg.node_id {
-            continue; // skip ourselves
+    let reach = ReachFabric {
+        tcp: fabric_transport_is_tcp,
+        tcp_tls: fabric_tls,
+        files: cfg.tls.clone(),
+        metrics: Arc::clone(&metrics.fabric),
+    };
+    // An address that TLS cannot use stops this node now, and not when a chunk goes there.
+    for (id, at) in nodes.who_can_have().iter() {
+        if id != cfg.node_id {
+            reach.can_be_tried(id, at)?;
         }
-        let fabric_addr = fabric_override.get(peer_id).map_or_else(
-            || fabric_addr_from_raft_peer(raft_peer_addr, data_port),
-            |s| (*s).to_owned(),
-        );
-        let name = format!("node-{peer_id}");
-        if fabric_transport_is_tcp {
-            // TCP-framed-postcard fabric (ADR-042 §2.2 default).
-            // Derive the TCP-framed address by adding the port
-            // offset to the gRPC fabric address; same host, port+50.
-            // Lazy construction — the connect happens on first call,
-            // matching tonic Channel semantics. The runtime can come
-            // up regardless of peer reachability at startup.
-            let tcp_addr = derive_tcp_fabric_addr(&fabric_addr, fabric_tcp_port_offset);
-            let peer = tcp_fabric_peer(name.clone(), tcp_addr.clone(), fabric_tls.as_ref())?;
-            fabric_peers.push(peer);
-            tracing::info!(
-                peer_id,
-                fabric_addr = %tcp_addr,
-                transport = "tcp-framed-postcard (lazy connect)",
-                "fabric peer registered for cross-node chunks",
-            );
-        } else {
-            // gRPC fabric (legacy fallback).
-            match build_fabric_channel(&fabric_addr, cfg.tls.as_ref()) {
-                Ok(channel) => {
-                    fabric_peers.push(Arc::new(
-                        kiseki_chunk_cluster::GrpcFabricPeer::new(name, channel)
-                            .with_metrics(Arc::clone(&metrics.fabric)),
-                    ));
+    }
+    let own_fabric = nodes.who_can_have();
+    let own_fabric = own_fabric
+        .get(cfg.node_id)
+        .map(|at| reach.to(cfg.node_id, at));
+    let fabric_peers =
+        kiseki_chunk_cluster::FabricPeers::following(nodes.clone(), cfg.node_id, move |id, at| {
+            match reach.to(id, at) {
+                Ok(peer) => {
                     tracing::info!(
-                        peer_id,
-                        fabric_addr,
-                        transport = "grpc",
+                        peer_id = id,
+                        fabric_addr = at.fabric.as_deref().unwrap_or_default(),
                         "fabric peer registered for cross-node chunks",
                     );
+                    Some(peer)
                 }
                 Err(e) => {
                     tracing::warn!(
-                        peer_id, fabric_addr, error = %e,
-                        "fabric peer channel build failed — peer skipped (cluster may run degraded)",
+                        peer_id = id, error = %e,
+                        "fabric peer skipped (cluster may run degraded)",
                     );
+                    None
                 }
             }
-        }
-    }
-    if !fabric_peers.is_empty() {
+        });
+    // What only a cluster has (moving chunks off a node, the periodic scrub, the slabs)
+    // begins with the process or not at all.
+    let peers_at_start = fabric_peers.now().all().len();
+    if peers_at_start > 0 {
         tracing::info!(
-            peers = fabric_peers.len(),
+            peers = peers_at_start,
             "cross-node chunk replication enabled (Phase 16a)",
         );
-    } else if cfg.raft_peers.len() > 1 {
+    } else if set_peers.len() > 1 {
         tracing::warn!(
-            "cross-node fabric is empty despite raft_peers > 1 — cluster running in local-only mode",
+            "cross-node fabric is empty although KISEKI_RAFT_PEERS names several nodes: chunks stay on this one",
         );
     }
     tracing::info!(
-        cluster_size,
+        cluster_size = set_peers.len().max(1),
         copies = durability.copies,
         min_acks = durability.min_acks,
         strategy = ?durability.strategy,
         "cluster durability defaults",
     );
-    // Phase 16e step 1: thread the per-cluster-size strategy into
-    // ClusterCfg.ec_strategy so write_chunk / read_chunk dispatch
-    // (16d steps 1+5) routes a 6+ node cluster through the EC
-    // path, honoring I-C4 ("EC is the default") + I-D1 ("repaired
-    // from EC parity").
-    // A list of one node is a node by itself, whatever id it has: its copy is here.
-    let nodes = Some(&cfg.raft_peers).filter(|nodes| nodes.len() > 1);
-    let cluster_nodes_for_cfg: Vec<u64> = nodes.into_iter().flatten().map(|n| n.0).collect();
     let cluster_cfg =
         kiseki_chunk_cluster::ClusterCfg::new(bootstrap_tenant_for_cluster, "default")
-            .with_min_acks(durability.min_acks)
-            .with_ec_strategy(durability.strategy)
-            .with_cluster_nodes(cluster_nodes_for_cfg.clone())
             .with_self_node_id(cfg.node_id);
-    // Phase 16d step 4: clone the peer list before it's moved into
-    // ClusteredChunkStore so the scrub-scheduler adapters can build
-    // a parallel by-id index for HasFragment + repair calls.
-    let fabric_peers_for_scrub: Vec<Arc<dyn kiseki_chunk_cluster::FabricPeer>> =
-        fabric_peers.iter().map(Arc::clone).collect();
-    let mut peers_and_self = fabric_peers_for_scrub.clone();
     // D28k (`I-N5`): the chunk evacuator copies slots to and from any
     // node, this one included, so it also gets a loopback peer to the
     // local fabric listener: the same handler every remote copy reaches.
-    let chunk_evacuation: Option<crate::drain_driver::ChunkEvacuation> = cfg
-        .raft_peers
-        .iter()
-        .find(|(id, _)| *id == cfg.node_id)
-        .filter(|_| !fabric_peers.is_empty())
-        .map(|(id, raft_addr)| {
-            let fabric_addr = fabric_override.get(id).map_or_else(
-                || fabric_addr_from_raft_peer(raft_addr, data_port),
-                |s| (*s).to_owned(),
-            );
-            let name = format!("node-{id}");
-            let own: Option<Arc<dyn kiseki_chunk_cluster::FabricPeer>> = if fabric_transport_is_tcp
-            {
-                let tcp_addr = derive_tcp_fabric_addr(&fabric_addr, fabric_tcp_port_offset);
-                tcp_fabric_peer(name, tcp_addr, fabric_tls.as_ref())
-                    .ok()
-                    .map(|p| p as Arc<dyn kiseki_chunk_cluster::FabricPeer>)
-            } else {
-                build_fabric_channel(&fabric_addr, cfg.tls.as_ref())
-                    .ok()
-                    .map(|channel| {
-                        Arc::new(kiseki_chunk_cluster::GrpcFabricPeer::new(name, channel))
-                            as Arc<dyn kiseki_chunk_cluster::FabricPeer>
-                    })
-            };
-            peers_and_self.extend(own);
-            crate::drain_driver::ChunkEvacuation {
-                nodes: cfg.raft_peers.iter().map(|(n, _)| *n).collect(),
-                durability,
-                oracle: Arc::new(
-                    kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub)
-                        .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),
-                ),
-                repairer: Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&peers_and_self)),
-            }
-        });
+    let chunk_evacuation = own_fabric.filter(|_| peers_at_start > 0).map(|own| {
+        let oracle =
+            kiseki_chunk_cluster::FabricAvailabilityOracle::following(fabric_peers.clone());
+        let repairer = kiseki_chunk_cluster::FabricRepairer::following(fabric_peers.clone());
+        let repairer = Arc::new(repairer.with_own(cfg.node_id, own.ok()));
+        let evacuation = crate::drain_driver::ChunkEvacuation {
+            nodes: nodes.clone(),
+            oracle: Arc::new(oracle.with_local(cfg.node_id, Arc::clone(&local_chunk_store))),
+            repairer: Arc::clone(&repairer) as _,
+        };
+        (evacuation, repairer)
+    });
+    let (chunk_evacuation, scrub_repairer) = match chunk_evacuation {
+        Some((evacuation, repairer)) => (Some(evacuation), repairer),
+        None => (
+            None,
+            Arc::new(kiseki_chunk_cluster::FabricRepairer::following(
+                fabric_peers.clone(),
+            )),
+        ),
+    };
     // ADR-048 §"Decision" — keep a typed Arc to the ClusteredChunkStore
     // so we can hand it to `FabricSlabStore::open` after the gateway is
     // built (the trait-object form below can't be down-cast back to the
     // concrete type).
     let clustered_chunk_store: Arc<kiseki_chunk_cluster::ClusteredChunkStore> = Arc::new(
-        kiseki_chunk_cluster::ClusteredChunkStore::new(
+        kiseki_chunk_cluster::ClusteredChunkStore::following(
             Arc::clone(&local_chunk_store),
-            fabric_peers,
+            fabric_peers.clone(),
+            nodes.clone(),
             cluster_cfg,
         )
         .with_metrics(Arc::clone(&metrics.fabric))
@@ -2449,32 +2438,25 @@ pub async fn run_main(
     };
     let scrub_local = Arc::clone(&local_chunk_store);
     let scrub_oracle: Arc<dyn kiseki_chunk_cluster::FragmentAvailabilityOracle> = Arc::new(
-        kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub)
+        kiseki_chunk_cluster::FabricAvailabilityOracle::following(fabric_peers.clone())
             .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),
     );
-    let scrub_repairer: Arc<dyn kiseki_chunk_cluster::Repairer> =
-        Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&peers_and_self));
     let scrub_scheduler = Arc::new(
         kiseki_chunk_cluster::ScrubScheduler::new(
             scrub_log,
             scrub_local,
             scrub_oracle,
-            scrub_repairer,
+            scrub_repairer as _,
             scrub_shards,
             kiseki_chunk_cluster::UnderReplicationPolicy {
                 target_copies: durability.copies,
                 min_acks: durability.min_acks,
             },
         )
-        // Phase 16e step 3: thread the EC strategy so the scrub
-        // dispatches via repair_ec on EC clusters (≥6 nodes per
-        // the defaults table). Replication-N stays on the legacy
-        // repair() path via the trait default.
-        .with_strategy(durability.strategy)
-        .with_nodes(cluster_nodes_for_cfg),
+        .following(nodes.clone()),
     );
     let scrub_scheduler_handle: Option<Arc<kiseki_chunk_cluster::ScrubScheduler>> =
-        if fabric_peers_for_scrub.is_empty() {
+        if peers_at_start == 0 {
             None
         } else {
             // Phase 16e step 4: build a shutdown channel + spawn the
@@ -2751,17 +2733,11 @@ pub async fn run_main(
     let native_signing_keys = std::sync::Arc::new(
         kiseki_gateway::native::signing_keys::SigningKeys::new(&master_key, native_grace_ms),
     );
-    // Phase 16b step 2: pass the cluster's node-id list as the
-    // placement for every fresh chunk. In a 1-node cluster this is
-    // empty (the gateway carries vec![] in NewChunkMeta), matching
-    // the single-node-degenerate path.
-    let cluster_placement: Vec<u64> = cfg.raft_peers.iter().map(|(id, _)| *id).collect();
     // ADR-042 §4 / #103 / #111: the channel pool of the gateway's
     // append-forwarder (forward writes/deletes/multipart to a remote
-    // shard leader for every ingress). Peer
-    // registration precedence: `KISEKI_PEER_DATA_ADDRS` (localhost-multi-
-    // node test harness) else uniform per-node data port (prod posture).
-    let mut peers_to_forward_to = kiseki_gateway::native::proxy_client::ProxyClient::new();
+    // shard leader for every ingress).
+    let mut peers_to_forward_to =
+        kiseki_gateway::native::proxy_client::ProxyClient::new().following(nodes.clone());
     if let Some(files) = &cfg.tls {
         let read = |path: &std::path::Path| {
             std::fs::read(path).map_err(|e| format!("forwarding: read {}: {e}", path.display()))
@@ -2775,32 +2751,6 @@ pub async fn run_main(
             .map_err(|e| format!("forwarding: TLS: {e}"))?;
     }
     let peers_to_forward_to = std::sync::Arc::new(peers_to_forward_to);
-    {
-        let registered =
-            parse_peer_data_addrs(std::env::var("KISEKI_PEER_DATA_ADDRS").ok().as_deref());
-        if registered.is_empty() {
-            let peer_data_port = cfg.data_addr.port();
-            for (peer_id, peer_addr) in &cfg.raft_peers {
-                if *peer_id == cfg.node_id {
-                    continue;
-                }
-                let host = peer_addr
-                    .rsplit_once(':')
-                    .map_or(peer_addr.as_str(), |(h, _)| h);
-                peers_to_forward_to.register_node(
-                    kiseki_common::ids::NodeId(*peer_id),
-                    format!("{host}:{peer_data_port}"),
-                );
-            }
-        } else {
-            for (peer_id, data_addr) in registered {
-                if peer_id == cfg.node_id {
-                    continue;
-                }
-                peers_to_forward_to.register_node(kiseki_common::ids::NodeId(peer_id), data_addr);
-            }
-        }
-    }
     let mut gw_builder =
         kiseki_gateway::InMemoryGateway::new_keyless(comp_store, Arc::clone(&chunk_store))
             // ADR-047: this node's id seeds the per-node perspective clock
@@ -2829,11 +2779,7 @@ pub async fn run_main(
             .with_master_key_slot(Arc::clone(&master_key_slot))
             // GH #332: chunk keys (KEK, dedup and secret scope) per tenant.
             .with_tenant_keys(Arc::clone(&tenant_key_cache))
-            .with_cluster_placement(cluster_placement)
-            // Phase 16c step 2: cap per-chunk placement at the
-            // size-derived `copies` so a 6-node Replication-3 cluster
-            // doesn't list all 6 nodes in every cluster_chunk_state row.
-            .with_target_copies(usize::from(durability.copies))
+            .with_cluster_nodes(nodes.clone())
             .with_reclaim_grace(grace)
             // ADR-040 §D7 + §D10 / F-4 closure: thread the read-path
             // retry counters (`kiseki_gateway_read_retry_total` and
@@ -2929,7 +2875,7 @@ pub async fn run_main(
     //
     // Wired AFTER `gw` exists so the per-pool calls below can
     // attach. Skipped entirely when no peer fabric is configured
-    // (`fabric_peers_for_scrub.is_empty()`) — slab-EC requires the
+    // (`peers_at_start == 0`) — slab-EC requires the
     // fabric for fragment distribution, and a single-node cluster
     // has nothing to scatter across.
     let slab_backlog_registry: Arc<
@@ -2941,12 +2887,13 @@ pub async fn run_main(
         >,
     > = Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()));
     if let Some(ref data_dir) = cfg.data_dir {
-        if fabric_peers_for_scrub.is_empty() {
+        if peers_at_start == 0 {
             tracing::debug!("slab-EC boot: skipped (single-node cluster, no fabric peers)");
         } else {
             let pool_snapshot = chunk_store.snapshot_pools().await;
-            let placement_nodes_for_slab: Vec<u64> =
-                cfg.raft_peers.iter().map(|(id, _)| *id).collect();
+            // As at the start: where a slab is, is recorded nowhere, and is computed again
+            // from the same nodes to read it.
+            let placement_nodes_for_slab = nodes.who_can_have().ids().to_vec();
             // Register the backlog tracker on the gateway eagerly —
             // the registry is shared between every pool's
             // compactor and the gateway's `is_async_ack_eligible`
@@ -3247,7 +3194,7 @@ pub async fn run_main(
                 cfg.node_id,
             )
             .with_forwarding(
-                admin_peers.clone(),
+                nodes.clone(),
                 cfg.tls.as_ref().map(peer_client_tls).transpose()?,
             ),
         )),
@@ -3364,20 +3311,13 @@ pub async fn run_main(
         control_registry.as_ref(),
         raft_shard_store_for_admin.as_ref(),
     ) {
-        let mut active_nodes: Vec<kiseki_common::ids::NodeId> = cfg
-            .raft_peers
-            .iter()
-            .map(|(id, _)| kiseki_common::ids::NodeId(*id))
-            .collect();
-        if active_nodes.is_empty() {
-            active_nodes.push(kiseki_common::ids::NodeId(cfg.node_id));
-        }
         gw.set_namespace_provisioner(Arc::new(crate::first_touch::ControlPlaneNamespaces {
             control: Arc::clone(control),
             registry: Arc::clone(registry),
             audit: Arc::clone(&namespace_audit),
             raft_store: Arc::clone(raft_store),
-            active_nodes,
+            nodes: nodes.clone(),
+            node_id: cfg.node_id,
             raft_runtime: raft_store.raft_runtime_handle(),
             keys: Arc::clone(&tenant_key_cache) as _,
         }));
@@ -3459,14 +3399,11 @@ pub async fn run_main(
     // S3 gateway.
     //
     // ADR-008 rev 2 / ADR-014 / ADR-042 §4 — activate the leader-
-    // redirect-capable router. Builds a `NodeId → "host:s3_port"` map
-    // from `cfg.raft_peers` using the same host-substitution +
-    // local-port pattern as `compute_storage_ds_addrs` above so the
-    // 307 `Location:` header points at the right peer. Plumbs the
+    // redirect-capable router. The `Location:` header of a 307 names
+    // where the leader's S3 address is then. Plumbs the
     // `stale_leader_redirects_total` counter so every 307 emission
     // ticks the metric with the SigV4-resolved tenant label (S8).
     let s3_gw = kiseki_gateway::s3::S3Gateway::new(Arc::clone(&gw));
-    let s3_peer_addrs = compute_s3_peer_addrs(&cfg.raft_peers, cfg.s3_addr);
     // ADR-059 D3, D4: what is given for a token of a tenant's identity provider, and counts
     // as long as that: a short-lived S3 key, or a pass for NFS. Both need TLS.
     let sessions = match (&control_copy, &kept_rights) {
@@ -3497,7 +3434,7 @@ pub async fn run_main(
         records_of(Surface::S3),
         Some(Arc::new(metrics.gateway_requests_total.clone())),
         Some(Arc::new(metrics.gateway_request_duration.clone())),
-        s3_peer_addrs,
+        kiseki_gateway::s3_server::S3Peers::Live(nodes.clone()),
         Some(Arc::new(metrics.stale_leader_redirects_total.clone())),
     );
     let s3_addr = cfg.s3_addr;
@@ -3517,16 +3454,12 @@ pub async fn run_main(
     // registry was built earlier so the cluster fabric could plug
     // its FabricMetrics in. Reuse it here.
     let metrics_addr = cfg.metrics_addr;
-    // Each node asks the others how they are.
-    let peers = cfg.raft_peers.iter();
-    let peer_metrics_addrs = peers.map(|(_, addr)| metrics_of_raft_peer(addr, metrics_addr));
-    let peer_metrics_addrs: Vec<String> = peer_metrics_addrs.collect();
     let node_info = crate::web::api::NodeInfo {
         node_id: cfg.node_id,
         s3_addr: cfg.s3_addr.to_string(),
         nfs_addr: cfg.nfs_addr.to_string(),
         metrics_addr: cfg.metrics_addr.to_string(),
-        raft_peers: cfg.raft_peers.clone(),
+        nodes: nodes.clone(),
     };
     let metrics_log_store = Arc::clone(&log_store) as Arc<dyn kiseki_log::LogOps + Send + Sync>;
     let metrics_compositions = Some(gw.compositions_handle());
@@ -3596,7 +3529,6 @@ pub async fn run_main(
         if let Err(e) = crate::metrics::run_metrics_server(
             metrics_addr,
             metrics,
-            peer_metrics_addrs,
             Some(metrics_log_store),
             node_info,
             metrics_compositions,
@@ -3709,8 +3641,7 @@ pub async fn run_main(
         let cluster_id_bytes: [u8; 16] = bootstrap_tenant.0.into_bytes();
         let mac_key =
             kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(master_key.material(), &cluster_id_bytes);
-        let storage_ds_addrs =
-            compute_storage_ds_addrs(&cfg.ds_peers, &cfg.raft_peers, cfg.ds_addr);
+        let storage_ds_addrs = compute_storage_ds_addrs(&cfg.ds_peers, set_peers, cfg.ds_addr);
         let mgr_cfg = kiseki_gateway::pnfs::MdsLayoutConfig {
             stripe_size_bytes: cfg.pnfs.stripe_size_bytes,
             layout_ttl_ms: cfg.pnfs.layout_ttl_seconds.saturating_mul(1000),
@@ -3718,9 +3649,8 @@ pub async fn run_main(
             storage_ds_addrs,
             max_stripes_per_layout: cfg.pnfs.max_stripes_per_layout,
         };
-        Some(Arc::new(kiseki_gateway::pnfs::MdsLayoutManager::new(
-            mac_key, mgr_cfg,
-        )))
+        let mgr = kiseki_gateway::pnfs::MdsLayoutManager::new(mac_key, mgr_cfg);
+        Some(Arc::new(mgr.following(nodes.clone())))
     } else {
         None
     };
@@ -3729,8 +3659,7 @@ pub async fn run_main(
     // pnfs_layout_mgr wired (Phase 15c.4), op_layoutget routes via the
     // production manager; this list is unused but kept for back-compat
     // with the test harness that doesn't set the manager.
-    let nfs_storage_nodes: Vec<String> = cfg
-        .raft_peers
+    let nfs_storage_nodes: Vec<String> = set_peers
         .iter()
         .map(|(_, addr)| {
             let host = addr.split(':').next().unwrap_or(addr);
@@ -3911,8 +3840,8 @@ pub async fn run_main(
             let ds_tls_for_thread = nfs_tls.clone();
             if let Some(files) = cfg.tls.as_ref().filter(|_| nfs_tls.is_some()) {
                 let pem = std::fs::read(&files.cert_path)?;
-                let nodes = compute_storage_ds_by_node(&cfg.ds_peers, &cfg.raft_peers, cfg.ds_addr);
-                let own = nodes.get(&cfg.node_id).cloned();
+                let all = nodes.who_can_have();
+                let own = all.get(cfg.node_id).and_then(|at| at.ds.clone());
                 let own = own.unwrap_or_else(|| ds_addr.to_string());
                 // The name may have to be looked up.
                 tokio::task::spawn_blocking(move || {
@@ -4230,7 +4159,7 @@ pub async fn run_main(
             if let Some(mgr) = pnfs_layout_mgr.as_ref() {
                 hook.attach_pnfs_recall(crate::cluster_control::store::PnfsDrainRecall::new(
                     Arc::clone(mgr),
-                    compute_storage_ds_by_node(&cfg.ds_peers, &cfg.raft_peers, cfg.ds_addr),
+                    nodes.clone(),
                 ));
             }
         }
@@ -4335,11 +4264,10 @@ pub async fn run_main(
     });
 
     // #365: what is under a system key that is being retired is sealed again (ADR-003 Rev 3).
-    let mut nodes: Vec<u64> = cfg.raft_peers.iter().map(|(node, _)| *node).collect();
-    nodes.push(cfg.node_id);
     let sealing = Arc::new(crate::reseal::Here {
         gateway: Arc::clone(&gw),
-        nodes,
+        nodes: nodes.clone(),
+        me: cfg.node_id,
         control: cluster_control_store.clone(),
         closed: crate::reseal::Closed::default(),
     });
@@ -4511,7 +4439,6 @@ pub async fn run_main(
         };
         control_grpc = control_grpc.with_kept_shards(Arc::new(kept));
         if let (Some(shards), Some(rights)) = (&raft_shard_store_for_admin, &kept_rights) {
-            let nodes = cfg.raft_peers.iter();
             let maker = crate::bucket_maker::BucketMaker {
                 control: Arc::clone(store),
                 registry: Arc::clone(registry),
@@ -4520,9 +4447,7 @@ pub async fn run_main(
                 keys: Arc::clone(&tenant_key_cache) as _,
                 rights: Arc::clone(rights),
                 room: room.clone(),
-                nodes: nodes
-                    .map(|(id, _)| kiseki_common::ids::NodeId(*id))
-                    .collect(),
+                nodes: nodes.clone(),
                 node_id: cfg.node_id,
                 wait: crate::first_touch::WRITABLE_WAIT,
                 silent: Arc::default(),
@@ -4667,7 +4592,6 @@ pub async fn run_main(
     // ADR-025 W2: read-only RPCs (ListPools / GetPool / ListDevices /
     // GetDevice / ClusterStatus / PoolStatus / ListShards / GetShard /
     // ListRepairs) are wired through to the live runtime state.
-    let cluster_member_ids: Vec<u64> = cfg.raft_peers.iter().map(|(id, _)| *id).collect();
     // RepairTracker is constructed empty; the scrub-scheduler /
     // RepairChunk paths (W4) will start writing to it. Keeping the
     // shared handle here means the admin endpoint always returns a
@@ -4723,7 +4647,7 @@ pub async fn run_main(
     });
     let mut storage_admin_handler = crate::storage_admin::StorageAdminGrpc::from_runtime()
         .with_chunk_store(Arc::clone(&local_chunk_store))
-        .with_cluster(cluster_member_ids, cfg.node_id)
+        .with_cluster(nodes.clone(), cfg.node_id)
         .with_bootstrap_shard(bootstrap_shard)
         .with_repair_tracker(Arc::clone(&repair_tracker))
         // ADR-057 §1: admin-triggered chunk repair is audited. Same
@@ -4772,7 +4696,6 @@ pub async fn run_main(
             .with_cluster_control(
                 Arc::clone(ctrl),
                 Arc::clone(raft),
-                admin_peers.clone(),
                 Arc::clone(&cluster_control_metrics_for_admin),
             );
     }
@@ -4964,7 +4887,7 @@ pub async fn run_main(
     // is on by default (ADR-042 §2.2); the gRPC listener stays for
     // peer back-compat during rolling upgrades.
     {
-        let fabric_tcp_port = data_port.saturating_add(fabric_tcp_port_offset);
+        let fabric_tcp_port = cfg.data_addr.port().saturating_add(FABRIC_TCP_PORT_OFFSET);
         let fabric_tcp_addr: std::net::SocketAddr = format!("0.0.0.0:{fabric_tcp_port}")
             .parse()
             .expect("valid fabric TCP-framed addr");

@@ -44,6 +44,8 @@ use crate::cluster_control::forced::ForcedRemoval;
 use crate::cluster_control::splits::PreparedSplit;
 use crate::drain_queue::{Claim, Claims, DrainQueue};
 use crate::leaders::{takes_a_slot, Leaders};
+use kiseki_chunk_cluster::ForNew;
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::ShardId;
 use kiseki_control::node_drain_kernel::{can_evict_draining_node, can_promote_caught_up_learner};
 use kiseki_control::node_lifecycle::NodeState;
@@ -618,10 +620,9 @@ const COPY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What the chunk evacuator needs besides the shard store.
 pub(crate) struct ChunkEvacuation {
-    /// Every node id in the cluster (the rendezvous universe).
-    pub nodes: Vec<u64>,
-    /// How the cluster stores new chunks. A row can say another form.
-    pub durability: kiseki_chunk_cluster::ClusterDurabilityDefaults,
+    /// Who can take a piece, and how the cluster stores new chunks. A row can say another
+    /// form.
+    pub nodes: ClusterNodes,
     /// Presence probe, with the local node included.
     pub oracle: Arc<dyn kiseki_chunk_cluster::FragmentAvailabilityOracle>,
     /// Copies a fragment between nodes, the local node included.
@@ -637,7 +638,9 @@ async fn copy_slot(
     to: u64,
 ) -> Result<(), String> {
     let i = usize::try_from(slot).map_err(|e| e.to_string())?;
-    let strategy = kiseki_chunk_cluster::stored_as(entry.placement.len(), ev.durability).strategy;
+    let strategy =
+        kiseki_chunk_cluster::stored_as(entry.placement.len(), ForNew::now(&ev.nodes).form)
+            .strategy;
     if let kiseki_chunk_cluster::EcStrategy::Ec { .. } = strategy {
         let healthy: Vec<(u64, u32)> = entry
             .placement
@@ -688,6 +691,7 @@ async fn copy_slot(
 async fn evacuate_once(store: &RaftShardStore, ev: &ChunkEvacuation, draining: &BTreeSet<u64>) {
     use kiseki_log::traits::LogOps;
     let mut budget = RELOCATIONS_PER_TICK;
+    let nodes = ev.nodes.who_may_get();
     for shard in store.shard_ids() {
         if budget == 0 {
             return;
@@ -717,7 +721,7 @@ async fn evacuate_once(store: &RaftShardStore, ev: &ChunkEvacuation, draining: &
                 continue;
             }
             let Some((slot, from, to)) =
-                plan_relocation(&chunk_id, &entry.placement, &ev.nodes, draining)
+                plan_relocation(&chunk_id, &entry.placement, nodes.ids(), draining)
             else {
                 continue;
             };
@@ -1473,8 +1477,7 @@ mod tests {
     async fn a_drain_moves_a_chunk_in_the_form_it_was_stored() {
         let how = Arc::new(How::default());
         let ev = ChunkEvacuation {
-            nodes: (1..=7).collect(),
-            durability: kiseki_chunk_cluster::defaults_for(7),
+            nodes: crate::cluster_nodes::numbered(1..=7),
             oracle: Arc::clone(&how) as _,
             repairer: Arc::clone(&how) as _,
         };

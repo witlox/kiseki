@@ -316,6 +316,8 @@ async fn a_node_gives_a_keyserver_the_nodes_that_it_knows() {
     let status = KeyStatus::default();
     let id = uuid::Uuid::from_u128(1);
     let at = [(1, "n1:9100".to_owned()), (9, "gone:9100".to_owned())];
+    let some = crate::cluster_nodes::answering(at[1..].to_vec()).who_can_have();
+    let at = crate::cluster_nodes::answering(at).who_can_have();
     let alone = status.left(id, 1, &at).await;
     assert!(alone.unwrap_err().contains("no control plane"));
     let control = control_with(Arc::new(NoopApplyHook), None).await;
@@ -323,7 +325,7 @@ async fn a_node_gives_a_keyserver_the_nodes_that_it_knows() {
     let _ = status
         .cluster
         .set((Arc::clone(&control), Arc::clone(&there.keys) as _));
-    for (at, addr) in [(&at[..], "n1:9100"), (&at[1..], "")] {
+    for (at, addr) in [(&at, "n1:9100"), (&some, "")] {
         let said = status.left(id, 4, at).await.unwrap();
         assert_eq!((said.node_id, said.last_count), (4, None));
         let named = said.nodes.iter().map(|n| (n.node_id, n.addr.as_str()));
@@ -551,4 +553,16 @@ async fn the_status_names_the_nodes_and_what_they_have() {
     let all = status.json().await;
     assert_eq!(all["waits_for_words_only"], false);
     assert_eq!(all["nodes"][0]["chunk_parts"], 7);
+}
+
+/// A key that a node still needs is not given up because the node came late (`I-K6`).
+#[tokio::test]
+async fn a_node_that_came_later_is_asked_what_it_has() {
+    let nodes = crate::cluster_nodes::numbered([1, 2]);
+    let control = control_with(Arc::new(NoopApplyHook), None).await;
+    let holds = async || super::super::who_can_hold(&nodes, 4, Some(&control)).await;
+    assert_eq!(holds().await, [1, 2, 4]);
+    nodes.replace((2..=3).map(|id| (id, Default::default())).collect());
+    // Node 1 votes in the control plane.
+    assert_eq!(holds().await, [1, 2, 3, 4]);
 }

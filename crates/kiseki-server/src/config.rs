@@ -36,8 +36,9 @@ pub struct ServerConfig {
     pub data_dir: Option<std::path::PathBuf>,
     /// This node's Raft ID (0 = single-node mode).
     pub node_id: u64,
-    /// Raft peer addresses (comma-separated "id=addr" pairs).
-    pub raft_peers: Vec<(u64, String)>,
+    /// Raft peer addresses (comma-separated "id=addr" pairs). Private, because which nodes there
+    /// are can change while the process runs: see [`Self::peers_as_set_at_start`].
+    raft_peers: Vec<(u64, String)>,
     /// Optional override for fabric (chunk-fetch) peer addresses.
     /// Same `id=host:port` format as `raft_peers`. When unset, fabric
     /// addresses are derived from `raft_peers` by substituting the
@@ -181,6 +182,14 @@ pub struct TlsFiles {
 }
 
 impl ServerConfig {
+    /// `KISEKI_RAFT_PEERS`, as it was when this process started. It is for what looks at the
+    /// setting itself, and for what is decided once at the start. Whoever wants to know which
+    /// nodes there are asks `kiseki_common::cluster_nodes::ClusterNodes`, each time.
+    #[must_use]
+    pub fn peers_as_set_at_start(&self) -> &[(u64, String)] {
+        &self.raft_peers
+    }
+
     /// Load config from environment variables with sensible defaults.
     ///
     /// TLS is enabled if `KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, and
@@ -474,6 +483,18 @@ fn parse_peers(name: &str, raw: &str) -> Result<Vec<(u64, String)>, String> {
             Ok((id, addr.trim().to_owned()))
         })
         .collect()
+}
+
+#[cfg(test)]
+impl ServerConfig {
+    /// What a server with no settings but these nodes goes by.
+    pub(crate) fn of_nodes(peers: &[(u64, &str)]) -> Self {
+        let peers = peers.iter().map(|(id, addr)| (*id, (*addr).to_owned()));
+        Self {
+            raft_peers: peers.collect(),
+            ..Self::from_env()
+        }
+    }
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ use crate::storage_admin::drains::tests::cluster;
 use crate::web::aggregator::MetricsAggregator;
 use crate::web::api::NodeInfo;
 use crate::web::auth::AuthConfig;
+use kiseki_common::cluster_nodes::{ClusterNodes, NodeAddresses};
 
 /// What somebody types who wants a script in the page of an admin.
 pub(super) const BAD: &str = "<script>alert(1)</script><img src=x onerror='a'>\"";
@@ -190,8 +191,15 @@ pub(super) async fn ui(tls: bool) -> Ui {
     let log = Arc::new(AuditLog::new());
     let storage = cluster(5, Arc::clone(&log) as _).await;
     let store = Arc::clone(&storage.maintenance.as_ref().unwrap().store);
-    let peers = (1..=5).map(|id| (id, format!("host-{id}:9300")));
-    let metrics = (1..=5).map(|id| (id, format!("host-{id}:9090")));
+    let nodes = |id| {
+        let at = NodeAddresses {
+            raft: format!("host-{id}:9300"),
+            metrics: Some(format!("host-{id}:9090")),
+            ..NodeAddresses::default()
+        };
+        (id, at)
+    };
+    let nodes = ClusterNodes::new((1..=5).map(nodes).collect());
     let services = Arc::new(OnceLock::new());
     let ttl = std::time::Duration::from_secs(60);
     let keys = TenantKeyCache::new(Arc::new(Roots::default()), Arc::new(|| None), ttl);
@@ -207,7 +215,7 @@ pub(super) async fn ui(tls: bool) -> Ui {
     assert!(services.set(handlers).is_ok());
     let node = UiState {
         aggregator: Arc::new(
-            MetricsAggregator::new("host-1:9090".into(), 10).with_nodes(1, metrics.collect()),
+            MetricsAggregator::new("host-1:9090".into(), 10).with_nodes(1, nodes.clone()),
         ),
         metrics_encode: Arc::new(String::new),
         diagnostics: crate::web::events::new_shared(),
@@ -217,7 +225,7 @@ pub(super) async fn ui(tls: bool) -> Ui {
             s3_addr: String::new(),
             nfs_addr: String::new(),
             metrics_addr: String::new(),
-            raft_peers: peers.collect(),
+            nodes,
         },
         compositions: None,
         local_chunk_store: None,

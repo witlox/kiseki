@@ -165,7 +165,7 @@ mod tests {
         let alone = BTreeMap::new();
         let group = OpenRaftAuditStore::new(1, &alone, None);
         let group = Arc::new(group.await.unwrap());
-        let others = GrpcForwardTransport::plaintext(Vec::new(), "node-1".to_owned());
+        let others = GrpcForwardTransport::plaintext(Default::default(), "node-1".to_owned());
         let way = ToTheLeader {
             group: Arc::clone(&group),
             node: 1,

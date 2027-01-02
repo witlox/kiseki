@@ -67,7 +67,7 @@ impl Cluster {
             let store = Arc::new(store);
             listeners.push(store.spawn_rpc_server(addr.clone()));
             let grpc = StorageAdminGrpc::for_tests()
-                .with_cluster(vec![1, 2, 3], *node)
+                .with_cluster(crate::cluster_nodes::numbered(1..=3), *node)
                 .with_operation_records(OperationRecords::new(Arc::clone(&store)));
             stores.insert(*node, store);
             let (cert, key) = pki.node(&host(*node));
@@ -113,7 +113,7 @@ impl Cluster {
     fn way(&self, node: u64, shows: &str) -> Asked<ToTheLeader> {
         let (cert, key) = self.pki.node(shows);
         let others = GrpcForwardTransport::new(
-            self.admin.clone(),
+            crate::cluster_nodes::answering(self.admin.clone()),
             self.pki.ca.as_bytes(),
             cert.as_bytes(),
             key.as_bytes(),

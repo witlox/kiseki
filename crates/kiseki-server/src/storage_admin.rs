@@ -19,6 +19,7 @@ use kiseki_chunk_cluster::repair_tracker::{
     RepairRecord, RepairState, RepairTracker, RepairTrigger,
 };
 use kiseki_chunk_cluster::scrub_scheduler::ScrubScheduler;
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{ChunkId, ShardId};
 use kiseki_composition::composition::CompositionStore;
 use kiseki_control::control_audit::reason;
@@ -44,9 +45,10 @@ pub struct StorageAdminGrpc {
     /// `find_device()` for `ListPools` / `GetPool` / `ListDevices` /
     /// `GetDevice` / `ClusterStatus`.
     chunk_store: Option<Arc<dyn kiseki_chunk::AsyncChunkOps>>,
-    /// Voting member node ids — drives `ClusterStatus.node_count`
-    /// and `AdminShardInfo.members`. Empty for a single-node cluster.
-    cluster_nodes: Vec<u64>,
+    /// Who can be drained, and who takes over; also `ClusterStatus.node_count`
+    /// and `AdminShardInfo.members`, and where an admin call is forwarded to.
+    /// Can be empty for a server on its own.
+    cluster_nodes: ClusterNodes,
     /// This node's id — used for `leader_node` best-effort when no
     /// raft membership query is wired (W5 will replace this with a
     /// real raft handle).
@@ -120,12 +122,6 @@ pub struct StorageAdminGrpc {
     /// Concrete `RaftShardStore` handle: who leads a shard, and its
     /// voters. Required when `cluster_control` is wired.
     raft_store: Option<Arc<kiseki_log::RaftShardStore>>,
-    /// Node id → data-port `host:port` map for forwarding admin
-    /// RPCs to the control-plane leader. Same shape as
-    /// `cfg.fabric_peers` — the data-path gRPC port is where
-    /// `StorageAdminService` is mounted, so the same address works.
-    /// Empty vec disables forwarding (single-node).
-    admin_peers: Vec<(u64, String)>,
     /// Control-plane metrics — used by the forwarding paths so the
     /// `kiseki_cluster_control_leader_forwarded_total` counter ticks
     /// on every non-leader admin RPC.
@@ -172,7 +168,7 @@ impl StorageAdminGrpc {
             by_itself: None,
             closing: None,
             chunk_store: None,
-            cluster_nodes: Vec::new(),
+            cluster_nodes: ClusterNodes::default(),
             self_node_id: 0,
             bootstrap_shard: ShardId(uuid::Uuid::nil()),
             repair_tracker: None,
@@ -193,7 +189,6 @@ impl StorageAdminGrpc {
             key_status: None,
             operation_records: None,
             raft_store: None,
-            admin_peers: Vec::new(),
             cluster_control_metrics: None,
             peer_tls: None,
             calls_total: None,
@@ -210,7 +205,7 @@ impl StorageAdminGrpc {
 
     /// Builder: attach the cluster membership view.
     #[must_use]
-    pub fn with_cluster(mut self, cluster_nodes: Vec<u64>, self_node_id: u64) -> Self {
+    pub fn with_cluster(mut self, cluster_nodes: ClusterNodes, self_node_id: u64) -> Self {
         self.cluster_nodes = cluster_nodes;
         self.self_node_id = self_node_id;
         self
@@ -660,12 +655,10 @@ impl StorageAdminGrpc {
         mut self,
         ctrl: Arc<crate::cluster_control::OpenRaftControlStore>,
         raft_store: Arc<kiseki_log::RaftShardStore>,
-        admin_peers: Vec<(u64, String)>,
         metrics: Arc<crate::cluster_control::ClusterControlMetrics>,
     ) -> Self {
         self.cluster_control = Some(ctrl);
         self.raft_store = Some(raft_store);
-        self.admin_peers = admin_peers;
         self.cluster_control_metrics = Some(metrics);
         self
     }
@@ -1216,11 +1209,7 @@ impl StorageAdminService for StorageAdminGrpc {
             let pools = store.snapshot_pools().await;
             let total: u64 = pools.iter().map(|p| p.capacity_bytes).sum();
             let used: u64 = pools.iter().map(|p| p.used_bytes).sum();
-            let node_count = if self.cluster_nodes.is_empty() {
-                1
-            } else {
-                self.cluster_nodes.len()
-            };
+            let node_count = self.cluster_nodes.who_can_have().len().max(1);
             // No raft-membership query wired yet (W5 territory). Best-
             // effort: report this node as the leader. Operators on a
             // multi-node cluster should treat this as an upper bound
@@ -2038,7 +2027,8 @@ impl StorageAdminService for StorageAdminGrpc {
             let status = self.key_status.as_ref().ok_or_else(|| {
                 Status::failed_precondition("SystemKeysLeft: this node has no control plane")
             })?;
-            let left = status.left(id, self.self_node_id, &self.admin_peers).await;
+            let nodes = self.cluster_nodes.who_can_have();
+            let left = status.left(id, self.self_node_id, &nodes).await;
             left.map(Response::new).map_err(Status::unavailable)
         })
         .await
@@ -2298,7 +2288,7 @@ impl StorageAdminGrpc {
         let Some(control) = self.cluster_control.as_ref() else {
             // It takes neither tags nor holds. Whether it is meant to be on its own is for
             // the one who asks to know: with an empty disk and no peers it cannot tell.
-            if self.cluster_nodes.len() <= 1 {
+            if self.cluster_nodes.who_can_have().len() <= 1 {
                 return Ok(pb::TenantRetentionResponse {
                     namespaces: Vec::new(),
                     alone: true,
@@ -2325,12 +2315,9 @@ impl StorageAdminGrpc {
         uuid::Uuid::from_u128(1).to_string()
     }
 
-    /// Data-port address of node `id`, from the admin peer map.
+    /// Where node `id` answers admin calls.
     fn admin_addr_of(&self, id: u64) -> Option<String> {
-        self.admin_peers
-            .iter()
-            .find(|(pid, _)| *pid == id)
-            .map(|(_, addr)| addr.clone())
+        self.cluster_nodes.who_can_have().get(id)?.admin.clone()
     }
 
     /// The leader and the voters of `shard`, which the new shard of a split gets too. A leader is
@@ -2702,13 +2689,11 @@ impl StorageAdminGrpc {
         } else {
             format!("node-{}", self.self_node_id)
         };
-        let members = if self.cluster_nodes.is_empty() {
+        let nodes = self.cluster_nodes.who_can_have();
+        let members = if nodes.is_empty() {
             vec![leader_node.clone()]
         } else {
-            self.cluster_nodes
-                .iter()
-                .map(|id| format!("node-{id}"))
-                .collect()
+            nodes.ids().iter().map(|id| format!("node-{id}")).collect()
         };
         pb::AdminShardInfo {
             shard_id: self.bootstrap_shard.0.to_string(),
@@ -4337,7 +4322,7 @@ mod tests {
         let tracker = Arc::new(RepairTracker::new());
         let svc = StorageAdminGrpc::for_tests()
             .with_chunk_store(Arc::clone(&async_store))
-            .with_cluster(vec![1, 2, 3], 1)
+            .with_cluster(crate::cluster_nodes::numbered(1..=3), 1)
             .with_bootstrap_shard(ShardId(uuid::Uuid::from_u128(0xDEAD)))
             .with_repair_tracker(Arc::clone(&tracker));
         (svc, tracker)
@@ -6014,7 +5999,7 @@ mod tests {
     async fn only_a_node_that_knows_says_what_is_retained() {
         let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7));
         let of = |cluster_nodes: Vec<u64>, cluster_control| StorageAdminGrpc {
-            cluster_nodes,
+            cluster_nodes: crate::cluster_nodes::numbered(cluster_nodes),
             cluster_control,
             ..StorageAdminGrpc::for_tests()
         };

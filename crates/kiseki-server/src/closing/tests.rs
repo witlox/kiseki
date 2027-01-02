@@ -60,7 +60,9 @@ impl There {
         let hydrators = Arc::new(hydrators.with_poll_interval(Duration::from_millis(20)));
         let audit = Arc::new(AuditLog::new());
         let registry = ControlRaftRegistry::new(Arc::clone(&control), 1);
-        let registry = Arc::new(registry.with_forwarding(asked.to_vec(), None));
+        let registry = Arc::new(
+            registry.with_forwarding(crate::cluster_nodes::answering(asked.to_vec()), None),
+        );
         let driver = crate::split_driver::SplitDriver {
             store: Arc::clone(&store),
             control: Arc::clone(&control),

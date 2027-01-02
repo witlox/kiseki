@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{NodeId, OrgId};
 use kiseki_control::iam::{wall_clock_ms, AccessRequest, AccessRequestRegistry};
 use kiseki_control::retention::{DurableHold, DurableHoldScope, KnownHold, RetentionHoldRegistry};
@@ -28,8 +29,8 @@ const VOTER_WAIT: std::time::Duration = crate::storage_admin::CONTROL_VOTER_WAIT
 pub struct ControlRaftRegistry {
     store: Arc<OpenRaftControlStore>,
     self_node_id: u64,
-    /// Every node's data-port address, to forward to the leader.
-    peers: Vec<(u64, String)>,
+    /// Who there is to ask, and where the leader is.
+    nodes: ClusterNodes,
     peer_tls: Option<tonic::transport::ClientTlsConfig>,
 }
 
@@ -45,7 +46,7 @@ impl ControlRaftRegistry {
         Self {
             store,
             self_node_id,
-            peers: Vec::new(),
+            nodes: ClusterNodes::default(),
             peer_tls: None,
         }
     }
@@ -57,10 +58,10 @@ impl ControlRaftRegistry {
     #[must_use]
     pub fn with_forwarding(
         mut self,
-        peers: Vec<(u64, String)>,
+        nodes: ClusterNodes,
         peer_tls: Option<tonic::transport::ClientTlsConfig>,
     ) -> Self {
-        self.peers = peers;
+        self.nodes = nodes;
         self.peer_tls = peer_tls;
         self
     }
@@ -72,7 +73,7 @@ impl ControlRaftRegistry {
         cmd: &ControlCommand,
         reach: Reach,
     ) -> Result<(), Status> {
-        let Some((_, addr)) = self.peers.iter().find(|(id, _)| *id == leader) else {
+        let Some(addr) = self.addr_of(leader) else {
             return Err(Status::unavailable(format!(
                 "{op}: this node is not the control-plane leader; retry on node-{leader}"
             )));
@@ -80,7 +81,7 @@ impl ControlRaftRegistry {
         let command_json = serde_json::to_vec(cmd)
             .map_err(|e| Status::internal(format!("{op}: encode control command: {e}")))?;
         let mut client =
-            crate::storage_admin::open_admin_channel(addr, self.peer_tls.as_ref()).await?;
+            crate::storage_admin::open_admin_channel(&addr, self.peer_tls.as_ref()).await?;
         client
             .submit_control_command(kiseki_proto::v1::SubmitControlCommandRequest {
                 command_json,
@@ -164,9 +165,15 @@ impl ControlRaftRegistry {
     }
 
     /// The nodes beside this one.
-    pub(crate) fn other_nodes(&self) -> impl Iterator<Item = u64> + '_ {
-        let ids = self.peers.iter().map(|(id, _)| *id);
-        ids.filter(|id| *id != self.self_node_id)
+    pub(crate) fn other_nodes(&self) -> impl Iterator<Item = u64> {
+        let mut ids = self.nodes.who_can_have().ids().to_vec();
+        ids.retain(|id| *id != self.self_node_id);
+        ids.into_iter()
+    }
+
+    /// Where `node` answers what nodes ask each other.
+    fn addr_of(&self, node: u64) -> Option<String> {
+        self.nodes.who_can_have().get(node)?.admin.clone()
     }
 
     /// A connection to `peer`, for what nodes ask each other.
@@ -177,9 +184,9 @@ impl ControlRaftRegistry {
         &self,
         peer: u64,
     ) -> Result<crate::storage_admin::AdminClient, Status> {
-        let addr = self.peers.iter().find(|(id, _)| *id == peer);
-        let (_, addr) = addr.ok_or_else(|| Status::unavailable("no address"))?;
-        crate::storage_admin::open_admin_channel(addr, self.peer_tls.as_ref()).await
+        let addr = self.addr_of(peer);
+        let addr = addr.ok_or_else(|| Status::unavailable("no address"))?;
+        crate::storage_admin::open_admin_channel(&addr, self.peer_tls.as_ref()).await
     }
 
     /// ADR-047 R3-13: what the shards that `peer` leads lack beside `node`.
@@ -210,9 +217,9 @@ impl ControlRaftRegistry {
 
     async fn leader(&self) -> Result<crate::storage_admin::AdminClient, Status> {
         let leader = self.store.raft().current_leader().await;
-        let addr = self.peers.iter().find(|(id, _)| Some(*id) == leader);
-        let (_, addr) = addr.ok_or_else(|| Status::unavailable("no control-plane leader"))?;
-        crate::storage_admin::open_admin_channel(addr, self.peer_tls.as_ref()).await
+        let addr = leader.and_then(|leader| self.addr_of(leader));
+        let addr = addr.ok_or_else(|| Status::unavailable("no control-plane leader"))?;
+        crate::storage_admin::open_admin_channel(&addr, self.peer_tls.as_ref()).await
     }
 
     /// This node's copy.
@@ -510,6 +517,25 @@ mod tests {
         let said = unconfirmed("SetNodeDraining", "no answer", Reach::Majority);
         let advice = "Look at `drain status` before you try again";
         assert!(said.message().ends_with(advice));
+    }
+
+    /// Whoever asks all nodes asks those there are, each where it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_came_later_is_asked_too() {
+        use super::super::access_keys::tests::access_keys_from;
+        let there = access_keys_from(std::sync::Arc::default()).await.registry;
+        let at = |id: u64, port: u16| (id, format!("localhost:{port}"));
+        let nodes = crate::cluster_nodes::answering([at(1, 1), at(2, 2)]);
+        let registry = ControlRaftRegistry::new(Arc::clone(&there.store), 1);
+        let registry = registry.with_forwarding(nodes.clone(), None);
+        assert_eq!(registry.other_nodes().collect::<Vec<_>>(), [2]);
+        let now = crate::cluster_nodes::with([at(1, 1), at(2, 20), at(3, 3)], |at, addr| {
+            at.admin = Some(addr);
+        });
+        nodes.replace(now);
+        assert_eq!(registry.other_nodes().collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(registry.addr_of(2).as_deref(), Some("localhost:20"));
+        assert_eq!(registry.addr_of(3).as_deref(), Some("localhost:3"));
     }
 
     /// ADR-051, `I-C2b`: what a cluster admin is shown is what removal goes by: the holds that

@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{NamespaceId, NodeId, OrgId};
 use kiseki_common::rights::NamespaceRights;
 use kiseki_composition::composition::CompositionStore;
@@ -66,7 +67,9 @@ pub(crate) struct ControlPlaneNamespaces {
     pub(crate) registry: Arc<ControlRaftRegistry>,
     pub(crate) audit: Arc<dyn ControlAuditRecorder>,
     pub(crate) raft_store: Arc<kiseki_log::RaftShardStore>,
-    pub(crate) active_nodes: Vec<NodeId>,
+    /// Who gets the shards of a new namespace.
+    pub(crate) nodes: ClusterNodes,
+    pub(crate) node_id: u64,
     /// openraft's `client_write` must run on the Raft runtime: on the host
     /// runtime it can deadlock with the leader's apply.
     pub(crate) raft_runtime: tokio::runtime::Handle,
@@ -133,6 +136,16 @@ fn first_touch_command(
         rights,
         name: Some(name),
     }
+}
+
+/// The nodes that the shards of a new namespace can be given to now. A server on its own, which
+/// has no list, is that one.
+fn who_gets_shards(nodes: &ClusterNodes, me: u64) -> Vec<NodeId> {
+    let nodes = nodes.who_may_get();
+    if nodes.is_empty() {
+        return vec![NodeId(me)];
+    }
+    nodes.ids().iter().copied().map(NodeId).collect()
 }
 
 /// The nodes a first touch may use, the shard's first leader in front. Only
@@ -278,7 +291,7 @@ impl NamespaceProvisioner for ControlPlaneNamespaces {
             let why = format!("namespace not created: {e}");
             GatewayError::ServiceUnavailable(why)
         })?;
-        let nodes = self.active_nodes.clone();
+        let nodes = who_gets_shards(&self.nodes, self.node_id);
         let action = creation(namespace_id, tenant_id, 1);
         let (control, registry) = (Arc::clone(&self.control), Arc::clone(&self.registry));
         let (audit, shards) = (Arc::clone(&self.audit), Arc::clone(&self.raft_store));
@@ -478,6 +491,16 @@ pub(crate) mod tests {
         assert_eq!(place(3, &[1, 2, 3]), n(&[3, 1, 2]));
     }
 
+    #[test]
+    fn a_node_that_came_later_gets_shards() {
+        let nodes = crate::cluster_nodes::numbered([1, 2]);
+        assert_eq!(who_gets_shards(&nodes, 1), [NodeId(1), NodeId(2)]);
+        nodes.replace((1..=3).map(|id| (id, Default::default())).collect());
+        let now = [NodeId(1), NodeId(2), NodeId(3)];
+        assert_eq!(who_gets_shards(&nodes, 1), now);
+        assert_eq!(who_gets_shards(&ClusterNodes::default(), 7), [NodeId(7)]);
+    }
+
     struct NoKeys;
 
     #[async_trait::async_trait]
@@ -509,7 +532,8 @@ pub(crate) mod tests {
             audit: recorder(Arc::clone(&audit) as _),
             raft_runtime: raft_store.raft_runtime_handle(),
             raft_store,
-            active_nodes: vec![NodeId(1)],
+            nodes: crate::cluster_nodes::numbered([1]),
+            node_id: 1,
             keys: Arc::new(NoKeys),
         };
         let bucket = new(default, OrgId(uuid::Uuid::from_u128(1)));

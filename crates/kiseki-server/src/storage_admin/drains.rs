@@ -35,7 +35,7 @@ impl StorageAdminGrpc {
             Status::failed_precondition("a server without a control-plane group drains no node")
         })?;
         control.leads().await?;
-        if !self.cluster_nodes.contains(&node) {
+        if !self.cluster_nodes.who_can_have().contains(node) {
             return Err(Status::not_found(format!("unknown node {node}")));
         }
         let current = control.store.catch_up(CATCH_UP_WAIT).await;
@@ -87,7 +87,8 @@ impl StorageAdminGrpc {
                 "node {node} drains already; nothing was changed"
             )));
         }
-        let (others, needed) = who_takes_over(&self.cluster_nodes, &draining, node);
+        let (others, needed) =
+            who_takes_over(self.cluster_nodes.who_may_get().ids(), &draining, node);
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         if !kiseki_control::node_drain_kernel::can_drain_node(count(others), 1, count(needed)) {
             self.audit_admin_action(
@@ -143,7 +144,7 @@ pub(crate) mod tests {
     ) -> StorageAdminGrpc {
         let kept = crate::cluster_control::maintenance::tests::alone().await;
         StorageAdminGrpc::for_tests()
-            .with_cluster((1..=nodes).collect(), 1)
+            .with_cluster(crate::cluster_nodes::numbered(1..=nodes), 1)
             .with_maintenance(kept)
             .with_audit(audit)
     }
@@ -214,6 +215,20 @@ pub(crate) mod tests {
         let refused = cancel(&grpc, 5).await.unwrap_err();
         assert_eq!(refused.code(), Code::Unavailable);
         assert_eq!(draining(&grpc).await, [5]);
+    }
+
+    /// `I-N4`: a node that came later can take over, and can itself be drained.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_came_later_counts_for_a_drain() {
+        let grpc = cluster(3, Arc::new(AuditLog::new())).await;
+        let refused = drain(&grpc, 3).await.unwrap_err();
+        assert!(refused.message().contains("DrainRefused"), "{refused}");
+        let unknown = drain(&grpc, 4).await.unwrap_err();
+        assert_eq!(unknown.code(), Code::NotFound);
+        let four = (1..=4).map(|id| (id, Default::default())).collect();
+        grpc.cluster_nodes.replace(four);
+        drain(&grpc, 4).await.expect("three others are there");
+        assert_eq!(draining(&grpc).await, [4]);
     }
 
     fn drains(node: u64) -> ControlCommand {

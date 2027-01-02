@@ -280,7 +280,7 @@ mod tests {
                 s3_addr: String::new(),
                 nfs_addr: String::new(),
                 metrics_addr: String::new(),
-                raft_peers: vec![],
+                nodes: Default::default(),
             },
             compositions: Some(Arc::new(compositions)),
             local_chunk_store: None,

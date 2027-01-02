@@ -69,7 +69,7 @@ impl Maker {
             keys,
             rights: Arc::new(rights),
             room: there.by.room.clone(),
-            nodes: vec![NodeId(1)],
+            nodes: crate::cluster_nodes::numbered([1]),
             node_id: 1,
             wait: Duration::from_secs(30),
             silent: Arc::default(),
@@ -414,7 +414,8 @@ async fn a_node_without_room_gets_no_shards() {
         "it is asked for all: {too_many}"
     );
     // It is started with another node, which is not there.
-    there.by.nodes.push(NodeId(2));
+    let two = (1..=2).map(|id| (id, Default::default())).collect();
+    there.by.nodes.replace(two);
     let away = "node 2 does not answer";
     for _ in 0..2 {
         there
@@ -463,7 +464,7 @@ async fn shards_begin_with_three_voters() {
         (9, 2, false),
         (9, 3, true),
     ] {
-        there.by.nodes = nodes(known);
+        there.by.nodes = crate::cluster_nodes::numbered(1..=known);
         let enough = there.by.are_enough(&nodes(take)).await;
         assert_eq!(enough.is_ok(), are, "{take} of {known}: {enough:?}");
     }
@@ -510,7 +511,7 @@ async fn who_votes_is_never_left_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_nodes_that_take_shards_take_turns() {
     let mut there = Maker::new().await;
-    there.by.nodes = vec![NodeId(3), NodeId(1), NodeId(2)];
+    there.by.nodes = crate::cluster_nodes::numbered([3, 1, 2]);
     // Two that are away, and one drains by now.
     let long_ago = Instant::now().checked_sub(AWAY).unwrap();
     there
@@ -587,4 +588,21 @@ async fn a_key_that_does_not_come_holds_up_nobody_else() {
     let made = tokio::time::timeout(Duration::from_secs(40), there.make("ours", 1)).await;
     made.expect("it waits for the other").unwrap();
     stuck.abort();
+}
+
+/// A node that came later counts: with one that takes shards out of two, a bucket waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_came_later_is_to_have_its_part() {
+    let maker = Maker::new().await;
+    let one = [NodeId(1)];
+    maker.by.are_enough(&one).await.unwrap();
+    let two = (1..=2).map(|id| (id, Default::default())).collect();
+    maker.by.nodes.replace(two);
+    let refused = maker.by.are_enough(&one).await.unwrap_err();
+    assert!(refused.message().contains("and 2 are needed"), "{refused}");
+    let map = maker.by.control.state().topology().await;
+    let both = maker
+        .by
+        .places(&map, &[1, 2].into(), NamespaceId(uuid::Uuid::nil()));
+    assert_eq!(both, [NodeId(1), NodeId(2)]);
 }

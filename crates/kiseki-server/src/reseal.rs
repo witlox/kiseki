@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use kiseki_chunk_cluster::reclaim::all_caught_up;
 use kiseki_chunk_cluster::reseal::{CannotSeal, Objects, Pace, Page, Resealer, Round, Sealing};
 use kiseki_chunk_cluster::ShardSource;
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{ChunkRef, CompositionId, OrgId, ShardId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::ChunkRefLocation;
@@ -37,8 +38,9 @@ const IDLE: Duration = Duration::from_secs(3600);
 /// The keys and the nodes that this node knows of.
 pub(crate) struct Here {
     pub(crate) gateway: Arc<InMemoryGateway>,
-    /// Those that it was started with, itself included.
-    pub(crate) nodes: Vec<u64>,
+    pub(crate) nodes: ClusterNodes,
+    /// This node. It counts, whatever the list says.
+    pub(crate) me: u64,
     pub(crate) control: Option<Arc<OpenRaftControlStore>>,
     pub(crate) closed: Closed,
 }
@@ -83,6 +85,24 @@ impl Closed {
     }
 }
 
+/// Every node that can have data, `me` included: those there are, with those that vote in the
+/// control plane, without those that are out for good.
+async fn who_can_hold(
+    nodes: &ClusterNodes,
+    me: u64,
+    control: Option<&OpenRaftControlStore>,
+) -> Vec<u64> {
+    let mut nodes: BTreeSet<u64> = nodes.who_can_have().ids().iter().copied().collect();
+    nodes.insert(me);
+    if let Some(control) = control {
+        nodes.extend(control.voters().into_iter().map(|(id, _)| id));
+        for gone in control.state().evicted_nodes().await {
+            nodes.remove(&gone.0);
+        }
+    }
+    nodes.into_iter().collect()
+}
+
 #[async_trait]
 impl Sealing for Here {
     fn seals_under(&self) -> Option<u64> {
@@ -90,14 +110,7 @@ impl Sealing for Here {
     }
 
     async fn nodes(&self) -> Result<Vec<u64>, String> {
-        let mut nodes: BTreeSet<u64> = self.nodes.iter().copied().collect();
-        if let Some(control) = &self.control {
-            nodes.extend(control.voters().into_iter().map(|(id, _)| id));
-            for gone in control.state().evicted_nodes().await {
-                nodes.remove(&gone.0);
-            }
-        }
-        Ok(nodes.into_iter().collect())
+        Ok(who_can_hold(&self.nodes, self.me, self.control.as_deref()).await)
     }
 
     async fn can_open(&self, tenant: OrgId, named: &ChunkRef) -> Result<(), CannotSeal> {

@@ -148,9 +148,9 @@ impl Look<'_> {
 
     /// `said`, as a link to the page of a node if its address is known.
     fn node(&self, id: u64, said: &str) -> Html {
-        let peers = &self.ui.node.node_info.raft_peers;
-        let host = peers.iter().find(|(peer, _)| *peer == id);
-        let host = host.and_then(|(_, addr)| addr.rsplit_once(':'));
+        let nodes = self.ui.node.node_info.nodes.who_can_have();
+        let host = nodes.raft().get(&id);
+        let host = host.and_then(|addr| addr.rsplit_once(':'));
         let Some((host, _)) = host else {
             return text(said);
         };
@@ -333,8 +333,9 @@ async fn hosts_out_for_good(look: &Look<'_>) -> BTreeSet<String> {
         return BTreeSet::new();
     };
     let out = state.evicted_nodes().await;
-    let peers = look.ui.node.node_info.raft_peers.iter();
-    let peers = peers.filter(|(id, _)| out.contains(&NodeId(*id)));
+    let nodes = look.ui.node.node_info.nodes.who_can_have();
+    let peers = nodes.raft().iter();
+    let peers = peers.filter(|(id, _)| out.contains(&NodeId(**id)));
     peers.map(|(_, addr)| host_of(addr).to_owned()).collect()
 }
 
@@ -419,8 +420,8 @@ async fn nodes(look: &Look<'_>) -> Html {
     let shards = look.shards().await;
     look.ui.node.see_this_node().await;
     let said = look.ui.node.aggregator.said().await;
-    let peers = look.ui.node.node_info.raft_peers.iter();
-    let known: Vec<u64> = peers.map(|(id, _)| *id).collect();
+    let known = look.ui.node.node_info.nodes.who_can_have();
+    let known = known.ids();
     let mut all: BTreeSet<u64> = known.iter().copied().collect();
     all.extend(draining.iter().chain(&evicted).map(|node| node.0));
 
@@ -556,10 +557,10 @@ async fn devices(look: &Look<'_>) -> Html {
     let mut page = Html::sentence(format!(
         "Each node has its own devices and pools. These are those of node {here}."
     ));
-    let others = look.ui.node.node_info.raft_peers.iter();
-    let others = others.filter(|(id, _)| *id != here);
+    let nodes = look.ui.node.node_info.nodes.who_can_have();
+    let others = nodes.ids().iter().filter(|id| **id != here);
     let others: Vec<_> = others
-        .map(|(id, _)| look.node(*id, &format!("Node {id}")).and(Html::fixed(" ")))
+        .map(|id| look.node(*id, &format!("Node {id}")).and(Html::fixed(" ")))
         .collect();
     if !others.is_empty() {
         let others = Html::fixed("The others: ").and(others.into_iter().collect());

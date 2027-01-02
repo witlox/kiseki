@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kiseki_audit::event::{AuditEvent, AuditEventType};
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{NodeId, OrgId, SequenceNumber};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_proto::v1 as pb;
@@ -2260,29 +2261,30 @@ mod forwarder_tests {
 /// any CA-signed certificate at the leader's address could acknowledge a
 /// record that was never committed (I-A1); this connector cannot.
 pub struct GrpcForwardTransport {
-    peers: HashMap<u64, String>,
+    /// Where the leader is, whoever it is.
+    nodes: ClusterNodes,
     /// `None` on a plaintext dev/test cluster (D39a).
     connector: Option<tokio_rustls::TlsConnector>,
     /// Sent as `declared_origin` on plaintext only: over mTLS the
     /// certificate is the origin.
     declared_origin: Option<String>,
+    /// By address: a node that is elsewhere by now is connected to anew.
     channels: tokio::sync::Mutex<
         HashMap<
-            u64,
+            String,
             pb::storage_admin_service_client::StorageAdminServiceClient<tonic::transport::Channel>,
         >,
     >,
 }
 
 impl GrpcForwardTransport {
-    /// A transport to `peers` (`(raft_id, "host:port")`, the management
-    /// addresses from `config::admin_forward_peers`), presenting this node's
-    /// certificate.
+    /// A transport to `nodes` (at their management addresses, see
+    /// `config::admin_forward_peers`), presenting this node's certificate.
     ///
     /// # Errors
-    /// The TLS material does not parse.
+    /// The TLS material does not parse, or an address does not.
     pub fn new(
-        peers: Vec<(u64, String)>,
+        nodes: ClusterNodes,
         ca_pem: &[u8],
         cert_pem: &[u8],
         key_pem: &[u8],
@@ -2297,11 +2299,9 @@ impl GrpcForwardTransport {
         tls.alpn_protocols = vec![b"h2".to_vec()];
         // A malformed address is a configuration error now, not 15 s of
         // retries per event later (review F5).
-        for (id, addr) in &peers {
-            peer_server_name(addr).map_err(|e| format!("peer {id}: {e}"))?;
-        }
+        check_addresses(&nodes)?;
         Ok(Self {
-            peers: peers.into_iter().collect(),
+            nodes,
             connector: Some(tokio_rustls::TlsConnector::from(Arc::new(tls))),
             declared_origin: None,
             channels: tokio::sync::Mutex::new(HashMap::new()),
@@ -2314,12 +2314,10 @@ impl GrpcForwardTransport {
     ///
     /// # Errors
     /// A malformed peer address.
-    pub fn plaintext(peers: Vec<(u64, String)>, fabric_id: String) -> Result<Self, String> {
-        for (id, addr) in &peers {
-            peer_server_name(addr).map_err(|e| format!("peer {id}: {e}"))?;
-        }
+    pub fn plaintext(nodes: ClusterNodes, fabric_id: String) -> Result<Self, String> {
+        check_addresses(&nodes)?;
         Ok(Self {
-            peers: peers.into_iter().collect(),
+            nodes,
             connector: None,
             declared_origin: Some(fabric_id),
             channels: tokio::sync::Mutex::new(HashMap::new()),
@@ -2369,17 +2367,29 @@ impl GrpcForwardTransport {
         pb::storage_admin_service_client::StorageAdminServiceClient<tonic::transport::Channel>,
         Status,
     > {
-        let mut channels = self.channels.lock().await;
-        if let Some(c) = channels.get(&leader) {
-            return Ok(c.clone());
-        }
-        let addr = self.peers.get(&leader).ok_or_else(|| {
+        let now = self.nodes.who_can_have();
+        let addr = now.get(leader).and_then(|at| at.admin.as_ref());
+        let addr = addr.ok_or_else(|| {
             Status::unavailable(format!("leader {leader} has no management address"))
         })?;
+        let mut channels = self.channels.lock().await;
+        if let Some(c) = channels.get(addr) {
+            return Ok(c.clone());
+        }
         let c = self.channel(addr)?;
-        channels.insert(leader, c.clone());
+        channels.insert(addr.clone(), c.clone());
         Ok(c)
     }
+}
+
+/// Whether each management address can be dialed.
+fn check_addresses(nodes: &ClusterNodes) -> Result<(), String> {
+    for (id, at) in nodes.who_can_have().iter() {
+        if let Some(addr) = &at.admin {
+            peer_server_name(addr).map_err(|e| format!("peer {id}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// The TLS server name of a `host:port` (or `[v6]:port`) peer address.
@@ -2410,19 +2420,7 @@ impl ForwardTransport for GrpcForwardTransport {
         req: pb::ForwardAuditEventRequest,
         timeout: std::time::Duration,
     ) -> Result<pb::ForwardAuditEventResponse, Status> {
-        let addr = self.peers.get(&leader).ok_or_else(|| {
-            Status::unavailable(format!("leader {leader} has no management address"))
-        })?;
-        let mut client = {
-            let mut channels = self.channels.lock().await;
-            if let Some(c) = channels.get(&leader) {
-                c.clone()
-            } else {
-                let c = self.channel(addr)?;
-                channels.insert(leader, c.clone());
-                c
-            }
-        };
+        let mut client = self.client(leader).await?;
         let mut req = req;
         if let Some(origin) = &self.declared_origin {
             req.declared_origin.clone_from(origin);
@@ -2581,7 +2579,7 @@ mod transport_tests {
     fn follower(pki: &Pki, port: u16) -> GrpcForwardTransport {
         let (cert, key) = pki.mint("spiffe://cluster/fabric/n3.example.org", false);
         GrpcForwardTransport::new(
-            vec![(1, format!("localhost:{port}"))],
+            crate::cluster_nodes::answering([(1, format!("localhost:{port}"))]),
             pki.ca.as_bytes(),
             cert.as_bytes(),
             key.as_bytes(),
@@ -2723,6 +2721,31 @@ mod transport_tests {
         );
     }
 
+    /// The leader was forwarded to before, and is elsewhere now. A node that came later leads.
+    #[tokio::test]
+    async fn a_record_goes_to_where_the_leader_is_now() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = Pki::new();
+        let server = "spiffe://cluster/fabric/n1.example.org";
+        let (before, then) = serve(&pki, server).await;
+        let (after, now) = serve(&pki, server).await;
+        let t = follower(&pki, before);
+        let wait = Duration::from_secs(5);
+        assert!(t.forward(1, request(1), wait).await.unwrap().applied);
+        let at = |ids: &[u64]| {
+            let at = ids.iter().map(|id| (*id, format!("localhost:{after}")));
+            crate::cluster_nodes::with(at.collect::<Vec<_>>(), |at, addr| at.admin = Some(addr))
+        };
+        t.nodes.replace(at(&[1, 2]));
+        assert!(t.forward(1, request(2), wait).await.unwrap().applied);
+        assert!(t.forward(2, request(3), wait).await.unwrap().applied);
+        let seen = |sink: &LeaderSink| {
+            let log = sink.log.lock().unwrap();
+            log.iter().map(|(_, _, seq)| *seq).collect::<Vec<_>>()
+        };
+        assert_eq!((seen(&then), seen(&now)), (vec![1], vec![2, 3]));
+    }
+
     /// Review F5: a peer address with no port, or a host that is no server
     /// name, is a configuration error at construction, not 15 s of retries.
     #[test]
@@ -2732,7 +2755,7 @@ mod transport_tests {
         let (cert, key) = pki.mint("spiffe://cluster/fabric/n3.example.org", false);
         let build = |addr: &str| {
             GrpcForwardTransport::new(
-                vec![(1, addr.to_owned())],
+                crate::cluster_nodes::answering([(1, addr.to_owned())]),
                 pki.ca.as_bytes(),
                 cert.as_bytes(),
                 key.as_bytes(),
@@ -2767,7 +2790,7 @@ mod transport_tests {
         let tls = follower(&pki, 1);
         assert_eq!(tls.declared_origin, None);
         let plain = GrpcForwardTransport::plaintext(
-            vec![(1, "localhost:1".into())],
+            crate::cluster_nodes::answering([(1, "localhost:1".into())]),
             "n3.example.org".into(),
         )
         .unwrap();
@@ -2797,7 +2820,7 @@ mod transport_tests {
                     .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
             );
             let t = GrpcForwardTransport::plaintext(
-                vec![(1, format!("localhost:{port}"))],
+                crate::cluster_nodes::answering([(1, format!("localhost:{port}"))]),
                 "n3.example.org".into(),
             )
             .unwrap();
@@ -2927,7 +2950,7 @@ mod transport_tests {
         let forwarder_for = |i: u64| {
             let (cert, key) = pki.mint(&format!("spiffe://cluster/fabric/{}", host(i)), false);
             let transport = GrpcForwardTransport::new(
-                grpc_peers.clone(),
+                crate::cluster_nodes::answering(grpc_peers.clone()),
                 pki.ca.as_bytes(),
                 cert.as_bytes(),
                 key.as_bytes(),
@@ -2982,7 +3005,7 @@ mod transport_tests {
             false,
         );
         let raw = GrpcForwardTransport::new(
-            grpc_peers.clone(),
+            crate::cluster_nodes::answering(grpc_peers.clone()),
             pki.ca.as_bytes(),
             cert.as_bytes(),
             key.as_bytes(),

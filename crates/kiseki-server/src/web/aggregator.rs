@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kiseki_common::cluster_nodes::{ClusterNodes, NodeAddresses};
 use kiseki_common::FjallStoreTier;
 use tokio::sync::RwLock;
 
@@ -158,7 +159,7 @@ pub struct MetricsAggregator {
     /// This node.
     me: u64,
     /// Each node of the cluster, this one too, and where its metrics are.
-    nodes: Vec<(u64, String)>,
+    nodes: ClusterNodes,
 }
 
 impl MetricsAggregator {
@@ -172,13 +173,13 @@ impl MetricsAggregator {
             stale_threshold: Duration::from_secs(interval_secs) + ANSWER_WITHIN * 3,
             local_addr,
             me: 0,
-            nodes: Vec::new(),
+            nodes: ClusterNodes::default(),
         }
     }
 
-    /// For node `me` of a cluster. `nodes`: where the metrics of each are, those of `me` too.
+    /// For node `me` of a cluster of `nodes`, `me` among them.
     #[must_use]
-    pub fn with_nodes(mut self, me: u64, nodes: Vec<(u64, String)>) -> Self {
+    pub fn with_nodes(mut self, me: u64, nodes: ClusterNodes) -> Self {
         self.me = me;
         self.nodes = nodes;
         self
@@ -211,13 +212,23 @@ impl MetricsAggregator {
 
     /// Asks all others at once: one that hangs does not make what is known of the others old.
     pub async fn scrape(&self) {
-        let others = self.addresses().filter(|addr| *addr != self.local_addr);
-        futures::future::join_all(others.map(|peer| self.scrape_peer(peer))).await;
+        let mut others = self.addresses();
+        others.remove(&self.local_addr);
+        futures::future::join_all(others.iter().map(|peer| self.scrape_peer(peer))).await;
+        // Of a node that is not one of the cluster any more nothing is shown.
+        let mut cache = self.snapshots.write().await;
+        cache.retain(|addr, _| *addr == self.local_addr || others.contains(addr));
     }
 
-    fn addresses(&self) -> impl Iterator<Item = &str> {
-        let all: BTreeSet<_> = self.nodes.iter().map(|(_, addr)| addr.as_str()).collect();
-        all.into_iter()
+    fn addresses(&self) -> BTreeSet<String> {
+        self.by_node().into_iter().map(|(_, addr)| addr).collect()
+    }
+
+    /// Where the metrics of each node are.
+    fn by_node(&self) -> Vec<(u64, String)> {
+        let nodes = self.nodes.who_can_have();
+        let of = |(id, at): (u64, &NodeAddresses)| Some((id, at.metrics.clone()?));
+        nodes.iter().filter_map(of).collect()
     }
 
     /// Scrape a single peer and cache the result.
@@ -247,8 +258,9 @@ impl MetricsAggregator {
             }
             s
         });
-        let unasked = self.addresses().filter(|addr| !cache.contains_key(*addr));
-        let unasked = unasked.map(|addr| NodeSnapshot::new(addr, Says::NotAsked, None, now));
+        let unasked = self.addresses().into_iter();
+        let unasked = unasked.filter(|addr| !cache.contains_key(addr));
+        let unasked = unasked.map(|addr| NodeSnapshot::new(&addr, Says::NotAsked, None, now));
         known.chain(unasked).collect()
     }
 
@@ -256,15 +268,16 @@ impl MetricsAggregator {
     /// with several nodes only this one can be.
     pub async fn said(&self) -> BTreeMap<u64, Says> {
         let all = self.all_snapshots().await;
+        let nodes = self.by_node();
         let of = |(id, addr): &(u64, String)| {
-            let same = self.nodes.iter().filter(|(_, other)| other == addr);
+            let same = nodes.iter().filter(|(_, other)| other == addr);
             if same.count() > 1 && *id != self.me {
                 return None;
             }
             let node = all.iter().find(|node| node.address == *addr)?;
             Some((*id, node.says))
         };
-        self.nodes.iter().filter_map(of).collect()
+        nodes.iter().filter_map(of).collect()
     }
 
     /// Get the cluster-wide summary (aggregated across all nodes).
@@ -456,6 +469,12 @@ fn extract_path(url: &str) -> String {
 mod tests {
     use super::*;
 
+    fn with_metrics(at: impl IntoIterator<Item = (u64, String)>) -> ClusterNodes {
+        ClusterNodes::new(crate::cluster_nodes::with(at, |at, addr| {
+            at.metrics = Some(addr);
+        }))
+    }
+
     #[test]
     fn parse_summary_extracts_metrics() {
         let text = r#"
@@ -521,7 +540,7 @@ kiseki_shard_delta_count{shard="shard-2"} 200
             hanging.push(listener);
         }
         let agg = MetricsAggregator::new("127.0.0.1:9090".into(), 10)
-            .with_nodes(0, (1..).zip(peers).collect());
+            .with_nodes(0, with_metrics((1..).zip(peers)));
         // In seconds, and not by `ANSWER_WITHIN`, which is what this is about.
         let asked = tokio::time::timeout(Duration::from_secs(10), agg.scrape()).await;
         asked.expect("one that hangs holds up all");
@@ -551,10 +570,36 @@ kiseki_shard_delta_count{shard="shard-2"} 200
         assert!(seen.healthy && seen.gives_no_figures(), "{seen:?}");
     }
 
+    /// One that came later is shown, and one that is no node of the cluster any more is not.
+    #[tokio::test]
+    async fn the_page_shows_the_nodes_there_are_now() {
+        let nodes = with_metrics([(1, "a:1".into()), (2, "127.0.0.1:1".into())]);
+        let agg = MetricsAggregator::new("a:1".into(), 10).with_nodes(1, nodes.clone());
+        agg.update_local(String::new(), true).await;
+        agg.scrape().await;
+        assert_eq!(
+            agg.said().await,
+            [(1, Says::Well), (2, Says::Nothing)].into()
+        );
+        let now = [(1, "a:1".into()), (3, "127.0.0.1:2".into())];
+        nodes.replace(crate::cluster_nodes::with(now, |at, addr| {
+            at.metrics = Some(addr);
+        }));
+        assert_eq!(
+            agg.said().await,
+            [(1, Says::Well), (3, Says::NotAsked)].into()
+        );
+        agg.scrape().await;
+        let shown = agg.all_snapshots().await;
+        let mut shown: Vec<_> = shown.iter().map(|node| node.address.as_str()).collect();
+        shown.sort_unstable();
+        assert_eq!(shown, ["127.0.0.1:2", "a:1"]);
+    }
+
     #[tokio::test]
     async fn a_node_that_nobody_has_asked_is_known_to_be_there() {
         let nodes = vec![(1, "a:1".into()), (2, "b:1".into()), (3, "b:1".into())];
-        let agg = MetricsAggregator::new("a:1".into(), 10).with_nodes(1, nodes);
+        let agg = MetricsAggregator::new("a:1".into(), 10).with_nodes(1, with_metrics(nodes));
         agg.update_local(String::new(), true).await;
         let summary = agg.cluster_summary().await;
         assert_eq!((summary.healthy_nodes, summary.total_nodes), (1, 2));

@@ -23,6 +23,7 @@ mod cli;
 mod clock_watch;
 mod closing;
 pub(crate) mod cluster_control;
+mod cluster_nodes;
 mod config;
 pub(crate) mod control_audit;
 pub(crate) mod devices;

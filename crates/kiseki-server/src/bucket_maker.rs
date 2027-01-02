@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_composition::naming::{NameKey, NameKeySource};
 use kiseki_composition::rights::SealedRecord;
@@ -47,8 +48,8 @@ pub(crate) struct BucketMaker {
     pub(crate) keys: Arc<dyn NameKeySource>,
     pub(crate) rights: Arc<KeptRights>,
     pub(crate) room: Room,
-    /// Those that this node was started with. Only they get shards, as from a client.
-    pub(crate) nodes: Vec<NodeId>,
+    /// Only they get shards, as from a client.
+    pub(crate) nodes: ClusterNodes,
     pub(crate) node_id: u64,
     /// How long the shards may take to elect their leaders.
     pub(crate) wait: Duration,
@@ -215,7 +216,9 @@ impl BucketMaker {
         let map = self.control.state().topology().await;
         let voters = self.control.voters().into_iter().map(|(id, _)| id);
         let voters: BTreeSet<u64> = voters.collect();
-        let known = self.nodes.iter().map(|node| node.0);
+        // That of the registry are all nodes. Who takes shards must be among them anyhow.
+        let known = self.nodes.who_may_get();
+        let known = known.ids().iter().copied();
         let known = known.chain(self.registry.other_nodes());
         let mut others: BTreeSet<u64> = known.chain(voters.iter().copied()).collect();
         others.remove(&self.node_id);
@@ -247,14 +250,20 @@ impl BucketMaker {
         let is_fit = |node: &NodeId| {
             answered.contains(&node.0) && takes_leadership(map.draining.contains(node))
         };
-        in_turn(self.nodes.iter().copied().filter(is_fit), namespace)
+        let nodes = self.nodes.who_may_get();
+        let nodes = nodes.ids().iter().copied().map(NodeId);
+        in_turn(nodes.filter(is_fit), namespace)
     }
 
     /// Each shard is to have three voters, or as many as there are nodes. With fewer it would stay
     /// like that, and stop with the first node that does.
     async fn are_enough(&self, nodes: &[NodeId]) -> Result<(), Status> {
         let map = self.control.state().topology().await;
-        let there = self.nodes.iter().filter(|node| !map.evicted.contains(node));
+        let all = self.nodes.who_may_get();
+        let there = all
+            .ids()
+            .iter()
+            .filter(|n| !map.evicted.contains(&NodeId(**n)));
         let (takes, needs) = (nodes.len(), there.count().clamp(1, 3));
         if takes >= needs {
             return Ok(());

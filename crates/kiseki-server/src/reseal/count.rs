@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use kiseki_chunk::{AsyncChunkOps, SealedUnder};
 use kiseki_chunk_cluster::reseal::Sealing;
 use kiseki_chunk_cluster::ShardSource;
+use kiseki_common::cluster_nodes::Nodes;
 use kiseki_common::ids::{ChunkId, OrgId, ShardId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_control::iam::wall_clock_ms;
@@ -350,20 +351,17 @@ impl KeyStatus {
         &self,
         retirement: uuid::Uuid,
         me: u64,
-        at: &[(u64, String)],
+        at: &Nodes,
     ) -> Result<SystemKeysLeftResponse, String> {
         let cluster = self.cluster.get();
         let (control, sealing) = cluster.ok_or("this node has no control plane")?;
         let current = control.catch_up(CATCH_UP_WAIT).await;
         current.map_err(|e| e.to_string())?;
         let nodes = sealing.nodes().await?;
-        let addr_of = |node| at.iter().filter(move |(id, _)| *id == node);
+        let addr_of = |node| at.get(node)?.admin.clone();
         let named = nodes.into_iter().map(|node| KnownNode {
             node_id: node,
-            addr: addr_of(node)
-                .map(|(_, at)| at.clone())
-                .next()
-                .unwrap_or_default(),
+            addr: addr_of(node).unwrap_or_default(),
         });
         Ok(SystemKeysLeftResponse {
             node_id: me,

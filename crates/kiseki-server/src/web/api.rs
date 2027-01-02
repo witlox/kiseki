@@ -75,14 +75,14 @@ impl UiState {
     }
 }
 
-/// Static node identity exposed via `/cluster/info`.
-#[derive(Clone, serde::Serialize)]
+/// Who this node is, and who there is beside it, as `/cluster/info` shows.
+#[derive(Clone)]
 pub struct NodeInfo {
     pub node_id: u64,
     pub s3_addr: String,
     pub nfs_addr: String,
     pub metrics_addr: String,
-    pub raft_peers: Vec<(u64, String)>,
+    pub nodes: kiseki_common::cluster_nodes::ClusterNodes,
 }
 
 /// One row in the `/cluster/info` `shards` array (ADR-008 rev 2).
@@ -380,16 +380,12 @@ async fn cluster_info(State(state): State<UiState>) -> impl IntoResponse {
                 let lid = info.leader.map(|n| n.0);
                 // Resolve leader's S3 address from the peer list.
                 let leader_s3 = lid.and_then(|id| {
-                    state
-                        .node_info
-                        .raft_peers
-                        .iter()
-                        .find(|(pid, _)| *pid == id)
-                        .map(|(_, addr)| {
-                            // Raft addr is host:raft_port → S3 is host:9000
-                            let host = addr.split(':').next().unwrap_or("127.0.0.1");
-                            format!("{host}:9000")
-                        })
+                    let nodes = state.node_info.nodes.who_can_have();
+                    nodes.raft().get(&id).map(|addr| {
+                        // Raft addr is host:raft_port → S3 is host:9000
+                        let host = addr.split(':').next().unwrap_or("127.0.0.1");
+                        format!("{host}:9000")
+                    })
                 });
                 (lid, leader_s3)
             }
@@ -407,9 +403,9 @@ async fn cluster_info(State(state): State<UiState>) -> impl IntoResponse {
         .unwrap_or("9090")
         .to_owned();
 
-    let peers: Vec<PeerInfoJson> = state
-        .node_info
-        .raft_peers
+    let nodes = state.node_info.nodes.who_can_have();
+    let peers: Vec<PeerInfoJson> = nodes
+        .raft()
         .iter()
         .map(|(id, addr)| {
             let host = addr.split(':').next().unwrap_or("127.0.0.1");
@@ -451,12 +447,12 @@ async fn build_shards_from_state(state: &UiState) -> Vec<ShardInfoJson> {
     };
     let snapshot = cluster_control.snapshot().await;
 
+    let nodes = state.node_info.nodes.who_can_have();
     // Build the (node_id → "host:port") map for `leader_data_addr`
     // resolution. Convention: native data port is 9100 (matches
     // `KISEKI_DATA_ADDR` default + `node_info_from_plan`).
-    let peer_data_addrs: std::collections::HashMap<u64, String> = state
-        .node_info
-        .raft_peers
+    let peer_data_addrs: std::collections::HashMap<u64, String> = nodes
+        .raft()
         .iter()
         .map(|(id, addr)| {
             let host = addr.split(':').next().unwrap_or("127.0.0.1");
@@ -1137,7 +1133,10 @@ mod cluster_info_rev2_tests {
                 s3_addr: "10.0.0.1:9000".to_owned(),
                 nfs_addr: "10.0.0.1:2049".to_owned(),
                 metrics_addr: "10.0.0.1:9090".to_owned(),
-                raft_peers: peers,
+                nodes: peers
+                    .into_iter()
+                    .collect::<std::collections::BTreeMap<_, _>>()
+                    .into(),
             },
             compositions: None,
             local_chunk_store: None,
@@ -1228,7 +1227,7 @@ mod cluster_info_rev2_tests {
                 s3_addr: "10.0.0.1:9000".to_owned(),
                 nfs_addr: "10.0.0.1:2049".to_owned(),
                 metrics_addr: "10.0.0.1:9090".to_owned(),
-                raft_peers: vec![],
+                nodes: Default::default(),
             },
             compositions: None,
             local_chunk_store: None,
@@ -1319,7 +1318,7 @@ mod ui_router_auth_tests {
                 s3_addr: "10.0.0.1:9000".to_owned(),
                 nfs_addr: "10.0.0.1:2049".to_owned(),
                 metrics_addr: "10.0.0.1:9090".to_owned(),
-                raft_peers: vec![],
+                nodes: Default::default(),
             },
             compositions: None,
             local_chunk_store: None,
@@ -1649,7 +1648,7 @@ mod admin_inspect_composition_tests {
                 s3_addr: "10.0.0.1:9000".to_owned(),
                 nfs_addr: "10.0.0.1:2049".to_owned(),
                 metrics_addr: "10.0.0.1:9090".to_owned(),
-                raft_peers: vec![],
+                nodes: Default::default(),
             },
             compositions: Some(store),
             local_chunk_store: None,

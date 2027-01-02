@@ -358,7 +358,8 @@ mod tests {
         };
         let alone = std::collections::BTreeMap::new();
         let group = kiseki_audit::raft::OpenRaftAuditStore::new(1, &alone, None);
-        let others = crate::audit_forward::GrpcForwardTransport::plaintext(Vec::new(), "n".into());
+        let others =
+            crate::audit_forward::GrpcForwardTransport::plaintext(Default::default(), "n".into());
         let telling = Telling {
             way: ToTheLeader {
                 group: Arc::new(group.await.unwrap()),

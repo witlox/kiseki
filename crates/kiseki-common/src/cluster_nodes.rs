@@ -154,6 +154,13 @@ impl From<BTreeMap<u64, String>> for ClusterNodes {
     }
 }
 
+/// See above.
+impl From<&BTreeMap<u64, String>> for ClusterNodes {
+    fn from(raft: &BTreeMap<u64, String>) -> Self {
+        raft.clone().into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

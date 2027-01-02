@@ -696,7 +696,9 @@ mod tests {
         let driver = SplitDriver {
             store: Arc::clone(&store),
             control: Arc::clone(&control),
-            registry: Arc::new(registry.with_forwarding(asked.to_vec(), None)),
+            registry: Arc::new(
+                registry.with_forwarding(crate::cluster_nodes::answering(asked.to_vec()), None),
+            ),
             audit: Arc::new(kiseki_audit::store::AuditLog::new()),
             node_id: id,
         };

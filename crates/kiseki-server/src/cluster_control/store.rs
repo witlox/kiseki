@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{NodeId, OrgId, ShardId};
 use kiseki_log::counts::ClosedShard;
 use kiseki_raft::{
@@ -218,34 +219,36 @@ impl ApplyHook for NoopApplyHook {
 /// `SetNodeDraining`, so every node's MDS recalls its own layouts.
 pub struct PnfsDrainRecall {
     mgr: Arc<kiseki_gateway::pnfs::MdsLayoutManager>,
-    ds_by_node: std::collections::BTreeMap<u64, String>,
+    nodes: ClusterNodes,
 }
 
 impl PnfsDrainRecall {
-    /// Build from the manager and each node's DS address.
-    pub fn new(
-        mgr: Arc<kiseki_gateway::pnfs::MdsLayoutManager>,
-        ds_by_node: std::collections::BTreeMap<u64, String>,
-    ) -> Self {
-        Self { mgr, ds_by_node }
+    /// Build from the manager and the nodes, each with its DS address.
+    pub fn new(mgr: Arc<kiseki_gateway::pnfs::MdsLayoutManager>, nodes: ClusterNodes) -> Self {
+        Self { mgr, nodes }
+    }
+
+    fn ds_of(&self, node: u64) -> Option<String> {
+        self.nodes.who_can_have().get(node)?.ds.clone()
     }
 
     /// Recall every layout naming `node`'s DS. Returns how many.
     pub fn on_drain(&self, node: u64, now_ms: u64) -> usize {
-        let Some(addr) = self.ds_by_node.get(&node) else {
+        let Some(addr) = self.ds_of(node) else {
             tracing::warn!(
                 node,
                 "drain: no pNFS DS address known for node; nothing recalled"
             );
             return 0;
         };
-        self.mgr.recall_for_node(NodeId(node), addr, now_ms, now_ms)
+        self.mgr
+            .recall_for_node(NodeId(node), &addr, now_ms, now_ms)
     }
 
     /// `node`'s drain was cancelled: new layouts may name its DS again.
     pub fn on_undrain(&self, node: u64) {
-        if let Some(addr) = self.ds_by_node.get(&node) {
-            self.mgr.ds_drain_cancelled(addr);
+        if let Some(addr) = self.ds_of(node) {
+            self.mgr.ds_drain_cancelled(&addr);
         }
     }
 
@@ -253,10 +256,13 @@ impl PnfsDrainRecall {
     /// snapshot install or the attach at boot delivers it: every known
     /// node in the set is recalled and excluded, every other is readmitted.
     pub fn sync(&self, draining: &std::collections::BTreeSet<u64>, now_ms: u64) {
-        for (node, addr) in &self.ds_by_node {
-            if draining.contains(node) {
-                self.mgr
-                    .recall_for_node(NodeId(*node), addr, now_ms, now_ms);
+        let nodes = self.nodes.who_can_have();
+        let with_ds = nodes
+            .iter()
+            .filter_map(|(id, at)| Some((id, at.ds.as_ref()?)));
+        for (node, addr) in with_ds {
+            if draining.contains(&node) {
+                self.mgr.recall_for_node(NodeId(node), addr, now_ms, now_ms);
             } else {
                 self.mgr.ds_drain_cancelled(addr);
             }
@@ -739,7 +745,8 @@ pub struct OpenRaftControlStore {
     raft: Raft<C, ControlStateMachine>,
     /// Raft transport address per node, for the I-CS2 `read_index` aux RPC
     /// to the control-plane leader.
-    peers: BTreeMap<u64, String>,
+    /// Where the leader is, whoever it is.
+    nodes: ClusterNodes,
     /// This node's Raft id.
     node_id: u64,
     /// The disk that it keeps the log on.
@@ -816,7 +823,7 @@ impl OpenRaftControlStore {
     /// * `peers` — full peer list (including this node). Always
     ///   uses the multiplexed TCP transport (ADR-041); the runtime
     ///   only constructs this store in multi-node mode (gate:
-    ///   `cfg.raft_peers.len() > 1`), so there is no single-node
+    ///   `KISEKI_RAFT_PEERS` names several nodes), so there is no single-node
     ///   stub-network branch.
     /// * `data_dir` — when `Some`, the Raft log is persisted to
     ///   `<dir>/raft/cluster_control/` so the control-plane
@@ -838,7 +845,7 @@ impl OpenRaftControlStore {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         node_id: u64,
-        peers: &BTreeMap<u64, String>,
+        nodes: impl Into<ClusterNodes>,
         data_dir: Option<&std::path::Path>,
         registry: &RegistryHandle,
         apply_hook: Arc<dyn ApplyHook>,
@@ -847,6 +854,7 @@ impl OpenRaftControlStore {
         shard_map: Option<Arc<kiseki_control::shard_topology::NamespaceShardMapStore>>,
         reclaim_fence: Option<Arc<kiseki_chunk::ReclaimFence>>,
     ) -> Result<Self, std::io::Error> {
+        let nodes = nodes.into();
         let config = KisekiRaftConfig::default_config();
         let disk = registry.disk();
         // State machine owns the apply hook — fires from inside
@@ -958,7 +966,8 @@ impl OpenRaftControlStore {
             group: CONTROL_RAFT_GROUP_ID,
             node: node_id,
             disk,
-            voters: peers.clone(),
+            // Who votes is settled at the start: a node that comes later gets no seat by this.
+            voters: nodes.who_can_have().raft().clone(),
             begins: bootstrap,
             seats: data_dir.map(|dir| dir.join("raft").join("cluster_control.voters")),
             tls: None,
@@ -968,7 +977,7 @@ impl OpenRaftControlStore {
 
         Ok(Self {
             raft,
-            peers: peers.clone(),
+            nodes,
             node_id,
             disk,
             left,
@@ -1001,8 +1010,9 @@ impl OpenRaftControlStore {
                 .await
                 .ok_or_else(|| std::io::Error::other("control plane: ReadIndex failed"));
         }
-        let addr = self
-            .peers
+        let nodes = self.nodes.who_can_have();
+        let addr = nodes
+            .raft()
             .get(&leader)
             .ok_or_else(|| std::io::Error::other("control plane: no address for the leader"))?;
         kiseki_log::intent_sync::fetch_read_index(addr, CONTROL_RAFT_GROUP_ID, None).await
@@ -1505,9 +1515,10 @@ mod tests {
         );
         let recall = PnfsDrainRecall::new(
             Arc::clone(&mgr),
-            (1u64..=3)
-                .zip(addrs.iter().map(|a| (*a).to_owned()))
-                .collect(),
+            ClusterNodes::new(crate::cluster_nodes::with(
+                (1..=3).zip(addrs.iter().map(|a| (*a).to_owned())),
+                |at, addr| at.ds = Some(addr),
+            )),
         );
         assert_eq!(recall.on_drain(9, 2_000), 0, "unknown node recalls nothing");
         // Through the production apply hook: a replicated drain of node 2
@@ -1559,11 +1570,40 @@ mod tests {
         ));
         let recall = PnfsDrainRecall::new(
             Arc::clone(&mgr),
-            (1u64..=3)
-                .zip(addrs.iter().map(|a| (*a).to_owned()))
-                .collect(),
+            ClusterNodes::new(crate::cluster_nodes::with(
+                (1..=3).zip(addrs.iter().map(|a| (*a).to_owned())),
+                |at, addr| at.ds = Some(addr),
+            )),
         );
         (mgr, recall)
+    }
+
+    /// A drain finds the layouts of a node by where its data server is now.
+    #[test]
+    fn a_drain_of_a_node_that_came_later_recalls_its_layouts() {
+        use kiseki_gateway::pnfs::LayoutIoMode;
+        let addrs = ["10.0.0.1:2052", "10.0.0.2:2052", "10.0.0.3:2052"];
+        let (mgr, recall) = three_ds_manager(&addrs);
+        let two = |at: [&str; 2]| {
+            let at = (1..).zip(at.map(str::to_owned));
+            crate::cluster_nodes::with(at, |at, addr| at.ds = Some(addr))
+        };
+        recall.nodes.replace(two(["10.0.0.1:2052", "10.9.9.9:1"]));
+        let _ = mgr.layout_get(
+            OrgId(Uuid::from_u128(1)),
+            kiseki_common::ids::NamespaceId(Uuid::from_u128(2)),
+            kiseki_common::ids::CompositionId(Uuid::from_u128(13)),
+            0,
+            3 * 1_048_576,
+            LayoutIoMode::Read,
+            1_000,
+        );
+        assert_eq!(recall.on_drain(2, 2_000), 0, "no layout names its address");
+        assert_eq!(recall.on_drain(3, 2_000), 0, "there is no node 3");
+        recall
+            .nodes
+            .replace(two(["10.0.0.1:2052", "10.0.0.2:2052"]));
+        assert_eq!(recall.on_drain(2, 2_000), 1);
     }
 
     /// I-PN6: a drain learned by snapshot install, or applied before the
