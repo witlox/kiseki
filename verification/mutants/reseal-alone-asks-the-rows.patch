@@ -1,10 +1,10 @@
 --- a/crates/kiseki-chunk-cluster/src/reseal.rs
 +++ b/crates/kiseki-chunk-cluster/src/reseal.rs
-@@ -300,7 +300,7 @@
+@@ -331,7 +331,7 @@
  
      /// A server without others has each chunk itself, and may count no references.
      fn is_alone(&self) -> bool {
--        self.store.peers.is_empty() && self.store.cfg.cluster_nodes.is_empty()
+-        self.store.is_alone()
 +        false
      }
  

@@ -1,14 +1,13 @@
-diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -791,12 +791,7 @@
-     install_raft_tls(cfg.tls.as_ref())?;
+@@ -1036,12 +1036,7 @@
      // D38b S3b: the peer list and this node's own certificate are checked
      // before any Raft group joins.
+     let set_peers = cfg.peers_as_set_at_start();
 -    startup_peer_verdicts(
 -        cfg.tls.as_ref(),
 -        cfg.node_id,
--        &cfg.raft_peers,
+-        set_peers,
 -        kiseki_common::profile::Profile::from_env()?.is_production(),
 -    )?;
 +    let _ = startup_peer_verdicts; // MUTANT: the verdicts are not run

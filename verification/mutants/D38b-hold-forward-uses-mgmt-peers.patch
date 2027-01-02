@@ -1,11 +1,11 @@
---- a/crates/kiseki-server/src/runtime.rs
-+++ b/crates/kiseki-server/src/runtime.rs
-@@ -3185,7 +3185,7 @@
-                 cfg.node_id,
-             )
-             .with_forwarding(
--                admin_peers.clone(),
-+                cfg.fabric_peers.clone(),
-                 cfg.tls.as_ref().map(peer_client_tls).transpose()?,
-             ),
-         )),
+--- a/crates/kiseki-server/src/cluster_nodes.rs
++++ b/crates/kiseki-server/src/cluster_nodes.rs
+@@ -48,7 +48,7 @@
+     let at = |(id, raft): &(u64, String)| {
+         let derived = runtime::fabric_addr_from_raft_peer(raft, data_port);
+         let at = NodeAddresses {
+-            admin: of(&admin, *id),
++            admin: of(&cfg.fabric_peers, *id).or(of(&admin, *id).and(Some(derived.clone()))),
+             data: if data_addrs.is_empty() {
+                 Some(derived.clone())
+             } else {

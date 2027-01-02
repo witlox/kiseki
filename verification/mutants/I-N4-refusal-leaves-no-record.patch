@@ -1,7 +1,7 @@
 --- a/crates/kiseki-server/src/storage_admin/drains.rs
 +++ b/crates/kiseki-server/src/storage_admin/drains.rs
-@@ -86,8 +86,9 @@
-         let (others, needed) = who_takes_over(&self.cluster_nodes, &draining, node);
+@@ -91,8 +91,9 @@
+             who_takes_over(self.cluster_nodes.who_may_get().ids(), &draining, node);
          let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
          if !kiseki_control::node_drain_kernel::can_drain_node(count(others), 1, count(needed)) {
 +            let _ = admin;

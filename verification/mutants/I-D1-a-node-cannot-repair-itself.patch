@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -2332,7 +2332,7 @@
-             .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),
-     );
-     let scrub_repairer: Arc<dyn kiseki_chunk_cluster::Repairer> =
--        Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&peers_and_self));
-+        Arc::new(kiseki_chunk_cluster::FabricRepairer::new(&fabric_peers_for_scrub));
-     let scrub_scheduler = Arc::new(
-         kiseki_chunk_cluster::ScrubScheduler::new(
-             scrub_log,
+@@ -2389,7 +2389,7 @@
+         let oracle =
+             kiseki_chunk_cluster::FabricAvailabilityOracle::following(fabric_peers.clone());
+         let repairer = kiseki_chunk_cluster::FabricRepairer::following(fabric_peers.clone());
+-        let repairer = Arc::new(repairer.with_own(cfg.node_id, own.ok()));
++        let repairer = Arc::new(repairer.with_own(cfg.node_id, own.ok().filter(|_| false)));
+         let evacuation = crate::drain_driver::ChunkEvacuation {
+             nodes: nodes.clone(),
+             oracle: Arc::new(oracle.with_local(cfg.node_id, Arc::clone(&local_chunk_store))),

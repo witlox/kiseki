@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/reseal/count.rs
 +++ b/crates/kiseki-server/src/reseal/count.rs
-@@ -355,7 +355,7 @@
+@@ -356,7 +356,7 @@
          let cluster = self.cluster.get();
          let (control, sealing) = cluster.ok_or("this node has no control plane")?;
          let current = control.catch_up(CATCH_UP_WAIT).await;
 -        current.map_err(|e| e.to_string())?;
 +        let _ = current;
          let nodes = sealing.nodes().await?;
-         let addr_of = |node| at.iter().filter(move |(id, _)| *id == node);
+         let addr_of = |node| at.get(node)?.admin.clone();
          let named = nodes.into_iter().map(|node| KnownNode {

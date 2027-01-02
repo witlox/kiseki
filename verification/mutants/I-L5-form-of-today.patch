@@ -1,11 +1,11 @@
 --- a/crates/kiseki-chunk-cluster/src/lib.rs
 +++ b/crates/kiseki-chunk-cluster/src/lib.rs
-@@ -302,7 +302,7 @@
-             min_acks: self.cfg.min_acks,
-             strategy: self.cfg.ec_strategy,
-         };
+@@ -331,7 +331,7 @@
+     /// cluster stores a chunk today.
+     fn stored_at(&self, chunk_id: &ChunkId, place: &[u64]) -> Stored {
+         let (today, now) = self.today();
 -        let form = crate::defaults::stored_as(place.len(), today);
 +        let form = today;
-         let placement = if place.is_empty() {
-             self.ec_placement(chunk_id, form.strategy.total_fragments())
-         } else {
+         let placement = match now {
+             _ if !place.is_empty() => place.to_vec(),
+             Some(now) if !now.is_alone() => now.place(chunk_id),

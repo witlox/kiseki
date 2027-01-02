@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/s3_identity.rs
 +++ b/crates/kiseki-gateway/src/s3_identity.rs
-@@ -182,7 +182,7 @@
-         peers: &'a HashMap<u64, String>,
-     ) -> &'a HashMap<u64, String> {
-         static NOWHERE: LazyLock<HashMap<u64, String>> = LazyLock::new(HashMap::new);
--        if self.signed.is_some() {
-+        if false {
-             &NOWHERE
-         } else {
-             peers
+@@ -345,7 +345,7 @@
+     /// Where the request can be sent instead: a signed one nowhere, since the
+     /// name of the host is signed too (ADR-058 D4).
+     pub(crate) fn redirects<'a>(&self, peers: &'a S3Peers) -> Option<&'a S3Peers> {
+-        self.signed.is_none().then_some(peers)
++        Some(peers)
+     }
+ }
+ 

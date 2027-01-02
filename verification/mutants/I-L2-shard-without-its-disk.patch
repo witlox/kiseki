@@ -1,7 +1,6 @@
-diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -1303,7 +1303,7 @@
+@@ -1400,7 +1400,7 @@
                  let mut last_err: Option<LogError> = None;
                  for attempt in 1..=tries {
                      match OpenRaftLogStore::open(
@@ -9,4 +8,4 @@ diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/r
 +                        (node_id, disk.filter(|_| false)),
                          shard_id,
                          tenant_id,
-                         &peers,
+                         nodes.raft(),

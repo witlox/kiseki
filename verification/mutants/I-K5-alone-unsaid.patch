@@ -1,7 +1,7 @@
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2352,7 +2352,7 @@
-             if self.cluster_nodes.len() <= 1 {
+@@ -2291,7 +2291,7 @@
+             if self.cluster_nodes.who_can_have().len() <= 1 {
                  return Ok(pb::TenantRetentionResponse {
                      namespaces: Vec::new(),
 -                    alone: true,

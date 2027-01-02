@@ -345,7 +345,7 @@ impl Caller {
     /// Where the request can be sent instead: a signed one nowhere, since the
     /// name of the host is signed too (ADR-058 D4).
     pub(crate) fn redirects<'a>(&self, peers: &'a S3Peers) -> Option<&'a S3Peers> {
-        Some(peers).filter(|_| self.signed.is_none())
+        self.signed.is_none().then_some(peers)
     }
 }
 

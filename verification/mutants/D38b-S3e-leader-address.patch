@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -1331,7 +1331,7 @@
-         req: pb::ForwardAuditEventRequest,
-         timeout: std::time::Duration,
-     ) -> Result<pb::ForwardAuditEventResponse, Status> {
--        let addr = self.peers.get(&leader).ok_or_else(|| {
-+        let addr = self.peers.values().next().ok_or_else(|| { // MUTANT: any peer
+@@ -2368,7 +2368,7 @@
+         Status,
+     > {
+         let now = self.nodes.who_can_have();
+-        let addr = now.get(leader).and_then(|at| at.admin.as_ref());
++        let addr = now.iter().find_map(|(_, at)| at.admin.as_ref()); // MUTANT: any peer
+         let addr = addr.ok_or_else(|| {
              Status::unavailable(format!("leader {leader} has no management address"))
          })?;
-         let mut client = {

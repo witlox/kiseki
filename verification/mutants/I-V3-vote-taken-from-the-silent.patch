@@ -1,8 +1,8 @@
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -2200,7 +2200,7 @@
+@@ -2212,7 +2212,7 @@
          let mut fenced_by = None;
-         match crate::intent_sync::seal_and_gather(addr, shard_id, stamp).await {
+         match crate::intent_sync::seal_and_gather(&addr, shard_id, stamp).await {
              Ok(view) => recovery.keep_view(node, stamp, view),
 -            Err(e) if goes == Goes::OnAsLearner => {
 +            Err(e) if goes == Goes::OnAsLearner && term == 0 => {

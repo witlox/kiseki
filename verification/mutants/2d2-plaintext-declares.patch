@@ -1,9 +1,8 @@
-diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -1789,9 +1789,7 @@
-             }
-         };
+@@ -2422,9 +2422,7 @@
+     ) -> Result<pb::ForwardAuditEventResponse, Status> {
+         let mut client = self.client(leader).await?;
          let mut req = req;
 -        if let Some(origin) = &self.declared_origin {
 -            req.declared_origin.clone_from(origin);
