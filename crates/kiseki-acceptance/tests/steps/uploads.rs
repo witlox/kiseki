@@ -22,6 +22,8 @@ use crate::KisekiWorld;
 /// A node that was killed is back, or an election is over.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+const SEEN: &str = "x-kiseki-perspective";
+
 /// What the client knows of its upload.
 #[derive(Debug, Default)]
 pub struct Begun {
@@ -33,6 +35,8 @@ pub struct Begun {
 struct Said {
     status: u16,
     etag: String,
+    /// `x-kiseki-perspective`: who shows it finds what was written, at every node.
+    seen: String,
     text: String,
 }
 
@@ -51,10 +55,18 @@ async fn said(ask: impl Fn() -> reqwest::RequestBuilder) -> Said {
 async fn at_once(ask: reqwest::RequestBuilder) -> Said {
     let got = ask.send().await.expect("an answer");
     let status = got.status().as_u16();
-    let etag = got.headers().get("etag").map(|etag| etag.to_str().unwrap());
-    let etag = etag.unwrap_or_default().to_owned();
+    let header = |name: &str| {
+        let value = got.headers().get(name).map(|value| value.to_str().unwrap());
+        value.unwrap_or_default().to_owned()
+    };
+    let (etag, seen) = (header("etag"), header(SEEN));
     let text = got.text().await.unwrap_or_default();
-    Said { status, etag, text }
+    Said {
+        status,
+        etag,
+        seen,
+        text,
+    }
 }
 
 fn assert_no_such_upload(said: &Said, what: &str) {
@@ -145,9 +157,13 @@ async fn then_completed(w: &mut KisekiWorld) {
     assert_eq!(done.status, 200, "{}", done.text);
     assert!(!done.etag.is_empty(), "{}", done.text);
     let whole = parts().concat();
-    for node in NODES {
-        let got = client(w).get(url(w, node, "whole")).send().await;
-        let got = got.expect("an answer");
+    // The node that said so has the object at once.
+    for node in [3, 1, 2] {
+        let mut ask = client(w).get(url(w, node, "whole"));
+        if node != 3 {
+            ask = ask.header(SEEN, &done.seen);
+        }
+        let got = ask.send().await.expect("an answer");
         assert_eq!(got.status(), 200, "node-{node}");
         assert_eq!(got.headers()["etag"].to_str().unwrap(), done.etag);
         let got = got.bytes().await.expect("the object");
@@ -224,10 +240,18 @@ async fn then_native(w: &mut KisekiWorld) {
     };
     let done = native(w, 3, tenant).await.complete_multipart(end).await;
     done.expect("CompleteMultipart");
-    for node in NODES {
-        let got = client(w).get(url(w, node, "native")).send().await;
-        let got = got.expect("an answer").bytes().await.expect("the object");
-        assert!(got == parts().concat(), "node-{node}: {} bytes", got.len());
+    for node in [3, 1, 2] {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let got = client(w).get(url(w, node, "native")).send().await;
+            let got = got.expect("an answer").bytes().await.expect("the object");
+            if got == parts().concat() {
+                break;
+            }
+            let late = node != 3 && Instant::now() < deadline;
+            assert!(late, "node-{node}: {} bytes", got.len());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 }
 

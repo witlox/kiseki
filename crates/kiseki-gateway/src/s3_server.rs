@@ -618,7 +618,8 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
             key,
             upload_id,
             part_number,
-            body: body.to_vec(),
+            // Without a copy: a part may have 4 GiB.
+            body: body.into(),
         };
         return match state.gateway.upload_part(&req).await {
             Ok(resp) => (

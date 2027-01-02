@@ -3274,6 +3274,11 @@ pub async fn run_main(
         }
         _ => None,
     };
+    // GH #716: an upload in parts goes on through every node, and one node has it.
+    gw.set_uploads_elsewhere(crate::uploads::asking(
+        Arc::clone(&peers_to_forward_to),
+        cluster_control_store.clone(),
+    ));
     // I-T2: what other nodes count of a tenant that has a quota.
     let mut parts_elsewhere: Option<Arc<dyn kiseki_gateway::mem_gateway::PartsElsewhere>> = None;
     let mut rates: Option<Arc<Rates>> = None;
@@ -3563,6 +3568,7 @@ pub async fn run_main(
     // (`POST /admin/topology/namespaces`, #68). Read-only callers
     // already use `cluster_control_state_for_ui` above.
     let cluster_control_store_for_ui = cluster_control_store.clone();
+    let cluster_control_store_for_uploads = cluster_control_store.clone();
     let drain_orchestrator: Arc<kiseki_control::node_lifecycle::DrainOrchestrator> =
         Arc::new(kiseki_control::node_lifecycle::DrainOrchestrator::new());
     let access_requests: Arc<dyn kiseki_control::iam::AccessRequestRegistry> =
@@ -4957,6 +4963,13 @@ pub async fn run_main(
     } else {
         router.add_service(log_svc)
     };
+    // GH #716: what the other nodes ask about the uploads in parts that this one has.
+    router = router.add_service(crate::uploads::answering(
+        Arc::clone(&gw),
+        cluster_control_store_for_uploads,
+        audit_production,
+        cfg.node_id,
+    ));
     // 2026-06-01: spawn the TCP-framed fabric listener BEFORE moving
     // `cluster_chunk_server` into the tonic Router. Both listeners
     // share the same handler via Arc — a fragment arriving on either

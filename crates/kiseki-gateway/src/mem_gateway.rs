@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use kiseki_chunk::AsyncChunkOps;
-use kiseki_common::ids::{CompositionId, NamespaceId};
+use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::tenancy::DedupPolicy;
 use kiseki_composition::composition::{CompositionOps, CompositionStore, ConditionalCheck};
 use kiseki_composition::hydration_signal::{Judged, Outcome as Verdict};
@@ -223,6 +223,7 @@ mod replaced;
 pub mod rights;
 mod seal;
 pub mod unnamed;
+pub mod uploads;
 pub use namespaces::NewNamespace;
 pub use replaced::ReplacedSweep;
 pub use unnamed::UnnamedObject;
@@ -368,6 +369,23 @@ fn listed_chunks(
         listed.push((part.number, chunk));
     }
     Ok(listed)
+}
+
+/// Whether a part can be like that.
+fn is_a_part(number: u32, length: u64) -> Result<(), GatewayError> {
+    // As S3 has it, for every surface.
+    if !(1..=10_000).contains(&number) {
+        return Err(GatewayError::InvalidArgument(
+            "a part's number is 1 to 10000".into(),
+        ));
+    }
+    // The row of the object keeps the length of each part in 32 bits.
+    if u32::try_from(length).is_err() {
+        return Err(GatewayError::InvalidArgument(
+            "a part takes less than 4 GiB".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The chunk that a part's `ETag` stands for: `upload_part` answers its id in hex.
@@ -677,6 +695,8 @@ pub struct InMemoryGateway {
     namespace_provisioner: std::sync::RwLock<Option<Arc<dyn NamespaceProvisioner>>>,
     /// `I-T2`: see [`quota::PartsElsewhere`].
     parts_elsewhere: std::sync::OnceLock<Arc<dyn PartsElsewhere>>,
+    /// The uploads that other nodes have. Set by [`Self::set_uploads_elsewhere`].
+    uploads_elsewhere: std::sync::OnceLock<Arc<dyn uploads::UploadsElsewhere>>,
     quota_looks: quota::Looks,
     quota_waits: quota::Waits,
     /// Unset where there are no other nodes.
@@ -1005,6 +1025,7 @@ impl InMemoryGateway {
             rights_records: std::sync::OnceLock::new(),
             names_here: std::sync::Mutex::default(),
             parts_elsewhere: std::sync::OnceLock::new(),
+            uploads_elsewhere: std::sync::OnceLock::new(),
             quota_looks: quota::Looks::default(),
             quota_waits: quota::Waits::default(),
             cluster_clock: std::sync::OnceLock::new(),
@@ -1477,35 +1498,42 @@ impl InMemoryGateway {
         Ok(Upload {
             who: who.clone(),
             namespace_id,
-            id,
+            id: crate::upload_id::of(&id, self.node_id),
             name: Some(name.to_owned()),
         })
     }
 
-    /// The id of `upload`, if it is open in that namespace, under that name,
-    /// whoever asks started it, and the namespace is that tenant's (I-T1, ADR-058
-    /// D6, ADR-059 D6).
-    fn own_upload<'a>(&self, upload: &'a Upload) -> Result<&'a str, GatewayError> {
-        let open_in = self.compositions.multipart_namespace(&upload.id);
+    /// Whether the upload `id` of this node is open in that namespace, and the
+    /// namespace is that tenant's (I-T1).
+    fn is_open(&self, id: &str, namespace: NamespaceId, tenant: OrgId) -> bool {
+        let open_in = self.compositions.multipart_namespace(id);
         open_in
-            .filter(|ns| *ns == upload.namespace_id)
+            .filter(|ns| *ns == namespace)
             .and_then(|ns| self.compositions.namespace(ns))
-            .filter(|ns| same_tenant(ns.tenant_id, upload.who.tenant()))
-            .filter(|_| {
-                let name = self.compositions.upload_name(&upload.id);
-                upload.name.is_none() || upload.name == name
-            })
-            .filter(|_| {
-                crate::recording::saw(upload.namespace_id, None);
-                let own = self.compositions.started_upload(&upload.who, &upload.id);
-                if !own {
-                    // They are told that it is not there.
-                    crate::recording::refused();
-                }
-                own
-            })
-            .map(|_| upload.id.as_str())
-            .ok_or_else(|| GatewayError::NotFound(format!("multipart upload {}", upload.id)))
+            .filter(|ns| same_tenant(ns.tenant_id, tenant))
+            .is_some()
+    }
+
+    /// What the object of `upload` is going to be called, if this node has that upload
+    /// as `id`, open in that namespace, under that name, whoever asks started it, and the
+    /// namespace is that tenant's (I-T1, ADR-058 D6, ADR-059 D6).
+    fn own_upload(&self, upload: &Upload, id: &str) -> Result<Option<String>, GatewayError> {
+        let none = || uploads::no_such_upload(&upload.id);
+        if !self.is_open(id, upload.namespace_id, upload.who.tenant()) {
+            return Err(none());
+        }
+        let name = self.compositions.upload_name(id);
+        if upload.name.is_some() && upload.name != name {
+            return Err(none());
+        }
+        crate::recording::saw(upload.namespace_id, None);
+        let own = self.compositions.started_upload(&upload.who, id);
+        if !own {
+            // They are told that it is not there.
+            crate::recording::refused();
+            return Err(none());
+        }
+        Ok(name)
     }
 
     /// Upload a part: encrypt + store chunk, then register it with the upload.
@@ -1515,22 +1543,11 @@ impl InMemoryGateway {
         part_number: u32,
         data: &[u8],
     ) -> Result<kiseki_common::ids::ChunkId, GatewayError> {
-        let upload_id = self.own_upload(upload)?;
-        self.rights_to_go_on(upload).await?;
+        let found = self.find_upload(upload, part_number).await?;
+        self.rights_to_go_on(upload, found.name.as_deref()).await?;
         // Which shard gets the object is asked when it is completed.
         let _taken = self.take(upload.who.tenant(), || None)?;
-        // As S3 has it, for every surface.
-        if !(1..=10_000).contains(&part_number) {
-            return Err(GatewayError::InvalidArgument(
-                "a part's number is 1 to 10000".into(),
-            ));
-        }
-        // The row of the object keeps the length of each part in 32 bits.
-        if u32::try_from(data.len()).is_err() {
-            return Err(GatewayError::InvalidArgument(
-                "a part takes less than 4 GiB".into(),
-            ));
-        }
+        is_a_part(part_number, data.len() as u64)?;
         let master_key = self.master_key()?;
         let keys = self.chunk_keys(upload.who.tenant()).await?;
         let compresses = self.compresses(upload.who.tenant(), upload.namespace_id);
@@ -1539,10 +1556,11 @@ impl InMemoryGateway {
             .compositions
             .rooms()
             .for_parts(upload.who.tenant(), upload.namespace_id);
-        let (was, len) = (
-            self.compositions.part_len(upload_id, part_number),
-            data.len() as u64,
-        );
+        let was = match &found.there {
+            None => self.compositions.part_len(&found.id, part_number),
+            Some(there) => there.part_length,
+        };
+        let len = data.len() as u64;
         self.have_room(upload.who.tenant(), upload.namespace_id, &room, was, len)
             .await
             .inspect_err(quota::on_record)?;
@@ -1563,24 +1581,21 @@ impl InMemoryGateway {
         )
         .map_err(|e| GatewayError::Upstream(e.to_string()))?;
 
-        let size = data.len() as u64;
-
         // Counts its own reference when the chunk is there already.
         self.chunks
             .write_chunk(env, kiseki_chunk::pool_of(upload.who.tenant(), "default"))
             .await
             .map_err(|e| map_chunk_write_error(&e))?;
 
-        self.compositions
-            .upload_part(
-                upload_id,
-                part_number,
-                kiseki_common::ids::ChunkRef::new(chunk_id, wrapped),
-                size,
-            )
-            // It may have ended while the part was stored.
-            .map_err(|e| name_error(&e))?;
-
+        let part = uploads::NewPart {
+            number: part_number,
+            chunk: kiseki_common::ids::ChunkRef::new(chunk_id, wrapped),
+            length: len,
+        };
+        match &found.there {
+            None => self.put_part(&found.id, part)?,
+            Some(there) => there.add_part(part).await?,
+        }
         Ok(chunk_id)
     }
 
@@ -1611,17 +1626,15 @@ impl InMemoryGateway {
 
     /// [`Self::complete_multipart_internal`] with the parts that the client
     /// lists, or with all.
-    #[allow(clippy::too_many_lines)]
     async fn complete_parts_internal(
         &self,
         upload: &Upload,
         name: Option<&str>,
         listed: Option<&[ListedPart]>,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
-        let upload_id = self.own_upload(upload)?;
+        let found = self.find_upload(upload, 0).await?;
         let asked = name;
-        let name = self.compositions.upload_name(upload_id);
-        let name = name.as_deref();
+        let name = found.name.as_deref();
         if asked.is_some() && asked != name {
             return Err(GatewayError::NotFound(format!(
                 "multipart upload {}",
@@ -1629,13 +1642,47 @@ impl InMemoryGateway {
             )));
         }
         let listed = listed.map(listed_chunks).transpose()?;
+        let (who, ns) = (&upload.who, upload.namespace_id);
+        let judged = async {
+            match name {
+                Some(name) => {
+                    self.rights_to_store(who, ns, name, NameCondition::Any)
+                        .await
+                }
+                None => Ok(RightsNote::default()),
+            }
+        };
+        match &found.there {
+            None => {
+                let place = (ns, who.tenant());
+                self.complete_here(&found.id, place, listed, judged).await
+            }
+            Some(there) => {
+                let judged = judged.await;
+                self.complete_there(&found.id, there, listed, judged).await
+            }
+        }
+    }
+
+    /// Make the object of the upload `upload_id` of this node. What the log is told of
+    /// rights is asked of `judged`, unless a try before this one made the object.
+    #[allow(clippy::too_many_lines)]
+    async fn complete_here(
+        &self,
+        upload_id: &str,
+        place: (NamespaceId, OrgId),
+        listed: Option<Vec<(u32, kiseki_common::ids::ChunkId)>>,
+        judged: impl std::future::Future<Output = Result<RightsNote, GatewayError>> + Send,
+    ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
+        let name = self.compositions.upload_name(upload_id);
+        let name = name.as_deref();
         // I-L7: the key first, and proof that it seals this name, so a
         // missing or wrong one refuses the completion before the upload is
         // finalized and the client can retry it.
         let name_key = match name {
             Some(n) => {
-                let ns_id = upload.namespace_id;
-                let key = self.tenant_name_key(upload.who.tenant()).await?;
+                let (ns_id, tenant) = place;
+                let key = self.tenant_name_key(tenant).await?;
                 self.compositions
                     .seal_name(ns_id, n, key.as_ref())
                     .map_err(|e| name_error(&e))?;
@@ -1659,14 +1706,7 @@ impl InMemoryGateway {
             Completion::Repeat(sent) => Some(*sent),
             Completion::New => None,
         };
-        let rights = match name {
-            Some(name) => {
-                let (who, ns) = (&upload.who, upload.namespace_id);
-                self.rights_to_store(who, ns, name, NameCondition::Any)
-                    .await?
-            }
-            None => RightsNote::default(),
-        };
+        let rights = judged.await?;
         // What was sealed cannot be changed. If it was judged by something else than
         // this request, the log must not take it for this one (ADR-059 D7).
         if let Some(old) = sent.take_if(|old| old.rights != rights) {
@@ -1682,7 +1722,6 @@ impl InMemoryGateway {
             }
         }
         let sent = sent.and_then(|sent| sent.intent);
-        let place = (upload.namespace_id, upload.who.tenant());
         let rights = self.with_time(place, rights).await?;
 
         let relied_since = Stopwatch::start();
@@ -2001,7 +2040,15 @@ impl InMemoryGateway {
     /// `ServiceUnavailable` while a try is open.
     pub async fn abort_multipart_internal(&self, upload: &Upload) -> Result<(), GatewayError> {
         // It takes away only what the starter sent, so no right is asked (ADR-059 D6).
-        let upload_id = self.own_upload(upload)?;
+        let found = self.find_upload(upload, 0).await?;
+        match &found.there {
+            None => self.abort_here(&found.id).await,
+            Some(there) => there.abort().await,
+        }
+    }
+
+    /// End the upload `upload_id` of this node.
+    async fn abort_here(&self, upload_id: &str) -> Result<(), GatewayError> {
         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
         let mut unknown = Vec::new();
         for sent in self.compositions.completions_sent(upload_id) {

@@ -528,8 +528,10 @@ impl ServerImpl {
         raw: &str,
     ) -> Result<String, Status> {
         use base64::Engine as _;
-        let handle = uuid::Uuid::parse_str(raw)
-            .map_err(|e| Status::internal(format!("gateway upload id is not a UUID: {e}")))?;
+        let read = crate::upload_id::read(raw)
+            .and_then(|(upload, node)| Some((uuid::Uuid::parse_str(upload).ok()?, node)));
+        let (handle, node) =
+            read.ok_or_else(|| Status::internal("the gateway gave an upload id that is none"))?;
         let sign = || {
             let inner = super::multipart_upload_id::MultipartUploadIdInner {
                 schema_version: 1,
@@ -540,6 +542,7 @@ impl ServerImpl {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
                 master_key_epoch: self.signing_keys.current_epoch(),
+                node: Some(node),
             };
             super::multipart_upload_id::serialize_signed(&self.signing_keys, &inner)
         };
@@ -588,7 +591,13 @@ impl ServerImpl {
                 // The id is of this tenant, as was just checked.
                 who: who.clone(),
                 namespace_id: inner.namespace_id,
-                id: uuid::Uuid::from_bytes(inner.internal_handle).to_string(),
+                id: {
+                    let upload = uuid::Uuid::from_bytes(inner.internal_handle).to_string();
+                    match inner.node {
+                        Some(node) => crate::upload_id::of(&upload, node),
+                        None => upload,
+                    }
+                },
                 // The client does not say it again.
                 name: None,
             }),

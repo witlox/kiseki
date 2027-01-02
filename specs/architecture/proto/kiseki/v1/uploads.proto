@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+// What a node asks the node that has an upload in parts (GH #716, ADR-040
+// §D11). The node that a client talks to judges who asks and by what right,
+// and stores the bytes. The other one only has the list of parts. It answers
+// from its own memory and asks nobody.
+
+package kiseki.v1;
+
+option go_package = "github.com/witlox/kiseki/control/proto/kiseki/v1";
+
+import "kiseki/v1/common.proto";
+
+// Only for nodes of the cluster: over TLS a caller needs a fabric certificate.
+// An upload that is not there, or is not that tenant's in that namespace, is
+// NOT_FOUND in every call.
+service UploadService {
+  // Whether the upload goes on, and what the asking node needs to judge a request.
+  rpc LookAtUpload(LookAtUploadRequest) returns (LookAtUploadResponse);
+  // A part was stored: it is in the upload from now on, in place of an earlier
+  // one with that number.
+  rpc AddPart(AddPartRequest) returns (AddPartResponse);
+  // Make the object.
+  rpc CompleteUpload(CompleteUploadRequest) returns (CompleteUploadResponse);
+  // End it without an object.
+  rpc AbortUpload(AbortUploadRequest) returns (AbortUploadResponse);
+}
+
+message OpenUpload {
+  // As the client has it over S3.
+  string upload_id = 1;
+  OrgId tenant_id = 2;
+  NamespaceId namespace_id = 3;
+}
+
+message LookAtUploadRequest {
+  OpenUpload upload = 1;
+  // Of which the length is asked for. 0: of none.
+  uint32 part_number = 2;
+}
+
+message LookAtUploadResponse {
+  // What the object is going to be called, and who began the upload. Sealed
+  // with the tenant's key, for this upload.
+  bytes about = 1;
+  // How long that part is now. 0: there is none.
+  uint64 part_length = 2;
+}
+
+message AddPartRequest {
+  OpenUpload upload = 1;
+  uint32 part_number = 2;
+  ChunkId chunk_id = 3;
+  // Wrapped with the tenant's key, as in a ChunkRef.
+  bytes wrapped_secret = 4;
+  uint64 length = 5;
+}
+
+message AddPartResponse {}
+
+message CompleteUploadRequest {
+  OpenUpload upload = 1;
+  // The object has every part that is there, and `parts` is empty.
+  bool every_part = 2;
+  // By their numbers, ascending.
+  repeated UploadedPart parts = 3;
+  // What the new object's entry in the log says of rights, as the asking node
+  // judged the request. Sealed as `about` is. Empty: it found no right.
+  bytes rights = 4;
+  // I-V5: the object comes after every write that the asking node
+  // acknowledged, and after those its client knows of.
+  HybridLogicalClock after = 5;
+}
+
+message UploadedPart {
+  uint32 part_number = 1;
+  ChunkId chunk_id = 2;
+}
+
+message CompleteUploadResponse {
+  // Not there if `rights` was empty and the object needs a right to be made.
+  CompositionId object = 1;
+  // I-V5: what the asking node acknowledges from now on comes after the object.
+  HybridLogicalClock upto = 2;
+}
+
+message AbortUploadRequest {
+  OpenUpload upload = 1;
+}
+
+message AbortUploadResponse {}

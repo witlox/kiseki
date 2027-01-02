@@ -286,6 +286,59 @@ impl SealedRecord {
         self.open((b'W', tenant.0), key)
     }
 
+    /// What the object of `upload` is going to be called and who began the upload, for another
+    /// node of the cluster (GH #716).
+    ///
+    /// # Errors
+    /// As [`Self::of_namespace`].
+    pub fn of_upload(
+        upload: uuid::Uuid,
+        name: &str,
+        by: Option<&Identity>,
+        key: &dyn NameKey,
+    ) -> Result<Self, RecordError> {
+        let by = by.map(|by| (&by.issuer, &by.subject));
+        Self::seal((b'U', upload), &(name, by), upload, key)
+    }
+
+    /// The name, and issuer and subject of whoever began it, if they had an identity.
+    ///
+    /// # Errors
+    /// As [`Self::open_namespace`].
+    pub fn open_upload(
+        &self,
+        upload: uuid::Uuid,
+        key: &dyn NameKey,
+    ) -> Result<(String, Option<(String, String)>), RecordError> {
+        self.open((b'U', upload), key)
+    }
+
+    /// What the Create of the object of `upload` says of rights, for the node that makes it
+    /// (GH #716): the list and what the request was judged by. The rest of a note is not for a
+    /// Create, or that node adds it.
+    ///
+    /// # Errors
+    /// As [`Self::of_namespace`].
+    pub fn of_note(
+        upload: uuid::Uuid,
+        note: &RightsNote,
+        key: &dyn NameKey,
+    ) -> Result<Self, RecordError> {
+        Self::seal((b'J', upload), note, upload, key)
+    }
+
+    /// What it says, if it is for the object of `upload`.
+    ///
+    /// # Errors
+    /// As [`Self::open_namespace`].
+    pub fn open_note(
+        &self,
+        upload: uuid::Uuid,
+        key: &dyn NameKey,
+    ) -> Result<RightsNote, RecordError> {
+        self.open((b'J', upload), key)
+    }
+
     /// Which change set it.
     #[must_use]
     pub fn set_by(&self) -> uuid::Uuid {
@@ -624,6 +677,26 @@ mod tests {
         assert_eq!(service.open_service(OrgId(other), &key()), unread);
         let read = service.open_service::<String>(OrgId(one), &key());
         assert_eq!(read.as_deref(), Ok("service"));
+        // Nor is what one upload is about that of another, or a note of rights.
+        let by = Identity {
+            issuer: "i".into(),
+            subject: "s".into(),
+            groups: Vec::new().into(),
+        };
+        let about = SealedRecord::of_upload(one, "a name", Some(&by), &key()).unwrap();
+        let opened = about.open_upload(one, &key()).unwrap();
+        assert_eq!(opened, ("a name".into(), Some(("i".into(), "s".into()))));
+        let unread = Err(RecordError::List(ListError::Unreadable));
+        assert_eq!(about.open_note(one, &key()), unread);
+        assert!(about.open_upload(other, &key()).is_err());
+        let note = RightsNote {
+            list: Some(StoredList::of(&[entry(true)]).unwrap()),
+            ..RightsNote::default()
+        };
+        let sealed = SealedRecord::of_note(one, &note, &key()).unwrap();
+        assert_eq!(sealed.open_note(one, &key()), Ok(note));
+        assert!(sealed.open_note(other, &key()).is_err());
+        assert!(sealed.open_upload(one, &key()).is_err());
         // Nor is a list of a row a record, though the key opens it.
         let row = SealedRights::seal(&StoredList::of(&[]).unwrap(), other, &key()).unwrap();
         let row = SealedRecord(row).open_namespace(NamespaceId(one), &key());

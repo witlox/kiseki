@@ -2742,6 +2742,14 @@ impl CompositionStore {
         multiparts.get(upload_id)?.0.name.clone()
     }
 
+    /// What the object of an upload is going to be called, and who started it.
+    #[must_use]
+    pub fn upload_begun(&self, upload_id: &str) -> Option<(String, Requester)> {
+        let multiparts = self.multiparts.lock();
+        let (upload, _) = multiparts.get(upload_id)?;
+        upload.name.clone().zip(upload.by.clone())
+    }
+
     /// Every try that the log may still take, or has.
     #[must_use]
     pub fn completions_sent(&self, upload_id: &str) -> Vec<SentCompletion> {

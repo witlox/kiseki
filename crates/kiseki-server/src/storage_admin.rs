@@ -627,11 +627,9 @@ impl StorageAdminGrpc {
 
     /// An internal `rpc` is for the other nodes.
     fn only_a_node<T>(&self, req: &Request<T>, rpc: &str) -> Result<(), Status> {
-        let fabric_id = fabric_caller(req, rpc)?;
         let voters = self.cluster_control.as_ref().map(|c| c.voters());
         let voters = voters.unwrap_or_default();
-        let id = fabric_id.as_deref();
-        admit_node(rpc, id, self.production, &voters, self.self_node_id).map(drop)
+        admit_other_node(req, rpc, self.production, &voters, self.self_node_id)
     }
 
     /// Builder: serve `ForwardAuditEvent` through `handler` (D38b S3d).
@@ -3363,6 +3361,18 @@ fn admit_node(
         ));
     }
     Ok(Some(caller))
+}
+
+/// Refuse an internal `rpc` that no other node of the cluster calls. One that was evicted is none.
+pub(crate) fn admit_other_node<T>(
+    req: &Request<T>,
+    rpc: &str,
+    production: bool,
+    voters: &[(u64, String)],
+    self_id: u64,
+) -> Result<(), Status> {
+    let fabric_id = fabric_caller(req, rpc)?;
+    admit_node(rpc, fabric_id.as_deref(), production, voters, self_id).map(drop)
 }
 
 /// The internal question for signing keys (ADR-059 D2; ADR-025, 2026-12-27 amendment).

@@ -34,6 +34,7 @@ fn main() -> std::io::Result<()> {
         "kiseki/v1/admin.proto",
         "kiseki/v1/storage_admin.proto",
         "kiseki/v1/gateway_data.proto",
+        "kiseki/v1/uploads.proto",
     ];
 
     let proto_paths: Vec<PathBuf> = protos.iter().map(|p| proto_root.join(p)).collect();

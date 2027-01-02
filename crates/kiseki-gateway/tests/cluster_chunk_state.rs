@@ -53,6 +53,11 @@ fn test_namespace() -> NamespaceId {
     NamespaceId(uuid::Uuid::from_u128(200))
 }
 
+/// What the store calls an upload.
+fn stored(upload: &str) -> &str {
+    kiseki_gateway::upload_id::read(upload).unwrap().0
+}
+
 fn test_shard() -> ShardId {
     ShardId(uuid::Uuid::from_u128(1))
 }
@@ -1439,7 +1444,7 @@ async fn an_upload_completes_only_if_its_parts_are_held() {
         .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let part = gw.compositions_handle().multipart_parts(&upload.id)[0].chunk_id;
+    let part = gw.compositions_handle().multipart_parts(stored(&upload.id))[0].chunk_id;
 
     nodes.only(&[0]);
     let done = gw.complete_multipart(&upload, None).await;
@@ -1472,7 +1477,7 @@ async fn a_completion_in_the_log_is_acknowledged_only_whole() {
         .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let part = gw.compositions_handle().multipart_parts(&upload.id)[0].chunk_id;
+    let part = gw.compositions_handle().multipart_parts(stored(&upload.id))[0].chunk_id;
     *log.then.lock().unwrap() = Some((Arc::clone(&nodes), Then::Alone));
     gw.complete_multipart(&upload, None).await.unwrap_err();
     let written = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
@@ -1612,7 +1617,7 @@ async fn a_slow_completion_tells_the_log_only_of_parts_that_are_held() {
         .await
         .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
-    let part = gw.compositions_handle().multipart_parts(&upload.id)[0].chunk_id;
+    let part = gw.compositions_handle().multipart_parts(stored(&upload.id))[0].chunk_id;
     *log.lost_in_the_queue.lock().unwrap() = Some((Arc::clone(&nodes), part));
     let done = gw.complete_multipart(&upload, None).await;
     let later = matches!(done, Err(GatewayError::ServiceUnavailable(_)));

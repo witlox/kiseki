@@ -36,6 +36,7 @@ pub mod pnfs_security_kernel;
 pub mod rates;
 pub mod recording;
 pub mod tenant_key_cache;
+pub mod upload_id;
 // Only the file layer uses all of it.
 #[cfg(test)]
 pub(crate) mod test_keys;

@@ -334,17 +334,21 @@ impl InMemoryGateway {
     /// Whether whoever started `upload` may still complete it. A part, or an end of
     /// the upload, changes nothing that others see, so what this node has at hand
     /// says yes. Only after the barrier it says no.
-    pub(super) async fn rights_to_go_on(&self, upload: &Upload) -> Result<(), GatewayError> {
-        let Some(name) = self.compositions.upload_name(&upload.id) else {
+    pub(super) async fn rights_to_go_on(
+        &self,
+        upload: &Upload,
+        name: Option<&str>,
+    ) -> Result<(), GatewayError> {
+        let Some(name) = name else {
             return Ok(());
         };
         let (who, namespace) = (&upload.who, upload.namespace_id);
         let any = (Wants::Store, NameCondition::Any);
-        let at_hand = self.may_store(who, namespace, &name, any);
+        let at_hand = self.may_store(who, namespace, name, any);
         if at_hand.await.is_ok() {
             return Ok(());
         }
-        self.rights_to_store(who, namespace, &name, NameCondition::Any)
+        self.rights_to_store(who, namespace, name, NameCondition::Any)
             .await
             .map(|_| ())
     }

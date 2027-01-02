@@ -57,6 +57,7 @@ mod system_disk;
 mod telemetry;
 pub(crate) mod tenant_keys;
 pub(crate) mod tuning;
+mod uploads;
 #[allow(dead_code)] // Wired when metrics server integrates UI router.
 pub(crate) mod web;
 

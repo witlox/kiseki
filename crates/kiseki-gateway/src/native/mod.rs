@@ -32,6 +32,7 @@ pub mod signing_keys;
 mod stream_cap;
 pub mod tcp_framed;
 pub mod topology_proto;
+pub mod uploads_grpc;
 
 pub mod server;
 

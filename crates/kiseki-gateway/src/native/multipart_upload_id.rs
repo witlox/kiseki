@@ -7,8 +7,11 @@
 //! HMAC-signed:
 //!
 //! ```text
-//! [1 byte schema_version][postcard(MultipartUploadIdInner)][32 byte HMAC tag]
+//! [1 byte schema_version][postcard(MultipartUploadIdInner)][postcard(node id)][32 byte HMAC tag]
 //! ```
+//!
+//! A server from before GH #716 makes an id without the node, and reads one that has it: it
+//! stops where its part ends.
 //!
 //! The string handed to the client is the base64url(no-pad) encoding of
 //! that envelope so it survives HTTP path reflection if any pre-existing
@@ -18,7 +21,7 @@
 //! HMAC keyed by `EpochKeys::multipart_upload_id`.
 
 use aws_lc_rs::hmac;
-use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_common::ids::{NamespaceId, NodeId, OrgId};
 use kiseki_common::tenancy::KeyEpoch;
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +50,10 @@ pub struct MultipartUploadIdInner {
     pub issued_at_millis_since_epoch: u64,
     /// Master-key epoch the ID was minted under.
     pub master_key_epoch: KeyEpoch,
+    /// The node that has the upload: only the one that began it does (ADR-040 §D11). `None`: the
+    /// id is from before nodes were named, and that node has been started again since.
+    #[serde(skip)]
+    pub node: Option<NodeId>,
 }
 
 /// Errors raised by multipart-upload-id serialization / verification.
@@ -75,8 +82,11 @@ pub fn serialize_signed(
     signing_keys: &SigningKeys,
     inner: &MultipartUploadIdInner,
 ) -> Result<Vec<u8>, MultipartUploadIdError> {
-    let body =
-        postcard::to_allocvec(inner).map_err(|e| MultipartUploadIdError::Encode(e.to_string()))?;
+    let encode = |e: postcard::Error| MultipartUploadIdError::Encode(e.to_string());
+    let mut body = postcard::to_allocvec(inner).map_err(encode)?;
+    if let Some(node) = inner.node {
+        body = postcard::to_extend(&node.0, body).map_err(encode)?;
+    }
     let key_bytes = signing_keys
         .multipart_upload_id_key(inner.master_key_epoch)
         .ok_or(MultipartUploadIdError::KeyEpochUnknown(
@@ -118,8 +128,12 @@ pub fn verify_and_decode(
     let body = &upload_id[1..body_end];
     let tag = &upload_id[body_end..];
 
-    let inner: MultipartUploadIdInner =
-        postcard::from_bytes(body).map_err(|e| MultipartUploadIdError::Decode(e.to_string()))?;
+    let decode = |e: postcard::Error| MultipartUploadIdError::Decode(e.to_string());
+    let (mut inner, rest): (MultipartUploadIdInner, _) =
+        postcard::take_from_bytes(body).map_err(decode)?;
+    if !rest.is_empty() {
+        inner.node = Some(NodeId(postcard::from_bytes(rest).map_err(decode)?));
+    }
 
     let key_bytes = signing_keys
         .multipart_upload_id_key(inner.master_key_epoch)
@@ -160,7 +174,44 @@ mod tests {
             internal_handle: [0xab; 16],
             issued_at_millis_since_epoch: 999,
             master_key_epoch: KeyEpoch(1),
+            node: Some(NodeId(300)),
         }
+    }
+
+    /// As a server has it that names no node in its ids (before GH #716).
+    #[derive(Deserialize)]
+    struct Older {
+        _schema_version: u8,
+        _tenant_id: OrgId,
+        _namespace_id: NamespaceId,
+        internal_handle: [u8; 16],
+        _issued_at_millis_since_epoch: u64,
+        _master_key_epoch: KeyEpoch,
+    }
+
+    #[test]
+    fn an_id_has_its_node_and_servers_of_both_versions_read_it() {
+        let (s, t) = (signing(), org(1));
+        let new = serialize_signed(&s, &sample(t)).unwrap();
+        let read = verify_and_decode(&s, &new, &t).unwrap();
+        assert_eq!(read.node, Some(NodeId(300)));
+        let body = &new[1..new.len() - HMAC_TAG_LEN];
+        let older: Older = postcard::from_bytes(body).unwrap();
+        assert_eq!(older.internal_handle, [0xab; 16]);
+
+        let old = MultipartUploadIdInner {
+            node: None,
+            ..sample(t)
+        };
+        let old = serialize_signed(&s, &old).unwrap();
+        assert_eq!(verify_and_decode(&s, &old, &t).unwrap().node, None);
+
+        // Nobody can have it ask another node: the node is signed too.
+        let mut other = new;
+        let at = other.len() - HMAC_TAG_LEN - 1;
+        other[at] ^= 1;
+        let refused = verify_and_decode(&s, &other, &t).unwrap_err();
+        assert!(matches!(refused, MultipartUploadIdError::HmacInvalid));
     }
 
     #[tokio::test(flavor = "multi_thread")]
