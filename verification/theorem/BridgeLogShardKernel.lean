@@ -242,9 +242,36 @@ theorem boundary_below_voters (E : Exec) (held : Nat → ShardId → List Nat)
       exact Nat.le_trans (ih s v (hs.2 v hv)) (hmono n s v)
     | inr ha => exact Nat.le_trans (((ha v hv).mp rfl).2) (hmono n s v)
 
-/-- `held` is a majority of `voters`: distinct, voters each, and enough. -/
-def MajorityOf (maj : Nat) (voters held : List Nat) : Prop :=
-  held.Nodup ∧ (∀ v, v ∈ held → v ∈ voters) ∧ maj ≤ held.length
+/-- `held` is a quorum of the shard at step `t`: distinct, voters each, a majority of
+    `voters`, and while two sets count a majority of `old`, each counted in its set.
+    The lists are the whole sets: as many distinct voters as the configuration says.
+    Who uses the bridge gives the lists by name, from the membership of that step. -/
+def QuorumOf (cfg : Cfg) (t : Nat) (s : ShardId) (voters old held : List Nat) : Prop :=
+  (voters.Nodup ∧ voters.length = cfg.rf t (.shard s)) ∧
+  (cfg.joint t (.shard s) = true → old.Nodup ∧ old.length = cfg.rfOut t (.shard s)) ∧
+  held.Nodup ∧
+  (∀ v, v ∈ held → v ∈ voters ∨ (cfg.joint t (.shard s) = true ∧ v ∈ old)) ∧
+  cfg.rf t (.shard s) / 2 + 1 ≤ (held.filter (voters.contains ·)).length ∧
+  (cfg.joint t (.shard s) = true →
+    cfg.rfOut t (.shard s) / 2 + 1 ≤ (held.filter (old.contains ·)).length)
+
+/-- While the voters do not change it is a majority of them, and nothing else. -/
+theorem quorumOf_const {cfg : Cfg} {t : Nat} {s : ShardId} {voters old held : List Nat}
+    (h : cfg.joint t (.shard s) = false) :
+    QuorumOf cfg t s voters old held ↔
+      (voters.Nodup ∧ voters.length = cfg.rf t (.shard s)) ∧ held.Nodup ∧
+      (∀ v, v ∈ held → v ∈ voters) ∧ cfg.rf t (.shard s) / 2 + 1 ≤ held.length := by
+  unfold QuorumOf
+  rw [h]
+  constructor
+  · rintro ⟨n, _, a, b, c, _⟩
+    exact ⟨n, a, fun v hv => (b v hv).elim id (fun x => nomatch x.1),
+      Nat.le_trans c (List.length_filter_le _ _)⟩
+  · rintro ⟨n, a, b, c⟩
+    have hf : held.filter (voters.contains ·) = held :=
+      List.filter_eq_self.2 (fun v hv => by simpa using b v hv)
+    exact ⟨n, (fun x => nomatch x), a, fun v hv => Or.inl (b v hv), by rw [hf]; exact c,
+      fun x => nomatch x⟩
 
 /-- **`I-X3`** from the kernel, with the store abstraction `hstore`: a shard
     whose base is held by a majority of its voters, each applied through the
@@ -255,7 +282,7 @@ def MajorityOf (maj : Nat) (voters held : List Nat) : Prop :=
     advances the boundary, and a drain asks for it before it promotes or
     removes a voter. Between those, that voters keep the store they had is
     assumed, as `hmono` already does. -/
-theorem bridge_I_X3 (E : Exec) (voters held : Nat → ShardId → List Nat)
+theorem bridge_I_X3 (E : Exec) (voters old held : Nat → ShardId → List Nat)
     (pos : Nat → ShardId → Nat → Nat)
     (h0 : ∀ s v, v ∈ held 0 s → ((E.sys 0).shards s).b ≤ pos 0 s v)
     (hmono : ∀ t s v, pos t s v ≤ pos (t + 1) s v)
@@ -264,9 +291,9 @@ theorem bridge_I_X3 (E : Exec) (voters held : Nat → ShardId → List Nat)
       ∀ v, v ∈ held (t + 1) s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
         ((E.sys t).shards s).b (pos t s v) true)
     (hmaj : ∀ t s, ((E.sys t).shards s).used = true →
-      MajorityOf (E.cfg.maj t (.shard s)) (voters t s) (held t s))
+      QuorumOf E.cfg t s (voters t s) (old t s) (held t s))
     (hstore : ∀ t s, ((E.sys t).shards s).used = true →
-      MajorityOf (E.cfg.maj t (.shard s)) (voters t s) (held t s) →
+      QuorumOf E.cfg t s (voters t s) (old t s) (held t s) →
       (∀ v, v ∈ held t s → ((E.sys t).shards s).b ≤ pos t s v) →
         ((E.sys t).shards s).cstore = ((E.sys t).shards s).kappa) :
     I_X3 E :=
@@ -309,7 +336,7 @@ theorem bridge_I_L4_members (E : Exec) (members : Nat → ShardId → List Nat)
     (haudit : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
       ((E.sys (t + 1)).shards s).b ≤ ((E.sys (t + 1)).shards s).auditW)
     (hquorum : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
-      E.cfg.maj (t + 1) (.shard s) ≤ (E.sys (t + 1)).copies (.shard s))
+      E.cfg.quorum (t + 1) (.shard s) (E.sys (t + 1)))
     (htransfer : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
       ((E.sys (t + 1)).shards s).transferable = true) :
     I_L4 E := by

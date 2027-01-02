@@ -33,7 +33,8 @@ import BridgeNodeDrainKernel
 
 #print axioms Kiseki.Theorem.reference_satisfies
 #print axioms Kiseki.Theorem.witness
-#print axioms Kiseki.Theorem.Cfg.by_one_meets
+#print axioms Kiseki.Theorem.Cfg.quorum_const
+#print axioms Kiseki.Theorem.F2_const
 #print axioms Kiseki.Theorem.safety_from_lemmas
 #print axioms Kiseki.Theorem.reference_lemmas
 
@@ -69,6 +70,8 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L1
 #print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L2
 #print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.witness_meets_bridge_hypotheses
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.quorum_meets_each_set
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.swap_is_seen
 #print axioms Kiseki.Theorem.BridgeChunkRefcountConvergence.bridge_I_C2
 #print axioms Kiseki.Theorem.BridgeChunkRefcountConvergence.coupled_admits_deletion
 #print axioms Kiseki.Theorem.BridgeBootOrderAndPlacement.cp_move_supports_I_X3
@@ -86,10 +89,10 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.real_drain_valid
 #print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_I_L15_quorum
 #print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_I_A1_quorum
-#print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_old_set_majority
 #print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_witness
 #print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.hollow_growth_breaks_I_L15
-#print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.hollow_shrink_breaks_I_L15
+#print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.old_set_counts_for_I_L15
+#print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.three_of_five_and_of_four
 #print axioms Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_C2
 #print axioms Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_V4
 #print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_V5
@@ -134,8 +137,10 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.floor_holds
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.bridge_I_N3
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.real_drain_by_floor
+#print axioms Kiseki.Theorem.BridgeNodeDrainKernel.least_const
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.floor_refuses_below_rf
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
+#print axioms Kiseki.Theorem.BridgeLogShardKernel.quorumOf_const
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L3
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L16
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.witness_incorporation

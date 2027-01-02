@@ -72,7 +72,7 @@ inside them.
 | # | Axiom | Source |
 |---|---|---|
 | F1 | Nodes crash-stop or crash-recover; no Byzantine behaviour on consensus or replication paths | `F-I2`, `F-C1` |
-| F2 | Per Raft group, fewer than a quorum of voters lose durable state between repairs: of the voters that the group has at that time. While a change of voters is under way, as many copies stay as the larger of the two majorities, of the old voters and of the new ones. Voters change one at a time, so each majority of either set then has one of the copies (§7 G78). Quorum loss (`F-C2`) is outside `F`: availability may go, safety may not | `F-C2` |
+| F2 | Per Raft group, a majority of the voters keeps its durable state between repairs: of the voters that the group has at that time. Of four voters one may lose it, not two. While a change of voters is under way that holds for the old voters and for the new ones, each counted by itself (§7 G78). Quorum loss (`F-C2`) is outside `F`: availability may go, safety may not | `F-C2` |
 | F3 | Per chunk, fewer fragments are lost between repairs than its durability strategy tolerates. `F-D5` is outside `F` | `F-I4`, `F-D5`, `I-C4` |
 | F4 | No whole-cluster correlated power loss inside the flush window, unless `sync_per_write` is set. The window is **per tier**: each tier declares its loss window and no store of it may hold acked-but-unflushed data older than that (ADR-049 §D4.6) | `I-L5`, `I-CS1`, `I-DI11`, ADR-029 |
 | F5 | Partitions are arbitrary; messages may be delayed, reordered, duplicated or lost | `F-I3` |
@@ -695,7 +695,7 @@ hypothesis and every clause.
 | **(Z) derived from 6 lemmas** (`clause_Z`, `z_from_lemmas`). Its last line needs none: a policy narrows by the definition of `may` (`policy_narrows`) | `TheoremZLemmas.lean`, `TheoremZDerivation.lean` |
 | **The theorem as one statement** (`kiseki_safety`) | `TheoremMain.lean` |
 | Satisfiable: every execution of a reference system in F satisfies (T)–(A) (`reference_satisfies`). The reference meets all 34 + 12 + 6 lemmas (`reference_lemmas`, `ref_NLemmas`, `ref_ZLemmas`). `refX` meets every hypothesis of `kiseki_safety` (`reference_satisfies_all`) | `TheoremSatisfiable.lean`, `TheoremRefLemmas.lean`, `TheoremNReference.lean`, `TheoremMain.lean` |
-| Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard, destroys a tenant key, and removes one audit record for its age and one for want of room. Its control plane grows from three voters to four, loses a copy while both sets count, and goes back to three (§7 G78). In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
+| Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard, destroys a tenant key, and removes one audit record for its age and one for want of room. Its control plane grows from three voters to four, loses a copy while both sets count, puts one voter in for another, and goes back to three (§7 G78). In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
 | **Key derivation** (§7 G37, ADR-003 Rev 2). Knowledge is closed under derivation as well as unwrapping, and `I_K4` requires that deriving a key of `t`'s domain needs a key of `t`'s domain. The reference derives each DEK from the system master key and the object's `K_t`-wrapped secret; its cluster admin holds the master key and still learns nothing (`n_witness`). Under Rev 1's derivation, a DEK from the master key alone, the same execution meets every other (N) lemma and (N) fails (`rev1_breaks_N`, `rev1_other_lemmas`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
 | **Rights** (§7 G52). In the reference one identity makes an object and reads it; another of the same tenant asks for it and is told that there is none (`z_witness`). The same execution in a system that lets everybody through, as the code does today, meets every other lemma of (Z), and (Z) fails (`everybody_breaks_Z`, `open_other_lemmas`) | `TheoremAccess.lean`, `TheoremZReference.lean` |
 | **Equality of names** (§7 G45). The reference stores a sealed name and its lookup token for two bindings. Two contents that agree on every other item of D12, one binding a name twice and one binding two names, are told apart by an outsider, so item (d) is declared, not idle (`names_item_is_needed`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
@@ -721,15 +721,43 @@ modelling choice stated here.
 - **openraft changes voters as Raft's joint consensus does** (§7 G78).
   While a change is under way, an entry is committed only when a majority of
   the old voters and one of the new voters hold it, and the change ends only
-  then. In the model the voters of a group are a number for each step, for
-  both sets (`Cfg.rf`, `Cfg.rfOut`), and a group needs as many copies as the
-  larger of the two majorities (`Cfg.maj`). That is less than a majority of
-  each set: of four voters that become five, three copies can be two old ones
-  and the new one. What follows from the number is that each majority of the
-  old voters and each of the new ones has one of the copies
-  (`Cfg.by_one_meets`, proved). It follows only for a change by one voter, and
-  the model has no other. One voter in for another at once, or two more at
-  once, is not covered. Every drain and every new member of a group relies on
+  then. In the model each set has its size at each step (`Cfg.rf`,
+  `Cfg.rfOut`) and its own count of copies (`Sys.copies`, `Sys.copiesOut`),
+  and `Cfg.quorum` asks for a majority in each, which is no more than Raft
+  does: of four voters that become five, three copies are enough if three of
+  them are new voters and three are old ones. A change may be of any size, and
+  one voter may take another's seat.
+  - *When a change begins and ends.* In the model it begins when the entry with
+    both sets is **committed**, and ends when the one with the new set alone is
+    **appended**. openraft counts by both sets from the append of the first one on
+    (0.10.0-alpha.21, `engine/handler/leader_handler/mod.rs:94-99`,
+    `engine/handler/replication_handler/mod.rs:64-116`), and then the new set may
+    still lack a majority. Until the commit the model speaks of the old set only,
+    and that is right: what is committed is on a majority of it, and nobody is
+    elected without one. An end that a later leader takes back was none.
+  - *What who begins it asks.* Whether a majority of the new voters holds
+    everything; and the same again without the node that comes, because F2 allows
+    the loss of that node right after the change (`second_question`,
+    `replace_needs_the_second_question`).
+  - *Not covered.* openraft can go on from two sets that count to a third
+    (`membership/membership.rs:293-308`), and no step here does that. It can go back
+    to the old set: `TopologyDrainAndMerge` has that step (`undo`), the reference
+    has not. Kiseki does neither: who changes voters finishes a change that is
+    under way first (`finish_change`) or refuses, and `finish_change` only goes
+    forward.
+  - *Writes that are acknowledged before they are in the log* (ADR-047) are counted
+    by openraft nowhere. While a change is under way Kiseki counts them over both
+    sets together. Of three voters that become four, of four that become three, and
+    of three with one seat taken over, that is a majority of each set. Of four that
+    become five it is not: two of the four old ones and the new one are three of
+    five. A drain of two nodes at once gets there. The quorum line of `I-N3` does not
+    describe that moment; that such a write is found again rests on the recovery,
+    which asks so many voters that it meets them (`round.rs::overlap`), and not on
+    this line. `DecoupledAckRaft` has one fixed set of replicas.
+
+  Voters have no names in the model. `quorum_meets_each_set` says what the
+  numbers mean for voters that have: each majority of either set holds a copy.
+  Every drain and every new member of a group relies on
   openraft here.
 - **Symbolic Ax-C** (`AxCsym`). `H` and each `Hm t` are injective, which
   is collision resistance and the PRF property read symbolically. A seal

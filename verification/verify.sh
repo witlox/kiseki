@@ -326,7 +326,12 @@ REPLAY_DECLS=(
   Kiseki.Protocols.TopologyDrainAndMerge.stepMigration_preserves_rf_floor
   Kiseki.Protocols.TopologyDrainAndMerge.eviction_implies_all_shards_replaced_and_at_rf
   Kiseki.Protocols.TopologyDrainAndMerge.stepGrowth_keeps_majority
-  Kiseki.Protocols.TopologyDrainAndMerge.promotion_has_majority
+  Kiseki.Protocols.TopologyDrainAndMerge.change_has_majority
+  Kiseki.Protocols.TopologyDrainAndMerge.replace_keeps_size
+  Kiseki.Protocols.TopologyDrainAndMerge.stepGrowth_keeps_counts
+  Kiseki.Protocols.TopologyDrainAndMerge.second_question
+  Kiseki.Protocols.TopologyDrainAndMerge.promote_half
+  Kiseki.Protocols.TopologyDrainAndMerge.replace_needs_the_second_question
   Kiseki.Protocols.TopologyDrainAndMerge.vote_before_catch_up_breaks_majority
   Kiseki.Protocols.TopologyDrainAndMerge.split_range_exact_partition
   Kiseki.Protocols.TopologyDrainAndMerge.mergeDeltasByHlc_preserves_sorted
@@ -387,7 +392,8 @@ REPLAY_DECLS=(
   Kiseki.Protocols.all_protocols_verified
   Kiseki.Theorem.reference_satisfies
   Kiseki.Theorem.witness
-  Kiseki.Theorem.Cfg.by_one_meets
+  Kiseki.Theorem.Cfg.quorum_const
+  Kiseki.Theorem.F2_const
   Kiseki.Theorem.safety_from_lemmas
   Kiseki.Theorem.reference_lemmas
   Kiseki.Theorem.kiseki_safety
@@ -416,6 +422,8 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L1
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L2
   Kiseki.Theorem.BridgeDecoupledAckRaft.witness_meets_bridge_hypotheses
+  Kiseki.Theorem.BridgeDecoupledAckRaft.quorum_meets_each_set
+  Kiseki.Theorem.BridgeDecoupledAckRaft.swap_is_seen
   Kiseki.Theorem.BridgeChunkRefcountConvergence.bridge_I_C2
   Kiseki.Theorem.BridgeChunkRefcountConvergence.coupled_admits_deletion
   Kiseki.Theorem.BridgeBootOrderAndPlacement.cp_move_supports_I_X3
@@ -433,10 +441,10 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeTopologyDrainAndMerge.real_drain_valid
   Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_I_L15_quorum
   Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_I_A1_quorum
-  Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_old_set_majority
   Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_witness
   Kiseki.Theorem.BridgeTopologyDrainAndMerge.hollow_growth_breaks_I_L15
-  Kiseki.Theorem.BridgeTopologyDrainAndMerge.hollow_shrink_breaks_I_L15
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.old_set_counts_for_I_L15
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.three_of_five_and_of_four
   Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_C2
   Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_V4
   Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_V5
@@ -481,8 +489,10 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeNodeDrainKernel.floor_holds
   Kiseki.Theorem.BridgeNodeDrainKernel.bridge_I_N3
   Kiseki.Theorem.BridgeNodeDrainKernel.real_drain_by_floor
+  Kiseki.Theorem.BridgeNodeDrainKernel.least_const
   Kiseki.Theorem.BridgeNodeDrainKernel.floor_refuses_below_rf
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
+  Kiseki.Theorem.BridgeLogShardKernel.quorumOf_const
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L3
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L16
   Kiseki.Theorem.BridgeLogShardKernel.witness_incorporation
