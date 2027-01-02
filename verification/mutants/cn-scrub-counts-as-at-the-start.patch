@@ -1,11 +1,11 @@
 --- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
 +++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
-@@ -161,7 +161,7 @@
-     /// How a chunk is stored that is new now.
-     fn today(&self) -> ClusterDurabilityDefaults {
-         if let Some(nodes) = &self.live {
--            return ForNew::now(nodes).form;
-+            return { static KEPT: std::sync::OnceLock<ForNew> = std::sync::OnceLock::new(); KEPT.get_or_init(|| ForNew::now(nodes)).clone() }.form;
+@@ -314,7 +314,7 @@
+         if rows.deleted.contains(&chunk_id) {
+             return true;
          }
-         let UnderReplicationPolicy {
-             target_copies: copies,
+-        let (form, nodes) = match self.live.as_ref().map(ForNew::now) {
++        let (form, nodes) = match self.live.as_ref().map(|n| { static KEPT: std::sync::OnceLock<ForNew> = std::sync::OnceLock::new(); KEPT.get_or_init(|| ForNew::now(n)).clone() }) {
+             // A node by itself has nobody who could have it too.
+             Some(now) if now.is_alone() => (now.form.strategy, Vec::new()),
+             Some(now) => (now.form.strategy, now.place(&chunk_id)),
