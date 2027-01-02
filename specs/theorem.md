@@ -72,7 +72,7 @@ inside them.
 | # | Axiom | Source |
 |---|---|---|
 | F1 | Nodes crash-stop or crash-recover; no Byzantine behaviour on consensus or replication paths | `F-I2`, `F-C1` |
-| F2 | Per Raft group, fewer than a quorum of voters lose durable state between repairs. Quorum loss (`F-C2`) is outside `F`: availability may go, safety may not | `F-C2` |
+| F2 | Per Raft group, fewer than a quorum of voters lose durable state between repairs: of the voters that the group has at that time. While a change of voters is under way, as many copies stay as the larger of the two majorities, of the old voters and of the new ones. Voters change one at a time, so each majority of either set then has one of the copies (§7 G78). Quorum loss (`F-C2`) is outside `F`: availability may go, safety may not | `F-C2` |
 | F3 | Per chunk, fewer fragments are lost between repairs than its durability strategy tolerates. `F-D5` is outside `F` | `F-I4`, `F-D5`, `I-C4` |
 | F4 | No whole-cluster correlated power loss inside the flush window, unless `sync_per_write` is set. The window is **per tier**: each tier declares its loss window and no store of it may hold acked-but-unflushed data older than that (ADR-049 §D4.6) | `I-L5`, `I-CS1`, `I-DI11`, ADR-029 |
 | F5 | Partitions are arbitrary; messages may be delayed, reordered, duplicated or lost | `F-I3` |
@@ -629,12 +629,12 @@ The counts below are derived from this table, not maintained separately.
 | **Z** | I-Acc1, I-Acc2, I-Acc3, I-Acc4, I-Acc5, I-Acc7 | 6 |
 | **P** | I-L6, I-K12, I-K18, I-O1, I-O9, I-N2, I-N7, I-WA2, I-SE6, I-SF7, I-PN5, I-PN9, I-CC9, I-NG8, I-NG11, I-NG14, I-NG28, I-FUSE-1, I-FUSE-2, I-FUSE-3, I-FUSE-4, I-FUSE-7, I-FUSE-8 | 23 |
 | **C** | I-L8, I-NG4, I-K5, I-K11, I-CS3, I-WA1, I-WA9, I-PN2, I-CC8 | 9 |
-| **ρ** | I-L9→I-L3, I-CP1→I-X3, I-CP2→I-X3, I-CP3→I-X3, I-CP6→I-X3, I-CP9→I-V2, I-SF5→I-N3, I-NG22→I-V2, I-O5→I-L14, I-T5→I-L1, I-T7→I-L1, I-NG5→I-L16, I-NG10→I-L1, I-NG12→I-L1, I-NG18→I-L16, I-NG24→I-L16, I-C1→I-L5, I-C8→I-L5, I-D1→I-L5, I-D4→I-L5, I-D5→I-L5, I-N4→I-N3, I-N5→I-N3, I-SF3→I-N3, I-SE1→I-C2, I-SE2→I-C2, I-SE4→I-C2, I-CP-Move→I-X3, I-CP4→I-V2, I-CP5→I-V2, I-CP5b→I-V2, I-NG2→I-V2, I-NG3→I-V5, I-NG6a→I-V2, I-NG6b→I-V2, I-NG16→I-V2, I-CC1→I-V2, I-CC3→I-CS2, I-CC5→I-CS2, I-CC6→I-CS2, I-CC7→I-V2, I-CC11→I-V2, I-CC13→I-V2, I-O8→I-CS1, I-SE3→I-C2, I-A4→I-L4, I-X1→I-T1, I-X2→I-K10, I-T4→I-T3, I-K3→I-L7, I-K8→I-K4, I-K13→I-Auth1, I-K17→I-K4, I-K19→I-T3, I-O2→I-L7, I-O3→I-T3, I-NG1→I-T1, I-NG15→I-T1, I-NG17→I-T1, I-NG20→I-WA5, I-NG21→I-Auth1, I-NG25→I-Auth1, I-WA3→I-WA5, I-WA4→I-WA5, I-WA6→I-WA5, I-WA10→I-WA5, I-WA11→I-WA5, I-WA14→I-T1, I-WA15→I-WA5, I-CC2→I-CC12, I-PN1→I-T1, I-PN3→I-Auth1, I-PN7→I-Auth1, I-Auth5→I-T1, I-NG29→I-T1, I-Acc6→I-Acc2, I-Acc8→I-L7 | 77 |
-| **Π** | I-L10, I-L11, I-L12, I-L13, I-C3, I-C5, I-D3, I-T2, I-O4, I-O6, I-O7, I-K20, I-Auth2, I-N1, I-WA7, I-WA12, I-WA13, I-WA16, I-WA17, I-WA18, I-WA19, I-SF1, I-SF2, I-SF4, I-SF8, I-CC10, I-PN4, I-PN6, I-PN8, I-NG9, I-NG13, I-NG19, I-NG27, I-FUSE-5, I-FUSE-6, I-TQ1, I-TQ2, I-TQ3, I-TQ4, I-SE5, I-DI1, I-DI2, I-DI3, I-DI4, I-DI5, I-DI6, I-DI7, I-DI8, I-DI9, I-DI10, I-DI12, I-DI13, I-C4, I-C6, I-C7, I-DI11, I-T6, I-SF6, I-A5, I-K7, I-K14, I-K16, I-Auth3, I-Auth4, I-NG6c, I-NG26, I-O10, I-Auth6, I-K22, I-Acc9, I-Acc10 | 71 |
+| **ρ** | I-L9→I-L3, I-CP1→I-X3, I-CP2→I-X3, I-CP3→I-X3, I-CP6→I-X3, I-CP9→I-V2, I-SF5→I-N3, I-NG22→I-V2, I-O5→I-L14, I-T5→I-L1, I-T7→I-L1, I-NG5→I-L16, I-NG10→I-L1, I-NG12→I-L1, I-NG18→I-L16, I-NG24→I-L16, I-C1→I-L5, I-C8→I-L5, I-D1→I-L5, I-D4→I-L5, I-D5→I-L5, I-N4→I-N3, I-N5→I-N3, I-SF3→I-N3, I-SE1→I-C2, I-SE2→I-C2, I-SE4→I-C2, I-CP-Move→I-X3, I-CP4→I-V2, I-CP5→I-V2, I-CP5b→I-V2, I-NG2→I-V2, I-NG3→I-V5, I-NG6a→I-V2, I-NG6b→I-V2, I-NG16→I-V2, I-CC1→I-V2, I-CC3→I-CS2, I-CC5→I-CS2, I-CC6→I-CS2, I-CC7→I-V2, I-CC11→I-V2, I-CC13→I-V2, I-O8→I-CS1, I-SE3→I-C2, I-A4→I-L4, I-X1→I-T1, I-X2→I-K10, I-T4→I-T3, I-K3→I-L7, I-K8→I-K4, I-K13→I-Auth1, I-K17→I-K4, I-K19→I-T3, I-O2→I-L7, I-O3→I-T3, I-NG1→I-T1, I-NG15→I-T1, I-NG17→I-T1, I-NG20→I-WA5, I-NG21→I-Auth1, I-NG25→I-Auth1, I-WA3→I-WA5, I-WA4→I-WA5, I-WA6→I-WA5, I-WA10→I-WA5, I-WA11→I-WA5, I-WA14→I-T1, I-WA15→I-WA5, I-CC2→I-CC12, I-PN1→I-T1, I-PN3→I-Auth1, I-PN7→I-Auth1, I-Auth5→I-T1, I-NG29→I-T1, I-Acc6→I-Acc2, I-Acc8→I-L7, I-N8→I-K6, I-N9→I-L15, I-N10→I-L5, I-N11→I-V3, I-C10→I-C2 | 82 |
+| **Π** | I-L10, I-L11, I-L12, I-L13, I-C3, I-C5, I-D3, I-T2, I-O4, I-O6, I-O7, I-K20, I-Auth2, I-N1, I-WA7, I-WA12, I-WA13, I-WA16, I-WA17, I-WA18, I-WA19, I-SF1, I-SF2, I-SF4, I-SF8, I-CC10, I-PN4, I-PN6, I-PN8, I-NG9, I-NG13, I-NG19, I-NG27, I-FUSE-5, I-FUSE-6, I-TQ1, I-TQ2, I-TQ3, I-TQ4, I-SE5, I-DI1, I-DI2, I-DI3, I-DI4, I-DI5, I-DI6, I-DI7, I-DI8, I-DI9, I-DI10, I-DI12, I-DI13, I-C4, I-C6, I-C7, I-DI11, I-T6, I-SF6, I-A5, I-K7, I-K14, I-K16, I-Auth3, I-Auth4, I-NG6c, I-NG26, I-O10, I-Auth6, I-K22, I-Acc9, I-Acc10, I-L18 | 72 |
 <!-- lemma-index:end -->
 
 **52 safety lemmas, 23 progress
-lemmas, 9 corollaries, 77 refinements, 71 obligations — 232.** The
+lemmas, 9 corollaries, 82 refinements, 72 obligations — 238.** The
 derivation needs 34 lemmas for (T)(O)(D)(R)(I)(A). (N) and the `π_adm`
 line need 12: the 11 of row N, plus `I-A3`. Among the invariants that
 concern confidentiality but are not (N) lemmas, `I-K7` is Ax-C's AEAD
@@ -695,7 +695,7 @@ hypothesis and every clause.
 | **(Z) derived from 6 lemmas** (`clause_Z`, `z_from_lemmas`). Its last line needs none: a policy narrows by the definition of `may` (`policy_narrows`) | `TheoremZLemmas.lean`, `TheoremZDerivation.lean` |
 | **The theorem as one statement** (`kiseki_safety`) | `TheoremMain.lean` |
 | Satisfiable: every execution of a reference system in F satisfies (T)–(A) (`reference_satisfies`). The reference meets all 34 + 12 + 6 lemmas (`reference_lemmas`, `ref_NLemmas`, `ref_ZLemmas`). `refX` meets every hypothesis of `kiseki_safety` (`reference_satisfies_all`) | `TheoremSatisfiable.lean`, `TheoremRefLemmas.lean`, `TheoremNReference.lean`, `TheoremMain.lean` |
-| Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard, destroys a tenant key, and removes one audit record for its age and one for want of room. In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
+| Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard, destroys a tenant key, and removes one audit record for its age and one for want of room. Its control plane grows from three voters to four, loses a copy while both sets count, and goes back to three (§7 G78). In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
 | **Key derivation** (§7 G37, ADR-003 Rev 2). Knowledge is closed under derivation as well as unwrapping, and `I_K4` requires that deriving a key of `t`'s domain needs a key of `t`'s domain. The reference derives each DEK from the system master key and the object's `K_t`-wrapped secret; its cluster admin holds the master key and still learns nothing (`n_witness`). Under Rev 1's derivation, a DEK from the master key alone, the same execution meets every other (N) lemma and (N) fails (`rev1_breaks_N`, `rev1_other_lemmas`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
 | **Rights** (§7 G52). In the reference one identity makes an object and reads it; another of the same tenant asks for it and is told that there is none (`z_witness`). The same execution in a system that lets everybody through, as the code does today, meets every other lemma of (Z), and (Z) fails (`everybody_breaks_Z`, `open_other_lemmas`) | `TheoremAccess.lean`, `TheoremZReference.lean` |
 | **Equality of names** (§7 G45). The reference stores a sealed name and its lookup token for two bindings. Two contents that agree on every other item of D12, one binding a name twice and one binding two names, are told apart by an outsider, so item (d) is declared, not idle (`names_item_is_needed`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
@@ -718,6 +718,19 @@ modelling choice stated here.
 - **The failure model F.** It enters where the lemmas are discharged:
   `reference_lemmas` takes `InF`. `kiseki_safety` does not take it,
   because the derivation never uses it.
+- **openraft changes voters as Raft's joint consensus does** (§7 G78).
+  While a change is under way, an entry is committed only when a majority of
+  the old voters and one of the new voters hold it, and the change ends only
+  then. In the model the voters of a group are a number for each step, for
+  both sets (`Cfg.rf`, `Cfg.rfOut`), and a group needs as many copies as the
+  larger of the two majorities (`Cfg.maj`). That is less than a majority of
+  each set: of four voters that become five, three copies can be two old ones
+  and the new one. What follows from the number is that each majority of the
+  old voters and each of the new ones has one of the copies
+  (`Cfg.by_one_meets`, proved). It follows only for a change by one voter, and
+  the model has no other. One voter in for another at once, or two more at
+  once, is not covered. Every drain and every new member of a group relies on
+  openraft here.
 - **Symbolic Ax-C** (`AxCsym`). `H` and each `Hm t` are injective, which
   is collision resistance and the PRF property read symbolically. A seal
   under an unknown key shows only its key name, nonce and length.
@@ -804,7 +817,7 @@ What satisfiability does and does not say:
   show that a replicated system with real quorums meets them, and it says
   nothing about the code.
 - F is modelled through its observable effect at this abstraction. F2
-  bounds crashes by the copy count, F3 forbids chunk loss, and F7's
+  bounds crashes by the copy count, held against the voters of that step, F3 forbids chunk loss, and F7's
   `kmsLoss` is unrestricted. F1, F4, F5 and F6 impose nothing further
   here; `TheoremFailure.lean` says why for each.
 

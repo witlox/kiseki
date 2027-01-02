@@ -429,3 +429,12 @@ completes (the resulting topology may make it unnecessary).
 - No change to the Raft consensus protocol
 - No change to chunk storage or encryption
 - Merge interval (24h) prevents thrash from transient dips (A-N6)
+
+## Amendment (2027-01-02): merges of shards with the same members
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 16 and 18 of `specs/implementation/phase-32-order.md`). Until then: every node has both shards, and every node that is not evicted has to agree and to let go.
+
+- **§2.** A merge needs both shards on the same nodes, because no row is copied. An admin who asks for another one is told which shard to move first. By themselves only
+  shards with the same members are merged (`I-L13`).
+- **§2b, §4a.** The members of the two shards are asked, and nobody else. So a node that is away and has neither of them holds up no merge.
+- **References that are not given up yet** keep a merged shard open: it is closed when it has none left to give up (ADR-047, amendment of the same day).

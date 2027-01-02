@@ -458,22 +458,20 @@ facts below show only that the model's `Cfg.maj` meets the module's quorum
 hypothesis. -/
 
 /-- The model's majority satisfies the module's `hMajority`. -/
-theorem maj_meets_quorum_hypothesis (cfg : Cfg) (g : Group) :
-    cfg.rf g < cfg.maj g + cfg.maj g := by
-  unfold Cfg.maj
-  omega
+theorem maj_meets_quorum_hypothesis (cfg : Cfg) (t : Nat) (g : Group) :
+    cfg.size t g < cfg.maj t g + cfg.maj t g := cfg.size_lt_maj t g
 
-/-- A write durable on `cfg.maj g` of a group's `cfg.rf g` replicas
-    intersects every recovery quorum of `cfg.maj g` replicas. -/
-theorem maj_acked_meets_every_maj_quorum (cfg : Cfg) (g : Group)
+/-- A write durable on `cfg.maj t g` of the `cfg.size t g` replicas that a
+    group has at step `t`, the old ones of a change included, intersects every recovery quorum of `cfg.maj t g` of them. -/
+theorem maj_acked_meets_every_maj_quorum (cfg : Cfg) (t : Nat) (g : Group)
     (st : ShardProtocolState) (w : Nat) (qR : List Nat)
-    (hNdU : NoDup st.universeReplicas) (hU : st.universeReplicas.length = cfg.rf g)
-    (hM : st.minAcks = cfg.maj g) (hAck : IsWriteAcked st w)
+    (hNdU : NoDup st.universeReplicas) (hU : st.universeReplicas.length = cfg.size t g)
+    (hM : st.minAcks = cfg.maj t g) (hAck : IsWriteAcked st w)
     (hNdR : NoDup qR) (hSubR : ∀ r, r ∈ qR → r ∈ st.universeReplicas)
-    (hCardR : cfg.maj g ≤ qR.length) :
+    (hCardR : cfg.maj t g ≤ qR.length) :
     ∃ r, r ∈ st.writeDurableOn w ∧ r ∈ qR := by
   have hMaj : st.universeReplicas.length < st.minAcks + st.minAcks := by
-    rw [hU, hM]; exact maj_meets_quorum_hypothesis cfg g
+    rw [hU, hM]; exact maj_meets_quorum_hypothesis cfg t g
   exact acked_write_survives_in_every_recovery_quorum st w qR hNdU hMaj hAck hNdR hSubR
     (by rw [hM]; exact hCardR)
 

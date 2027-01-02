@@ -144,7 +144,7 @@ theorem reference_lemmas (hX : E.cfg.tenantExport = exportFor) : SafetyLemmas E 
       exact beq_iff_eq.mp hr.2⟩
   A8 := (ref_A hR hF hX).2.2.1
   NG7 := ⟨deferred_of_recorded (fun u => ((ref_A hR hF hX).2.1 u).1) (trace_horizon hR)
-      (ref_recorded hR _), (ref_A hR hF hX).2.2.2.1, hR.2.2⟩
+      (ref_recorded hR _), (ref_A hR hF hX).2.2.2.1, hR.2.2.1⟩
   NG23 := ref_recorded hR _
   A6 := ref_recorded hR _
   T4c := ref_recorded hR _

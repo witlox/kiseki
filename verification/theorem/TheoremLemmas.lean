@@ -87,7 +87,7 @@ def I_L17 (E : Exec) : Prop :=
 /-- **I-L15**: The namespace-shard map (which shards constitute a namespace and which `hashed_key` range each owns) MUST be persisted in a Raft-replicated control-plane store. In-process memory ONLY is forbidden. Updates on namespace creation, shard split, and shard merge are applied atomically through the control plane's Raft group; the gateway and native client refresh their routing caches from this store. -/
 def I_L15 (E : Exec) : Prop :=
   (∀ t, (E.sys t).cpLog <+: (E.sys (t + 1)).cpLog) ∧
-  (∀ t, E.cfg.maj .cp ≤ (E.sys t).copies .cp) ∧
+  (∀ t, E.cfg.maj t .cp ≤ (E.sys t).copies .cp) ∧
   (∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
     retire.length = 1 ∨ fresh.length = 1)
 
@@ -129,12 +129,12 @@ def I_L5 (E : Exec) : Prop :=
   (∀ t c, ((E.sys (t + 1)).refsLive c ∨ (E.sys (t + 1)).refsIntent c) →
     ((E.sys t).refsLive c ∨ (E.sys t).refsIntent c) ∨ (E.sys (t + 1)).durable c = true)
 
-/-- **I-C2**: A chunk is not GC'd while any composition references it (refcount > 0). -/
+/-- **I-C2**: A chunk is not GC'd while any composition references it (refcount > 0). *Decided 2027-01-02, not built (Phase 32, step 14, G81, and step 4, G83):* Whoever frees a chunk, or calls it unused, has asked every shard that can have a row for it, each at a confirmed tip. A shard that is silent, or that is not here, never counts as one that does not name it. An object that goes gives up each of its references once, however often its removal was sent. -/
 def I_C2 (E : Exec) : Prop :=
   ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
     ¬ (E.sys t).refsCurrent c ∧ ¬ (E.sys t).refsIntent c
 
-/-- **I-C2b**: A chunk is not GC'd while a retention hold is active, regardless of refcount. Retention hold must be set before crypto-shred to prevent GC race. Ordering: set hold → crypto-shred → hold expires → GC eligible. No hold can be placed on what is the cluster's own (the segments of the audit log, ADR-009 §4), so none keeps that. Where a compliance tag implies a hold for a time that it names (HIPAA: six years after the tenant ended the object), its references are kept for that time instead, so `I-C2` keeps the chunks of what it covers and GC goes on for all others. -/
+/-- **I-C2b**: A chunk is not GC'd while a retention hold is active, regardless of refcount. Retention hold must be set before crypto-shred to prevent GC race. Ordering: set hold → crypto-shred → hold expires → GC eligible. No hold can be placed on what is the cluster's own (the segments of the audit log, ADR-009 §4), so none keeps that. Where a compliance tag implies a hold for a time that it names (HIPAA: six years after the tenant ended the object), its references are kept for that time instead, so `I-C2` keeps the chunks of what it covers and GC goes on for all others. *Decided 2027-01-02, not built (Phase 32, step 9):* A node frees nothing that a hold may cover unless it confirmed the control plane's log a short time ago, and a hold is acknowledged when every node has it or can free nothing any more. A copy too many of data that is proven to be complete without it may go while the hold lasts (I-C10, I-N3; owner). -/
 def I_C2b (E : Exec) : Prop :=
   ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
     c ∉ (E.sys t).holds
@@ -151,12 +151,12 @@ def I_K6 (E : Exec) : Prop :=
 
 /-- **I-K21**: System key material is held to the quorum standard of the truth: every system master key epoch that any retained object still needs (I-K6) is durable on a quorum of the system key manager's Raft group (I-K12), and after any failure the failure model permits it can be restored to full redundancy. Losing an epoch loses every object sealed under it, so this is a durability rule, not an availability one (`theorem.md` (D), G16). -/
 def I_K21 (E : Exec) : Prop :=
-  ∀ t, E.cfg.maj .keys ≤ (E.sys t).copies .keys
+  ∀ t, E.cfg.maj t .keys ≤ (E.sys t).copies .keys
 
-/-- **I-N3**: For every shard the draining node holds a voter slot in, a replacement voter is added on a surviving node, caught up to the leader's committed index, and promoted to voter before the old voter is removed. The cluster MUST NOT operate below RF=3 for any shard at any intermediate state during a drain (consistent with I-CS1, ADR-026). -/
+/-- **I-N3**: For every shard the draining node holds a voter slot in, a replacement voter is added on a surviving node, caught up to the leader's committed index, and promoted to voter before the old voter is removed. The cluster MUST NOT operate below RF=3 for any shard at any intermediate state during a drain (consistent with I-CS1, ADR-026). *Decided 2027-01-02, not built (Phase 32, step 17, G82):* A replica that is no member any more is removed, rows and files, only when the change that took it out is committed and all members of now are complete. It answers nothing from the moment that its removal begins. -/
 def I_N3 (E : Exec) : Prop :=
   ∀ t s, ((E.sys t).shards s).used = true → ((E.sys t).shards s).retired = false →
-    E.cfg.maj (.shard s) ≤ (E.sys t).copies (.shard s) ∧ ((E.sys t).shards s).transferable = true
+    E.cfg.maj t (.shard s) ≤ (E.sys t).copies (.shard s) ∧ ((E.sys t).shards s).transferable = true
 
 /-- **I-V3**: Cross-view consistency is governed by the reading protocol's declared consistency model. Strong-consistency protocols (POSIX) see read-your-writes across views. Weak-consistency protocols may see bounded staleness. The view descriptor declares the model; the stream processor enforces it. -/
 def I_V3 (E : Exec) : Prop :=
@@ -181,7 +181,7 @@ def I_V5 (E : Exec) : Prop :=
       d.client = r.client → d.persp ≤ p → (E.sys t).map d.key = (E.sys t).map r.key →
       (E.sys t).covers ((E.sys t).map r.key) w d.idem
 
-/-- **I-L4**: GC of deltas requires that ALL consumers (all views consuming from the shard AND the audit log) have advanced past the delta's position. A stalled consumer blocks GC for that shard — **except** as follows. The audit log is a consumer that has always advanced: no audit record is made from a delta: what must be on record first is (I-A7), and the record of any other operation is made by the node that served it, or a gap record says that it is missing (I-NG7). Whether a tenant's export has got a record holds back no GC (I-A5, G58). For view consumers the only exception is the next one. **A member of the shard that has been unreachable for `KISEKI_PRUNE_MEMBER_WAIT_S`** (default 24 h, `0` = never) is not waited for, while a majority of the shard's voters hold the shard base for the new boundary; its view counts again once it has installed a shard base or caught up, and until then it answers no read from behind the boundary (amended 2026-12-24, owner, GH #540). A member that can be reached is waited for, however far behind. Reconciled 2026-12-14 — the two rows previously contradicted each other outright, both marked Confirmed. **Shard-base precondition (added 2026-12-15, `theorem.md` §7 G2):** the boundary may advance only when the *shard base* for it — the materialized state of the log below the boundary — is durable to the I-L2 quorum standard **and obtainable by any replica that joins the shard** (I-N3, I-SF3). Until a construction provides that (ADR-040 §D6.2), the boundary MUST NOT advance. Pruning that leaves the base node-local and non-transferable violates this row; see escalation `2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md`. -/
+/-- **I-L4**: GC of deltas requires that ALL consumers (all views consuming from the shard AND the audit log) have advanced past the delta's position. A stalled consumer blocks GC for that shard — **except** as follows. The audit log is a consumer that has always advanced: no audit record is made from a delta: what must be on record first is (I-A7), and the record of any other operation is made by the node that served it, or a gap record says that it is missing (I-NG7). Whether a tenant's export has got a record holds back no GC (I-A5, G58). For view consumers the only exception is the next one. **A member of the shard that has been unreachable for `KISEKI_PRUNE_MEMBER_WAIT_S`** (default 24 h, `0` = never) is not waited for, while a majority of the shard's voters hold the shard base for the new boundary; its view counts again once it has installed a shard base or caught up, and until then it answers no read from behind the boundary (amended 2026-12-24, owner, GH #540). A member that can be reached is waited for, however far behind. Reconciled 2026-12-14 — the two rows previously contradicted each other outright, both marked Confirmed. **Shard-base precondition (added 2026-12-15, `theorem.md` §7 G2):** the boundary may advance only when the *shard base* for it — the materialized state of the log below the boundary — is durable to the I-L2 quorum standard **and obtainable by any replica that joins the shard** (I-N3, I-SF3). Until a construction provides that (ADR-040 §D6.2), the boundary MUST NOT advance. Pruning that leaves the base node-local and non-transferable violates this row; see escalation `2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md`. *Decided 2027-01-02, not built (Phase 32, step 18, G82):* "All views" are those of the shard's members (I-L18). A node that left counts like one that is not waited for: the boundary stays behind what it may still answer from, for as long as a confirmation that it was given is good. -/
 def I_L4 (E : Exec) : Prop :=
   ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
     (∀ X ∈ (E.sys (t + 1)).derived, X.shard = s →
@@ -189,13 +189,13 @@ def I_L4 (E : Exec) : Prop :=
     (∀ p ∈ (E.sys (t + 1)).pins, p.shard = s → (E.sys (t + 1)).now < p.expiry →
         ((E.sys (t + 1)).shards s).b ≤ p.w) ∧
     ((E.sys (t + 1)).shards s).b ≤ ((E.sys (t + 1)).shards s).auditW ∧
-    E.cfg.maj (.shard s) ≤ (E.sys (t + 1)).copies (.shard s) ∧
+    E.cfg.maj (t + 1) (.shard s) ≤ (E.sys (t + 1)).copies (.shard s) ∧
     ((E.sys (t + 1)).shards s).transferable = true
 
 /-- **I-A1**: Audit log is append-only, immutable, system-wide. Same durability guarantees as the Log. A record leaves it only as `I-A8` says (G48). -/
 def I_A1 (E : Exec) : Prop :=
   ∀ t, Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit ∧
-    E.cfg.maj .audit ≤ (E.sys t).copies .audit
+    E.cfg.maj t .audit ≤ (E.sys t).copies .audit
 
 /-- **I-A2**: Tenant audit export: filtered to tenant's events + relevant system events. Complete from the horizon of `I-A8` on. Delivered on tenant VLAN. Coherent enough for independent compliance demonstration. -/
 def I_A2 (E : Exec) : Prop :=

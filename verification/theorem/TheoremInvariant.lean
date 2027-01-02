@@ -22,11 +22,6 @@ namespace Kiseki.Theorem
 @[simp] theorem setShard_cpLog (S : Sys) s f : (S.setShard s f).cpLog = S.cpLog := rfl
 @[simp] theorem setShard_audit (S : Sys) s f : (S.setShard s f).audit = S.audit := rfl
 
-theorem maj_le_rf (cfg : Cfg) (g : Group) : cfg.maj g ≤ cfg.rf g := by
-  have := cfg.rf_pos g
-  unfold Cfg.maj
-  omega
-
 /-! ## The invariant -/
 
 /-- What holds of every shard. -/
@@ -41,8 +36,8 @@ structure ShardInv (sh : Shard) : Prop where
   auditLen : sh.auditW ≤ sh.log.length
   transferable : sh.transferable = true
 
-/-- What holds of the whole reference system. -/
-structure Inv (cfg : Cfg) (S : Sys) : Prop where
+/-- What holds of the whole reference system at step `τ`. -/
+structure Inv (cfg : Cfg) (τ : Nat) (S : Sys) : Prop where
   shard : ∀ s, ShardInv (S.shards s)
   mapLive : ∀ k, (S.shards (S.map k)).used = true ∧
     (S.shards (S.map k)).retired = false ∧ (S.map k).1 = k.1
@@ -51,7 +46,7 @@ structure Inv (cfg : Cfg) (S : Sys) : Prop where
     X.w ≤ (S.shards X.shard).log.length ∧ X.content = (S.shards X.shard).viewAt X.w
   pins : ∀ p ∈ S.pins, (S.shards p.shard).used = true ∧ p.w ≤ (S.shards p.shard).log.length
   chunks : ∀ c, S.refsLive c ∨ S.refsIntent c → S.durable c = true
-  copies : ∀ g, cfg.maj g ≤ S.copies g
+  copies : ∀ g, cfg.maj τ g ≤ S.copies g
   keys : ∀ s, ∀ d ∈ (S.shards s).log ++ (S.shards s).intents,
     S.tenantKey d.key.1 = .live → d.epoch ∈ S.sysKeys
 
@@ -83,7 +78,7 @@ theorem refsOf_empty (c : ChunkId) : ¬ refsOf State.empty c := by
   rintro ⟨k, d, h, _⟩
   cases h
 
-theorem inv_init (cfg : Cfg) : Inv cfg (sys0 cfg) where
+theorem inv_init (cfg : Cfg) : Inv cfg 0 (sys0 cfg) where
   shard := fun s => by
     unfold sys0; dsimp only
     split
@@ -107,7 +102,7 @@ theorem inv_init (cfg : Cfg) : Inv cfg (sys0 cfg) where
       · cases hp
     · unfold sys0 at hd; dsimp only at hd
       split at hd <;> cases hd
-  copies := fun g => maj_le_rf cfg g
+  copies := fun g => cfg.maj_le_size 0 g
   keys := fun s d hd => by
     unfold sys0 at hd; dsimp only at hd
     split at hd <;> cases hd

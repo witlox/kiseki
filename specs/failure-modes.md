@@ -116,6 +116,19 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Recovery** | Replay from uncorrupted replica. If no uncorrupted replica: partial recovery from materialized views (lossy). Operator-triggered integrity reconstruction (I-O5) with tenant key. |
 | **Severity** | **P1** (potentially data loss) |
 
+### F-C4: All three members of a shard are lost (`I-L18`)
+
+| Field | Value |
+|---|---|
+| **Description** | The three nodes that are a shard's members lose their disks for good, before one of them was replaced. |
+| **Blast radius** | The names, attributes and small objects of that shard. The chunks of its large objects may still be there, but nothing says any more which object they belong to. Other shards are not touched. |
+| **Detection** | The shard has no leader and no node has a replica of it. Requests for its keys are answered with "unavailable", never with "not found" (I-N11). |
+| **Degradation** | No read and no write of that shard's keys. |
+| **Recovery** | None inside the cluster, and there is no backup (GH #715). The data comes from wherever the tenant has another copy. It is outside the failure model (axiom F2). An admin makes it less likely by draining a dead node soon, which gives its seats to others. |
+| **Severity** | **P1** (data loss, one shard) |
+
+*Today it cannot happen this way:* every node has every shard, so the names live as long as one node does. It can from Phase 32, step 18 on (decided 2027-01-02, not built).
+
 ---
 
 ## Key management failures
@@ -402,6 +415,19 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Degradation** | Writes to the lower shard's keys wait, and are refused with a retriable error after the gateway's wait. No acknowledged write is lost. |
 | **Recovery** | Automatic. The leader of the lower shard gives the merge up 30 s after it learned of it, or 2 s after the begin if the cut has not come. After the cut the merge goes on when the upper shard has its majority back. |
 | **Severity** | **P3** before the cut, **P2** after it |
+
+### F-O10: A node joins while another one is dead (ADR-035, `I-N9`, `I-N10`)
+
+| Field | Value |
+|---|---|
+| **Description** | An admin adds a node to replace a dead one, or a node dies while one joins. |
+| **Blast radius** | None for data. In a cluster of three the control plane has two of its three voters and cannot lose another one. |
+| **Detection** | `node add` names the members that do not answer, and `kiseki-admin nodes` will show who votes. |
+| **Degradation** | The new node learns and can become `Active`. It gets no vote in the control plane or the audit log while that would leave no majority without it: four voters need three, and the dead one and a new one that fails would be two. |
+| **Recovery** | The admin drains the dead node. Its vote then goes to the new node in one change, and its seats and chunks are built up there. If the new node is the one that failed: `node add cancel`. |
+| **Severity** | **P3** |
+
+*Today* no node can be added to a production cluster. Decided 2027-01-02, not built (Phase 32, steps 7 and 19).
 
 ---
 
@@ -779,11 +805,11 @@ F-Acc1 is built (ADR-059 step 4), the others are specified and not built.
 | Severity | Count | Examples |
 |---|---|---|
 | P0 | 2 | System key manager loss, system master key compromise (F-NG11 replay attack: P0 *if mTLS bypass exists*; design-resistant, see A-NG19) |
-| P1 | 9 | Tenant KMS loss, log corruption, key compromise, algo deprecation, control plane down, control plane quorum loss (F-O8), network partition (wide), crypto-shred with cached plaintext (F-CC3) |
+| P1 | 10 | Tenant KMS loss, log corruption, all members of a shard lost (F-C4, not possible yet), key compromise, algo deprecation, control plane down, control plane quorum loss (F-O8), network partition (wide), crypto-shred with cached plaintext (F-CC3) |
 | P2 | 14 | Shard quorum loss, compaction storm, stale view, federation peer down, chunk loss, crypto-shred window, network partition (narrow), advisory outage, advisory audit storm, no keys for a sealed read (F-NG5), native heartbeat starvation if observed (F-NG7), **RDMA QP-cleanup leak under churn (F-NG15)** |
-| P3 | 27 | Gateway crash, client crash, device failure, split latency, replay attack (S3 layer), bitmap corruption, extent leak, cache crash plaintext (F-CC1), L2 NVMe corruption (F-CC2), staging NVMe exhaustion (F-CC4), drain interrupted (F-O4), drain refused (F-O5), merge/split race (F-O6), node-add mid-operation (F-O7), merge convergence timeout (F-O9), native cert/payload mismatch (F-NG1), native stream interrupted (F-NG2), native leader-change mid-stream (F-NG3), native lease holder crash (F-NG4), native heartbeat starvation steady-state (F-NG7), native cert revocation mid-stream (F-NG8), native clock skew (F-NG9), native proxy mid-fail (F-NG10), native multi-chunk PUT partial failure (F-NG12), **native binding-probe failure (F-NG14)** |
+| P3 | 28 | Gateway crash, client crash, device failure, split latency, replay attack (S3 layer), bitmap corruption, extent leak, cache crash plaintext (F-CC1), L2 NVMe corruption (F-CC2), staging NVMe exhaustion (F-CC4), drain interrupted (F-O4), drain refused (F-O5), merge/split race (F-O6), node-add mid-operation (F-O7), merge convergence timeout (F-O9), node joins while another is dead (F-O10, not built), native cert/payload mismatch (F-NG1), native stream interrupted (F-NG2), native leader-change mid-stream (F-NG3), native lease holder crash (F-NG4), native heartbeat starvation steady-state (F-NG7), native cert revocation mid-stream (F-NG8), native clock skew (F-NG9), native proxy mid-fail (F-NG10), native multi-chunk PUT partial failure (F-NG12), **native binding-probe failure (F-NG14)** |
 
 P2-if-regressed: F-NG13 (TrustedCompute multi-chunk latency cliff — captured for future audit; the design rules it out: the keys are in the answer).
 
-Total: **53 failure modes**, four of them (F-Acc1 to F-Acc4) of a part that is not built, catalogued with blast radius, detection,
+Total: **55 failure modes**, six of them (F-Acc1 to F-Acc4, F-C4 and F-O10) of parts that are not built, catalogued with blast radius, detection,
 degradation, and recovery.

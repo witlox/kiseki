@@ -599,3 +599,12 @@ cap is a tuning parameter, not a correctness boundary.
 - No change to data path performance (routing is local cache lookup)
 - No change to Raft consensus protocol
 - No change to chunk storage or encryption
+
+## Amendment (2027-01-02): a split asks the members
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 16, 18 and 19 of `specs/implementation/phase-32-order.md`). Until then: every node opens the new shard, the begin waits for all that answer, and who decides reads its own replicas.
+
+- **§3a.** The new shard gets the members of the old one. Only they open it, and the begin waits for them.
+- **§3b.** The leader of the control plane asks the leader of each shard for its rows, bytes, rate and voters. A shard without an answer is left alone.
+- **§3 (`I-L11`).** A node that is added counts for the ratio from the moment when it is `Active` (`I-N10`).
+- **§1a.** A bucket needs room on the members of its shards, and not on every node for all of them.

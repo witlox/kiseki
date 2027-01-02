@@ -605,3 +605,12 @@ The decision above lets the GC of a data shard wait 24 hours for a tenant's audi
 from a delta. What must be on record first is (ADR-057 R1); a data operation is recorded by the node that served it, or a gap record says that it is missing. What a stalled receiver has not got is kept by the rules of the amendment of
 2026-12-28 (6) and (8). `I-A5` says so now (theorem gap G58). Backpressure mode is unchanged. The two proven functions of the wait and of the valve are gone, with
 what they claimed; the note of 2026-12-13 above names one of them, and is history.
+
+## Amendment (2027-01-02): the audit group is on its voters only
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 6 to 8 of `specs/implementation/phase-32-order.md`). Until then: every node is a voter of the audit group and has all of its records.
+
+- **At most seven nodes vote,** as in the control plane (ADR-035, amendment of the same day), and the others have no copy. In a cluster of a hundred nodes 99 copies of every record are of no use.
+- **A node without the group** hands its records to the leader, as every node but the leader does today. What it reads from its own copy it asks of a voter. It never says "no records" because it has no copy.
+- **Whom a record is believed from** is decided by the list of nodes, and no longer by who votes (ADR-025).
+- **The segments** of data-plane records are objects of the cluster's own namespace, whose shard has three members like any other (ADR-026).
