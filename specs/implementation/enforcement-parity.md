@@ -22424,6 +22424,8 @@ No commands for flavors, federation peers and compliance tags set later: there i
 - *Cannot be judged without a run:* #64, #65, #125, #131, #139, #163, #230, #231, #261, #375, #548. #64, #65, #131 and #139 need a mount by a real kernel, which the end-to-end suite has.
 - *15 escalations are fixed, and their Status lines are out of date.* They are corrected with the docs (step 7).
 
+**The end-to-end suite (2027-01-02).** It had not run on GitHub for half a year, and half of it asked for what the system no longer allows: a log that takes unsealed payloads, mounts over S3. It asks for what there is now. Run 53219045633: 67 passed, 7 skipped. Six of the skipped need a mount by a real kernel, or FUSE under load, and are run on a developer machine before the release; one needs `ListProjects`, which is not built. It found one fault in the code: `kiseki-client mount --cache-mode bypass` was refused without `--cache-dir`.
+
 **Found on the way, and added to the work:**
 - *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.
 - *The release leaves the keyserver out.* `release.yml` builds `kiseki-keyserver` and does not package it. Without it there is no production cluster. Part of the release step.
