@@ -476,6 +476,8 @@ The designs are `specs/implementation/phase-32-adding-a-node.md` and `specs/impl
 
 **1. The list of nodes** (`I-N8`) is in the control plane's log: number, addresses, the fabric id and the disk that were seen, and whether the node is *joining* or `Active`. `KISEKI_RAFT_PEERS` is how a node finds
 the cluster, and no longer says who is in it. Until the first node is added everything goes by the setting, as today. A number is used once, also that of a node whose join was cancelled.
+*As built so far:* within a node there is one source (`ClusterNodes`, `crates/kiseki-common/src/cluster_nodes.rs`) that is asked each time who can have something and who may get something. It holds the setting of the
+start, and only tests change it. Who leaves out an evicted node still asks the control plane for that.
 
 **2. `(new)` → `Active`** is `kiseki-admin node add`, by a cluster admin, on record before and after, one node at a time:
 - *Joining:* the node gets the control plane as a learner. Its ports for clients are closed. It gets no chunk and no seat, and a drain does not count it. Whoever needs the answer of every node asks it too.
