@@ -264,9 +264,9 @@ theorem bridge_I_X3 (E : Exec) (voters held : Nat → ShardId → List Nat)
       ∀ v, v ∈ held (t + 1) s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
         ((E.sys t).shards s).b (pos t s v) true)
     (hmaj : ∀ t s, ((E.sys t).shards s).used = true →
-      MajorityOf (E.cfg.maj (.shard s)) (voters t s) (held t s))
+      MajorityOf (E.cfg.maj t (.shard s)) (voters t s) (held t s))
     (hstore : ∀ t s, ((E.sys t).shards s).used = true →
-      MajorityOf (E.cfg.maj (.shard s)) (voters t s) (held t s) →
+      MajorityOf (E.cfg.maj t (.shard s)) (voters t s) (held t s) →
       (∀ v, v ∈ held t s → ((E.sys t).shards s).b ≤ pos t s v) →
         ((E.sys t).shards s).cstore = ((E.sys t).shards s).kappa) :
     I_X3 E :=
@@ -309,7 +309,7 @@ theorem bridge_I_L4_members (E : Exec) (members : Nat → ShardId → List Nat)
     (haudit : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
       ((E.sys (t + 1)).shards s).b ≤ ((E.sys (t + 1)).shards s).auditW)
     (hquorum : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
-      E.cfg.maj (.shard s) ≤ (E.sys (t + 1)).copies (.shard s))
+      E.cfg.maj (t + 1) (.shard s) ≤ (E.sys (t + 1)).copies (.shard s))
     (htransfer : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
       ((E.sys (t + 1)).shards s).transferable = true) :
     I_L4 E := by
@@ -618,8 +618,8 @@ that moves and a read that it answers. -/
 def viewDelta : Delta := ⟨0, (0, 0), 0, 0, 0, [], false⟩
 
 def viewCfg : Cfg where
-  rf := fun _ => 1
-  rf_pos := fun _ => Nat.le_refl 1
+  rf := fun _ _ => 1
+  rf_pos := fun _ _ => Nat.le_refl 1
   backpressure := fun _ => false
   tenantExport := fun _ r => r
 

@@ -148,7 +148,7 @@ def gsys (t : Nat) (g : GState) : Sys :=
     copies := fun _ => 0, cpLog := [], audit := [] }
 
 def cfg0 : Cfg :=
-  { rf := fun _ => 1, rf_pos := fun _ => Nat.le_refl 1, backpressure := fun _ => false,
+  { rf := fun _ _ => 1, rf_pos := fun _ _ => Nat.le_refl 1, backpressure := fun _ => false,
     tenantExport := exportFor }
 
 /-- The mapped execution of a native trace. -/

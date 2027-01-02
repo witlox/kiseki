@@ -2,8 +2,8 @@
   Mechanized Lean 4 distributed protocol proofs for Kiseki's dynamic topology,
   safe Raft voter drain replacement, non-blocking shard split & causal-order
   shard merge, inline `small/objects.redb` GC coupling, and pNFS topology-event
-  lag / layout-TTL staleness bound (`I-N3`, `I-N5`, `I-L14`, `I-L15`, `I-O1`,
-  `I-SF3`, `I-SF5`, `I-SF6`, `I-PN5`, `I-PN9`, `ADR-033`, `ADR-034`, `ADR-035`,
+  lag / layout-TTL staleness bound, and the growth of a Raft group by one voter
+  (`I-N3`, `I-N5`, `I-L14`, `I-L15`, `I-A1`, `I-O1`, `I-SF3`, `I-SF5`, `I-SF6`, `I-PN5`, `I-PN9`, `ADR-033`, `ADR-034`, `ADR-035`,
   `ADR-038`).
 
   Verified with Lean 4.35.0 (`0 sorry`, standard axioms only).
@@ -132,6 +132,115 @@ theorem eviction_implies_all_shards_replaced_and_at_rf
   intro s hs
   have hDone := of_decide_eq_true (List.all_eq_true.mp hEvict s hs)
   exact ⟨hDone, (hAllInv s hs).1⟩
+
+/-! ## 1b. A Raft group that grows (`I-L15`, `I-A1`, `I-SF3`; `specs/theorem.md` §7 G78)
+
+A new node gets a vote in the control plane and in the audit log. Unlike a drain,
+which puts one voter in for one out, this leaves the group with more voters, and
+so with a larger majority. The size is part of the state here. -/
+
+inductive LearnerPhase where
+  | none
+  | added
+  | caughtUp
+  /-- The learner has its vote, and the old voters still count as a set of their
+      own: Raft's joint configuration. -/
+  | joint
+  deriving DecidableEq, Repr
+
+structure GrowthState where
+  /-- The voters. While `joint`, the new set. -/
+  voters : Nat
+  /-- The voters of the old set while `joint`, and `voters` otherwise. -/
+  outgoing : Nat
+  /-- How many voters are known to hold all that the group has committed. The
+      others may be away or behind. -/
+  complete : Nat
+  learner : LearnerPhase
+  deriving DecidableEq, Repr
+
+inductive GrowthStep where
+  | addLearner
+  | catchUp
+  | promote
+  | finish
+  | cancel
+
+/-- One step of a join, for one group:
+    - `addLearner`: the new node gets the log and has no vote.
+    - `catchUp`: it holds everything that was committed when it was asked.
+    - `promote`: only once it has caught up, and only if the voters that are known
+      to be complete are, with it, a majority of the voters there will be.
+    - `finish`: the old set no longer counts.
+    - `cancel`: the learner goes away. A promotion that has begun is finished, not
+      cancelled. -/
+def stepGrowth (st : GrowthState) (op : GrowthStep) : GrowthState :=
+  match op, st.learner with
+  | .addLearner, .none => { st with learner := .added }
+  | .catchUp, .added => { st with learner := .caughtUp }
+  | .promote, .caughtUp =>
+    if st.voters + 1 < 2 * (st.complete + 1) then
+      { voters := st.voters + 1, outgoing := st.voters, complete := st.complete + 1,
+        learner := .joint }
+    else
+      st
+  | .finish, .joint => { st with outgoing := st.voters, learner := .none }
+  | .cancel, .added => { st with learner := .none }
+  | .cancel, .caughtUp => { st with learner := .none }
+  | _, _ => st
+
+/-- The complete voters are a majority of the voters and of the old ones. While
+    the two sets differ, the old one has its majority without the new voter. -/
+def GrowthMajority (st : GrowthState) : Prop :=
+  st.voters < 2 * st.complete ∧ st.outgoing < 2 * st.complete ∧
+  (st.learner = .joint → st.outgoing < 2 * (st.complete - 1))
+
+/-- **A group that grows keeps its majority**, counted at each step among the
+    voters of that step: whatever step comes, what the group had committed is on a
+    majority of the voters it has afterwards, and while two sets count, on a
+    majority of each. -/
+theorem stepGrowth_keeps_majority (st : GrowthState) (op : GrowthStep)
+    (h : GrowthMajority st) : GrowthMajority (stepGrowth st op) := by
+  obtain ⟨hv, ho, hj⟩ := h
+  cases op <;> cases hP : st.learner <;> dsimp only [stepGrowth] <;> rw [hP]
+  case promote.caughtUp =>
+    dsimp only
+    split
+    · rename_i hg
+      exact ⟨hg, by dsimp only; omega, fun _ => by dsimp only; omega⟩
+    · exact ⟨hv, ho, hj⟩
+  case finish.joint => exact ⟨hv, hv, fun h => by cases h⟩
+  case addLearner.none => exact ⟨hv, ho, fun h => by cases h⟩
+  case catchUp.added => exact ⟨hv, ho, fun h => by cases h⟩
+  case cancel.added => exact ⟨hv, ho, fun h => by cases h⟩
+  case cancel.caughtUp => exact ⟨hv, ho, fun h => by cases h⟩
+  all_goals exact ⟨hv, ho, hj⟩
+
+/-- **The condition of `promote` decides by itself.** Whatever was true of the
+    group before, a promotion that takes place leaves a majority of the new voters
+    complete. This theorem is what needs the condition. In a group that has
+    `GrowthMajority` it follows from that (`v < 2c` gives `v + 1 < 2(c + 1)`), so
+    `stepGrowth_keeps_majority` would hold without it. Who decides a promotion
+    knows only the voters that answered, and asks. -/
+theorem promotion_has_majority (st : GrowthState) (hn : st.learner ≠ .joint)
+    (hp : (stepGrowth st .promote).learner = .joint) :
+    (stepGrowth st .promote).voters < 2 * (stepGrowth st .promote).complete := by
+  revert hp
+  cases hP : st.learner <;> dsimp only [stepGrowth] <;> rw [hP]
+  case joint => exact absurd hP hn
+  case caughtUp =>
+    dsimp only
+    split
+    · rename_i hg; exact fun _ => hg
+    · intro hp; rw [hP] at hp; cases hp
+  all_goals (intro hp; rw [hP] at hp; cases hp)
+
+/-- **To vote before it has caught up breaks it.** Three voters, one of them
+    away: two complete ones are a majority. A fourth voter that holds nothing
+    leaves two of four, which is none. -/
+theorem vote_before_catch_up_breaks_majority :
+    GrowthMajority ⟨3, 3, 2, .added⟩ ∧ ¬ GrowthMajority ⟨4, 3, 2, .joint⟩ :=
+  ⟨⟨by decide, by decide, fun h => nomatch h⟩, fun h => absurd h.1 (by decide)⟩
 
 /-! ## 2. Shard Split Partition, Merge Causal Order & Inline Redb GC (`I-L14`, `I-L15`, `I-O1`, `I-SF5`, `I-SF6`) -/
 

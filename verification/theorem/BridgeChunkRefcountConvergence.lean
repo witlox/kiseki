@@ -104,8 +104,8 @@ A relation no execution with a deletion satisfies would make both bridges
 vacuous. One that does: chunk 0 is created, released, and deleted at 0 → 1. -/
 
 def witCfg : Cfg where
-  rf := fun _ => 1
-  rf_pos := fun _ => Nat.le_refl 1
+  rf := fun _ _ => 1
+  rf_pos := fun _ _ => Nat.le_refl 1
   backpressure := fun _ => false
   tenantExport := fun _ r => r
 

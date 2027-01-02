@@ -22,9 +22,9 @@ namespace Kiseki.Theorem
     satisfies a policy guard `Q`. -/
 def GuardedReference (Q : Nat → Sys → Label → Prop) (E : Exec) : Prop :=
   E.sys 0 = sys0 E.cfg ∧
-    (∀ t, enabled E.cfg (E.sys t) (E.label t) ∧ Q t (E.sys t) (E.label t) ∧
-      E.sys (t + 1) = rstep E.cfg (E.sys t) (E.label t)) ∧
-    A_first E
+    (∀ t, enabled E.cfg t (E.sys t) (E.label t) ∧ Q t (E.sys t) (E.label t) ∧
+      E.sys (t + 1) = rstep E.cfg t (E.sys t) (E.label t)) ∧
+    A_first E ∧ VotersByLabel E
 
 theorem GuardedReference.reference {Q : Nat → Sys → Label → Prop} {E : Exec}
     (h : GuardedReference Q E) : Reference E :=

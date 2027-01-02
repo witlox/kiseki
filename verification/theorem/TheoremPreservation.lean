@@ -20,13 +20,13 @@ theorem refsLive_of_frame {S S' : Sys} (hsh : S'.shards = S.shards)
   · left; rw [hsh] at h1 h2 h3; exact ⟨h1, h2, h3⟩
   · right; rw [hpins] at hp; exact ⟨p, hp, h1, h2, by omega⟩
 
-theorem inv_frame {cfg : Cfg} {S S' : Sys} (h : Inv cfg S)
+theorem inv_frame {cfg : Cfg} {τ υ : Nat} {S S' : Sys} (h : Inv cfg τ S)
     (hsh : S'.shards = S.shards) (hmap : S'.map = S.map) (hder : S'.derived = S.derived)
     (hpins : S'.pins = S.pins) (hnow : S.now ≤ S'.now)
     (hdur : ∀ c, S.refsLive c ∨ S.refsIntent c → S'.durable c = true)
-    (hcop : ∀ g, cfg.maj g ≤ S'.copies g)
+    (hcop : ∀ g, cfg.maj υ g ≤ S'.copies g)
     (hkeys : ∀ s, ∀ d ∈ (S.shards s).log ++ (S.shards s).intents,
-      S'.tenantKey d.key.1 = .live → d.epoch ∈ S'.sysKeys) : Inv cfg S' where
+      S'.tenantKey d.key.1 = .live → d.epoch ∈ S'.sysKeys) : Inv cfg υ S' where
   shard := by rw [hsh]; exact h.shard
   mapLive := by rw [hsh, hmap]; exact h.mapLive
   inhLogged := by rw [hsh]; exact h.inhLogged
@@ -45,8 +45,8 @@ theorem inv_frame {cfg : Cfg} {S S' : Sys} (h : Inv cfg S)
     log extended by `ds`; every other shard, the pins and the clock are as
     before. Then whatever is live afterwards was live before, or is
     referenced by `ds`. -/
-theorem refsLive_extend {cfg : Cfg} {S S' : Sys} {s : ShardId} {ds : List Delta}
-    (h : Inv cfg S)
+theorem refsLive_extend {cfg : Cfg} {τ : Nat} {S S' : Sys} {s : ShardId} {ds : List Delta}
+    (h : Inv cfg τ S)
     (hother : ∀ x, x ≠ s → S'.shards x = S.shards x)
     (hused : (S'.shards s).used = (S.shards s).used)
     (hret : (S'.shards s).retired = (S.shards s).retired)
@@ -84,8 +84,8 @@ theorem refsLive_extend {cfg : Cfg} {S S' : Sys} {s : ShardId} {ds : List Delta}
 
 /-- Derived stores survive a log extension of shard `s` whose boundary does
     not pass them. -/
-theorem derived_extend {cfg : Cfg} {S S' : Sys} {s : ShardId} {ds : List Delta}
-    (h : Inv cfg S)
+theorem derived_extend {cfg : Cfg} {τ : Nat} {S S' : Sys} {s : ShardId} {ds : List Delta}
+    (h : Inv cfg τ S)
     (hother : ∀ x, x ≠ s → S'.shards x = S.shards x)
     (hused : (S'.shards s).used = (S.shards s).used)
     (hinit : (S'.shards s).init = (S.shards s).init)
@@ -105,8 +105,8 @@ theorem derived_extend {cfg : Cfg} {S S' : Sys} {s : ShardId} {ds : List Delta}
     · rw [hcX]; unfold Shard.viewAt; rw [hinit, hlog, List.take_append_of_le_length hwX]
   · rw [hother _ hx]; exact ⟨hu, hbX, hwX, hcX⟩
 
-theorem pins_extend {cfg : Cfg} {S S' : Sys} {s : ShardId} {ds : List Delta}
-    (h : Inv cfg S)
+theorem pins_extend {cfg : Cfg} {τ : Nat} {S S' : Sys} {s : ShardId} {ds : List Delta}
+    (h : Inv cfg τ S)
     (hother : ∀ x, x ≠ s → S'.shards x = S.shards x)
     (hused : (S'.shards s).used = (S.shards s).used)
     (hlog : (S'.shards s).log = (S.shards s).log ++ ds)
@@ -122,8 +122,8 @@ theorem pins_extend {cfg : Cfg} {S S' : Sys} {s : ShardId} {ds : List Delta}
     rw [hlog, List.length_append]; omega
   · rw [hother _ hx]; exact ⟨hu, hw⟩
 
-theorem mapLive_extend {cfg : Cfg} {S S' : Sys} {s : ShardId}
-    (h : Inv cfg S)
+theorem mapLive_extend {cfg : Cfg} {τ : Nat} {S S' : Sys} {s : ShardId}
+    (h : Inv cfg τ S)
     (hother : ∀ x, x ≠ s → S'.shards x = S.shards x)
     (hused : (S'.shards s).used = (S.shards s).used)
     (hret : (S'.shards s).retired = (S.shards s).retired)
@@ -137,8 +137,8 @@ theorem mapLive_extend {cfg : Cfg} {S S' : Sys} {s : ShardId}
   · rw [hx] at a b ⊢; exact ⟨hused ▸ a, hret ▸ b, hx ▸ c⟩
   · rw [hother _ hx]; exact ⟨a, b, c⟩
 
-theorem inhLogged_extend {cfg : Cfg} {S S' : Sys} {s : ShardId} {ds : List Delta}
-    (h : Inv cfg S)
+theorem inhLogged_extend {cfg : Cfg} {τ : Nat} {S S' : Sys} {s : ShardId} {ds : List Delta}
+    (h : Inv cfg τ S)
     (hother : ∀ x, x ≠ s → S'.shards x = S.shards x)
     (hinh : (S'.shards s).inherited = (S.shards s).inherited)
     (hlog : (S'.shards s).log = (S.shards s).log ++ ds) :
@@ -162,8 +162,8 @@ theorem inhLogged_extend {cfg : Cfg} {S S' : Sys} {s : ShardId} {ds : List Delta
 /-- A step that changes only shard `s` (and possibly the audit log, the
     clock-free bookkeeping) preserves `Inv`, given the new shard's own
     invariant and what its new entries reference. -/
-theorem inv_shardStep {cfg : Cfg} {S S' : Sys} {s : ShardId} {ds : List Delta}
-    (h : Inv cfg S)
+theorem inv_shardStep {cfg : Cfg} {τ : Nat} {S S' : Sys} {s : ShardId} {ds : List Delta}
+    (h : Inv cfg τ S)
     (hother : ∀ x, x ≠ s → S'.shards x = S.shards x)
     (hmap : S'.map = S.map) (hder : S'.derived = S.derived) (hpins : S'.pins = S.pins)
     (hnow : S'.now = S.now) (hdurE : S'.durable = S.durable)
@@ -179,7 +179,7 @@ theorem inv_shardStep {cfg : Cfg} {S S' : Sys} {s : ShardId} {ds : List Delta}
     (hdsDur : ∀ d ∈ ds, ∀ c ∈ d.refs, S.durable c = true)
     (hintDur : ∀ d ∈ (S'.shards s).intents, ∀ c ∈ d.refs, S.durable c = true)
     (hkeyS : ∀ d ∈ (S'.shards s).log ++ (S'.shards s).intents,
-      S.tenantKey d.key.1 = .live → d.epoch ∈ S.sysKeys) : Inv cfg S' where
+      S.tenantKey d.key.1 = .live → d.epoch ∈ S.sysKeys) : Inv cfg τ S' where
   shard := fun x => by
     by_cases hx : x = s
     · rw [hx]; exact hsi
@@ -356,7 +356,7 @@ theorem shardInv_pruneTo {sh : Shard} (si : ShardInv sh) (hu : sh.used = true) {
 
 section Retopo
 
-variable {cfg : Cfg} {S : Sys} {retire fresh : List ShardId} {map' : Key → ShardId} {id : Nat}
+variable {cfg : Cfg} {τ : Nat} {S : Sys} {retire fresh : List ShardId} {map' : Key → ShardId} {id : Nat}
 
 /-- The shard a split or merge creates. -/
 def freshShard (S : Sys) (retire : List ShardId) (map' : Key → ShardId) (x : ShardId) : Shard :=
@@ -366,18 +366,18 @@ def freshShard (S : Sys) (retire : List ShardId) (map' : Key → ShardId) (x : S
     cstore := restrict S map' x, replicas := [[]] }
 
 theorem retopo_shards (x : ShardId) :
-    (S.retopo cfg retire fresh map' id).shards x =
+    (S.retopo cfg τ retire fresh map' id).shards x =
       if x ∈ fresh then freshShard S retire map' x
       else if x ∈ retire then { S.shards x with retired := true } else S.shards x := rfl
 
-@[simp] theorem retopo_map : (S.retopo cfg retire fresh map' id).map = map' := rfl
-@[simp] theorem retopo_derived : (S.retopo cfg retire fresh map' id).derived = S.derived := rfl
-@[simp] theorem retopo_pins : (S.retopo cfg retire fresh map' id).pins = S.pins := rfl
-@[simp] theorem retopo_now : (S.retopo cfg retire fresh map' id).now = S.now := rfl
-@[simp] theorem retopo_durable : (S.retopo cfg retire fresh map' id).durable = S.durable := rfl
-@[simp] theorem retopo_sysKeys : (S.retopo cfg retire fresh map' id).sysKeys = S.sysKeys := rfl
+@[simp] theorem retopo_map : (S.retopo cfg τ retire fresh map' id).map = map' := rfl
+@[simp] theorem retopo_derived : (S.retopo cfg τ retire fresh map' id).derived = S.derived := rfl
+@[simp] theorem retopo_pins : (S.retopo cfg τ retire fresh map' id).pins = S.pins := rfl
+@[simp] theorem retopo_now : (S.retopo cfg τ retire fresh map' id).now = S.now := rfl
+@[simp] theorem retopo_durable : (S.retopo cfg τ retire fresh map' id).durable = S.durable := rfl
+@[simp] theorem retopo_sysKeys : (S.retopo cfg τ retire fresh map' id).sysKeys = S.sysKeys := rfl
 @[simp] theorem retopo_tenantKey :
-    (S.retopo cfg retire fresh map' id).tenantKey = S.tenantKey := rfl
+    (S.retopo cfg τ retire fresh map' id).tenantKey = S.tenantKey := rfl
 
 theorem shardInv_fresh (x : ShardId) : ShardInv (freshShard S retire map' x) where
   unused := fun h => by cases h
@@ -418,21 +418,21 @@ theorem notFresh (G : RetopoOK S retire fresh map') {x : ShardId}
 /-- A shard that was in use keeps its log, creation state and boundary. -/
 theorem retopo_used (G : RetopoOK S retire fresh map') {x : ShardId}
     (hu : (S.shards x).used = true) :
-    let sh' := (S.retopo cfg retire fresh map' id).shards x
+    let sh' := (S.retopo cfg τ retire fresh map' id).shards x
     sh'.used = true ∧ sh'.log = (S.shards x).log ∧ sh'.init = (S.shards x).init ∧
       sh'.b = (S.shards x).b ∧ sh'.intents = (S.shards x).intents ∧
       sh'.inherited = (S.shards x).inherited := by
   simp only [retopo_shards, ite_eq_right (notFresh G hu)]
   split <;> exact ⟨hu, rfl, rfl, rfl, rfl, rfl⟩
 
-theorem used_of_log {h : Inv cfg S} {x : ShardId} {i : Nat}
+theorem used_of_log {h : Inv cfg τ S} {x : ShardId} {i : Nat}
     (hi : i ∈ (S.shards x).log.map Delta.idem) : (S.shards x).used = true := by
   cases hu : (S.shards x).used
   · rw [((h.shard x).unused hu).1] at hi; cases hi
   · rfl
 
-theorem inv_retopo (h : Inv cfg S) (G : RetopoOK S retire fresh map') :
-    Inv cfg (S.retopo cfg retire fresh map' id) where
+theorem inv_retopo (h : Inv cfg τ S) (G : RetopoOK S retire fresh map') :
+    Inv cfg τ (S.retopo cfg τ retire fresh map' id) where
   shard := fun x => by
     rw [retopo_shards]
     split
@@ -452,7 +452,7 @@ theorem inv_retopo (h : Inv cfg S) (G : RetopoOK S retire fresh map') :
       exact ⟨rfl, rfl, G.hTenant k⟩
   inhLogged := fun x i hi => by
     have keep : ∀ s' j, j ∈ (S.shards s').log.map Delta.idem →
-        j ∈ ((S.retopo cfg retire fresh map' id).shards s').log.map Delta.idem := by
+        j ∈ ((S.retopo cfg τ retire fresh map' id).shards s').log.map Delta.idem := by
       intro s' j hj
       rw [(retopo_used (id := id) G (used_of_log (h := h) hj)).2.1]; exact hj
     by_cases hxf : x ∈ fresh
@@ -514,7 +514,7 @@ theorem inv_retopo (h : Inv cfg S) (G : RetopoOK S retire fresh map') :
           have hu := (h.pins p hp).1
           rw [hps] at hu
           obtain ⟨_, l', i', _⟩ := retopo_used (cfg := cfg) (id := id) G hu
-          have hv : ((S.retopo cfg retire fresh map' id).shards x).viewAt w =
+          have hv : ((S.retopo cfg τ retire fresh map' id).shards x).viewAt w =
               (S.shards x).viewAt w := by unfold Shard.viewAt; rw [l', i']
           rw [hv] at hr
           left; exact ⟨x, w, Or.inr ⟨p, hp, hps, hpw, hpe⟩, hr⟩
@@ -528,10 +528,10 @@ theorem inv_retopo (h : Inv cfg S) (G : RetopoOK S retire fresh map') :
   copies := fun g => by
     cases g with
     | shard x =>
-      show cfg.maj (.shard x) ≤
-        (if x ∈ fresh then cfg.rf (.shard x) else S.copies (.shard x))
+      show cfg.maj τ (.shard x) ≤
+        (if x ∈ fresh then cfg.size τ (.shard x) else S.copies (.shard x))
       split
-      · exact maj_le_rf cfg _
+      · exact cfg.maj_le_size τ _
       · exact h.copies _
     | cp => exact h.copies .cp
     | audit => exact h.copies .audit
@@ -556,7 +556,7 @@ theorem setShard_self (S : Sys) (s : ShardId) (f : Shard → Shard) :
 theorem setShard_other (S : Sys) {s x : ShardId} (f : Shard → Shard) (hx : x ≠ s) :
     (S.setShard s f).shards x = S.shards x := by simp [Sys.setShard, hx]
 
-theorem inv_derivedPins {cfg : Cfg} {S S' : Sys} (h : Inv cfg S)
+theorem inv_derivedPins {cfg : Cfg} {τ : Nat} {S S' : Sys} (h : Inv cfg τ S)
     (hsh : S'.shards = S.shards) (hmap : S'.map = S.map)
     (hdurE : S'.durable = S.durable) (hkeysE : S'.sysKeys = S.sysKeys)
     (htk : S'.tenantKey = S.tenantKey) (hcop : S'.copies = S.copies)
@@ -564,7 +564,7 @@ theorem inv_derivedPins {cfg : Cfg} {S S' : Sys} (h : Inv cfg S)
       X.w ≤ (S.shards X.shard).log.length ∧ X.content = (S.shards X.shard).viewAt X.w)
     (hpins : ∀ p ∈ S'.pins, (S.shards p.shard).used = true ∧
       p.w ≤ (S.shards p.shard).log.length)
-    (hlive : ∀ c, S'.refsLive c → S.refsLive c) : Inv cfg S' where
+    (hlive : ∀ c, S'.refsLive c → S.refsLive c) : Inv cfg τ S' where
   shard := by rw [hsh]; exact h.shard
   mapLive := by rw [hsh, hmap]; exact h.mapLive
   inhLogged := by rw [hsh]; exact h.inhLogged
@@ -580,10 +580,15 @@ theorem inv_derivedPins {cfg : Cfg} {S S' : Sys} (h : Inv cfg S)
 
 /-! ## Every step preserves the invariant -/
 
-theorem inv_step {cfg : Cfg} {S : Sys} {l : Label} (h : Inv cfg S) (he : enabled cfg S l)
-    (hF2 : ∀ g, l = .crash g → cfg.maj g < S.copies g)
-    (hF3 : ∀ c, l ≠ .loseChunk c) : Inv cfg (rstep cfg S l) := by
+/-- A step that leaves the voters as they are keeps the invariant, for the voters
+    of the step at which it is taken. -/
+theorem inv_step_same {cfg : Cfg} {τ : Nat} {S : Sys} {l : Label} (h : Inv cfg τ S) (he : enabled cfg τ S l)
+    (hF2 : ∀ g, l = .crash g → cfg.maj τ g < S.copies g)
+    (hF3 : ∀ c, l ≠ .loseChunk c) (hCh : ∀ g, l ≠ .changeVoters g)
+    (hSe : ∀ g, l ≠ .settleVoters g) : Inv cfg τ (rstep cfg τ S l) := by
   cases l with
+  | changeVoters g => exact absurd rfl (hCh g)
+  | settleVoters g => exact absurd rfl (hSe g)
   | noop => exact h
   | tick => exact inv_frame h rfl rfl rfl rfl (Nat.le_succ _) h.chunks h.copies h.keys
   | writeChunk c =>
@@ -618,16 +623,16 @@ theorem inv_step {cfg : Cfg} {S : Sys} {l : Label} (h : Inv cfg S) (he : enabled
   | crash g =>
     refine inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks ?_ h.keys
     intro g'
-    show cfg.maj g' ≤ (if g' = g then S.copies g' - 1 else S.copies g')
+    show cfg.maj τ g' ≤ (if g' = g then S.copies g' - 1 else S.copies g')
     split
     · rename_i hg; subst hg; have := hF2 g' rfl; omega
     · exact h.copies g'
   | repair g =>
     refine inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks ?_ h.keys
     intro g'
-    show cfg.maj g' ≤ (if g' = g then cfg.rf g' else S.copies g')
+    show cfg.maj τ g' ≤ (if g' = g then cfg.size τ g' else S.copies g')
     split
-    · exact maj_le_rf cfg g'
+    · exact cfg.maj_le_size τ g'
     · exact h.copies g'
   | loseChunk c => exact absurd rfl (hF3 c)
   | gc c =>
@@ -806,5 +811,52 @@ theorem inv_step {cfg : Cfg} {S : Sys} {l : Label} (h : Inv cfg S) (he : enabled
   | retopo retire fresh map' i =>
     obtain ⟨_, hR, hF, hM, hC, hT⟩ := he
     exact inv_retopo h ⟨hR, hF, hM, hC, hT⟩
+
+/-- The same voters need the same majority. -/
+theorem maj_same {cfg : Cfg} {τ : Nat} {g : Group}
+    (h : cfg.rf (τ + 1) g = cfg.rf τ g ∧ cfg.rfOut (τ + 1) g = cfg.rfOut τ g) :
+    cfg.maj (τ + 1) g = cfg.maj τ g := by
+  unfold Cfg.maj; rw [h.1, h.2]
+
+/-- **Every step keeps the invariant for the voters of the next step** (G78).
+    When voters are added each brings a copy, so the larger majority is there at
+    once. When voters have left, those that stay hold one. -/
+theorem inv_step {cfg : Cfg} {τ : Nat} {S : Sys} {l : Label} (h : Inv cfg τ S)
+    (he : enabled cfg τ S l)
+    (hF2 : ∀ g, l = .crash g → cfg.maj τ g < S.copies g)
+    (hF3 : ∀ c, l ≠ .loseChunk c)
+    (hV : ∀ g, l ≠ .changeVoters g → l ≠ .settleVoters g →
+      cfg.rf (τ + 1) g = cfg.rf τ g ∧ cfg.rfOut (τ + 1) g = cfg.rfOut τ g) :
+    Inv cfg (τ + 1) (rstep cfg τ S l) := by
+  have same (hc : ∀ g, l ≠ .changeVoters g) (hs : ∀ g, l ≠ .settleVoters g) :
+      Inv cfg (τ + 1) (rstep cfg τ S l) :=
+    have h' := inv_step_same h he hF2 hF3 hc hs
+    { h' with copies := fun g => by rw [maj_same (hV g (hc g) (hs g))]; exact h'.copies g }
+  cases l with
+  | changeVoters g =>
+    refine inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks ?_ h.keys
+    intro g'
+    show cfg.maj (τ + 1) g' ≤
+      (if g' = g then S.copies g' + (cfg.rf (τ + 1) g' - cfg.rf τ g') else S.copies g')
+    split
+    · rename_i hg; subst hg
+      have h1 := Nat.le_trans (cfg.voters_le_maj τ g') (h.copies g')
+      exact Cfg.maj_le (by omega) (by rw [he.2.1]; omega)
+    · rename_i hg
+      rw [maj_same (hV g' (fun e => hg (Label.changeVoters.inj e).symm) (fun e => nomatch e))]
+      exact h.copies g'
+  | settleVoters g =>
+    refine inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks ?_ h.keys
+    intro g'
+    show cfg.maj (τ + 1) g' ≤
+      (if g' = g then S.copies g' - (cfg.rfOut τ g' - cfg.rf τ g') else S.copies g')
+    split
+    · rename_i hg; subst hg
+      have h1 := he.2.2
+      exact Cfg.maj_le (by rw [he.1]; omega) (by rw [he.2.1]; omega)
+    · rename_i hg
+      rw [maj_same (hV g' (fun e => nomatch e) (fun e => hg (Label.settleVoters.inj e).symm))]
+      exact h.copies g'
+  | _ => exact same (fun _ e => nomatch e) (fun _ e => nomatch e)
 
 end Kiseki.Theorem
