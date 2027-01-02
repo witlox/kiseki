@@ -113,7 +113,8 @@ follows no redirect, and reads 64 KiB at most. Without these settings a tenant's
 |---|---|---|
 | `KISEKI_WRITE_MEMORY_MB` | a sixth of the memory | What the node holds of files that clients write over NFS or a mount and that are not stored yet. One tenant gets at most half |
 
-- **Half of it is also the largest file** that can be written to that way. A longer one is refused (`EFBIG`). S3 uploads in parts have no such limit.
+- **Half of it is also the largest file** that can be written to that way, **and 4 GiB less one byte is the most**, whatever
+  the value. A longer one is refused (`EFBIG`). S3 uploads in parts have no such limit.
 - Give it more than the files to which one tenant writes at the same time on this node. Otherwise they take turns, and at each turn a whole
   file is stored and read again.
 - While a file is stored it takes up to twice its size on top. At the worst the node uses three to four times the value: with the default,

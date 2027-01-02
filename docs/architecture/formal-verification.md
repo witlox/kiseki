@@ -20,6 +20,10 @@ Tests show that something works in the cases that were tried. A proof covers all
 - 161 of the 169 functions are decisions in files named `*_kernel.rs`. **Every one is called by production code**
   (`python3 verification/kernel-coverage.py`) and is in a finished program (`make linked-kernels`, which CI runs on each pull
   request).
+- The other 8 are in ordinary files, which those two checks do not read. **One of them runs in the server**
+  (`compute_shard_inline_threshold`). **Seven are called by tests only**, so their proofs say nothing about the running system: the
+  limits of a filling pool and when a worn disk is emptied (`kiseki-chunk/src/device.rs`, 6), and the comparison of format versions
+  (`kiseki-common/src/versioning.rs`, 1). None of them carries one of the 52 lemmas.
 - For each of the 52 lemmas there is a row of evidence in `specs/architecture/enforcement-map.md`, which a check reads
   (`python3 verification/lemma-obligations.py`). For **30** a proven function decides, and a bridge ties it to the theorem (*enforced*).
   For **22** the code is there and a test notices a planted bug, but what decides is outside the proofs, such as the Raft library, the
